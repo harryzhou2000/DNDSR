@@ -35,6 +35,10 @@ namespace DNDS::Cauchy::CheckpointMetadata
 
     /// Normalize inactive historical fields only; retain physical distinctions.
     nlohmann::json CompatibleEquationMetadata(Json value);
+    /// Invariants needed to interpret stored conservative fields, independent
+    /// of the selected closure/transport controls of a fresh solve.
+    nlohmann::json EquationStateIdentity(Json value);
+    bool ConfigurationSelected(const Json &saved, const Json &current, bool exactInternal = false);
     void AgreeLoadMode(const MPIInfo &mpi, CheckpointLoadMode mode);
     nlohmann::json CompatibleConfig(Json config, CheckpointLoadMode mode = CheckpointLoadMode::Resume);
     Json EquationMetadata(const EquationSystem &equation);

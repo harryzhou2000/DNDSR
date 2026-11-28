@@ -75,7 +75,7 @@ namespace DNDS::Cauchy
                                       (IsV2Sweep(placed->reconstructionKernel) || placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64 ||
                                        placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64Pipelined),
                                   "LVR requires general fp64 or production fp64Pipelined reconstruction");
-            placed->reconstruction = _data->reconstruction->Place(device, context, options);
+            placed->reconstruction = _data->reconstruction->Place(device, context, options, &placed->metrics);
             placed->quadrature.faceBasis = placed->reconstruction->SamplingFaceBasis();
             samplingPlacement.Seed(_data->quadrature.faceBasis, placed->quadrature.faceBasis);
             const auto &cache = _data->reconstruction->Settings();

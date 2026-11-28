@@ -214,7 +214,11 @@ namespace DNDS::Cauchy
             hostFields = outputFields.CopyToHost(stream.Context(), staging);
             if (boundaryFluxes)
                 *boundaryFluxes = staging.HostValues(*boundaryFluxes, stream.Context(), "boundaryFlux"); });
+        // Programmatic writes can request compression independently of the output configuration.
+        auto chunkRows = _data->settings.visualizationChunkSize;
+        if (chunkRows == 0 && hdfDeflateLevel > 0)
+            chunkRows = OutputSettings::compressedVisualizationChunkRows;
         return PreparedVisualization(_data->mesh, std::move(hostFields), std::move(names), std::move(boundary),
-                                     std::move(boundaryFluxes), std::move(fluxNames), time, hdfDeflateLevel, _data->settings.visualizationSharedMesh);
+                                     std::move(boundaryFluxes), std::move(fluxNames), time, hdfDeflateLevel, _data->settings.visualizationSharedMesh, chunkRows);
     }
 }

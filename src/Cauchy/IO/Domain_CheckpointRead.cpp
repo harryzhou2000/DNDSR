@@ -158,12 +158,17 @@ namespace DNDS::Cauchy
                                       !entries.count("cauchy_internal_format") && !history && !historyArchive &&
                                       !reconstruction && !reconstructionArchive && !limitedVRHistory;
         const bool freshMeans = meansOnly || initialMeansOnly;
-        int valid = name == _problem.name && !storedConfig.is_discarded() && CompatibleConfig(storedConfig, mode) == CompatibleConfig(resolved, mode) && std::isfinite(time) && time >= 0 && step >= 0 &&
+        const bool exactInternal = !meansOnly && entries.count("cauchy_internal_format");
+        bool configured = false;
+        MPI::LocalStage(mpi, [&]
+                        { configured = !storedConfig.is_discarded() && ConfigurationSelected(storedConfig, resolved, exactInternal); });
+        int valid = name == _problem.name && configured && std::isfinite(time) && time >= 0 && step >= 0 &&
                     (stateArchive ? stateArchive->Compatible(_state.trial) && stateArchive->fields[0].RowCount() == ids.RowCount()
                                   : flow && _state.trial.ComponentNumber() == 5 && _state.trial.PhysicalFieldNumber() == 1 &&
                                         flow->RowCount() == ids.RowCount() && flow->Layout().Width() == 5);
         valid = valid && (version < 4 || (metadata.is_object() && metadata.value("schema_version", 0) == 1 &&
-                                          CompatibleEquationMetadata(metadata.value("flow", Json())) == CompatibleEquationMetadata(EquationMetadata(_problem.equation)) &&
+                                          (exactInternal || !resolved.contains("domains") ? CompatibleEquationMetadata(metadata.value("flow", Json())) == CompatibleEquationMetadata(EquationMetadata(_problem.equation))
+                                                                                          : EquationStateIdentity(metadata.value("flow", Json())) == EquationStateIdentity(EquationMetadata(_problem.equation))) &&
                                           (freshMeans || !metadata.contains("update_policy") || metadata.at("update_policy") == UpdatePolicyMetadata())));
         valid = valid && CompatibleFrame(metadata, _problem.finiteVolume, std::isfinite(time) ? time : 0);
         valid = valid && (!limitedVRHistory || ((reconstruction || reconstructionArchive) && limitedVRHistory->RowCount() == ids.RowCount() &&

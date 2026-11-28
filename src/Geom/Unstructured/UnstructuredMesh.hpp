@@ -103,8 +103,8 @@ namespace DNDS::Geom
         std::vector<index> node2parentNode, node2bndNode, cell2parentCell;
         struct HDF5OutSetting
         {
-            size_t chunkSize = 128;
-            int deflateLevel = 1;
+            size_t chunkSize = 0; ///< Zero selects contiguous storage. Positive sizes count dataset rows.
+            int deflateLevel = 0;
             bool coll_on_data = false;
             bool coll_on_meta = true;
             bool sharedMesh = false; ///< Store immutable mesh datasets as relative HDF5 external links.

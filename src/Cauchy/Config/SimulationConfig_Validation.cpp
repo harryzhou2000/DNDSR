@@ -45,6 +45,9 @@ namespace DNDS::Cauchy
         else
             settings.implicit.ValidateControls(std::nullopt);
         DNDS_check_throw_info(settings.mesh.dimension == 2 || settings.mesh.dimension == 3, "Cauchy geometric dimension must be 2 or 3");
+        DNDS_check_throw_info(settings.mesh.hdfChunkSize >= 0 && settings.mesh.hdfDeflateLevel >= 0 && settings.mesh.hdfDeflateLevel <= 9 &&
+                                  (settings.mesh.hdfDeflateLevel == 0 || settings.mesh.hdfChunkSize > 0),
+                              "invalid mesh archive chunk/compression settings");
         DNDS_check_throw_info(settings.initialField.integrationOrder >= 0 &&
                                   settings.initialField.integrationOrder <= Geom::Elem::INT_ORDER_MAX,
                               "initialField.integrationOrder must be in the supported range [0,6]");

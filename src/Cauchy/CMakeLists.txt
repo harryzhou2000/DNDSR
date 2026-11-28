@@ -17,6 +17,7 @@ set(CPPS
     Core/Simulation_Advance.cpp
 
     Config/SimulationConfig.cpp
+    Config/RestartConfiguration.cpp
     Config/SimulationConfig_Validation.cpp
     Config/SimulationConfig_Schema.cpp
     Config/CUDAKernelDefaults.cpp

@@ -28,9 +28,12 @@ namespace DNDS::Cauchy
         const auto metadata = Json::parse(serializedMetadata, nullptr, false);
         const auto storedConfig = Json::parse(serializedConfig, nullptr, false);
         const bool polynomial = bool(_problem.finiteVolume.PolynomialReconstruction());
+        bool configured = false;
+        MPI::LocalStage(mpi, [&]
+                        { configured = storedConfig.is_object() && ConfigurationSelected(storedConfig, resolved, true); });
         int valid = format == 1 && metadata.is_object() && storedConfig.is_object() &&
                     metadata.value("restart_scope", std::string{}) == "exact_internal" &&
-                    CompatibleConfig(storedConfig) == CompatibleConfig(resolved) && _state.timeStepper &&
+                    configured && _state.timeStepper &&
                     metadata.value("time_method", std::string{}) == _state.timeStepper->Method() &&
                     metadata.value("polynomial_reconstruction", true) == polynomial &&
                     (!polynomial || !_state.exactReconstructionRollback || metadata.contains("reconstruction_storage")) &&

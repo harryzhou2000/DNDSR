@@ -8,6 +8,70 @@
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 
 namespace C = DNDS::Cauchy;
+TEST_CASE("Output and partition archives configure independent chunking and compression")
+{
+    const auto defaults = C::SimulationConfig::Resolve(C::Json::object(), 1);
+    CHECK(defaults.Output().hdfChunkSize == 0);
+    CHECK(defaults.Output().checkpointHdfChunkSize == 0);
+    CHECK(defaults.Output().hdfDeflateLevel == 0);
+    CHECK(defaults.Output().checkpointHdfDeflateLevel == 0);
+    CHECK(defaults.Domains()[0].settings.visualizationChunkSize == 0);
+    CHECK(defaults.Domains()[0].settings.mesh.hdfDeflateLevel == 5);
+    const auto compressed = C::SimulationConfig::Resolve({{"output", {{"hdfDeflateLevel", 4}}}}, 1);
+    CHECK(compressed.Output().hdfChunkSize == 65536);
+    auto legacy = compressed.Root();
+    legacy["output"].erase("hdfChunkSize");
+    const auto restoreOutput = C::SimulationConfig::Resolve({{"restart", {{"policies", {{"/output", "fromCheckpoint"}}}}}}, 1);
+    CHECK(restoreOutput.WithCheckpointConfiguration(legacy, 1).Output().hdfChunkSize == 65536);
+    C::Json input{{"output", {{"hdfChunkSize", 65536}, {"hdfDeflateLevel", 4}, {"checkpointHdfChunkSize", 65536}, {"checkpointHdfDeflateLevel", 4}}},
+                  {"defaults", {{"mesh", {{"hdfChunkSize", 65536}, {"hdfDeflateLevel", 5}}}}}};
+    const auto config = C::SimulationConfig::Resolve(input, 1);
+    CHECK(config.Output().checkpointHdfDeflateLevel == 4);
+    CHECK(config.Domains()[0].settings.visualizationChunkSize == 65536);
+    for (const auto pointer : {"/output/hdf", "/output/checkpointHdf", "/defaults/mesh/hdf"})
+    {
+        auto changed = input;
+        changed[C::Json::json_pointer(std::string(pointer) + "ChunkSize")] = 0;
+        CHECK_THROWS(C::SimulationConfig::Resolve(changed, 1));
+        changed[C::Json::json_pointer(std::string(pointer) + "DeflateLevel")] = 0;
+        CHECK_NOTHROW(C::SimulationConfig::Resolve(changed, 1));
+        changed[C::Json::json_pointer(std::string(pointer) + "ChunkSize")] = -1;
+        CHECK_THROWS(C::SimulationConfig::Resolve(changed, 1));
+    }
+}
+TEST_CASE("Restart policies select normalized controls before setup")
+{
+    C::Json input{{"defaults", {{"boundaries", {{"20", {{"kind", "slipWall"}}}}}}}};
+    const auto config = C::SimulationConfig::Resolve(input, 1);
+    auto saved = config.Root();
+    saved["domains"][0]["settings"]["boundaries"]["20"].erase("integrateFlux");
+    saved["domains"][0]["settings"]["implicit"]["pseudoCFL"] = 7;
+    saved["output"]["prefix"] = "old-run";
+    CHECK(config.WithCheckpointConfiguration(saved, 1).Domains()[0].settings.implicit.pseudoCFL == config.Domains()[0].settings.implicit.pseudoCFL);
+    input["restart"]["policies"]["/domains/0/settings/implicit/pseudoCFL"] = "fromCheckpoint";
+    input["restart"]["policies"]["/domains/0/settings/boundaries"] = "checkConsistency";
+    const auto selected = C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1);
+    CHECK(selected.Domains()[0].settings.implicit.pseudoCFL == 7);
+    CHECK(selected.Output().prefix == config.Output().prefix);
+    input["restart"]["policies"]["/domains/0/settings/implicit/pseudoCFL"] = "checkConsistency";
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1));
+    input["restart"] = {{"defaultPolicy", "fromCheckpoint"}};
+    CHECK(C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1).Domains()[0].settings.implicit.pseudoCFL == 7);
+    input["restart"]["policies"]["/domains/0/settings/implicit/pseudoCFL"] = "fromConfig";
+    CHECK(C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1).Domains()[0].settings.implicit.pseudoCFL == config.Domains()[0].settings.implicit.pseudoCFL);
+    input["restart"]["policies"]["/not-a-control"] = "fromConfig";
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1));
+    input["restart"] = {{"defaultPolicy", "typo"}};
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
+    input["restart"] = {{"defaultPolicy", "fromCheckpoint"}};
+    auto &zones = saved["domains"][0]["settings"]["boundaries"];
+    const auto savedBoundary = zones.at("20");
+    zones["21"] = savedBoundary;
+    zones.erase("20");
+    const auto moved = C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1);
+    CHECK(moved.Domains()[0].settings.boundaries.count("20") == 0);
+    CHECK(moved.Domains()[0].settings.boundaries.count("21") == 1);
+}
 using CUDAProfile = C::CUDAKernelDeviceProfile;
 TEST_CASE("Automatic CUDA policies select measured A100 kernels and preserve explicit overrides")
 {

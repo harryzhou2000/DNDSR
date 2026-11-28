@@ -257,12 +257,61 @@ directly from stored cell means. Internal steady checkpoints supply the active
 trial means. Accepted-step and internal transient checkpoints supply the last
 accepted means. The accepted clock and step are preserved. Reconstruction,
 time history, nonlinear progress, and output cursors start fresh. Numerical
-settings may change, including the VR boundary target. Physical settings,
-equation schema, frame, and the persistent-ID mesh envelope must match.
+settings may change, including the VR boundary target and the SA DES branch.
+Equation-component meanings, reference units, frame and the persistent-ID mesh
+envelope must match; this mode does not convert fields or units.
 For a floating ACM pressure gauge, the new requested target is applied if
 supplied. With no requested target, the imported field sets the gauge.
 The same mode is available as `CheckpointLoadMode::MeansOnly` in C++ and
 `CheckpointLoadMode.MeansOnly` in Python.
+
+#### Selecting restart configuration
+
+Configuration selection is separate from the choice to restore exact history
+or import means. The managed `restart` section defaults to `fromConfig`: new
+resolved input controls take effect, including defaults for fields omitted
+from the new input. `fromCheckpoint` selects saved controls, while
+`checkConsistency` requires equality after declared defaults and historical
+aliases are normalized. Missing optional output flags therefore do not make
+an otherwise compatible checkpoint unusable.
+
+```json
+"restart": {
+  "defaultPolicy": "fromConfig",
+  "policies": {
+    "/domains/0/settings/implicit": "fromCheckpoint",
+    "/domains/0/settings/implicit/pseudoCFL": "fromConfig",
+    "/domains/0/settings/equation/rans": "checkConsistency"
+  }
+}
+```
+
+Overrides use resolved JSON pointers and inherit to descendants; the longest
+matching prefix wins. Unknown policy names and pointers that select no control
+are errors. These policies cover time/output controls and domain settings.
+Mesh input, rank placement, execution backend, output prefix and HTTP endpoint
+connection stay with the current input. Restart identity validation still
+checks the actual mesh and field layout. Output settings are not physical
+operator compatibility requirements.
+When continuing the same output prefix, CSV cursors are preserved while future
+dump times are recalculated from the selected cadence and current accepted
+time. Changing the history segment size must still accommodate the saved CSV
+cursor. Arrays are selected as whole setting values, not by element index.
+
+The CLI selects controls before constructing the simulation. Use
+`--check-config --restart FILE` to inspect this effective configuration without
+mesh construction. C++ frontends selecting checkpoint controls must call
+`Simulation::ResolveRestartConfiguration(config, path, comm)` before constructing
+`Simulation`; a late `ReadCheckpoint` rejects unselected checkpoint controls.
+The default `fromConfig` requires no such selection for an already constructed
+simulation. The live-steering whitelist and its safe application boundaries
+remain separate from this startup policy.
+
+Exact internal-stage resume continues to require compatible saved operator
+buffers, time-method signature and reconstruction. A new-config choice cannot
+reinterpret those buffers; use `--restart-mode meansOnly` for an intentional
+model or reconstruction change. Dynamic checkpoint state (stage progress,
+running residual references, etc.) is distinct from configuration selection.
 
 Exact internal output is rejected for SSPRK3 and, currently, for multi-domain
 simulations. A domain callback cannot publish a truthful simulation-wide exact
@@ -349,6 +398,36 @@ domain I/O communicator. Computation can proceed during the write. The next
 dump reuses the same slots after that write completes.
 
 Set `DNDS_CAUCHY_OUTPUT_PROFILE=1` to emit process-local timings in seconds for controller capture, D2H, file writes, queue-full waits and drains. The `bytes` value on `pinned_reserve` is the current total reserved pinned payload in bytes. Its maximum is the controller's pinned high-water mark. The file timers cover HDF5 writes and close. The `write_batch` interval ends after manifest publication. Compare `start_ns` and `end_ns` within one process to check capture/write ordering. The D2H timers include the host wait for the copy. Controller and worker times can overlap.
+The `checkpoint_read` phase covers loading and applying a restart after the
+simulation has been constructed; it excludes mesh construction and the
+pre-setup configuration-selection read.
+
+Set `DNDS_VTKHDF_PROFILE=1` for finer writer-phase wall and process CPU timings:
+mesh preparation, shared mesh hashing/writes, field packing, dataset writes,
+and close. These local diagnostics add no MPI synchronization. Process CPU
+time can include other threads; it is not a device timer or a storage-bandwidth
+measurement. Geom writes contiguous, uncompressed VTKHDF datasets by default.
+When chunking is requested, each chunk is clamped to the dataset extent
+(at least one row for empty chunked datasets). A 65,536-row chunk contains
+512 KiB for a scalar double array.
+
+Chunking and gzip are independently configurable for each file type:
+
+| File type | Chunk size | Deflate level | Defaults |
+|---|---|---|---|
+| Visualization | `output.hdfChunkSize` | `output.hdfDeflateLevel` | 0 / 0 |
+| Checkpoint | `output.checkpointHdfChunkSize` | `output.checkpointHdfDeflateLevel` | 0 / 0 |
+| Partitioned mesh archive | `defaults.mesh.hdfChunkSize` | `defaults.mesh.hdfDeflateLevel` | 65536 / 5 |
+
+Domain overrides may replace the mesh settings. A zero chunk size means
+contiguous storage and requires deflate zero; compression levels 1–9 require
+positive chunks. For compatibility, specifying only a positive visualization
+deflate level selects 65,536 rows per chunk. An explicit zero chunk size
+with a positive deflate level is rejected. Chunked uncompressed storage is also supported. Checkpoint
+and mesh Runtime payloads use byte-array datasets, so 65536 stored elements
+means 64 KiB there. A checkpoint that embeds a mesh uses the checkpoint
+writer's settings for the entire file. Reading automatically recognizes the
+saved layout and compression; these controls only affect new writes.
 
 The current backend is parallel HDF5 and **requires MPI_THREAD_MULTIPLE**.
 FUNNELED/SERIALIZED configurations reject this option explicitly. Dedicated

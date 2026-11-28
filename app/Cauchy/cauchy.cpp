@@ -139,7 +139,6 @@ static int Run(int argc, char **argv, double started, const UserStopSignal &sign
             DNDS::MPI::LocalStage(mpi, [&]
                                   {
                 DNDS_check_throw_info(!configPath.empty(), "provide a Cauchy config file or --help");
-                DNDS_check_throw_info(!checkConfig || restartPath.empty(), "--check-config and --restart are mutually exclusive");
                 DNDS_check_throw_info(!meansOnly || !restartPath.empty(), "--restart-mode meansOnly requires --restart");
                 std::ifstream stream(configPath);
                 DNDS_check_throw_info(bool(stream), "cannot open Cauchy config");
@@ -164,6 +163,8 @@ static int Run(int argc, char **argv, double started, const UserStopSignal &sign
                     overrides.push_back({"/output/control/port", std::stoi(portText)}); });
             auto config = DNDS::Cauchy::SimulationConfig::ResolveCollective(
                 input, mpi.comm, overrides);
+            if (!restartPath.empty())
+                config = DNDS::Cauchy::Simulation::ResolveRestartConfiguration(config, restartPath, mpi.comm);
             if (checkConfig)
             {
                 if (mpi.rank == 0)

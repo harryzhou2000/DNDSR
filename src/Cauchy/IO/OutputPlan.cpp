@@ -127,18 +127,24 @@ namespace DNDS::Cauchy
         auto state = OutputControllerState::FromJson(value);
         if (state.prefix != _settings.prefix)
             return InitialState(time);
-        DNDS_check_throw_info(state.checkpointInterval == _settings.checkpointInterval &&
-                                  state.visualizationInterval == _visualizationInterval &&
-                                  state.checkpointTimeInterval == _settings.checkpointTimeInterval &&
-                                  state.visualizationTimeInterval == _visualizationTimeInterval &&
-                                  state.history.size() == size_t(_domains),
-                              "checkpoint output cadence differs while continuing the same output prefix");
+        DNDS_check_throw_info(state.history.size() == size_t(_domains),
+                              "checkpoint output domain count differs");
         DNDS_check_throw_info(state.nextCheckpointTime == NextTimeOrdinal(time, state.checkpointTimeInterval) &&
                                   state.nextVisualizationTime == NextTimeOrdinal(time, state.visualizationTimeInterval),
                               "checkpoint output-time cursor differs from its accepted clock");
         for (const auto cursor : state.history)
             DNDS_check_throw_info(cursor.block >= 0 && cursor.line >= 0 && cursor.line < _settings.historySegmentRows,
                                   "checkpoint CSV continuation cursor is invalid");
+        // Configuration selection precedes setup. Keep the existing CSV cursor,
+        // but schedule future dumps using the selected cadence; old scheduling
+        // metadata must not override fromConfig after restart validation.
+        const auto selected = InitialState(time);
+        state.checkpointInterval = selected.checkpointInterval;
+        state.visualizationInterval = selected.visualizationInterval;
+        state.checkpointTimeInterval = selected.checkpointTimeInterval;
+        state.visualizationTimeInterval = selected.visualizationTimeInterval;
+        state.nextCheckpointTime = selected.nextCheckpointTime;
+        state.nextVisualizationTime = selected.nextVisualizationTime;
         return state;
     }
     std::string OutputPlan::ResolvedPath() const { return _settings.prefix + "-resolved.json"; }

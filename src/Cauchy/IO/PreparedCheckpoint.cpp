@@ -1,4 +1,5 @@
 #include "Cauchy/IO/OutputMeasurement.hpp"
+#include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/IO/PreparedCheckpoint.hpp"
 #include "Geom/IO/NativeMeshArchive.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
@@ -69,6 +70,8 @@ namespace DNDS::Cauchy
         const MPIInfo mpi(data.communication->Communicator());
         const OutputMeasurement file("checkpoint_file");
         auto serializer = std::make_shared<Serializer::SerializerH5>(mpi);
+        const auto output = resolved.contains("output") ? resolved.at("output").get<OutputSettings>() : OutputSettings{};
+        serializer->SetChunkAndDeflate(output.checkpointHdfChunkSize, output.checkpointHdfDeflateLevel);
         serializer->OpenFile(path, false);
         serializer->WriteInt("cauchy_format", 6);
         if (data.internal)

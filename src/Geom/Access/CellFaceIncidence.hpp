@@ -5,6 +5,7 @@
 #include "DNDS/Runtime/Storage/Version.hpp"
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace DNDS::Geom
 {
@@ -37,8 +38,11 @@ namespace DNDS::Geom
     };
 
     /** @brief Minimal immutable placement of existing canonical mesh arrays.
-     * @details Owns only CellFaces, FaceCells, face ElemInfo and, for periodic
-     * meshes, CellFaces image bits. Host capture shares native storage; explicit
+     * @details Shares CellFaces, FaceCells, ordered CellFaceCells (when
+     * published), face ElemInfo and, for periodic meshes, CellFaces image bits.
+     * Cached neighbors avoid a second face-parent lookup without changing
+     * numbering or adding a communication pass. Uncached views use FaceCells.
+     * Host capture shares native storage; explicit
      * placement preserves its owned/ghost layouts and numbering. No coordinates,
      * node cones, primary metadata or inverse adjacency are copied to a device.
      * Copies share the same publication; rebuilding topology/order requires a
@@ -55,6 +59,9 @@ namespace DNDS::Geom
         CellFaceIncidenceRead AcquireRead() const;
         CellFaceIncidenceRead AcquireRead(Runtime::ExecutionContext context) const;
         Runtime::Device GetDevice() const;
+        /// Flat owned incidence values alias the cached neighbor allocation.
+        /// No copy is made. Absent/non-packed layouts return no flat view.
+        std::optional<Runtime::Array<index>> SharedOwnedNeighbors() const;
         /// Allocation identities include shared row metadata. Deduplicate IDs
         /// when combining this view's attribution with another mesh owner.
         void VisitAllocations(const std::function<void(uint64_t, size_t, Runtime::Device)> &visitor) const;

@@ -406,6 +406,11 @@ namespace DNDS::CFV
     const R::Array<real> &FiniteVolumePlan::RadialMoments() const { return _data->radialMoment; }
     const R::Array<index> &FiniteVolumePlan::FaceOffsets() const { return _data->faceOffsets; }
     const R::Array<uint8_t> &FiniteVolumePlan::FacePeriodicCodes() const { return _data->facePeriodicCodes; }
+    std::optional<R::Array<index>> FiniteVolumePlan::SharedFaceNeighbors() const
+    {
+        Validate();
+        return _data->topology->SharedOwnedNeighbors();
+    }
     const R::Array<FacePeriodicParameters> &FiniteVolumePlan::PeriodicParameters() const { return _data->periodicParameters; }
     FiniteVolumeTopologyRead::FiniteVolumeTopologyRead(std::shared_ptr<const Detail::FiniteVolumeData> data)
         : _data(std::move(data)), _source(std::make_shared<CellFaceIncidenceRead>(_data->topology->AcquireRead()))

@@ -156,6 +156,12 @@ TEST_CASE("Queued FV gradients and linear-mode projection share CPU and CUDA inc
         const auto context = R::ExecutionContext::CUDA(0);
         auto deviceMetrics = metrics.Placed(device, context);
         auto resident = gradientPlan.Placed(deviceMetrics, context);
+        const auto sharedNeighbors = deviceMetrics.SharedFaceNeighbors();
+        REQUIRE(sharedNeighbors);
+        const auto sharedRead = sharedNeighbors->Read(context);
+        const auto residentReconstruction = reconstruction.Place(device, context, {}, &deviceMetrics);
+        CHECK(residentReconstruction.AcquireResidentRead().DeviceView().neighbors.data == sharedRead.View().data);
+        CHECK(deviceMetrics.AcquireTopologyRead().View().cellFaceNeighbors.owned.data == sharedRead.View().data);
         auto deviceMean = deviceMetrics.BuildField(components), result = deviceMetrics.BuildField(width), recovered = deviceMetrics.BuildField(width);
         auto coefficients = deviceMetrics.BuildField(components * reconstruction.NRecDOF());
         deviceMean.Owned().CopyFrom(mean.Owned(), context).Wait();

@@ -272,7 +272,7 @@ namespace DNDS::CFV
                                   "device reconstruction index payload is invalid");
     }
     VariationalReconstructionPlan VariationalReconstructionPlan::Place(R::Device device, R::ExecutionContext context,
-                                                                       ReconstructionResidencyOptions options) const
+                                                                       ReconstructionResidencyOptions options, const FiniteVolumePlan *sharedMetrics) const
     {
         DNDS_check_throw_info(_data, "placing a reconstruction plan requires retained host payloads");
         if (device == R::Device::Host())
@@ -320,7 +320,24 @@ namespace DNDS::CFV
                               "independent raw matrix storage requires resident relaxation sweeps");
 #define DNDS_REC_ADD(member) view.member = result->Add(#member, host.member, context)
         DNDS_REC_ADD(offsets);
-        DNDS_REC_ADD(neighbors);
+        std::optional<R::Array<index>> sharedNeighbors;
+        if (sharedMetrics)
+        {
+            sharedMetrics->Validate();
+            DNDS_check_throw_info(sharedMetrics->Device() == device && sharedMetrics->Space().Same(Metrics().Space()),
+                                  "shared VR neighbors have a different device or mesh numbering");
+            sharedNeighbors = sharedMetrics->SharedFaceNeighbors();
+        }
+        if (sharedNeighbors)
+        {
+            DNDS_check_throw_info(sharedNeighbors->RowCount() == host.neighbors.RowCount(), "shared VR neighbor count differs");
+            result->indexArrays.push_back(*sharedNeighbors);
+            result->indexReads.push_back(result->indexArrays.back().Read({device, nullptr}));
+            view.neighbors = result->indexReads.back().View();
+            result->buffers.push_back({"neighbors", sharedNeighbors->Storage().Bytes(), device});
+        }
+        else
+            DNDS_REC_ADD(neighbors);
         DNDS_REC_ADD(faces);
         DNDS_REC_ADD(boundaryOffsets);
         if (options.sweeps && view.quantized)

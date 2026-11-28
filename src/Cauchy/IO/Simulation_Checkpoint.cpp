@@ -1,6 +1,7 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
+#include "Cauchy/IO/OutputMeasurement.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
@@ -113,8 +114,41 @@ namespace DNDS::Cauchy
         MPI::LocalStage(control, [&]
                         { if (control.rank == 0) std::filesystem::rename(temporary, manifest); });
     }
+    SimulationConfig Simulation::ResolveRestartConfiguration(const SimulationConfig &config, const std::string &path, MPI_Comm comm)
+    {
+        const MPIInfo mpi(comm);
+        AgreePath(mpi, path);
+        std::string file = path, text;
+        for (int depth = 0; depth < 2; ++depth)
+        {
+            MPI::LocalStage(mpi, [&]
+                            { DNDS_check_throw_info(std::filesystem::is_regular_file(file), "checkpoint does not exist: " + file); });
+            Serializer::SerializerH5 serializer(mpi);
+            serializer.OpenFile(file, true);
+            const auto keys = serializer.ListCurrentPath();
+            if (keys.count("resolved_config"))
+            {
+                serializer.ReadString("resolved_config", text);
+                serializer.CloseFile();
+                break;
+            }
+            std::string children;
+            MPI::LocalStage(mpi, [&]
+                            { DNDS_check_throw_info(depth == 0 && keys.count("domains_json"), "checkpoint has no resolved configuration"); });
+            serializer.ReadString("domains_json", children);
+            serializer.CloseFile();
+            MPI::LocalStage(mpi, [&]
+                            { file = (std::filesystem::path(path).parent_path() / Json::parse(children).at(0).at("file").get<std::string>()).string(); });
+        }
+        std::optional<SimulationConfig> result;
+        MPI::LocalStage(mpi, [&]
+                        { result.emplace(config.WithCheckpointConfiguration(Json::parse(text), mpi.size)); });
+        AgreeJson(mpi, result->Root());
+        return std::move(*result);
+    }
     void Simulation::ReadCheckpoint(const std::string &path, CheckpointLoadMode mode)
     {
+        const OutputMeasurement reading("checkpoint_read");
         const MPIInfo control(_placement.Control());
         AgreePath(control, path);
         CheckpointMetadata::AgreeLoadMode(control, mode);

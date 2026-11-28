@@ -171,7 +171,10 @@ namespace DNDS::Cauchy
             auto mesh = ReadPartition(domain, mpi, context, timings, {});
             if (domain.settings.mesh.partitionWallDistance)
                 EnsureDomainWallDistance(mesh, domain.settings, {});
-            Geom::SerializeMesh(*mesh, bases[id]);
+            auto writer = Geom::DefaultPartitionedMeshWriter();
+            writer.hdfChunkSize = domain.settings.mesh.hdfChunkSize;
+            writer.hdfDeflateLevel = domain.settings.mesh.hdfDeflateLevel;
+            Geom::SerializeMesh(*mesh, bases[id], writer);
             if (mpi.rank == 0)
                 log() << "Partitioned mesh " << domain.placement.name << ": " << bases[id] << archiveSuffix << std::endl;
         }

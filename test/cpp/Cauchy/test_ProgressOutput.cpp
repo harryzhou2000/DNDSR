@@ -280,6 +280,14 @@ TEST_CASE("Resolved output plan centralizes names cadence inheritance and exact 
     CHECK(restored.nextVisualizationTime == 3);
     CHECK(restored.history[1].block == 4);
     CHECK(restored.history[1].line == 5);
+    auto rescheduled = settings;
+    rescheduled.checkpointInterval = 11;
+    rescheduled.checkpointTimeInterval = .1;
+    const auto rescheduledState = C::OutputPlan(rescheduled, 2).RestoreState(state.ToJson(), .5);
+    CHECK(rescheduledState.checkpointInterval == 11);
+    CHECK(rescheduledState.nextCheckpointTime == 6);
+    CHECK(rescheduledState.history[1].block == 4);
+    CHECK(rescheduledState.history[1].line == 5);
     auto changed = settings;
     changed.prefix += "-new";
     const C::OutputPlan changedPlan(changed, 2);

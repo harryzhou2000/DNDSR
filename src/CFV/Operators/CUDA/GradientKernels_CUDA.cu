@@ -8,12 +8,58 @@
 namespace DNDS::CFV::Detail
 {
     namespace R = Runtime;
+    // Residency and logical sizes are checked at launch. This local projection
+    // is used only when physical AoS pitch also equals the known row width.
+    template <int Width, class T, bool Checked, class Policy>
+    DNDS_DEVICE_CALLABLE auto TightRows(R::ArrayView<T, Checked, Policy> source)
+    {
+        return R::ArrayView<T, Checked, R::FixedRows<Width, Width>>{
+            source.data, source.offsets, source.rows, source.width, source.stride,
+            source.sizes, source.kind, source.device};
+    }
+    template <int Width>
+    DNDS_DEVICE_CALLABLE auto TightPair(GradientField source)
+    {
+        return R::PairReadView<real, R::AccessBoundsChecks, R::FixedRows<Width, Width>>{
+            TightRows<Width>(source.owned), TightRows<Width>(source.ghost)};
+    }
+    template <int Width>
+    struct TightLimiterValues : GradientLimiterValues
+    {
+        decltype(TightPair<Width>(GradientField{})) input;
+    };
+    template <int Components, int Dimension>
+    DNDS_DEVICE_CALLABLE void LimitKnownRow(GradientLimiterView plan, DevicePeriodicBlocks vectors,
+                                            GradientLimiterValues values, GradientOutput output,
+                                            index cell, SpanView<real> scratch)
+    {
+        constexpr int width = Components * Dimension;
+        if (output.stride == width && values.input.owned.stride == width &&
+            (!values.input.ghost.rows || values.input.ghost.stride == width))
+        {
+            const TightLimiterValues<width> fixed{values, TightPair<width>(values.input)};
+            Math::LimitGradientCell<Components, Dimension>(plan, vectors, fixed, TightRows<width>(output), cell, scratch);
+        }
+        else
+            Math::LimitGradientCell<Components, Dimension>(plan, vectors, values, output, cell, scratch);
+    }
     template <int Components>
     __global__ void EvaluateRows(GradientKernelView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
                                  GradientField mean, GradientInput boundary, GradientOutput output)
     {
         for (index iWork = index(blockIdx.x) * blockDim.x + threadIdx.x; iWork < selection.RowCount(); iWork += index(gridDim.x) * blockDim.x)
-            Math::EvaluateGradientCell(plan, vectors, mean, boundary, output, selection.RowAt(iWork), Components);
+        {
+            const bool tight = mean.owned.stride == Components && (!mean.ghost.rows || mean.ghost.stride == Components) &&
+                               (!boundary.rows || boundary.stride == Components);
+            if (tight && plan.dimension == 3 && output.stride == Components * 3)
+                Math::EvaluateGradientCell(plan, vectors, TightPair<Components>(mean), TightRows<Components>(boundary),
+                                           TightRows<Components * 3>(output), selection.RowAt(iWork), Components);
+            else if (tight && plan.dimension == 2 && output.stride == Components * 2)
+                Math::EvaluateGradientCell(plan, vectors, TightPair<Components>(mean), TightRows<Components>(boundary),
+                                           TightRows<Components * 2>(output), selection.RowAt(iWork), Components);
+            else
+                Math::EvaluateGradientCell(plan, vectors, mean, boundary, output, selection.RowAt(iWork), Components);
+        }
     }
     __global__ void EvaluateRowsDynamic(GradientKernelView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
                                         GradientField mean, GradientInput boundary, GradientOutput output, index components)
@@ -92,9 +138,9 @@ namespace DNDS::CFV::Detail
         real scratch[6 * Components * 3];
         for (index iWork = index(blockIdx.x) * blockDim.x + threadIdx.x; iWork < selection.RowCount(); iWork += index(gridDim.x) * blockDim.x)
             if (plan.dimension == 3)
-                Math::LimitGradientCell<Components, 3>(plan, vectors, values, output, selection.RowAt(iWork), {scratch, 6 * Components * 3});
+                LimitKnownRow<Components, 3>(plan, vectors, values, output, selection.RowAt(iWork), {scratch, 6 * Components * 3});
             else
-                Math::LimitGradientCell<Components, 2>(plan, vectors, values, output, selection.RowAt(iWork), {scratch, 6 * Components * 3});
+                LimitKnownRow<Components, 2>(plan, vectors, values, output, selection.RowAt(iWork), {scratch, 6 * Components * 3});
     }
     __global__ void LimitRowsDynamic(GradientLimiterView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
                                      GradientLimiterValues values, GradientOutput output, R::ArrayView<int> status,

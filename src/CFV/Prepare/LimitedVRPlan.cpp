@@ -21,12 +21,19 @@ namespace DNDS::CFV
             [&](index iCell, index start)
             { o(iCell, 0) = start; });
         o(result._metrics.NumCell(), 0) = count;
-        result._neighbors = Runtime::Array<index>(Runtime::RowLayout::Dense(count, 1));
+        const auto sharedNeighbors = result._metrics.SharedFaceNeighbors();
+        result._neighbors = sharedNeighbors ? *sharedNeighbors : Runtime::Array<index>(Runtime::RowLayout::Dense(count, 1));
+        DNDS_check_throw_info(result._neighbors.RowCount() == count, "FV/LVR neighbor incidence count differs");
         result._boundary = Runtime::Array<index>(Runtime::RowLayout::Dense(result._metrics.NumCell(), 1));
-        result._neighbors.SetName("CFV/limitedVR/neighbors", DNDS_ALLOCATION_SITE());
+        if (!sharedNeighbors)
+            result._neighbors.SetName("CFV/limitedVR/neighbors", DNDS_ALLOCATION_SITE());
         result._boundary.SetName("CFV/limitedVR/boundaryMask", DNDS_ALLOCATION_SITE());
-        auto neighbors = result._neighbors.Write(), boundary = result._boundary.Write();
-        const auto n = neighbors.View<Runtime::FixedRows<1>>(), b = boundary.View<Runtime::FixedRows<1>>();
+        std::optional<Runtime::Array<index>::WriteLease> neighbors;
+        if (!sharedNeighbors)
+            neighbors.emplace(result._neighbors.Write());
+        auto boundary = result._boundary.Write();
+        const auto output = neighbors ? neighbors->View<Runtime::FixedRows<1>>() : Runtime::ArrayView<index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>{};
+        const auto b = boundary.View<Runtime::FixedRows<1>>();
         std::vector<uint8_t> valid(size_t(result._metrics.NumCell()), 1);
         OMP::ForRows(0, result._metrics.NumCell(), [&](index iCell)
                      {
@@ -36,11 +43,15 @@ namespace DNDS::CFV
             {
                 const auto other = mesh.CellFaceOther(iCell, mesh.CellFaces(iCell)[slot], rowsize(slot));
                 valid[iCell] &= other == UnInitIndex || (other >= 0 && other < result._metrics.NumCellProc());
-                n(position++, 0) = other;
+                if (neighbors) output(position, 0) = other;
+                ++position;
                 b(iCell, 0) |= other == UnInitIndex;
             } });
         OMP::ForSetupRows(0, result._metrics.NumCell(), [&](index iCell)
                           { DNDS_check_throw_info(valid[iCell], "LVR requires complete face-neighbor ghosts"); });
+        neighbors.reset();
+        const auto neighborRead = result._neighbors.Read();
+        const auto n = neighborRead.View<Runtime::FixedRows<1>>();
         const auto &core = result._partition.Core();
         OMP::ForSetupRows(0, index(core.size()), [&](index iRow)
                           {

@@ -228,7 +228,7 @@ namespace DNDS::CFV
             .def("GetInverseDiagnostics", &VariationalReconstructionPlan::GetInverseDiagnostics)
             .def("GetCellInverseDiagnostics", &VariationalReconstructionPlan::GetCellInverseDiagnostics)
             .def("Validate", &VariationalReconstructionPlan::Validate)
-            .def("Place", &VariationalReconstructionPlan::Place, py::arg("device"), py::arg("context"), py::arg("options") = ReconstructionResidencyOptions{}, "Return the same logical CFV plan placed on the requested backend. CUDA setup is explicit and synchronous.")
+            .def("Place", &VariationalReconstructionPlan::Place, py::arg("device"), py::arg("context"), py::arg("options") = ReconstructionResidencyOptions{}, py::arg("sharedMetrics") = nullptr, "Return the same logical CFV plan placed on the requested backend. Optional resident metrics share neighbor storage; CUDA setup is explicit and synchronous.")
             .def("Device", &VariationalReconstructionPlan::Device)
             .def("RetainsHostPayloads", &VariationalReconstructionPlan::RetainsHostPayloads)
             .def("SupportsKernel", &VariationalReconstructionPlan::SupportsKernel)

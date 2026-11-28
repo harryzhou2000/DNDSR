@@ -42,6 +42,10 @@ namespace DNDS::Cauchy
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
         using MeshFactory = std::function<ssp<Geom::UnstructuredMesh>(index, const DomainConfig &, const MPIInfo &)>;
         Simulation(SimulationConfig config, MPI_Comm comm, const MeshFactory &factory = {});
+        /// Read only checkpoint metadata and select controls before setup.
+        /// Collective on comm; supports direct archives and simulation manifests.
+        static SimulationConfig ResolveRestartConfiguration(const SimulationConfig &config,
+                                                            const std::string &path, MPI_Comm comm);
         ~Simulation();
         const SimulationConfig &Config() const { return _config; }
         const DomainPlacement &Placement() const { return _placement; }

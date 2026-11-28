@@ -53,6 +53,18 @@ static std::vector<double> ReadCurrentOutputDataset(hid_t file, const char *name
     auto space = H5Dget_space(dataset);
     auto size = H5Sget_simple_extent_npoints(space);
     DNDS_check_throw_info(size >= 0, "current output dataset shape invalid");
+    const auto creation = H5Dget_create_plist(dataset);
+    if (H5Pget_layout(creation) == H5D_CHUNKED)
+    {
+        std::array<hsize_t, 2> extent{}, chunks{};
+        const int dimensions = H5Sget_simple_extent_ndims(space);
+        REQUIRE(dimensions >= 1);
+        REQUIRE(dimensions <= 2);
+        REQUIRE(H5Sget_simple_extent_dims(space, extent.data(), nullptr) == dimensions);
+        REQUIRE(H5Pget_chunk(creation, dimensions, chunks.data()) == dimensions);
+        CHECK(chunks[0] <= std::max<hsize_t>(1, extent[0]));
+    }
+    H5Pclose(creation);
     std::vector<double> result(static_cast<size_t>(size));
     double dummy = 0;
     auto error = H5Dread(dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT,
@@ -109,6 +121,16 @@ TEST_CASE("Current periodic VTKHDF maps point callbacks from detached numbering 
                     .string();
     MPI_Comm outputComm = MPI_COMM_NULL;
     MPI_Comm_dup(mpi.comm, &outputComm);
+    SUBCASE("contiguous uncompressed by default")
+    {
+        CHECK(mesh->hdf5OutSetting.chunkSize == 0);
+        CHECK(mesh->hdf5OutSetting.deflateLevel == 0);
+    }
+    SUBCASE("64k compressed")
+    {
+        mesh->hdf5OutSetting.chunkSize = 65536;
+        mesh->hdf5OutSetting.deflateLevel = 4;
+    }
     mesh->PrintParallelVTKHDFDataArray(base, "", 0, 0, 1, 1, {}, {}, {}, {}, [](int)
                                        { return "entity_global"; }, [&](int, DNDS::index row)
                                        { return ids.at(size_t(row)); }, [](int)
@@ -122,6 +144,13 @@ TEST_CASE("Current periodic VTKHDF maps point callbacks from detached numbering 
     {
         auto file = H5Fopen((base + ".vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
         REQUIRE(file >= 0);
+        const auto sample = H5Dopen2(file, "/VTKHDF/PointData/entity_global", H5P_DEFAULT);
+        REQUIRE(sample >= 0);
+        const auto properties = H5Dget_create_plist(sample);
+        CHECK(H5Pget_layout(properties) == (mesh->hdf5OutSetting.chunkSize ? H5D_CHUNKED : H5D_CONTIGUOUS));
+        CHECK(H5Pget_nfilters(properties) == (mesh->hdf5OutSetting.deflateLevel ? 1 : 0));
+        H5Pclose(properties);
+        H5Dclose(sample);
         auto points = ReadCurrentOutputDataset(file, "/VTKHDF/Points");
         auto outputIds = ReadCurrentOutputDataset(file, "/VTKHDF/PointData/entity_global");
         auto outputCoordinates = ReadCurrentOutputDataset(file, "/VTKHDF/PointData/source_coord");

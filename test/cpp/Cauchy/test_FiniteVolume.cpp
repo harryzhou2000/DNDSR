@@ -225,6 +225,16 @@ TEST_CASE("Partition-only H5 preserves nodal wall distances in the input frame")
     settings.mesh.bisect = 1;
     settings.mesh.partitionWallDistance = true;
     settings.mesh.partitionOutput = archive;
+    SUBCASE("compressed mesh archive")
+    {
+        settings.mesh.hdfChunkSize = 65536;
+        settings.mesh.hdfDeflateLevel = 4;
+    }
+    SUBCASE("contiguous mesh archive")
+    {
+        settings.mesh.hdfChunkSize = 0;
+        settings.mesh.hdfDeflateLevel = 0;
+    }
     settings.boundaries["7"].kind = "noSlipWall";
     settings.equation.transport = "NewtonianFourier";
     settings.equation.viscosity = .001;
@@ -248,12 +258,20 @@ TEST_CASE("Partition-only H5 preserves nodal wall distances in the input frame")
             {
                 const auto properties = H5Dget_create_plist(nodes);
                 hsize_t chunk = 0;
-                CHECK(H5Pget_chunk(properties, 1, &chunk) == 1);
-                CHECK(chunk == 65536);
                 unsigned int flags = 0, level = 0;
                 size_t count = 1;
-                CHECK(H5Pget_filter_by_id2(properties, H5Z_FILTER_DEFLATE, &flags, &count, &level, 0, nullptr, nullptr) >= 0);
-                CHECK(level == 5);
+                if (settings.mesh.hdfDeflateLevel > 0)
+                {
+                    CHECK(H5Pget_chunk(properties, 1, &chunk) == 1);
+                    CHECK(chunk == hsize_t(settings.mesh.hdfChunkSize));
+                    CHECK(H5Pget_filter_by_id2(properties, H5Z_FILTER_DEFLATE, &flags, &count, &level, 0, nullptr, nullptr) >= 0);
+                    CHECK(level == unsigned(settings.mesh.hdfDeflateLevel));
+                }
+                else
+                {
+                    CHECK(H5Pget_nfilters(properties) == 0);
+                    CHECK(H5Pget_layout(properties) == H5D_CONTIGUOUS);
+                }
                 H5Pclose(properties);
                 H5Dclose(nodes);
             }

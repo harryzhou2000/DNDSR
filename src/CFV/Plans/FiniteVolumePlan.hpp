@@ -270,6 +270,9 @@ namespace DNDS::CFV
         const Runtime::Array<real> &RadialMoments() const;
         const Runtime::Array<index> &FaceOffsets() const;
         const Runtime::Array<uint8_t> &FacePeriodicCodes() const;
+        /// Immutable flat owned cell-face neighbors, when the topology cache is
+        /// packed. Shares the same allocation used by gradient/PP topology views.
+        std::optional<Runtime::Array<index>> SharedFaceNeighbors() const;
         const Runtime::Array<FacePeriodicParameters> &PeriodicParameters() const;
         /// Explicit setup copy of immutable metrics, independent of VR buffers.
         /// Row-space/halo/mesh identities are shared, but payload arrays belong
@@ -654,8 +657,10 @@ namespace DNDS::CFV
         /// the returned frozen placement can allocate device boundary/workspace
         /// operands directly, but rejects host-only geometry setup queries.
         /// No device-specific plan or workspace type is exposed to callers.
+        /// Optional sharedMetrics reuses its immutable neighbor allocation;
+        /// the placement retains an owning handle, never the argument pointer.
         VariationalReconstructionPlan Place(Runtime::Device, Runtime::ExecutionContext,
-                                            ReconstructionResidencyOptions = {}) const;
+                                            ReconstructionResidencyOptions = {}, const FiniteVolumePlan *sharedMetrics = nullptr) const;
         Runtime::Device Device() const;
         bool RetainsHostPayloads() const { return bool(_data); }
         /// Immutable shared face sampling allocation on this plan's backend.

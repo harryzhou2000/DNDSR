@@ -14,9 +14,9 @@ namespace DNDS::CFV::Math
      * validated CUDA wrappers supply them, while CPU callers use runtime bounds.
      * @pre scratch has at least six times the gradient row width elements.
      */
-    template <int StaticComponents = 0, int StaticDimension = 0, class Vectors>
+    template <int StaticComponents = 0, int StaticDimension = 0, class Vectors, class Values, class Output>
     DNDS_DEVICE_CALLABLE void LimitGradientCell(const Detail::GradientLimiterView &plan, Vectors vectors,
-                                                const Detail::GradientLimiterValues &values, Detail::GradientOutput output,
+                                                const Values &values, Output output,
                                                 index iCell, SpanView<real> scratch) noexcept
     {
         const auto center = values.input[iCell];
@@ -49,7 +49,7 @@ namespace DNDS::CFV::Math
             if (neighbor == UnInitIndex)
                 continue;
             const bool rotated = plan.periodic.Rotates(iFace);
-            const int side = plan.topology.CellIsFaceBack(iCell, iFace, slot) ? 0 : 1;
+            const int side = rotated && !plan.topology.CellIsFaceBack(iCell, iFace, slot) ? 1 : 0;
             const auto rotation = rotated ? plan.periodic.OtherRotation(iFace, side) : Geom::tGPoint::Identity().eval();
             if (!rotated)
                 for (index j = 0; j < width; ++j)

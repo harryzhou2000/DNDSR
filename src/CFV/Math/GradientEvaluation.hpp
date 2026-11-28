@@ -23,8 +23,8 @@ namespace DNDS::CFV::Math
             // Pure extrapolation has no prescribed sample or weight in the fit.
             if (other == UnInitIndex && boundaryRow == UnInitIndex)
                 continue;
-            const int side = plan.topology.CellIsFaceBack(iCell, face, slot) ? 0 : 1;
             const bool rotated = other != UnInitIndex && plan.periodic.Rotates(face);
+            const int side = rotated && !plan.topology.CellIsFaceBack(iCell, face, slot) ? 1 : 0;
             const auto rotation = rotated ? plan.periodic.OtherRotation(face, side) : Geom::tGPoint::Identity().eval();
             for (index component = 0; component < components; ++component)
             {

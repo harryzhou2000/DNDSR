@@ -21,6 +21,34 @@ namespace DNDS::Cauchy::CheckpointMetadata
             NormalizeRANS(value["rans"]);
         return value;
     }
+    nlohmann::json EquationStateIdentity(Json value)
+    {
+        if (!value.is_object())
+            return value;
+        // RANS parameter changes do not change the transported component's
+        // meaning; block names/units and energy/species references still do.
+        for (const auto *key : {"rans", "gamma", "gas_constant", "acm"})
+            value.erase(key);
+        return value;
+    }
+    bool ConfigurationSelected(const Json &saved, const Json &current, bool exactInternal)
+    {
+        if (!saved.is_object() || !current.is_object())
+            return false;
+        if (!saved.contains("domains") || !current.contains("domains"))
+            return CompatibleConfig(saved) == CompatibleConfig(current);
+        const auto selected = SelectRestartConfiguration(current, saved);
+        const auto previous = NormalizeRestartConfiguration(saved);
+        for (size_t d = 0; d < selected.at("domains").size(); ++d)
+            DNDS_check_throw_info(selected["domains"][d]["settings"]["equation"]["referenceScales"] ==
+                                      previous["domains"][d]["settings"]["equation"]["referenceScales"],
+                                  "checkpoint state reference units differ; an explicit field conversion is required");
+        DNDS_check_throw_info(nlohmann::json(selected) == nlohmann::json(NormalizeRestartConfiguration(current)),
+                              "checkpoint controls were not selected before setup; use Simulation::ResolveRestartConfiguration");
+        // An active stage carries operator-dependent buffers. Choosing new
+        // controls cannot make those buffers compatible; meansOnly discards them.
+        return !exactInternal || CompatibleConfig(saved) == CompatibleConfig(current);
+    }
     static index CanonicalPeriodicZone(index zone)
     {
         if (zone == Geom::BC_ID_PERIODIC_1_DONOR)
@@ -83,12 +111,14 @@ namespace DNDS::Cauchy::CheckpointMetadata
         // Display/config JSON preserves insertion order. Semantic restart
         // equality must not: filling old defaults appends keys at another
         // position. Return ordinary object JSON for order-independent keys.
-        // Time/output/placement/execution choices and polynomial setup do
-        // not change stored means. Keep other physical/numerical choices
-        // explicit: e.g. an old manual Roe stencil must not silently become
-        // automatic. Raw non-root caller metadata is still compared exactly.
+        // This legacy operator signature is still used for exact internal
+        // state, in addition to the stage/reconstruction signatures. New
+        // accepted-state imports select controls through restart policies.
+        // Raw non-root caller metadata is still compared exactly.
         if (!config.is_object() || !config.contains("domains") || !config["domains"].is_array())
             return config;
+        config = NormalizeRestartConfiguration(std::move(config));
+        config.erase("restart");
         config.erase("time");
         config.erase("output");
         for (auto &domain : config["domains"])
@@ -124,6 +154,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
             if (settings.contains("boundaries") && settings["boundaries"].is_object())
                 for (auto &condition : settings["boundaries"])
                 {
+                    condition.erase("integrateFlux"); // Diagnostics, not the physical boundary state.
                     if (condition.value("wallVelocityFrame", std::string("mesh")) == "mesh")
                         condition.erase("wallVelocityFrame");
                     // Old flow5 archives predate species boundary input.
@@ -136,7 +167,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
             {
                 // Archive paths, ownership and optional persisted wall vectors
                 // describe mesh I/O. The mesh envelope checks physical identity.
-                for (const char *key : {"file", "partition", "partitionOutput", "partitionWallDistance", "repartition"})
+                for (const char *key : {"file", "partition", "partitionOutput", "partitionWallDistance", "repartition", "hdfChunkSize", "hdfDeflateLevel"})
                     settings["mesh"].erase(key);
             }
             if (mode == CheckpointLoadMode::MeansOnly)

@@ -129,7 +129,7 @@ namespace DNDS::Cauchy
         const auto domains = input.value("domains", Json::array({Json{{"name", "fluid"}, {"ranks", allRanks}}}));
         DNDS_check_throw_info(domains.is_array() && !domains.empty(), "Cauchy needs at least one domain");
         auto data = std::make_shared<Data>();
-        data->root = Json{{"schemaVersion", 1}, {"domains", Json::array()}, {"time", TimeSettings{}}, {"output", OutputSettings{}}};
+        data->root = Json{{"schemaVersion", 1}, {"domains", Json::array()}, {"time", TimeSettings{}}, {"output", OutputSettings{}}, {"restart", RestartSettings{}}};
         Origin(data->root, "", "schema default", data->provenance);
         data->provenance.erase("/domains");
         for (index i = 0; i < index(domains.size()); ++i)
@@ -176,7 +176,7 @@ namespace DNDS::Cauchy
             Origin(resolved["ranks"], path + "/ranks", "domain descriptor", data->provenance);
             data->root["domains"].push_back(std::move(resolved));
         }
-        for (const auto *section : {"time", "output"})
+        for (const auto *section : {"time", "output", "restart"})
             if (input.contains(section))
                 Merge(data->root[section], input[section], std::string("/") + section, "solver override", data->provenance);
         if (input.contains("interfaces"))
@@ -281,7 +281,14 @@ namespace DNDS::Cauchy
             data->domains.push_back(std::move(domain));
         }
         Config::ValidatePartialJsonSchema(data->root["time"], TimeSettings::schema(), "/time");
+        Config::ValidatePartialJsonSchema(data->root["restart"], RestartSettings::schema(), "/restart");
         Config::ValidatePartialJsonSchema(data->root["output"], OutputSettings::schema(), "/output");
+        if (data->root["output"].at("hdfDeflateLevel").get<int>() > 0 &&
+            data->provenance.at("/output/hdfChunkSize") == "schema default")
+        {
+            data->root["output"]["hdfChunkSize"] = OutputSettings::compressedVisualizationChunkRows;
+            data->provenance["/output/hdfChunkSize"] = "VTKHDF compression requested";
+        }
         data->time = data->root["time"].get<TimeSettings>();
         data->output = data->root["output"].get<OutputSettings>();
         for (auto &domain : data->domains)
@@ -289,6 +296,7 @@ namespace DNDS::Cauchy
             domain.settings.checkpointFullMesh = data->output.checkpointFullMesh;
             domain.settings.restartCheckCoordinates = data->output.restartCheckCoordinates;
             domain.settings.visualizationSharedMesh = data->output.visualizationSharedMesh;
+            domain.settings.visualizationChunkSize = data->output.hdfChunkSize;
             domain.settings.boundaryFacialFluxes = data->output.boundaryFacialFluxes;
         }
         if (data->time.finalTime >= 0)
@@ -425,6 +433,10 @@ namespace DNDS::Cauchy
                                   data->output.control.portScanCount >= 1,
                               "invalid Cauchy output controls");
         DNDS_check_throw_info(data->output.hdfDeflateLevel >= 0 && data->output.hdfDeflateLevel <= 9, "Cauchy output hdfDeflateLevel must be in [0,9]");
+        DNDS_check_throw_info(data->output.hdfChunkSize >= 0 && (data->output.hdfDeflateLevel == 0 || data->output.hdfChunkSize > 0) && data->output.checkpointHdfChunkSize >= 0 &&
+                                  data->output.checkpointHdfDeflateLevel >= 0 && data->output.checkpointHdfDeflateLevel <= 9 &&
+                                  (data->output.checkpointHdfDeflateLevel == 0 || data->output.checkpointHdfChunkSize > 0),
+                              "invalid Cauchy HDF chunk/compression settings");
         const auto internalVisualization = data->output.implicit.visualizationInterval < 0
                                                ? data->output.implicit.checkpointInterval
                                                : data->output.implicit.visualizationInterval;

@@ -10,6 +10,7 @@
 #include "Physics/RANS/Model.hpp"
 #include "Physics/StateInput.hpp"
 #include "Physics/Chemistry/ReactorStepSettings.hpp"
+#include "Cauchy/Config/RestartSettings.hpp"
 #include <map>
 #include <optional>
 
@@ -157,6 +158,8 @@ namespace DNDS::Cauchy
         std::string file, partitionOutput;
         Geom::PartitionOptions partition;
         bool partitionWallDistance = false, repartition = false;
+        int hdfChunkSize = 65536;
+        int hdfDeflateLevel = 5;
         int dimension = 2;
         int elevation = 0, bisect = 0;
         real scale = 1, rotationZDegrees = 0;
@@ -168,6 +171,8 @@ namespace DNDS::Cauchy
             DNDS_FIELD(partition, "Cell graph partitioning options for CGNS import and distributed mesh repartition");
             DNDS_FIELD(partitionOutput, "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming");
             DNDS_FIELD(partitionWallDistance, "Include nodal distance vectors to no-slip walls in a partition-only archive");
+            DNDS_FIELD(hdfChunkSize, "Partition mesh archive chunk length in stored elements (Runtime payloads are bytes); zero selects contiguous storage and requires hdfDeflateLevel=0");
+            DNDS_FIELD(hdfDeflateLevel, "Partition mesh archive gzip level 0..9; zero disables compression, positive requires hdfChunkSize > 0");
             DNDS_FIELD(repartition, "Redistribute a distributed H5 mesh onto the current domain ranks; false restores its saved partitions");
             DNDS_FIELD(dimension, "Geometric dimension, independent of flow component count");
             DNDS_FIELD(elevation, "Native geometry order elevation: 0 keeps input order, 1 elevates to O2", DNDS::Config::range(0, 1));
@@ -722,6 +727,7 @@ namespace DNDS::Cauchy
         /// Resolved from global output controls by the Simulation frontend.
         bool boundaryFacialFluxes = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
+        index visualizationChunkSize = 0;
         /// Resolved by pMG. Direct gradients otherwise follow numerics.positivity.
         std::optional<bool> coarseGradientPositivity;
         bool GradientPositivity() const { return coarseGradientPositivity.value_or(numerics.positivity); }
@@ -899,6 +905,7 @@ namespace DNDS::Cauchy
     };
     struct OutputSettings
     {
+        static constexpr index compressedVisualizationChunkRows = 65536;
         std::string prefix = "cauchy";
         /// Deprecated compatibility alias. A nonnegative value is resolved to
         /// checkpointInterval before execution.
@@ -918,6 +925,9 @@ namespace DNDS::Cauchy
         std::string consoleColor = "auto", consoleBold = "auto";
         bool eventLog = true;
         int hdfDeflateLevel = 0;
+        index hdfChunkSize = 0;
+        int checkpointHdfDeflateLevel = 0;
+        index checkpointHdfChunkSize = 0;
         bool boundaryFacialFluxes = false;
         bool checkpointReconstruction = false;
         bool checkpointFullMesh = false;
@@ -949,7 +959,10 @@ namespace DNDS::Cauchy
             DNDS_FIELD(consoleBold, "Console emphasis policy, independent of color: auto, always or never");
             DNDS_FIELD(eventLog, "Write plain-text rotating events-rank<N>.log alongside ordinary CLI progress by default; no tee is needed. Uses diagnostics rotation limits");
             DNDS_FIELD(boundaryFacialFluxes, "Write observed face-averaged numerical flux and tangential force in boundary VTKHDF");
-            DNDS_FIELD(hdfDeflateLevel, "VTKHDF compression level 0..9; uncompressed is the initial portable baseline");
+            DNDS_FIELD(hdfDeflateLevel, "VTKHDF gzip level 0..9. A positive level with omitted hdfChunkSize selects 65536 rows per chunk");
+            DNDS_FIELD(hdfChunkSize, "VTKHDF chunk length in dataset rows, clamped to each dataset extent; zero selects contiguous storage and requires hdfDeflateLevel=0. Scalar doubles use eight bytes per row");
+            DNDS_FIELD(checkpointHdfDeflateLevel, "Checkpoint gzip compression level 0..9; zero disables compression. Positive levels require checkpointHdfChunkSize > 0");
+            DNDS_FIELD(checkpointHdfChunkSize, "Checkpoint chunk length in stored dataset elements; zero selects contiguous uncompressed storage. Runtime field payload elements are bytes, not doubles");
             DNDS_FIELD(checkpointFullMesh, "Embed a complete native mesh archive in each checkpoint for independent mesh recovery");
             DNDS_FIELD(finalSnapshot, "Write the final checkpoint and visualization; false keeps histories, diagnostics and scheduled snapshots");
             DNDS_FIELD(restartCheckCoordinates, "Validate mesh coordinates on restart; topology and persistent IDs are always checked");
@@ -1028,6 +1041,9 @@ namespace DNDS::Cauchy
         /// Production entry: coordinate local parsing/capability failures, then
         /// prove exact resolved-root/provenance agreement before mesh collectives.
         static SimulationConfig ResolveCollective(const Json &input, MPI_Comm simulation, const std::vector<ConfigOverride> &overrides = {});
+        /// Select checkpoint/new controls before constructing numerical state.
+        /// The saved object is a resolved Root(), not layered user input.
+        SimulationConfig WithCheckpointConfiguration(const Json &saved, int simulationSize) const;
         const Json &Root() const { return _data->root; }
         const std::map<std::string, std::string> &Provenance() const { return _data->provenance; }
         const std::vector<DomainConfig> &Domains() const { return _data->domains; }

@@ -11,6 +11,10 @@
 #include <filesystem>
 #include <base64_rfc4648.hpp>
 #include <zlib.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
 
 #include <nanoflann.hpp>
 #include "Geom/Spatial/PointCloud.hpp"
@@ -1351,12 +1355,25 @@ namespace DNDS::Geom
                          fmt::format("{},{},{}", nGlobal, nLocal, nOffset));
         int rank = dim2 >= 0 ? 2 : 1;
         std::array<hsize_t, 2> ranksFull{hsize_t(nGlobal), hsize_t(dim2)};
-        std::array<hsize_t, 2> ranksFullUnlim{H5S_UNLIMITED, hsize_t(dim2)};
+        const bool chunked = H5Pget_layout(dcpl_id) == H5D_CHUNKED;
+        std::array<hsize_t, 2> ranksFullUnlim{chunked ? H5S_UNLIMITED : hsize_t(nGlobal), hsize_t(dim2)};
         std::array<hsize_t, 2> offset{hsize_t(nOffset), 0};
         std::array<hsize_t, 2> siz{hsize_t(nLocal), hsize_t(dim2)};
         hid_t memSpace = H5Screate_simple(rank, siz.data(), nullptr);
         hid_t fileSpace = H5Screate_simple(rank, ranksFull.data(), ranksFullUnlim.data());
-        hid_t dset_id = H5Dcreate(loc, name, file_dataType, fileSpace, H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
+        const hid_t creation = H5Pcopy(dcpl_id);
+        DNDS_assert(creation >= 0);
+        std::array<hsize_t, 2> chunks{};
+        if (chunked)
+        {
+            const int chunkRank = H5Pget_chunk(creation, rank, chunks.data());
+            DNDS_check_throw_info(chunkRank == rank, "invalid VTKHDF chunk dimensions");
+            chunks[0] = std::min<hsize_t>(chunks[0], hsize_t(std::max<index>(1, nGlobal)));
+            herr |= H5Pset_chunk(creation, rank, chunks.data());
+        }
+        hid_t dset_id = H5Dcreate(loc, name, file_dataType, fileSpace, H5P_DEFAULT, creation, H5P_DEFAULT);
+        herr |= H5Pclose(creation);
+        DNDS_assert_info(herr >= 0, "VTKHDF dataset chunk configuration failed");
         DNDS_assert_info(H5I_INVALID_HID != dset_id, "dataset create failed");
         herr = H5Sclose(fileSpace);
         fileSpace = H5Dget_space(dset_id);
@@ -1399,6 +1416,22 @@ namespace DNDS::Geom
     {
         const Serializer::HDF5Access hdf5Access(Serializer::HDF5Mutex());
         const auto hdf5OutSetting = settings ? *settings : this->hdf5OutSetting;
+        const bool profileOutput = std::getenv("DNDS_VTKHDF_PROFILE") != nullptr;
+        auto profileClock = std::chrono::steady_clock::now();
+        auto profileCPU = std::clock();
+        const auto profileMark = [&](const char *phase, int field = -1)
+        {
+            if (!profileOutput)
+                return;
+            const auto now = std::chrono::steady_clock::now();
+            const auto cpu = std::clock();
+            std::fprintf(stderr, "VTKHDF_PROFILE rank=%d file=%s phase=%s field=%d seconds=%.9f cpu_seconds=%.9f\n",
+                         mpi.rank, fname.c_str(), phase, field,
+                         std::chrono::duration<double>(now - profileClock).count(),
+                         double(cpu - profileCPU) / CLOCKS_PER_SEC);
+            profileClock = now;
+            profileCPU = cpu;
+        };
         DNDS_check_throw_info(commDup != MPI_COMM_NULL, "VTKHDF output requires its output communicator");
         EntitySpace::CheckCommunicator(mpi.comm, commDup);
         auto outputMPI = mpi;
@@ -1406,7 +1439,7 @@ namespace DNDS::Geom
         FieldTransferDetail::LocalStage(outputMPI, [&]
                                         {
             DNDS_check_throw_info(HasNativeState(), "mesh output requires native authority");
-            DNDS_check_throw_info(hdf5OutSetting.chunkSize > 0 && hdf5OutSetting.chunkSize <= size_t(std::numeric_limits<index>::max()) &&
+            DNDS_check_throw_info((hdf5OutSetting.deflateLevel == 0 || hdf5OutSetting.chunkSize > 0) && hdf5OutSetting.chunkSize <= size_t(std::numeric_limits<index>::max()) &&
                                       hdf5OutSetting.deflateLevel >= 0 && hdf5OutSetting.deflateLevel <= 9,
                                   "invalid VTKHDF chunk/compression settings"); });
         const index chunkSize = index(hdf5OutSetting.chunkSize), deflateLevel = hdf5OutSetting.deflateLevel;
@@ -1418,6 +1451,7 @@ namespace DNDS::Geom
         CurrentOutputFieldCounts(*this, arraySiz, vecArraySiz, arraySizPoint, vecArraySizPoint, commDup);
         auto retained = CurrentOutputRead(*this, commDup);
         auto nativeOutput = NativeMeshOutput::Build(*CurrentNativeState(), outputMPI);
+        profileMark("prepare_mesh");
         auto nativeCoordinates = nativeOutput.coordinates.Read();
         fname += ".vtkhdf";
         std::filesystem::path outFile{fname};
@@ -1523,9 +1557,11 @@ namespace DNDS::Geom
             herr |= H5Pset_dxpl_mpio(plist_id, H5FD_MPIO_INDEPENDENT);
         std::array<hsize_t, 2> chunk_dims{hdf5OutSetting.chunkSize, 3};
         hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
-        herr |= H5Pset_chunk(dcpl_id, 1, chunk_dims.data());
+        if (hdf5OutSetting.chunkSize > 0)
+            herr |= H5Pset_chunk(dcpl_id, 1, chunk_dims.data());
         hid_t dcpl_id_3arr = H5Pcreate(H5P_DATASET_CREATE);
-        herr |= H5Pset_chunk(dcpl_id_3arr, 2, chunk_dims.data());
+        if (hdf5OutSetting.chunkSize > 0)
+            herr |= H5Pset_chunk(dcpl_id_3arr, 2, chunk_dims.data());
         DNDS_assert_info(herr >= 0, "h5 error");
 #ifdef H5_HAVE_FILTER_DEFLATE
         if (hdf5OutSetting.deflateLevel > 0)
@@ -1543,6 +1579,7 @@ namespace DNDS::Geom
         H5_WriteDataset(VTKHDF_group_id, "NumberOfConnectivityIds", 1, 0, scalarSize,
                         H5T_NATIVE_LLONG, H5T_NATIVE_LLONG, plist_id, dcpl_id,
                         &numberOfConnectivity);
+        profileMark("file_setup");
 
         const auto writePoints = [&](hid_t group)
         {
@@ -1574,6 +1611,7 @@ namespace DNDS::Geom
                                 chunkHash(2, vtkCellOffset, vtkCellType.data(), outputCellCount) ^
                                 chunkHash(3, vtkCell2nodeOffsets.front(), vtkCell2node.data(), vtkCell2node.size())};
             MPI_Allreduce(MPI_IN_PLACE, keys, 2, MPI_UINT64_T, MPI_BXOR, commDup);
+            profileMark("hash_mesh");
             const auto share = [&](const char *kind, uint64_t key, std::initializer_list<const char *> datasets, auto write)
             {
                 const auto name = fmt::format("dnds-vtk-{}-{:016x}.h5", kind, key);
@@ -1605,38 +1643,47 @@ namespace DNDS::Geom
                 }
             };
             share("points", keys[0], {"Points"}, writePoints);
+            profileMark("share_points");
             share("topology", keys[1], {"Offsets", "Types", "Connectivity"}, writeTopology);
+            profileMark("share_topology");
         }
         else
         {
             writePoints(VTKHDF_group_id);
             writeTopology(VTKHDF_group_id);
+            profileMark("write_mesh");
         }
         herr = H5Pclose(meshFileAccess), H5S_Close;
 
         {
-            std::vector<double> cellDataBuf(outputCellCount * 3);
+            std::vector<double> cellDataBuf(outputCellCount * (vecArraySiz ? 3 : arraySiz ? 1
+                                                                                          : 0));
             hid_t CellData_group_id = H5Gcreate(VTKHDF_group_id, "CellData", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
             DNDS_assert_info(H5I_INVALID_HID != CellData_group_id, "group create failed");
+            profileMark("cell_buffer");
 
             for (int iArr = 0; iArr < arraySiz; iArr++)
             {
                 for (index iC = 0; iC < outputCellCount; iC++)
                     cellDataBuf[iC] = data(iArr, iC);
+                profileMark("pack_cell_scalar", iArr);
 
                 auto arrName = names(iArr);
                 H5_WriteDataset(CellData_group_id, arrName.c_str(), numberOfCells, vtkCellOffset, outputCellCount,
                                 H5T_NATIVE_DOUBLE, H5T_NATIVE_DOUBLE, plist_id, dcpl_id, cellDataBuf.data(), -1);
+                profileMark("write_cell_scalar", iArr);
             }
             for (int iArr = 0; iArr < vecArraySiz; iArr++)
             {
                 for (index iC = 0; iC < outputCellCount; iC++)
                     for (int iRow = 0; iRow < 3; iRow++)
                         cellDataBuf[iC * 3 + iRow] = vectorData(iArr, iC, iRow);
+                profileMark("pack_cell_vector", iArr);
 
                 auto arrName = vectorNames(iArr);
                 H5_WriteDataset(CellData_group_id, arrName.c_str(), numberOfCells, vtkCellOffset, outputCellCount,
                                 H5T_NATIVE_DOUBLE, H5T_NATIVE_DOUBLE, plist_id, dcpl_id_3arr, cellDataBuf.data(), 3);
+                profileMark("write_cell_vector", iArr);
             }
 
             for (const auto &[name, values] : extra.cellIntegers)
@@ -1647,18 +1694,22 @@ namespace DNDS::Geom
         }
         {
             index iNMax = outputNodeCount;
-            std::vector<double> nodeDataBuf(iNMax * 3);
+            std::vector<double> nodeDataBuf(iNMax * (vecArraySizPoint ? 3 : arraySizPoint ? 1
+                                                                                          : 0));
             hid_t PointData_group_id = H5Gcreate(VTKHDF_group_id, "PointData", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
             DNDS_assert_info(H5I_INVALID_HID != PointData_group_id, "group create failed");
+            profileMark("point_buffer");
 
             for (int iArr = 0; iArr < arraySizPoint; iArr++)
             {
                 for (index iN = 0; iN < iNMax; iN++)
                     nodeDataBuf[iN] = dataPoint(iArr, sourcePointRow(iN));
+                profileMark("pack_point_scalar", iArr);
 
                 auto arrName = namesPoint(iArr);
                 H5_WriteDataset(PointData_group_id, arrName.c_str(), numberOfNodes, vtkNodeOffset, outputNodeCount,
                                 H5T_NATIVE_DOUBLE, H5T_NATIVE_DOUBLE, plist_id, dcpl_id, nodeDataBuf.data(), -1);
+                profileMark("write_point_scalar", iArr);
             }
 
             for (int iArr = 0; iArr < vecArraySizPoint; iArr++)
@@ -1666,10 +1717,12 @@ namespace DNDS::Geom
                 for (index iN = 0; iN < iNMax; iN++)
                     for (int iRow = 0; iRow < 3; iRow++)
                         nodeDataBuf[iN * 3 + iRow] = vectorDataPoint(iArr, sourcePointRow(iN), iRow);
+                profileMark("pack_point_vector", iArr);
 
                 auto arrName = vectorNamesPoint(iArr);
                 H5_WriteDataset(PointData_group_id, arrName.c_str(), numberOfNodes, vtkNodeOffset, outputNodeCount,
                                 H5T_NATIVE_DOUBLE, H5T_NATIVE_DOUBLE, plist_id, dcpl_id_3arr, nodeDataBuf.data(), 3);
+                profileMark("write_point_vector", iArr);
             }
 
             herr = H5Gclose(PointData_group_id), H5S_Close;
@@ -1681,6 +1734,8 @@ namespace DNDS::Geom
 
         herr = H5Gclose(VTKHDF_group_id), H5S_Close;
         herr = H5Fclose(file_id), H5S_Close;
+
+        profileMark("close_file");
 
         if (!extra.fieldIntegers.empty() || !extra.fieldStrings.empty())
         {
@@ -1727,6 +1782,7 @@ namespace DNDS::Geom
                 herr = H5Gclose(group), H5S_Close;
                 herr = H5Fclose(serial), H5S_Close; });
         }
+        profileMark("field_metadata");
     }
 
     void UnstructuredMesh::PrintMeshCGNS(std::string fname, const t_FBCID_2_Name &fbcid2name, const std::vector<std::string> &allNames)

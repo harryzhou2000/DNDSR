@@ -699,6 +699,56 @@ TEST_CASE("Mixture visualization shares volume species fields with adjacent boun
     Remove({prefix + ".vtkhdf", boundary});
 }
 #endif
+TEST_CASE("Managed restart selects SA controls before setup and preserves all six fields")
+{
+    const auto path = Path("cauchy-sa-config-selection-");
+    C::Json input{{"defaults", {{"equation", {{"transport", "NewtonianFourier"}, {"viscosity", .001}, {"rans", {{"model", "SA"}, {"viscosityReference", .01}, {"desMode", "IDDES"}}}}}, {"initialRANS", {{"rhoNuTilde", .02}}}, {"numerics", {{"reconstruction", "gradient"}, {"faceFallback", false}, {"viscousGradient", "polynomial"}}}}}};
+    const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &domainMPI)
+    { return CauchyTest::PeriodicQuads(domainMPI, 3); };
+    input["output"]["checkpointHdfChunkSize"] = 65536;
+    input["output"]["checkpointHdfDeflateLevel"] = 4;
+    const auto oldConfig = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Simulation source(oldConfig, mpi.comm, factory);
+    source.WriteCheckpoint(path, false);
+    if (mpi.rank == 0)
+    {
+        const auto file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        REQUIRE(file >= 0);
+        const auto dataset = H5Dopen(file, "state_field_0/values", H5P_DEFAULT);
+        REQUIRE(dataset >= 0);
+        const auto properties = H5Dget_create_plist(dataset);
+        hsize_t chunk = 0;
+        CHECK(H5Pget_chunk(properties, 1, &chunk) == 1);
+        CHECK(chunk == 65536);
+        unsigned flags = 0, level = 0;
+        size_t count = 1;
+        CHECK(H5Pget_filter_by_id2(properties, H5Z_FILTER_DEFLATE, &flags, &count, &level, 0, nullptr, nullptr) >= 0);
+        CHECK(level == 4);
+        H5Pclose(properties);
+        H5Dclose(dataset);
+        H5Fclose(file);
+    }
+    input["defaults"]["equation"]["rans"]["desMode"] = "WMLES";
+    const auto current = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto selected = C::Simulation::ResolveRestartConfiguration(current, path, mpi.comm);
+    CHECK(selected.Domains()[0].settings.equation.rans.desMode == DNDS::Physics::RANS::SAHybridMode::WMLES);
+    C::Simulation target(selected, mpi.comm, factory);
+    target.ReadCheckpoint(path, C::CheckpointLoadMode::MeansOnly);
+    const auto a = source.GetDomain(0).Dofs().CoupledField().Owned().Read();
+    const auto b = target.GetDomain(0).Dofs().CoupledField().Owned().Read();
+    REQUIRE(a.View().Width() == 6);
+    for (DNDS::index cell = 0; cell < a.View().RowCount(); ++cell)
+        for (int component = 0; component < 6; ++component)
+            CHECK(a.View()(cell, component) == b.View()(cell, component));
+    input["restart"]["policies"]["/domains/0/settings/equation/rans"] = "fromCheckpoint";
+    const auto restored = C::Simulation::ResolveRestartConfiguration(
+        C::SimulationConfig::ResolveCollective(input, mpi.comm), path, mpi.comm);
+    CHECK(restored.Domains()[0].settings.equation.rans.desMode == DNDS::Physics::RANS::SAHybridMode::IDDES);
+    input["restart"]["policies"]["/domains/0/settings/equation/rans"] = "checkConsistency";
+    CHECK_THROWS(C::Simulation::ResolveRestartConfiguration(
+        C::SimulationConfig::ResolveCollective(input, mpi.comm), path, mpi.comm));
+    Remove({path});
+}
 TEST_CASE("Configured RANS BDF2 restores all fields across layouts and rejects changed model metadata")
 {
     for (bool twoEquation : {false, true})
@@ -803,7 +853,10 @@ TEST_CASE("Configured RANS BDF2 restores all fields across layouts and rejects c
         settings.equation.rans.useQCR = true;
         C::Domain different("sa", mesh, settings, time);
         const C::EquationDofOperations::Binding before(different.Dofs());
-        CHECK_THROWS(different.ReadCheckpoint(path, metadata));
+        auto strict = metadata;
+        strict["domains"][0]["settings"]["equation"]["rans"]["useQCR"] = true;
+        strict["restart"]["policies"]["/domains/0/settings/equation/rans"] = "checkConsistency";
+        CHECK_THROWS(different.ReadCheckpoint(path, strict));
         CHECK_NOTHROW(before.Check(different.Dofs(), true));
         Remove({path});
     }
@@ -832,6 +885,7 @@ TEST_CASE("Older viscous archives retain primitive gradients and reject a silent
                 CHECK(a.View<R::UniformTableRows>()(iCell, j) == b.View<R::UniformTableRows>()(iCell, j));
     }
     auto polynomialInput = input;
+    polynomialInput["restart"]["policies"]["/domains/0/settings/numerics/viscousGradient"] = "checkConsistency";
     polynomialInput["defaults"]["numerics"]["viscousGradient"] = "polynomial";
     const auto polynomial = C::SimulationConfig::ResolveCollective(polynomialInput, mpi.comm);
     C::Domain changed("flow", mesh, polynomial.Domains()[0].settings);
@@ -839,6 +893,7 @@ TEST_CASE("Older viscous archives retain primitive gradients and reject a silent
     CHECK_THROWS(changed.ReadCheckpoint(path, polynomial.Root()));
     CHECK(changed.Dofs().CoupledField().Owned().Version() == version);
     auto meanConvection = config.Root();
+    meanConvection["restart"]["policies"]["/domains/0/settings/numerics/firstOrderConvection"] = "checkConsistency";
     meanConvection["domains"][0]["settings"]["numerics"]["firstOrderConvection"] = true;
     CHECK_THROWS(restored.ReadCheckpoint(path, meanConvection));
     auto forced = config.Root();
@@ -889,6 +944,7 @@ TEST_CASE("Older physical-boundary archives omit inactive composition without in
     const auto version = restored.Dofs().CoupledField().Owned().Version();
     auto changed = config.Root();
     changed["domains"][0]["settings"]["boundaries"]["7"]["massFractions"] = C::Json{{"H2", .1}};
+    changed["restart"]["policies"]["/domains/0/settings/boundaries/7/massFractions"] = "checkConsistency";
     CHECK_THROWS(restored.ReadCheckpoint(path, changed));
     CHECK(restored.Dofs().CoupledField().Owned().Version() == version);
     Remove({path});
@@ -973,6 +1029,7 @@ TEST_CASE("Checkpoint changes MPI partition and polynomial degree using persiste
     }
     auto incompatible = config.Root();
     incompatible["domains"][0]["settings"]["numerics"]["flux"] = "Roe";
+    incompatible["restart"]["policies"]["/domains/0/settings/numerics/flux"] = "checkConsistency";
     const auto version = target.Dofs().CoupledField().Owned().Version();
     CHECK_THROWS(target.ReadCheckpoint(plain, incompatible));
     CHECK(target.Dofs().CoupledField().Owned().Version() == version);

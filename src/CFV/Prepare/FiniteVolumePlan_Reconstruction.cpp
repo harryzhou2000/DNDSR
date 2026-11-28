@@ -187,11 +187,13 @@ namespace DNDS::CFV
             data->moments.SetName("CFV/quadrature/cellMoments", DNDS_ALLOCATION_SITE());
             data->offsets = R::Array<index>(R::RowLayout::Dense(nCell + 1, 1));
             data->faces = R::Array<index>(R::RowLayout::Dense(incidences, 1));
-            data->neighbors = R::Array<index>(R::RowLayout::Dense(incidences, 1));
+            const auto sharedNeighbors = metrics.SharedFaceNeighbors();
+            data->neighbors = sharedNeighbors ? *sharedNeighbors : R::Array<index>(R::RowLayout::Dense(incidences, 1));
+            DNDS_check_throw_info(data->neighbors.RowCount() == incidences, "FV/VR neighbor incidence count differs");
             data->boundaryOffsets = R::Array<index>(R::RowLayout::Dense(incidences + 1, 1));
             data->offsets.SetName("CFV/offsets", DNDS_ALLOCATION_SITE());
             data->faces.SetName("CFV/faces", DNDS_ALLOCATION_SITE());
-            data->neighbors.SetName("CFV/neighbors", DNDS_ALLOCATION_SITE());
+            if (!sharedNeighbors) data->neighbors.SetName("CFV/neighbors", DNDS_ALLOCATION_SITE());
             data->boundaryOffsets.SetName("CFV/boundaryOffsets", DNDS_ALLOCATION_SITE());
             // Central operation-to-storage dependency table. Do not construct
             // full tables and discard them after setup: that retains peak cost.
@@ -474,10 +476,13 @@ namespace DNDS::CFV
                 }
             });
             }
-            auto offsetsWrite = data->offsets.Write(), neighborsWrite = data->neighbors.Write(), facesWrite = data->faces.Write();
+            auto offsetsWrite = data->offsets.Write(), facesWrite = data->faces.Write();
+            std::optional<R::Array<index>::WriteLease> neighborsWrite;
+            if (!sharedNeighbors) neighborsWrite.emplace(data->neighbors.Write());
             auto bOffsetsWrite = data->boundaryOffsets.Write(), bPointsWrite = data->boundaryPoints.Write();
             OptionalTableWriter matrixWrite(data->matrixAInvB), vectorWrite(data->vectorAInvB), secondaryWrite(data->secondary), injectionWrite(data->boundaryInjection);
-            const auto offsets = offsetsWrite.View<R::FixedRows<1>>(), neighbors = neighborsWrite.View<R::FixedRows<1>>(), faces = facesWrite.View<R::FixedRows<1>>();
+            const auto offsets = offsetsWrite.View<R::FixedRows<1>>(), faces = facesWrite.View<R::FixedRows<1>>();
+            const auto neighbors = neighborsWrite ? neighborsWrite->View<R::FixedRows<1>>() : R::ArrayView<index, R::AccessBoundsChecks, R::FixedRows<1>>{};
             const auto bOffsets = bOffsetsWrite.View<R::FixedRows<1>>();
             const auto bPoints = bPointsWrite.View<R::FixedRows<4>>();
             const auto matrices = matrixWrite.values, vectors = vectorWrite.values, secondaries = secondaryWrite.values, injections = injectionWrite.values;
@@ -561,7 +566,8 @@ namespace DNDS::CFV
                 {
                     const index iFace = c2f[slot], other = mesh.CellFaceOther(iCell, iFace, rowsize(slot));
                     const int side = mesh.CellIsFaceBack(iCell, iFace, rowsize(slot)) ? 0 : 1;
-                    faces(iEntry, 0) = iFace, neighbors(iEntry, 0) = other;
+                    faces(iEntry, 0) = iFace;
+                    if (neighborsWrite) neighbors(iEntry, 0) = other;
                     if (rawSweep && storage.faceCoupling)
                         faceSides(iEntry, 0) = uint8_t(side);
                     const tGPoint rotation = Detail::OtherFrameInCell(mesh, iFace, side);

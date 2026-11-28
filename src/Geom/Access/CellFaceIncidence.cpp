@@ -37,18 +37,22 @@ namespace DNDS::Geom
         FrozenPair<index> cellFaces, faceCells;
         FrozenPair<ElemInfo> faceInfo;
         std::optional<FrozenPair<NodePeriodicBits>> bits;
+        std::optional<FrozenPair<index>> neighbors;
         CellFaceIncidenceView view;
 
         Data(std::shared_ptr<UnstructuredMesh> mesh, Runtime::VersionStamp generation, Runtime::Device where,
              Runtime::ArrayPair<index> cells, Runtime::ArrayPair<index> faces, Runtime::ArrayPair<ElemInfo> info,
-             std::optional<Runtime::ArrayPair<NodePeriodicBits>> images)
+             std::optional<Runtime::ArrayPair<NodePeriodicBits>> images,
+             std::optional<Runtime::ArrayPair<index>> neighborRows)
             : source(std::move(mesh)), stamp(std::move(generation)), device(where),
               cellFaces(std::move(cells), where), faceCells(std::move(faces), where), faceInfo(std::move(info), where)
         {
             if (images)
                 bits.emplace(std::move(*images), where);
+            if (neighborRows)
+                neighbors.emplace(std::move(*neighborRows), where);
             view = {cellFaces.View(), faceCells.View(), bits ? bits->View() : Runtime::PairReadView<NodePeriodicBits>{},
-                    faceInfo.View(), bool(bits)};
+                    faceInfo.View(), bool(bits), neighbors ? neighbors->View() : Runtime::PairReadView<index>{}};
             view.ValidateDevice(device);
         }
     };
@@ -71,7 +75,8 @@ namespace DNDS::Geom
         auto data = std::make_shared<CellFaceIncidenceRead::Data>(source,
                                                                   source->versions.Stamp(Runtime::Change::Topology | Runtime::Change::Distribution | Runtime::Change::Layout | Runtime::Change::Interface),
                                                                   Runtime::Device::Host(), *cells, *faces, *state.faceInfo,
-                                                                  state.semantics.isPeriodic ? state.cellFacesPbi : std::nullopt);
+                                                                  state.semantics.isPeriodic ? state.cellFacesPbi : std::nullopt,
+                                                                  state.relations[size_t(MeshRelation::CellFaceCells)]);
         return CellFaceIncidenceStorage(std::move(data));
     }
 
@@ -86,9 +91,12 @@ namespace DNDS::Geom
         std::optional<Runtime::ArrayPair<NodePeriodicBits>> images;
         if (_data->bits)
             images = _data->bits->Placed(device, context, "cellFaceBits");
+        std::optional<Runtime::ArrayPair<index>> neighbors;
+        if (_data->neighbors)
+            neighbors = _data->neighbors->Placed(device, context, "cellFaceNeighbors");
         auto data = std::make_shared<CellFaceIncidenceRead::Data>(_data->source, _data->stamp, device,
                                                                   _data->cellFaces.Placed(device, context, "cellFaces"), _data->faceCells.Placed(device, context, "faceCells"),
-                                                                  _data->faceInfo.Placed(device, context, "faceInfo"), std::move(images));
+                                                                  _data->faceInfo.Placed(device, context, "faceInfo"), std::move(images), std::move(neighbors));
         return CellFaceIncidenceStorage(std::move(data));
     }
 
@@ -97,6 +105,7 @@ namespace DNDS::Geom
         Runtime::ArrayPair<index>::ReadLease cellFaces, faceCells;
         Runtime::ArrayPair<ElemInfo>::ReadLease faceInfo;
         std::optional<Runtime::ArrayPair<NodePeriodicBits>::ReadLease> bits;
+        std::optional<Runtime::ArrayPair<index>::ReadLease> neighbors;
         Scope(const CellFaceIncidenceRead::Data &data, Runtime::ExecutionContext context)
             : cellFaces(data.cellFaces.values.ReadCombined(context)),
               faceCells(data.faceCells.values.ReadCombined(context)),
@@ -104,6 +113,8 @@ namespace DNDS::Geom
         {
             if (data.bits)
                 bits.emplace(data.bits->values.ReadCombined(context));
+            if (data.neighbors)
+                neighbors.emplace(data.neighbors->values.ReadCombined(context));
         }
     };
 
@@ -133,6 +144,19 @@ namespace DNDS::Geom
         DNDS_check_throw_info(_data, "cell-face incidence publication is empty");
         return _data->device;
     }
+    std::optional<Runtime::Array<index>> CellFaceIncidenceStorage::SharedOwnedNeighbors() const
+    {
+        DNDS_check_throw_info(_data, "cell-face incidence publication is empty");
+        _data->stamp.Validate();
+        if (!_data->neighbors)
+            return std::nullopt;
+        const auto &array = _data->neighbors->values.owned;
+        const auto &layout = array.Layout();
+        if (!layout.IsRagged() && !(layout.Kind() == Runtime::RowLayoutKind::Table && layout.Stride() == layout.Width()))
+            return std::nullopt;
+        return Runtime::Array<index>::FromStorage(Runtime::RowLayout::Dense(layout.Elements(), 1),
+                                                  array.SharedStorage()->Values());
+    }
     void CellFaceIncidenceStorage::VisitAllocations(const std::function<void(uint64_t, size_t, Runtime::Device)> &visitor) const
     {
         DNDS_check_throw_info(_data, "cell-face incidence publication is empty");
@@ -141,5 +165,7 @@ namespace DNDS::Geom
         _data->faceInfo.Visit(visitor);
         if (_data->bits)
             _data->bits->Visit(visitor);
+        if (_data->neighbors)
+            _data->neighbors->Visit(visitor);
     }
 }

@@ -35,6 +35,7 @@ namespace DNDS::Cauchy
                       {"domains", {{"type", "array"}, {"items", domain}, {"minItems", 1}}},
                       {"time", TimeSettings::schema("Physical-time settings patch")},
                       {"output", OutputSettings::schema("Output settings patch")},
+                      {"restart", RestartSettings::schema("Checkpoint configuration selection")},
                       {"interfaces", {{"type", "array"}, {"items", InterfaceSettings::schema("Directed interface patch")}}}}}};
         return schema;
     }
