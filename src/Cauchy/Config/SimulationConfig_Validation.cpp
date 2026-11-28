@@ -208,6 +208,7 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(nIterCellSmoothScale >= 0, "nIterCellSmoothScale must be nonnegative");
         DNDS_check_throw_info(linear.amgxAggregateSize == 0 || linear.amgxAggregateSize == 2 || linear.amgxAggregateSize == 4 || linear.amgxAggregateSize == 8, "amgxAggregateSize must be 0, 2, 4 or 8");
+        DNDS_check_throw_info(linear.amgMaxLevels >= 1, "amgMaxLevels must be at least 1");
         const auto validMatrixTable = [](const ImplicitMatrixTableSettings &table)
         {
             const size_t alignment = table.allocationAlignmentBytes;

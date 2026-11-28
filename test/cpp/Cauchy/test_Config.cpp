@@ -270,9 +270,14 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     settings.numerics.reconstructionSolver.amgxCycles = 2;
     settings.implicit.diagonal = "block";
     settings.implicit.linear.method = "amgx";
-    CHECK(C::NonlinearDetail::ResolveLinear(settings.implicit, 2).amgxAggregateSize == 4);
-    CHECK(C::NonlinearDetail::ResolveLinear(settings.implicit, 3).amgxAggregateSize == 8);
-    settings.implicit.linear.amgxAggregateSize = 2;
+    CHECK(settings.implicit.linear.amgxAggregateSize == 2);
+    const auto defaults = C::NonlinearDetail::ResolveLinear(settings.implicit, false);
+    CHECK(defaults.amgxAggregateSize == 2);
+    CHECK(defaults.amgMaxLevels == 6);
+    settings.implicit.linear.amgxAggregateSize = 0;
+    CHECK(C::NonlinearDetail::ResolveLinear(settings.implicit, false).amgxAggregateSize == 2);
+    settings.implicit.linear.amgxAggregateSize = 8;
+    settings.implicit.linear.amgMaxLevels = 10;
     settings.implicit.linear.stopping = "fixedCount";
     settings.implicit.linear.matrixStorage.amgxStorage = "native";
     const auto restored = C::Json(settings).get<C::DomainSettings>();
@@ -280,7 +285,11 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     CHECK(restored.numerics.reconstructionSolver.amgxStorage == "native");
     CHECK(restored.numerics.reconstructionSolver.amgxCycles == 2);
     CHECK(restored.implicit.linear.matrixStorage.amgxStorage == "native");
-    CHECK(C::NonlinearDetail::ResolveLinear(restored.implicit, 3).amgxAggregateSize == 2);
+    const auto flow = C::NonlinearDetail::ResolveLinear(restored.implicit, false);
+    CHECK(flow.amgxAggregateSize == 8);
+    CHECK(flow.amgMaxLevels == 10);
+    CHECK_THROWS_WITH(C::SimulationConfig::Resolve({{"defaults", {{"implicit", {{"linear", {{"amgMaxLevels", 0}}}}}}}}, 1),
+                      doctest::Contains("amgMaxLevels"));
     for (DNDS::index level = 0; level < 2; ++level)
     {
         const auto lower = C::PolynomialMultigrid::CoarseSettings(settings, level);

@@ -56,9 +56,11 @@ Krylov solver. `method="gmres", preconditioner="amgx"` remains a distinct,
 explicitly requested algorithm. The `preconditioner` string is unused by
 stationary methods.
 
-For flow AmgX, `implicit.linear.amgxAggregateSize` defaults to 0, which selects
-`SIZE_4` on 2D meshes and `SIZE_8` on 3D meshes. Set 2, 4 or 8 to select a
-target explicitly. This is an aggregation target in cells per coarse unknown.
+For CPU flow AMG and CUDA AmgX, `implicit.linear.amgxAggregateSize` defaults
+to 2 cells per aggregate in every dimension. Explicit sizes 4 and 8 are also
+supported. A legacy value of 0 selects the current default.
+`implicit.linear.amgMaxLevels` defaults to 6, counting the finest level.
+Small systems can reach the coarse-grid stopping criterion earlier.
 All equation components stay together in the coarse block. Cauchy supplies
 geometric edge strengths from face area divided by center distance. Replacing
 matrix coefficients updates the coarse operators and smoother numerics. The

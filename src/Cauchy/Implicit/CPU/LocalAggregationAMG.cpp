@@ -6,7 +6,7 @@
 
 namespace DNDS::Cauchy
 {
-    CPUAMG::CPUAMG(const LinearProblemContext &problem, int aggregateSize)
+    CPUAMG::CPUAMG(const LinearProblemContext &problem, int aggregateSize, int maxLevels)
         : rows(problem.Space().OwnedRows()), width(problem.Components())
     {
         DNDS_check_throw_info(rows < INT_MAX && problem.Device() == R::Device::Host() &&
@@ -54,6 +54,7 @@ namespace DNDS::Cauchy
         output.SetName("Cauchy/linear/cpuAMG/output", DNDS_ALLOCATION_SITE());
         Solver::AggregationAMGSettings settings;
         settings.aggregateSize = aggregateSize;
+        settings.maxLevels = maxLevels;
         solver = std::make_unique<Solver::AggregationAMG>(o, c, w, int(width), settings);
     }
     void CPUAMG::Update(R::EagerEngine &engine, const LinearProblemContext &problem)

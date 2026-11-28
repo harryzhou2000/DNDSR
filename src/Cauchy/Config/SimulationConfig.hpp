@@ -457,7 +457,8 @@ namespace DNDS::Cauchy
         index residualCheckInterval = 1;
         int subspace = 10;
         int jacobiLocalSweeps = 1;
-        int amgxAggregateSize = 0;
+        int amgxAggregateSize = 2;
+        int amgMaxLevels = 6;
         int diagonalInverseRefinement = 0;
         std::string cudaDiagonalInverse = "auto";
         std::string cudaJacobiMapping = "thread";
@@ -466,7 +467,8 @@ namespace DNDS::Cauchy
         DNDS_DECLARE_CONFIG(ImplicitLinearSettings)
         {
             DNDS_FIELD(method, "sgs or jacobi stationary sweeps, ilu, amg (rank-local CPU) or amgx stationary defect correction, or restarted left-gmres; AMG requires assembled blocks");
-            DNDS_FIELD(amgxAggregateSize, "Flow AMG target aggregate size: 0 selects 4 in 2D or 8 in 3D. Explicit choices are 2, 4 and 8.");
+            DNDS_FIELD(amgxAggregateSize, "Target cells per aggregate for flow AMG on CPU and CUDA. Choices are 2 (default), 4 and 8. The legacy value 0 selects the default in every dimension.");
+            DNDS_FIELD(amgMaxLevels, "Maximum flow AMG hierarchy levels on CPU and CUDA, including the finest level. Small systems may stop coarsening earlier.");
             DNDS_FIELD(jacobiLocalSweeps, "One or two local Jacobi sweeps per iteration; two freezes remote iterate values between sweeps, with one input exchange");
             DNDS_FIELD(diagonalInverseRefinement, "Optional guarded block-inverse corrections: 0 (default) preserves the existing inversion, 1..3 refines within retained SVD subspaces without changing the cutoff. Requires block-diagonal SGS/Jacobi; unavailable for ILU/AmgX.");
             DNDS_FIELD(cudaDiagonalInverse, "auto selects guardedLU with the A100 preset and batchedSVD elsewhere; explicit providers are preserved. Guarded 5/6/7 LU retains the CPU condition guard and filtered SVD fallback. CPU inversion is unchanged");
