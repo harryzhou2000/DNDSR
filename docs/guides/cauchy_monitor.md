@@ -52,6 +52,20 @@ so far. A very large initial history catches up over successive requests,
 with an explicit warning while incomplete. The hub never substitutes the
 telemetry ring and presents it as full history.
 
+## Display labels and plot history
+
+Use **Rename** in the run header to save a display label in this hub's
+catalog.
+
+The first Charts toolbar has **History** and **Max rows** controls.
+**Sample full history** spreads rows across the selected cadence, while
+**Latest rows** displays the last *N* rows in order. Both controls also
+apply to boundary plots and are saved in the browser. They limit plotted
+rows. The hub still collects history through the paged HTTP endpoint.
+
+The hub's history and boundaries APIs accept `sampling=uniform` (default)
+or `sampling=tail` with `maxPoints=N`.
+
 ## Python companion for existing or completed runs
 
 The companion uses Python's standard library only; it does not load DNDSR
@@ -85,6 +99,14 @@ The choice persists in browser local storage. Hidden tabs and disabled live mode
 pause polling; slow requests do not overlap timer-driven refreshes. Manual
 refresh remains available. The optional status SSE endpoint has its independent
 default 2-second interval; the current browser uses ordinary HTTP polling.
+
+The sidebar polls lightweight status for all tracked runs independently of
+the selected panel. Only the selected run's visible panel polls history.
+Charts and Details use the domain history. Boundaries uses the selected wall
+history, and Steering uses run metadata. A history poll resumes from its HTTP
+cursor, including after switching away from a run and then returning to it.
+Plot responses include a revision so the browser can reuse its current plot
+data when the selected rows are unchanged.
 
 Plot trace visibility persists across refreshes. Bounds/plot-mode changes use
 serialized Plotly updates with CSS-safe trace identities. Both dark and light

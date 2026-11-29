@@ -6,6 +6,7 @@ import hmac
 import json
 from pathlib import Path
 import socket
+import sys
 import time
 from typing import Any
 
@@ -37,6 +38,10 @@ def find_available_port(host: str = "127.0.0.1", start_port: int = 53100, scan_c
         for port in range(start_port, end_port + 1):
             with socket.socket(family, socket.SOCK_STREAM) as sock:
                 try:
+                    if sys.platform == "linux":
+                        # Match the server's reuse of ports with lingering TIME_WAIT connections.
+                        sock.setsockopt(socket.SOL_SOCKET,
+                                        socket.SO_REUSEADDR, 1)
                     sock.bind((host, port))
                     return int(sock.getsockname()[1])
                 except OSError:
@@ -111,7 +116,8 @@ def create_app(
     @app.get("/api/runs")
     def list_runs():
         rescan = request.args.get("rescan", "1") != "0"
-        return jsonify({"runs": hub_catalog.list_runs(rescan=rescan)})
+        status_only = request.args.get("statusOnly", "0") == "1"
+        return jsonify({"runs": hub_catalog.list_runs(rescan=rescan, status_only=status_only)})
 
     @app.post("/api/runs/attach")
     def attach_run():
@@ -128,6 +134,18 @@ def create_app(
             return jsonify(summary), 201
         except ValueError as err:
             return jsonify({"error": "attach_failed", "message": str(err)}), 400
+
+    @app.patch("/api/runs/<run_id>")
+    def rename_run(run_id: str):
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "invalid_json", "message": "request body must be an object"}), 400
+        try:
+            return jsonify(hub_catalog.rename(run_id, body.get("label")))
+        except KeyError:
+            return jsonify({"error": "not_found"}), 404
+        except ValueError as err:
+            return jsonify({"error": "invalid_label", "message": str(err)}), 400
 
     @app.delete("/api/runs/<run_id>")
     def detach_run(run_id: str):
@@ -148,10 +166,15 @@ def create_app(
             domain = int(request.args.get("domain", "0"))
             kind = request.args.get("kind", "all")
             max_points = int(request.args.get("maxPoints", "2000"))
+            sampling = request.args.get("sampling", "uniform")
+            revision = request.args.get("revision", "")
+            if sampling not in ("uniform", "tail"):
+                raise ValueError("invalid sampling")
         except ValueError:
             return jsonify({"error": "invalid_query"}), 400
         try:
-            return jsonify(hub_catalog.get_history(run_id, domain=domain, kind=kind, max_points=max_points))
+            return jsonify(hub_catalog.get_history(
+                run_id, domain=domain, kind=kind, max_points=max_points, sampling=sampling, revision=revision))
         except KeyError:
             return jsonify({"error": "not_found"}), 404
 
@@ -161,12 +184,17 @@ def create_app(
             domain = int(request.args.get("domain", "0"))
             bc_name = request.args.get("bc") or None
             max_points = int(request.args.get("maxPoints", "2000"))
+            sampling = request.args.get("sampling", "uniform")
+            revision = request.args.get("revision", "")
+            if sampling not in ("uniform", "tail"):
+                raise ValueError("invalid sampling")
         except ValueError:
             return jsonify({"error": "invalid_query"}), 400
         try:
             return jsonify(
                 hub_catalog.get_boundary_history(
-                    run_id, domain=domain, bc_name=bc_name, max_points=max_points)
+                    run_id, domain=domain, bc_name=bc_name, max_points=max_points,
+                    sampling=sampling, revision=revision)
             )
         except KeyError:
             return jsonify({"error": "not_found"}), 404

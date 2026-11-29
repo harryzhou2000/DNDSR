@@ -102,6 +102,17 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(hub.get_history(rid)['totalRows'], 3)
                 self.assertEqual(hub.get_boundary_history(rid)
                                  ['series']['totalRows'], 3)
+                with self.csv.open('a') as f:
+                    f.write('4,2,1,.2\n5,0,1,.1\n')
+                sample = hub.get_history(rid, kind='nonlinear', max_points=2)
+                tail = hub.get_history(
+                    rid, kind='nonlinear', max_points=2, sampling='tail')
+                self.assertEqual(sample['columns']['iteration'], [1, 5])
+                self.assertEqual(tail['columns']['iteration'], [3, 5])
+                self.assertEqual(tail['indices'], [2, 3])
+                self.assertEqual(tail['totalRows'], 4)
+                self.assertEqual(hub.get_boundary_history(rid, max_points=2, sampling='tail')
+                                 ['series']['columns']['iteration'], [4, 5])
                 self.csv.write_text('iteration,status,time,res_rho\n8,0,0,2\n')
                 self.assertEqual(hub.get_history(
                     rid)['columns']['iteration'], [8])
@@ -113,6 +124,84 @@ class HistoryTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_hub_names_generic_run_prefix_from_case_directory(self):
+        hub = catalog.RunCatalog(
+            registry_dir=self.root / 'registry', state_file=self.root / 'hub.json')
+        manifest = self.root / 'Orion_M1' / 'run-run-manifest.json'
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps(
+            {'schema': 'dndsr.cauchy.run-output.v1'}))
+        local = hub.attach(path=str(manifest))
+        self.assertEqual(local['label'], 'Orion_M1')
+        self.assertEqual(hub.rename(local['runId'], '  M1 baseline  ')[
+                         'label'], 'M1 baseline')
+        with self.assertRaises(ValueError):
+            hub.rename(local['runId'], '  ')
+        with self.assertRaises(KeyError):
+            hub.rename('missing', 'New label')
+        reloaded = catalog.RunCatalog(
+            registry_dir=self.root / 'registry', state_file=self.root / 'hub.json')
+        self.assertEqual(reloaded.attach(path=str(manifest))
+                         ['label'], 'M1 baseline')
+
+        with patch.object(hub, '_http_request', return_value=(200, {
+            'runId': 'remote-m2', 'prefix': '/cluster/data/Orion_M2/run',
+        })):
+            query = dict(url='http://127.0.0.1:53002', token='test-token')
+            self.assertEqual(hub.attach(**query)['label'], 'Orion_M2')
+            self.assertEqual(hub.attach(
+                **query, label='M2 pilot')['label'], 'M2 pilot')
+            self.assertEqual(hub.attach(**query)['label'], 'M2 pilot')
+
+    def test_sidebar_status_and_active_history_cursors(self):
+        manifest = self.root / 'run-run-manifest.json'
+        manifest.write_text(json.dumps({
+            'schema': 'dndsr.cauchy.run-output.v1',
+            'domains': [{'index': 0, 'history': str(self.csv)}],
+        }))
+        companion = service.Companion(manifest, 'test-token')
+        hub = catalog.RunCatalog(
+            registry_dir=self.root / 'registry', state_file=self.root / 'hub.json')
+        for rid in ('selected', 'background'):
+            hub._upsert_from_control({
+                'runId': rid, 'url': f'http://127.0.0.1/{rid}', 'token': 'test-token',
+            }, 'registry')
+        requests = []
+
+        def query(rec, method, path, params=None, **kwargs):
+            requests.append((rec['runId'], path, params))
+            if path == '/api/v1/status':
+                return 200, {'step': 5}
+            return 200, companion.get(path, params or {})
+
+        with patch.object(hub, '_query_live', side_effect=query):
+            self.assertEqual([run['step']
+                             for run in hub.list_runs(status_only=True)], [5, 5])
+            self.assertEqual({(rid, path) for rid, path, _ in requests}, {
+                ('selected', '/api/v1/status'), ('background', '/api/v1/status'),
+            })
+            requests.clear()
+            with self.csv.open('a') as f:
+                f.write('.5\n3,2,1,.1\n')
+            first = hub.get_history(
+                'selected', kind='step', sampling='tail', max_points=1)
+            self.assertEqual(first['columns']['iteration'], [3])
+            self.assertNotIn('cursor', requests[-1][2])
+            with self.csv.open('a') as f:
+                f.write('4,0,2,.07\n')
+            unchanged = hub.get_history('selected', kind='step', sampling='tail',
+                                        max_points=1, revision=first['revision'])
+            self.assertTrue(unchanged['unchanged'])
+            cursor = requests[-1][2]['cursor']
+            with self.csv.open('a') as f:
+                f.write('5,2,2,.05\n')
+            updated = hub.get_history('selected', kind='step', sampling='tail',
+                                      max_points=1, revision=first['revision'])
+            self.assertEqual(updated['totalRows'], 2)
+            self.assertEqual(updated['columns']['iteration'], [5])
+            self.assertNotEqual(requests[-1][2]['cursor'], cursor)
+            self.assertEqual({rid for rid, _, _ in requests}, {'selected'})
 
 
 if __name__ == '__main__':

@@ -72,6 +72,7 @@
             <div class="run-header-controls">
               <select id="sel-domain" class="select-sm" aria-label="Domain"></select>
               <button id="btn-refresh-now" class="btn btn-secondary btn-sm">Refresh</button>
+              <button id="btn-rename" type="button" class="btn btn-ghost btn-sm">Rename</button>
               <button id="btn-detach" class="btn btn-ghost btn-sm" title="Remove from hub list (files kept)">Detach</button>
             </div>
           </div>
@@ -142,6 +143,17 @@
                   <option value="time">Physical Time</option>
                   <option value="wall">Wall Seconds</option>
                 </select>
+              </label>
+              <label class="field-inline">
+                <span>History</span>
+                <select id="sel-sampling" class="select-sm">
+                  <option value="uniform" selected>Sample full history</option>
+                  <option value="tail">Latest rows</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                <span>Max rows</span>
+                <input id="inp-max-rows" class="select-sm max-rows" type="number" min="1" step="1" value="2000" required>
               </label>
               <label class="toggle-chip">
                 <input id="chk-log" type="checkbox" checked>
@@ -332,6 +344,21 @@
       </div>
     </main>
   </div>
+
+  <dialog id="rename-dialog" class="card rename-dialog" aria-labelledby="rename-heading">
+    <form id="form-rename" class="stack">
+      <h3 id="rename-heading">Rename run</h3>
+      <label class="field">
+        <span>Display label</span>
+        <input id="inp-rename" type="text" required autofocus>
+      </label>
+      <div id="rename-error" class="error-text" role="alert" hidden></div>
+      <div class="card-actions">
+        <button id="btn-cancel-rename" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="btn-save-rename" class="btn btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- ATTACH MODAL -->
   <div id="attach-modal" class="modal" hidden>

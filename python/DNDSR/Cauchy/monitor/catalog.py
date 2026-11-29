@@ -32,6 +32,13 @@ def _stable_id(seed: str) -> str:
     return "run-" + hashlib.sha256(seed.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
 
+def _default_run_label(prefix: str, fallback: str) -> str:
+    path = Path(prefix)
+    if path.name == "run" and path.parent.name:
+        return path.parent.name
+    return path.name or fallback
+
+
 def _read_json_safe(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
@@ -54,9 +61,14 @@ def _downsample_indices(total: int, max_points: int) -> list[int]:
     return indices
 
 
-def _rows_to_columns(header: list[str], rows: list[dict[str, Any]], max_points: int) -> dict[str, Any]:
+def _rows_to_columns(
+    header: list[str], rows: list[dict[str, Any]], max_points: int, sampling: str,
+) -> dict[str, Any]:
     total = len(rows)
-    idxs = _downsample_indices(total, max_points)
+    if sampling == "tail" and max_points > 0:
+        idxs = list(range(max(0, total - max_points), total))
+    else:
+        idxs = _downsample_indices(total, max_points)
     sampled = [rows[i] for i in idxs]
     columns: dict[str, list[Any]] = {col: [] for col in header}
     for row in sampled:
@@ -66,6 +78,7 @@ def _rows_to_columns(header: list[str], rows: list[dict[str, Any]], max_points: 
         "totalRows": total,
         "returnedRows": len(sampled),
         "downsampled": len(sampled) < total,
+        "sampling": sampling,
         "indices": idxs,
         "columns": columns,
     }
@@ -143,7 +156,7 @@ class RunCatalog:
         existing = self._runs.get(run_id, {})
         record = {
             "runId": run_id,
-            "label": existing.get("label") or (Path(prefix).name if prefix else run_id),
+            "label": existing.get("label") or _default_run_label(prefix, run_id),
             "source": source,
             "prefix": prefix or existing.get("prefix", ""),
             "runManifest": str(data.get("runManifest") or existing.get("runManifest", "")),
@@ -185,7 +198,7 @@ class RunCatalog:
         existing = self._runs.get(run_id, {})
         self._runs[run_id] = {
             "runId": run_id,
-            "label": existing.get("label") or Path(prefix).name,
+            "label": existing.get("label") or _default_run_label(prefix, run_id),
             "source": source,
             "prefix": abs_prefix,
             "runManifest": str(manifest_path.resolve()),
@@ -290,11 +303,12 @@ class RunCatalog:
                     raise ValueError(
                         f"failed to query solver at {clean_url} (HTTP {status_code})")
                 run_id = str(payload.get("runId") or _stable_id(clean_url))
+                prefix = str(payload.get("prefix", ""))
                 self._runs[run_id] = {
                     "runId": run_id,
-                    "label": label or Path(str(payload.get("prefix", ""))).name or clean_url,
+                    "label": label or self._runs.get(run_id, {}).get("label") or _default_run_label(prefix, clean_url),
                     "source": "remote",
-                    "prefix": str(payload.get("prefix", "")),
+                    "prefix": prefix,
                     "runManifest": str(payload.get("runManifest", "")),
                     "controlFile": "",
                     "workingDirectory": "",
@@ -309,6 +323,15 @@ class RunCatalog:
                 return self.summarize_run(run_id)
 
             raise ValueError("provide either 'path' or 'url' + 'token'")
+
+    def rename(self, run_id: str, label: str) -> dict[str, str]:
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("Enter a display label.")
+        label = label.strip()
+        with self._lock:
+            self._runs[run_id]["label"] = label
+            self._save_state()
+        return {"runId": run_id, "label": label}
 
     def detach(self, run_id: str) -> bool:
         with self._lock:
@@ -325,6 +348,7 @@ class RunCatalog:
         endpoint: str,
         body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> tuple[int, Any]:
         url = base_url.rstrip("/") + endpoint
         if params:
@@ -340,7 +364,7 @@ class RunCatalog:
             headers["Content-Type"] = "application/json"
         req = Request(url, data=raw_body, headers=headers, method=method)
         try:
-            with urlopen(req, timeout=self._http_timeout) as resp:
+            with urlopen(req, timeout=self._http_timeout if timeout is None else timeout) as resp:
                 text = resp.read().decode("utf-8")
                 return resp.status, json.loads(text) if text else {}
         except HTTPError as err:
@@ -354,10 +378,12 @@ class RunCatalog:
 
     def _query_live(self, rec: dict[str, Any], method: str, endpoint: str,
                     body: dict[str, Any] | None = None,
-                    params: dict[str, Any] | None = None) -> tuple[int, Any]:
+                    params: dict[str, Any] | None = None,
+                    timeout: float | None = None) -> tuple[int, Any]:
         if not rec.get("url") or not rec.get("token"):
             return 0, {"error": "no_endpoint"}
-        return self._http_request(rec["url"], rec["token"], method, endpoint, body=body, params=params)
+        return self._http_request(rec["url"], rec["token"], method, endpoint,
+                                  body=body, params=params, timeout=timeout)
 
     def _resolve_disk_path(self, rec: dict[str, Any], raw_path: str) -> Path:
         p = Path(raw_path)
@@ -413,20 +439,22 @@ class RunCatalog:
             return _read_json_safe(self._resolve_disk_path(rec, prefix + "-resolved.json"))
         return None
 
-    def summarize_run(self, run_id: str) -> dict[str, Any]:
+    def summarize_run(self, run_id: str, *, status_only: bool = False) -> dict[str, Any]:
         with self._lock:
             rec = dict(self._runs[run_id])
-        manifest = self._load_manifest(rec)
+        manifest = None if status_only else self._load_manifest(rec)
         summary = self._load_summary(rec)
+        return self._summarize(rec, manifest, summary, self._live_status(rec))
 
-        live_status = None
-        online = False
-        if rec.get("url") and rec.get("token"):
-            code, data = self._query_live(rec, "GET", "/api/v1/status")
-            if code == 200 and isinstance(data, dict):
-                live_status = data
-                online = True
+    def _live_status(self, rec: dict[str, Any]) -> dict[str, Any] | None:
+        if not rec.get("activeHint", True):
+            return None
+        code, data = self._query_live(rec, "GET", "/api/v1/status")
+        return data if code == 200 and isinstance(data, dict) else None
 
+    @staticmethod
+    def _summarize(rec, manifest, summary, live_status):
+        online = live_status is not None
         state = "offline"
         if online and live_status:
             state = str(live_status.get("state", "running"))
@@ -446,8 +474,8 @@ class RunCatalog:
                                        (summary or {}).get("wallSeconds", 0.0))
 
         return {
-            "runId": run_id,
-            "label": rec.get("label") or run_id,
+            "runId": rec["runId"],
+            "label": rec.get("label") or rec["runId"],
             "source": rec.get("source", "unknown"),
             "online": online,
             "canSteer": online and not bool((live_status or {}).get('readOnly', False)),
@@ -470,12 +498,16 @@ class RunCatalog:
             "appliedConfigRevision": (live_status or {}).get("appliedConfigRevision", 0),
         }
 
-    def list_runs(self, rescan: bool = True) -> list[dict[str, Any]]:
+    def list_runs(self, rescan: bool = True, *, status_only: bool = False) -> list[dict[str, Any]]:
         if rescan:
             self.scan()
         with self._lock:
-            ids = list(self._runs.keys())
-        summaries = [self.summarize_run(rid) for rid in ids]
+            records = [dict(record) for record in self._runs.values()]
+        summaries = [
+            self._summarize(rec, None if status_only else self._load_manifest(rec),
+                            self._load_summary(rec), self._live_status(rec))
+            for rec in records
+        ]
         summaries.sort(key=lambda r: (
             not r["online"], -(r.get("wallSeconds") or 0), r["label"]))
         return summaries
@@ -485,17 +517,12 @@ class RunCatalog:
             if run_id not in self._runs:
                 raise KeyError(run_id)
             rec = dict(self._runs[run_id])
-        summary_card = self.summarize_run(run_id)
         manifest = self._load_manifest(rec)
         summary_file = self._load_summary(rec)
-
-        live_status = None
+        live_status = self._live_status(rec)
         live_config = None
         live_boundaries = None
-        if summary_card["online"]:
-            c1, d1 = self._query_live(rec, "GET", "/api/v1/status")
-            if c1 == 200 and isinstance(d1, dict):
-                live_status = d1
+        if live_status is not None:
             c2, d2 = self._query_live(rec, "GET", "/api/v1/config")
             if c2 == 200 and isinstance(d2, dict):
                 live_config = d2
@@ -506,7 +533,7 @@ class RunCatalog:
         resolved_config = (live_config or {}).get(
             "configuration") or self._load_resolved_config(rec, manifest)
         return {
-            "summary": summary_card,
+            "summary": self._summarize(rec, manifest, summary_file, live_status),
             "liveStatus": live_status,
             "finalSummary": summary_file,
             "manifest": manifest,
@@ -516,41 +543,71 @@ class RunCatalog:
             "boundaries": live_boundaries or {"domains": {}, "latest": {}},
         }
 
-    def _query_history_rows(self, rec, domain, boundary=None):
-        """Fetch an initial full history, then append pages over HTTP only.
-
-        A server reset discards the cached generation. The page cap keeps a
-        single request bounded; subsequent refreshes continue catch-up.
-        """
+    def _append_history(self, cache, rec, domain, boundary):
         if not rec.get('url') or not rec.get('token'):
-            return [], [], 'unavailable', 'Attach a running endpoint or Python history companion.'
-        key = (rec['runId'], rec['url'], domain, boundary)
+            return 'unavailable', 'Attach a running endpoint or Python history companion.'
+        # Yield after a slow page so the first load cannot hold the panel for
+        # the entire archive. The next poll continues at the same cursor.
+        deadline = time.monotonic() + 5
+        for _ in range(100):
+            args = {'domain': domain, 'limit': 10000}
+            if boundary is not None:
+                args['boundary'] = boundary
+            if cache['cursor']:
+                args['cursor'] = cache['cursor']
+            code, data = self._query_live(
+                rec, 'GET', '/api/v1/history/query', params=args,
+                timeout=max(self._http_timeout, 15.0))
+            if code != 200 or not isinstance(data, dict):
+                source = 'http_cache' if cache['rows']['all'] else 'unavailable'
+                return source, 'History endpoint unavailable; use a current solver or companion server.'
+            if data.get('reset'):
+                for rows in cache['rows'].values():
+                    rows.clear()
+                cache['reset_count'] += 1
+            cache['header'] = data['header']
+            cache['rows']['all'].extend(data['rows'])
+            if boundary is None:
+                cadence = {0: 'nonlinear', 1: 'stage', 2: 'step'}
+                for row in data['rows']:
+                    kind = cadence.get(row.get('status'))
+                    if kind:
+                        cache['rows'][kind].append(row)
+            previous = cache['cursor']
+            cache['cursor'] = data['nextCursor']
+            cache['generation'] = data['generation']
+            if not data['hasMore']:
+                return 'http', ''
+            if previous == cache['cursor']:
+                raise ValueError(
+                    'history server returned a non-advancing cursor')
+            if time.monotonic() >= deadline:
+                break
+        return 'http', 'Catching up with archived history.'
+
+    def _history_series(self, rec, domain, max_points, sampling, revision, *, kind='all', boundary=None):
+        key = (rec['runId'], rec.get('url'), domain, boundary)
         with self._history_lock:
-            cache = self._http_history.setdefault(
-                key, {'rows': [], 'header': [], 'cursor': ''})
-            for _ in range(100):
-                args = {'domain': domain, 'limit': 10000}
-                if boundary is not None:
-                    args['boundary'] = boundary
-                if cache['cursor']:
-                    args['cursor'] = cache['cursor']
-                code, data = self._query_live(
-                    rec, 'GET', '/api/v1/history/query', params=args)
-                if code != 200 or not isinstance(data, dict):
-                    return cache['header'], list(cache['rows']), 'http_cache' if cache['rows'] else 'unavailable', \
-                        'History endpoint unavailable; use a current solver or companion server.'
-                if data.get('reset'):
-                    cache['rows'] = []
-                cache['header'] = data['header']
-                cache['rows'].extend(data['rows'])
-                previous = cache['cursor']
-                cache['cursor'] = data['nextCursor']
-                if not data['hasMore']:
-                    return cache['header'], list(cache['rows']), 'http', ''
-                if previous == cache['cursor']:
-                    raise ValueError(
-                        'history server returned a non-advancing cursor')
-            return cache['header'], list(cache['rows']), 'http', 'Catching up with archived history.'
+            cache = self._http_history.get(key)
+            if cache is None:
+                cache = self._http_history[key] = {
+                    'lock': threading.Lock(), 'header': [], 'cursor': '', 'generation': '',
+                    'reset_count': 0, 'rows': {k: [] for k in ('all', 'nonlinear', 'stage', 'step')},
+                }
+        with cache['lock']:
+            source, warning = self._append_history(
+                cache, rec, domain, boundary)
+            header = cache['header']
+            rows = cache['rows'].get(kind, cache['rows']['all'])
+            signature = (key, kind, max_points, sampling, cache['generation'], cache['reset_count'],
+                         header, len(rows), source, warning)
+            current = hashlib.sha256(repr(signature).encode()).hexdigest()[:24]
+            if revision == current:
+                return {'unchanged': True, 'revision': current}
+            result = _rows_to_columns(header, rows, max_points, sampling)
+            result.update(header=header, source=source,
+                          warning=warning, revision=current)
+            return result
 
     def get_history(
         self,
@@ -558,24 +615,17 @@ class RunCatalog:
         domain: int = 0,
         kind: str = "all",
         max_points: int = 2000,
+        sampling: str = "uniform",
+        revision: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             if run_id not in self._runs:
                 raise KeyError(run_id)
             rec = dict(self._runs[run_id])
 
-        header, rows, source, warning = self._query_history_rows(rec, domain)
-
-        if kind == "nonlinear":
-            rows = [r for r in rows if r.get("status") == 0]
-        elif kind == "step":
-            rows = [r for r in rows if r.get("status") == 2]
-        elif kind == "stage":
-            rows = [r for r in rows if r.get("status") == 1]
-
-        result = _rows_to_columns(header, rows, max_points)
-        result.update({"runId": run_id, "domain": domain,
-                      "kind": kind, "source": source, "header": header, "warning": warning})
+        result = self._history_series(
+            rec, domain, max_points, sampling, revision, kind=kind)
+        result.update(runId=run_id, domain=domain, kind=kind)
         return result
 
     def get_boundary_history(
@@ -584,6 +634,8 @@ class RunCatalog:
         domain: int = 0,
         bc_name: str | None = None,
         max_points: int = 2000,
+        sampling: str = "uniform",
+        revision: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             if run_id not in self._runs:
@@ -621,16 +673,14 @@ class RunCatalog:
             "totalRows": 0,
             "returnedRows": 0,
             "downsampled": False,
+            "sampling": sampling,
             "indices": [],
             "columns": {},
             "header": [],
         }
         if selected:
-            header, rows, source, warning = self._query_history_rows(
-                rec, domain, selected['canonicalName'])
-            series = _rows_to_columns(header, rows, max_points)
-            series["header"] = header
-            series.update(source=source, warning=warning)
+            series = self._history_series(
+                rec, domain, max_points, sampling, revision, boundary=selected['canonicalName'])
 
         return {
             "runId": run_id,

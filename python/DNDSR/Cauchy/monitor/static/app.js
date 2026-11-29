@@ -18,7 +18,9 @@
     verbose: false,
     live: true,
     timer: null,
-    refreshing: false,
+    runsRefreshing: false,
+    selectedRefreshing: false,
+    refreshVersion: 0,
     dirtyOutput: {},
     dirtySteering: {},
     renderedSchemaKey: null,
@@ -365,8 +367,11 @@
     const { x, title: xTitle } = pickX(cols, h.indices || []);
     const logY = $("chk-log").checked;
 
+    const selection = h.downsampled
+      ? ` · ${h.sampling === "tail" ? "latest" : "sampled"} ${h.returnedRows}`
+      : "";
     $("history-meta").textContent =
-      `${h.totalRows} rows (${h.source}${h.downsampled ? `, shown ${h.returnedRows}` : ""})${h.warning ? ` · ${h.warning}` : ""}`;
+      `${h.totalRows} rows (${h.source})${selection}${h.warning ? ` · ${h.warning}` : ""}`;
 
     // 1. Residuals
     const resKeys = (h.header || []).filter((k) => k.startsWith("res_"));
@@ -593,44 +598,75 @@
   }
 
   async function refreshRuns(rescan = true) {
+    if (state.runsRefreshing) return;
+    state.runsRefreshing = true;
     try {
-      const [hub, data] = await Promise.all([
-        api("/api/hub"),
-        api(`/api/runs?rescan=${rescan ? "1" : "0"}`),
-      ]);
+      const data = await api(`/api/runs?statusOnly=1&rescan=${rescan ? "1" : "0"}`);
       state.runs = data.runs || [];
-      $("hub-meta").textContent = `${hub.onlineCount} live · ${hub.runCount} total · ${hub.plotlyAvailable ? "Plotly" : "Canvas"}`;
+      const online = state.runs.filter(run => run.online).length;
+      $("hub-meta").textContent = `${online} live · ${state.runs.length} total · ${window.Plotly ? "Plotly" : "Canvas"}`;
       renderRunList();
       if (!state.selectedRunId && state.runs.length) {
-        await selectRun(state.runs[0].runId);
+        void selectRun(state.runs[0].runId);
+      } else if (state.detail?.summary?.runId === state.selectedRunId) {
+        const current = state.runs.find(run => run.runId === state.selectedRunId);
+        if (current) {
+          const { domainCount, boundaryCount } = state.detail.summary;
+          state.detail.summary = { ...current, domainCount, boundaryCount };
+          renderHeader();
+        }
       }
     } catch (err) {
       toast(`Refresh failed: ${err.message}`, true);
+    } finally {
+      state.runsRefreshing = false;
     }
   }
 
-  async function refreshSelected() {
+  async function refreshSelected({ details = true } = {}) {
     if (!state.selectedRunId) return;
     const rid = state.selectedRunId;
-    const kind = $("sel-kind").value;
+    const version = ++state.refreshVersion;
+    state.selectedRefreshing = true;
+    const tab = state.tab;
+    const root = `/api/runs/${encodeURIComponent(rid)}`;
+    const query = new URLSearchParams({
+      domain: state.domain,
+      maxPoints: $("inp-max-rows").dataset.applied,
+      sampling: $("sel-sampling").value,
+    });
+    const historyQuery = new URLSearchParams(query);
+    historyQuery.set("kind", $("sel-kind").value);
+    if (state.history?.revision) historyQuery.set("revision", state.history.revision);
+    if (state.bcName) query.set("bc", state.bcName);
+    if (state.boundaries?.series?.revision) query.set("revision", state.boundaries.series.revision);
     try {
       const [detail, history, boundaries] = await Promise.all([
-        api(`/api/runs/${encodeURIComponent(rid)}/detail`),
-        api(`/api/runs/${encodeURIComponent(rid)}/history?domain=${state.domain}&kind=${kind}&maxPoints=2000`),
-        api(`/api/runs/${encodeURIComponent(rid)}/boundaries?domain=${state.domain}${state.bcName ? `&bc=${encodeURIComponent(state.bcName)}` : ""}&maxPoints=2000`),
+        details || state.detail?.summary?.runId !== rid ? api(`${root}/detail`) : null,
+        tab === "charts" || tab === "details" ? api(`${root}/history?${historyQuery}`) : null,
+        tab === "boundaries" ? api(`${root}/boundaries?${query}`) : null,
       ]);
-      state.detail = detail;
-      state.history = history;
-      state.boundaries = boundaries;
+      if (rid !== state.selectedRunId || version !== state.refreshVersion) return;
+      if (detail) state.detail = detail;
+      if (history && !history.unchanged) state.history = history;
+      const boundaryChanged = boundaries && !boundaries.series.unchanged;
+      if (boundaries) {
+        if (boundaries.series.unchanged) boundaries.series = state.boundaries.series;
+        state.boundaries = boundaries;
+      }
       $("empty-state").hidden = true;
       $("run-workspace").hidden = false;
       renderHeader();
-      renderCharts();
-      renderBoundaries();
-      renderSteering();
-      renderDetails();
+      if (tab === "charts" && history && !history.unchanged) renderCharts();
+      if (tab === "boundaries" && boundaryChanged) renderBoundaries();
+      if (tab === "steering") renderSteering();
+      if (tab === "details") renderDetails();
     } catch (err) {
-      toast(`Failed to load run: ${err.message}`, true);
+      if (rid === state.selectedRunId && version === state.refreshVersion) {
+        toast(`Failed to load run: ${err.message}`, true);
+      }
+    } finally {
+      if (version === state.refreshVersion) state.selectedRefreshing = false;
     }
   }
 
@@ -638,6 +674,8 @@
     state.selectedRunId = runId;
     state.domain = 0;
     state.bcName = null;
+    state.history = null;
+    state.boundaries = null;
     state.renderedSchemaKey = null;
     renderRunList();
     await refreshSelected();
@@ -660,17 +698,17 @@
     if (name === "boundaries") renderBoundaries();
     if (name === "steering") renderSteering();
     if (name === "details") renderDetails();
+    void refreshSelected({ details: name === "steering" || name === "details" });
   }
 
   function startLoop() {
     clearInterval(state.timer);
-    state.timer = setInterval(async () => {
-      if (!state.live || document.hidden || state.refreshing) return;
-      state.refreshing = true;
-      try {
-        await refreshRuns(true);
-        if (state.selectedRunId) await refreshSelected();
-      } finally { state.refreshing = false; }
+    state.timer = setInterval(() => {
+      if (!state.live || document.hidden) return;
+      void refreshRuns(true);
+      if (!state.selectedRefreshing) {
+        void refreshSelected({ details: state.tab === "steering" || state.tab === "details" });
+      }
     }, Number($("sel-refresh").value));
   }
 
@@ -716,12 +754,40 @@
       state.bcName = null;
       refreshSelected();
     });
-    $("sel-kind").addEventListener("change", refreshSelected);
+    $("sel-kind").addEventListener("change", () => refreshSelected({ details: false }));
+    const sampling = $("sel-sampling");
+    const savedSampling = localStorage.getItem("cauchy_hub_sampling");
+    if (savedSampling === "uniform" || savedSampling === "tail") sampling.value = savedSampling;
+    sampling.addEventListener("change", () => {
+      localStorage.setItem("cauchy_hub_sampling", sampling.value);
+      refreshSelected({ details: false });
+    });
+    const maxRows = $("inp-max-rows");
+    const savedMaxRows = Number(localStorage.getItem("cauchy_hub_max_rows"));
+    if (Number.isSafeInteger(savedMaxRows) && savedMaxRows > 0) maxRows.value = String(savedMaxRows);
+    maxRows.dataset.applied = maxRows.value;
+    maxRows.addEventListener("change", () => {
+      const limit = maxRows.valueAsNumber;
+      if (!Number.isSafeInteger(limit) || limit < 1) {
+        maxRows.value = maxRows.dataset.applied;
+        toast("Max rows must be a positive integer.", true);
+        return;
+      }
+      maxRows.dataset.applied = String(limit);
+      localStorage.setItem("cauchy_hub_max_rows", maxRows.dataset.applied);
+      refreshSelected({ details: false });
+    });
+    maxRows.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") maxRows.blur();
+    });
     $("sel-xaxis").addEventListener("change", () => { renderCharts(); renderBoundaries(); });
     $("chk-log").addEventListener("change", renderCharts);
     $("sel-dynamics").addEventListener("change", renderCharts);
     $("sel-bound-comp").addEventListener("change", renderCharts);
-    $("sel-bc").addEventListener("change", (e) => { state.bcName = e.target.value; refreshSelected(); });
+    $("sel-bc").addEventListener("change", (e) => {
+      state.bcName = e.target.value;
+      refreshSelected({ details: false });
+    });
 
     document.querySelectorAll(".tabbar .tab").forEach((btn) => {
       btn.addEventListener("click", () => setTab(btn.dataset.tab));
@@ -792,6 +858,44 @@
         toast(`Graceful stop queued (${applyAt})`);
         await refreshSelected();
       } catch (err) { toast(`Stop failed: ${err.message}`, true); }
+    });
+
+    const renameDialog = $("rename-dialog");
+    const renameInput = $("inp-rename");
+    $("btn-rename").addEventListener("click", () => {
+      if (!state.selectedRunId || state.detail?.summary?.runId !== state.selectedRunId) return;
+      renameDialog.dataset.runId = state.selectedRunId;
+      renameInput.value = state.detail.summary.label || "";
+      $("rename-error").hidden = true;
+      renameDialog.showModal();
+      renameInput.select();
+    });
+    $("btn-cancel-rename").addEventListener("click", () => renameDialog.close());
+    $("form-rename").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const rid = renameDialog.dataset.runId;
+      const save = $("btn-save-rename");
+      save.disabled = true;
+      try {
+        const updated = await api(`/api/runs/${encodeURIComponent(rid)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ label: renameInput.value.trim() }),
+        });
+        renameDialog.close();
+        const run = state.runs.find((item) => item.runId === rid);
+        if (run) run.label = updated.label;
+        if (state.detail?.summary?.runId === rid) {
+          state.detail.summary.label = updated.label;
+          renderHeader();
+        }
+        renderRunList();
+        await refreshSelected();
+      } catch (err) {
+        $("rename-error").textContent = err.message;
+        $("rename-error").hidden = false;
+      } finally {
+        save.disabled = false;
+      }
     });
 
     $("btn-detach").addEventListener("click", async () => {
