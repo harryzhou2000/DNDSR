@@ -563,6 +563,19 @@ TEST_CASE("Pressure blend selections preserve legacy config layers and CLI overr
     input["defaults"]["numerics"]["riemann"]["pressureRatioStart"] = 1.3;
     CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
 }
+TEST_CASE("Cauchy HDF output resolves Bitshuffle LZ4 without changing gzip defaults")
+{
+    C::Json input{{"output", {{"hdfBitshuffleLZ4", true}, {"checkpointHdfBitshuffleLZ4", true}, {"checkpointHdfChunkSize", 65536}}}};
+    const auto resolved = C::SimulationConfig::Resolve(input, 1);
+    CHECK(resolved.Output().hdfChunkSize == 65536);
+    CHECK(resolved.Output().checkpointHdfBitshuffleLZ4);
+    CHECK(resolved.Domains()[0].settings.visualizationBitshuffleLZ4);
+    input["output"]["hdfDeflateLevel"] = 1;
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
+    input["output"]["hdfDeflateLevel"] = 0;
+    input["output"]["checkpointHdfChunkSize"] = 0;
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
+}
 TEST_CASE("Configured RANS exposes Euler DES and QCR controls without a unit-length substitution")
 {
     C::Json input{{"defaults", {{"equation", {{"transport", "NewtonianFourier"}, {"viscosity", .001}, {"rans", {{"model", "SA"}, {"desScale", .01}, {"desMode", 3}, {"useQCR", true}}}}}, {"numerics", {{"flux", "rusanov"}, {"faceFallback", false}, {"viscousGradient", "polynomial"}}}}}};

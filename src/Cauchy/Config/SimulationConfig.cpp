@@ -2,6 +2,7 @@
 
 #include "DNDS/Config/JsonSchema.hpp"
 #include "DNDS/MPI/Failure.hpp"
+#include "DNDS/Serializer/HDF5Compression.hpp"
 #include <set>
 #include <numeric>
 #include <optional>
@@ -314,7 +315,7 @@ namespace DNDS::Cauchy
         Config::ValidatePartialJsonSchema(data->root["time"], TimeSettings::schema(), "/time");
         Config::ValidatePartialJsonSchema(data->root["restart"], RestartSettings::schema(), "/restart");
         Config::ValidatePartialJsonSchema(data->root["output"], OutputSettings::schema(), "/output");
-        if (data->root["output"].at("hdfDeflateLevel").get<int>() > 0 &&
+        if ((data->root["output"].at("hdfDeflateLevel").get<int>() > 0 || data->root["output"].at("hdfBitshuffleLZ4").get<bool>()) &&
             data->provenance.at("/output/hdfChunkSize") == "schema default")
         {
             data->root["output"]["hdfChunkSize"] = OutputSettings::compressedVisualizationChunkRows;
@@ -328,6 +329,7 @@ namespace DNDS::Cauchy
             domain.settings.restartCheckCoordinates = data->output.restartCheckCoordinates;
             domain.settings.visualizationSharedMesh = data->output.visualizationSharedMesh;
             domain.settings.visualizationChunkSize = data->output.hdfChunkSize;
+            domain.settings.visualizationBitshuffleLZ4 = data->output.hdfBitshuffleLZ4;
             domain.settings.boundaryFacialFluxes = data->output.boundaryFacialFluxes;
         }
         if (data->time.finalTime >= 0)
@@ -463,11 +465,12 @@ namespace DNDS::Cauchy
                                   data->output.control.port >= 0 && data->output.control.port <= 65535 &&
                                   data->output.control.portScanCount >= 1,
                               "invalid Cauchy output controls");
-        DNDS_check_throw_info(data->output.hdfDeflateLevel >= 0 && data->output.hdfDeflateLevel <= 9, "Cauchy output hdfDeflateLevel must be in [0,9]");
-        DNDS_check_throw_info(data->output.hdfChunkSize >= 0 && (data->output.hdfDeflateLevel == 0 || data->output.hdfChunkSize > 0) && data->output.checkpointHdfChunkSize >= 0 &&
-                                  data->output.checkpointHdfDeflateLevel >= 0 && data->output.checkpointHdfDeflateLevel <= 9 &&
-                                  (data->output.checkpointHdfDeflateLevel == 0 || data->output.checkpointHdfChunkSize > 0),
-                              "invalid Cauchy HDF chunk/compression settings");
+        const Serializer::HDF5Compression vtkCompression{data->output.hdfDeflateLevel, data->output.hdfBitshuffleLZ4};
+        const Serializer::HDF5Compression checkpointCompression{data->output.checkpointHdfDeflateLevel, data->output.checkpointHdfBitshuffleLZ4};
+        DNDS_check_throw_info(vtkCompression.Valid() && checkpointCompression.Valid() &&
+                                  data->output.hdfChunkSize >= 0 && (!vtkCompression.Enabled() || data->output.hdfChunkSize > 0) &&
+                                  data->output.checkpointHdfChunkSize >= 0 && (!checkpointCompression.Enabled() || data->output.checkpointHdfChunkSize > 0),
+                              "Cauchy HDF output requires a positive chunk size when using gzip or Bitshuffle + LZ4; select one filter");
         const auto internalVisualization = data->output.implicit.visualizationInterval < 0
                                                ? data->output.implicit.checkpointInterval
                                                : data->output.implicit.visualizationInterval;

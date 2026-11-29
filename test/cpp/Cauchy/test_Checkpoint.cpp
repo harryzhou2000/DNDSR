@@ -699,6 +699,48 @@ TEST_CASE("Mixture visualization shares volume species fields with adjacent boun
     Remove({prefix + ".vtkhdf", boundary});
 }
 #endif
+TEST_CASE("Cauchy Bitshuffle LZ4 output writes readable checkpoint and VTKHDF data")
+{
+    using Compression = DNDS::Serializer::HDF5Compression;
+    int available = Compression::CanWriteBitshuffleLZ4();
+    MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
+    if (!available)
+        return;
+    const auto path = Path("cauchy-bitshuffle-");
+    const auto visualization = path + "_vis";
+    const C::Json input{{"output", {{"hdfBitshuffleLZ4", true}, {"checkpointHdfBitshuffleLZ4", true}, {"checkpointHdfChunkSize", 256}, {"visualizationSharedMesh", false}}},
+                        {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &domainMPI)
+    { return CFVTest::CartesianHexes(domainMPI, 2); };
+    C::Simulation source(config, mpi.comm, factory);
+    source.WriteCheckpoint(path, false);
+    source.WriteVisualization(visualization);
+    const std::pair<std::string, const char *> datasets[]{
+        {path, "state_field_0/values"}, {visualization + ".vtkhdf", "VTKHDF/CellData/rho"}};
+    if (mpi.rank == 0)
+        for (const auto &[filename, name] : datasets)
+        {
+            const auto file = H5Fopen(filename.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            REQUIRE(file >= 0);
+            const auto data = H5Dopen2(file, name, H5P_DEFAULT);
+            REQUIRE(data >= 0);
+            const auto properties = H5Dget_create_plist(data);
+            unsigned int flags = 0, options[5]{};
+            size_t nOptions = 5;
+            CHECK(H5Pget_filter_by_id2(properties, Compression::bitshuffleFilter, &flags, &nOptions, options, 0, nullptr, nullptr) >= 0);
+            CHECK(nOptions == 5);
+            CHECK(options[4] == 2);
+            H5Pclose(properties);
+            H5Dclose(data);
+            H5Fclose(file);
+        }
+    C::Simulation restored(config, mpi.comm, factory);
+    restored.ReadCheckpoint(path, C::CheckpointLoadMode::MeansOnly);
+    CompareEquation(restored.GetDomain(0).Dofs(), source.GetDomain(0).Dofs());
+    Remove({path, visualization + ".vtkhdf", visualization + "_bnd.vtkhdf"});
+}
+
 TEST_CASE("Managed restart selects SA controls before setup and preserves all six fields")
 {
     const auto path = Path("cauchy-sa-config-selection-");

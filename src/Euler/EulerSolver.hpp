@@ -611,6 +611,7 @@ namespace DNDS::Euler
                 std::string vtuFloatEncodeMode = "binary";
                 int hdfChunkSize = 32768;
                 int hdfDeflateLevel = 0;
+                bool hdfBitshuffleLZ4 = false;
                 bool hdfCollOnData = false;
                 bool hdfCollOnMeta = true;
                 bool outVolumeData = true;
@@ -698,6 +699,7 @@ namespace DNDS::Euler
                                DNDS::Config::range(0));
                     DNDS_FIELD(hdfDeflateLevel,             "HDF5 deflate compression level",
                                DNDS::Config::range(0, 9));
+                    DNDS_FIELD(hdfBitshuffleLZ4,            "Use Bitshuffle + LZ4 for VTKHDF. Requires a positive hdfChunkSize and hdfDeflateLevel=0");
                     DNDS_FIELD(hdfCollOnMeta,               "HDF5 collective I/O on metadata");
                     DNDS_FIELD(hdfCollOnData,               "HDF5 collective I/O on data arrays");
                     DNDS_FIELD(outVolumeData,               "Output volume data");

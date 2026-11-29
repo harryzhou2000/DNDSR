@@ -108,6 +108,7 @@ namespace DNDS::Geom
             bool coll_on_data = false;
             bool coll_on_meta = true;
             bool sharedMesh = false; ///< Store immutable mesh datasets as relative HDF5 external links.
+            bool bitshuffleLZ4 = false;
         } hdf5OutSetting;
         struct ElevationInfo
         {
@@ -371,12 +372,13 @@ namespace DNDS::Geom
             double t, MPI_Comm commDup, const HDF5OutSetting *settings,
             const VTKHDFExtraFields &extra = {});
         void PrintMeshCGNS(std::string fname, const t_FBCID_2_Name &fbcid2name, const std::vector<std::string> &allNames);
-        void SetHDF5OutSetting(size_t chunkSiz, int deflateLevel, bool coll_on_data, bool coll_on_meta)
+        void SetHDF5OutSetting(size_t chunkSiz, int deflateLevel, bool coll_on_data, bool coll_on_meta, bool bitshuffleLZ4 = false)
         {
             hdf5OutSetting.chunkSize = chunkSiz;
             hdf5OutSetting.deflateLevel = deflateLevel;
             hdf5OutSetting.coll_on_data = coll_on_data;
             hdf5OutSetting.coll_on_meta = coll_on_meta;
+            hdf5OutSetting.bitshuffleLZ4 = bitshuffleLZ4;
         }
         struct WallDistOptions
         {

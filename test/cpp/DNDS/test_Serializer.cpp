@@ -1493,8 +1493,53 @@ TEST_CASE("SerializerH5 uint8 distributed round-trip")
 }
 
 // ===================================================================
-// SerializerH5 — path and listing
+// SerializerH5 — Bitshuffle LZ4 and path operations
 // ===================================================================
+TEST_CASE("SerializerH5 round-trips Bitshuffle LZ4 typed and raw arrays")
+{
+    const MPIInfo mpi(MPI_COMM_WORLD);
+    int available = S::HDF5Compression::CanWriteBitshuffleLZ4();
+    MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
+    if (!available)
+        return;
+
+    const auto path = TmpH5("h5bitshuffle");
+    FileGuard guard(path, true);
+    constexpr DNDS::index entries = 4096;
+    const int emptyRanks = mpi.size > 1 ? 1 : 0;
+    const size_t count = mpi.rank < emptyRanks ? 0 : entries;
+    std::vector<real> values(entries);
+    std::vector<uint8_t> bytes(count);
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = mpi.rank + real(i / 17);
+    for (size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = uint8_t(mpi.rank + ((i / 8) % 32));
+    const std::vector<S::ByteMemorySegment> segments = bytes.empty()
+                                                           ? std::vector<S::ByteMemorySegment>{}
+                                                           : std::vector<S::ByteMemorySegment>{{0, DNDS::index(bytes.size())}};
+    {
+        S::SerializerH5 ser(mpi);
+        ser.SetChunkAndCompression(256, {0, true});
+        ser.OpenFile(path, false);
+        ser.WriteRealVector("values", values, S::ArrayGlobalOffset_Parts);
+        ser.WriteByteSegments("payload", bytes.data(), bytes.size(), segments, S::ArrayGlobalOffset_Parts);
+        ser.CloseFile();
+    }
+    {
+        S::SerializerH5 ser(mpi);
+        ser.OpenFile(path, true);
+        auto offset = S::ArrayGlobalOffset_Unknown;
+        std::vector<real> actual;
+        ser.ReadRealVector("values", actual, offset);
+        CHECK(actual == values);
+        auto byteOffset = S::ArrayGlobalOffset(DNDS::index(count), entries * std::max(0, mpi.rank - emptyRanks));
+        std::vector<uint8_t> raw(bytes.size());
+        ser.ReadByteSegments("payload", raw.data(), raw.size(), segments, byteOffset);
+        CHECK(raw == bytes);
+        ser.CloseFile();
+    }
+}
+
 TEST_CASE("SerializerH5 path operations")
 {
     MPIInfo mpi(MPI_COMM_WORLD);

@@ -34,7 +34,7 @@ namespace DNDS::Cauchy
         if (!root.is_object() || !root.contains("domains"))
             return root;
         if (root.contains("output") && !root.at("output").contains("hdfChunkSize") &&
-            root.at("output").value("hdfDeflateLevel", 0) > 0)
+            (root.at("output").value("hdfDeflateLevel", 0) > 0 || root.at("output").value("hdfBitshuffleLZ4", false)))
             root["output"]["hdfChunkSize"] = OutputSettings::compressedVisualizationChunkRows;
         Defaults(root, Json{{"time", TimeSettings{}}, {"output", OutputSettings{}}, {"restart", RestartSettings{}}});
         for (auto &domain : root["domains"])

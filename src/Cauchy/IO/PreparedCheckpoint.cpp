@@ -71,7 +71,7 @@ namespace DNDS::Cauchy
         const OutputMeasurement file("checkpoint_file");
         auto serializer = std::make_shared<Serializer::SerializerH5>(mpi);
         const auto output = resolved.contains("output") ? resolved.at("output").get<OutputSettings>() : OutputSettings{};
-        serializer->SetChunkAndDeflate(output.checkpointHdfChunkSize, output.checkpointHdfDeflateLevel);
+        serializer->SetChunkAndCompression(output.checkpointHdfChunkSize, {output.checkpointHdfDeflateLevel, output.checkpointHdfBitshuffleLZ4});
         serializer->OpenFile(path, false);
         serializer->WriteInt("cauchy_format", 6);
         if (data.internal)

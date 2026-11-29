@@ -6,6 +6,7 @@
 #include "DNDS/IO/OutputDir.hpp"
 #include "DNDS/IO/ContentHash.hpp"
 #include "DNDS/Serializer/HDF5Access.hpp"
+#include "DNDS/Serializer/HDF5Compression.hpp"
 #include <array>
 #include <thread>
 #include <filesystem>
@@ -1416,6 +1417,7 @@ namespace DNDS::Geom
     {
         const Serializer::HDF5Access hdf5Access(Serializer::HDF5Mutex());
         const auto hdf5OutSetting = settings ? *settings : this->hdf5OutSetting;
+        const Serializer::HDF5Compression compression{hdf5OutSetting.deflateLevel, hdf5OutSetting.bitshuffleLZ4};
         const bool profileOutput = std::getenv("DNDS_VTKHDF_PROFILE") != nullptr;
         auto profileClock = std::chrono::steady_clock::now();
         auto profileCPU = std::clock();
@@ -1439,15 +1441,18 @@ namespace DNDS::Geom
         FieldTransferDetail::LocalStage(outputMPI, [&]
                                         {
             DNDS_check_throw_info(HasNativeState(), "mesh output requires native authority");
-            DNDS_check_throw_info((hdf5OutSetting.deflateLevel == 0 || hdf5OutSetting.chunkSize > 0) && hdf5OutSetting.chunkSize <= size_t(std::numeric_limits<index>::max()) &&
-                                      hdf5OutSetting.deflateLevel >= 0 && hdf5OutSetting.deflateLevel <= 9,
-                                  "invalid VTKHDF chunk/compression settings"); });
+            DNDS_check_throw_info(compression.Valid() && (!compression.Enabled() || hdf5OutSetting.chunkSize > 0) &&
+                                      hdf5OutSetting.chunkSize <= size_t(std::numeric_limits<index>::max()),
+                                  "invalid VTKHDF chunk/compression settings");
+            DNDS_check_throw_info(!compression.bitshuffleLZ4 || compression.CanWriteBitshuffleLZ4(),
+                                  "VTKHDF Bitshuffle + LZ4 encoder unavailable; check HDF5_PLUGIN_PATH"); });
         const index chunkSize = index(hdf5OutSetting.chunkSize), deflateLevel = hdf5OutSetting.deflateLevel;
-        index settingsRange[]{chunkSize, deflateLevel, hdf5OutSetting.coll_on_data, hdf5OutSetting.coll_on_meta, hdf5OutSetting.sharedMesh,
-                              -chunkSize, -deflateLevel, -index(hdf5OutSetting.coll_on_data), -index(hdf5OutSetting.coll_on_meta), -index(hdf5OutSetting.sharedMesh)};
-        MPI_Allreduce(MPI_IN_PLACE, settingsRange, 10, DNDS_MPI_INDEX, MPI_MIN, commDup);
-        for (int i = 0; i < 5; ++i)
-            DNDS_check_throw_info(settingsRange[i] == -settingsRange[i + 5], "VTKHDF settings differ between ranks");
+        const index bitshuffle = compression.bitshuffleLZ4;
+        index settingsRange[]{chunkSize, deflateLevel, bitshuffle, hdf5OutSetting.coll_on_data, hdf5OutSetting.coll_on_meta, hdf5OutSetting.sharedMesh,
+                              -chunkSize, -deflateLevel, -bitshuffle, -index(hdf5OutSetting.coll_on_data), -index(hdf5OutSetting.coll_on_meta), -index(hdf5OutSetting.sharedMesh)};
+        MPI_Allreduce(MPI_IN_PLACE, settingsRange, 12, DNDS_MPI_INDEX, MPI_MIN, commDup);
+        for (int i = 0; i < 6; ++i)
+            DNDS_check_throw_info(settingsRange[i] == -settingsRange[i + 6], "VTKHDF settings differ between ranks");
         CurrentOutputFieldCounts(*this, arraySiz, vecArraySiz, arraySizPoint, vecArraySizPoint, commDup);
         auto retained = CurrentOutputRead(*this, commDup);
         auto nativeOutput = NativeMeshOutput::Build(*CurrentNativeState(), outputMPI);
@@ -1551,7 +1556,7 @@ namespace DNDS::Geom
         DNDS_assert(herr >= 0);
 
         plist_id = H5Pcreate(H5P_DATASET_XFER);
-        if (hdf5OutSetting.coll_on_data || hdf5OutSetting.deflateLevel > 0)
+        if (hdf5OutSetting.coll_on_data || compression.Enabled())
             herr |= H5Pset_dxpl_mpio(plist_id, H5FD_MPIO_COLLECTIVE);
         else
             herr |= H5Pset_dxpl_mpio(plist_id, H5FD_MPIO_INDEPENDENT);
@@ -1562,13 +1567,9 @@ namespace DNDS::Geom
         hid_t dcpl_id_3arr = H5Pcreate(H5P_DATASET_CREATE);
         if (hdf5OutSetting.chunkSize > 0)
             herr |= H5Pset_chunk(dcpl_id_3arr, 2, chunk_dims.data());
-        DNDS_assert_info(herr >= 0, "h5 error");
-#ifdef H5_HAVE_FILTER_DEFLATE
-        if (hdf5OutSetting.deflateLevel > 0)
-            herr = H5Pset_deflate(dcpl_id, hdf5OutSetting.deflateLevel);
-        if (hdf5OutSetting.deflateLevel > 0)
-            herr = H5Pset_deflate(dcpl_id_3arr, hdf5OutSetting.deflateLevel);
-#endif
+        herr |= compression.Apply(dcpl_id);
+        herr |= compression.Apply(dcpl_id_3arr);
+        DNDS_assert_info(herr >= 0, "VTKHDF chunk/filter setup failed");
         int scalarSize = mpi.rank == mRank ? 1 : 0;
         H5_WriteDataset(VTKHDF_group_id, "NumberOfCells", 1, 0, scalarSize,
                         H5T_NATIVE_LLONG, H5T_NATIVE_LLONG, plist_id, dcpl_id,

@@ -110,7 +110,10 @@ namespace DNDS::Serializer
     {
         DNDS_check_throw_info(!hdf5Access.owns_lock() && h5file == H5I_INVALID_HID,
                               "close the previous HDF5 file before reopening its serializer");
-        hdf5Access = HDF5Access(HDF5Mutex());
+        HDF5Access access(HDF5Mutex());
+        if (!read && compression.bitshuffleLZ4)
+            RowStartCheck(compression.CanWriteBitshuffleLZ4(), "HDF5 Bitshuffle + LZ4 encoder unavailable; check HDF5_PLUGIN_PATH");
+        hdf5Access = std::move(access);
         reading = read;
         cP = "";
         herr_t herr{0};
@@ -332,7 +335,7 @@ namespace DNDS::Serializer
     }
 
     static void H5_WriteDataset(hid_t loc, const char *name, index nGlobal, index nOffset, index nLocal,
-                                hid_t file_dataType, hid_t mem_dataType, hid_t dxpl_id, hid_t dapl_id, int64_t chunksize, int deflateLevel,
+                                hid_t file_dataType, hid_t mem_dataType, hid_t dxpl_id, hid_t dapl_id, int64_t chunksize, HDF5Compression compression,
                                 const void *buf, int dim2 = -1)
     {
         int herr{0};
@@ -349,10 +352,7 @@ namespace DNDS::Serializer
         hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
         if (chunk_dims[0] > 0)
             herr = H5Pset_chunk(dcpl_id, dim2 > 0 ? 2 : 1, chunk_dims.data()), H5CHECK_Set;
-#ifdef H5_HAVE_FILTER_DEFLATE
-        if (deflateLevel > 0)
-            herr = H5Pset_deflate(dcpl_id, deflateLevel), H5CHECK_Set;
-#endif
+        herr = compression.Apply(dcpl_id), H5CHECK_Set;
 
         hid_t dset_id = H5Dcreate(loc, name, file_dataType, fileSpace, H5P_DEFAULT, dcpl_id, dapl_id);
         DNDS_assert_info(H5I_INVALID_HID != dset_id, "dataset create failed");
@@ -372,7 +372,7 @@ namespace DNDS::Serializer
 
     template <typename T = index>
     // using T = index;
-    static void WriteDataVector(const std::string &name, const T *v, size_t size, ArrayGlobalOffset offset, int64_t chunksize, int deflateLevel,
+    static void WriteDataVector(const std::string &name, const T *v, size_t size, ArrayGlobalOffset offset, int64_t chunksize, HDF5Compression compression,
                                 hid_t h5file, bool reading, const std::string &cP, const MPIInfo &mpi, MPI_Comm commDup,
                                 bool coll_on_meta, bool coll_on_data)
     {
@@ -390,8 +390,9 @@ namespace DNDS::Serializer
 
         herr_t herr{0};
         hid_t dxpl_id = H5Pcreate(H5P_DATASET_XFER);
-        //! is this necessary? seems even global-unique vector needs this if deflate is on!
-        if (((offset.isDist() || offset == ArrayGlobalOffset_Parts) && (coll_on_data)) || deflateLevel > 0)
+        // Parallel filtered writes require collective transfers, including
+        // global-unique vectors for which only one rank has payload.
+        if (((offset.isDist() || offset == ArrayGlobalOffset_Parts) && coll_on_data) || compression.Enabled())
             herr = H5Pset_dxpl_mpio(dxpl_id, H5FD_MPIO_COLLECTIVE), H5CHECK_Set;
         else
             herr = H5Pset_dxpl_mpio(dxpl_id, H5FD_MPIO_INDEPENDENT), H5CHECK_Set;
@@ -407,7 +408,7 @@ namespace DNDS::Serializer
             uint64_t nGlobalU = mpi.rank == 0 ? uint64_t(size) : 0;
             MPI::Bcast(&nGlobalU, 1, MPI_UINT64_T, 0, commDup);
             H5_WriteDataset(group_id, name.c_str(), index(nGlobalU), 0, mpi.rank == 0 ? index(size) : 0,
-                            T_H5TYPE, T_H5TYPE, dxpl_id, dapl_id, chunksize, deflateLevel,
+                            T_H5TYPE, T_H5TYPE, dxpl_id, dapl_id, chunksize, compression,
                             v);
         }
         else if (offset == ArrayGlobalOffset_Parts) // now we force it to be
@@ -419,24 +420,24 @@ namespace DNDS::Serializer
             sizeOff -= sizeU;
 
             H5_WriteDataset(group_id, name.c_str(), sizeGlobal, sizeOff, size,
-                            T_H5TYPE, T_H5TYPE, dxpl_id, dapl_id, chunksize, deflateLevel,
+                            T_H5TYPE, T_H5TYPE, dxpl_id, dapl_id, chunksize, compression,
                             v);
             // rank offset array
             std::array<index, 2> offsetC = {index(sizeOff), index(sizeGlobal)};
             H5_WriteDataset(group_id, (name + "::rank_offsets").c_str(), mpi.size + 1, mpi.rank, (mpi.rank == mpi.size - 1) ? 2 : 1,
-                            DNDS_H5T_INDEX(), DNDS_H5T_INDEX(), dxpl_id, dapl_id, chunksize, deflateLevel,
+                            DNDS_H5T_INDEX(), DNDS_H5T_INDEX(), dxpl_id, dapl_id, chunksize, compression,
                             offsetC.data());
         }
         else if (offset.isDist())
         {
 
             H5_WriteDataset(group_id, name.c_str(), offset.size(), offset.offset(), size,
-                            T_H5TYPE, T_H5TYPE, dxpl_id, dapl_id, chunksize, deflateLevel,
+                            T_H5TYPE, T_H5TYPE, dxpl_id, dapl_id, chunksize, compression,
                             v);
             // rank offset array
             std::array<index, 2> offsetC = {offset.offset(), offset.size()};
             H5_WriteDataset(group_id, (name + "::rank_offsets").c_str(), mpi.size + 1, mpi.rank, (mpi.rank == mpi.size - 1) ? 2 : 1,
-                            DNDS_H5T_INDEX(), DNDS_H5T_INDEX(), dxpl_id, dapl_id, chunksize, deflateLevel,
+                            DNDS_H5T_INDEX(), DNDS_H5T_INDEX(), dxpl_id, dapl_id, chunksize, compression,
                             offsetC.data());
         }
         else
@@ -449,15 +450,15 @@ namespace DNDS::Serializer
 
     void SerializerH5::WriteIndexVector(const std::string &name, const std::vector<index> &v, ArrayGlobalOffset offset)
     {
-        WriteDataVector<index>(name, v.data(), v.size(), offset, chunksize, deflateLevel, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
+        WriteDataVector<index>(name, v.data(), v.size(), offset, chunksize, compression, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
     }
     void SerializerH5::WriteRowsizeVector(const std::string &name, const std::vector<rowsize> &v, ArrayGlobalOffset offset)
     {
-        WriteDataVector<rowsize>(name, v.data(), v.size(), offset, chunksize, deflateLevel, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
+        WriteDataVector<rowsize>(name, v.data(), v.size(), offset, chunksize, compression, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
     }
     void SerializerH5::WriteRealVector(const std::string &name, const std::vector<real> &v, ArrayGlobalOffset offset)
     {
-        WriteDataVector<real>(name, v.data(), v.size(), offset, chunksize, deflateLevel, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
+        WriteDataVector<real>(name, v.data(), v.size(), offset, chunksize, compression, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
     }
     void SerializerH5::WriteString(const std::string &name, const std::string &v)
     {
@@ -472,7 +473,7 @@ namespace DNDS::Serializer
             this->WriteString(name + "::ref", refPath);
         else
         {
-            WriteDataVector<index>(name, v->data(), v->size(), offset, chunksize, deflateLevel, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
+            WriteDataVector<index>(name, v->data(), v->size(), offset, chunksize, compression, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
             dedupRegister(v, cP + "/" + name);
         }
     }
@@ -485,7 +486,7 @@ namespace DNDS::Serializer
             this->WriteString(name + "::ref", refPath);
         else
         {
-            WriteDataVector<rowsize>(name, v->data(), v->size(), offset, chunksize, deflateLevel, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
+            WriteDataVector<rowsize>(name, v->data(), v->size(), offset, chunksize, compression, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
             dedupRegister(v, cP + "/" + name);
         }
     }
@@ -936,7 +937,7 @@ namespace DNDS::Serializer
             global[i] = (*v)[i] + data.offset();
         index dummy{};
         WriteDataVector<index>(name, count ? global.data() : &dummy, count, ArrayGlobalOffset_Parts,
-                               chunksize, deflateLevel, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
+                               chunksize, compression, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
         rowStartWrites.insert_or_assign(v.get(), RowStartWriteEntry{v, data, v->size(), cP + "/" + name});
     }
 
@@ -1053,7 +1054,7 @@ namespace DNDS::Serializer
         ByteH5Handle creation{H5Pcreate(H5P_DATASET_CREATE), H5Pclose};
         DNDS_assert_info(group.value >= 0 && transfer.value >= 0 && access.value >= 0 && creation.value >= 0,
                          "Direct byte segment property creation failed");
-        herr_t status = H5Pset_dxpl_mpio(transfer.value, collectiveDataRW || deflateLevel > 0 ? H5FD_MPIO_COLLECTIVE : H5FD_MPIO_INDEPENDENT);
+        herr_t status = H5Pset_dxpl_mpio(transfer.value, collectiveDataRW || compression.Enabled() ? H5FD_MPIO_COLLECTIVE : H5FD_MPIO_INDEPENDENT);
         if (collectiveMetadataRW)
             status |= H5Pset_all_coll_metadata_ops(access.value, true);
         const hsize_t extent = hsize_t(global), maximum = chunksize > 0 ? H5S_UNLIMITED : extent;
@@ -1063,10 +1064,7 @@ namespace DNDS::Serializer
             const hsize_t chunk = hsize_t(chunksize);
             status |= H5Pset_chunk(creation.value, 1, &chunk);
         }
-#ifdef H5_HAVE_FILTER_DEFLATE
-        if (deflateLevel > 0)
-            status |= H5Pset_deflate(creation.value, deflateLevel);
-#endif
+        status |= compression.Apply(creation.value);
         DNDS_assert_info(status >= 0 && space.value >= 0, "Direct byte segment dataset configuration failed");
         ByteH5Handle dataset{H5Dcreate(group.value, name.c_str(), H5T_STD_U8LE, space.value, H5P_DEFAULT, creation.value, access.value), H5Dclose};
         DNDS_assert_info(dataset.value >= 0, "Direct byte segment dataset creation failed");
@@ -1077,7 +1075,7 @@ namespace DNDS::Serializer
         {
             std::array<index, 2> saved{start, global};
             H5_WriteDataset(group.value, (name + "::rank_offsets").c_str(), mpi.size + 1, mpi.rank, mpi.rank == mpi.size - 1 ? 2 : 1,
-                            DNDS_H5T_INDEX(), DNDS_H5T_INDEX(), transfer.value, access.value, chunksize, deflateLevel, saved.data());
+                            DNDS_H5T_INDEX(), DNDS_H5T_INDEX(), transfer.value, access.value, chunksize, compression, saved.data());
         }
     }
 
@@ -1147,7 +1145,7 @@ namespace DNDS::Serializer
 
     void SerializerH5::WriteUint8Array(const std::string &name, const uint8_t *data, index size, ArrayGlobalOffset offset)
     {
-        WriteDataVector<uint8_t>(name, data, size, offset, chunksize, deflateLevel, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
+        WriteDataVector<uint8_t>(name, data, size, offset, chunksize, compression, h5file, reading, cP, mpi, commDup, collectiveMetadataRW, collectiveDataRW);
     }
     void SerializerH5::ReadUint8Array(const std::string &name, uint8_t *data, index &size, ArrayGlobalOffset &offset)
     {

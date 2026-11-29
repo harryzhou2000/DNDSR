@@ -27,6 +27,7 @@ namespace DNDS::Serializer
         std::string type = "H5";
         /// @brief HDF5 gzip deflate level (0 = off, 9 = max).
         int hdfDeflateLevel = 0;
+        bool hdfBitshuffleLZ4 = false;
         /// @brief HDF5 chunk size
         int hdfChunkSize = 0;
         /// @brief Use collective HDF5 I/O for data arrays.
@@ -49,6 +50,7 @@ namespace DNDS::Serializer
                        DNDS::Config::enum_values({"JSON", "H5"}));
             DNDS_FIELD(hdfDeflateLevel,         "HDF5 deflate compression level",
                        DNDS::Config::range(0, 9));
+            DNDS_FIELD(hdfBitshuffleLZ4,        "Use the Bitshuffle + LZ4 HDF5 filter. Requires a positive hdfChunkSize and hdfDeflateLevel=0");
             DNDS_FIELD(hdfChunkSize,            "HDF5 chunk size",
                        DNDS::Config::range(0));
             DNDS_FIELD(hdfCollOnData,           "HDF5 collective I/O on data arrays");
@@ -73,7 +75,7 @@ namespace DNDS::Serializer
             else if (type == "H5")
             {
                 serializerP = std::make_shared<SerializerH5>(mpi);
-                std::dynamic_pointer_cast<SerializerH5>(serializerP)->SetChunkAndDeflate(hdfChunkSize, hdfDeflateLevel);
+                std::dynamic_pointer_cast<SerializerH5>(serializerP)->SetChunkAndCompression(hdfChunkSize, {hdfDeflateLevel, hdfBitshuffleLZ4});
                 std::dynamic_pointer_cast<SerializerH5>(serializerP)->SetCollectiveRW(hdfCollOnMeta, hdfCollOnData);
             }
             else

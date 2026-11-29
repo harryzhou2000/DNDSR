@@ -136,6 +136,29 @@ coherent `external/cccl` headers used by experimental compute arithmetic.
 
 This installs all binary libraries into `external/cfd_externals/install/`.
 
+### Optional Bitshuffle + LZ4 output
+
+Use the HDF5 bundle built with the Bitshuffle plugin. Its build installs
+the plugin in `<prefix>/lib/hdf5/plugin`. From a `cfd_externals` checkout with
+Bitshuffle support, `--libs bitshuffle --prefix <prefix>` also adds the plugin
+to an existing compatible parallel HDF5 installation. If HDF5 or a VTK/Python reader uses
+another search path, add that directory to `HDF5_PLUGIN_PATH` before launching
+the application. Compressed data uses the registered Bitshuffle filter 32008
+with the LZ4 codec. [HDF5 registered filters](https://github.com/HDFGroup/hdf5_plugins/blob/master/docs/RegisteredFilterPlugins.md#bitshuffle)
+
+| Output | Control |
+| --- | --- |
+| Euler VTKHDF | `dataIOControl.hdfBitshuffleLZ4` |
+| Euler checkpoint or partition mesh | `dataIOControl.restartWriter.hdfBitshuffleLZ4` or `dataIOControl.meshPartitionedWriter.hdfBitshuffleLZ4` |
+| Cauchy VTKHDF | `output.hdfBitshuffleLZ4` |
+| Cauchy checkpoint | `output.checkpointHdfBitshuffleLZ4` |
+| Cauchy partition mesh | `defaults.mesh.hdfBitshuffleLZ4` |
+
+Set the selected Boolean to `true` and the corresponding deflate level to
+`0`. The filter requires chunked storage. Cauchy VTKHDF uses 65,536 rows if its
+chunk size is omitted. Set a positive chunk size for Cauchy checkpoints and
+for Euler serializer sections. Existing files keep their original filters.
+
 ## CMake Module Architecture
 
 The build system is split into focused modules under `cmake/`.  The

@@ -174,6 +174,7 @@ namespace DNDS::Cauchy
             auto writer = Geom::DefaultPartitionedMeshWriter();
             writer.hdfChunkSize = domain.settings.mesh.hdfChunkSize;
             writer.hdfDeflateLevel = domain.settings.mesh.hdfDeflateLevel;
+            writer.hdfBitshuffleLZ4 = domain.settings.mesh.hdfBitshuffleLZ4;
             Geom::SerializeMesh(*mesh, bases[id], writer);
             if (mpi.rank == 0)
                 log() << "Partitioned mesh " << domain.placement.name << ": " << bases[id] << archiveSuffix << std::endl;

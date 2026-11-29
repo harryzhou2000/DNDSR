@@ -9,6 +9,7 @@
 #include "MeshFacadeOverlapFixture.hpp"
 #include "NativePeriodicFixtures.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
+#include "DNDS/Serializer/HDF5Compression.hpp"
 #include <hdf5.h>
 #include <filesystem>
 #include <future>
@@ -215,8 +216,20 @@ TEST_CASE("Native VTKHDF owns output buffers without legacy mesh conversion")
 {
     MPIInfo mpi;
     mpi.setWorld();
+    bool bitshuffle = false;
+    SUBCASE("unfiltered") {}
+    SUBCASE("Bitshuffle LZ4")
+    {
+        int available = Serializer::HDF5Compression::CanWriteBitshuffleLZ4();
+        MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
+        if (!available)
+            return;
+        bitshuffle = true;
+    }
     auto fixture = OverlapTest::BuildNativeFixture(mpi);
     auto mesh = fixture.mesh;
+    if (bitshuffle)
+        mesh->SetHDF5OutSetting(32, 0, false, true, true);
     auto stamp = mesh->versions.Stamp();
     auto source = mesh->CurrentNativeState();
     auto read = mesh->AcquireRead(source->Requirements());
@@ -257,6 +270,20 @@ TEST_CASE("Native VTKHDF owns output buffers without legacy mesh conversion")
     {
         auto file = H5Fopen((base + ".vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
         REQUIRE(file >= 0);
+        if (bitshuffle)
+        {
+            const auto dataset = H5Dopen2(file, "/VTKHDF/Points", H5P_DEFAULT);
+            REQUIRE(dataset >= 0);
+            const auto properties = H5Dget_create_plist(dataset);
+            unsigned int flags = 0, options[5]{};
+            size_t nOptions = 5;
+            CHECK(H5Pget_filter_by_id2(properties, Serializer::HDF5Compression::bitshuffleFilter,
+                                       &flags, &nOptions, options, 0, nullptr, nullptr) >= 0);
+            CHECK(nOptions == 5);
+            CHECK(options[4] == 2);
+            H5Pclose(properties);
+            H5Dclose(dataset);
+        }
         auto cellIds = ReadCurrentOutputDataset(file, "/VTKHDF/CellData/cell_id");
         auto nodeIds = ReadCurrentOutputDataset(file, "/VTKHDF/PointData/node_id");
         auto connectivity = ReadCurrentOutputDataset(file, "/VTKHDF/Connectivity");

@@ -160,6 +160,7 @@ namespace DNDS::Cauchy
         bool partitionWallDistance = false, repartition = false;
         int hdfChunkSize = 65536;
         int hdfDeflateLevel = 5;
+        bool hdfBitshuffleLZ4 = false;
         int dimension = 2;
         int elevation = 0, bisect = 0;
         real scale = 1, rotationZDegrees = 0;
@@ -173,6 +174,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(partitionWallDistance, "Include nodal distance vectors to no-slip walls in a partition-only archive");
             DNDS_FIELD(hdfChunkSize, "Partition mesh archive chunk length in stored elements (Runtime payloads are bytes); zero selects contiguous storage and requires hdfDeflateLevel=0");
             DNDS_FIELD(hdfDeflateLevel, "Partition mesh archive gzip level 0..9; zero disables compression, positive requires hdfChunkSize > 0");
+            DNDS_FIELD(hdfBitshuffleLZ4, "Use Bitshuffle + LZ4 for partition mesh archives. Requires hdfChunkSize > 0 and hdfDeflateLevel=0");
             DNDS_FIELD(repartition, "Redistribute a distributed H5 mesh onto the current domain ranks; false restores its saved partitions");
             DNDS_FIELD(dimension, "Geometric dimension, independent of flow component count");
             DNDS_FIELD(elevation, "Native geometry order elevation: 0 keeps input order, 1 elevates to O2", DNDS::Config::range(0, 1));
@@ -739,6 +741,7 @@ namespace DNDS::Cauchy
         bool boundaryFacialFluxes = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
         index visualizationChunkSize = 0;
+        bool visualizationBitshuffleLZ4 = false;
         /// Resolved by pMG. Direct gradients otherwise follow numerics.positivity.
         std::optional<bool> coarseGradientPositivity;
         bool GradientPositivity() const { return coarseGradientPositivity.value_or(numerics.positivity); }
@@ -937,8 +940,10 @@ namespace DNDS::Cauchy
         bool eventLog = true;
         int hdfDeflateLevel = 0;
         index hdfChunkSize = 0;
+        bool hdfBitshuffleLZ4 = false;
         int checkpointHdfDeflateLevel = 0;
         index checkpointHdfChunkSize = 0;
+        bool checkpointHdfBitshuffleLZ4 = false;
         bool boundaryFacialFluxes = false;
         bool checkpointReconstruction = false;
         bool checkpointFullMesh = false;
@@ -971,8 +976,10 @@ namespace DNDS::Cauchy
             DNDS_FIELD(eventLog, "Write plain-text rotating events-rank<N>.log alongside ordinary CLI progress by default; no tee is needed. Uses diagnostics rotation limits");
             DNDS_FIELD(boundaryFacialFluxes, "Write observed face-averaged numerical flux and tangential force in boundary VTKHDF");
             DNDS_FIELD(hdfDeflateLevel, "VTKHDF gzip level 0..9. A positive level with omitted hdfChunkSize selects 65536 rows per chunk");
-            DNDS_FIELD(hdfChunkSize, "VTKHDF chunk length in dataset rows, clamped to each dataset extent; zero selects contiguous storage and requires hdfDeflateLevel=0. Scalar doubles use eight bytes per row");
+            DNDS_FIELD(hdfBitshuffleLZ4, "Use Bitshuffle + LZ4 for VTKHDF with hdfDeflateLevel=0. Omitted hdfChunkSize selects 65536 rows");
+            DNDS_FIELD(hdfChunkSize, "VTKHDF chunk length in dataset rows, clamped to each dataset extent. Zero selects contiguous storage without a filter");
             DNDS_FIELD(checkpointHdfDeflateLevel, "Checkpoint gzip compression level 0..9; zero disables compression. Positive levels require checkpointHdfChunkSize > 0");
+            DNDS_FIELD(checkpointHdfBitshuffleLZ4, "Use Bitshuffle + LZ4 for checkpoints. Requires checkpointHdfChunkSize > 0 and checkpointHdfDeflateLevel=0");
             DNDS_FIELD(checkpointHdfChunkSize, "Checkpoint chunk length in stored dataset elements; zero selects contiguous uncompressed storage. Runtime field payload elements are bytes, not doubles");
             DNDS_FIELD(checkpointFullMesh, "Embed a complete native mesh archive in each checkpoint for independent mesh recovery");
             DNDS_FIELD(finalSnapshot, "Write the final checkpoint and visualization; false keeps histories, diagnostics and scheduled snapshots");

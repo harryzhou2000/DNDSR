@@ -5,6 +5,7 @@
 #include "DNDS/Config/JsonSchema.hpp"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
+#include "DNDS/Serializer/HDF5Compression.hpp"
 #include "Geom/Quadratures/QuadratureBase.hpp"
 #include <set>
 
@@ -45,8 +46,9 @@ namespace DNDS::Cauchy
         else
             settings.implicit.ValidateControls(std::nullopt);
         DNDS_check_throw_info(settings.mesh.dimension == 2 || settings.mesh.dimension == 3, "Cauchy geometric dimension must be 2 or 3");
-        DNDS_check_throw_info(settings.mesh.hdfChunkSize >= 0 && settings.mesh.hdfDeflateLevel >= 0 && settings.mesh.hdfDeflateLevel <= 9 &&
-                                  (settings.mesh.hdfDeflateLevel == 0 || settings.mesh.hdfChunkSize > 0),
+        const Serializer::HDF5Compression meshCompression{settings.mesh.hdfDeflateLevel, settings.mesh.hdfBitshuffleLZ4};
+        DNDS_check_throw_info(meshCompression.Valid() && settings.mesh.hdfChunkSize >= 0 &&
+                                  (!meshCompression.Enabled() || settings.mesh.hdfChunkSize > 0),
                               "invalid mesh archive chunk/compression settings");
         DNDS_check_throw_info(settings.initialField.integrationOrder >= 0 &&
                                   settings.initialField.integrationOrder <= Geom::Elem::INT_ORDER_MAX,

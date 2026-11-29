@@ -47,6 +47,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include "DNDS/Serializer/HDF5Compression.hpp"
 
 namespace DNDS::Serializer
 {
@@ -65,7 +66,7 @@ namespace DNDS::Serializer
         HDF5Access hdf5Access;
 
         int64_t chunksize{0};
-        int deflateLevel{0};
+        HDF5Compression compression;
         bool collectiveMetadataRW = true;
         bool collectiveDataRW = false;
 
@@ -87,10 +88,15 @@ namespace DNDS::Serializer
 
         void SetChunkAndDeflate(int64_t n_chunksize, int n_deflateLevel)
         {
-            if (n_deflateLevel > 0)
-                DNDS_assert_info(n_chunksize > 0, "chunksize must be positive when using deflate!");
+            SetChunkAndCompression(n_chunksize, {n_deflateLevel});
+        }
+
+        void SetChunkAndCompression(int64_t n_chunksize, HDF5Compression selected)
+        {
+            DNDS_check_throw_info(selected.Valid() && n_chunksize >= 0 && (!selected.Enabled() || n_chunksize > 0),
+                                  "HDF5 compression requires a positive chunk size and one filter");
             chunksize = n_chunksize;
-            deflateLevel = n_deflateLevel;
+            compression = selected;
         }
 
         void SetCollectiveRW(bool metadata, bool data)
