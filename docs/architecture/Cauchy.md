@@ -402,14 +402,13 @@ enthalpy/derivative/averaged-state requirements explicitly. Missing inputs or
 unsupported EOS/flux algorithms must fail at preparation. Physical energy flux
 preserves the equation model's conservative energy origin. The plan repository's
 document46 records the accepted redesign and independent-input validation gates.
-The common `FluxInput`/`FluxResult` interface covers Rusanov and all16 Euler
-selections: Roe/Roe_M1..M9, HLLC, HLLEP/HLLEP_V1 and AUSMPWPlus/PlusUp/PlusUp2.
+The common `FluxInput`/`FluxResult` interface covers Rusanov, Roe/Roe_M1..M9,
+HLL, HLLE, HLLC, HLLEP/HLLEP_V1 and AUSMPWPlus/PlusUp/PlusUp2.
 Face and mean thermodynamic inputs remain distinct. Equation preparation also
-supplies the Roe contact projection/right-mode energy data, HLLC shock bounds
-and AUSM interface acoustic scale. `Validate` checks required optional inputs at
+supplies the Roe contact projection/right-mode energy data, HLLE and HLLC
+wave bounds, and the AUSM interface acoustic scale. `Validate` checks required optional inputs at
 an operator boundary; `Evaluate` consumes prepared inputs without EOS calls.
-The scalar CPU implementation is established; CUDA production dispatch remains
-unsupported. HLLC retains the legacy mean/face and moving-grid formula, including
+CPU and CUDA share the pointwise flux arithmetic. HLLC retains the legacy mean/face and moving-grid formula, including
 its documented accuracy limits; parity does not prove general-EOS stability.
 
 | Flux selection | Additional equation-prepared data |
@@ -418,8 +417,21 @@ its documented accuracy limits; parity does not prove general-EOS stability.
 | `Roe_M2` | Facial states and mean acoustic states |
 | `Roe`, `Roe_M1`, `Roe_M3`..`Roe_M9` | Mean acoustic states and Roe velocity/acoustics, total enthalpy, contact-mode energy and inverse contact projection |
 | `HLLEP`, `HLLEP_V1` | Same linearization, with their own numerical wave/dissipation formulas |
+| `HLL` | Facial pressure and sound speed |
+| `HLLE` | Outer wave bounds from the facial states and their perfect-gas Roe average |
 | `HLLC` | Supplied outer shock bounds and mean acoustic/linearization data for legacy signal diagnostics |
 | `AUSMPWPlus`, `AUSMPlusUp`, `AUSMPlusUp2` | Supplied face acoustic scale and mean acoustic states for diagnostics |
+
+HLL takes the minimum left-going and maximum right-going acoustic speeds
+across the two reconstructed states. [Davis (1988)](https://doi.org/10.1137/0909030)
+
+HLLE takes the lower of the left-state and Roe-averaged left-going wave speeds,
+and the upper of the right-state and Roe-averaged right-going wave speeds.
+[Einfeldt (1988)](https://doi.org/10.1137/0725021)
+
+Speeds are relative to the grid. Both use one two-wave formula with bounds
+clipped at zero, which recovers the upwind physical flux in either supersonic
+limit.
 
 Pressure/acoustics are independent of conservative energy in the input contract.
 The perfect-gas provider is the initial implemented thermodynamic adapter; a new
@@ -643,7 +655,7 @@ Roe Jacobian is selected, it uses the combined wave magnitudes with the
 existing face-normal characteristic basis.
 
 The flow flux uses one pressure-ratio ramp for dissipation recovery and
-optional LLF blending. On an interior face, $r$ is the largest pressure
+optional shock-local flux blending. On an interior face, $r$ is the largest pressure
 divided by the smallest pressure across the two cells' pressure stencils.
 A boundary face uses its interior cell's stencil. Under `numerics.riemann`,
 `pressureRatioStart` and `pressureRatioFull` set the endpoints $r_0$ and
@@ -655,8 +667,10 @@ For `constant` or `DES` dissipation, the solver first obtains the face
 coefficient $a$ from the configured value or the DES shielding. It then uses
 $a+(1-a)w$ in the canonical Riemann flux. At $r\ge r_1$ this gives full
 upwinding with the selected solver, including its configured rotation.
-Enabling `pressureLLFBlend` additionally mixes the resulting flux with the
-face-normal LLF flux using fraction $w$ and the same admissible states.
+`pressureBlendFlux` selects `"LLF"` or `"HLLE"` as the face-normal target
+using fraction $w$ and the same admissible states. The default `"none"`
+disables this second operation. Legacy `pressureLLFBlend` values `true` and
+`false` resolve to `"LLF"` and `"none"`, respectively.
 Both operations request pressure bounds independently of `useStencil` and
 act on the five flow components before viscous fluxes are added. Scalar
 convection, the low-order positivity flux and the approximate Jacobian keep

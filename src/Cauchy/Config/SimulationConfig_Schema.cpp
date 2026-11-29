@@ -8,9 +8,11 @@ namespace DNDS::Cauchy
         {
             auto schema = DomainSettings::schema(description);
             auto &fields = schema.at("properties").at("numerics").at("properties").at("riemann").at("properties");
-            for (const auto &[legacy, current] : RiemannSettings::pressureRatioAliases)
+            for (const auto &[legacy, current] : RiemannSettings::pressureInputAliases)
             {
-                Json alias = fields.at(current);
+                Json alias = std::string_view(legacy) == "pressureLLFBlend"
+                                 ? Json{{"type", "boolean"}, {"default", false}}
+                                 : fields.at(current);
                 alias["description"] = std::string("Deprecated alias for ") + current;
                 fields[legacy] = std::move(alias);
             }

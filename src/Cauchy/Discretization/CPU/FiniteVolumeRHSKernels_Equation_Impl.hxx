@@ -11,7 +11,7 @@
 #include "Cauchy/Physics/ACMFlux.hpp"
 #include "Cauchy/Physics/ViscousFlux.hpp"
 #include "Cauchy/Boundary/PerfectGasBoundary.hpp"
-#include "Cauchy/Discretization/PressureLLFBlend.hpp"
+#include "Cauchy/Discretization/PressureFluxBlend.hpp"
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "Cauchy/Riemann/RiemannFluxMath.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -40,6 +40,7 @@ namespace DNDS::Cauchy::CPU
         const int dim = D < 0 ? request.dimension : D;
         const bool viscous = request.viscous;
         const auto &fluxPolicy = request.fluxPolicy;
+        const real shockFluxGamma = fluxPolicy.pressureBlendFlux == Riemann::PressureBlendFlux::HLLE ? equation.Gas().gamma : 0;
         const bool noRsOnWall = fluxPolicy.noRsOnWall;
         const bool noGRPOnWall = fluxPolicy.noGRPOnWall;
         const bool rusanovFlux = fluxPolicy.rusanov;
@@ -488,9 +489,9 @@ namespace DNDS::Cauchy::CPU
                         jump = std::max(jump, request.waveJump(sample.other, 0));
                     fluxSettings.dLambda = std::max(fluxSettings.dLambda, jump);
                 }
-                const real llfWeight = usePressureBounds ? FiniteVolumeDetail::ApplyFacePressureStencil(
-                                                               fluxPolicy, request.useStencil, request.pressureMinimum, iCell, sample.other, fluxSettings)
-                                                         : 0;
+                const real shockWeight = usePressureBounds ? FiniteVolumeDetail::ApplyFacePressureStencil(
+                                                                 fluxPolicy, request.useStencil, request.pressureMinimum, iCell, sample.other, fluxSettings)
+                                                           : 0;
                 const auto faceNormal = fluxSettings.rotation.Enabled() ? request.stencil.FluxFaceNormal(sample.face, sample.side) : normal;
                 auto convection = Riemann::Math::EvaluateDirections(
                     fluxOperator.Kind(), fluxSettings.rotation, meanLeftData.flow.conservative, meanRightData.flow.conservative, normal, faceNormal,
@@ -500,7 +501,8 @@ namespace DNDS::Cauchy::CPU
                         return Riemann::Math::Evaluate(kind, prepared.Input(leftData, rightData, direction, grid), fluxSettings);
                     });
                 auto &flowFlux = convection.flux;
-                FiniteVolumeDetail::BlendFlowToLLF(flowFlux, llfWeight, leftData, rightData, normal, grid);
+                FiniteVolumeDetail::BlendFlowToShockFlux(flowFlux, fluxPolicy.pressureBlendFlux, shockWeight,
+                                                         leftData, rightData, normal, grid, shockFluxGamma);
                 FlowState lowFlowFlux{};
                 if (request.produceLow)
                     lowFlowFlux = Riemann::Rusanov(wallFluxState ? leftData : meanLeftData,

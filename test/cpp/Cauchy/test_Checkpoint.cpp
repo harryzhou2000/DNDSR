@@ -913,19 +913,25 @@ TEST_CASE("Older viscous archives retain primitive gradients and reject a silent
     CHECK(C::CheckpointMetadata::CompatibleConfig(forced) != centered);
     Remove({path});
 }
-TEST_CASE("Resume compares active pressure ramp thresholds across the input-key rename")
+TEST_CASE("Resume compares active pressure blending across legacy and named selections")
 {
     auto current = C::SimulationConfig::Resolve(C::Json::object(), 1).Root();
     auto &fields = current["domains"][0]["settings"]["numerics"]["riemann"];
     fields["dissipationMode"] = "constant";
     fields["dissipationCoefficient"] = .1;
+    fields["pressureBlendFlux"] = "LLF";
     auto previous = current;
     auto &old = previous["domains"][0]["settings"]["numerics"]["riemann"];
     old.erase("pressureRatioStart");
     old.erase("pressureRatioFull");
     old["pressureLLFBlendStart"] = 1.05;
     old["pressureLLFBlendFull"] = 2.;
+    old.erase("pressureBlendFlux");
+    old["pressureLLFBlend"] = true;
     CHECK(C::CheckpointMetadata::CompatibleConfig(current) == C::CheckpointMetadata::CompatibleConfig(previous));
+    fields["pressureBlendFlux"] = "HLLE";
+    CHECK(C::CheckpointMetadata::CompatibleConfig(current) != C::CheckpointMetadata::CompatibleConfig(previous));
+    fields["pressureBlendFlux"] = "LLF";
     fields["pressureRatioFull"] = 3.;
     CHECK(C::CheckpointMetadata::CompatibleConfig(current) != C::CheckpointMetadata::CompatibleConfig(previous));
 }

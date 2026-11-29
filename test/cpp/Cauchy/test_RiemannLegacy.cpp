@@ -9,6 +9,65 @@
 namespace C = DNDS::Cauchy;
 namespace F = C::Riemann;
 namespace L = DNDS::Euler::Gas;
+
+TEST_CASE("HLL and HLLE use face wave bounds and recover both supersonic limits")
+{
+    const auto equation = C::EquationSystem::Resolve(C::EquationSettings{});
+    const auto &gas = equation.Gas();
+    const C::Vector3 normal{1, 0, 0}, reversedNormal{-1, 0, 0}, grid{.3, .2, -.1};
+    const auto unusedMean = equation.PrepareFluxState(gas.Conservative({5., 20., 0., 0., 3.}));
+    for (const auto *name : {"HLL", "HLLE"})
+        for (const double boost : {-7., 0., 7.})
+        {
+            CAPTURE(name);
+            CAPTURE(boost);
+            const double uL = .2 + boost, uR = .8 + boost;
+            const auto left = equation.PrepareFluxState(gas.Conservative({1., uL, .4, -.3, 1.}));
+            const auto right = equation.PrepareFluxState(gas.Conservative({.25, uR, -.1, .2, .6}));
+            const double aL = std::sqrt(gas.gamma), aR = std::sqrt(gas.gamma * .6 / .25);
+            auto sl = std::min(uL - aL, uR - aR) - grid[0];
+            auto sr = std::max(uL + aL, uR + aR) - grid[0];
+            const auto solver = F::RiemannFlux::Resolve(name);
+            if (solver.Kind() == F::Solver::HLLE)
+            {
+                const Eigen::Vector3d vL(uL, .4, -.3), vR(uR, -.1, .2), roeVelocity = (vL + .5 * vR) / 1.5;
+                const double hL = (left.flow.conservative[4] + 1.), hR = (right.flow.conservative[4] + .6) / .25;
+                const double aRoe = std::sqrt((gas.gamma - 1) * ((hL + .5 * hR) / 1.5 - .5 * roeVelocity.squaredNorm()));
+                sl = std::min(uL - aL, roeVelocity.x() - aRoe) - grid[0];
+                sr = std::max(uR + aR, roeVelocity.x() + aRoe) - grid[0];
+            }
+            const auto prepared = equation.PrepareRiemann(solver, left, right, unusedMean, unusedMean, normal, grid);
+            const auto input = prepared.Input(left, right, normal, grid);
+            CHECK(input.leftMean == nullptr);
+            CHECK(input.roe == nullptr);
+            solver.Validate(input);
+            const auto result = solver.Evaluate(input);
+            const auto reverseData = equation.PrepareRiemann(solver, right, left, unusedMean, unusedMean, reversedNormal, grid);
+            const auto reverse = solver.Evaluate(reverseData.Input(right, left, reversedNormal, grid));
+            const auto equalData = equation.PrepareRiemann(solver, left, left, unusedMean, unusedMean, normal, grid);
+            const auto equal = solver.Evaluate(equalData.Input(left, left, normal, grid));
+            const auto fL = F::PhysicalFlux(left.flow, normal, grid), fR = F::PhysicalFlux(right.flow, normal, grid);
+            F::FluxSettings controls;
+            controls.dissipationScale = .35;
+            const auto scaled = solver.Evaluate(input, controls);
+            CHECK(result.acousticMinus == doctest::Approx(std::abs(sl)));
+            CHECK(result.acousticPlus == doctest::Approx(std::abs(sr)));
+            for (int j = 0; j < 5; ++j)
+            {
+                const double middle = (sr * fL[j] - sl * fR[j] +
+                                       sl * sr * (right.flow.conservative[j] - left.flow.conservative[j])) /
+                                      (sr - sl);
+                const double expected = boost > 0 ? fL[j] : boost < 0 ? fR[j]
+                                                                      : middle;
+                const double central = .5 * (fL[j] + fR[j]);
+                CHECK(result.flux[j] == doctest::Approx(expected).epsilon(4e-13).scale(1));
+                CHECK(reverse.flux[j] == doctest::Approx(-expected).epsilon(4e-13).scale(1));
+                CHECK(equal.flux[j] == doctest::Approx(fL[j]).epsilon(4e-13).scale(1));
+                CHECK(scaled.flux[j] == doctest::Approx(central + .35 * (expected - central)).epsilon(4e-13).scale(1));
+            }
+        }
+}
+
 TEST_CASE("Scalar convection uses the caller's fixed dissipation independently of flow flux")
 {
     // Two scalars share a frozen face speed. Acoustic changes/flow selection

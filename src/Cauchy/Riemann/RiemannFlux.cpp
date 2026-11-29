@@ -22,7 +22,9 @@ namespace DNDS::Cauchy::Riemann
             {"HLLEP_V1", Solver::HLLEP_V1},
             {"AUSMPWPlus", Solver::AUSMPWPlus},
             {"AUSMPlusUp", Solver::AUSMPlusUp},
-            {"AUSMPlusUp2", Solver::AUSMPlusUp2}};
+            {"AUSMPlusUp2", Solver::AUSMPlusUp2},
+            {"HLL", Solver::HLL},
+            {"HLLE", Solver::HLLE}};
     }
     using Math::Dot;
     bool RiemannFlux::Available(const std::string &name)
@@ -58,7 +60,7 @@ namespace DNDS::Cauchy::Riemann
         const auto requirements = RequiredInputs();
         DNDS_check_throw_info(!requirements.meanStates || (input.leftMean && input.rightMean), "Riemann flux requires explicit mean-state inputs");
         DNDS_check_throw_info(!requirements.roe || input.roe, "Riemann flux requires an equation-prepared Roe linearization");
-        DNDS_check_throw_info(!requirements.outerWaveBounds || input.outerWaves, "HLLC requires equation-prepared outer wave bounds");
+        DNDS_check_throw_info(!requirements.outerWaveBounds || input.outerWaves, "Riemann flux requires equation-prepared outer wave bounds");
         DNDS_check_throw_info(!requirements.ausmFaceSpeed || input.ausm, "AUSM requires an equation-prepared face acoustic scale");
         DNDS_check_throw_info((_solver != Solver::Roe_M3 && _solver != Solver::Roe_M5) || settings.fixScale > 0,
                               "low-dissipation Roe flux requires a positive fixScale divisor");
@@ -87,8 +89,8 @@ namespace DNDS::Cauchy::Riemann
         }
         if (input.outerWaves)
             DNDS_check_throw_info(std::isfinite(input.outerWaves->left) && std::isfinite(input.outerWaves->right) &&
-                                      (input.outerWaves->left >= 0 || input.outerWaves->right <= 0 || input.outerWaves->left < input.outerWaves->right),
-                                  "invalid transonic HLLC outer wave bounds");
+                                      (_solver != Solver::HLLE || input.outerWaves->left <= input.outerWaves->right),
+                                  "invalid Riemann outer wave bounds");
         if (input.ausm)
             DNDS_check_throw_info(input.ausm->faceSoundSpeed > 0 && std::isfinite(input.ausm->faceSoundSpeed), "invalid AUSM acoustic input");
     }

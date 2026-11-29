@@ -3,7 +3,7 @@
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePointKernels.hpp"
-#include "Cauchy/Discretization/PressureLLFBlend.hpp"
+#include "Cauchy/Discretization/PressureFluxBlend.hpp"
 #include "Physics/RANS/PointKernels.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
 #include "Cauchy/State/RANSState.hpp"
@@ -81,8 +81,12 @@ namespace
     }
 }
 
-TEST_CASE("Flow dissipation and pressure LLF leave RANS convection unchanged")
+TEST_CASE("Flow dissipation and pressure flux blending leave RANS convection unchanged")
 {
+    using Blend = C::Riemann::PressureBlendFlux;
+    auto target = Blend::LLF;
+    SUBCASE("LLF") { target = Blend::LLF; }
+    SUBCASE("HLLE") { target = Blend::HLLE; }
     auto mesh = CFVTest::CartesianHexes(mpi, 4);
     mesh->BuildNodeWallDist([](auto)
                             { return false; });
@@ -95,7 +99,7 @@ TEST_CASE("Flow dissipation and pressure LLF leave RANS convection unchanged")
         {
             settings.numerics.riemann.dissipationMode = C::Riemann::DissipationMode::Constant;
             settings.numerics.riemann.dissipationCoefficient = .1;
-            settings.numerics.riemann.pressureLLFBlend = true;
+            settings.numerics.riemann.pressureBlendFlux = target;
         }
         const auto equation = Equation(settings);
         C::FiniteVolume fv(mesh, settings, equation);

@@ -50,6 +50,7 @@ namespace DNDS::Cauchy
             settings.numerics.riemann.ValidateDissipation(!equation.IsACM(),
                 equation.HasRANS() ? std::string_view(equation.RANS().Settings().model) : "none",
                 equation.HasRANS() ? equation.RANS().Settings().desScale : veryLargeReal);
+            settings.numerics.riemann.ValidatePressureBlend(!equation.IsACM(), !equation.HasMixture());
             if (settings.numerics.riemann.dissipationMode == Riemann::DissipationMode::DES)
                 for (const auto &[zone, condition] : settings.boundaries)
                     DNDS_check_throw_info(condition.kind != "interface",

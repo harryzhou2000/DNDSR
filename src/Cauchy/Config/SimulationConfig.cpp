@@ -36,7 +36,7 @@ namespace DNDS::Cauchy
         std::string CanonicalInputKey(const std::string &path, const std::string &key)
         {
             constexpr std::string_view suffix = "/numerics/riemann";
-            for (const auto &[legacy, current] : RiemannSettings::pressureRatioAliases)
+            for (const auto &[legacy, current] : RiemannSettings::pressureInputAliases)
                 if (key == legacy && path.size() >= suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0)
                     return current;
             return key;
@@ -61,9 +61,11 @@ namespace DNDS::Cauchy
                 for (const auto &[inputKey, child] : patch.items())
                 {
                     const auto key = CanonicalInputKey(path, inputKey);
-                    if (key != inputKey && patch.contains(key))
+                    if (key != inputKey)
                     {
-                        DNDS_check_throw_info(child == patch.at(key), "conflicting pressure-ramp thresholds at " + path + "/" + key);
+                        const auto value = RiemannSettings::LegacyPressureValue(inputKey, child);
+                        DNDS_check_throw_info(!patch.contains(key) || value == patch.at(key), "conflicting pressure settings at " + path + "/" + key);
+                        Merge(target[key], value, path + "/" + Escape(key), source, origins);
                         continue;
                     }
                     if (!target.contains(key))
@@ -89,6 +91,24 @@ namespace DNDS::Cauchy
                 Origin(target, path, source, origins);
             }
         }
+    }
+    Json RiemannSettings::LegacyPressureValue(std::string_view key, const Json &value)
+    {
+        if (key != "pressureLLFBlend")
+            return value;
+        DNDS_check_throw_info(value.is_boolean(), "legacy pressureLLFBlend requires a boolean");
+        return Json(value.get<bool>() ? Riemann::PressureBlendFlux::LLF : Riemann::PressureBlendFlux::None);
+    }
+    void RiemannSettings::NormalizePressureAliases(Json &riemann)
+    {
+        for (const auto &[legacy, current] : pressureInputAliases)
+            if (riemann.contains(legacy))
+            {
+                auto value = LegacyPressureValue(legacy, riemann.at(legacy));
+                DNDS_check_throw_info(!riemann.contains(current) || riemann.at(current) == value, "checkpoint pressure settings conflict");
+                riemann.erase(legacy);
+                riemann[current] = std::move(value);
+            }
     }
     SimulationConfig SimulationConfig::Resolve(const Json &input, int size, const std::vector<ConfigOverride> &overrides)
     {
@@ -195,10 +215,21 @@ namespace DNDS::Cauchy
         for (const auto &override : overrides)
         {
             Json::json_pointer pointer(override.pointer);
+            const auto *value = &override.value;
+            Json canonicalValue;
             if (!pointer.empty())
-                pointer = pointer.parent_pointer() / CanonicalInputKey(pointer.parent_pointer().to_string(), pointer.back());
+            {
+                const auto parent = pointer.parent_pointer();
+                const auto key = CanonicalInputKey(parent.to_string(), pointer.back());
+                if (key != pointer.back())
+                {
+                    canonicalValue = RiemannSettings::LegacyPressureValue(pointer.back(), *value);
+                    value = &canonicalValue;
+                    pointer = parent / key;
+                }
+            }
             DNDS_check_throw_info(!override.pointer.empty() && data->root.contains(pointer), "CLI override must target an existing resolved key: " + override.pointer);
-            Merge(data->root[pointer], override.value, pointer.to_string(), "CLI " + override.pointer, data->provenance);
+            Merge(data->root[pointer], *value, pointer.to_string(), "CLI " + override.pointer, data->provenance);
         }
         DNDS_check_throw_info(data->root["schemaVersion"] == 1, "unsupported resolved schema version");
         DNDS_check_throw_info(data->root["domains"].is_array() && !data->root["domains"].empty(), "resolved Cauchy configuration has no domains");

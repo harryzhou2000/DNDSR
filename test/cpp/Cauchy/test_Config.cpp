@@ -534,16 +534,32 @@ TEST_CASE("Chemical source splitting is explicit and keeps Euler reactor default
     CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
 #endif
 }
-TEST_CASE("Legacy pressure blend thresholds resolve to the shared pressure-ratio ramp")
+TEST_CASE("Pressure blend selections preserve legacy config layers and CLI overrides")
 {
     C::Json input;
-    input["defaults"]["numerics"]["riemann"] = {{"pressureLLFBlendStart", 1.2}, {"pressureRatioFull", 3.}};
-    const auto resolved = C::SimulationConfig::Resolve(input, 1, {{"/domains/0/settings/numerics/riemann/pressureLLFBlendFull", 2.5}});
+    auto &defaults = input["defaults"]["numerics"]["riemann"];
+    defaults = {{"pressureLLFBlend", true}, {"pressureLLFBlendStart", 1.2}, {"pressureRatioFull", 3.}};
+    const std::string path = "/domains/0/settings/numerics/riemann/";
+    const auto resolved = C::SimulationConfig::Resolve(input, 1, {{path + "pressureLLFBlendFull", 2.5}});
     const auto &riemann = resolved.Domains()[0].settings.numerics.riemann;
     CHECK(riemann.pressureRatioStart == 1.2);
     CHECK(riemann.pressureRatioFull == 2.5);
     const auto &fields = resolved.Root()["domains"][0]["settings"]["numerics"]["riemann"];
     CHECK_FALSE(fields.contains("pressureLLFBlendStart"));
+    CHECK_FALSE(fields.contains("pressureLLFBlend"));
+    CHECK(fields["pressureBlendFlux"] == "LLF");
+    const auto off = C::SimulationConfig::Resolve(input, 1, {{path + "pressureLLFBlend", false}});
+    CHECK(off.Domains()[0].settings.numerics.riemann.pressureBlendFlux == C::Riemann::PressureBlendFlux::None);
+    input["profiles"]["shock"]["numerics"]["riemann"]["pressureBlendFlux"] = "HLLE";
+    input["domains"] = {{{"name", "flow"}, {"profiles", {"shock"}}}};
+    const auto withDefaults = C::SimulationConfig::Resolve(input, 1);
+    CHECK(withDefaults.Domains()[0].settings.numerics.riemann.pressureBlendFlux == C::Riemann::PressureBlendFlux::LLF);
+    input["domains"][0]["overrides"]["numerics"]["riemann"]["pressureBlendFlux"] = "HLLE";
+    const auto hlle = C::SimulationConfig::Resolve(input, 1);
+    CHECK(hlle.Domains()[0].settings.numerics.riemann.pressureBlendFlux == C::Riemann::PressureBlendFlux::HLLE);
+    input["defaults"]["numerics"]["riemann"]["pressureBlendFlux"] = "HLLE";
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
+    input["defaults"]["numerics"]["riemann"].erase("pressureBlendFlux");
     input["defaults"]["numerics"]["riemann"]["pressureRatioStart"] = 1.3;
     CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
 }

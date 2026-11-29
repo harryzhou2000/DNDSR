@@ -66,11 +66,11 @@ namespace DNDS::Cauchy::CUDA
     void RHSKernelControls::Validate() const
     {
         DNDS_check_throw_info(std::isfinite(time) && components >= (mechanical ? 4 : 5) && components <= (mechanical ? 6 : 7) && (dimension == 2 || dimension == 3), "invalid CUDA RHS shape/profile");
-        DNDS_check_throw_info(solver >= Riemann::Solver::Rusanov && solver <= Riemann::Solver::AUSMPlusUp2, "unknown CUDA Riemann solver");
+        DNDS_check_throw_info(solver >= Riemann::Solver::Rusanov && solver <= Riemann::Solver::HLLE, "unknown CUDA Riemann solver");
         const auto rotation = fluxPolicy.settings.rotation;
         DNDS_check_throw_info(!rotation.Enabled() ||
                                   (!mechanical && rotation.mode <= Riemann::RotationMode::FaceNormal &&
-                                   rotation.secondary >= Riemann::Solver::Rusanov && rotation.secondary <= Riemann::Solver::AUSMPlusUp2),
+                                   rotation.secondary >= Riemann::Solver::Rusanov && rotation.secondary <= Riemann::Solver::HLLE),
                               "invalid CUDA rotated Riemann dispatch");
         DNDS_check_throw_info(direct || firstOrder || (modes > 0 && modes <= 19), "RHS polynomial degree/shape is missing");
         DNDS_check_throw_info(!primitiveGradient || components == 5, "primitive viscous gradients require pure flow5");

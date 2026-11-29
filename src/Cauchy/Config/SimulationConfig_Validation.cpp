@@ -90,8 +90,7 @@ namespace DNDS::Cauchy
                                   std::isfinite(riemann.pressureRatioFull) && riemann.pressureRatioFull > riemann.pressureRatioStart,
                               "pressure ramp requires finite ratios with 1 <= start < full");
         riemann.ValidateDissipation(equation.system == "compressible", equation.rans.model, equation.rans.desScale);
-        DNDS_check_throw_info(!riemann.pressureLLFBlend || equation.system == "compressible",
-                              "LLF pressure blending requires compressible flow");
+        riemann.ValidatePressureBlend(equation.system == "compressible", equation.eos == "perfectGas");
         PrimitiveValid(settings.initialPrimitive);
         DNDS_check_throw_info(std::isfinite(settings.initialTemperature) && settings.initialTemperature >= 0 &&
                                   (equation.eos != "perfectGas" || settings.initialMassFractions.empty()),
@@ -137,6 +136,14 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(condition.kind == "noSlipWall" || (condition.thermal == "adiabatic" && (condition.kind == "slipWall" || condition.velocity == std::array<real, 3>{0, 0, 0})),
                                   "wall thermal/velocity parameters supplied to a non-wall condition");
         }
+    }
+    void RiemannSettings::ValidatePressureBlend(bool compressible, bool perfectGas) const
+    {
+        using Flux = Riemann::PressureBlendFlux;
+        DNDS_check_throw_info(pressureBlendFlux == Flux::None || pressureBlendFlux == Flux::LLF || pressureBlendFlux == Flux::HLLE,
+                              "unknown pressure blend flux");
+        DNDS_check_throw_info(pressureBlendFlux == Flux::None || compressible, "pressure flux blending requires compressible flow");
+        DNDS_check_throw_info(pressureBlendFlux != Flux::HLLE || perfectGas, "HLLE pressure flux blending requires a perfect-gas equation");
     }
     void RiemannSettings::ValidateDissipation(bool compressible, std::string_view ransModel, real desScale) const
     {

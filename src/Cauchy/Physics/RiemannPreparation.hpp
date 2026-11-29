@@ -24,6 +24,34 @@ namespace DNDS::Cauchy
         }
     };
     using PreparedRiemannData = PreparedRiemannDataT<real>;
+
+    /// Einfeldt bounds from the two face states and the perfect-gas Roe
+    /// average. Compute its sound speed without subtracting kinetic energy
+    /// from total enthalpy at high Mach number.
+    template <class Scalar>
+    DNDS_DEVICE_CALLABLE inline Riemann::WaveBoundsT<Scalar> PerfectGasHLLEBounds(
+        Scalar gamma, const Riemann::AcousticStateT<Scalar> &left, const Riemann::AcousticStateT<Scalar> &right,
+        const Vector3T<Scalar> &normal, const Vector3T<Scalar> &gridVelocity) noexcept
+    {
+        const auto &l = left.flow.conservative, &r = right.flow.conservative;
+        const Scalar rootL = DNDS::Math::ScalarSqrt(l[0]), rootR = DNDS::Math::ScalarSqrt(r[0]);
+        const Scalar wL = rootL / (rootL + rootR), wR = rootR / (rootL + rootR);
+        Scalar unL = 0, unR = 0, deltaV2 = 0;
+        for (int d = 0; d < 3; ++d)
+        {
+            const Scalar vL = l[d + 1] / l[0], vR = r[d + 1] / r[0];
+            unL += (vL - gridVelocity[d]) * normal[d];
+            unR += (vR - gridVelocity[d]) * normal[d];
+            deltaV2 += DNDS::Math::ScalarSquare(vR - vL);
+        }
+        const Scalar uRoe = wL * unL + wR * unR;
+        const Scalar aRoe = DNDS::Math::ScalarSqrt(wL * DNDS::Math::ScalarSquare(left.soundSpeed) +
+                                                   wR * DNDS::Math::ScalarSquare(right.soundSpeed) +
+                                                   Scalar(.5) * (gamma - 1) * wL * wR * deltaV2);
+        return {DNDS::Math::ScalarMin(unL - left.soundSpeed, uRoe - aRoe),
+                DNDS::Math::ScalarMax(unR + right.soundSpeed, uRoe + aRoe)};
+    }
+
     /** @brief Perfect-gas Roe, shock and AUSM physical input producer.
      * @details Host/device shared arithmetic. Inputs are already admissible,
      * in code units and one common Cartesian frame. This is the physics side
@@ -40,6 +68,8 @@ namespace DNDS::Cauchy
     {
         PreparedRiemannDataT<Scalar> data{};
         data.required = Riemann::RequiredInputs(solver);
+        if (solver == Riemann::Solver::HLLE)
+            data.outerWaves = PerfectGasHLLEBounds(gas.gamma, left, right, normal, gridVelocity);
         if (!data.required.meanStates)
             return data;
         data.leftMean = leftMeanData;
@@ -63,7 +93,7 @@ namespace DNDS::Cauchy
             roe.contactEnergy = Scalar(.5) * speedSquared;
             roe.contactProjection = {(roe.enthalpy - speedSquared) / denominator, roe.velocity[0] / denominator, roe.velocity[1] / denominator, roe.velocity[2] / denominator, -1 / denominator};
         }
-        if (data.required.outerWaveBounds)
+        if (solver == Riemann::Solver::HLLC)
         {
             const auto vL = velocity(leftMean), vR = velocity(rightMean);
             const Scalar unL = dot(vL, normal) - dot(gridVelocity, normal), unR = dot(vR, normal) - dot(gridVelocity, normal);

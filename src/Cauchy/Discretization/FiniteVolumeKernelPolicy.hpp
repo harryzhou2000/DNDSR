@@ -13,7 +13,7 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
         bool noRsOnWall = false;
         bool noGRPOnWall = false;
         bool isothermalWallInviscidMirror = false;
-        bool pressureLLFBlend = false;
+        Riemann::PressureBlendFlux pressureBlendFlux = Riemann::PressureBlendFlux::None;
         real pressureRatioStart = 1.05, pressureRatioFull = 2;
         real dissipationCoefficient = 1;
         Riemann::DissipationMode dissipationMode = Riemann::DissipationMode::FullUpwind;
@@ -25,7 +25,7 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
         }
         DNDS_DEVICE_CALLABLE bool NeedsPressureBounds(bool useStencil) const noexcept
         {
-            return (useStencil && pressureStencil) || pressureLLFBlend || dissipationCoefficient < 1;
+            return (useStencil && pressureStencil) || pressureBlendFlux != Riemann::PressureBlendFlux::None || dissipationCoefficient < 1;
         }
     };
 }

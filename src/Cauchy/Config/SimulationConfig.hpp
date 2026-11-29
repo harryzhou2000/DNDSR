@@ -189,15 +189,21 @@ namespace DNDS::Cauchy
     {
         NLOHMANN_JSON_SERIALIZE_ENUM(DissipationMode,
                                      {{DissipationMode::Unknown, nullptr}, {DissipationMode::FullUpwind, "fullUpwind"}, {DissipationMode::Constant, "constant"}, {DissipationMode::DES, "DES"}, {DissipationMode::FullUpwind, 0}, {DissipationMode::Constant, 1}, {DissipationMode::DES, 2}})
+        NLOHMANN_JSON_SERIALIZE_ENUM(PressureBlendFlux,
+                                     {{PressureBlendFlux::Unknown, nullptr}, {PressureBlendFlux::None, "none"}, {PressureBlendFlux::LLF, "LLF"}, {PressureBlendFlux::HLLE, "HLLE"}})
     }
 
     struct RiemannSettings
     {
         real fixScale = 1, incrementScale = 1, dLambda = 0, referenceMach = .1, pressureStencilMin = 1e300;
         bool useStencil = true;
-        bool pressureLLFBlend = false;
-        inline static constexpr std::pair<const char *, const char *> pressureRatioAliases[] = {
-            {"pressureLLFBlendStart", "pressureRatioStart"}, {"pressureLLFBlendFull", "pressureRatioFull"}};
+        Riemann::PressureBlendFlux pressureBlendFlux = Riemann::PressureBlendFlux::None;
+        inline static constexpr std::pair<const char *, const char *> pressureInputAliases[] = {
+            {"pressureLLFBlend", "pressureBlendFlux"},
+            {"pressureLLFBlendStart", "pressureRatioStart"},
+            {"pressureLLFBlendFull", "pressureRatioFull"}};
+        static Json LegacyPressureValue(std::string_view key, const Json &value);
+        static void NormalizePressureAliases(Json &riemann);
         real pressureRatioStart = 1.05, pressureRatioFull = 2;
         Riemann::DissipationMode dissipationMode = Riemann::DissipationMode::FullUpwind;
         real dissipationCoefficient = 1;
@@ -210,20 +216,23 @@ namespace DNDS::Cauchy
             DNDS_FIELD(referenceMach, "Positive AUSM+-up reference Mach cutoff");
             DNDS_FIELD(pressureStencilMin, "AUSMPW+ stencil pressure upper bound; exact scalar input when useStencil is false");
             DNDS_FIELD(useStencil, "Supply cell-face-cell wave/pressure stencils to fluxes that use them; false keeps the explicit scalar inputs");
-            config.field_schema(&T::dissipationMode, "dissipationMode", "Flow5 dissipation before pressure LLF blending; legacy integers 0 through 2 use the same order",
+            config.field_schema(&T::dissipationMode, "dissipationMode", "Flow5 dissipation before pressure flux blending; legacy integers 0 through 2 use the same order",
                                 []() -> nlohmann::ordered_json
                                 {
                                     return {{"default", "fullUpwind"},
                                             {"oneOf", {{{"type", "string"}, {"enum", {"fullUpwind", "constant", "DES"}}}, {{"type", "integer"}, {"minimum", 0}, {"maximum", 2}}}}};
                                 });
             DNDS_FIELD(dissipationCoefficient, "Smooth-region multiplier in constant mode or the unshielded DES region. Pressure jumps restore full canonical upwinding", DNDS::Config::range(0.0, 1.0));
-            DNDS_FIELD(pressureLLFBlend, "Blend the final compressible convective flux toward face-normal LLF using the pressure stencil ratio, independently of useStencil");
-            DNDS_FIELD(pressureRatioStart, "Stencil max/min pressure ratio where full-upwind recovery and optional LLF blending begin");
-            DNDS_FIELD(pressureRatioFull, "Stencil max/min pressure ratio where canonical dissipation is fully restored and optional LLF blending reaches one");
+            config.field_schema(&T::pressureBlendFlux, "pressureBlendFlux", "Blend the final Flow5 flux toward this face-normal flux using the pressure stencil ratio, independently of useStencil",
+                                []() -> Json
+                                { return {{"type", "string"}, {"default", "none"}, {"enum", {"none", "LLF", "HLLE"}}}; });
+            DNDS_FIELD(pressureRatioStart, "Stencil max/min pressure ratio where full-upwind recovery and optional shock-local flux blending begin");
+            DNDS_FIELD(pressureRatioFull, "Stencil max/min pressure ratio where canonical dissipation is fully restored and optional shock-local flux blending reaches one");
             DNDS_FIELD(rotation, "Rotated flux axis: none, velocityJump (cell mean velocities), or faceNormal (face-center normal)");
             DNDS_FIELD(secondaryFlux, "Riemann solver along the rotation axis; empty uses the primary numerics.flux solver");
         }
         void ValidateDissipation(bool compressible, std::string_view ransModel, real desScale) const;
+        void ValidatePressureBlend(bool compressible, bool perfectGas) const;
         Riemann::FluxSettings KernelSettings(Riemann::Solver primary) const
         {
             const auto mode = rotation == "none"           ? Riemann::RotationMode::None

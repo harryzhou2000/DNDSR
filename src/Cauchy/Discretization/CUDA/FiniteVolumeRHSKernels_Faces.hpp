@@ -1,5 +1,5 @@
 #pragma once
-#include "Cauchy/Discretization/PressureLLFBlend.hpp"
+#include "Cauchy/Discretization/PressureFluxBlend.hpp"
 
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Reconstruction.hpp"
 #include "Cauchy/Physics/RiemannPreparation.hpp"
@@ -223,10 +223,10 @@ namespace DNDS::Cauchy::CUDA::Detail
                 jump = std::max(jump, fields.waveJump(sample.other, 0));
             settings.dLambda = std::max(settings.dLambda, jump);
         }
-        const real llfWeight = controls.fluxPolicy.NeedsPressureBounds(controls.useStencil)
-                                   ? FiniteVolumeDetail::ApplyFacePressureStencil(controls.fluxPolicy, controls.useStencil,
-                                                                                  fields.pressureMinimum, sample.cell, sample.other, settings)
-                                   : 0;
+        const real shockWeight = controls.fluxPolicy.NeedsPressureBounds(controls.useStencil)
+                                     ? FiniteVolumeDetail::ApplyFacePressureStencil(controls.fluxPolicy, controls.useStencil,
+                                                                                    fields.pressureMinimum, sample.cell, sample.other, settings)
+                                     : 0;
         Riemann::FluxResult convection;
         const auto faceNormal = settings.rotation.Enabled() ? geometry.stencil.FluxFaceNormal(sample.face, sample.side) : sample.normal;
         if constexpr (std::is_same_v<FluxScalar, real>)
@@ -243,7 +243,8 @@ namespace DNDS::Cauchy::CUDA::Detail
                 return result.status.At(sample.cell, sample.point);
             convection = result.value;
         }
-        FiniteVolumeDetail::BlendFlowToLLF(convection.flux, llfWeight, leftData.value, rightData.value, sample.normal, grid);
+        FiniteVolumeDetail::BlendFlowToShockFlux(convection.flux, controls.fluxPolicy.pressureBlendFlux, shockWeight,
+                                                 leftData.value, rightData.value, sample.normal, grid, gas.gamma);
         std::array<real, Components> flux{}, low{};
         for (int j = 0; j < 5; ++j)
             flux[j] = convection.flux[j];

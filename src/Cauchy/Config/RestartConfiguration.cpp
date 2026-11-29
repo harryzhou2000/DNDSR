@@ -41,15 +41,7 @@ namespace DNDS::Cauchy
         {
             auto &s = domain.at("settings");
             if (s.contains("numerics") && s["numerics"].contains("riemann"))
-                for (const auto &[oldKey, key] : RiemannSettings::pressureRatioAliases)
-                    if (s["numerics"]["riemann"].contains(oldKey))
-                    {
-                        auto &r = s["numerics"]["riemann"];
-                        DNDS_check_throw_info(!r.contains(key) || r.at(key) == r.at(oldKey), "checkpoint pressure-ratio aliases conflict");
-                        auto savedValue = r.at(oldKey);
-                        r.erase(oldKey);
-                        r[key] = std::move(savedValue);
-                    }
+                RiemannSettings::NormalizePressureAliases(s["numerics"]["riemann"]);
             Defaults(s, Json(DomainSettings{}));
             for (auto &bc : s["boundaries"])
                 Defaults(bc, Json(BoundarySettings{}));

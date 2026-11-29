@@ -1,5 +1,7 @@
 #pragma once
 #include "Cauchy/Discretization/FiniteVolumeKernelPolicy.hpp"
+#include "Cauchy/Physics/RiemannPreparation.hpp"
+#include "Cauchy/Riemann/RiemannFluxMath.hpp"
 
 namespace DNDS::Cauchy::FiniteVolumeDetail
 {
@@ -26,32 +28,48 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
             minimum = DNDS::Math::ScalarMin(minimum, bounds(other, 0));
         if (useStencil && policy.pressureStencil)
             settings.pressureStencilMin = DNDS::Math::ScalarMin(settings.pressureStencilMin, minimum);
-        if (!policy.pressureLLFBlend && settings.dissipationScale == 1)
+        const bool blend = policy.pressureBlendFlux != Riemann::PressureBlendFlux::None;
+        if (!blend && settings.dissipationScale == 1)
             return 0;
         real maximum = bounds(own, 1);
         if (other != UnInitIndex)
             maximum = DNDS::Math::ScalarMax(maximum, bounds(other, 1));
         const real weight = PressureRatioWeight(minimum, maximum, policy.pressureRatioStart, policy.pressureRatioFull);
         settings.dissipationScale += weight * (1 - settings.dissipationScale);
-        return policy.pressureLLFBlend ? weight : 0;
+        return blend ? weight : 0;
     }
 
-    DNDS_DEVICE_CALLABLE inline real BlendFluxValue(real flux, real llf, real weight) noexcept
+    DNDS_DEVICE_CALLABLE inline real BlendFluxValue(real flux, real shockFlux, real weight) noexcept
     {
-        return weight == 1 ? llf : (1 - weight) * flux + weight * llf;
+        return weight == 1 ? shockFlux : (1 - weight) * flux + weight * shockFlux;
     }
 
     /// Blend after directional recombination, using the original face normal
     /// and the same admissible face states. The separate PP flux stays intact.
-    DNDS_DEVICE_CALLABLE inline void BlendFlowToLLF(FlowState &flux, real weight,
-                                                    const Riemann::AcousticState &left, const Riemann::AcousticState &right,
-                                                    const Vector3 &normal, const Vector3 &grid) noexcept
+    DNDS_DEVICE_CALLABLE inline void BlendFlowToShockFlux(
+        FlowState &flux, Riemann::PressureBlendFlux kind, real weight,
+        const Riemann::AcousticState &left, const Riemann::AcousticState &right,
+        const Vector3 &normal, const Vector3 &grid, real gamma) noexcept
     {
         if (weight == 0)
             return;
-        const auto llf = Riemann::Rusanov(left, right, normal, grid);
+        FlowState shockFlux;
+        switch (kind)
+        {
+        case Riemann::PressureBlendFlux::HLLE:
+            shockFlux = Riemann::Math::TwoWaveFlux(left, right,
+                                                   Riemann::PhysicalFlux(left.flow, normal, grid),
+                                                   Riemann::PhysicalFlux(right.flow, normal, grid),
+                                                   PerfectGasHLLEBounds(gamma, left, right, normal, grid));
+            break;
+        case Riemann::PressureBlendFlux::LLF:
+            shockFlux = Riemann::Rusanov(left, right, normal, grid);
+            break;
+        default:
+            return;
+        }
         for (int j = 0; j < 5; ++j)
-            flux[j] = BlendFluxValue(flux[j], llf[j], weight);
+            flux[j] = BlendFluxValue(flux[j], shockFlux[j], weight);
     }
 
 }

@@ -285,20 +285,15 @@ namespace DNDS::Cauchy::CheckpointMetadata
                             riemann->erase(name);
                     else
                         (*riemann)["dissipationMode"] = mode;
-                    const bool blend = riemann->value("pressureLLFBlend", false);
+                    RiemannSettings::NormalizePressureAliases(*riemann);
+                    const bool blend = riemann->value("pressureBlendFlux", Riemann::PressureBlendFlux::None) != Riemann::PressureBlendFlux::None;
                     if (!blend)
-                        riemann->erase("pressureLLFBlend");
+                        riemann->erase("pressureBlendFlux");
                     const bool pressureRamp = blend || (mode != Riemann::DissipationMode::FullUpwind && riemann->value("dissipationCoefficient", 1.) < 1);
-                    for (const auto &[legacy, current] : RiemannSettings::pressureRatioAliases)
+                    if (!pressureRamp)
                     {
-                        if (pressureRamp && riemann->contains(legacy) && !riemann->contains(current))
-                        {
-                            Json threshold = riemann->at(legacy);
-                            (*riemann)[current] = std::move(threshold);
-                        }
-                        riemann->erase(legacy);
-                        if (!pressureRamp)
-                            riemann->erase(current);
+                        riemann->erase("pressureRatioStart");
+                        riemann->erase("pressureRatioFull");
                     }
                 }
             }

@@ -5,7 +5,7 @@
 #include "Cauchy/Discretization/ViscousFlux.hpp"
 #include "Cauchy/Physics/PerfectGasCompute.hpp"
 #include "Cauchy/Boundary/PerfectGasBoundary.hpp"
-#include "Cauchy/Discretization/PressureLLFBlend.hpp"
+#include "Cauchy/Discretization/PressureFluxBlend.hpp"
 #include <cstdio>
 #include <cstdlib>
 
@@ -284,14 +284,15 @@ namespace DNDS::Cauchy::CPU
                             jump = std::max(jump, waveInput(sample.other, 0));
                         fluxSettings.dLambda = std::max(fluxSettings.dLambda, jump);
                     }
-                    const real llfWeight = fluxPolicy.NeedsPressureBounds(request.useStencil)
-                                               ? FiniteVolumeDetail::ApplyFacePressureStencil(fluxPolicy, request.useStencil, pressureInput, iCell, sample.other, fluxSettings)
-                                               : 0;
+                    const real shockWeight = fluxPolicy.NeedsPressureBounds(request.useStencil)
+                                                 ? FiniteVolumeDetail::ApplyFacePressureStencil(fluxPolicy, request.useStencil, pressureInput, iCell, sample.other, fluxSettings)
+                                                 : 0;
                     const auto faceNormal = fluxSettings.rotation.Enabled() ? request.stencil.FluxFaceNormal(iFace, side) : normal;
                     auto flux = EvaluatePerfectGasRiemann(gas, fluxOperator.Kind(), leftFlux, rightFlux, leftMeanData, rightMeanData,
                                                           normal, gridVelocity, faceNormal, fluxSettings)
                                     .flux;
-                    FiniteVolumeDetail::BlendFlowToLLF(flux, llfWeight, leftFlux, rightFlux, normal, gridVelocity);
+                    FiniteVolumeDetail::BlendFlowToShockFlux(flux, fluxPolicy.pressureBlendFlux, shockWeight,
+                                                             leftFlux, rightFlux, normal, gridVelocity, gas.gamma);
                     FlowState lowFlux{};
                     if (produceLow)
                         lowFlux = wallFluxState ? Riemann::Rusanov(leftFlux, rightFlux, normal, gridVelocity) : Riemann::Rusanov(leftMeanData, rightMeanData, normal, gridVelocity);

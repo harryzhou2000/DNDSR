@@ -68,7 +68,6 @@ namespace DNDS::Cauchy::Riemann::Math
     DNDS_DEVICE_CALLABLE inline Scalar NormalSpeed(const AcousticStateT<Scalar> &state, const FluxInputT<Scalar> &input) { return Dot(Relative(Velocity(state), input.gridVelocity), input.normal); }
     template <class Scalar>
     DNDS_DEVICE_CALLABLE inline const AcousticStateT<Scalar> &Mean(const FluxInputT<Scalar> &input, bool left) { return left ? (input.leftMean ? *input.leftMean : input.left) : (input.rightMean ? *input.rightMean : input.right); }
-    DNDS_DEVICE_CALLABLE inline bool AUSM(Solver kind) { return kind >= Solver::AUSMPWPlus; }
     DNDS_DEVICE_CALLABLE inline bool Roe(Solver kind) { return kind >= Solver::Roe && kind <= Solver::Roe_M9; }
 
     /// The secondary solver acts along the rotation axis, and the primary
@@ -354,13 +353,32 @@ namespace DNDS::Cauchy::Riemann::Math
         return result;
     }
 
+    /// Clip the wave speeds at zero so the same formula covers both
+    /// supersonic limits and the intermediate HLL state.
+    template <class Scalar>
+    DNDS_DEVICE_CALLABLE inline FlowStateT<Scalar> TwoWaveFlux(
+        const AcousticStateT<Scalar> &left, const AcousticStateT<Scalar> &right,
+        const FlowStateT<Scalar> &fluxLeft, const FlowStateT<Scalar> &fluxRight, WaveBoundsT<Scalar> bounds) noexcept
+    {
+        const Scalar sl = DNDS::Math::ScalarMin(bounds.left, Scalar(0));
+        const Scalar sr = DNDS::Math::ScalarMax(bounds.right, Scalar(0));
+        const Scalar span = sr - sl;
+        const Scalar denominator = span > 0 ? span : Scalar(1);
+        const Scalar weightL = span > 0 ? sr / denominator : Scalar(.5);
+        const Scalar weightR = span > 0 ? -sl / denominator : Scalar(.5);
+        const Scalar jumpWeight = weightL * sl;
+        FlowStateT<Scalar> flux;
+        for (int j = 0; j < 5; ++j)
+            flux[j] = weightL * fluxLeft[j] + weightR * fluxRight[j] +
+                      jumpWeight * (right.flow.conservative[j] - left.flow.conservative[j]);
+        return flux;
+    }
+
     template <class Scalar>
     DNDS_DEVICE_CALLABLE inline FluxResultT<Scalar> Evaluate(Solver solver, const FluxInputT<Scalar> &input, const FluxSettingsT<Scalar> &settings) noexcept
     {
         const auto &left = input.left.flow.conservative, &right = input.right.flow.conservative;
         const auto fluxLeft = PhysicalFlux(input.left.flow, input.normal, input.gridVelocity), fluxRight = PhysicalFlux(input.right.flow, input.normal, input.gridVelocity);
-        const auto &meanL = Mean(input, true), &meanR = Mean(input, false);
-        const Scalar uL = NormalSpeed(meanL, input), uR = NormalSpeed(meanR, input);
         FluxResultT<Scalar> result{};
         const Scalar alpha = settings.dissipationScale;
         const auto blendWithCentral = [&]()
@@ -380,7 +398,22 @@ namespace DNDS::Cauchy::Riemann::Math
                 result.flux[j] = Scalar(.5) * (fluxLeft[j] + fluxRight[j] - alpha * dissipation[j]);
             return result;
         }
-        if (AUSM(solver))
+        if (solver == Solver::HLL || solver == Solver::HLLE)
+        {
+            const Scalar uL = NormalSpeed(input.left, input), uR = NormalSpeed(input.right, input);
+            const auto bounds = solver == Solver::HLLE
+                                    ? *input.outerWaves
+                                    : WaveBoundsT<Scalar>{DNDS::Math::ScalarMin(uL - input.left.soundSpeed, uR - input.right.soundSpeed),
+                                                          DNDS::Math::ScalarMax(uL + input.left.soundSpeed, uR + input.right.soundSpeed)};
+            result.flux = TwoWaveFlux(input.left, input.right, fluxLeft, fluxRight, bounds);
+            result.acousticMinus = DNDS::Math::ScalarAbs(bounds.left);
+            result.contact = DNDS::Math::ScalarAbs(Scalar(.5) * (uL + uR));
+            result.acousticPlus = DNDS::Math::ScalarAbs(bounds.right);
+            return blendWithCentral();
+        }
+        const auto &meanL = Mean(input, true), &meanR = Mean(input, false);
+        const Scalar uL = NormalSpeed(meanL, input), uR = NormalSpeed(meanR, input);
+        if (IsAUSM(solver))
         {
             result.flux = AUSMFlux(solver, input, settings);
             const Scalar u = Scalar(.5) * (uL + uR), a = DNDS::Math::ScalarMax(meanL.soundSpeed, meanR.soundSpeed);

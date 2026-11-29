@@ -17,7 +17,7 @@ TEST_CASE("Transverse wave jump uses supplied acoustic data and is side-frame in
     CHECK(F::TransverseSignalJump(left, right, {0, 1, 0}) == 11);
     for (const auto *name : {"Roe_M6", "Roe_M8", "Roe_M9", "HLLEP", "HLLEP_V1"})
         CHECK(F::RiemannFlux::Resolve(name).UsesTransverseSignal());
-    for (const auto *name : {"Roe", "Roe_M7", "rusanov", "HLLC", "AUSMPWPlus"})
+    for (const auto *name : {"Roe", "Roe_M7", "rusanov", "HLL", "HLLE", "HLLC", "AUSMPWPlus"})
         CHECK_FALSE(F::RiemannFlux::Resolve(name).UsesTransverseSignal());
     CHECK(F::RiemannFlux::Resolve("AUSMPWPlus").UsesPressureStencil());
     CHECK_FALSE(F::RiemannFlux::Resolve("Roe_M9").UsesPressureStencil());
@@ -81,7 +81,7 @@ TEST_CASE("Every flux accepts external thermodynamics and transforms covariantly
     const F::AUSMData ausm{8};
     constexpr double offset = -1234;
     for (const auto *name : {"rusanov", "Roe", "Roe_M1", "Roe_M2", "Roe_M3", "Roe_M4", "Roe_M5", "Roe_M6", "Roe_M7", "Roe_M8", "Roe_M9",
-                             "HLLC", "HLLEP", "HLLEP_V1", "AUSMPWPlus", "AUSMPlusUp", "AUSMPlusUp2"})
+                             "HLL", "HLLE", "HLLC", "HLLEP", "HLLEP_V1", "AUSMPWPlus", "AUSMPlusUp", "AUSMPlusUp2"})
     {
         CAPTURE(name);
         const auto solver = F::RiemannFlux::Resolve(name);
@@ -144,7 +144,7 @@ namespace
         // This fixture deliberately supplies external thermodynamics. The same
         // gas-agnostic formula is instantiated, rather than a reduced-precision
         // reimplementation with a different pressure/energy convention.
-        for (int iSolver = int(F::Solver::Rusanov); iSolver <= int(F::Solver::AUSMPlusUp2); ++iSolver)
+        for (int iSolver = int(F::Solver::Rusanov); iSolver <= int(F::Solver::HLLE); ++iSolver)
         {
             CAPTURE(iSolver);
             const auto expected = F::Math::Evaluate(F::Solver(iSolver), reference, F::FluxSettings{});

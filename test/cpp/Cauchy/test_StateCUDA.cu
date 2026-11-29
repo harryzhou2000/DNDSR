@@ -1001,7 +1001,7 @@ TEST_CASE("P1 WBAP_Barth limits the WBAP result before gradient PP on CPU and CU
     }
 }
 
-TEST_CASE("Packed pressure stencil and LLF blending agree on CPU and CUDA")
+TEST_CASE("Packed pressure stencil and shock-local flux blending agree on CPU and CUDA")
 {
     const auto mpi = CauchyTest::WorldMPI();
     const auto mesh = CFVTest::CartesianHexes(mpi, 4);
@@ -1016,13 +1016,13 @@ TEST_CASE("Packed pressure stencil and LLF blending agree on CPU and CUDA")
         settings.numerics.reconstruction = modal ? "variational" : "gradient";
         settings.numerics.cfv.maxOrder = modal ? 3 : 1;
         settings.numerics.cfv.SORInstead = false;
-        settings.numerics.flux = "AUSMPWPlus";
-        settings.numerics.riemann.pressureLLFBlend = !modal;
+        settings.numerics.flux = modal ? "HLL" : "AUSMPWPlus";
+        settings.numerics.riemann.pressureBlendFlux = modal ? C::Riemann::PressureBlendFlux::HLLE : C::Riemann::PressureBlendFlux::LLF;
         settings.numerics.riemann.useStencil = !modal;
         settings.numerics.riemann.dissipationMode = C::Riemann::DissipationMode::Constant;
         settings.numerics.riemann.dissipationCoefficient = .25;
         settings.numerics.riemann.rotation = "velocityJump";
-        settings.numerics.riemann.secondaryFlux = "Roe_M9";
+        settings.numerics.riemann.secondaryFlux = modal ? "HLLE" : "Roe_M9";
         settings.execution.kernels.rhsMapping = modal ? "ctaSegments" : "thread";
         const auto equation = C::EquationSystem::Resolve(settings.equation);
         const C::FiniteVolume cpu(mesh, settings, equation);

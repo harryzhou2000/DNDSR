@@ -2649,29 +2649,33 @@ TEST_CASE("Stateless RHS consumes packed auxiliary views and preserves frozen in
     }
 }
 
-TEST_CASE("Pressure stencil blends the final rotated flux toward face-normal LLF")
+TEST_CASE("Pressure stencil blends the final rotated flux toward the selected face-normal flux")
 {
+    using Blend = C::Riemann::PressureBlendFlux;
+    auto target = Blend::LLF;
+    SUBCASE("LLF") { target = Blend::LLF; }
+    SUBCASE("HLLE") { target = Blend::HLLE; }
     const auto mesh = CFVTest::CartesianHexes(mpi, 4);
     for (const bool generic : {false, true})
         for (const double ratio : {1.04, 1.525, 2.1})
         {
             CAPTURE(generic);
             CAPTURE(ratio);
-            const auto evaluate = [&](bool blend, bool llf, double coefficient = 1, bool smoothReference = false)
+            const auto evaluate = [&](Blend blend, bool direct, double coefficient = 1, bool smoothReference = false)
             {
                 C::DomainSettings settings;
                 settings.boundaries["7"].kind = "extrapolate";
                 settings.numerics.reconstruction = "gradient";
                 settings.numerics.cfv.maxOrder = 1;
-                settings.numerics.flux = llf ? "rusanov" : "HLLC";
+                settings.numerics.flux = direct ? (target == Blend::LLF ? "rusanov" : "HLLE") : "HLLC";
                 auto &riemann = settings.numerics.riemann;
                 riemann.useStencil = false;
-                if (!llf)
+                if (!direct)
                 {
                     riemann.rotation = "velocityJump";
                     riemann.secondaryFlux = "Roe_M9";
                 }
-                riemann.pressureLLFBlend = blend;
+                riemann.pressureBlendFlux = blend;
                 if (smoothReference)
                 {
                     riemann.pressureRatioStart = 3;
@@ -2684,7 +2688,7 @@ TEST_CASE("Pressure stencil blends the final rotated flux toward face-normal LLF
                 }
                 const auto equation = C::EquationSystem::Resolve(settings.equation);
                 C::FiniteVolume fv(mesh, settings, equation);
-                CHECK(fv.CompleteRHSAuxiliaryRequest().cellPressureMinimum == (blend || coefficient < 1));
+                CHECK(fv.CompleteRHSAuxiliaryRequest().cellPressureMinimum == (blend != Blend::None || coefficient < 1));
                 auto state = fv.Metrics().BuildField(5), residual = fv.Metrics().BuildField(5);
                 {
                     auto write = state.Owned().Write();
@@ -2706,8 +2710,8 @@ TEST_CASE("Pressure stencil blends the final rotated flux toward face-normal LLF
                 engine.Synchronize();
                 return residual.Owned();
             };
-            const auto base = evaluate(false, false), llf = evaluate(false, true), blend = evaluate(true, false);
-            const auto a = base.Read(), b = llf.Read(), c = blend.Read();
+            const auto base = evaluate(Blend::None, false), shock = evaluate(Blend::None, true), blend = evaluate(target, false);
+            const auto a = base.Read(), b = shock.Read(), c = blend.Read();
             const double weight = ratio < 1.05 ? 0. : ratio > 2 ? 1.
                                                                 : .5;
             double difference = 0;
@@ -2721,7 +2725,7 @@ TEST_CASE("Pressure stencil blends the final rotated flux toward face-normal LLF
             MPI_Allreduce(MPI_IN_PLACE, &difference, 1, MPI_DOUBLE, MPI_MAX, mpi.comm);
             CHECK(difference > 1e-5);
             {
-                const auto central = evaluate(false, false, 0, true), guarded = evaluate(false, false, .25), combined = evaluate(true, false, .25);
+                const auto central = evaluate(Blend::None, false, 0, true), guarded = evaluate(Blend::None, false, .25), combined = evaluate(target, false, .25);
                 const auto d = central.Read(), e = combined.Read(), g = guarded.Read();
                 const double alpha = .25 + .75 * weight;
                 for (DNDS::index cell = 0; cell < a.View().RowCount(); ++cell)

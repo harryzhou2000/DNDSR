@@ -51,7 +51,9 @@ namespace DNDS::Cauchy::Riemann
         HLLEP_V1,
         AUSMPWPlus,
         AUSMPlusUp,
-        AUSMPlusUp2
+        AUSMPlusUp2,
+        HLL,
+        HLLE
     };
 
     enum class DissipationMode
@@ -60,6 +62,14 @@ namespace DNDS::Cauchy::Riemann
         FullUpwind = 0,
         Constant = 1,
         DES = 2
+    };
+
+    enum class PressureBlendFlux
+    {
+        Unknown = -1,
+        None,
+        LLF,
+        HLLE
     };
 
     enum class RotationMode
@@ -75,14 +85,20 @@ namespace DNDS::Cauchy::Riemann
         DNDS_DEVICE_CALLABLE bool Enabled() const noexcept { return mode != RotationMode::None; }
     };
 
+    DNDS_DEVICE_CALLABLE constexpr bool IsAUSM(Solver solver)
+    {
+        return solver >= Solver::AUSMPWPlus && solver <= Solver::AUSMPlusUp2;
+    }
+
     /// Pure scheme metadata, shared by host preparation and device point code.
     DNDS_DEVICE_CALLABLE constexpr Requirements RequiredInputs(Solver solver)
     {
         const bool roe = solver >= Solver::Roe && solver <= Solver::Roe_M9;
         const bool linearization = (roe && solver != Solver::Roe_M2) ||
                                    solver == Solver::HLLEP || solver == Solver::HLLEP_V1 || solver == Solver::HLLC;
-        return {true, true, linearization, solver != Solver::Rusanov, linearization,
-                solver == Solver::HLLC, solver >= Solver::AUSMPWPlus};
+        const bool twoWave = solver == Solver::HLL || solver == Solver::HLLE;
+        return {true, true, linearization, solver != Solver::Rusanov && !twoWave, linearization,
+                solver == Solver::HLLC || solver == Solver::HLLE, IsAUSM(solver)};
     }
 
     /// Equation-prepared Roe linearization. contactProjection is a row of its

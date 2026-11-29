@@ -137,7 +137,7 @@ TEST_CASE("Shared perfect-gas Riemann arithmetic agrees on CUDA for all schemes 
     const auto input = host.To(device);
     R::Array<real> output(R::RowLayout::Dense(rows, 8), device);
     for (const auto *name : {"rusanov", "Roe", "Roe_M1", "Roe_M2", "Roe_M3", "Roe_M4", "Roe_M5", "Roe_M6", "Roe_M7", "Roe_M8", "Roe_M9",
-                             "HLLC", "HLLEP", "HLLEP_V1", "AUSMPWPlus", "AUSMPlusUp", "AUSMPlusUp2"})
+                             "HLL", "HLLE", "HLLC", "HLLEP", "HLLEP_V1", "AUSMPWPlus", "AUSMPlusUp", "AUSMPlusUp2"})
     {
         CAPTURE(name);
         const auto flux = C::Riemann::RiemannFlux::Resolve(name);
