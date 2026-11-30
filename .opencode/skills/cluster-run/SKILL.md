@@ -1,6 +1,6 @@
 ---
 name: cluster-run
-description: Prepare, submit, monitor, and record jobs on Slurm or another batch-scheduled cluster. Use when compilation or execution must obtain compute resources through a scheduler; use numerical-experiment instead for local or direct-SSH runs without a scheduler.
+description: Prepare, build, submit, monitor, and record jobs on a batch-scheduled cluster, including explicitly requested cross-builds. Use numerical-experiment for local or direct-SSH runs without a scheduler.
 ---
 
 # Cluster Run
@@ -119,6 +119,32 @@ or other external side effects by itself.
   matrix; do not create an extra pilot run. If it fails, diagnose and retry
   only that member before releasing the rest.
 
+## Workstation Cross-builds
+
+Cross-build when the user explicitly requests it for an identified cluster and
+provides a directory for the cross-build. Use that directory for source,
+target toolchains and sysroots, build outputs, and receipts. Follow the selected
+cluster profile and `cross-build/README.md` in the cluster helper repository
+for the compiler, MPI and scientific-library prerequisites and capture scripts.
+Resolve the helper from `running/clusters` or the user-supplied location.
+
+- Keep each target ABI separate. Match the target CPU architecture, glibc,
+  compiler runtime, MPI, and installed `cfd_externals` revision. For CUDA,
+  also match the toolkit, device architecture, AmgX and NCCL build. Record
+  captured dependency prefixes and keep them distinct from workstation-native
+  dependencies. A target sysroot can contain a captured or separately staged
+  target-specific externals install.
+- Prefer a full source build when the target toolchain is available. When
+  relinking a native capture, use host objects, device-link objects and static
+  archives from a consistent build. Rebuild the affected objects and repeat
+  the device link when required by a source change.
+- Record the source revision, toolchain and dependency manifests, build flags,
+  executable checksum and validation results. On the target login, check the
+  architecture, device images and loaded libraries without an allocation.
+  A CUDA driver stub may be used for the loader check on a driverless login.
+  Keep it out of production launch environments. Loader checks establish
+  linkage. Transport and GPU execution need their own runtime evidence.
+
 ## Workflow
 
 1. Read [the cluster protocol](references/cluster_protocol.md). If the chosen
@@ -133,7 +159,7 @@ or other external side effects by itself.
 4. Inspect the remote checkout once. By default, update the established remote
    checkout rather than creating another clone. Never silently destroy dirty
    work; follow the source-state decision tree in the protocol.
-5. Treat the canonical checkout as the owner of the cluster's one shared
+5. For a native build, treat the canonical checkout as the owner of the cluster's one shared
    `venv/` and populated `external/` dependencies. Use the build directory
    paired with each source checkout, but do not create another venv or rebuild
    another private copy of externals for a standalone build/worktree. Link or
