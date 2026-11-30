@@ -190,6 +190,19 @@ Resolve the helper from `running/clusters` or the user-supplied location.
 9. Fetch compact logs, manifests, profiles, tables, and plots. Leave ordinary
    raw solver output in the configured remote data tree.
 
+## Forwarding a Running Job's Endpoint
+
+Use [scripts/slurm_ssh_forward.py](../../../scripts/slurm_ssh_forward.py)
+from the workstation when the service listens on a compute node's loopback
+address. Give it the login SSH alias, running Slurm job ID, service node and
+port, and a free port on the login and workstation. The two SSH listeners
+bind to loopback. The login relay verifies the allocation and closes both
+forwards when the job stops or moves, or when the workstation disconnects.
+For a detached tunnel, run it under a transient user service with
+`systemd-run --user --collect` where available.
+Use the site's configured SSH identities and trusted host keys. Keep HTTP
+credentials separate from the tunnel command and logs.
+
 ## Source-State Rule
 
 Resolve the desired commit before changing the remote checkout. If it is clean,
