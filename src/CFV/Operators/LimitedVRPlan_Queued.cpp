@@ -33,40 +33,71 @@ namespace DNDS::CFV
                         },
                         R::ReadAs<R::FixedRows<1>>(_offsets), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(meanScalars.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : meanScalars.Ghost()), R::ReadAs<R::UniformTableRows>(baseGates.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : baseGates.Ghost()), R::ReadAs<R::UniformTableRows>(previous), R::WriteAs<R::UniformTableRows>(output.Owned()));
     }
-    void LimitedVRPlan::NeighborMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
-                                        std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
-                                        std::array<real, 4> caps, ReconstructionRegion region,
-                                        const R::Array<real> *base, unsigned mergeMask) const
+    template <class Kernel, class... Writes>
+    void LimitedVRPlan::QueueMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input,
+                                     ReconstructionRegion region, const R::Array<real> *base, unsigned mergeMask,
+                                     Kernel kernel, Writes &&...writes) const
     {
-        ValidateMaximum(input, output, caps, region);
-        DNDS_check_throw_info((mergeMask & ~3u) == 0, "LVR mergeMask only supports base columns 0 and 1");
-        DNDS_check_throw_info(mergeMask == 0 || base != nullptr, "LVR mergeMask requires a base array");
+        DNDS_check_throw_info((mergeMask & ~3u) == 0 && (!mergeMask || base), "invalid LVR base merge");
         if (base)
-        {
             DNDS_check_throw_info(base->GetDevice() == Device() && !base->Layout().IsVariable() &&
                                       base->RowCount() == _metrics.NumCell() && base->Layout().Width() >= 2,
                                   "LVR merge base shape or placement differs");
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(base->Storage(), output.Owned().Storage()),
-                                  "LVR maximum output aliases merge base");
-        }
         DNDS_check_throw_info(stream.Context().device == Device(), "LVR stream placement differs");
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(Device() == R::Device::Host(), "CUDA LVR kernels are not built");
 #endif
         auto geometry = std::make_shared<Geom::MeshReadAccess>(_metrics.AcquireMeshRead());
         const auto &selected = _regionRows.Get(region);
-        R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, active, excludeBoundary, saturatedOnly, caps, mergeMask](R::ExecutionContext context, auto offsets, auto neighbors, auto boundary, auto rows, auto owned, auto ghost, auto base, auto result)
-                        {
-                            const Detail::LimitedVRStencilView stencil{offsets, neighbors, boundary};
-                            const Runtime::RowSelection selection{shape, rows};
-                            const Detail::LVRField source{owned, ghost};
-                            if (context.device == R::Device::Host())
-                                Detail::LimitedVRMaximum(stencil, selection, source, result, active, excludeBoundary, saturatedOnly, caps, base, mergeMask);
+        R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, kernel](R::ExecutionContext context, auto offsets, auto neighbors, auto boundary, auto indices, auto owned, auto ghost, auto base, auto... outputs)
+                        { kernel(context, Detail::LimitedVRStencilView{offsets, neighbors, boundary},
+                                 Runtime::RowSelection{shape, indices}, Detail::LVRField{owned, ghost}, base, outputs...); }, R::ReadAs<R::FixedRows<1>>(_offsets), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(base ? *base : _empty), std::forward<Writes>(writes)...);
+    }
+    void LimitedVRPlan::NeighborMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
+                                        std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
+                                        std::array<real, 4> caps, ReconstructionRegion region, const R::Array<real> *base, unsigned mergeMask) const
+    {
+        ValidateMaximumInput(input, caps, region);
+        ValidateMaximumOutput(input, output);
+        if (base)
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(base->Storage(), output.Owned().Storage()), "LVR maximum output aliases merge base");
+        QueueMaximum(engine, stream, input, region, base, mergeMask, [=](R::ExecutionContext context, auto stencil, auto rows, auto source, auto baseView, auto result)
+                     {
+                         if (context.device == R::Device::Host())
+                             Detail::LimitedVRMaximum(stencil, rows, source, result, active, excludeBoundary, saturatedOnly, caps, baseView, mergeMask);
 #ifdef DNDS_USE_CUDA
-                            else
-                                Detail::LaunchLimitedVRMaximum(context, stencil, selection, source, result, active, excludeBoundary, saturatedOnly, caps, base, mergeMask);
+                         else
+                             Detail::LaunchLimitedVRMaximum(context, stencil, rows, source, result, active, excludeBoundary, saturatedOnly, caps, baseView, mergeMask);
 #endif
-                        },
-                        R::ReadAs<R::FixedRows<1>>(_offsets), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(base ? *base : _empty), R::WriteAs<R::UniformTableRows>(output.Owned()));
+                     },
+                     R::WriteAs<R::UniformTableRows>(output.Owned()));
+    }
+    void LimitedVRPlan::PublishNeighborMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input,
+                                               std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
+                                               std::array<real, 4> caps, ReconstructionRegion region, const R::Array<real> *base,
+                                               unsigned mergeMask, R::Array<real> &history, R::Array<real> &penalty, LimitedVRTemporalUpdate update) const
+    {
+        ValidateMaximumInput(input, caps, region);
+        DNDS_check_throw_info(history.GetDevice() == Device() && !history.Layout().IsVariable() &&
+                                  history.RowCount() == _metrics.NumCell() && history.Layout().Width() + 1 == input.Width() &&
+                                  penalty.GetDevice() == Device() && !penalty.Layout().IsVariable() &&
+                                  penalty.RowCount() == _metrics.NumCell() && penalty.Layout().Width() == 1,
+                              "LVR terminal publication shape or placement differs");
+        DNDS_check_throw_info(!Algebra::Detail::Overlaps(history.Storage(), penalty.Storage()), "LVR terminal history aliases penalty");
+        for (const auto *source : {&input.Owned(), &input.Ghost(), base})
+            if (source)
+                DNDS_check_throw_info(!Algebra::Detail::Overlaps(source->Storage(), history.Storage()) &&
+                                          !Algebra::Detail::Overlaps(source->Storage(), penalty.Storage()),
+                                      "LVR terminal output aliases its input");
+        QueueMaximum(engine, stream, input, region, base, mergeMask, [=](R::ExecutionContext context, auto stencil, auto rows, auto source, auto baseView, auto prior, auto alpha)
+                     {
+                         if (context.device == R::Device::Host())
+                             Detail::PublishLimitedVRMaximum(stencil, rows, source, active, excludeBoundary, saturatedOnly, caps, baseView, mergeMask, prior, alpha, update);
+#ifdef DNDS_USE_CUDA
+                         else
+                             Detail::LaunchPublishLimitedVRMaximum(context, stencil, rows, source, active, excludeBoundary, saturatedOnly, caps, baseView, mergeMask, prior, alpha, update);
+#endif
+                     },
+                     R::ReadWriteAs<R::UniformTableRows>(history), R::WriteAs<R::FixedRows<1>>(penalty));
     }
 }

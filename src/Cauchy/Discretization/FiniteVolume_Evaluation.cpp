@@ -673,7 +673,11 @@ namespace DNDS::Cauchy
                 for (index iField = 0; iField < index(work.fields.size()); ++iField)
                     Algebra::Fill(engine, stream, reconstruction.WarmValues().PhysicalField(iField), 0.); });
         const bool useFluxScratch = reconstruction.distinctFinalized;
-        if (useFluxScratch)
+        // The first modal PP pass can initialize this owned buffer per cell.
+        // A preceding conventional WBAP needs its own warm copy before PP.
+        const bool ppRefreshFromWarm = useFluxScratch && work.positivity &&
+                                       !(variational && numerics.limiter == "WBAP");
+        if (useFluxScratch && !ppRefreshFromWarm)
             for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
                 Algebra::Copy(engine, stream, reconstruction.MutableFinalized().PhysicalField(iField),
                               reconstruction.WarmValues().PhysicalField(iField));
@@ -719,7 +723,8 @@ namespace DNDS::Cauchy
                 // PP performs point-local recovery inside its queued producer.
                 // Only the enclosing reporting drain observes its compact
                 // summary; no host decision interrupts local backtracking.
-                work.positivity->Apply(engine, stream, state, reconstruction.WarmValues(), reconstruction.MutableFinalized(), false); });
+                work.positivity->Apply(engine, stream, state, reconstruction.WarmValues(),
+                                       reconstruction.MutableFinalized(), ppRefreshFromWarm); });
         work.EndQueuedPhase(engine, stream, positivityTiming);
         // Freeze the RANS polynomial before publishing either flux coefficient halo.
         // The unlimited viscous route can read warm coefficients independently.

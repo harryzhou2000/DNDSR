@@ -1,10 +1,12 @@
 #include "doctest.h"
 #include "CUDATestStream.hpp"
+#include "CFV/Plans/LimitedVRPlan.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeLimitedVRKernels.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeLimitedVRKernels.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
+#include "../Geom/NativeMeshOverlapFixture.hpp"
 #include "CompactManagedStencilFixture.hpp"
 
 namespace C = DNDS::Cauchy;
@@ -126,5 +128,101 @@ TEST_CASE("Full-width LVR target and direct sensors agree on CPU and CUDA")
             Equal(branches, db);
             Equal(base, dbase);
         }
+    engine.Close();
+}
+
+TEST_CASE("CUDA terminal LVR maximum matches standalone publication across split rows and stages")
+{
+    const auto mpi = CauchyTest::WorldMPI();
+    auto mesh = DNDS::Geom::OverlapTest::BuildNativeFixture(mpi, mpi.size > 2, 24).mesh;
+    auto metrics = DNDS::CFV::FiniteVolumePlan::ConstructMetrics(mesh);
+    const auto plan = DNDS::CFV::LimitedVRPlan::Prepare(metrics);
+    auto input = metrics.BuildField(4), reference = metrics.BuildField(4);
+    auto referenceHistory = R::Array<real>(R::RowLayout::Dense(metrics.NumCell(), 3));
+    auto base = R::Array<real>(R::RowLayout::Dense(metrics.NumCell(), 2));
+    {
+        auto history = referenceHistory.Write(), baseGate = base.Write();
+        for (I row = 0; row < metrics.NumCell(); ++row)
+        {
+            const auto global = mesh->Entities(DNDS::Geom::EntityKind::Cell).LocalToGlobal(row);
+            baseGate.View()(row, 0) = global % 2 ? 0. : .75;
+            baseGate.View()(row, 1) = global % 2 ? .65 : 0.;
+            history.View()(row, 0) = .4;
+            history.View()(row, 1) = .3;
+            history.View()(row, 2) = .8;
+        }
+    }
+    auto referenceAlpha = R::Array<real>(R::RowLayout::Dense(metrics.NumCell(), 1));
+
+    const auto device = R::Device::CUDA(0);
+    const auto context = R::ExecutionContext::CUDA(0);
+    auto deviceMetrics = metrics.Placed(device, context);
+    const auto devicePlan = plan.Placed(deviceMetrics, context);
+    auto deviceInput = deviceMetrics.BuildField(4);
+    auto allHistory = referenceHistory.To(device, context), splitHistory = referenceHistory.To(device, context);
+    auto deviceBase = base.To(device, context);
+    R::Array<real> allAlpha(R::RowLayout::Dense(metrics.NumCell(), 1), device);
+    R::Array<real> splitAlpha(R::RowLayout::Dense(metrics.NumCell(), 1), device);
+    R::EagerEngine engine;
+    const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+
+    for (int pass = 0; pass < 3; ++pass)
+    {
+        {
+            auto gates = input.Owned().Write();
+            for (I row = 0; row < metrics.NumCell(); ++row)
+            {
+                const auto global = mesh->Entities(DNDS::Geom::EntityKind::Cell).LocalToGlobal(row);
+                gates.View()(row, 0) = pass == 0 ? .08 * (global % 9) : .025 * (global % 9);
+                gates.View()(row, 1) = .03 * (global % 7);
+                gates.View()(row, 2) = .01 * (global % 5);
+                gates.View()(row, 3) = pass == 0 ? .2 : pass == 1 ? 0.
+                                                                  : .9;
+            }
+        }
+        metrics.BindHalo(input).Begin().Wait();
+        deviceInput.Owned().CopyFrom(input.Owned(), context).Wait();
+        deviceInput.Ghost().CopyFrom(input.Ghost(), context).Wait();
+
+        const DNDS::CFV::LimitedVRTemporalUpdate update{.35, .4, .5, pass == 0, pass != 2};
+        const unsigned mergeMask = pass == 0 ? 0 : 3;
+        const auto *mergeBase = mergeMask ? &deviceBase : nullptr;
+        plan.NeighborMaximum(input, reference, {true, false, false, true}, false, false, {1, 1, 1, 1});
+        {
+            const auto baseGate = base.Read();
+            auto gates = reference.Owned().Write();
+            auto history = referenceHistory.Write();
+            auto alpha = referenceAlpha.Write();
+            for (I row = 0; row < metrics.NumCell(); ++row)
+            {
+                if (mergeMask)
+                    for (int j = 0; j < 2; ++j)
+                        gates.View()(row, j) = std::max(gates.View()(row, j), baseGate.View()(row, j));
+                alpha.View()(row, 0) = DNDS::CFV::Math::PublishLimitedVRCell(
+                    gates.View(), history.View(), row, update);
+            }
+        }
+
+        devicePlan.PublishNeighborMaximum(engine, stream, deviceInput,
+                                          {true, false, false, true}, false, false, {1, 1, 1, 1},
+                                          DNDS::CFV::ReconstructionRegion::All, mergeBase, mergeMask, allHistory, allAlpha, update);
+        devicePlan.PublishNeighborMaximum(engine, stream, deviceInput,
+                                          {true, false, false, true}, false, false, {1, 1, 1, 1},
+                                          DNDS::CFV::ReconstructionRegion::Core, mergeBase, mergeMask, splitHistory, splitAlpha, update);
+        devicePlan.PublishNeighborMaximum(engine, stream, deviceInput,
+                                          {true, false, false, true}, false, false, {1, 1, 1, 1},
+                                          DNDS::CFV::ReconstructionRegion::HaloDependent, mergeBase, mergeMask, splitHistory, splitAlpha, update);
+        engine.Synchronize();
+
+        Equal(referenceHistory, allHistory);
+        Equal(referenceHistory, splitHistory);
+        Equal(referenceAlpha, allAlpha);
+        Equal(referenceAlpha, splitAlpha);
+        if (pass > 0 && metrics.NumCell() > 0)
+        {
+            const auto history = referenceHistory.Read();
+            CHECK(history.View()(0, 2) == doctest::Approx(.1));
+        }
+    }
     engine.Close();
 }

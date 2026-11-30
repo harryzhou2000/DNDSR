@@ -48,21 +48,25 @@ namespace DNDS::CFV
         const Runtime::RowSelection selection{selected.shape, rows.View<Runtime::FixedRows<1>>()};
         Detail::BuildLimitedVRSeeds({o, n, b}, selection, scalar, gate, prior, result, parameters);
     }
-    void LimitedVRPlan::ValidateMaximum(const FVField &input, const FVField &output, std::array<real, 4> caps, ReconstructionRegion region) const
+    void LimitedVRPlan::ValidateMaximumInput(const FVField &input, std::array<real, 4> caps, ReconstructionRegion region) const
     {
         ValidateRegion(region);
-        _metrics.ValidateField(input, output.Width());
-        DNDS_check_throw_info(output.Width() == 3 || output.Width() == 4, "LVR maximum gate width differs");
-        _metrics.ValidateField(output, output.Width());
+        DNDS_check_throw_info(input.Width() == 3 || input.Width() == 4, "LVR maximum gate width differs");
+        _metrics.ValidateField(input, input.Width());
         for (auto cap : caps)
             DNDS_check_throw_info(std::isfinite(cap) && cap >= 0 && cap <= 1, "invalid LVR saturation cap");
+    }
+    void LimitedVRPlan::ValidateMaximumOutput(const FVField &input, const FVField &output) const
+    {
+        _metrics.ValidateField(output, input.Width());
         for (const auto *source : {&input.Owned(), &input.Ghost()})
             DNDS_check_throw_info(!Algebra::Detail::Overlaps(source->Storage(), output.Owned().Storage()), "LVR maximum output aliases input");
     }
     void LimitedVRPlan::NeighborMaximum(const FVField &input, FVField &output, std::array<bool, 4> active,
                                         bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps, ReconstructionRegion region) const
     {
-        ValidateMaximum(input, output, caps, region);
+        ValidateMaximumInput(input, caps, region);
+        ValidateMaximumOutput(input, output);
         DNDS_check_throw_info(Device() == R::Device::Host(), "synchronous LVR convenience API requires host placement; use its queued overload for CUDA");
         const auto geometry = _metrics.AcquireRead();
         auto owned = input.Owned().Read();

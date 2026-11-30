@@ -22,7 +22,11 @@ namespace DNDS::CFV
         void ValidateRegion(ReconstructionRegion region) const;
         void ValidateSeeds(const FVField &, const FVField &, const Runtime::Array<real> &,
                            const FVField &, ReconstructionRegion) const;
-        void ValidateMaximum(const FVField &, const FVField &, std::array<real, 4>, ReconstructionRegion) const;
+        void ValidateMaximumInput(const FVField &, std::array<real, 4>, ReconstructionRegion) const;
+        void ValidateMaximumOutput(const FVField &input, const FVField &output) const;
+        template <class Kernel, class... Writes>
+        void QueueMaximum(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const FVField &,
+                          ReconstructionRegion, const Runtime::Array<real> *, unsigned, Kernel, Writes &&...) const;
 
     public:
         static LimitedVRPlan Prepare(FiniteVolumePlan metrics);
@@ -59,5 +63,13 @@ namespace DNDS::CFV
                              bool excludeBoundary, bool saturatedOnly = false, std::array<real, 4> caps = {1, 1, 1, 1},
                              ReconstructionRegion region = ReconstructionRegion::All,
                              const Runtime::Array<real> *base = nullptr, unsigned mergeMask = 0) const;
+        /// Finish the last maximum directly into owned history and penalty.
+        /// Input halo and work regions have the same contract as NeighborMaximum.
+        void PublishNeighborMaximum(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                    const FVField &input, std::array<bool, 4> active,
+                                    bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps,
+                                    ReconstructionRegion region, const Runtime::Array<real> *base,
+                                    unsigned mergeMask, Runtime::Array<real> &history,
+                                    Runtime::Array<real> &penalty, LimitedVRTemporalUpdate update) const;
     };
 }

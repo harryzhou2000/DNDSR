@@ -210,20 +210,31 @@ namespace DNDS::Cauchy
         auto *gateHalo = &seedHalo;
         auto *scratchHalo = &temporaryHalo;
         const std::array<real, 4> caps{settings.alphaMax, settings.contactAlphaMax, 1, settings.weakAlphaMax};
-        const auto maximum = [&](std::array<bool, 4> active, bool excludeBoundary, bool saturated, unsigned mergeMask)
+        const CFV::LimitedVRTemporalUpdate temporal{settings.alphaUpdateRelaxation, settings.weakAlphaUpdateRelaxation,
+                                                    settings.weakAlphaDecayRetention, newStage, refreshWeak};
+        const auto maximum = [&](std::array<bool, 4> active, bool excludeBoundary, bool saturated,
+                                 unsigned mergeMask, bool publish = false)
         {
             auto transfer = schedule.BeginAfterCompute(*gateHalo);
             const auto update = [&](CFV::ReconstructionRegion region)
             {
-                geometry.gates.NeighborMaximum(engine, stream, *gates, *scratch, active, excludeBoundary, saturated,
-                                               caps, region, mergeMask ? &base : nullptr, mergeMask);
+                if (publish)
+                    geometry.gates.PublishNeighborMaximum(engine, stream, *gates, active,
+                                                          excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask,
+                                                          previous, alpha, temporal);
+                else
+                    geometry.gates.NeighborMaximum(engine, stream, *gates, *scratch, active,
+                                                   excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask);
             };
             if (overlap)
                 update(CFV::ReconstructionRegion::Core);
             schedule.Await(transfer);
             update(schedule.DependentRegion());
-            std::swap(gates, scratch);
-            std::swap(gateHalo, scratchHalo);
+            if (!publish)
+            {
+                std::swap(gates, scratch);
+                std::swap(gateHalo, scratchHalo);
+            }
         };
         const auto merge = [&](int column)
         {
@@ -245,28 +256,30 @@ namespace DNDS::Cauchy
             merge(0);
         if (!contactLayers)
             merge(1);
-        for (int layer = 0; layer < std::max({pressureLayers, contactLayers, weakLayers}); ++layer)
+        const int correctionLayers = std::max({pressureLayers, contactLayers, weakLayers});
+        for (int layer = 0; layer < correctionLayers; ++layer)
         {
             const unsigned mergeMask = unsigned(layer + 1 == pressureLayers) |
                                        (unsigned(layer + 1 == contactLayers) << 1);
             // Weak propagation includes boundary-adjacent cells; pressure
             // and contact corrections exclude them.
-            maximum({layer < pressureLayers, layer < contactLayers, false, layer < weakLayers}, true, false, mergeMask);
+            maximum({layer < pressureLayers, layer < contactLayers, false, layer < weakLayers}, true, false,
+                    mergeMask, settings.neighborLayers == 0 && layer + 1 == correctionLayers);
         }
         for (int layer = 0; layer < settings.neighborLayers; ++layer)
-            maximum({true, false, false, false}, false, settings.saturatedOnly, 0);
-        const CFV::LimitedVRTemporalUpdate temporal{settings.alphaUpdateRelaxation, settings.weakAlphaUpdateRelaxation,
-                                                    settings.weakAlphaDecayRetention, newStage, refreshWeak};
-        R::SubmitArrays(engine, stream, [temporal](R::ExecutionContext context, auto gates, auto history, auto penalty)
-                        {
-                            if (context.device == R::Device::Host())
-                                CPU::PublishLVRPenalty(gates, history, penalty, temporal);
+            maximum({true, false, false, false}, false, settings.saturatedOnly, 0,
+                    layer + 1 == settings.neighborLayers);
+        if (settings.neighborLayers == 0 && correctionLayers == 0)
+            R::SubmitArrays(engine, stream, [temporal](R::ExecutionContext context, auto gates, auto history, auto penalty)
+                            {
+                                if (context.device == R::Device::Host())
+                                    CPU::PublishLVRPenalty(gates, history, penalty, temporal);
 #ifdef DNDS_USE_CUDA
-                            else
-                                CUDA::PublishLVRPenalty(context, AoS(gates), AoS(history), penalty, temporal);
+                                else
+                                    CUDA::PublishLVRPenalty(context, AoS(gates), AoS(history), penalty, temporal);
 #endif
-                        },
-                        R::ReadAs<R::UniformTableRows>(gates->Owned()), R::ReadWriteAs<R::UniformTableRows>(previous), R::WriteAs<R::FixedRows<1>>(alpha));
+                            },
+                            R::ReadAs<R::UniformTableRows>(gates->Owned()), R::ReadWriteAs<R::UniformTableRows>(previous), R::WriteAs<R::FixedRows<1>>(alpha));
         // Synchronous compound-operator return. Fixed neighborhood layers use
         // producer-prefix exchanges; no engine drain separates their kernels.
         schedule.Join();

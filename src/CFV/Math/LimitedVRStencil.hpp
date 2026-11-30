@@ -59,4 +59,25 @@ namespace DNDS::CFV::Math
             if (mergeMask & (1u << column))
                 output(iCell, column) = std::max(output(iCell, column), base(iCell, column));
     }
+
+    /// Only history and alpha survive the last layer. Its maximum uses the same
+    /// incidence ordering as an intermediate layer, entirely within this cell.
+    template <class Stencil, class Input, class Base, class History>
+    DNDS_DEVICE_CALLABLE real PublishLimitedVRMaximumCell(Stencil stencil, Input input, History history, index iCell,
+                                                          std::array<bool, 4> active, bool excludeBoundary,
+                                                          bool saturatedOnly, std::array<real, 4> caps,
+                                                          Base base, unsigned mergeMask, LimitedVRTemporalUpdate update) noexcept
+    {
+        struct CellGates
+        {
+            real *values;
+            int width;
+            DNDS_DEVICE_CALLABLE int Width() const noexcept { return width; }
+            DNDS_DEVICE_CALLABLE real &operator()(index, int branch) const noexcept { return values[branch]; }
+        };
+        real values[4];
+        const CellGates row{values, int(input.owned.Width())};
+        LimitedVRMaximumCell(stencil, input, row, iCell, active, excludeBoundary, saturatedOnly, caps, base, mergeMask);
+        return PublishLimitedVRCell(row, history, iCell, update);
+    }
 }

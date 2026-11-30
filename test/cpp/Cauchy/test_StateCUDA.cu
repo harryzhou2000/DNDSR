@@ -922,7 +922,7 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
     }
 }
 
-TEST_CASE("P1 WBAP_Barth limits the WBAP result before gradient PP on CPU and CUDA")
+TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across the halo")
 {
     const auto mpi = CauchyTest::WorldMPI();
     const auto mesh = CFVTest::CartesianHexes(mpi, 6);
@@ -940,7 +940,10 @@ TEST_CASE("P1 WBAP_Barth limits the WBAP result before gradient PP on CPU and CU
         {
             const auto x = wbap.Metrics().GetCellCent(cell);
             const real peak = x[0] > .3 && x[0] < .5 ? 1. : 0.;
-            const auto u = equation.Gas().Conservative({1 + peak + .1 * x[1], .4 - .3 * peak, .1 * x[2], .02, 1 + .7 * peak});
+            // At np2 the partition crosses z=.5. Its neighboring raw slopes
+            // and bounding means both vary in the normal direction.
+            const auto u = equation.Gas().Conservative({1 + peak + .1 * x[1] + .4 * x[2] * x[2], .4 - .3 * peak,
+                                                        .2 * x[2] * x[2], .02, 1 + .7 * peak + .1 * x[2]});
             for (int j = 0; j < 5; ++j)
                 write.View()(cell, j) = u[j];
         }
@@ -961,43 +964,58 @@ TEST_CASE("P1 WBAP_Barth limits the WBAP result before gradient PP on CPU and CU
     referenceState.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned()).Wait();
     barth.BindHalo(referenceState.CoupledField()).Begin().Wait();
     auto referenceWork = barth.BuildWorkspace(referenceState);
-    referenceWork->fields.front().gradient->Owned().CopyFrom(wbapSlopes).Wait();
-    referenceWork->PrepareDirectGradientLimiter(referenceState, true);
-    referenceWork->ApplyDirectGradientPositivity(referenceState);
-    const auto reference = referenceWork->directGradients.front().Owned().Read();
-    const auto original = wbapSlopes.Read();
-    int changed = 0;
-    for (I cell = 0; cell < reference.View().RowCount(); ++cell)
-        for (I j = 0; j < reference.View().Width(); ++j)
-            changed += std::abs(reference.View()(cell, j) - original.View()(cell, j)) > 1e-10;
-    MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_SUM, mpi.comm);
-    CHECK(changed > 0);
-
-    settings.numerics.p1Limiter = "WBAP_Barth";
-    settings.execution.overlap = true;
-    const C::FiniteVolume cpu(mesh, settings, equation);
-    for (const bool cuda : {false, true})
+    const auto &unlimited = wbapWork->fields.front().gradient->Owned();
+    for (const bool useWBAP : {false, true})
     {
-        const auto device = cuda ? R::Device::CUDA(0) : R::Device::Host();
-        std::optional<CauchyTest::NonDefaultCUDAStream> nonDefaultStream;
-        if (cuda)
-            nonDefaultStream.emplace();
-        const auto context = cuda ? nonDefaultStream->Context() : R::ExecutionContext{};
-        auto plan = cuda ? cpu.Placed(device, context) : cpu;
-        auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(5));
-        state.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned(), context).Wait();
-        auto rec = plan.BuildReconstructionState(state);
-        auto work = plan.BuildWorkspace(state);
-        auto output = C::EquationDofOperations::NewVector(state);
-        R::EagerEngine engine(0, std::make_shared<R::AccessTrackingContext>());
-        const auto stream = cuda ? engine.CreateStream(std::make_shared<R::CUDALauncher>(0)) : engine.CreateCPUStream();
-        plan.Evaluate(state, output, *rec, *work, engine, stream);
-        engine.Synchronize();
-        const auto result = work->directGradients.front().Owned().To(R::Device::Host());
-        const auto actual = result.Read();
+        const auto &incomingSlope = useWBAP ? wbapSlopes : unlimited;
+        referenceWork->fields.front().gradient->Owned().CopyFrom(incomingSlope).Wait();
+        referenceWork->PrepareDirectGradientLimiter(referenceState, true);
+        referenceWork->ApplyDirectGradientPositivity(referenceState);
+        const auto reference = referenceWork->directGradients.front().Owned().Read();
+        const auto original = incomingSlope.Read();
+        int changed = 0;
         for (I cell = 0; cell < reference.View().RowCount(); ++cell)
             for (I j = 0; j < reference.View().Width(); ++j)
-                CHECK(actual.View()(cell, j) == doctest::Approx(reference.View()(cell, j)).epsilon(2e-10).scale(1));
+                changed += std::abs(reference.View()(cell, j) - original.View()(cell, j)) > 1e-10;
+        MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_SUM, mpi.comm);
+        CHECK(changed > 0);
+
+        settings.numerics.p1Limiter = useWBAP ? "WBAP_Barth" : "Barth";
+        for (const bool overlap : {false, true})
+        {
+            settings.execution.overlap = overlap;
+            const C::FiniteVolume cpu(mesh, settings, equation);
+            for (const bool cuda : {false, true})
+            {
+                const auto device = cuda ? R::Device::CUDA(0) : R::Device::Host();
+                std::optional<CauchyTest::NonDefaultCUDAStream> nonDefaultStream;
+                if (cuda)
+                    nonDefaultStream.emplace();
+                const auto context = cuda ? nonDefaultStream->Context() : R::ExecutionContext{};
+                auto plan = cuda ? cpu.Placed(device, context) : cpu;
+                auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(5));
+                state.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned(), context).Wait();
+                auto rec = plan.BuildReconstructionState(state);
+                auto work = plan.BuildWorkspace(state);
+                auto output = C::EquationDofOperations::NewVector(state);
+                R::EagerEngine engine(0, std::make_shared<R::AccessTrackingContext>());
+                const auto stream = cuda ? engine.CreateStream(std::make_shared<R::CUDALauncher>(0)) : engine.CreateCPUStream();
+                plan.Evaluate(state, output, *rec, *work, engine, stream);
+                engine.Synchronize();
+                CHECK(work->directPPLimited == referenceWork->directPPLimited);
+                CHECK(work->directPPMinimum == doctest::Approx(referenceWork->directPPMinimum).epsilon(2e-12));
+                const auto result = work->directGradients.front().Owned().To(R::Device::Host());
+                const auto raw = work->fields.front().gradient->Owned().To(R::Device::Host());
+                const auto computedRaw = raw.Read(), expectedRaw = unlimited.Read();
+                const auto actual = result.Read();
+                for (I cell = 0; cell < reference.View().RowCount(); ++cell)
+                    for (I j = 0; j < reference.View().Width(); ++j)
+                    {
+                        CHECK(actual.View()(cell, j) == doctest::Approx(reference.View()(cell, j)).epsilon(2e-10).scale(1));
+                        CHECK(computedRaw.View()(cell, j) == doctest::Approx(expectedRaw.View()(cell, j)).epsilon(2e-10).scale(1));
+                    }
+            }
+        }
     }
 }
 
