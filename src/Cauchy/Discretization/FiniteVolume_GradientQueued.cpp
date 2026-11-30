@@ -5,6 +5,88 @@
 
 namespace DNDS::Cauchy
 {
+#ifdef DNDS_USE_CUDA
+    namespace
+    {
+        template <class Workspace>
+        CUDA::GradientPositivityParameters GradientPPParameters(const Workspace &work)
+        {
+            CUDA::GradientPositivityParameters parameters;
+            parameters.bounds = work.thermal.View();
+            parameters.dimension = work.owner->metrics.Dimension();
+            parameters.rans = work.owner->equation.HasRANS() ? ResolveRANSReconstructionPolicy(work.owner->equation) : RANSReconstructionView{};
+            parameters.betaPower = work.owner->settings.numerics.positivityBetaPower;
+            parameters.betaCutoff = work.owner->settings.numerics.positivityBetaCutoff;
+            parameters.clippedPolicy = work.owner->settings.numerics.positivityClippedReferencePolicy == "backtracking"
+                                           ? ReconstructionClippedReferencePolicy::Backtracking
+                                           : ReconstructionClippedReferencePolicy::FallbackToBase;
+            return parameters;
+        }
+
+        template <class View>
+        View GradientSummaryWindow(View view, index first, index count)
+        {
+            DNDS_assert(first >= 0 && first + count <= view.rows && view.stride == 1);
+            if (first)
+                view.data += first;
+            view.rows = count;
+            return view;
+        }
+    }
+#endif
+    bool FiniteVolume::Workspace::SupportsFusedGradient(const EquationDofs &state) const
+    {
+        return owner->metrics.Device().space == R::MemorySpace::CUDA && owner->metrics.Dimension() == 3 &&
+               prepareP1 && owner->settings.numerics.P1Limiter() == "WBAP_Barth" && owner->settings.PreparedP1Positivity() &&
+               owner->maximumGradientPoints <= 8 && fields.size() == 1 && state.PhysicalFieldNumber() == 1 && state.ComponentNumber() == 6 &&
+               owner->equation.HasRANS() && owner->equation.RANS().ComponentNumber() == 1 &&
+               gradientFlowCharacteristic && gradientFlowCharacteristic->first == 0 && gradientFlowCharacteristic->count == 5;
+    }
+
+    void FiniteVolume::Workspace::PrepareFusedGradientStatistics()
+    {
+#ifdef DNDS_USE_CUDA
+        const index core = owner->settings.execution.overlap ? index(owner->partition.Core().size()) : 0;
+        PrepareGradientStatistics(CUDA::GradientPositivitySummaryRows(core) +
+                                  CUDA::GradientPositivitySummaryRows(owner->metrics.NumCell() - core));
+#endif
+    }
+
+    void FiniteVolume::Workspace::SubmitFusedGradient(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                      const EquationDofs &state, CFV::ReconstructionRegion region)
+    {
+#ifdef DNDS_USE_CUDA
+        DNDS_check_throw_info(SupportsFusedGradient(state) && gradientStatistics && preparationStatus && preparationStatus->pending,
+                              "fused gradient workspace or profile differs");
+        const auto &means = state.CoupledField();
+        const auto &raw = *fields.front().gradient;
+        auto &accepted = directGradients.front().Owned();
+        const auto &transform = *gradientFlowCharacteristic;
+        DNDS_check_throw_info(!raw.Owned().Storage().Overlaps(accepted.Storage()) &&
+                                  !raw.Ghost().Storage().Overlaps(accepted.Storage()),
+                              "fused gradient output overlaps raw input");
+        const auto stencil = owner->stencil.Read({owner->metrics.Device(), nullptr});
+        const index owned = owner->metrics.NumCell();
+        const auto selection = stencil.View().RHSRows(region, false, owned);
+        const index count = CUDA::GradientPositivitySummaryRows(selection.RowCount());
+        if (!count)
+            return;
+        const index first = region == CFV::ReconstructionRegion::HaloDependent
+                                ? CUDA::GradientPositivitySummaryRows(index(owner->partition.Core().size()))
+                                : 0;
+        const bool ghost = region != CFV::ReconstructionRegion::Core;
+        const auto parameters = GradientPPParameters(*this);
+        const CUDA::GradientLimiterGeometry geometry{stencil.KernelDescriptor(), owned, owner->metrics.NumCellProc()};
+        R::SubmitArrays(engine, stream, [stencil, geometry, selection, parameters, first, count, centerWeight = owner->settings.numerics.cfv.WBAP_nStd](R::ExecutionContext context, auto means, auto remote, auto raw, auto rawGhost, auto forward, auto inverse, auto accepted, auto status, auto counts, auto minima)
+                        { CUDA::LimitWBAPBarthPositivePhysicalGradients(context, geometry, {means, remote}, {raw, rawGhost},
+                                                                        accepted, selection, parameters,
+                                                                        {GradientSummaryWindow(status, first, count), GradientSummaryWindow(counts, first, count),
+                                                                         GradientSummaryWindow(minima, first, count)},
+                                                                        {forward, inverse, centerWeight}); }, R::ReadAs<R::TableRows>(means.Owned()), R::ReadAs<R::TableRows>(ghost ? means.Ghost() : owner->deviceEmpty), R::ReadAs<R::TableRows>(raw.Owned()), R::ReadAs<R::TableRows>(ghost ? raw.Ghost() : owner->deviceEmpty), R::ReadAs<R::TableRows>(transform.forward), R::ReadAs<R::TableRows>(transform.inverse), R::ReadWriteAs<R::TableRows>(accepted), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialStatus), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialCount), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialMinimum));
+#else
+        DNDS_check_throw_info(false, "CUDA fused gradients are not built");
+#endif
+    }
     void FiniteVolume::Workspace::SubmitPrimitiveGradients(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                            const EquationDofs &state, CFV::ReconstructionRegion region)
     {
@@ -81,8 +163,7 @@ namespace DNDS::Cauchy
         const auto remote = R::ReadAs<R::TableRows>(ghosts ? means.Ghost() : owner->deviceEmpty);
         if (inPlace)
             R::SubmitArrays(engine, stream, [limit](R::ExecutionContext context, auto mean, auto ghost, auto gradient)
-                            { limit(context, mean, ghost, gradient.ConstView(), gradient); },
-                            owned, remote, R::ReadWriteAs<R::TableRows>(target));
+                            { limit(context, mean, ghost, gradient.ConstView(), gradient); }, owned, remote, R::ReadWriteAs<R::TableRows>(target));
         else
             R::SubmitArrays(engine, stream, limit, owned, remote, R::ReadAs<R::TableRows>(source), R::WriteAs<R::TableRows>(target));
 #else
@@ -102,15 +183,7 @@ namespace DNDS::Cauchy
         const auto &means = state.CoupledField().Owned();
         auto &gradients = directGradients.front().Owned();
         DNDS_check_throw_info(!means.Storage().Overlaps(gradients.Storage()), "gradient positivity cannot mutate means");
-        CUDA::GradientPositivityParameters parameters;
-        parameters.bounds = thermal.View();
-        parameters.dimension = owner->metrics.Dimension();
-        parameters.rans = owner->equation.HasRANS() ? ResolveRANSReconstructionPolicy(owner->equation) : RANSReconstructionView{};
-        parameters.betaPower = owner->settings.numerics.positivityBetaPower;
-        parameters.betaCutoff = owner->settings.numerics.positivityBetaCutoff;
-        parameters.clippedPolicy = owner->settings.numerics.positivityClippedReferencePolicy == "backtracking"
-                                       ? ReconstructionClippedReferencePolicy::Backtracking
-                                       : ReconstructionClippedReferencePolicy::FallbackToBase;
+        const auto parameters = GradientPPParameters(*this);
         // Only immutable sample geometry is pinned here. Mutable means,
         // gradients, beta and mandatory status are declared engine operands.
         const auto stencil = owner->stencil.Read({owner->metrics.Device(), nullptr});

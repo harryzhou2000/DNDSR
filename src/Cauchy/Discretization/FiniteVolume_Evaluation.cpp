@@ -573,6 +573,9 @@ namespace DNDS::Cauchy
         {
             const auto &limiter = numerics.P1Limiter();
             const bool wbap = numerics.P1UsesWBAP();
+            const bool fusedGradient = work.SupportsFusedGradient(state);
+            if (fusedGradient)
+                work.PrepareFusedGradientStatistics();
             if (!gradientAuxiliary && (wbap || refreshWeak))
                 rawGradientOperations = schedule.BeginAfterCompute(work.directGradientInputHalo);
             if (wbap)
@@ -581,6 +584,11 @@ namespace DNDS::Cauchy
                     characteristicSubmission = work.SubmitCharacteristics(engine, stream, state, OptionalRef<const AuxiliaryValues>(auxiliary));
                 const auto limit = [&](CFV::ReconstructionRegion region)
                 {
+                    if (fusedGradient)
+                    {
+                        work.SubmitFusedGradient(engine, stream, state, region);
+                        return;
+                    }
                     for (index field = 0; field < index(work.fields.size()); ++field)
                         _data->gradient.LimitWBAP3(
                             engine, stream, *work.fields[field].gradient, work.directGradients[field],
@@ -594,7 +602,7 @@ namespace DNDS::Cauchy
                     limit(CFV::ReconstructionRegion::Core);
                 schedule.Await(rawGradientOperations);
                 limit(rest);
-                if (limiter == "WBAP_Barth")
+                if (!fusedGradient && limiter == "WBAP_Barth")
                     work.SubmitGradientLimiter(engine, stream, state, true, true);
             }
             else if (limiter == "Barth" || _data->settings.PreparedP1Positivity())
@@ -602,7 +610,7 @@ namespace DNDS::Cauchy
             if (_data->settings.PreparedP1Positivity())
             {
                 const auto timing = work.BeginQueuedPhase(engine, stream, Workspace::PPPhase);
-                gradientPositivitySubmission = work.SubmitGradientPositivity(engine, stream, state);
+                gradientPositivitySubmission = work.SubmitGradientPositivity(engine, stream, state, fusedGradient);
                 work.EndQueuedPhase(engine, stream, timing);
             }
         }

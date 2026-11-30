@@ -134,8 +134,26 @@ namespace DNDS::Cauchy
             CPU::LimitPhysicalGradients(request, {workers.data(), index(workers.size())}); }, std::move(reads), std::move(writes));
     }
 
+    void FiniteVolume::Workspace::PrepareGradientStatistics(index partials)
+    {
+        const auto device = owner->metrics.Device();
+        if (!gradientStatistics || gradientStatistics->partialStatus.RowCount() != partials)
+        {
+            gradientStatistics.emplace(LimiterStatisticsStorage{
+                R::Array<NumericalStatus>(R::RowLayout::Dense(partials, 1), device), R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), device),
+                R::Array<index>(R::RowLayout::Dense(partials, 1), device), R::Array<index>(R::RowLayout::Dense(1, 1), device),
+                R::Array<real>(R::RowLayout::Dense(partials, 1), device), R::Array<real>(R::RowLayout::Dense(1, 1), device)});
+            gradientStatistics->partialStatus.SetName("Cauchy/gradientPP/statusPartials", DNDS_ALLOCATION_SITE());
+            gradientStatistics->status.SetName("Cauchy/gradientPP/statusResult", DNDS_ALLOCATION_SITE());
+            gradientStatistics->partialCount.SetName("Cauchy/gradientPP/countPartials", DNDS_ALLOCATION_SITE());
+            gradientStatistics->count.SetName("Cauchy/gradientPP/count", DNDS_ALLOCATION_SITE());
+            gradientStatistics->partialMinimum.SetName("Cauchy/gradientPP/minimumPartials", DNDS_ALLOCATION_SITE());
+            gradientStatistics->minimum.SetName("Cauchy/gradientPP/minimum", DNDS_ALLOCATION_SITE());
+        }
+    }
+
     std::shared_ptr<FiniteVolume::Workspace::GradientPositivitySubmission> FiniteVolume::Workspace::SubmitGradientPositivity(
-        R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state)
+        R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, bool alreadyPrepared)
     {
         FiniteVolume(owner).ValidateWorkspace(state, *this);
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner->metrics.Device() && prepareP1 &&
@@ -148,23 +166,13 @@ namespace DNDS::Cauchy
         if (owner->metrics.Device() != R::Device::Host())
         {
 #ifdef DNDS_USE_CUDA
-            const auto device = owner->metrics.Device();
-            if (!gradientStatistics)
+            if (!alreadyPrepared)
             {
-                const index partials = CUDA::GradientPositivitySummaryRows(owner->metrics.NumCell());
-                gradientStatistics.emplace(LimiterStatisticsStorage{
-                    R::Array<NumericalStatus>(R::RowLayout::Dense(partials, 1), device), R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), device),
-                    R::Array<index>(R::RowLayout::Dense(partials, 1), device), R::Array<index>(R::RowLayout::Dense(1, 1), device),
-                    R::Array<real>(R::RowLayout::Dense(partials, 1), device), R::Array<real>(R::RowLayout::Dense(1, 1), device)});
-                gradientStatistics->partialStatus.SetName("Cauchy/gradientPP/statusPartials", DNDS_ALLOCATION_SITE());
-                gradientStatistics->status.SetName("Cauchy/gradientPP/statusResult", DNDS_ALLOCATION_SITE());
-                gradientStatistics->partialCount.SetName("Cauchy/gradientPP/countPartials", DNDS_ALLOCATION_SITE());
-                gradientStatistics->count.SetName("Cauchy/gradientPP/count", DNDS_ALLOCATION_SITE());
-                gradientStatistics->partialMinimum.SetName("Cauchy/gradientPP/minimumPartials", DNDS_ALLOCATION_SITE());
-                gradientStatistics->minimum.SetName("Cauchy/gradientPP/minimum", DNDS_ALLOCATION_SITE());
+                PrepareGradientStatistics(CUDA::GradientPositivitySummaryRows(owner->metrics.NumCell()));
+                SubmitDeviceGradientPositivity(engine, stream, state);
             }
+            DNDS_check_throw_info(gradientStatistics, "gradient positivity summary was not prepared");
             auto &statistics = *gradientStatistics;
-            SubmitDeviceGradientPositivity(engine, stream, state);
             R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto status, auto counts, auto minima, auto outputStatus, auto count, auto minimum)
                             { CUDA::FinalizeModalPositivity(context, {status, counts, minima}, {outputStatus, count, minimum}); }, R::ReadWriteAs<R::FixedRows<1>>(statistics.partialStatus), R::ReadWriteAs<R::FixedRows<1>>(statistics.partialCount), R::ReadWriteAs<R::FixedRows<1>>(statistics.partialMinimum), R::WriteAs<R::FixedRows<1>>(statistics.status), R::WriteAs<R::FixedRows<1>>(statistics.count), R::WriteAs<R::FixedRows<1>>(statistics.minimum));
             // Merge one compact status at the reporting boundary; never scan

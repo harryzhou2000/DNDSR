@@ -444,6 +444,12 @@ namespace DNDS::Cauchy
         std::array<real, 2> ReadReconstructionNorm() const;
         void SubmitDeviceGradientLimiter(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool barth, bool inPlace, CFV::ReconstructionRegion);
         void SubmitDeviceGradientPositivity(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
+        /// Fused CUDA flow5+SA WBAP_Barth/PP route; other layouts use the staged
+        /// operators. No raw-gradient production or halo is fused into it.
+        bool SupportsFusedGradient(const EquationDofs &) const;
+        void PrepareGradientStatistics(index partials);
+        void PrepareFusedGradientStatistics();
+        void SubmitFusedGradient(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, CFV::ReconstructionRegion);
         /// Unsplit common direct-gradient limiter. Input/output and scratch
         /// accesses are reserved at submission; equation dispatch stays local.
         void SubmitGradientLimiter(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool barth, bool inPlace = false);
@@ -468,7 +474,7 @@ namespace DNDS::Cauchy
         /// Record CPU results or device scalar reductions. Publish after the
         /// enclosing drain and numerical-status check, before reusing scratch.
         std::shared_ptr<GradientPositivitySubmission> SubmitGradientPositivity(
-            R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
+            R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool alreadyPrepared = false);
         void PublishGradientPositivity(const std::shared_ptr<GradientPositivitySubmission> &);
         /// Device branch of the boundary operator; called by the common
         /// spatial schedule, never from a numerical leaf. No host wait.

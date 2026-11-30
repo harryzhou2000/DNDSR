@@ -3,6 +3,7 @@
 #include "Cauchy/Physics/PerfectGasPoint.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include "Cauchy/Discretization/CUDA/PositivityReduction.cuh"
+#include "CFV/Math/WBAPScalar.hpp"
 #include <cuda_runtime.h>
 
 namespace DNDS::Cauchy::CUDA
@@ -170,6 +171,8 @@ namespace DNDS::Cauchy::CUDA
             outputBeta = beta;
             return {};
         }
+#include "Cauchy/Discretization/CUDA/GradientWBAPBarth.cuh"
+
         template <int Components>
         __global__ void Positive(GradientLimiterGeometry geometry, GradientInput means, GradientOutput gradients,
                                  Runtime::RowSelection selected, GradientPositivityParameters p, ModalPositivitySummary partials)
@@ -295,6 +298,44 @@ namespace DNDS::Cauchy::CUDA
     {
         DNDS_check_throw_info(selectedCells >= 0, "gradient PP selected-cell count is negative");
         return index(Blocks(selectedCells));
+    }
+    void LimitWBAPBarthPositivePhysicalGradients(R::ExecutionContext context, GradientLimiterGeometry geometry,
+                                                 GradientMeans means, GradientMeans raw, GradientOutput accepted,
+                                                 R::RowSelection selected, GradientPositivityParameters p,
+                                                 ModalPositivitySummary partials, GradientCharacteristicInputs characteristic)
+    {
+        R::ValidateViewDevices(context.device, means, raw, accepted, selected, partials, geometry.stencil,
+                               characteristic.forward, characteristic.inverse);
+        const index owned = means.owned.RowCount();
+        DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && p.dimension == 3 &&
+                                  p.bounds.components == 6 && p.bounds.flowFirst == 0 && p.bounds.independent == 0 &&
+                                  p.bounds.speciesEnergies[0].empty() && p.bounds.speciesEnergies[1].empty() &&
+                                  p.rans.components == 1 && p.rans.kind == Physics::RANS::ModelKind::SA &&
+                                  geometry.stencil.RowCount() == 1 && geometry.ownedCells == owned &&
+                                  partials.status.RowCount() == GradientPositivitySummaryRows(selected.RowCount()) &&
+                                  partials.count.RowCount() == partials.status.RowCount() && partials.minimum.RowCount() == partials.status.RowCount() &&
+                                  characteristic.forward.Width() == 25 && characteristic.inverse.Width() == 25 &&
+                                  characteristic.forward.RowCount() == characteristic.inverse.RowCount() &&
+                                  std::isfinite(characteristic.centerWeight) && characteristic.centerWeight > 0 &&
+                                  p.betaPower >= 0 && std::isfinite(p.betaCutoff) && p.betaCutoff >= 0 && p.betaCutoff <= 1 &&
+                                  (p.clippedPolicy == ReconstructionClippedReferencePolicy::FallbackToBase ||
+                                   p.clippedPolicy == ReconstructionClippedReferencePolicy::Backtracking),
+                              "unsupported CUDA fused WBAP/Barth/PP profile or shape");
+        CheckTable(means.owned, owned, 6);
+        CheckTable(raw.owned, owned, 18);
+        if (raw.ghost.RowCount() || means.ghost.RowCount())
+        {
+            CheckTable(means.ghost, geometry.allCells - owned, 6);
+            CheckTable(raw.ghost, means.ghost.RowCount(), 18);
+        }
+        CheckTable(accepted, owned, 18);
+        R::CheckKernelArgumentBudget<GradientLimiterGeometry, GradientMeans, GradientMeans, GradientOutput,
+                                     R::RowSelection, GradientPositivityParameters, ModalPositivitySummary, GradientCharacteristicInputs>();
+        if (!selected.RowCount())
+            return;
+        ComponentGroupGradient<8, 128><<<Blocks(selected.RowCount()), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
+            geometry, means, raw, accepted, selected, p, partials, characteristic);
+        CheckLaunch();
     }
     void FillPrimitiveMeans(R::ExecutionContext context, GradientInput input, GradientOutput output, PerfectGas gas, GradientStatus status)
     {

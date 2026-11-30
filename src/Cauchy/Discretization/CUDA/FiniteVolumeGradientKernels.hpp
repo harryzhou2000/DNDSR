@@ -34,6 +34,21 @@ namespace DNDS::Cauchy::CUDA
         real betaCutoff = 0;
         ReconstructionClippedReferencePolicy clippedPolicy = ReconstructionClippedReferencePolicy::FallbackToBase;
     };
+    /// Already prepared five-wave transforms for the combined flow5+SA row.
+    /// Raw gradient halos remain an orchestrator dependency of this consumer.
+    struct GradientCharacteristicInputs
+    {
+        GradientInput forward, inverse;
+        real centerWeight = 0;
+    };
+    /// Eight threads share one 3-D flow5+SA cell with at most eight faces.
+    /// WBAP, Barth and endpoint PP
+    /// consume immutable raw rows and publish the same accepted field. Core
+    /// and dependent selections write disjoint compact diagnostic windows.
+    void LimitWBAPBarthPositivePhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
+                                                 GradientMeans means, GradientMeans raw, GradientOutput accepted,
+                                                 Runtime::RowSelection, GradientPositivityParameters,
+                                                 ModalPositivitySummary, GradientCharacteristicInputs);
     /** Cauchy physical-admissibility correction of already limited gradients.
      * PP POLICY -- common flow5 beta, independent RANS scalar correction, then
      * the selected whole-flow endpoint recovery. No mean increment is repaired.
