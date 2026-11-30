@@ -703,24 +703,41 @@ TEST_CASE("Cauchy HDF5 filters write readable checkpoint and VTKHDF data")
 {
     using Compression = DNDS::Serializer::HDF5Compression;
     auto filter = Compression::bitshuffleFilter;
+    bool automatic = false;
     SUBCASE("Bitshuffle + LZ4") {}
     SUBCASE("Zstandard") { filter = Compression::zstdFilter; }
     SUBCASE("deflate") { filter = H5Z_FILTER_DEFLATE; }
-    int available = Compression::CanEncode(filter);
-    MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
-    if (!available)
+    SUBCASE("automatic") { automatic = true; }
+    const auto canEncodeCollectively = [](H5Z_filter_t candidate)
+    {
+        int available = Compression::CanEncode(candidate);
+        MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
+        return available != 0;
+    };
+    if (automatic)
+    {
+        filter = H5Z_FILTER_NONE;
+#ifdef H5_HAVE_PARALLEL_FILTERED_WRITES
+        if (canEncodeCollectively(Compression::zstdFilter))
+            filter = Compression::zstdFilter;
+        else if (canEncodeCollectively(Compression::bitshuffleFilter))
+            filter = Compression::bitshuffleFilter;
+#endif
+    }
+    else if (!canEncodeCollectively(filter))
         return;
-    const auto path = Path("cauchy-bitshuffle-");
+    CAPTURE(filter);
+    const auto path = Path("cauchy-hdf-filter-");
     const auto visualization = path + "_vis";
     C::Json input{{"output", {{"checkpointHdfChunkSize", 256}, {"visualizationSharedMesh", false}}},
                   {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}}}};
     const bool bitshuffle = filter == Compression::bitshuffleFilter;
-    if (bitshuffle)
+    if (!automatic && bitshuffle)
     {
         input["output"]["hdfBitshuffleLZ4"] = true;
         input["output"]["checkpointHdfBitshuffleLZ4"] = true;
     }
-    else
+    else if (!automatic)
     {
         const auto mode = filter == Compression::zstdFilter ? "zstd" : "deflate";
         input["output"]["hdfCompression"] = mode;
@@ -742,11 +759,19 @@ TEST_CASE("Cauchy HDF5 filters write readable checkpoint and VTKHDF data")
             const auto data = H5Dopen2(file, name, H5P_DEFAULT);
             REQUIRE(data >= 0);
             const auto properties = H5Dget_create_plist(data);
-            unsigned int flags = 0, options[5]{};
-            size_t nOptions = 5;
-            CHECK(H5Pget_filter_by_id2(properties, filter, &flags, &nOptions, options, 0, nullptr, nullptr) >= 0);
-            CHECK(nOptions == (bitshuffle ? 5 : 1));
-            CHECK(options[bitshuffle ? 4 : 0] == (bitshuffle ? 2 : 1));
+            if (filter == H5Z_FILTER_NONE)
+            {
+                CHECK(H5Pget_nfilters(properties) == 0);
+                CHECK(H5Pget_layout(properties) == H5D_CONTIGUOUS);
+            }
+            else
+            {
+                unsigned int flags = 0, options[5]{};
+                size_t nOptions = 5;
+                CHECK(H5Pget_filter_by_id2(properties, filter, &flags, &nOptions, options, 0, nullptr, nullptr) >= 0);
+                CHECK(nOptions == (bitshuffle ? 5 : 1));
+                CHECK(options[bitshuffle ? 4 : 0] == (bitshuffle ? 2 : 1));
+            }
             H5Pclose(properties);
             H5Dclose(data);
             H5Fclose(file);

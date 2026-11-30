@@ -11,13 +11,19 @@ namespace C = DNDS::Cauchy;
 TEST_CASE("Output and partition archives configure independent chunking and compression")
 {
     const auto defaults = C::SimulationConfig::Resolve(C::Json::object(), 1);
-    CHECK(defaults.Output().hdfChunkSize == 0);
-    CHECK(defaults.Output().checkpointHdfChunkSize == 0);
+    CHECK(defaults.Output().hdfCompression == "auto");
+    CHECK(defaults.Output().checkpointHdfCompression == "auto");
+    CHECK(defaults.Output().hdfChunkSize == 65536);
+    CHECK(defaults.Output().checkpointHdfChunkSize == 65536);
     CHECK(defaults.Output().hdfDeflateLevel == 0);
     CHECK(defaults.Output().checkpointHdfDeflateLevel == 0);
-    CHECK(defaults.Domains()[0].settings.visualizationChunkSize == 0);
-    CHECK(defaults.Domains()[0].settings.mesh.hdfChunkSize == 0);
+    CHECK(defaults.Domains()[0].settings.visualizationChunkSize == 65536);
+    CHECK(defaults.Domains()[0].settings.mesh.hdfCompression == "auto");
+    CHECK(defaults.Domains()[0].settings.mesh.hdfChunkSize == 65536);
     CHECK(defaults.Domains()[0].settings.mesh.hdfDeflateLevel == 0);
+    const auto contiguous = C::SimulationConfig::Resolve({{"output", {{"hdfCompression", "none"}, {"checkpointHdfChunkSize", 0}}}}, 1);
+    CHECK(contiguous.Output().hdfChunkSize == 0);
+    CHECK(contiguous.Output().checkpointHdfChunkSize == 0);
     const auto compressed = C::SimulationConfig::Resolve({{"output", {{"hdfDeflateLevel", 4}}}}, 1);
     CHECK(compressed.Output().hdfChunkSize == 65536);
     auto legacy = compressed.Root();
@@ -39,6 +45,12 @@ TEST_CASE("Output and partition archives configure independent chunking and comp
         changed[C::Json::json_pointer(std::string(pointer) + "ChunkSize")] = -1;
         CHECK_THROWS(C::SimulationConfig::Resolve(changed, 1));
     }
+}
+TEST_CASE("Cauchy case accepts an editor schema reference")
+{
+    const auto config = C::SimulationConfig::Resolve({{"$schema", "../cauchy_schema.json"}}, 1);
+    CHECK_FALSE(config.Root().contains("$schema"));
+    CHECK_THROWS(C::SimulationConfig::Resolve({{"$schema", 1}}, 1));
 }
 TEST_CASE("Restart policies select normalized controls before setup")
 {

@@ -1,8 +1,8 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
 
+#include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 #include "DNDS/MPI/Failure.hpp"
-#include "DNDS/Serializer/HDF5Compression.hpp"
 #include <set>
 #include <numeric>
 #include <optional>
@@ -238,11 +238,11 @@ namespace DNDS::Cauchy
         {
             const auto field = stem + "ChunkSize";
             const auto key = path + "/" + field;
-            const Serializer::HDF5Compression compression{settings.at(stem + "DeflateLevel").get<int>(),
-                                                          settings.at(stem + "BitshuffleLZ4").get<bool>(),
-                                                          settings.at(stem + "Compression").get<std::string>(),
-                                                          settings.at(stem + "CompressionLevel").get<int>()};
-            if (compression.Valid() && compression.Enabled() && data->provenance.at(key) == "schema default")
+            const auto filter = settings.at(stem + "Compression").get<std::string>();
+            const auto compression = ConfiguredHDFCompression(settings.at(stem + "DeflateLevel").get<int>(),
+                                                              settings.at(stem + "BitshuffleLZ4").get<bool>(), filter,
+                                                              settings.at(stem + "CompressionLevel").get<int>());
+            if (compression.Valid() && (compression.Enabled() || filter == "auto") && data->provenance.at(key) == "schema default")
             {
                 settings[field] = Serializer::HDF5Compression::defaultChunkSize;
                 data->provenance[key] = "HDF5 compression requested";
@@ -478,10 +478,10 @@ namespace DNDS::Cauchy
                                   data->output.control.port >= 0 && data->output.control.port <= 65535 &&
                                   data->output.control.portScanCount >= 1,
                               "invalid Cauchy output controls");
-        const Serializer::HDF5Compression vtkCompression{data->output.hdfDeflateLevel, data->output.hdfBitshuffleLZ4,
-                                                         data->output.hdfCompression, data->output.hdfCompressionLevel};
-        const Serializer::HDF5Compression checkpointCompression{data->output.checkpointHdfDeflateLevel, data->output.checkpointHdfBitshuffleLZ4,
-                                                                data->output.checkpointHdfCompression, data->output.checkpointHdfCompressionLevel};
+        const auto vtkCompression = ConfiguredHDFCompression(data->output.hdfDeflateLevel, data->output.hdfBitshuffleLZ4,
+                                                             data->output.hdfCompression, data->output.hdfCompressionLevel);
+        const auto checkpointCompression = ConfiguredHDFCompression(data->output.checkpointHdfDeflateLevel, data->output.checkpointHdfBitshuffleLZ4,
+                                                                    data->output.checkpointHdfCompression, data->output.checkpointHdfCompressionLevel);
         DNDS_check_throw_info(vtkCompression.Valid() && checkpointCompression.Valid() &&
                                   data->output.hdfChunkSize >= 0 && (!vtkCompression.Enabled() || data->output.hdfChunkSize > 0) &&
                                   data->output.checkpointHdfChunkSize >= 0 && (!checkpointCompression.Enabled() || data->output.checkpointHdfChunkSize > 0),

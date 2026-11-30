@@ -1,5 +1,6 @@
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <filesystem>
@@ -172,11 +173,14 @@ namespace DNDS::Cauchy
             if (domain.settings.mesh.partitionWallDistance)
                 EnsureDomainWallDistance(mesh, domain.settings, {});
             auto writer = Geom::DefaultPartitionedMeshWriter();
-            writer.hdfChunkSize = domain.settings.mesh.hdfChunkSize;
-            writer.hdfDeflateLevel = domain.settings.mesh.hdfDeflateLevel;
-            writer.hdfBitshuffleLZ4 = domain.settings.mesh.hdfBitshuffleLZ4;
-            writer.hdfCompression = domain.settings.mesh.hdfCompression;
-            writer.hdfCompressionLevel = domain.settings.mesh.hdfCompressionLevel;
+            const auto &settings = domain.settings.mesh;
+            const auto compression = SelectHDFOutput(mpi.comm, settings.hdfChunkSize, settings.hdfDeflateLevel,
+                                                     settings.hdfBitshuffleLZ4, settings.hdfCompression);
+            writer.hdfChunkSize = compression.chunkSize;
+            writer.hdfDeflateLevel = settings.hdfDeflateLevel;
+            writer.hdfBitshuffleLZ4 = settings.hdfBitshuffleLZ4;
+            writer.hdfCompression = compression.filter;
+            writer.hdfCompressionLevel = settings.hdfCompressionLevel;
             Geom::SerializeMesh(*mesh, bases[id], writer);
             if (mpi.rank == 0)
                 log() << "Partitioned mesh " << domain.placement.name << ": " << bases[id] << archiveSuffix << std::endl;

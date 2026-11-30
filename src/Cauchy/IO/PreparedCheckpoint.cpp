@@ -1,6 +1,7 @@
 #include "Cauchy/IO/OutputMeasurement.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/IO/PreparedCheckpoint.hpp"
+#include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "Geom/IO/NativeMeshArchive.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
@@ -71,9 +72,11 @@ namespace DNDS::Cauchy
         const OutputMeasurement file("checkpoint_file");
         auto serializer = std::make_shared<Serializer::SerializerH5>(mpi);
         const auto output = resolved.contains("output") ? resolved.at("output").get<OutputSettings>() : OutputSettings{};
-        serializer->SetChunkAndCompression(output.checkpointHdfChunkSize,
+        const auto selection = SelectHDFOutput(mpi.comm, output.checkpointHdfChunkSize, output.checkpointHdfDeflateLevel,
+                                               output.checkpointHdfBitshuffleLZ4, output.checkpointHdfCompression);
+        serializer->SetChunkAndCompression(selection.chunkSize,
                                            {output.checkpointHdfDeflateLevel, output.checkpointHdfBitshuffleLZ4,
-                                            output.checkpointHdfCompression, output.checkpointHdfCompressionLevel});
+                                            selection.filter, output.checkpointHdfCompressionLevel});
         serializer->OpenFile(path, false);
         serializer->WriteInt("cauchy_format", 6);
         if (data.internal)

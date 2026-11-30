@@ -4,7 +4,10 @@ The [SUBOFF AFF8-02 case guide](SUBOFF_AFF8_02.md) lists mesh and freestream ass
 
 Run from the source root with `build/app/cauchy.exe cases/cauchy/<case>.json`.
 Equation, EOS and transport selection live inside each config. Validate without
-running with `--check-config`. These use the native DNDS/Geom/CFV solver and
+running with `--check-config`. For editor completion, set `"$schema": "../cauchy_schema.json"`
+in a case file in this directory. Regenerate the tracked schema with
+`bash cases/update_schemas.sh build cauchy` after rebuilding Cauchy.
+These use the native DNDS/Geom/CFV solver and
 SSPRK3 in the retained initial templates; they do not wrap legacy Euler.
 Native implicit BDF1/2, Trapz, ESDIRK2/3/4 and DITR are available through
 `time.method` and root `implicit` controls. The current implicit qualification
@@ -93,6 +96,16 @@ Output is a compact accepted-state history, native persistent-ID restart,
 and collective volume and boundary VTKHDF. Set `output.boundaryFacialFluxes`
 to include numerical face fluxes. Histories and output
 use separate reconstruction scratch so cadence does not affect the trajectory.
+
+Cauchy's `output.hdfCompression`, `output.checkpointHdfCompression` and
+`mesh.hdfCompression` default to `auto`. The writer selects Zstandard level 1
+when all writer ranks can encode it, then Bitshuffle + LZ4, then contiguous
+storage. Compressed output defaults to 65,536 rows per VTKHDF chunk or 65,536
+elements per archive chunk. Use `none` for an unfiltered file, or set the
+corresponding chunk size to zero for contiguous storage.
+Readers of compressed files need the corresponding HDF5 plugin. Set
+`HDF5_PLUGIN_PATH` to the plugin directory if the reader cannot discover it.
+
 The C++ frontend uses DNDS MPI initialization/finalization and `argparse`:
 
 ```sh

@@ -2,6 +2,7 @@
 #include "Cauchy/IO/PreparedVisualization.hpp"
 
 #include "Cauchy/IO/BoundaryOutputPlan.hpp"
+#include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 
@@ -63,6 +64,11 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(communication, "visualization writer needs a retained I/O communicator");
         const auto &data = *_data;
         const auto comm = communication->Communicator();
+        auto settings = data.settings;
+        const auto selection = SelectHDFOutput(comm, settings.chunkSize, settings.deflateLevel,
+                                               settings.bitshuffleLZ4, settings.compression);
+        settings.chunkSize = selection.chunkSize;
+        settings.compression = selection.filter;
         const auto &volume = data.fields;
         R::Array<real> surface;
         const auto &boundary = *data.boundary;
@@ -115,7 +121,7 @@ namespace DNDS::Cauchy
         { return values(iCell, i); };
         const OutputMeasurement files("visualization_files");
         data.mesh->PrintParallelVTKHDFDataArray(prefix, "", int(data.names.size()), 0, 0, 0,
-                                                name, value, {}, {}, {}, {}, {}, {}, data.time, comm, &data.settings);
+                                                name, value, {}, {}, {}, {}, {}, {}, data.time, comm, &settings);
 
         const auto faceRead = surface.Read(), normalRead = boundary.normals.Read();
         const auto faces = faceRead.View<R::TableRows>();
@@ -142,6 +148,6 @@ namespace DNDS::Cauchy
         { return i == 0 ? normals(iFace, d) : faces(iFace, nFields + nFlux + d); };
         boundary.mesh->PrintParallelVTKHDFDataArray(prefix + "_bnd", "", int(nFields + nFlux), data.flux ? 2 : 1, 0, 0,
                                                     scalarName, scalarValue, vectorName, vectorValue,
-                                                    {}, {}, {}, {}, data.time, comm, &data.settings, extra);
+                                                    {}, {}, {}, {}, data.time, comm, &settings, extra);
     }
 }

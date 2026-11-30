@@ -220,7 +220,7 @@ namespace DNDS::Cauchy
         const bool bitshuffleLZ4 = _data->settings.visualizationBitshuffleLZ4;
         const auto &compression = _data->settings.visualizationCompression;
         const int compressionLevel = _data->settings.visualizationCompressionLevel;
-        if (chunkRows == 0 && (hdfDeflateLevel > 0 || bitshuffleLZ4 || compression != "none"))
+        if (chunkRows == 0 && (hdfDeflateLevel > 0 || bitshuffleLZ4 || (compression != "none" && compression != "auto")))
             chunkRows = Serializer::HDF5Compression::defaultChunkSize;
         return PreparedVisualization(_data->mesh, std::move(hostFields), std::move(names), std::move(boundary),
                                      std::move(boundaryFluxes), std::move(fluxNames), time, hdfDeflateLevel, _data->settings.visualizationSharedMesh,

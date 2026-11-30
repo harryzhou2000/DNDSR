@@ -2,10 +2,10 @@
 #include "Cauchy/Config/LinearProvider.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Input/StateInput.hpp"
+#include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "DNDS/Config/JsonSchema.hpp"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
-#include "DNDS/Serializer/HDF5Compression.hpp"
 #include "Geom/Quadratures/QuadratureBase.hpp"
 #include <set>
 
@@ -46,8 +46,8 @@ namespace DNDS::Cauchy
         else
             settings.implicit.ValidateControls(std::nullopt);
         DNDS_check_throw_info(settings.mesh.dimension == 2 || settings.mesh.dimension == 3, "Cauchy geometric dimension must be 2 or 3");
-        const Serializer::HDF5Compression meshCompression{settings.mesh.hdfDeflateLevel, settings.mesh.hdfBitshuffleLZ4,
-                                                          settings.mesh.hdfCompression, settings.mesh.hdfCompressionLevel};
+        const auto meshCompression = ConfiguredHDFCompression(settings.mesh.hdfDeflateLevel, settings.mesh.hdfBitshuffleLZ4,
+                                                              settings.mesh.hdfCompression, settings.mesh.hdfCompressionLevel);
         DNDS_check_throw_info(meshCompression.Valid() && settings.mesh.hdfChunkSize >= 0 &&
                                   (!meshCompression.Enabled() || settings.mesh.hdfChunkSize > 0),
                               "invalid mesh archive chunk/compression settings");
