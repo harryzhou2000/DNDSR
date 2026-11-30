@@ -699,17 +699,33 @@ TEST_CASE("Mixture visualization shares volume species fields with adjacent boun
     Remove({prefix + ".vtkhdf", boundary});
 }
 #endif
-TEST_CASE("Cauchy Bitshuffle LZ4 output writes readable checkpoint and VTKHDF data")
+TEST_CASE("Cauchy HDF5 filters write readable checkpoint and VTKHDF data")
 {
     using Compression = DNDS::Serializer::HDF5Compression;
-    int available = Compression::CanWriteBitshuffleLZ4();
+    auto filter = Compression::bitshuffleFilter;
+    SUBCASE("Bitshuffle + LZ4") {}
+    SUBCASE("Zstandard") { filter = Compression::zstdFilter; }
+    SUBCASE("deflate") { filter = H5Z_FILTER_DEFLATE; }
+    int available = Compression::CanEncode(filter);
     MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
     if (!available)
         return;
     const auto path = Path("cauchy-bitshuffle-");
     const auto visualization = path + "_vis";
-    const C::Json input{{"output", {{"hdfBitshuffleLZ4", true}, {"checkpointHdfBitshuffleLZ4", true}, {"checkpointHdfChunkSize", 256}, {"visualizationSharedMesh", false}}},
-                        {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}}}};
+    C::Json input{{"output", {{"checkpointHdfChunkSize", 256}, {"visualizationSharedMesh", false}}},
+                  {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}}}};
+    const bool bitshuffle = filter == Compression::bitshuffleFilter;
+    if (bitshuffle)
+    {
+        input["output"]["hdfBitshuffleLZ4"] = true;
+        input["output"]["checkpointHdfBitshuffleLZ4"] = true;
+    }
+    else
+    {
+        const auto mode = filter == Compression::zstdFilter ? "zstd" : "deflate";
+        input["output"]["hdfCompression"] = mode;
+        input["output"]["checkpointHdfCompression"] = mode;
+    }
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &domainMPI)
     { return CFVTest::CartesianHexes(domainMPI, 2); };
@@ -728,9 +744,9 @@ TEST_CASE("Cauchy Bitshuffle LZ4 output writes readable checkpoint and VTKHDF da
             const auto properties = H5Dget_create_plist(data);
             unsigned int flags = 0, options[5]{};
             size_t nOptions = 5;
-            CHECK(H5Pget_filter_by_id2(properties, Compression::bitshuffleFilter, &flags, &nOptions, options, 0, nullptr, nullptr) >= 0);
-            CHECK(nOptions == 5);
-            CHECK(options[4] == 2);
+            CHECK(H5Pget_filter_by_id2(properties, filter, &flags, &nOptions, options, 0, nullptr, nullptr) >= 0);
+            CHECK(nOptions == (bitshuffle ? 5 : 1));
+            CHECK(options[bitshuffle ? 4 : 0] == (bitshuffle ? 2 : 1));
             H5Pclose(properties);
             H5Dclose(data);
             H5Fclose(file);

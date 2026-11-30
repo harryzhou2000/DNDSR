@@ -8,10 +8,7 @@ namespace DNDS::Geom
     /// Defaults for partitioned mesh files, independent of solution output.
     inline Serializer::SerializerFactory DefaultPartitionedMeshWriter()
     {
-        Serializer::SerializerFactory writer;
-        writer.hdfDeflateLevel = 5;
-        writer.hdfChunkSize = 65536;
-        return writer;
+        return {};
     }
 
     /// Decode authoritative owned arrays and saved coverage policy without

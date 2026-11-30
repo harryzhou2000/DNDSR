@@ -1498,7 +1498,7 @@ TEST_CASE("SerializerH5 uint8 distributed round-trip")
 TEST_CASE("SerializerH5 round-trips Bitshuffle LZ4 typed and raw arrays")
 {
     const MPIInfo mpi(MPI_COMM_WORLD);
-    int available = S::HDF5Compression::CanWriteBitshuffleLZ4();
+    int available = S::HDF5Compression::CanEncode(S::HDF5Compression::bitshuffleFilter);
     MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
     if (!available)
         return;

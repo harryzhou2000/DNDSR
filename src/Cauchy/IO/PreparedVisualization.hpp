@@ -19,7 +19,8 @@ namespace DNDS::Cauchy
         std::shared_ptr<Data> _data;
         PreparedVisualization(std::shared_ptr<Geom::UnstructuredMesh>, Runtime::Array<real>,
                               std::vector<std::string>, std::shared_ptr<const BoundaryOutputGeometry>,
-                              std::optional<Runtime::Array<real>>, std::vector<std::string>, real time, int deflate, bool sharedMesh, index chunkSize, bool bitshuffleLZ4);
+                              std::optional<Runtime::Array<real>>, std::vector<std::string>, real time, int deflate, bool sharedMesh,
+                              index chunkSize, bool bitshuffleLZ4, std::string compression, int compressionLevel);
 
     public:
         void Write(const std::string &prefix, std::shared_ptr<Runtime::CommunicationContext>) const;

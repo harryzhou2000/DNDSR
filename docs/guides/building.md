@@ -136,28 +136,31 @@ coherent `external/cccl` headers used by experimental compute arithmetic.
 
 This installs all binary libraries into `external/cfd_externals/install/`.
 
-### Optional Bitshuffle + LZ4 output
+### Optional HDF5 compression
 
-Use the HDF5 bundle built with the Bitshuffle plugin. Its build installs
-the plugin in `<prefix>/lib/hdf5/plugin`. From a `cfd_externals` checkout with
-Bitshuffle support, `--libs bitshuffle --prefix <prefix>` also adds the plugin
-to an existing compatible parallel HDF5 installation. If HDF5 or a VTK/Python reader uses
-another search path, add that directory to `HDF5_PLUGIN_PATH` before launching
-the application. Compressed data uses the registered Bitshuffle filter 32008
-with the LZ4 codec. [HDF5 registered filters](https://github.com/HDFGroup/hdf5_plugins/blob/master/docs/RegisteredFilterPlugins.md#bitshuffle)
+The `cfd_externals` HDF5 build installs Bitshuffle and Zstandard in
+`<prefix>/lib/hdf5/plugin`. Use `--libs bitshuffle,hdf5_zstd --prefix <prefix>`
+to add both plugins to an existing compatible parallel HDF5 installation.
+If HDF5 or a VTK/Python reader uses another search path, add the plugin directory
+to `HDF5_PLUGIN_PATH`. [HDF5 registered filters](https://github.com/HDFGroup/hdf5_plugins/blob/master/docs/RegisteredFilterPlugins.md)
 
-| Output | Control |
+| Output | Filter selector |
 | --- | --- |
-| Euler VTKHDF | `dataIOControl.hdfBitshuffleLZ4` |
-| Euler checkpoint or partition mesh | `dataIOControl.restartWriter.hdfBitshuffleLZ4` or `dataIOControl.meshPartitionedWriter.hdfBitshuffleLZ4` |
-| Cauchy VTKHDF | `output.hdfBitshuffleLZ4` |
-| Cauchy checkpoint | `output.checkpointHdfBitshuffleLZ4` |
-| Cauchy partition mesh | `defaults.mesh.hdfBitshuffleLZ4` |
+| DNDS serializer factory | `hdfCompression` |
+| Euler checkpoint or partition mesh | `dataIOControl.restartWriter.hdfCompression` or `dataIOControl.meshPartitionedWriter.hdfCompression` |
+| Cauchy VTKHDF | `output.hdfCompression` |
+| Cauchy checkpoint | `output.checkpointHdfCompression` |
+| Cauchy partition mesh | `defaults.mesh.hdfCompression` |
 
-Set the selected Boolean to `true` and the corresponding deflate level to
-`0`. The filter requires chunked storage. Cauchy VTKHDF uses 65,536 rows if its
-chunk size is omitted. Set a positive chunk size for Cauchy checkpoints and
-for Euler serializer sections. Existing files keep their original filters.
+Choose `none`, `deflate`, `bitshuffleLZ4`, or `zstd`. The default `none`
+uses contiguous storage when the chunk size is zero. Deflate and Zstandard
+default to level 1. Override with `hdfCompressionLevel` or
+`checkpointHdfCompressionLevel`, using 1–9 for deflate and 1–22 for Zstandard.
+Cauchy supplies 65,536 elements per chunk when compression is selected and the
+chunk size is omitted. With the DNDS factory, set a positive `hdfChunkSize`
+alongside the filter. Legacy `hdfDeflateLevel` and `hdfBitshuffleLZ4` still
+select the original filters when the new selector is `none`. Euler VTKHDF
+continues to use its existing `dataIOControl` deflate and Bitshuffle controls.
 
 ## CMake Module Architecture
 

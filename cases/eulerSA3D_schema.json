@@ -860,7 +860,7 @@
                         "hdfDeflateLevel": {
                             "type": "integer",
                             "default": 0,
-                            "description": "HDF5 deflate compression level",
+                            "description": "Legacy deflate level, with 0 leaving filter selection to hdfCompression",
                             "minimum": 0.0,
                             "maximum": 9.0
                         },
@@ -868,6 +868,24 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Use the Bitshuffle + LZ4 HDF5 filter. Requires a positive hdfChunkSize and hdfDeflateLevel=0"
+                        },
+                        "hdfCompression": {
+                            "type": "string",
+                            "default": "none",
+                            "description": "HDF5 filter. Explicit filters require a positive hdfChunkSize and inactive legacy filter settings",
+                            "enum": [
+                                "none",
+                                "deflate",
+                                "bitshuffleLZ4",
+                                "zstd"
+                            ]
+                        },
+                        "hdfCompressionLevel": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Level for a named deflate (1..9) or Zstandard (1..22) filter",
+                            "minimum": 1.0,
+                            "maximum": 22.0
                         },
                         "hdfChunkSize": {
                             "type": "integer",
@@ -916,7 +934,7 @@
                         "hdfDeflateLevel": {
                             "type": "integer",
                             "default": 0,
-                            "description": "HDF5 deflate compression level",
+                            "description": "Legacy deflate level, with 0 leaving filter selection to hdfCompression",
                             "minimum": 0.0,
                             "maximum": 9.0
                         },
@@ -924,6 +942,24 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Use the Bitshuffle + LZ4 HDF5 filter. Requires a positive hdfChunkSize and hdfDeflateLevel=0"
+                        },
+                        "hdfCompression": {
+                            "type": "string",
+                            "default": "none",
+                            "description": "HDF5 filter. Explicit filters require a positive hdfChunkSize and inactive legacy filter settings",
+                            "enum": [
+                                "none",
+                                "deflate",
+                                "bitshuffleLZ4",
+                                "zstd"
+                            ]
+                        },
+                        "hdfCompressionLevel": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Level for a named deflate (1..9) or Zstandard (1..22) filter",
+                            "minimum": 1.0,
+                            "maximum": 22.0
                         },
                         "hdfChunkSize": {
                             "type": "integer",
@@ -1612,7 +1648,7 @@
                         "hdfDeflateLevel": {
                             "type": "integer",
                             "default": 0,
-                            "description": "HDF5 deflate compression level",
+                            "description": "Legacy deflate level, with 0 leaving filter selection to hdfCompression",
                             "minimum": 0.0,
                             "maximum": 9.0
                         },
@@ -1620,6 +1656,24 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Use the Bitshuffle + LZ4 HDF5 filter. Requires a positive hdfChunkSize and hdfDeflateLevel=0"
+                        },
+                        "hdfCompression": {
+                            "type": "string",
+                            "default": "none",
+                            "description": "HDF5 filter. Explicit filters require a positive hdfChunkSize and inactive legacy filter settings",
+                            "enum": [
+                                "none",
+                                "deflate",
+                                "bitshuffleLZ4",
+                                "zstd"
+                            ]
+                        },
+                        "hdfCompressionLevel": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Level for a named deflate (1..9) or Zstandard (1..22) filter",
+                            "minimum": 1.0,
+                            "maximum": 22.0
                         },
                         "hdfChunkSize": {
                             "type": "integer",

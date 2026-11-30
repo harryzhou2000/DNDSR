@@ -220,7 +220,7 @@ TEST_CASE("Native VTKHDF owns output buffers without legacy mesh conversion")
     SUBCASE("unfiltered") {}
     SUBCASE("Bitshuffle LZ4")
     {
-        int available = Serializer::HDF5Compression::CanWriteBitshuffleLZ4();
+        int available = Serializer::HDF5Compression::CanEncode(Serializer::HDF5Compression::bitshuffleFilter);
         MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, mpi.comm);
         if (!available)
             return;

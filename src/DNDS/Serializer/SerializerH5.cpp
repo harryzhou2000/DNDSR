@@ -111,8 +111,9 @@ namespace DNDS::Serializer
         DNDS_check_throw_info(!hdf5Access.owns_lock() && h5file == H5I_INVALID_HID,
                               "close the previous HDF5 file before reopening its serializer");
         HDF5Access access(HDF5Mutex());
-        if (!read && compression.bitshuffleLZ4)
-            RowStartCheck(compression.CanWriteBitshuffleLZ4(), "HDF5 Bitshuffle + LZ4 encoder unavailable; check HDF5_PLUGIN_PATH");
+        if (!read && compression.Enabled())
+            RowStartCheck(HDF5Compression::CanEncode(compression.filter),
+                          "HDF5 encoder unavailable for filter " + std::to_string(compression.filter) + "; check HDF5_PLUGIN_PATH");
         hdf5Access = std::move(access);
         reading = read;
         cP = "";

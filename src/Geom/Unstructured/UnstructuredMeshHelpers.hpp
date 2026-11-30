@@ -235,13 +235,14 @@ namespace DNDS::Geom
         std::string signature;
         FieldTransferDetail::LocalStage(mpi, [&]
                                         {
-            DNDS_check_throw_info(ghostLayers >= 1 && (factory.type == "JSON" || factory.type == "H5") && factory.hdfDeflateLevel >= 0 &&
-                                  factory.hdfDeflateLevel <= 9 && factory.hdfChunkSize >= 0 &&
-                                  (!factory.hdfBitshuffleLZ4 || (factory.type == "H5" && factory.hdfDeflateLevel == 0 && factory.hdfChunkSize > 0)) &&
+            const Serializer::HDF5Compression compression{factory.hdfDeflateLevel, factory.hdfBitshuffleLZ4, factory.hdfCompression, factory.hdfCompressionLevel};
+            DNDS_check_throw_info(ghostLayers >= 1 && (factory.type == "JSON" || factory.type == "H5") &&
+                                  compression.Valid() && factory.hdfChunkSize >= 0 &&
+                                  (!compression.Enabled() || (factory.type == "H5" && factory.hdfChunkSize > 0)) &&
                                   factory.jsonBinaryDeflateLevel >= 0 && factory.jsonBinaryDeflateLevel <= 9,
                                   "native archive serializer configuration invalid");
-            signature = nlohmann::json{{"path", inputPath}, {"type", factory.type}, {"deflate", factory.hdfDeflateLevel},
-                {"chunk", factory.hdfChunkSize}, {"bitshuffleLZ4", factory.hdfBitshuffleLZ4}, {"collectiveData", factory.hdfCollOnData}, {"collectiveMeta", factory.hdfCollOnMeta},
+            signature = nlohmann::json{{"path", inputPath}, {"type", factory.type}, {"filter", compression.filter}, {"level", compression.level},
+                {"chunk", factory.hdfChunkSize}, {"collectiveData", factory.hdfCollOnData}, {"collectiveMeta", factory.hdfCollOnMeta},
                 {"jsonDeflate", factory.jsonBinaryDeflateLevel}, {"codec", factory.jsonUseCodecOnUInt8}, {"repartition", repartition}, {"ghostLayers", ghostLayers},
                 {"partitionType", partOpts.metisType}, {"ufactor", partOpts.metisUfactor}, {"seed", partOpts.metisSeed},
                 {"weight", partOpts.edgeWeightMethod}, {"cuts", partOpts.metisNcuts}}.dump();

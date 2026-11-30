@@ -1,4 +1,5 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "DNDS/Serializer/HDF5Compression.hpp"
 #include <functional>
 #include <set>
 
@@ -33,13 +34,24 @@ namespace DNDS::Cauchy
     {
         if (!root.is_object() || !root.contains("domains"))
             return root;
-        if (root.contains("output") && !root.at("output").contains("hdfChunkSize") &&
-            (root.at("output").value("hdfDeflateLevel", 0) > 0 || root.at("output").value("hdfBitshuffleLZ4", false)))
-            root["output"]["hdfChunkSize"] = OutputSettings::compressedVisualizationChunkRows;
+        const auto restoreChunk = [](Json &settings, const std::string &stem)
+        {
+            if (!settings.contains(stem + "ChunkSize") &&
+                (settings.value(stem + "DeflateLevel", 0) > 0 || settings.value(stem + "BitshuffleLZ4", false) ||
+                 settings.value(stem + "Compression", "none") != "none"))
+                settings[stem + "ChunkSize"] = Serializer::HDF5Compression::defaultChunkSize;
+        };
+        if (root.contains("output"))
+        {
+            restoreChunk(root["output"], "hdf");
+            restoreChunk(root["output"], "checkpointHdf");
+        }
         Defaults(root, Json{{"time", TimeSettings{}}, {"output", OutputSettings{}}, {"restart", RestartSettings{}}});
         for (auto &domain : root["domains"])
         {
             auto &s = domain.at("settings");
+            if (s.contains("mesh"))
+                restoreChunk(s["mesh"], "hdf");
             if (s.contains("numerics") && s["numerics"].contains("riemann"))
                 RiemannSettings::NormalizePressureAliases(s["numerics"]["riemann"]);
             Defaults(s, Json(DomainSettings{}));

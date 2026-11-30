@@ -6,6 +6,7 @@
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "DNDS/Serializer/HDF5Compression.hpp"
 #include <unordered_map>
 
 namespace DNDS::Cauchy
@@ -217,9 +218,12 @@ namespace DNDS::Cauchy
         // Programmatic writes can request compression independently of the output configuration.
         auto chunkRows = _data->settings.visualizationChunkSize;
         const bool bitshuffleLZ4 = _data->settings.visualizationBitshuffleLZ4;
-        if (chunkRows == 0 && (hdfDeflateLevel > 0 || bitshuffleLZ4))
-            chunkRows = OutputSettings::compressedVisualizationChunkRows;
+        const auto &compression = _data->settings.visualizationCompression;
+        const int compressionLevel = _data->settings.visualizationCompressionLevel;
+        if (chunkRows == 0 && (hdfDeflateLevel > 0 || bitshuffleLZ4 || compression != "none"))
+            chunkRows = Serializer::HDF5Compression::defaultChunkSize;
         return PreparedVisualization(_data->mesh, std::move(hostFields), std::move(names), std::move(boundary),
-                                     std::move(boundaryFluxes), std::move(fluxNames), time, hdfDeflateLevel, _data->settings.visualizationSharedMesh, chunkRows, bitshuffleLZ4);
+                                     std::move(boundaryFluxes), std::move(fluxNames), time, hdfDeflateLevel, _data->settings.visualizationSharedMesh,
+                                     chunkRows, bitshuffleLZ4, compression, compressionLevel);
     }
 }

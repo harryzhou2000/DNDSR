@@ -109,6 +109,8 @@ namespace DNDS::Geom
             bool coll_on_meta = true;
             bool sharedMesh = false; ///< Store immutable mesh datasets as relative HDF5 external links.
             bool bitshuffleLZ4 = false;
+            std::string compression = "none";
+            int compressionLevel = 1;
         } hdf5OutSetting;
         struct ElevationInfo
         {

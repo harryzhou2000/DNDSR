@@ -1417,7 +1417,8 @@ namespace DNDS::Geom
     {
         const Serializer::HDF5Access hdf5Access(Serializer::HDF5Mutex());
         const auto hdf5OutSetting = settings ? *settings : this->hdf5OutSetting;
-        const Serializer::HDF5Compression compression{hdf5OutSetting.deflateLevel, hdf5OutSetting.bitshuffleLZ4};
+        const Serializer::HDF5Compression compression{hdf5OutSetting.deflateLevel, hdf5OutSetting.bitshuffleLZ4,
+                                                      hdf5OutSetting.compression, hdf5OutSetting.compressionLevel};
         const bool profileOutput = std::getenv("DNDS_VTKHDF_PROFILE") != nullptr;
         auto profileClock = std::chrono::steady_clock::now();
         auto profileCPU = std::clock();
@@ -1444,12 +1445,11 @@ namespace DNDS::Geom
             DNDS_check_throw_info(compression.Valid() && (!compression.Enabled() || hdf5OutSetting.chunkSize > 0) &&
                                       hdf5OutSetting.chunkSize <= size_t(std::numeric_limits<index>::max()),
                                   "invalid VTKHDF chunk/compression settings");
-            DNDS_check_throw_info(!compression.bitshuffleLZ4 || compression.CanWriteBitshuffleLZ4(),
-                                  "VTKHDF Bitshuffle + LZ4 encoder unavailable; check HDF5_PLUGIN_PATH"); });
-        const index chunkSize = index(hdf5OutSetting.chunkSize), deflateLevel = hdf5OutSetting.deflateLevel;
-        const index bitshuffle = compression.bitshuffleLZ4;
-        index settingsRange[]{chunkSize, deflateLevel, bitshuffle, hdf5OutSetting.coll_on_data, hdf5OutSetting.coll_on_meta, hdf5OutSetting.sharedMesh,
-                              -chunkSize, -deflateLevel, -bitshuffle, -index(hdf5OutSetting.coll_on_data), -index(hdf5OutSetting.coll_on_meta), -index(hdf5OutSetting.sharedMesh)};
+            DNDS_check_throw_info(!compression.Enabled() || Serializer::HDF5Compression::CanEncode(compression.filter),
+                                  "VTKHDF encoder unavailable for filter " + std::to_string(compression.filter) + "; check HDF5_PLUGIN_PATH"); });
+        const index chunkSize = index(hdf5OutSetting.chunkSize), level = compression.level, filter = compression.filter;
+        index settingsRange[]{chunkSize, level, filter, hdf5OutSetting.coll_on_data, hdf5OutSetting.coll_on_meta, hdf5OutSetting.sharedMesh,
+                              -chunkSize, -level, -filter, -index(hdf5OutSetting.coll_on_data), -index(hdf5OutSetting.coll_on_meta), -index(hdf5OutSetting.sharedMesh)};
         MPI_Allreduce(MPI_IN_PLACE, settingsRange, 12, DNDS_MPI_INDEX, MPI_MIN, commDup);
         for (int i = 0; i < 6; ++i)
             DNDS_check_throw_info(settingsRange[i] == -settingsRange[i + 6], "VTKHDF settings differ between ranks");

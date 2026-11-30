@@ -29,13 +29,16 @@ namespace DNDS::Cauchy
         }
         Data(std::shared_ptr<Geom::UnstructuredMesh> geometry, R::Array<real> values,
              std::vector<std::string> labels, std::shared_ptr<const BoundaryOutputGeometry> surface,
-             std::optional<R::Array<real>> fluxValues, std::vector<std::string> fluxLabels, real when, int deflate, bool sharedMesh, index chunkSize, bool bitshuffleLZ4)
+             std::optional<R::Array<real>> fluxValues, std::vector<std::string> fluxLabels, real when, int deflate, bool sharedMesh,
+             index chunkSize, bool bitshuffleLZ4, std::string compression, int compressionLevel)
             : mesh(std::move(geometry)), read(mesh->AcquireRead(Requirements(*mesh))),
               fields(std::move(values)), names(std::move(labels)), boundary(std::move(surface)),
               flux(std::move(fluxValues)), fluxNames(std::move(fluxLabels)), time(when), settings(mesh->hdf5OutSetting)
         {
             settings.deflateLevel = deflate;
             settings.bitshuffleLZ4 = bitshuffleLZ4;
+            settings.compression = std::move(compression);
+            settings.compressionLevel = compressionLevel;
             settings.chunkSize = chunkSize;
             settings.sharedMesh = sharedMesh;
             DNDS_check_throw_info(fields.GetDevice() == R::Device::Host(), "visualization requires host fields");
@@ -47,9 +50,11 @@ namespace DNDS::Cauchy
 
     PreparedVisualization::PreparedVisualization(std::shared_ptr<Geom::UnstructuredMesh> mesh, R::Array<real> fields,
                                                  std::vector<std::string> names, std::shared_ptr<const BoundaryOutputGeometry> boundary,
-                                                 std::optional<R::Array<real>> flux, std::vector<std::string> fluxNames, real time, int deflate, bool sharedMesh, index chunkSize, bool bitshuffleLZ4)
+                                                 std::optional<R::Array<real>> flux, std::vector<std::string> fluxNames, real time, int deflate, bool sharedMesh,
+                                                 index chunkSize, bool bitshuffleLZ4, std::string compression, int compressionLevel)
         : _data(std::make_shared<Data>(std::move(mesh), std::move(fields), std::move(names), std::move(boundary),
-                                       std::move(flux), std::move(fluxNames), time, deflate, sharedMesh, chunkSize, bitshuffleLZ4))
+                                       std::move(flux), std::move(fluxNames), time, deflate, sharedMesh, chunkSize, bitshuffleLZ4,
+                                       std::move(compression), compressionLevel))
     {
     }
 

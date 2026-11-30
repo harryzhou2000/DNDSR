@@ -16,7 +16,8 @@ TEST_CASE("Output and partition archives configure independent chunking and comp
     CHECK(defaults.Output().hdfDeflateLevel == 0);
     CHECK(defaults.Output().checkpointHdfDeflateLevel == 0);
     CHECK(defaults.Domains()[0].settings.visualizationChunkSize == 0);
-    CHECK(defaults.Domains()[0].settings.mesh.hdfDeflateLevel == 5);
+    CHECK(defaults.Domains()[0].settings.mesh.hdfChunkSize == 0);
+    CHECK(defaults.Domains()[0].settings.mesh.hdfDeflateLevel == 0);
     const auto compressed = C::SimulationConfig::Resolve({{"output", {{"hdfDeflateLevel", 4}}}}, 1);
     CHECK(compressed.Output().hdfChunkSize == 65536);
     auto legacy = compressed.Root();
@@ -574,6 +575,22 @@ TEST_CASE("Cauchy HDF output resolves Bitshuffle LZ4 without changing gzip defau
     CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
     input["output"]["hdfDeflateLevel"] = 0;
     input["output"]["checkpointHdfChunkSize"] = 0;
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
+}
+TEST_CASE("Named HDF5 filters default to level one while unselected files are contiguous")
+{
+    C::Json input{{"defaults", {{"mesh", {{"hdfCompression", "zstd"}}}}},
+                  {"output", {{"hdfCompression", "zstd"}, {"checkpointHdfCompression", "deflate"}}}};
+    const auto selected = C::SimulationConfig::Resolve(input, 1);
+    CHECK(selected.Domains()[0].settings.mesh.hdfChunkSize == 65536);
+    CHECK(selected.Domains()[0].settings.mesh.hdfCompressionLevel == 1);
+    CHECK(selected.Output().hdfChunkSize == 65536);
+    CHECK(selected.Output().checkpointHdfChunkSize == 65536);
+    CHECK(selected.Output().checkpointHdfCompressionLevel == 1);
+    input["output"]["checkpointHdfCompressionLevel"] = 10;
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
+    input["output"]["checkpointHdfCompressionLevel"] = 1;
+    input["output"]["hdfDeflateLevel"] = 2;
     CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
 }
 TEST_CASE("Configured RANS exposes Euler DES and QCR controls without a unit-length substitution")

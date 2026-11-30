@@ -234,6 +234,20 @@ namespace DNDS::Cauchy
         }
         DNDS_check_throw_info(data->root["schemaVersion"] == 1, "unsupported resolved schema version");
         DNDS_check_throw_info(data->root["domains"].is_array() && !data->root["domains"].empty(), "resolved Cauchy configuration has no domains");
+        const auto defaultCompressionChunk = [&](Json &settings, const std::string &path, const std::string &stem)
+        {
+            const auto field = stem + "ChunkSize";
+            const auto key = path + "/" + field;
+            const Serializer::HDF5Compression compression{settings.at(stem + "DeflateLevel").get<int>(),
+                                                          settings.at(stem + "BitshuffleLZ4").get<bool>(),
+                                                          settings.at(stem + "Compression").get<std::string>(),
+                                                          settings.at(stem + "CompressionLevel").get<int>()};
+            if (compression.Valid() && compression.Enabled() && data->provenance.at(key) == "schema default")
+            {
+                settings[field] = Serializer::HDF5Compression::defaultChunkSize;
+                data->provenance[key] = "HDF5 compression requested";
+            }
+        };
         std::map<std::string, index> domainIndices;
         for (index iDomain = 0; iDomain < index(data->root["domains"].size()); ++iDomain)
         {
@@ -297,6 +311,7 @@ namespace DNDS::Cauchy
                     data->provenance[base + "rejectUnconvergedStages"] = "ACM constrained stage";
                 }
             }
+            defaultCompressionChunk(resolved["settings"]["mesh"], "/domains/" + std::to_string(iDomain) + "/settings/mesh", "hdf");
             DomainConfig domain{{resolved.at("name").get<std::string>(), resolved.at("ranks").get<std::vector<int>>()}, resolved.at("settings").get<DomainSettings>()};
             const bool requestedCoreFirst = domain.settings.numerics.cfv.coreFirst;
             domain.settings = ResolveSweepOrdering(std::move(domain.settings));
@@ -315,12 +330,8 @@ namespace DNDS::Cauchy
         Config::ValidatePartialJsonSchema(data->root["time"], TimeSettings::schema(), "/time");
         Config::ValidatePartialJsonSchema(data->root["restart"], RestartSettings::schema(), "/restart");
         Config::ValidatePartialJsonSchema(data->root["output"], OutputSettings::schema(), "/output");
-        if ((data->root["output"].at("hdfDeflateLevel").get<int>() > 0 || data->root["output"].at("hdfBitshuffleLZ4").get<bool>()) &&
-            data->provenance.at("/output/hdfChunkSize") == "schema default")
-        {
-            data->root["output"]["hdfChunkSize"] = OutputSettings::compressedVisualizationChunkRows;
-            data->provenance["/output/hdfChunkSize"] = "VTKHDF compression requested";
-        }
+        defaultCompressionChunk(data->root["output"], "/output", "hdf");
+        defaultCompressionChunk(data->root["output"], "/output", "checkpointHdf");
         data->time = data->root["time"].get<TimeSettings>();
         data->output = data->root["output"].get<OutputSettings>();
         for (auto &domain : data->domains)
@@ -330,6 +341,8 @@ namespace DNDS::Cauchy
             domain.settings.visualizationSharedMesh = data->output.visualizationSharedMesh;
             domain.settings.visualizationChunkSize = data->output.hdfChunkSize;
             domain.settings.visualizationBitshuffleLZ4 = data->output.hdfBitshuffleLZ4;
+            domain.settings.visualizationCompression = data->output.hdfCompression;
+            domain.settings.visualizationCompressionLevel = data->output.hdfCompressionLevel;
             domain.settings.boundaryFacialFluxes = data->output.boundaryFacialFluxes;
         }
         if (data->time.finalTime >= 0)
@@ -465,12 +478,14 @@ namespace DNDS::Cauchy
                                   data->output.control.port >= 0 && data->output.control.port <= 65535 &&
                                   data->output.control.portScanCount >= 1,
                               "invalid Cauchy output controls");
-        const Serializer::HDF5Compression vtkCompression{data->output.hdfDeflateLevel, data->output.hdfBitshuffleLZ4};
-        const Serializer::HDF5Compression checkpointCompression{data->output.checkpointHdfDeflateLevel, data->output.checkpointHdfBitshuffleLZ4};
+        const Serializer::HDF5Compression vtkCompression{data->output.hdfDeflateLevel, data->output.hdfBitshuffleLZ4,
+                                                         data->output.hdfCompression, data->output.hdfCompressionLevel};
+        const Serializer::HDF5Compression checkpointCompression{data->output.checkpointHdfDeflateLevel, data->output.checkpointHdfBitshuffleLZ4,
+                                                                data->output.checkpointHdfCompression, data->output.checkpointHdfCompressionLevel};
         DNDS_check_throw_info(vtkCompression.Valid() && checkpointCompression.Valid() &&
                                   data->output.hdfChunkSize >= 0 && (!vtkCompression.Enabled() || data->output.hdfChunkSize > 0) &&
                                   data->output.checkpointHdfChunkSize >= 0 && (!checkpointCompression.Enabled() || data->output.checkpointHdfChunkSize > 0),
-                              "Cauchy HDF output requires a positive chunk size when using gzip or Bitshuffle + LZ4; select one filter");
+                              "Cauchy HDF output requires a valid filter and level and a positive chunk size when compressed");
         const auto internalVisualization = data->output.implicit.visualizationInterval < 0
                                                ? data->output.implicit.checkpointInterval
                                                : data->output.implicit.visualizationInterval;

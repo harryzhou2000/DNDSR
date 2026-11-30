@@ -175,6 +175,8 @@ namespace DNDS::Cauchy
             writer.hdfChunkSize = domain.settings.mesh.hdfChunkSize;
             writer.hdfDeflateLevel = domain.settings.mesh.hdfDeflateLevel;
             writer.hdfBitshuffleLZ4 = domain.settings.mesh.hdfBitshuffleLZ4;
+            writer.hdfCompression = domain.settings.mesh.hdfCompression;
+            writer.hdfCompressionLevel = domain.settings.mesh.hdfCompressionLevel;
             Geom::SerializeMesh(*mesh, bases[id], writer);
             if (mpi.rank == 0)
                 log() << "Partitioned mesh " << domain.placement.name << ": " << bases[id] << archiveSuffix << std::endl;
