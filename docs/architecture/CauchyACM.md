@@ -228,9 +228,9 @@ retains its mesh- and rule-dependent face packages across RHS evaluations.
 An order-one `numerics.cfv.intOrder` sets one-point VR/RHS quadrature while
 retaining integrated cell and face metrics.
 
-See the periodic [vortex](../../cases/cauchy/acm_translating_vortex_20.json)
-and the [SA](../../cases/cauchy/acm_plate_sa.json) and
-[SST](../../cases/cauchy/acm_plate_sst.json) plate inputs for complete configurations.
+See the periodic [vortex](../../cases/cauchy/acm/acm_translating_vortex_20.json)
+and the [SA](../../cases/cauchy/acm/acm_plate_sa.json) and
+[SST](../../cases/cauchy/acm/acm_plate_sst.json) plate inputs for complete configurations.
 
 BDF1/2, trapezoidal and ESDIRK2/3/4 have completed three-timestep
 translation studies on this mesh. DITR-U2R2 with its default fraction

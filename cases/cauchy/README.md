@@ -1,6 +1,6 @@
 # Native Cauchy cases
 
-The [SUBOFF AFF8-02 case guide](SUBOFF_AFF8_02.md) lists mesh and freestream assumptions, the P1 startup and P2/Q3 continuation inputs, and the exact means-only restart sequence.
+The [SUBOFF AFF8-01 and AFF8-02 case guide](acm/suboff/README.md) lists mesh and freestream assumptions, the P1 startup and P2/Q3 continuation inputs, and the exact means-only restart sequence.
 
 Run from the source root with `build/app/cauchy.exe cases/cauchy/<case>.json`.
 Equation, EOS and transport selection live inside each config. Validate without
@@ -23,9 +23,9 @@ not resumed merely by the continued presence of its template here.
 | `cylinder_re20` | Full D=1, U=1, rho=1, mu=.05, M=.2, adiabatic no-slip | Steady Cd, wake, residual |
 | `cylinder_re200` | Full D=1, U=1, rho=1, mu=.005, M=.2, small transverse wake seed | Transient through t=200, several late CL/CD cycles, St |
 | `dmr_triangular_3wbap` | Mach-10, angle=60 deg, x0=1/6, UniformDM240U triangles, t=.25 | Fully active characteristic descending 3WBAP, shock/reflection morphology |
-| `acm_plate_sa` | Coarse TMR plate, 273×193 points, Re=5×10⁶, P1 LSQ, pseudo-CFL cap 20 | Wall friction, layer profiles and nonlinear residual history |
-| `acm_plate_sst` | Same plate and reconstruction, pseudo-CFL cap 100 | Wall friction, layer profiles and nonlinear residual history |
-| `acm_translating_vortex_20` | Constant-density inviscid vortex, periodic [0,10]², t=10, P3, BDF1 | Volume-weighted velocity and gauge-aligned pressure errors, continuity RMS |
+| `acm/acm_plate_sa` | Coarse TMR plate, 273×193 points, Re=5×10⁶, P1 LSQ, pseudo-CFL cap 20 | Wall friction, layer profiles and nonlinear residual history |
+| `acm/acm_plate_sst` | Same plate and reconstruction, pseudo-CFL cap 100 | Wall friction, layer profiles and nonlinear residual history |
+| `acm/acm_translating_vortex_20` | Constant-density inviscid vortex, periodic [0,10]², t=10, P3, BDF1 | Volume-weighted velocity and gauge-aligned pressure errors, continuity RMS |
 
 The ACM plate cases expect `data/mesh/flatplate_273x193.cgns`. Use the
 273×193 PLOT3D grid from the [TMR flat-plate grids](https://tmbwg.github.io/turbmodels/flatplate.html)
@@ -47,7 +47,7 @@ threads, and reads the existing SUBOFF mesh from the parent checkout.
 `SUBOFF_MESH` and `CAUCHY_EXE` can override those paths.
 Set `SUBOFF_CHECK_CONFIG=1` to print the resolved config.
 
-The [SUBOFF case](acm_suboff_p1_gg_amgx.json) uses ACM–SST at Re=12 million
+The [SUBOFF case](acm/suboff/acm_suboff_p1_gg_amgx.json) uses ACM–SST at Re=12 million
 with direct P1 Green–Gauss and a single native AmgX V-cycle per update.
 It allows 20,000 nonlinear updates, checkpoints every 2,000, and writes
 volume and boundary visualizations every 4,000. History is written every

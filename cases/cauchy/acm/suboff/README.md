@@ -1,4 +1,12 @@
-# SUBOFF AFF8-02 steady ACM–SST continuation
+# SUBOFF AFF8-01 and AFF8-02 steady ACM–SST continuation
+
+For the smaller **AFF8-01** mesh (3,648,473 volume cells), use the
+[AFF8-01 P1 startup](acm_suboff_aff8_01_p1.json) and
+[AFF8-01 P2/Q3 continuation](acm_suboff_aff8_01_p2q3.json).
+The three invocations below also apply to AFF8-01 when both config names
+and every output path use `01` in place of `02`. Use checkpoints from
+the same mesh. The P2 settings transfer the sustained AFF8-02 result to
+AFF8-01. Steady convergence on AFF8-01 with these settings is unverified.
 
 Use the corrected three-dimensional `data/mesh/SUBOFF_AFF8-02.cgns`, with farfield zone 2 and no-slip hull, sail and horizontal/vertical fins in zones 3–6. Both inputs assume a mesh in metres, scaled by 1/4.356 for solver coordinates. The flow has zero incidence, reference density 1000 kg/m³, speed 2.75482094 m/s and hull-length Reynolds number 12 million. The low-turbulence freestream in code units is k = 3.025e−10 and omega = 0.726. The sixth state component is omega in unit-code-density ACM. Use the same mesh and persistent cell IDs throughout the restart chain.
 
@@ -11,7 +19,7 @@ Both use Roe and three fixed single-device AmgX defect corrections per nonlinear
 
 ```bash
 export OMP_NUM_THREADS=16 DNDS_MT_OMP_NUM_THREADS=16 DNDS_DIST_OMP_NUM_THREADS=16 OPENBLAS_NUM_THREADS=1
-case_dir=/path/to/DNDSR-Cauchy-ACM/cases/cauchy
+case_dir=/path/to/DNDSR-Cauchy-ACM/cases/cauchy/acm/suboff
 solver=/path/to/DNDSR-Cauchy-ACM/build-acm-cuda/app/cauchy.exe
 out=data/outUnsteady/Cauchy/SUBOFF_AFF8_02
 mpirun --bind-to none -np 1 "$solver" "$case_dir/acm_suboff_aff8_02_p1.json"
