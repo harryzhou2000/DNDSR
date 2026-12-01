@@ -580,13 +580,18 @@ namespace DNDS::Cauchy
                 rawGradientOperations = schedule.BeginAfterCompute(work.directGradientInputHalo);
             if (wbap)
             {
-                if (work.gradientFlowCharacteristic)
+                if (work.gradientFlowCharacteristic || work.gradientFlowCompact)
                     characteristicSubmission = work.SubmitCharacteristics(engine, stream, state, OptionalRef<const AuxiliaryValues>(auxiliary));
                 const auto limit = [&](CFV::ReconstructionRegion region)
                 {
                     if (fusedGradient)
                     {
                         work.SubmitFusedGradient(engine, stream, state, region);
+                        return;
+                    }
+                    if (work.gradientFlowCompact)
+                    {
+                        work.SubmitMatrixFreeGradient(engine, stream, state, region);
                         return;
                     }
                     for (index field = 0; field < index(work.fields.size()); ++field)

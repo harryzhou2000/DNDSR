@@ -1,8 +1,31 @@
 #include "Cauchy/Discretization/CPU/FiniteVolumeGradientKernels.hpp"
+#include "Cauchy/Discretization/GradientCharacteristicAction.hpp"
 #include "DNDS/Core/OMP.hpp"
 
 namespace DNDS::Cauchy::CPU
 {
+    void LimitMatrixFreePhysicalGradients(FiniteVolumeStencilView stencil, CFV::Detail::GradientField raw,
+                                          GradientReadView compact, GradientWriteView destination,
+                                          Runtime::RowSelection selected, int dimension, index first,
+                                          real centerWeight, GradientWriteView scratch)
+    {
+        Runtime::ValidateViewDevices(Runtime::Device::Host(), raw, compact, destination, selected, scratch);
+        DNDS_check_throw_info(scratch.RowCount() > 0 && scratch.Width() >= 6 * destination.Width() &&
+                                  compact.Width() == CompactGradientCharacteristics::Width &&
+                                  dimension >= 2 && dimension <= 3 && first >= 0 && (first + 5) * dimension <= raw.owned.Width(),
+                              "CPU matrix-free WBAP shape differs");
+        const CFV::Detail::GradientLimiterView plan{{}, stencil.topology, stencil.metric.periodic, dimension};
+        const CFV::Detail::GradientLimiterValues values{raw, {}, {}, {}, first, 5, 0, centerWeight, false};
+        const index vectorStart = first + 1;
+        const CFV::Detail::GradientVectorRanges vectors{{&vectorStart, 1}};
+        const index slots = std::min(scratch.RowCount(), selected.RowCount());
+        OMP::ForRows(0, slots, [&](index slot) noexcept
+                     {
+            const auto row = scratch[slot];
+            for (index i = slot; i < selected.RowCount(); i += slots)
+                CFV::Math::LimitGradientCell(plan, vectors, values, destination, selected.RowAt(i),
+                                              {row.data(), row.size()}, CompactGradientAction<GradientReadView>{compact}); });
+    }
     static void LimitPhysicalGradientRows(const GradientLimiterRequest &request, index first, index last)
     {
         DNDS_assert(request.scratch.RowCount() >= 6 && request.scratch.Width() >= request.components);

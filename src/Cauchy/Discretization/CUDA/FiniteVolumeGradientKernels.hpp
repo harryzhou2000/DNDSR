@@ -40,7 +40,11 @@ namespace DNDS::Cauchy::CUDA
     {
         GradientInput forward, inverse;
         real centerWeight = 0;
+        GradientInput compact;
     };
+    void LimitMatrixFreePhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
+                                          GradientMeans raw, GradientInput compact, GradientOutput destination,
+                                          Runtime::RowSelection, int dimension, real centerWeight);
     /// Eight threads share one 3-D flow5+SA cell with at most eight faces.
     /// WBAP, Barth and endpoint PP
     /// consume immutable raw rows and publish the same accepted field. Core

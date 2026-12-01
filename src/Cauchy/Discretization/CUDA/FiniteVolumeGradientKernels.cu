@@ -1,5 +1,6 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeGradientKernels.hpp"
+#include "Cauchy/Discretization/GradientCharacteristicAction.hpp"
 #include "Cauchy/Physics/PerfectGasPoint.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include "Cauchy/Discretization/CUDA/PositivityReduction.cuh"
@@ -11,6 +12,30 @@ namespace DNDS::Cauchy::CUDA
     namespace R = Runtime;
     namespace
     {
+        template <int Components, int Dimension>
+        __global__ void MatrixFreeGradient(GradientLimiterGeometry geometry, GradientMeans raw, GradientInput compact,
+                                           GradientOutput output, R::RowSelection selected, real centerWeight)
+        {
+            const auto &stencil = geometry.stencil(0, 0);
+            const CFV::Detail::GradientLimiterView plan{{}, stencil.topology, stencil.metric.periodic, Dimension};
+            struct Values
+            {
+                GradientMeans input;
+                index first = 0, count = 5;
+                real threshold = 0, centerWeight;
+                bool activated = false;
+                GradientInput indicator;
+            };
+            const Values values{raw, 0, 5, 0, centerWeight, false, {}};
+            const index vectorStart = 1;
+            const CFV::Detail::GradientVectorRanges vectors{{&vectorStart, 1}};
+            for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < selected.RowCount(); row += index(gridDim.x) * blockDim.x)
+            {
+                real scratch[6 * Components * Dimension];
+                CFV::Math::LimitGradientCell<Components, Dimension>(plan, vectors, values, output, selected.RowAt(row),
+                                                                    {scratch, 6 * Components * Dimension}, CompactGradientAction<GradientInput>{compact});
+            }
+        }
         template <int Components>
         __global__ void Barth(GradientLimiterGeometry geometry, GradientMeans means, GradientInput source,
                               GradientOutput destination, Runtime::RowSelection selected, int dimension, int vectorStart, bool barth)
@@ -172,6 +197,7 @@ namespace DNDS::Cauchy::CUDA
             return {};
         }
 #include "Cauchy/Discretization/CUDA/GradientWBAPBarth.cuh"
+#include "Cauchy/Discretization/CUDA/GradientMatrixFreeWBAPBarth.cuh"
 
         template <int Components>
         __global__ void Positive(GradientLimiterGeometry geometry, GradientInput means, GradientOutput gradients,
@@ -299,42 +325,93 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(selectedCells >= 0, "gradient PP selected-cell count is negative");
         return index(Blocks(selectedCells));
     }
+    void LimitMatrixFreePhysicalGradients(R::ExecutionContext context, GradientLimiterGeometry geometry,
+                                          GradientMeans raw, GradientInput compact, GradientOutput output,
+                                          R::RowSelection selected, int dimension, real centerWeight)
+    {
+        R::ValidateViewDevices(context.device, geometry.stencil, raw, compact, output, selected);
+        const index components = output.Width() / dimension;
+        DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && (dimension == 2 || dimension == 3) &&
+                                  components >= 5 && components <= 7 && output.Width() == dimension * components &&
+                                  raw.owned.Width() == output.Width() && raw.owned.RowCount() == output.RowCount() &&
+                                  compact.Width() == CompactGradientCharacteristics::Width && std::isfinite(centerWeight) && centerWeight > 0,
+                              "CUDA matrix-free gradient shape differs");
+        if (!selected.RowCount())
+            return;
+        const auto stream = ::DNDS::Runtime::CUDAStream(context);
+        const auto launch = [&](auto count)
+        {
+            constexpr int n = decltype(count)::value;
+            if (dimension == 3)
+                MatrixFreeGradient<n, 3><<<Blocks(selected.RowCount()), 128, 0, stream>>>(geometry, raw, compact, output, selected, centerWeight);
+            else
+                MatrixFreeGradient<n, 2><<<Blocks(selected.RowCount()), 128, 0, stream>>>(geometry, raw, compact, output, selected, centerWeight);
+        };
+        if (components == 5)
+            launch(std::integral_constant<int, 5>{});
+        else if (components == 6)
+            launch(std::integral_constant<int, 6>{});
+        else
+            launch(std::integral_constant<int, 7>{});
+        CheckLaunch();
+    }
     void LimitWBAPBarthPositivePhysicalGradients(R::ExecutionContext context, GradientLimiterGeometry geometry,
                                                  GradientMeans means, GradientMeans raw, GradientOutput accepted,
                                                  R::RowSelection selected, GradientPositivityParameters p,
                                                  ModalPositivitySummary partials, GradientCharacteristicInputs characteristic)
     {
         R::ValidateViewDevices(context.device, means, raw, accepted, selected, partials, geometry.stencil,
-                               characteristic.forward, characteristic.inverse);
+                               characteristic.forward, characteristic.inverse, characteristic.compact);
         const index owned = means.owned.RowCount();
+        const index components = means.owned.Width();
+        const bool compact = characteristic.compact.RowCount() > 0;
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && p.dimension == 3 &&
-                                  p.bounds.components == 6 && p.bounds.flowFirst == 0 && p.bounds.independent == 0 &&
+                                  components >= 5 && components <= 7 && p.bounds.components == components && p.bounds.flowFirst == 0 && p.bounds.independent == 0 &&
                                   p.bounds.speciesEnergies[0].empty() && p.bounds.speciesEnergies[1].empty() &&
-                                  p.rans.components == 1 && p.rans.kind == Physics::RANS::ModelKind::SA &&
+                                  p.rans.components == components - 5 &&
+                                  (compact || (components == 6 && p.rans.kind == Physics::RANS::ModelKind::SA)) &&
                                   geometry.stencil.RowCount() == 1 && geometry.ownedCells == owned &&
                                   partials.status.RowCount() == GradientPositivitySummaryRows(selected.RowCount()) &&
                                   partials.count.RowCount() == partials.status.RowCount() && partials.minimum.RowCount() == partials.status.RowCount() &&
-                                  characteristic.forward.Width() == 25 && characteristic.inverse.Width() == 25 &&
-                                  characteristic.forward.RowCount() == characteristic.inverse.RowCount() &&
+                                  (compact ? characteristic.compact.Width() == CompactGradientCharacteristics::Width
+                                           : (characteristic.forward.Width() == 25 && characteristic.inverse.Width() == 25 &&
+                                              characteristic.forward.RowCount() == characteristic.inverse.RowCount())) &&
                                   std::isfinite(characteristic.centerWeight) && characteristic.centerWeight > 0 &&
                                   p.betaPower >= 0 && std::isfinite(p.betaCutoff) && p.betaCutoff >= 0 && p.betaCutoff <= 1 &&
                                   (p.clippedPolicy == ReconstructionClippedReferencePolicy::FallbackToBase ||
                                    p.clippedPolicy == ReconstructionClippedReferencePolicy::Backtracking),
                               "unsupported CUDA fused WBAP/Barth/PP profile or shape");
-        CheckTable(means.owned, owned, 6);
-        CheckTable(raw.owned, owned, 18);
+        CheckTable(means.owned, owned, components);
+        CheckTable(raw.owned, owned, 3 * components);
         if (raw.ghost.RowCount() || means.ghost.RowCount())
         {
-            CheckTable(means.ghost, geometry.allCells - owned, 6);
-            CheckTable(raw.ghost, means.ghost.RowCount(), 18);
+            CheckTable(means.ghost, geometry.allCells - owned, components);
+            CheckTable(raw.ghost, means.ghost.RowCount(), 3 * components);
         }
-        CheckTable(accepted, owned, 18);
+        CheckTable(accepted, owned, 3 * components);
         R::CheckKernelArgumentBudget<GradientLimiterGeometry, GradientMeans, GradientMeans, GradientOutput,
                                      R::RowSelection, GradientPositivityParameters, ModalPositivitySummary, GradientCharacteristicInputs>();
         if (!selected.RowCount())
             return;
-        ComponentGroupGradient<8, 128><<<Blocks(selected.RowCount()), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
-            geometry, means, raw, accepted, selected, p, partials, characteristic);
+        const auto stream = ::DNDS::Runtime::CUDAStream(context);
+        if (compact)
+        {
+            const auto launch = [&](auto count)
+            {
+                constexpr int n = decltype(count)::value;
+                CompactGroupGradient<n><<<Blocks(selected.RowCount()), 128, 0, stream>>>(
+                    geometry, means, raw, accepted, selected, p, partials, characteristic);
+            };
+            if (components == 5)
+                launch(std::integral_constant<int, 5>{});
+            else if (components == 6)
+                launch(std::integral_constant<int, 6>{});
+            else
+                launch(std::integral_constant<int, 7>{});
+        }
+        else
+            ComponentGroupGradient<8, 128><<<Blocks(selected.RowCount()), 128, 0, stream>>>(
+                geometry, means, raw, accepted, selected, p, partials, characteristic);
         CheckLaunch();
     }
     void FillPrimitiveMeans(R::ExecutionContext context, GradientInput input, GradientOutput output, PerfectGas gas, GradientStatus status)

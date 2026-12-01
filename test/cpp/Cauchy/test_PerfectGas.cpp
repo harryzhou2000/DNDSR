@@ -14,6 +14,7 @@
 #include "Cauchy/Physics/ReconstructionPositivity.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Cauchy/Physics/EquationSystem.hpp"
+#include "Cauchy/Physics/CompactGradientCharacteristics.hpp"
 #include "Cauchy/Physics/ViscousFlux.hpp"
 #include "Cauchy/Discretization/ViscousFlux.hpp"
 #include "Euler/Gas.hpp"
@@ -479,6 +480,50 @@ TEST_CASE("Perfect-gas characteristic matrices match independent Euler analytic 
             CHECK(r.col(iWave).isApprox(eulerR.col(permutation[iWave]), 2e-13));
         }
     }
+}
+TEST_CASE("Compact gradient characteristics reproduce the independent dense action and checked fallback")
+{
+    const C::PerfectGas gas{};
+    for (const double pressure : {1e-10, .01, 1., 100.})
+        for (const Eigen::Vector3d n : {Eigen::Vector3d::UnitX().eval(), Eigen::Vector3d{1, -2, 3}.normalized().eval()})
+        {
+            const auto left = gas.Conservative({.7, .4, -.2, .1, pressure});
+            const auto right = gas.Conservative({1.6, -.3, .1, .2, pressure * 1.3});
+            const auto dense = C::TryPerfectGasCharacteristics(gas, left, right, {n[0], n[1], n[2]});
+            REQUIRE(dense);
+            const auto compact = C::CompactGradientCharacteristics::Prepare({n[0], n[1], n[2]}, dense.value);
+            const Eigen::Map<const Eigen::Matrix<double, 5, 5>> l(dense.value.forward.data()), r(dense.value.inverse.data());
+            for (int column = 0; column < 6; ++column)
+            {
+                Eigen::Matrix<double, 5, 1> v;
+                for (int j = 0; j < 5; ++j)
+                    v[j] = column < 5 ? double(column == j) : (j - 2.) * .137;
+                double waves[5], restored[5], inverse[5];
+                compact.Forward(v.data(), waves);
+                compact.Inverse(waves, restored);
+                compact.Inverse(v.data(), inverse);
+                const Eigen::Matrix<double, 5, 1> forwardOracle = l * v, inverseOracle = r * v;
+                for (int j = 0; j < 5; ++j)
+                {
+                    CHECK(waves[j] == doctest::Approx(forwardOracle[j]).epsilon(3e-12).scale(1));
+                    CHECK(inverse[j] == doctest::Approx(inverseOracle[j]).epsilon(3e-12).scale(1));
+                    CHECK(restored[j] == doctest::Approx(v[j]).epsilon(1e-10).scale(1));
+                }
+            }
+        }
+    const auto cold = gas.Conservative({1, 1, .2, .1, 1e-10});
+    const auto dense = C::TryPerfectGasCharacteristics(gas, cold, cold, {1, 0, 0});
+    REQUIRE(dense);
+    REQUIRE(dense.value.componentwiseFallback);
+    const auto compact = C::CompactGradientCharacteristics::Prepare({1, 0, 0}, dense.value);
+    const double v[5]{1, -.2, .4, -.7, .3};
+    double output[5];
+    compact.Forward(v, output);
+    for (int j = 0; j < 5; ++j)
+        CHECK(output[j] == v[j]);
+    compact.Inverse(v, output);
+    for (int j = 0; j < 5; ++j)
+        CHECK(output[j] == v[j]);
 }
 TEST_CASE("Cached generic characteristics preserve caloric energy offsets and the frozen EOS Jacobian")
 {

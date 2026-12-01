@@ -624,6 +624,9 @@ namespace DNDS::Cauchy
                 "WBAP needs gradient or variational reconstruction");
         require(s.numerics.limiter != "LVR" || (s.numerics.reconstruction == "variational" && s.numerics.cfv.maxOrder >= 2), "LVR needs degree2/3 variational reconstruction");
         require(NumericsSettings::IsP1Limiter(s.numerics.p1Limiter), "P1 limiter");
+        require(s.numerics.gradientCharacteristics != GradientCharacteristics::Unknown, "gradient characteristic representation");
+        require(s.numerics.gradientCharacteristics != GradientCharacteristics::MatrixFree || s.equation.eos == "perfectGas",
+                "matrixFree gradient characteristics require perfectGas");
         require(s.numerics.limiter != "LVR" || s.numerics.P1Limiter() != "none", "LVR requires a P1 slope limiter");
         require(!acm || !s.numerics.P1UsesWBAP() ||
                     (s.numerics.reconstruction != "gradient" && !s.numerics.ransP1Overlay),

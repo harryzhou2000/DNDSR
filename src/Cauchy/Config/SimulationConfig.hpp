@@ -279,6 +279,17 @@ namespace DNDS::Cauchy
             DNDS_FIELD(amgxCycles, "Fixed V-cycles per physical component per reconstruction correction; no inner residual stopping");
         }
     };
+    enum class GradientCharacteristics
+    {
+        Unknown,
+        Dense,
+        MatrixFree
+    };
+    NLOHMANN_JSON_SERIALIZE_ENUM(GradientCharacteristics,
+                                 {{GradientCharacteristics::Unknown, nullptr},
+                                  {GradientCharacteristics::Dense, "dense"},
+                                  {GradientCharacteristics::MatrixFree, "matrixFree"}})
+
     struct NumericsSettings
     {
         std::string reconstruction = "gradient", gradient = "greenGauss", flux = "rusanov", limiter = "none";
@@ -289,6 +300,7 @@ namespace DNDS::Cauchy
         real reconstructionTolerance = 0;
         ReconstructionSolverSettings reconstructionSolver;
         bool characteristicLimiter = true, faceFallback = true;
+        GradientCharacteristics gradientCharacteristics = GradientCharacteristics::Dense;
         bool characteristicDiagnostics = false;
         bool reconstructionBoundaryFromPolynomial = true;
         /// VR boundary equation target only. Direct gradients and flux exterior
@@ -352,7 +364,8 @@ namespace DNDS::Cauchy
             DNDS_FIELD(reconstructionResidualCheckInterval, "Observe the VR update norm every N sweeps and at the final sweep when reconstructionTolerance is positive; each observation is an explicit host stopping boundary");
             DNDS_FIELD(reconstructionTolerance, "Relative reconstruction update tolerance for relaxation or AMG; zero uses the fixed correction count");
             DNDS_FIELD(characteristicLimiter, "Use equation-provided cell-mean face characteristics for modal and physical-gradient WBAP");
-            DNDS_FIELD(characteristicDiagnostics, "Opt-in finite/inverse-matrix diagnostics after characteristic production; not an execution-order check");
+            DNDS_FIELD(gradientCharacteristics, "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false.");
+            DNDS_FIELD(characteristicDiagnostics, "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check");
             DNDS_FIELD(faceFallback, "Fall back to the cell mean at inadmissible face values; disable for non-PP accuracy studies");
             DNDS_FIELD(reconstructionBoundaryFromPolynomial, "Project current face polynomial through BC each VR sweep; false uses mean-based boundary values");
             DNDS_FIELD(vrBoundaryValue, "VR-only boundary target: physicalTrace or physicalMirrored (Euler reflected-state target); interface values remain prescribed samples");

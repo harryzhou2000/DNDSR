@@ -6,12 +6,19 @@
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
 #include "DNDS/Algebra/DofComponentView.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "CFV/Detail/GradientKernels.hpp"
 
 namespace DNDS::Cauchy::CPU
 {
     using GradientReadView = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     using GradientWriteView = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     using GradientScratchView = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
+    /// Matrix-free characteristic WBAP on immutable raw gradients. CPU supports
+    /// the existing field layout and dimension; extra components remain scalars.
+    void LimitMatrixFreePhysicalGradients(FiniteVolumeStencilView, CFV::Detail::GradientField raw,
+                                          GradientReadView compact, GradientWriteView destination,
+                                          Runtime::RowSelection, int dimension, index first,
+                                          real centerWeight, GradientWriteView scratch);
     struct GradientLimiterRequest
     {
         FiniteVolumeStencilView stencil;

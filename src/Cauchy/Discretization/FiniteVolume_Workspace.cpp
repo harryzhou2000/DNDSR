@@ -2,6 +2,7 @@
 #include "Cauchy/Discretization/FieldAllocationName.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/ViscousReconstruction.hpp"
+#include "Cauchy/Physics/CompactGradientCharacteristics.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/State/EquationDofCommunication.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -188,12 +189,20 @@ namespace DNDS::Cauchy
             const auto flow = state.LocateBlock("flow");
             DNDS_check_throw_info(flow.componentNumber == 5, "characteristic limiter requires one five-component flow block");
             flowCharacteristicField = flow.physicalField;
-            if (modalWBAP && gradientWBAP)
+            const bool compact = gradientWBAP && numerics.gradientCharacteristics == GradientCharacteristics::MatrixFree;
+            if (compact)
+            {
+                DNDS_check_throw_info(!owner->equation.HasMixture() && !owner->equation.IsACM(),
+                                      "matrixFree gradient WBAP requires perfect-gas flow5");
+                gradientFlowCompact.emplace(R::RowLayout::Dense(owner->metrics.NumFaceProc(), CompactGradientCharacteristics::Width), owner->metrics.Device());
+                gradientFlowCompact->SetName("Cauchy/gradient/compactCharacteristics", DNDS_ALLOCATION_SITE());
+            }
+            if (modalWBAP && gradientWBAP && !compact)
                 std::tie(flowCharacteristic, gradientFlowCharacteristic) =
                     owner->gradient.BuildSharedQueuedFaceTransforms(*owner->reconstruction, flow.firstComponent, 5);
             else if (modalWBAP)
                 flowCharacteristic.emplace(owner->reconstruction->BuildQueuedFaceTransform(flow.firstComponent, 5));
-            else
+            else if (!compact)
                 gradientFlowCharacteristic.emplace(owner->gradient.BuildQueuedFaceTransform(flow.firstComponent, 5));
         }
         if (numerics.reconstruction != "variational" || (meanOnly && owner->equation.HasRANS()) || prepareP1)

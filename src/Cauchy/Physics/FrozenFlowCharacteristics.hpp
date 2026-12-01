@@ -36,6 +36,8 @@ namespace DNDS::Cauchy
         FlowCharacteristics result{};
         result.soundSpeed = sound;
         result.velocity = flowVelocity;
+        result.enthalpy = enthalpy;
+        result.normalVelocity = un;
         auto &r = result.inverse;
         r[0] = r[15] = r[20] = 1;
         r[4] = contactEnergy;

@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePointKernels.hpp"
 #include "Cauchy/Discretization/PressureFluxBlend.hpp"
 #include "Physics/RANS/PointKernels.hpp"
@@ -23,6 +24,81 @@ namespace R = DNDS::Runtime;
 namespace A = DNDS::Algebra;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+TEST_CASE("Matrix-free gradient WBAP keeps dense tables only for modal consumers")
+{
+    const auto mesh = CFVTest::CartesianHexes(mpi, 4);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 7; });
+    for (const int components : {5, 6, 7})
+        for (const bool modal : {false, true})
+        {
+            if (modal && components == 5)
+                continue; // The mixed-consumer fixture uses a RANS P1 overlay.
+            CAPTURE(components);
+            CAPTURE(modal);
+            C::DomainSettings settings;
+            settings.equation.transport = "NewtonianFourier";
+            settings.equation.viscosity = .003;
+            if (components > 5)
+            {
+                settings.equation.rans.model = components == 6 ? "SA" : "KOmegaSST";
+                settings.equation.rans.viscosityReference = .01;
+            }
+            settings.boundaries["7"].kind = "extrapolate";
+            settings.numerics.reconstruction = modal ? "variational" : "gradient";
+            settings.numerics.cfv.maxOrder = 1;
+            settings.numerics.limiter = modal ? "WBAP" : "none";
+            settings.numerics.ransP1Overlay = modal;
+            settings.numerics.p1Limiter = "WBAP_Barth";
+            settings.numerics.positivity = true;
+            settings.numerics.characteristicDiagnostics = true;
+            settings.numerics.viscousGradient = "polynomial";
+            const auto equation = C::EquationSystem::Resolve(settings.equation);
+            std::optional<R::Array<DNDS::real>> reference;
+            for (const auto mode : {C::GradientCharacteristics::Dense, C::GradientCharacteristics::MatrixFree})
+            {
+                settings.numerics.gradientCharacteristics = mode;
+                const C::FiniteVolume plan(mesh, settings, equation);
+                auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(components));
+                {
+                    auto write = state.CoupledField().Owned().Write();
+                    for (I cell = 0; cell < write.View().RowCount(); ++cell)
+                    {
+                        const auto x = plan.Metrics().GetCellCent(cell);
+                        const auto u = equation.Gas().Conservative({1 + .2 * x[0] * x[0], .3 + .1 * x[1], .2 * x[2], .07, 1 + .1 * x[0]});
+                        for (int j = 0; j < 5; ++j)
+                            write.View()(cell, j) = u[j];
+                        for (int j = 5; j < components; ++j)
+                            write.View()(cell, j) = u[0] * (.1 + .2 * x[j - 5] * x[j - 5]);
+                    }
+                }
+                auto rec = plan.BuildReconstructionState(state);
+                auto work = plan.BuildWorkspace(state);
+                if (mode == C::GradientCharacteristics::MatrixFree)
+                {
+                    REQUIRE(work->gradientFlowCompact);
+                    CHECK(work->gradientFlowCompact->Layout().Width() == 20);
+                    CHECK_FALSE(work->gradientFlowCharacteristic);
+                    CHECK(bool(work->flowCharacteristic) == modal);
+                }
+                auto residual = C::EquationDofOperations::NewVector(state);
+                R::EagerEngine engine(1, std::make_shared<R::AccessTrackingContext>());
+                const auto stream = engine.CreateCPUStream();
+                plan.Evaluate(state, residual, *rec, *work, engine, stream);
+                engine.Synchronize();
+                const auto values = work->directGradients.front().Owned().To(R::Device::Host());
+                if (!reference)
+                    reference = values;
+                else
+                {
+                    const auto expected = reference->Read(), actual = values.Read();
+                    for (I cell = 0; cell < actual.View().RowCount(); ++cell)
+                        for (I j = 0; j < actual.View().Width(); ++j)
+                            CHECK(actual.View()(cell, j) == doctest::Approx(expected.View()(cell, j)).epsilon(2e-10).scale(1));
+                }
+            }
+        }
+}
 namespace
 {
     C::DomainSettings Settings()

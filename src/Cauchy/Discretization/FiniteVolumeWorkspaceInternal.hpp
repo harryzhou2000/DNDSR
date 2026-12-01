@@ -263,6 +263,10 @@ namespace DNDS::Cauchy
         std::array<index, 2> faceFallbacks{};
         std::optional<CFV::FaceCharacteristicTransform> flowCharacteristic;
         std::optional<CFV::GradientFaceCharacteristicTransform> gradientFlowCharacteristic;
+        /// Compact perfect-gas face states for gradient WBAP, independent of
+        /// optional dense modal transforms. Never aliases a dense matrix table.
+        std::optional<R::Array<real>> gradientFlowCompact;
+        R::Array<real> characteristicEmpty;
         index flowCharacteristicField = -1;
         index characteristicFallbacks = 0;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
@@ -450,6 +454,7 @@ namespace DNDS::Cauchy
         void PrepareGradientStatistics(index partials);
         void PrepareFusedGradientStatistics();
         void SubmitFusedGradient(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, CFV::ReconstructionRegion);
+        void SubmitMatrixFreeGradient(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, CFV::ReconstructionRegion);
         /// Unsplit common direct-gradient limiter. Input/output and scratch
         /// accesses are reserved at submission; equation dispatch stays local.
         void SubmitGradientLimiter(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, bool barth, bool inPlace = false);

@@ -5,6 +5,53 @@
 
 namespace DNDS::CFV::Math
 {
+    /// Default dense action; equation-owned matrix-free actions can supply the
+    /// same face-local interface without putting thermodynamics in CFV.
+    struct DenseGradientCharacteristics
+    {
+        template <class Values>
+        struct FaceAction
+        {
+            const Values &values;
+            index face;
+            template <class Row>
+            DNDS_DEVICE_CALLABLE void Forward(Row center, SpanView<real> other, SpanView<real> limited,
+                                              index first, index count, index dim) const noexcept
+            {
+                const auto forward = values.forward[face];
+                for (index d = 0; d < dim; ++d)
+                    for (index i = 0; i < count; ++i)
+                    {
+                        real a = 0, b = 0;
+                        for (index j = 0; j < count; ++j)
+                        {
+                            const real transform = forward[i + count * j];
+                            a += transform * center[(first + j) * dim + d];
+                            b += transform * other[(first + j) * dim + d];
+                        }
+                        limited[(first + i) * dim + d] = WBAPBiway(a, b);
+                    }
+            }
+            DNDS_DEVICE_CALLABLE void Inverse(SpanView<real> limited, SpanView<real> temporary,
+                                              index first, index count, index dim) const noexcept
+            {
+                const auto inverse = values.inverse[face];
+                for (index d = 0; d < dim; ++d)
+                {
+                    for (index i = 0; i < count; ++i)
+                    {
+                        temporary[i] = 0;
+                        for (index j = 0; j < count; ++j)
+                            temporary[i] += inverse[i + count * j] * limited[(first + j) * dim + d];
+                    }
+                    for (index i = 0; i < count; ++i)
+                        limited[(first + i) * dim + d] = temporary[i];
+                }
+            }
+        };
+        template <class Values>
+        DNDS_DEVICE_CALLABLE FaceAction<Values> Face(const Values &values, index face) const noexcept { return {values, face}; }
+    };
     /** One physical-gradient 3WBAP level, without polynomial transfer matrices.
      * Neighbor gradients rotate on both spatial and selected equation axes.
      * Only [first,first+count) uses face characteristics; count==0 never reads
@@ -14,10 +61,10 @@ namespace DNDS::CFV::Math
      * validated CUDA wrappers supply them, while CPU callers use runtime bounds.
      * @pre scratch has at least six times the gradient row width elements.
      */
-    template <int StaticComponents = 0, int StaticDimension = 0, class Vectors, class Values, class Output>
+    template <int StaticComponents = 0, int StaticDimension = 0, class Vectors, class Values, class Output, class Transform = DenseGradientCharacteristics>
     DNDS_DEVICE_CALLABLE void LimitGradientCell(const Detail::GradientLimiterView &plan, Vectors vectors,
                                                 const Values &values, Output output,
-                                                index iCell, SpanView<real> scratch) noexcept
+                                                index iCell, SpanView<real> scratch, Transform transform = {}) noexcept
     {
         const auto center = values.input[iCell];
         const auto result = output[iCell];
@@ -41,10 +88,10 @@ namespace DNDS::CFV::Math
             valid[j] = 1;
         }
         const real epsilon = std::pow(verySmallReal, .25);
-        for (index entry = plan.offsets(iCell, 0); entry < plan.offsets(iCell + 1, 0); ++entry)
+        const auto faces = plan.topology.CellFaces(iCell);
+        for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
         {
-            const rowsize slot = rowsize(entry - plan.offsets(iCell, 0));
-            const index iFace = plan.topology.CellFaces(iCell)[slot];
+            const index iFace = faces[slot];
             const index neighbor = plan.topology.CellFaceOther(iCell, iFace, slot);
             if (neighbor == UnInitIndex)
                 continue;
@@ -73,41 +120,15 @@ namespace DNDS::CFV::Math
                     }
                 }
             const index first = values.first, count = values.count;
+            const auto characteristic = transform.Face(values, iFace);
             if (count)
-            {
-                const auto forward = values.forward[iFace];
-                for (index d = 0; d < dim; ++d)
-                    for (index i = 0; i < count; ++i)
-                    {
-                        real a = 0, b = 0;
-                        for (index j = 0; j < count; ++j)
-                        {
-                            const real transform = forward[i + count * j];
-                            a += transform * center[(first + j) * dim + d];
-                            b += transform * other[(first + j) * dim + d];
-                        }
-                        limited[(first + i) * dim + d] = WBAPBiway(a, b);
-                    }
-            }
+                characteristic.Forward(center, other, limited, first, count, dim);
             for (index component = 0; component < components; ++component)
                 if (component < first || component >= first + count)
                     for (index d = 0; d < dim; ++d)
                         limited[component * dim + d] = WBAPBiway(center[component * dim + d], other[component * dim + d]);
             if (count)
-            {
-                const auto inverse = values.inverse[iFace];
-                for (index d = 0; d < dim; ++d)
-                {
-                    for (index i = 0; i < count; ++i)
-                    {
-                        temporary[i] = 0;
-                        for (index j = 0; j < count; ++j)
-                            temporary[i] += inverse[i + count * j] * limited[(first + j) * dim + d];
-                    }
-                    for (index i = 0; i < count; ++i)
-                        limited[(first + i) * dim + d] = temporary[i];
-                }
-            }
+                characteristic.Inverse(limited, temporary, first, count, dim);
             for (index j = 0; j < width; ++j)
             {
                 const real value = limited[j];

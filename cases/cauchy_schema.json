@@ -737,10 +737,15 @@
                 "default": true,
                 "description": "Use equation-provided cell-mean face characteristics for modal and physical-gradient WBAP"
               },
+              "gradientCharacteristics": {
+                "type": "string",
+                "default": "dense",
+                "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+              },
               "characteristicDiagnostics": {
                 "type": "boolean",
                 "default": false,
-                "description": "Opt-in finite/inverse-matrix diagnostics after characteristic production; not an execution-order check"
+                "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
               },
               "faceFallback": {
                 "type": "boolean",
@@ -3557,10 +3562,15 @@
               "default": true,
               "description": "Use equation-provided cell-mean face characteristics for modal and physical-gradient WBAP"
             },
+            "gradientCharacteristics": {
+              "type": "string",
+              "default": "dense",
+              "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+            },
             "characteristicDiagnostics": {
               "type": "boolean",
               "default": false,
-              "description": "Opt-in finite/inverse-matrix diagnostics after characteristic production; not an execution-order check"
+              "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
             },
             "faceFallback": {
               "type": "boolean",
@@ -6402,10 +6412,15 @@
                     "default": true,
                     "description": "Use equation-provided cell-mean face characteristics for modal and physical-gradient WBAP"
                   },
+                  "gradientCharacteristics": {
+                    "type": "string",
+                    "default": "dense",
+                    "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+                  },
                   "characteristicDiagnostics": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Opt-in finite/inverse-matrix diagnostics after characteristic production; not an execution-order check"
+                    "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
                   },
                   "faceFallback": {
                     "type": "boolean",

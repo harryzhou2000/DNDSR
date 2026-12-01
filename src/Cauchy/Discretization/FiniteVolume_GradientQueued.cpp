@@ -36,11 +36,57 @@ namespace DNDS::Cauchy
 #endif
     bool FiniteVolume::Workspace::SupportsFusedGradient(const EquationDofs &state) const
     {
-        return owner->metrics.Device().space == R::MemorySpace::CUDA && owner->metrics.Dimension() == 3 &&
-               prepareP1 && owner->settings.numerics.P1Limiter() == "WBAP_Barth" && owner->settings.PreparedP1Positivity() &&
-               owner->maximumGradientPoints <= 8 && fields.size() == 1 && state.PhysicalFieldNumber() == 1 && state.ComponentNumber() == 6 &&
-               owner->equation.HasRANS() && owner->equation.RANS().ComponentNumber() == 1 &&
-               gradientFlowCharacteristic && gradientFlowCharacteristic->first == 0 && gradientFlowCharacteristic->count == 5;
+        const bool common = prepareP1 && owner->settings.numerics.P1Limiter() == "WBAP_Barth" &&
+                            owner->settings.PreparedP1Positivity() && fields.size() == 1 && state.PhysicalFieldNumber() == 1;
+        if (!common)
+            return false;
+        const bool compact = gradientFlowCompact && state.ComponentNumber() >= 5 && state.ComponentNumber() <= 7 &&
+                             state.LocateBlock("flow").firstComponent == 0 &&
+                             (state.ComponentNumber() == 5 ||
+                              (owner->equation.HasRANS() && state.ComponentNumber() == 5 + owner->equation.RANS().ComponentNumber()));
+        if (owner->metrics.Device() == R::Device::Host())
+            return false;
+        return owner->metrics.Dimension() == 3 && owner->maximumGradientPoints <= 8 &&
+               (compact || (state.ComponentNumber() == 6 && owner->equation.HasRANS() && owner->equation.RANS().ComponentNumber() == 1 &&
+                            gradientFlowCharacteristic && gradientFlowCharacteristic->first == 0 && gradientFlowCharacteristic->count == 5));
+    }
+
+    void FiniteVolume::Workspace::SubmitMatrixFreeGradient(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                           const EquationDofs &state, CFV::ReconstructionRegion region)
+    {
+        DNDS_check_throw_info(gradientFlowCompact && prepareP1, "matrix-free gradient workspace missing");
+        const auto stencil = owner->stencil.Read({owner->metrics.Device(), nullptr});
+        const auto selection = stencil.View().RHSRows(region, false, owner->metrics.NumCell());
+        const auto flow = state.LocateBlock("flow");
+        const bool ghost = region != CFV::ReconstructionRegion::Core;
+        for (index field = 0; field < index(fields.size()); ++field)
+        {
+            if (field != flowCharacteristicField)
+            {
+                owner->gradient.LimitWBAP3(engine, stream, *fields[field].gradient, directGradients[field],
+                                           *fields[field].gradientExecution, std::nullopt, region, std::nullopt, 0,
+                                           owner->settings.numerics.cfv.WBAP_nStd);
+                continue;
+            }
+            const auto &raw = *fields[field].gradient;
+            auto &accepted = directGradients[field].Owned();
+            const int dimension = owner->metrics.Dimension();
+            const real centerWeight = owner->settings.numerics.cfv.WBAP_nStd;
+            if (owner->metrics.Device() == R::Device::Host())
+                R::SubmitArrays(engine, stream, [stencil, selection, dimension, first = flow.firstComponent, centerWeight](R::ExecutionContext, auto raw, auto remote, auto compact, auto output, auto scratch)
+                                { CPU::LimitMatrixFreePhysicalGradients(stencil.View(), {raw, remote}, compact, output, selection,
+                                                                        dimension, first, centerWeight, scratch); }, R::ReadAs<R::UniformTableRows>(raw.Owned()), R::ReadAs<R::UniformTableRows>(ghost ? raw.Ghost() : characteristicEmpty), R::ReadAs<R::UniformTableRows>(*gradientFlowCompact), R::WriteAs<R::UniformTableRows>(accepted), R::WriteAs<R::UniformTableRows>(fields[field].gradientExecution->limiterScratch));
+            else
+            {
+#ifdef DNDS_USE_CUDA
+                const CUDA::GradientLimiterGeometry geometry{stencil.KernelDescriptor(), owner->metrics.NumCell(), owner->metrics.NumCellProc()};
+                R::SubmitArrays(engine, stream, [stencil, geometry, selection, dimension, centerWeight](R::ExecutionContext context, auto raw, auto remote, auto compact, auto output)
+                                { CUDA::LimitMatrixFreePhysicalGradients(context, geometry, {raw, remote}, compact, output, selection, dimension, centerWeight); }, R::ReadAs<R::TableRows>(raw.Owned()), R::ReadAs<R::TableRows>(ghost ? raw.Ghost() : characteristicEmpty), R::ReadAs<R::TableRows>(*gradientFlowCompact), R::WriteAs<R::TableRows>(accepted));
+#else
+                DNDS_check_throw_info(false, "CUDA matrix-free gradients are not built");
+#endif
+            }
+        }
     }
 
     void FiniteVolume::Workspace::PrepareFusedGradientStatistics()
@@ -61,7 +107,9 @@ namespace DNDS::Cauchy
         const auto &means = state.CoupledField();
         const auto &raw = *fields.front().gradient;
         auto &accepted = directGradients.front().Owned();
-        const auto &transform = *gradientFlowCharacteristic;
+        const auto &forward = gradientFlowCharacteristic ? gradientFlowCharacteristic->forward : characteristicEmpty;
+        const auto &inverse = gradientFlowCharacteristic ? gradientFlowCharacteristic->inverse : characteristicEmpty;
+        const auto &compact = gradientFlowCompact ? *gradientFlowCompact : characteristicEmpty;
         DNDS_check_throw_info(!raw.Owned().Storage().Overlaps(accepted.Storage()) &&
                                   !raw.Ghost().Storage().Overlaps(accepted.Storage()),
                               "fused gradient output overlaps raw input");
@@ -77,12 +125,12 @@ namespace DNDS::Cauchy
         const bool ghost = region != CFV::ReconstructionRegion::Core;
         const auto parameters = GradientPPParameters(*this);
         const CUDA::GradientLimiterGeometry geometry{stencil.KernelDescriptor(), owned, owner->metrics.NumCellProc()};
-        R::SubmitArrays(engine, stream, [stencil, geometry, selection, parameters, first, count, centerWeight = owner->settings.numerics.cfv.WBAP_nStd](R::ExecutionContext context, auto means, auto remote, auto raw, auto rawGhost, auto forward, auto inverse, auto accepted, auto status, auto counts, auto minima)
+        R::SubmitArrays(engine, stream, [stencil, geometry, selection, parameters, first, count, centerWeight = owner->settings.numerics.cfv.WBAP_nStd](R::ExecutionContext context, auto means, auto remote, auto raw, auto rawGhost, auto forward, auto inverse, auto compact, auto accepted, auto status, auto counts, auto minima)
                         { CUDA::LimitWBAPBarthPositivePhysicalGradients(context, geometry, {means, remote}, {raw, rawGhost},
                                                                         accepted, selection, parameters,
                                                                         {GradientSummaryWindow(status, first, count), GradientSummaryWindow(counts, first, count),
                                                                          GradientSummaryWindow(minima, first, count)},
-                                                                        {forward, inverse, centerWeight}); }, R::ReadAs<R::TableRows>(means.Owned()), R::ReadAs<R::TableRows>(ghost ? means.Ghost() : owner->deviceEmpty), R::ReadAs<R::TableRows>(raw.Owned()), R::ReadAs<R::TableRows>(ghost ? raw.Ghost() : owner->deviceEmpty), R::ReadAs<R::TableRows>(transform.forward), R::ReadAs<R::TableRows>(transform.inverse), R::ReadWriteAs<R::TableRows>(accepted), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialStatus), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialCount), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialMinimum));
+                                                                        {forward, inverse, centerWeight, compact}); }, R::ReadAs<R::TableRows>(means.Owned()), R::ReadAs<R::TableRows>(ghost ? means.Ghost() : owner->deviceEmpty), R::ReadAs<R::TableRows>(raw.Owned()), R::ReadAs<R::TableRows>(ghost ? raw.Ghost() : owner->deviceEmpty), R::ReadAs<R::TableRows>(forward), R::ReadAs<R::TableRows>(inverse), R::ReadAs<R::TableRows>(compact), R::ReadWriteAs<R::TableRows>(accepted), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialStatus), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialCount), R::ReadWriteAs<R::FixedRows<1>>(gradientStatistics->partialMinimum));
 #else
         DNDS_check_throw_info(false, "CUDA fused gradients are not built");
 #endif

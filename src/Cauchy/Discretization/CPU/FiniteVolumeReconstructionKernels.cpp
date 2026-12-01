@@ -1,5 +1,6 @@
 #include "Cauchy/Discretization/CPU/FiniteVolumeReconstructionKernels.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeSampleKernels.hpp"
+#include "Cauchy/Physics/CompactGradientCharacteristics.hpp"
 #include "DNDS/Core/OMP.hpp"
 namespace DNDS::Cauchy::CPU
 {
@@ -20,7 +21,8 @@ namespace DNDS::Cauchy::CPU
                                                              Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> l,
                                                              Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> r,
                                                              std::optional<PerfectGas> gas,
-                                                             std::optional<MeanThermodynamicView> thermodynamics) noexcept
+                                                             std::optional<MeanThermodynamicView> thermodynamics,
+                                                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> compact) noexcept
     {
         const auto &metric = stencil.metric;
         // The wrapper selects one provider, once. No EOS/worker call occurs
@@ -38,7 +40,14 @@ namespace DNDS::Cauchy::CPU
         };
         const auto compute = [&](index iAux) -> NumericalResult<index>
         {
-            const auto iFace = stencil.stencilFaces(iAux, 0);
+            const auto iFace = compact.RowCount() ? iAux : stencil.stencilFaces(iAux, 0);
+            if (compact.RowCount())
+            {
+                for (int j = 0; j < CompactGradientCharacteristics::Width; ++j)
+                    compact(iFace, j) = 0;
+                if (stencil.routing(iFace, 0).auxiliaryFace == UnInitIndex)
+                    return index(0);
+            }
             const auto cells = stencil.topology.FaceCells(iFace);
             if (cells[0] < 0 || cells[0] >= metric.NumCellProc())
                 return index(0);
@@ -57,14 +66,22 @@ namespace DNDS::Cauchy::CPU
             if (!result)
                 return result.status.At(cells[0], iFace);
             const auto &matrices = result.value;
-            for (index j = 0; j < 25; ++j)
-                l(iFace, j) = matrices.forward[j], r(iFace, j) = matrices.inverse[j];
+            if (l.RowCount())
+                for (index j = 0; j < 25; ++j)
+                    l(iFace, j) = matrices.forward[j], r(iFace, j) = matrices.inverse[j];
+            if (compact.RowCount())
+            {
+                const auto basis = CompactGradientCharacteristics::Prepare({normal[0], normal[1], normal[2]}, matrices);
+                for (int j = 0; j < CompactGradientCharacteristics::Width; ++j)
+                    compact(iFace, j) = basis.value[j];
+            }
             return index(matrices.componentwiseFallback);
         };
         const int threads = OMP::DistributedThreads();
+        const index faceCount = compact.RowCount() ? compact.RowCount() : stencil.stencilFaces.RowCount();
         if (threads == 1)
         {
-            for (index iAux = 0; iAux < stencil.stencilFaces.RowCount(); ++iAux)
+            for (index iAux = 0; iAux < faceCount; ++iAux)
             {
                 const auto result = compute(iAux);
                 if (!result)
@@ -74,11 +91,11 @@ namespace DNDS::Cauchy::CPU
             return fallbacks;
         }
         NumericalStatus failure;
-        index firstFailure = stencil.stencilFaces.RowCount();
+        index firstFailure = faceCount;
 #if defined(DNDS_USE_OMP) && defined(DNDS_DIST_MT_USE_OMP)
 #    pragma omp parallel for schedule(static) num_threads(threads) reduction(+ : fallbacks)
 #endif
-        for (index iAux = 0; iAux < stencil.stencilFaces.RowCount(); ++iAux)
+        for (index iAux = 0; iAux < faceCount; ++iAux)
         {
             const auto result = compute(iAux);
             if (result)

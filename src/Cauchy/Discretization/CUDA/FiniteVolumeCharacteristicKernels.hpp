@@ -30,7 +30,8 @@ namespace DNDS::Cauchy::CUDA
                                            Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> mean,
                                            PerfectGas gas, CharacteristicOutput forward, CharacteristicOutput inverse,
                                            Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> status,
-                                           Runtime::ArrayView<int, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> fallback);
+                                           Runtime::ArrayView<int, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> fallback,
+                                           CharacteristicOutput compact = {});
     /// Deterministic integer summary; partial rows = min(256, ceil(faces/128)),
     /// with at least one row for an empty mesh. Result has one row. No host wait.
     void ReduceCharacteristicFallbacks(Runtime::ExecutionContext,
