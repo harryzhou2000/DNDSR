@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianTreeMesh.hpp"
+#include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
 #include <set>
 
@@ -39,6 +40,38 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
     const auto mesh = C::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones);
     const auto scope = mesh.AcquireRead();
     const auto view = scope.HostView();
+    const auto cellSpace = C::CartesianCellSpace<dim>::Build(mesh);
+    CHECK_NOTHROW(cellSpace.ValidateFor(mesh));
+    CHECK(cellSpace.Cells().NumOwned() == view.ownedCells);
+    CHECK(cellSpace.Cells().NumLocal() == view.localCells);
+    auto field = cellSpace.template BuildField<uint64_t>(2, 5);
+    {
+        auto values = field.Write(cellSpace.Cells());
+        for (DNDS::index row = 0; row < view.ownedCells; ++row)
+        {
+            values.View()(size_t(row), 0) = uint64_t(cellSpace.OwnedRouteCellId(row));
+            values.View()(size_t(row), 1) = view.CellKey(row).level;
+        }
+    }
+    const auto halo = field.BuildHaloRoute(cellSpace.Cells());
+    auto binding = halo.Bind(field, cellSpace.Cells());
+    binding.Begin().Wait();
+    CHECK(binding.GhostValues().Layout().Stride() == 5);
+    {
+        const auto values = binding.GhostValues().Read();
+        for (DNDS::index row = view.ownedCells; row < view.localCells; ++row)
+        {
+            CHECK(values.View()(size_t(row - view.ownedCells), 0) == tree.Codec().Interval(view.CellKey(row)).begin);
+            CHECK(values.View()(size_t(row - view.ownedCells), 1) == view.CellKey(row).level);
+            const auto global = cellSpace.Cells().LocalToGlobal(row);
+            CHECK(cellSpace.Cells().Owner(global) == view.cellOwners(row, 0));
+            CHECK(cellSpace.Cells().OwnerLocalRow(global) == view.cellOwners(row, 1));
+        }
+    }
+    // A separately published mesh cannot reuse a descriptor merely because
+    // counts, keys and root coordinates happen to agree.
+    const auto another = C::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones);
+    CHECK_THROWS(cellSpace.ValidateFor(another));
     const auto incidence = view.Incidence();
     CHECK_NOTHROW(incidence.ValidateDevice(R::Device::Host()));
     CHECK(incidence.cellFaces.RowCount() == view.ownedCells);

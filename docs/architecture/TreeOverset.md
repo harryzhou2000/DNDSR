@@ -214,6 +214,13 @@ to a consumer. `Source()` retains the previous epoch. The optional
 prolongation, restriction or newly activated-cell initialization. Those numerical
 operations remain consumer preparation responsibilities.
 
+`AssemblyEpoch::BackgroundCells()` supplies the native Cartesian cell/field
+association. When BG topology and ownership are unchanged, the manager reuses
+both the Cartesian publication and this exact entity order across mask/pose
+updates. Adaptation or redistribution creates a new association; old epochs
+keep their old fields and halos valid. A new active mask still has a new
+assembly identity even when the underlying BG field order is retained.
+
 Consumers attach an owning state token and a local validation callback after
 completing their field transfers and plan construction. `Commit()` checks the
 unchanged destination epoch, source/candidate mesh publications, field value and

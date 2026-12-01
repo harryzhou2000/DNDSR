@@ -28,6 +28,21 @@ tables. A root face has the owned cell in slot zero and `UnInitIndex` in slot
 one. Interior slot zero is the negative-axis-side parent and slot one the
 positive-axis-side parent. Orientation is explicit in `FaceInCell`.
 
+Ghost cells follow ascending `(owner rank, owner local row)` order; owned rows
+retain the tree's SFC order. `CartesianCellSpace::Build(mesh)` creates an
+ordinary native `EntitySpace` with exactly this owned/ghost order and the
+retained coupling context. It uses O(P) offsets and requested ghost IDs. Its
+`BuildField<T>` produces a host `EntityField`, including an explicit physical
+stride when requested; the existing field halo route supplies ghost values
+without another storage or MPI abstraction. The descriptor validates against
+the exact Cartesian publication, including its root geometry.
+
+`OwnedRouteCellId` uses a leaf's SFC interval begin, unique within that tree
+publication. It is stable for an unchanged leaf across redistribution, but a
+parent and its first descendant can share that number. Retain the full
+`(level, anchor)` key and explicit transition provenance for adaptation history;
+the route identifier alone is not an AMR identity or prolongation map.
+
 Face identity is its axis/level/integer-anchor `FaceKey`. Its authoritative
 owner is the owner of the incident leaf with the first SFC code. Owned faces
 precede requested ghost faces. Shared parents construct the same geometric key

@@ -3,7 +3,7 @@
 #include "UnifiedPartition.hpp"
 #include "NativeMigration.hpp"
 #include "MotionInterval.hpp"
-#include "Geom/Cartesian/CartesianTreeMesh.hpp"
+#include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/DistributedSizeField.hpp"
 #include <mutex>
 
@@ -63,6 +63,7 @@ namespace DNDS::Geom::TreeOverset
             Assembly<dim> assembly;
             MotionInterval<dim> interval;
             Cartesian::CartesianTreeMesh<dim> cartesian;
+            Cartesian::CartesianCellSpace<dim> backgroundCells;
             PlacementMetrics before, accepted;
             PartitionDecision decision;
             MigrationEstimate migration;
@@ -73,9 +74,9 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<const void> consumer;
             EpochState(uint64_t identity, OversetSettings config, std::vector<NativeForeground> fg,
                        std::vector<std::optional<ForegroundSnapshot>> capture, Assembly<dim> masks,
-                       MotionInterval<dim> motion, Cartesian::CartesianTreeMesh<dim> mesh)
+                       MotionInterval<dim> motion, Cartesian::CartesianCellSpace<dim> mesh)
                 : id(identity), settings(std::move(config)), foreground(std::move(fg)), snapshots(std::move(capture)),
-                  assembly(std::move(masks)), interval(std::move(motion)), cartesian(std::move(mesh)) {}
+                  assembly(std::move(masks)), interval(std::move(motion)), cartesian(mesh.Mesh()), backgroundCells(std::move(mesh)) {}
             void Validate() const
             {
                 interval.ValidateFor(assembly);
@@ -109,6 +110,7 @@ namespace DNDS::Geom::TreeOverset
             const Assembly<dim> &Masks() const { return _state->assembly; }
             const MotionInterval<dim> &Motion() const { return _state->interval; }
             const Cartesian::CartesianTreeMesh<dim> &Background() const { return _state->cartesian; }
+            const Cartesian::CartesianCellSpace<dim> &BackgroundCells() const { return _state->backgroundCells; }
             const auto &Foreground() const { return _state->foreground; }
             const auto &Snapshots() const { return _state->snapshots; }
             const PlacementMetrics &BeforePlacement() const { return _state->before; }
@@ -385,12 +387,14 @@ namespace DNDS::Geom::TreeOverset
                                           "actual migrated incidence violates hard locality target"); });
             }
             check("migrated");
-            auto cartesian = Cartesian::CartesianTreeMesh<dim>::Build(tree, root);
+            const bool reuseBackground = source && tree.PublicationIdentity() == source->assembly.Overlay().Tree().PublicationIdentity();
+            Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseBackground});
+            const auto background = reuseBackground ? source->backgroundCells : Cartesian::CartesianCellSpace<dim>::Build(Cartesian::CartesianTreeMesh<dim>::Build(tree, root));
             context->LocalStage([&]
                                 {
                 prepared._candidateGuards = Guards(foreground);
                 prepared._candidate = std::make_shared<EpochState>(id, std::move(settings), std::move(foreground), std::move(snapshots),
-                                                                 std::move(assembly), std::move(interval), std::move(cartesian));
+                                                                 std::move(assembly), std::move(interval), background);
                 auto &next = *prepared._candidate;
                 next.before = proposal.Current(); next.accepted = std::move(metrics); next.decision = decision;
                 next.migration = decision.action == PartitionAction::Repartition ? proposal.Migration() : MigrationEstimate{};

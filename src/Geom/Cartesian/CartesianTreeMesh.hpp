@@ -4,6 +4,7 @@
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include "Geom/Access/MeshView.hpp"
 #include <numeric>
+#include <tuple>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -238,6 +239,12 @@ namespace DNDS::Geom::Cartesian
                         else DNDS_check_throw_info(cells[size_t(inserted.first->second)].owner == neighbor.owner &&
                             cells[size_t(inserted.first->second)].local == neighbor.local, "inconsistent Cartesian ghost identity");
                     }
+                // Canonical ghost order agrees with EntitySpace's ascending
+                // rank-offset IDs. Owned rows remain the tree's curve order.
+                std::sort(cells.begin() + tree.OwnedCount(), cells.end(), [](const auto &a, const auto &b)
+                          { return std::tie(a.owner,a.local) < std::tie(b.owner,b.local); });
+                for (size_t row = size_t(tree.OwnedCount()); row < cells.size(); ++row)
+                    cellIndex[cells[row].key] = index(row);
                 struct DraftFace
                 {
                     FaceKey<dim> key;
@@ -372,5 +379,6 @@ namespace DNDS::Geom::Cartesian
         Read AcquireRead() const { return Read(_state); }
         const Tree &Topology() const { return _state->tree; }
         const CartesianRoot<dim> &Root() const { return _state->root; }
+        std::shared_ptr<const void> Publication() const { return _state; }
     };
 }

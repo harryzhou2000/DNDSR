@@ -321,6 +321,7 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     CHECK(next.Id() == 1);
     CHECK(next.Motion().BeginTimeId() == 1);
     CHECK(next.Motion().EndTimeId() == 2);
+    CHECK(next.BackgroundCells().Cells().SameOrder(epoch.BackgroundCells().Cells()));
     CHECK(next.Masks().Overlay().Poses()[0].CanonicalEncoding() == epoch.Motion().Poses(1)[0].CanonicalEncoding());
     CHECK_THROWS(stale.Commit(false));
     stale.Discard();
@@ -367,6 +368,8 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     const auto oldCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(next.Background().Topology().OwnedCount()), world.comm);
     const auto newCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(final.Background().Topology().OwnedCount()), world.comm);
     CHECK(newCount > oldCount);
+    CHECK_FALSE(final.BackgroundCells().Cells().SameOrder(next.BackgroundCells().Cells()));
+    CHECK_NOTHROW(next.BackgroundCells().ValidateFor(next.Background()));
     CheckFields({final.Foreground()[0].mesh, final.Foreground()[0].fields});
 }
 
