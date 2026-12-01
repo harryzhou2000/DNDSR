@@ -3,8 +3,9 @@
 `Geom/Elements/Geometry/MappedP1Geometry.hpp` owns the exact original maps for
 `Hex8`, `Prism6` and `Pyramid5`. It supplies regularity, exact reference-point
 mapping, certified inverse points and conservative parameter-box images.
-Clipping and inner-volume unions remain unfinished; the overset adapter does
-not admit these mapped cell types until those contracts exist.
+A separate [original volume patch certificate](P1VolumeCoverage.md) can prove
+box coverage across matching curved faces. Clipped measures and distributed
+overset admission remain separate unfinished adapters.
 
 Preparation copies P1 nodes as exact rationals, using registry node ordering.
 P2/unknown types are refused before preparation. These CPU-local primitives

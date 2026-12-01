@@ -1,5 +1,6 @@
 #include "P1Queries.hpp"
 #include "MappedP1Geometry.hpp"
+#include "P1VolumeCoverage.hpp"
 #ifdef DNDS_GEOM_EXACT_GMP
 #    include <boost/multiprecision/gmp.hpp>
 #else
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <map>
 
 namespace DNDS::Geom::ElementsGeometry
 {
@@ -1931,6 +1933,289 @@ namespace DNDS::Geom::ElementsGeometry
             result.upper[axis] = Enclose(upper[axis]).upper;
         }
         result.Validate();
+        return result;
+    }
+
+    namespace
+    {
+        bool ClosedBoxesDisjoint(const QueryBox &a, const QueryBox &b)
+        {
+            for (int axis = 0; axis < 3; ++axis)
+                if (a.upper[axis] < b.lower[axis] || b.upper[axis] < a.lower[axis])
+                    return true;
+            return false;
+        }
+        std::pair<std::string, int> OrientedFaceIdentity(const std::vector<std::string> &nodes)
+        {
+            std::pair<std::string, int> best;
+            const int count = int(nodes.size());
+            for (int direction : {1, -1})
+                for (int first = 0; first < count; ++first)
+                {
+                    std::string key = std::to_string(count) + ":";
+                    for (int i = 0; i < count; ++i)
+                        key += nodes[size_t((first + direction * i + count) % count)] + ";";
+                    if (best.first.empty() || key < best.first)
+                        best = {std::move(key), direction};
+                }
+            return best;
+        }
+    }
+    struct PreparedP1Volume::Data
+    {
+        struct Face
+        {
+            std::string identity;
+            int orientation = 0;
+            QueryBox bounds;
+            real deviation = 0;
+            std::vector<Polygon> triangles;
+        };
+        Elem::ElemType type;
+        QueryStatus status = QueryStatus::Unsupported;
+        QueryBox bounds;
+        RigidPose pose;
+        std::optional<PreparedSimplex> simplex;
+        std::optional<MappedP1Geometry> mapped;
+        std::vector<Face> faces;
+        size_t triangleCount = 0;
+    };
+    PreparedP1Volume PreparedP1Volume::Prepare(const PosedGeometryView &cell, P1VolumePreparationSettings settings)
+    {
+        DNDS_check_throw_info(std::isfinite(settings.maximumRelativeJacobianDeviation) &&
+                                  settings.maximumRelativeJacobianDeviation >= 0 && settings.maximumRelativeJacobianDeviation < 1 &&
+                                  settings.maximumBoundaryTriangles > 0,
+                              "invalid P1 volume preparation limits");
+        // Validate face settings even for Tet4, which does not need them.
+        (void)NonnegativeSumUpper(settings.faces.maximumDeviation, 0);
+        DNDS_check_throw_info(settings.faces.maximumLevel <= 30 && settings.faces.maximumTriangles >= 4,
+                              "invalid P1 volume face approximation limits");
+        auto data = std::make_shared<Data>();
+        data->type = cell.Reference().Type();
+        data->bounds = cell.Bounds();
+        data->pose = cell.Pose();
+        if (data->type == Elem::Tet4)
+        {
+            data->simplex = PreparedSimplex::Prepare(cell);
+            data->status = data->simplex->ValidateGeometry();
+        }
+        else if (MappedVolumeType(data->type))
+        {
+            data->mapped = MappedP1Geometry::Prepare(cell.Reference(), settings.maximumRelativeJacobianDeviation);
+            data->status = data->mapped->Certificate().status;
+        }
+        if (data->status != QueryStatus::Inside)
+            return PreparedP1Volume(std::move(data));
+        const auto coordinates = cell.Reference().Coordinates();
+        const auto standard = Elem::GetStandardCoord(data->type);
+        ExactPoint referenceCenter{};
+        for (index node = 0; node < standard.cols(); ++node)
+            for (int axis = 0; axis < 3; ++axis)
+                referenceCenter[axis] += Rational(standard(axis, node)) / standard.cols();
+        Elem::Element element{data->type};
+        const std::array<int, 8> identity{0, 1, 2, 3, 4, 5, 6, 7};
+        for (int faceIndex = 0; faceIndex < element.GetNumFaces(); ++faceIndex)
+        {
+            const auto faceType = element.ObtainFace(faceIndex).type;
+            const int count = element.ObtainFace(faceIndex).GetNumNodes();
+            DNDS_check_throw_info((faceType == Elem::Tri3 && count == 3) || (faceType == Elem::Quad4 && count == 4),
+                                  "P1 volume registry has an unsupported boundary face");
+            std::array<int, 4> ids{};
+            element.ExtractFaceNodes(faceIndex, identity, ids);
+            const auto a = Exact(standard.col(ids[0])), b = Exact(standard.col(ids[1])), c = Exact(standard.col(ids[2]));
+            const auto sign = Dot(Cross(Subtract(b, a), Subtract(c, a)), Subtract(a, referenceCenter));
+            DNDS_check_throw_info(sign != 0, "degenerate registry reference face");
+            if (sign < 0)
+                std::reverse(ids.begin(), ids.begin() + count);
+            tSmallCoords faceCoordinates(3, count);
+            for (int node = 0; node < count; ++node)
+                faceCoordinates.col(node) = coordinates.col(ids[node]);
+            const P1GeometryView face(faceType, faceCoordinates.data(), count);
+            const PosedGeometryView posedFace(face, cell.Pose());
+            Data::Face prepared;
+            prepared.bounds = posedFace.Bounds();
+            std::vector<GeometryPoint> worldNodes;
+            std::vector<std::string> encoded;
+            for (int node = 0; node < count; ++node)
+            {
+                worldNodes.push_back(cell.Pose().Apply(GeometryPoint::FromCoordinates(faceCoordinates.col(node))));
+                encoded.push_back(worldNodes.back().CanonicalEncoding());
+            }
+            auto key = OrientedFaceIdentity(encoded);
+            prepared.identity = std::move(key.first);
+            prepared.orientation = key.second;
+            if (faceType == Elem::Tri3)
+            {
+                prepared.triangles.push_back({worldNodes[0]._data->coordinates, worldNodes[1]._data->coordinates, worldNodes[2]._data->coordinates});
+            }
+            else if (face.ValidateGeometry() == QueryStatus::Inside)
+            {
+                // A planar convex Quad4 has exactly the convex polygon image,
+                // even when its bilinear parameterization is not affine. Its
+                // physical center fan is an exact set enclosure with zero
+                // error; a parameter-map deviation would over-refine it.
+                const auto center = cell.Pose().Apply(face.FacePoint({0, 0, 0}));
+                for (size_t edge = 0; edge < 4; ++edge)
+                    prepared.triangles.push_back({worldNodes[edge]._data->coordinates,
+                                                  worldNodes[(edge + 1) % 4]._data->coordinates, center._data->coordinates});
+            }
+            else
+            {
+                if (settings.maximumBoundaryTriangles - data->triangleCount < 4)
+                {
+                    data->status = QueryStatus::Uncertain;
+                    data->faces.clear();
+                    data->triangleCount = 0;
+                    return PreparedP1Volume(std::move(data));
+                }
+                auto faceSettings = settings.faces;
+                faceSettings.maximumTriangles = std::min(faceSettings.maximumTriangles, settings.maximumBoundaryTriangles - data->triangleCount);
+                const auto approximation = QuadFaceApproximation::Prepare(posedFace, faceSettings);
+                if (approximation.Certificate().status != QueryStatus::Inside)
+                {
+                    data->status = approximation.Certificate().status;
+                    data->faces.clear();
+                    data->triangleCount = 0;
+                    return PreparedP1Volume(std::move(data));
+                }
+                prepared.deviation = approximation.Certificate().parameterDeviation.upper;
+                prepared.triangles.reserve(approximation.Triangles().size());
+                for (const auto &triangle : approximation.Triangles())
+                    prepared.triangles.push_back({approximation.Vertices()[triangle[0]]._data->coordinates,
+                                                  approximation.Vertices()[triangle[1]]._data->coordinates,
+                                                  approximation.Vertices()[triangle[2]]._data->coordinates});
+            }
+            if (prepared.triangles.size() > settings.maximumBoundaryTriangles - data->triangleCount)
+            {
+                data->status = QueryStatus::Uncertain;
+                data->faces.clear();
+                data->triangleCount = 0;
+                return PreparedP1Volume(std::move(data));
+            }
+            data->triangleCount += prepared.triangles.size();
+            data->faces.push_back(std::move(prepared));
+        }
+        return PreparedP1Volume(std::move(data));
+    }
+    QueryStatus PreparedP1Volume::ValidateGeometry() const { return _data->status; }
+    Elem::ElemType PreparedP1Volume::Type() const { return _data->type; }
+    QueryBox PreparedP1Volume::Bounds() const { return _data->bounds; }
+    size_t PreparedP1Volume::BoundaryTriangleCount() const { return _data->triangleCount; }
+    PointCellResult PreparedP1Volume::PointCell(const GeometryPoint &point) const
+    {
+        PointCellResult result;
+        result.status = ValidateGeometry();
+        if (result.status != QueryStatus::Inside)
+            return result;
+        if (_data->simplex)
+            return _data->simplex->PointCell(point);
+        return _data->mapped->PointCell(_data->pose.Inverse(point));
+    }
+    P1VolumeCoverResult PreparedP1Volume::CertifyUnionBox(const std::vector<PreparedP1Volume> &cells,
+                                                          const QueryBox &box, size_t maximumCells, unsigned maximumProbes)
+    {
+        box.Validate();
+        DNDS_check_throw_info(maximumCells > 0 && maximumProbes <= 9, "invalid P1 patch coverage limits");
+        for (int axis = 0; axis < 3; ++axis)
+            DNDS_check_throw_info(box.upper[axis] > box.lower[axis], "P1 volume coverage requires a positive-volume box");
+        P1VolumeCoverResult result;
+        result.inputCells = cells.size();
+        if (cells.size() > maximumCells)
+            return result;
+        struct Occurrences
+        {
+            size_t positive = 0, negative = 0;
+            const Data::Face *face = nullptr;
+        };
+        std::map<std::string, Occurrences> faces;
+        bool candidate = false;
+        for (const auto &cell : cells)
+        {
+            if (cell.ValidateGeometry() != QueryStatus::Inside)
+            {
+                result.status = cell.ValidateGeometry();
+                return result;
+            }
+            candidate = candidate || !ClosedBoxesDisjoint(cell.Bounds(), box);
+            for (const auto &face : cell._data->faces)
+            {
+                ++result.inputFaces;
+                auto &counts = faces[face.identity];
+                if (face.orientation > 0)
+                    ++counts.positive;
+                else
+                    ++counts.negative;
+                if (!counts.face || face.deviation < counts.face->deviation)
+                    counts.face = &face;
+            }
+        }
+        if (!candidate)
+        {
+            result.status = QueryStatus::Outside;
+            return result;
+        }
+        for (const auto &[identity, counts] : faces)
+        {
+            (void)identity;
+            result.cancelledFacePairs += std::min(counts.positive, counts.negative);
+            if (counts.positive == counts.negative)
+                continue;
+            ++result.residualFaces;
+        }
+        for (const auto &[identity, counts] : faces)
+        {
+            (void)identity;
+            if (counts.positive == counts.negative)
+                continue;
+            const auto &face = *counts.face;
+            result.maximumBoundaryDeviation = std::max(result.maximumBoundaryDeviation, face.deviation);
+            // The original bilinear image is in the convex nodal bounds.
+            // A broad rejection here needs no approximation padding at all.
+            if (ClosedBoxesDisjoint(face.bounds, box))
+                continue;
+            const auto expanded = box.Expanded(face.deviation);
+            const auto planes = BoxPlanes(expanded);
+            for (const auto &triangle : face.triangles)
+            {
+                ++result.testedTriangles;
+                auto clipped = triangle;
+                for (const auto &plane : planes)
+                {
+                    clipped = ClipPolygon(clipped, plane);
+                    if (clipped.empty())
+                        break;
+                }
+                // A closed contact is unresolved. It cannot become coverage
+                // even if its area is zero or a numerical distance is small.
+                if (!clipped.empty())
+                    return result;
+            }
+        }
+        for (unsigned probe = 0; probe < maximumProbes; ++probe)
+        {
+            ExactPoint coordinates;
+            for (unsigned axis = 0; axis < 3; ++axis)
+            {
+                const Rational lower = box.lower[axis], upper = box.upper[axis];
+                coordinates[axis] = (lower + upper) / 2;
+                if (probe)
+                    coordinates[axis] += ((probe - 1) & (1u << axis)) ? (upper - lower) / 4 : (lower - upper) / 4;
+            }
+            const GeometryPoint point(std::make_shared<const GeometryPoint::Data>(std::move(coordinates)));
+            for (size_t cell = 0; cell < cells.size(); ++cell)
+            {
+                if (!point.InBox(cells[cell].Bounds()))
+                    continue;
+                ++result.pointTests;
+                if (cells[cell].PointCell(point).Contained())
+                {
+                    result.status = QueryStatus::Covered;
+                    result.witnessCell = index(cell);
+                    result.witnessProbe = probe;
+                    return result;
+                }
+            }
+        }
         return result;
     }
 

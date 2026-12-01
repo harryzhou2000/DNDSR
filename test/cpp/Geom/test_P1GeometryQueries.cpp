@@ -3,6 +3,7 @@
 #include "Geom/Elements/Geometry/P1Queries.hpp"
 #include "Geom/Elements/Geometry/QuadFaceApproximation.hpp"
 #include "Geom/Elements/Geometry/MappedP1Geometry.hpp"
+#include "Geom/Elements/Geometry/P1VolumeCoverage.hpp"
 #include <numeric>
 #include <set>
 #include <boost/multiprecision/cpp_int.hpp>
@@ -343,6 +344,195 @@ TEST_CASE("Mapped P1 certificates reject hidden folding and malformed chart cont
     const auto tetra = Q::MappedP1Geometry::Prepare(Q::P1GeometryView(E::Tet4, tetraNodes.data(), 4));
     CHECK(tetra.Certificate().status == Q::QueryStatus::Unsupported);
     CHECK_THROWS(tetra.ReferencePoint({0, 0, 0}));
+}
+
+static G::tSmallCoords WarpedHex(double center, double halfWidth)
+{
+    auto coordinates = E::GetStandardCoord(E::Hex8);
+    for (int node = 0; node < 8; ++node)
+        coordinates(0, node) = center + halfWidth * coordinates(0, node) + coordinates(1, node) * coordinates(2, node) / 8;
+    return coordinates;
+}
+
+TEST_CASE("Original curved shared faces cancel for whole-patch box coverage")
+{
+    auto left = WarpedHex(-.5, .5), right = WarpedHex(.5, .5);
+    Q::P1VolumePreparationSettings coarse;
+    coarse.faces.maximumDeviation = 1. / 32;
+    auto fine = coarse;
+    fine.faces.maximumDeviation = 1. / 2048;
+    const auto a = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, left.data(), 8), coarse);
+    const auto b = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, right.data(), 8), fine);
+    REQUIRE(a.ValidateGeometry() == Q::QueryStatus::Inside);
+    REQUIRE(b.ValidateGeometry() == Q::QueryStatus::Inside);
+    CHECK(a.BoundaryTriangleCount() == 24);
+    CHECK(b.BoundaryTriangleCount() > a.BoundaryTriangleCount());
+    const Q::QueryBox box{{-.25, -.25, -.25}, {.25, .25, .25}};
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({a}, box).status == Q::QueryStatus::Uncertain);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({b}, box).status == Q::QueryStatus::Uncertain);
+    const auto covered = Q::PreparedP1Volume::CertifyUnionBox({a, b}, box);
+    CHECK(covered.status == Q::QueryStatus::Covered);
+    CHECK(covered.cancelledFacePairs == 1);
+    CHECK(covered.inputFaces == 12);
+    CHECK(covered.residualFaces == 10);
+    CHECK(covered.witnessCell >= 0);
+    CHECK(covered.pointTests > 0);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({b, a}, box).status == Q::QueryStatus::Covered);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({a, b, a}, box).status == Q::QueryStatus::Uncertain);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({a, b}, box, 1).status == Q::QueryStatus::Uncertain);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({a, b}, box, 2, 0).status == Q::QueryStatus::Uncertain);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({}, box).status == Q::QueryStatus::Outside);
+    CHECK_THROWS(Q::PreparedP1Volume::CertifyUnionBox({a, b}, box, 0));
+    CHECK_THROWS(Q::PreparedP1Volume::CertifyUnionBox({a, b}, box, 2, 10));
+    CHECK_THROWS(Q::PreparedP1Volume::CertifyUnionBox({a, b}, {{0, 0, 0}, {1, 1, 0}}));
+    // These cells are restrictions of the global bijection
+    // W(x,y,z)=(x+yz/8,y,z) on [-1,1]^3. Its explicit inverse independently
+    // contains the entire query box: coordinate extrema occur at corners.
+    for (int corner = 0; corner < 8; ++corner)
+    {
+        const double x = corner & 1 ? .25 : -.25, y = corner & 2 ? .25 : -.25, z = corner & 4 ? .25 : -.25;
+        CHECK(std::abs(x - y * z / 8) < 1);
+    }
+    Q::RigidCayleyPath path;
+    path.q1 = {.25, .125, .0625};
+    const auto pose = Q::RigidPose::At(path, 1);
+    const auto posedA = Q::PreparedP1Volume::Prepare(Q::PosedGeometryView(Q::P1GeometryView(E::Hex8, left.data(), 8), pose), coarse);
+    const auto posedB = Q::PreparedP1Volume::Prepare(Q::PosedGeometryView(Q::P1GeometryView(E::Hex8, right.data(), 8), pose), fine);
+    const auto rotated = Q::PreparedP1Volume::CertifyUnionBox({posedA, posedB}, {{-.125, -.125, -.125}, {.125, .125, .125}});
+    CHECK(rotated.status == Q::QueryStatus::Covered);
+    CHECK(rotated.cancelledFacePairs == 1);
+    left.setZero();
+    right.setZero();
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({a, b}, box).status == Q::QueryStatus::Covered);
+}
+
+TEST_CASE("Mapped patch boundary deviation remains a containment obligation")
+{
+    auto coordinates = WarpedHex(0, 1);
+    Q::P1VolumePreparationSettings settings;
+    settings.faces.maximumDeviation = 1. / 32;
+    const auto coarse = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, coordinates.data(), 8), settings);
+    REQUIRE(coarse.ValidateGeometry() == Q::QueryStatus::Inside);
+    // At y=z=1/2 the original right face is x=1+1/32, while its
+    // four-triangle fan is x=1+1/16. This box has an interior witness yet
+    // crosses the original face. The approximate boundary alone would miss it.
+    const double x = 1 + 1. / 32 - 1. / 512;
+    const Q::QueryBox crossing{{x - 1. / 256, .5 - 1. / 1024, .5 - 1. / 1024},
+                               {x + 1. / 256, .5 + 1. / 1024, .5 + 1. / 1024}};
+    const auto refused = Q::PreparedP1Volume::CertifyUnionBox({coarse}, crossing);
+    CHECK(refused.status == Q::QueryStatus::Uncertain);
+    CHECK(refused.testedTriangles > 0);
+    CHECK(refused.pointTests == 0);
+    CHECK(coarse.PointCell(Q::GeometryPoint::FromCoordinates({x, .5, .5})).Contained());
+    CHECK(crossing.upper[0] > 1 + crossing.lower[1] * crossing.lower[2] / 8);
+    settings.faces.maximumDeviation = 1. / 2048;
+    const auto fine = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, coordinates.data(), 8), settings);
+    REQUIRE(fine.ValidateGeometry() == Q::QueryStatus::Inside);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({fine}, crossing).status == Q::QueryStatus::Uncertain);
+    const double inside = 1 - 1. / 32 - 1. / 256;
+    const Q::QueryBox near{{inside - 1. / 1024, .5 - 1. / 1024, -.5 - 1. / 1024},
+                           {inside + 1. / 1024, .5 + 1. / 1024, -.5 + 1. / 1024}};
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({coarse}, near).status == Q::QueryStatus::Uncertain);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({fine}, near).status == Q::QueryStatus::Covered);
+    for (int corner = 0; corner < 8; ++corner)
+    {
+        const double px = corner & 1 ? near.upper[0] : near.lower[0];
+        const double py = corner & 2 ? near.upper[1] : near.lower[1];
+        const double pz = corner & 4 ? near.upper[2] : near.lower[2];
+        CHECK(std::abs(px - py * pz / 8) < 1);
+    }
+    settings.maximumBoundaryTriangles = 4;
+    const auto capped = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, coordinates.data(), 8), settings);
+    CHECK(capped.ValidateGeometry() == Q::QueryStatus::Uncertain);
+    CHECK(capped.BoundaryTriangleCount() == 0);
+    CHECK(Q::PreparedP1Volume::CertifyUnionBox({capped}, near).status == Q::QueryStatus::Uncertain);
+}
+
+TEST_CASE("Mixed original P1 volume patches cancel triangular and quadrilateral faces")
+{
+    auto hex = E::GetStandardCoord(E::Hex8), pyramid = E::GetStandardCoord(E::Pyramid5);
+    for (int node = 0; node < 8; ++node)
+        hex(2, node) = (hex(2, node) - 1) / 2;
+    const auto a = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, hex.data(), 8));
+    const auto b = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Pyramid5, pyramid.data(), 5));
+    REQUIRE(a.ValidateGeometry() == Q::QueryStatus::Inside);
+    REQUIRE(b.ValidateGeometry() == Q::QueryStatus::Inside);
+    auto result = Q::PreparedP1Volume::CertifyUnionBox({a, b}, {{-.25, -.25, -.25}, {.25, .25, .25}});
+    CHECK(result.status == Q::QueryStatus::Covered);
+    CHECK(result.cancelledFacePairs == 1);
+    auto prism = E::GetStandardCoord(E::Prism6), tetra = E::GetStandardCoord(E::Tet4);
+    for (int node = 0; node < 6; ++node)
+        prism(2, node) = (prism(2, node) - 1) / 2;
+    const auto c = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Prism6, prism.data(), 6));
+    const auto d = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Tet4, tetra.data(), 4));
+    REQUIRE(c.ValidateGeometry() == Q::QueryStatus::Inside);
+    REQUIRE(d.ValidateGeometry() == Q::QueryStatus::Inside);
+    result = Q::PreparedP1Volume::CertifyUnionBox({c, d}, {{.125, .125, -.125}, {.25, .25, .125}});
+    CHECK(result.status == Q::QueryStatus::Covered);
+    CHECK(result.cancelledFacePairs == 1);
+    const Q::QueryBox core{{.125, .125, .125}, {.25, .25, .25}};
+    result = Q::PreparedP1Volume::CertifyUnionBox({d, d}, core);
+    CHECK(result.status == Q::QueryStatus::Covered);
+    CHECK(result.cancelledFacePairs == 0); // Same orientation never cancels.
+    CHECK(result.residualFaces == 4);
+    // Absence of a boundary in the box is insufficient without a witness.
+    // This box is inside the tetrahedron's AABB but wholly beyond x+y+z=1.
+    result = Q::PreparedP1Volume::CertifyUnionBox({d}, {{.75, .75, .75}, {.875, .875, .875}});
+    CHECK(result.status == Q::QueryStatus::Uncertain);
+    CHECK(result.pointTests == 9);
+    tetra.row(0) *= -1;
+    CHECK(Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Tet4, tetra.data(), 4)).ValidateGeometry() == Q::QueryStatus::Inverted);
+}
+
+TEST_CASE("Planar nonaffine volume faces use exact polygon support without subdivision")
+{
+    auto nodes = E::GetStandardCoord(E::Hex8);
+    for (int node = 0; node < 8; ++node)
+        nodes(0, node) += nodes(0, node) * nodes(1, node) / 4;
+    G::tSmallCoords top(3, 4);
+    for (int node = 0; node < 4; ++node)
+        top.col(node) = nodes.col(node + 4);
+    const Q::P1GeometryView face(E::Quad4, top.data(), 4);
+    REQUIRE(face.ValidateGeometry() == Q::QueryStatus::Inside);
+    CHECK(Q::CertifyBilinearFace(face, 0).parameterDeviation.lower > 0);
+    // Default maximumDeviation=0 still admits this exact planar image.
+    const auto volume = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, nodes.data(), 8));
+    REQUIRE(volume.ValidateGeometry() == Q::QueryStatus::Inside);
+    CHECK(volume.BoundaryTriangleCount() == 24);
+    const auto result = Q::PreparedP1Volume::CertifyUnionBox({volume}, {{-.25, -.25, -.25}, {.25, .25, .25}});
+    CHECK(result.status == Q::QueryStatus::Covered);
+    CHECK(result.maximumBoundaryDeviation == 0);
+}
+
+TEST_CASE("Mapped face identity retains the original corner cycle")
+{
+    const std::array<G::tPoint, 4> corners{{{1, 1, 1}, {1, -1, -1}, {-1, 1, -1}, {-1, -1, 1}}};
+    auto extrude = [&](std::array<int, 4> cycle)
+    {
+        const G::tPoint b = (corners[cycle[1]] + corners[cycle[2]] - corners[cycle[0]] - corners[cycle[3]]) / 4;
+        const G::tPoint c = (corners[cycle[2]] + corners[cycle[3]] - corners[cycle[0]] - corners[cycle[1]]) / 4;
+        const G::tPoint extrusion = 8 * b.cross(c);
+        G::tSmallCoords nodes(3, 8);
+        for (int node = 0; node < 4; ++node)
+        {
+            nodes.col(node) = corners[cycle[node]];
+            nodes.col(node + 4) = corners[cycle[node]] + extrusion;
+        }
+        return nodes;
+    };
+    auto first = extrude({0, 1, 2, 3}), second = extrude({0, 2, 1, 3});
+    Q::P1VolumePreparationSettings settings;
+    settings.faces.maximumDeviation = .25;
+    const auto a = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, first.data(), 8), settings);
+    const auto b = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, second.data(), 8), settings);
+    REQUIRE(a.ValidateGeometry() == Q::QueryStatus::Inside);
+    REQUIRE(b.ValidateGeometry() == Q::QueryStatus::Inside);
+    // Both are regular graph volumes, but their bases use different cycles
+    // through the same four noncoplanar points. Sorting nodes would alias them.
+    const auto result = Q::PreparedP1Volume::CertifyUnionBox({a, b}, {{-.125, 3.875, -.125}, {.125, 4.125, .125}});
+    CHECK(result.status == Q::QueryStatus::Covered);
+    CHECK(result.cancelledFacePairs == 0);
+    CHECK(result.residualFaces == 12);
 }
 
 TEST_CASE("Affine enclosures use the actual inverse and outward rounding")
