@@ -53,7 +53,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t coverQueries = 0, coverProcessedCells = 0, uncertainCovers = 0, peakCoverPieces = 0;
         uint64_t coverBoxPairs = 0, coverOverlapTests = 0, partitionCovers = 0;
         uint64_t coverSeparationTests = 0, coverPlaneSeparatedPairs = 0;
-        uint64_t coverMaterialFramePairs = 0;
+        uint64_t coverMaterialFramePairs = 0, coverBoxRejects = 0;
         uint64_t activeForeground = 0, activeBackground = 0;
         uint64_t gapSentBytes = 0, gapReceivedBytes = 0;
         uint64_t voteSentBytes = 0, voteReceivedBytes = 0;
@@ -331,19 +331,39 @@ namespace DNDS::Geom::TreeOverset
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
                 {
-                    std::map<uint32_t, std::vector<ElementsGeometry::PosedGeometryView>> cover;
+                    struct CoverPatch
+                    {
+                        ElementsGeometry::QueryBox box;
+                        std::vector<ElementsGeometry::PosedGeometryView> cells;
+                    };
+                    const auto box = world.CellBounds(tree.OwnedNode(leaf));
+                    std::map<uint32_t, CoverPatch> cover;
                     for (index row : membership.View()[size_t(leaf)])
                     {
-                        const auto &cell = overlay.Support()[size_t(row)].material;
+                        const auto &support = overlay.Support()[size_t(row)];
+                        const auto &cell = support.material;
                         if (cell.role == MaterialRole::Solid || active.View()(size_t(row), 0))
-                            cover[cell.body].push_back(overlay.Geometry(cell));
+                        {
+                            auto patch=cover.find(cell.body);
+                            if (patch==cover.end())
+                                patch=cover.emplace(cell.body,CoverPatch{world.Expand(box,margins.CoverageRadius(cell.body)),{}}).first;
+                            // The complete routed support is padded for every
+                            // phase. This coverage query uses its own smaller
+                            // box. Cached outward bounds may reject only strict
+                            // separation; exact clipping retains all contacts.
+                            if (!RootGeometry<dim>::Intersects(supportBounds[size_t(support.geometryRow)],patch->second.box))
+                            {
+                                ++result->counters.coverBoxRejects;
+                                continue;
+                            }
+                            patch->second.cells.push_back(overlay.Geometry(cell));
+                        }
                     }
-                    const auto box = world.CellBounds(tree.OwnedNode(leaf));
-                    for (const auto &[body, cells] : cover)
+                    for (const auto &[body, patch] : cover)
                     {
                         ++result->counters.coverQueries;
-                        const auto certificate = ElementsGeometry::CertifySimplexUnionBox(cells,
-                            world.Expand(box, margins.CoverageRadius(body)), dim, margins.coverPieceLimit);
+                        const auto certificate = ElementsGeometry::CertifySimplexUnionBox(patch.cells,
+                            patch.box, dim, margins.coverPieceLimit);
                         result->counters.coverProcessedCells += certificate.processedCells;
                         result->counters.coverBoxPairs += certificate.boxPairTests;
                         result->counters.coverOverlapTests += certificate.overlapTests;

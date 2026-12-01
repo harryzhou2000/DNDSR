@@ -422,3 +422,9 @@ moderation, gap, selection, hole certification, motion and placement boundaries.
 Observers must not communicate or mutate sources. All ranks agree whether an
 observer is present. A repeated initial/repartition phase must be accumulated
 by timing clients. Counters and observers do not change the geometry rules.
+The hole phase reuses cached outward support bounds to discard cells strictly
+separated from its expanded coverage box before exact clipping. Closed contacts
+remain included. `coverBoxRejects` counts this local pruning separately from
+`coverProcessedCells`; complete routed incidences and all-hit FG votes remain
+unchanged. A wider search envelope therefore adds candidates without changing
+the geometric coverage certificate.

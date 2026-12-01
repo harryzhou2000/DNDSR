@@ -134,6 +134,14 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
                 CHECK(bg[x + 16 * y] == int(!(x >= 3 && x <= 12 && y >= 3 && y <= 12)));
         CHECK(Sum(assembly.Counters().activeForeground) == 64);
         CHECK(Sum(assembly.Counters().activeBackground) == 156);
+        // A wider complete search contains extra cells, but cannot change the
+        // exact coverage or FG decisions. Exercise strict box rejection while
+        // retaining every actual closed contact with the padded query.
+        const auto wideOverlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, false), {.125}, 3);
+        const auto wideAssembly = O::Assembly<2>::Prepare(wideOverlay, margins);
+        CHECK(Sum(wideAssembly.Counters().coverBoxRejects) > 0);
+        CHECK(GlobalFixtureActivity(wideAssembly, oracle, false) == fg);
+        CHECK(GlobalBGActivity(wideAssembly, 4) == bg);
         CHECK(Sum(assembly.Counters().gapErasedLeaves) == 0);
         CHECK(Sum(overlay.Counters().geometrySentBytes) == Sum(overlay.Counters().geometryReceivedBytes));
         CHECK(Sum(overlay.Counters().headers.sentBytes) == Sum(overlay.Counters().headers.receivedBytes));
