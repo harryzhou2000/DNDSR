@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/Elements/Geometry/P1Queries.hpp"
 #include "Geom/Elements/Geometry/QuadFaceApproximation.hpp"
+#include "Geom/Elements/Geometry/MappedP1Geometry.hpp"
 #include <numeric>
 #include <set>
 #include <boost/multiprecision/cpp_int.hpp>
@@ -176,6 +177,172 @@ TEST_CASE("Planar convex Quad4 has exact inclusion and enclosed bilinear inverse
     CHECK(Q::P1GeometryView(E::Quad4, warped.data(), 4).ValidateGeometry() == Q::QueryStatus::Unsupported);
     const auto concave = Coordinates({{0, 0, 0}, {1, 0, 0}, {.25, .25, 0}, {0, 1, 0}});
     CHECK(Q::P1GeometryView(E::Quad4, concave.data(), 4).ValidateGeometry() == Q::QueryStatus::Inverted);
+}
+
+TEST_CASE("Original mapped P1 volumes have whole-domain injectivity and exact enclosure certificates")
+{
+    using Exact = boost::multiprecision::cpp_rational;
+    for (auto type : {E::Hex8, E::Prism6, E::Pyramid5})
+    {
+        auto coordinates = E::GetStandardCoord(type);
+        const auto standard = coordinates;
+        const auto affine = Q::MappedP1Geometry::Prepare(Q::P1GeometryView(type, coordinates.data(), coordinates.cols()), 0);
+        CHECK(affine.Certificate().status == Q::QueryStatus::Inside);
+        CHECK(affine.Certificate().relativeJacobianDeviation.lower == 0);
+        CHECK(affine.Certificate().relativeJacobianDeviation.upper == 0);
+        CHECK(affine.Certificate().jacobianDeterminantLower == 1);
+        CHECK(affine.ReferencePoint({0, 0, 0}).Approximate().value == G::tPoint(0, 0, 0));
+        for (DNDS::index node = 0; node < coordinates.cols(); ++node)
+        {
+            const double x = standard(0, node), y = standard(1, node), z = standard(2, node);
+            coordinates(2, node) += type == E::Hex8 ? .25 * x * y : type == E::Prism6 ? .25 * x * z
+                                                                : z == 1              ? 0
+                                                                                      : .125 * x * y / (1 - z);
+        }
+        const Q::P1GeometryView cell(type, coordinates.data(), coordinates.cols());
+        const auto mapped = Q::MappedP1Geometry::Prepare(cell, .9);
+        REQUIRE(mapped.Certificate().status == Q::QueryStatus::Inside);
+        CHECK(mapped.Certificate().relativeJacobianDeviation.upper < .9);
+        CHECK(mapped.Certificate().jacobianDeterminantLower > 0);
+        CHECK(mapped.Certificate().inverseLipschitzUpper > 0);
+        CHECK(mapped.Certificate().jacobianVertices == unsigned(type == E::Pyramid5 ? 4 : coordinates.cols()));
+        CHECK(Q::MappedP1Geometry::Prepare(cell, 0).Certificate().status == Q::QueryStatus::Uncertain);
+        // A regularity certificate alone must not quietly enable a volume
+        // containment/inner-cover adapter that has not been implemented.
+        CHECK(cell.ValidateGeometry() == Q::QueryStatus::Unsupported);
+        Q::QueryBox parameters;
+        if (type == E::Hex8)
+            parameters = {{-.5, -.5, -.5}, {.5, .5, .5}};
+        else if (type == E::Prism6)
+            parameters = {{0, 0, -.5}, {.5, .5, .5}};
+        else
+            parameters = {{-.5, -.5, .25}, {.5, .5, .75}};
+        const auto enclosure = mapped.ParameterImageBounds(parameters);
+        for (int iz = 0; iz <= 4; ++iz)
+            for (int iy = 0; iy <= 4; ++iy)
+                for (int ix = 0; ix <= 4; ++ix)
+                {
+                    G::tPoint p;
+                    const std::array<int, 3> digit{ix, iy, iz};
+                    for (int axis = 0; axis < 3; ++axis)
+                        p[axis] = parameters.lower[axis] + (parameters.upper[axis] - parameters.lower[axis]) * digit[axis] / 4;
+                    if (type == E::Pyramid5)
+                    {
+                        p[0] *= 1 - p[2];
+                        p[1] *= 1 - p[2];
+                    }
+                    const auto exact = mapped.ReferencePoint(p);
+                    CHECK(exact.InBox(enclosure));
+                    if (ix == 2 && iy == 2)
+                    {
+                        const auto inverse = mapped.PointCell(exact);
+                        CHECK(inverse.Contained());
+                        for (int axis = 0; axis < 3; ++axis)
+                            CHECK(inverse.referenceBounds[axis].Contains(p[axis]));
+                        CHECK(inverse.inverseIterations <= 16);
+                    }
+                    const Exact x = p[0], y = p[1], z = p[2];
+                    Exact warp;
+                    if (type == E::Hex8)
+                        warp = x * y / 4;
+                    else if (type == E::Prism6)
+                        warp = x * z / 4;
+                    else
+                        warp = x * y / (8 * (1 - z));
+                    const Exact expectedZ = z + warp;
+                    const std::string expected = x.str() + "\n" + y.str() + "\n" + expectedZ.str() + "\n";
+                    CHECK(exact.CanonicalEncoding() == expected);
+                }
+        if (type == E::Pyramid5)
+        {
+            const auto apex = mapped.ReferencePoint({0, 0, 1});
+            CHECK(apex.Approximate().value == G::tPoint(0, 0, 1));
+            CHECK(apex.Approximate().errorUpper == 0);
+            CHECK(mapped.PointCell(apex).status == Q::QueryStatus::Boundary);
+            CHECK(mapped.PointCell(apex).weights[4].lower == 1);
+            CHECK_THROWS(mapped.ReferencePoint({.001, 0, 1}));
+        }
+        const auto retained = mapped.ReferencePoint({0, 0, 0}).CanonicalEncoding();
+        coordinates.setZero();
+        CHECK(mapped.ReferencePoint({0, 0, 0}).CanonicalEncoding() == retained);
+        CHECK(mapped.PointCell(Q::GeometryPoint::FromCoordinates({100, 100, 100})).status == Q::QueryStatus::Outside);
+        CHECK(Q::MappedP1Geometry::Prepare(Q::P1GeometryView(type, coordinates.data(), coordinates.cols())).Certificate().status == Q::QueryStatus::Degenerate);
+        coordinates = standard;
+        coordinates.row(0) *= -1;
+        CHECK(Q::MappedP1Geometry::Prepare(Q::P1GeometryView(type, coordinates.data(), coordinates.cols())).Certificate().status == Q::QueryStatus::Inverted);
+    }
+}
+
+TEST_CASE("Mapped inverse certificates enclose irrational roots and refuse unresolved boundaries")
+{
+    using Exact = boost::multiprecision::cpp_rational;
+    auto nodes = E::GetStandardCoord(E::Hex8);
+    for (int node = 0; node < 8; ++node)
+    {
+        const auto warp = nodes(0, node) * nodes(1, node) / 4;
+        nodes(0, node) += warp;
+        nodes(1, node) += warp;
+    }
+    const auto geometry = Q::MappedP1Geometry::Prepare(Q::P1GeometryView(E::Hex8, nodes.data(), 8));
+    REQUIRE(geometry.Certificate().status == Q::QueryStatus::Inside);
+    const auto point = Q::GeometryPoint::FromCoordinates({.5, .5, 0});
+    const auto inverse = geometry.PointCell(point);
+    REQUIRE(inverse.status == Q::QueryStatus::Inside);
+    for (int axis = 0; axis < 2; ++axis)
+    {
+        const Exact low = Exact(inverse.referenceBounds[axis].lower) + 2;
+        const Exact high = Exact(inverse.referenceBounds[axis].upper) + 2;
+        CHECK(bool(low * low <= 6));
+        CHECK(bool(high * high >= 6));
+        CHECK(inverse.referenceBounds[axis].upper - inverse.referenceBounds[axis].lower < 3e-12);
+    }
+    std::array<double, 8> values{}, errors{};
+    for (int node = 0; node < 8; ++node)
+        values[node] = nodes(0, node);
+    CHECK(Q::InterpolateScalar(inverse, values.data(), errors.data(), 8, 0).Contains(.5));
+    CHECK(geometry.PointCell(point, 0).status == Q::QueryStatus::Uncertain);
+    CHECK(geometry.PointCell(Q::GeometryPoint::FromCoordinates({.5, .5, 1})).status == Q::QueryStatus::Uncertain);
+    CHECK_THROWS(geometry.PointCell(point, 65));
+    CHECK_THROWS(geometry.PointCell(point, 16, -1));
+}
+
+TEST_CASE("Mapped P1 certificates reject hidden folding and malformed chart contracts")
+{
+    auto coordinates = E::GetStandardCoord(E::Hex8);
+    for (int node = 0; node < 8; ++node)
+        coordinates(2, node) *= 1 + 2 * coordinates(0, node);
+    const Q::P1GeometryView folded(E::Hex8, coordinates.data(), 8);
+    const auto prepared = Q::MappedP1Geometry::Prepare(folded);
+    // The center determinant is one, despite the negative Jacobian near x=-1.
+    CHECK(prepared.Certificate().referenceJacobianDeterminant.lower == 1);
+    CHECK(prepared.Certificate().status == Q::QueryStatus::Uncertain);
+    CHECK(prepared.Certificate().relativeJacobianDeviation.lower == 4);
+    // All eight corner determinants can also be positive while an interior
+    // determinant is negative. F=(x+2yz,y-2xz,z+9xy/16) has determinant
+    // 1+4z^2-9y^2/8+9x^2/8-9xyz/2.
+    coordinates = E::GetStandardCoord(E::Hex8);
+    const auto reference = coordinates;
+    for (int node = 0; node < 8; ++node)
+    {
+        const double x = reference(0, node), y = reference(1, node), z = reference(2, node);
+        CHECK(1 + 4 * z * z - 1.125 * y * y + 1.125 * x * x - 4.5 * x * y * z > 0);
+        coordinates.col(node) = G::tPoint(x + 2 * y * z, y - 2 * x * z, z + .5625 * x * y);
+    }
+    CHECK(1 - 1.125 * (31. / 32) * (31. / 32) < 0);
+    CHECK(Q::MappedP1Geometry::Prepare(Q::P1GeometryView(E::Hex8, coordinates.data(), 8)).Certificate().status == Q::QueryStatus::Uncertain);
+    CHECK_THROWS(Q::MappedP1Geometry::Prepare(folded, 1));
+    CHECK_THROWS(Q::MappedP1Geometry::Prepare(folded, -.1));
+    CHECK_THROWS(Q::MappedP1Geometry::Prepare(folded, std::numeric_limits<double>::quiet_NaN()));
+    CHECK_THROWS(prepared.ParameterImageBounds({{-2, 0, 0}, {0, 1, 1}}));
+    CHECK_THROWS(prepared.ReferencePoint({0, 0, 2}));
+    const auto prismNodes = E::GetStandardCoord(E::Prism6);
+    const auto prism = Q::MappedP1Geometry::Prepare(Q::P1GeometryView(E::Prism6, prismNodes.data(), 6));
+    CHECK_THROWS(prism.ReferencePoint({.75, .75, 0}));
+    CHECK_THROWS(prism.ParameterImageBounds({{.75, .75, 0}, {1, 1, 1}}));
+    const auto tetraNodes = E::GetStandardCoord(E::Tet4);
+    const auto tetra = Q::MappedP1Geometry::Prepare(Q::P1GeometryView(E::Tet4, tetraNodes.data(), 4));
+    CHECK(tetra.Certificate().status == Q::QueryStatus::Unsupported);
+    CHECK_THROWS(tetra.ReferencePoint({0, 0, 0}));
 }
 
 TEST_CASE("Affine enclosures use the actual inverse and outward rounding")

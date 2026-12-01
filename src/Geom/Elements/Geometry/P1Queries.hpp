@@ -42,6 +42,7 @@ namespace DNDS::Geom::ElementsGeometry
         friend class RigidPose;
         friend class PosedGeometryView;
         friend class PreparedSimplex;
+        friend class MappedP1Geometry;
 
     public:
         static GeometryPoint FromCoordinates(const tPoint &point);

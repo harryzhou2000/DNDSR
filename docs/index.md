@@ -65,6 +65,7 @@ snapping and nonlinear checkpoints.
 | Single-root integer topology and Morton/Hilbert codes | [Dyadic tree geometry](architecture/DyadicTree.md) |
 | Adaptive Cartesian leaf mesh, split faces and CPU FV views | [Cartesian tree mesh](architecture/CartesianTreeMesh.md) |
 | P1 simplex predicates, clipping and union-cover certificates | [P1 geometry queries](architecture/P1GeometryQueries.md) |
+| Original mapped P1 volume regularity and outer enclosures | [Mapped P1 geometry](architecture/MappedP1Geometry.md) |
 | Distributed FG material fields, BG moderation and certified hole masks | [CPU tree overset assembly](architecture/TreeOverset.md) |
 | Explicit communication policy in owned mesh preparation | [Mesh preparation policy](architecture/MeshPreparationPolicy.md) |
 | Owned construction API and mesh access examples | [Native mesh construction](architecture/NativeMesh.md) |

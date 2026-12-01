@@ -1,4 +1,5 @@
 #include "P1Queries.hpp"
+#include "MappedP1Geometry.hpp"
 #ifdef DNDS_GEOM_EXACT_GMP
 #    include <boost/multiprecision/gmp.hpp>
 #else
@@ -352,9 +353,8 @@ namespace DNDS::Geom::ElementsGeometry
 
     namespace
     {
-        ExactMatrix InverseMatrix(const tGPoint &matrix)
+        ExactMatrix InverseExactMatrix(ExactMatrix a)
         {
-            auto a = Matrix(matrix);
             ExactMatrix inverse{};
             for (int axis = 0; axis < 3; ++axis)
                 inverse[axis][axis] = 1;
@@ -385,6 +385,7 @@ namespace DNDS::Geom::ElementsGeometry
             }
             return inverse;
         }
+        ExactMatrix InverseMatrix(const tGPoint &matrix) { return InverseExactMatrix(Matrix(matrix)); }
     }
     QueryBox AffinePreimageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset)
     {
@@ -1517,6 +1518,420 @@ namespace DNDS::Geom::ElementsGeometry
         for (const auto &cell : cells)
             prepared.push_back(PreparedSimplex::Prepare(cell));
         return CertifySimplexUnionBox(prepared, box, dimension, maxPieces);
+    }
+
+    namespace
+    {
+        bool MappedVolumeType(Elem::ElemType type)
+        {
+            return type == Elem::Hex8 || type == Elem::Prism6 || type == Elem::Pyramid5;
+        }
+        std::array<Rational, 8> MappedWeights(Elem::ElemType type, ExactPoint p, bool collapsedPyramid)
+        {
+            std::array<Rational, 8> weights{};
+            const auto standard = Elem::GetStandardCoord(type);
+            if (type == Elem::Hex8)
+                for (int node = 0; node < 8; ++node)
+                {
+                    weights[node] = Rational(1) / 8;
+                    for (int axis = 0; axis < 3; ++axis)
+                        weights[node] *= 1 + Rational(standard(axis, node)) * p[axis];
+                }
+            else if (type == Elem::Prism6)
+            {
+                const std::array<Rational, 3> triangle{1 - p[0] - p[1], p[0], p[1]};
+                for (int node = 0; node < 6; ++node)
+                    weights[node] = triangle[node % 3] * (1 + Rational(standard(2, node)) * p[2]) / 2;
+            }
+            else
+            {
+                DNDS_check_throw_info(type == Elem::Pyramid5, "unsupported exact mapped volume");
+                if (!collapsedPyramid)
+                {
+                    if (p[2] == 1)
+                    {
+                        weights[4] = 1;
+                        return weights;
+                    }
+                    p[0] /= 1 - p[2];
+                    p[1] /= 1 - p[2];
+                }
+                for (int node = 0; node < 4; ++node)
+                    weights[node] = (1 - p[2]) * (1 + Rational(standard(0, node)) * p[0]) *
+                                    (1 + Rational(standard(1, node)) * p[1]) / 4;
+                weights[4] = p[2];
+            }
+            return weights;
+        }
+        ExactPoint MappedPoint(const std::vector<ExactPoint> &nodes, Elem::ElemType type,
+                               const ExactPoint &reference, bool collapsedPyramid = false)
+        {
+            const auto weights = MappedWeights(type, reference, collapsedPyramid);
+            ExactPoint point{};
+            for (size_t node = 0; node < nodes.size(); ++node)
+                for (int axis = 0; axis < 3; ++axis)
+                    point[axis] += weights[node] * nodes[node][axis];
+            return point;
+        }
+        ExactMatrix MappedJacobian(const std::vector<ExactPoint> &nodes, Elem::ElemType type, const ExactPoint &p)
+        {
+            const auto standard = Elem::GetStandardCoord(type);
+            std::array<ExactPoint, 8> derivatives{};
+            if (type == Elem::Hex8)
+                for (int node = 0; node < 8; ++node)
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        derivatives[node][axis] = Rational(standard(axis, node)) / 8;
+                        for (int other = 0; other < 3; ++other)
+                            if (other != axis)
+                                derivatives[node][axis] *= 1 + Rational(standard(other, node)) * p[other];
+                    }
+            else if (type == Elem::Prism6)
+            {
+                const std::array<Rational, 3> triangle{1 - p[0] - p[1], p[0], p[1]};
+                for (int node = 0; node < 6; ++node)
+                {
+                    const auto cap = (1 + Rational(standard(2, node)) * p[2]) / 2;
+                    derivatives[node][0] = (node % 3 == 0 ? -cap : node % 3 == 1 ? cap
+                                                                                 : Rational(0));
+                    derivatives[node][1] = (node % 3 == 0 ? -cap : node % 3 == 2 ? cap
+                                                                                 : Rational(0));
+                    derivatives[node][2] = triangle[node % 3] * Rational(standard(2, node)) / 2;
+                }
+            }
+            else
+            {
+                // Registry coordinates x=(1-z)u,y=(1-z)v. The derivatives
+                // below are with respect to x,y,z, not the collapsed chart.
+                DNDS_check_throw_info(type == Elem::Pyramid5 && p[2] != 1, "pyramid apex has no unique Jacobian");
+                const Rational u = p[0] / (1 - p[2]), v = p[1] / (1 - p[2]);
+                for (int node = 0; node < 4; ++node)
+                {
+                    const Rational sx = standard(0, node), sy = standard(1, node);
+                    derivatives[node][0] = sx * (1 + sy * v) / 4;
+                    derivatives[node][1] = sy * (1 + sx * u) / 4;
+                    derivatives[node][2] = (sx * sy * u * v - 1) / 4;
+                }
+                derivatives[4][2] = 1;
+            }
+            ExactMatrix jacobian{};
+            for (int physical = 0; physical < 3; ++physical)
+                for (int reference = 0; reference < 3; ++reference)
+                    for (size_t node = 0; node < nodes.size(); ++node)
+                        jacobian[physical][reference] += nodes[node][physical] * derivatives[node][reference];
+            return jacobian;
+        }
+        bool MappedReferenceContains(Elem::ElemType type, const ExactPoint &p, bool strict = false)
+        {
+            const auto between = [&](const Rational &x, const Rational &lower, const Rational &upper)
+            { return strict ? x > lower && x < upper : x >= lower && x <= upper; };
+            if (type == Elem::Hex8)
+            {
+                for (const auto &coordinate : p)
+                    if (!between(coordinate, -1, 1))
+                        return false;
+                return true;
+            }
+            if (type == Elem::Prism6)
+                return between(p[0], 0, 1) && between(p[1], 0, 1) &&
+                       (strict ? p[0] + p[1] < 1 : p[0] + p[1] <= 1) && between(p[2], -1, 1);
+            return type == Elem::Pyramid5 && between(p[2], 0, 1) &&
+                   between(p[0], p[2] - 1, 1 - p[2]) && between(p[1], p[2] - 1, 1 - p[2]);
+        }
+        bool MappedReferenceBallInside(Elem::ElemType type, const ExactPoint &p, const Rational &radius)
+        {
+            for (unsigned corner = 0; corner < 8; ++corner)
+            {
+                auto q = p;
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    q[axis] += (corner & (1u << axis)) ? radius : -radius;
+                if (!MappedReferenceContains(type, q, true))
+                    return false;
+            }
+            return true;
+        }
+        PointCellResult MappedPointResult(Elem::ElemType type, const ExactPoint &center, const Rational &radius)
+        {
+            PointCellResult result;
+            result.status = MappedReferenceContains(type, center, true) ? QueryStatus::Inside : QueryStatus::Boundary;
+            result.count = Capabilities(type).nodes;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                result.reference[axis] = center[axis].convert_to<real>();
+                result.referenceBounds[axis] = {Enclose(center[axis] - radius).lower, Enclose(center[axis] + radius).upper};
+            }
+            if (radius == 0)
+            {
+                const auto weights = MappedWeights(type, center, false);
+                for (int node = 0; node < result.count; ++node)
+                    result.weights[node] = Enclose(weights[node]);
+                return result;
+            }
+            const auto standard = Elem::GetStandardCoord(type);
+            const auto factor = [&](int axis, int sign)
+            { return std::array<Rational, 2>{1 + sign * center[axis] - radius, 1 + sign * center[axis] + radius}; };
+            for (int node = 0; node < result.count; ++node)
+            {
+                Rational lower = 1, upper = 1;
+                if (type == Elem::Hex8)
+                {
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        const auto bound = factor(axis, int(standard(axis, node)));
+                        lower *= bound[0];
+                        upper *= bound[1];
+                    }
+                    lower /= 8;
+                    upper /= 8;
+                }
+                else if (type == Elem::Prism6)
+                {
+                    lower = node % 3 == 0 ? 1 - center[0] - center[1] - 2 * radius : center[node % 3 - 1] - radius;
+                    upper = node % 3 == 0 ? 1 - center[0] - center[1] + 2 * radius : center[node % 3 - 1] + radius;
+                    const auto bound = factor(2, int(standard(2, node)));
+                    lower *= bound[0] / 2;
+                    upper *= bound[1] / 2;
+                }
+                else if (node == 4)
+                {
+                    lower = center[2] - radius;
+                    upper = center[2] + radius;
+                }
+                else
+                {
+                    const Rational t = 1 - center[2];
+                    for (int axis = 0; axis < 2; ++axis)
+                    {
+                        const Rational value = t + Rational(standard(axis, node)) * center[axis];
+                        lower *= value - 2 * radius;
+                        upper *= value + 2 * radius;
+                    }
+                    lower /= 4 * (t + radius);
+                    upper /= 4 * (t - radius);
+                }
+                result.weights[node] = {Enclose(std::max(Rational(0), lower)).lower, Enclose(std::min(Rational(1), upper)).upper};
+            }
+            return result;
+        }
+    }
+    struct MappedP1Geometry::Data
+    {
+        Elem::ElemType type;
+        std::vector<ExactPoint> nodes;
+        QueryBox bounds;
+        MappedP1Certificate certificate;
+        ExactMatrix inverse{};
+        ExactPoint anchor{}, anchorImage{};
+        Rational kappa = 0;
+    };
+    MappedP1Geometry MappedP1Geometry::Prepare(const P1GeometryView &cell, real maximumRelativeJacobianDeviation)
+    {
+        DNDS_check_throw_info(std::isfinite(maximumRelativeJacobianDeviation) && maximumRelativeJacobianDeviation >= 0 &&
+                                  maximumRelativeJacobianDeviation < 1,
+                              "invalid mapped P1 regularity budget");
+        auto data = std::make_shared<Data>();
+        data->type = cell.Type();
+        data->nodes = Nodes(cell);
+        data->bounds = cell.Bounds();
+        if (!MappedVolumeType(data->type))
+            return MappedP1Geometry(std::move(data));
+        auto &certificate = data->certificate;
+        ExactPoint reference{};
+        if (data->type == Elem::Prism6)
+            reference[0] = reference[1] = Rational(1) / 3;
+        const auto anchor = MappedJacobian(data->nodes, data->type, reference);
+        const auto determinant = Dot(anchor[0], Cross(anchor[1], anchor[2]));
+        certificate.referenceJacobianDeterminant = Enclose(determinant);
+        if (determinant <= 0)
+        {
+            certificate.status = determinant == 0 ? QueryStatus::Degenerate : QueryStatus::Inverted;
+            return MappedP1Geometry(std::move(data));
+        }
+        const auto inverse = InverseExactMatrix(anchor);
+        data->inverse = inverse;
+        data->anchor = reference;
+        data->anchorImage = MappedPoint(data->nodes, data->type, reference);
+        const auto standard = Elem::GetStandardCoord(data->type);
+        const int count = data->type == Elem::Pyramid5 ? 4 : int(data->nodes.size());
+        Rational kappa = 0;
+        for (int node = 0; node < count; ++node)
+        {
+            const auto jacobian = MappedJacobian(data->nodes, data->type, Exact(standard.col(node)));
+            for (int row = 0; row < 3; ++row)
+            {
+                Rational sum = 0;
+                for (int col = 0; col < 3; ++col)
+                {
+                    Rational value = row == col ? -1 : 0;
+                    for (int axis = 0; axis < 3; ++axis)
+                        value += inverse[row][axis] * jacobian[axis][col];
+                    sum += value < 0 ? -value : value;
+                }
+                kappa = std::max(kappa, sum);
+            }
+        }
+        // Hex Jacobians are multi-affine; prism Jacobians are affine over
+        // the triangular prism; pyramid Jacobians are bilinear in collapsed
+        // u,v and independent of z. Thus each interior matrix is a convex
+        // combination of these matrices, and its infinity norm is bounded.
+        certificate.jacobianVertices = unsigned(count);
+        certificate.relativeJacobianDeviation = Enclose(kappa);
+        data->kappa = kappa;
+        if (kappa > Rational(maximumRelativeJacobianDeviation))
+        {
+            certificate.status = QueryStatus::Uncertain;
+            return MappedP1Geometry(std::move(data));
+        }
+        const Rational gap = 1 - kappa;
+        certificate.jacobianDeterminantLower = Enclose(determinant * gap * gap * gap).lower;
+        Rational inverseSquared = 0;
+        for (const auto &row : inverse)
+            for (const auto &value : row)
+                inverseSquared += value * value;
+        certificate.inverseLipschitzUpper = SquareRoot(3 * inverseSquared / (gap * gap)).upper;
+        certificate.status = certificate.jacobianDeterminantLower > 0 && std::isfinite(certificate.inverseLipschitzUpper) ? QueryStatus::Inside : QueryStatus::Uncertain;
+        return MappedP1Geometry(std::move(data));
+    }
+    const MappedP1Certificate &MappedP1Geometry::Certificate() const { return _data->certificate; }
+    Elem::ElemType MappedP1Geometry::Type() const { return _data->type; }
+    QueryBox MappedP1Geometry::Bounds() const { return _data->bounds; }
+    GeometryPoint MappedP1Geometry::ReferencePoint(const tPoint &reference) const
+    {
+        DNDS_check_throw_info(reference.allFinite() && MappedVolumeType(Type()), "invalid exact mapped reference query");
+        const auto p = Exact(reference);
+        DNDS_check_throw_info(MappedReferenceContains(Type(), p), "point outside mapped P1 reference cell");
+        return GeometryPoint(std::make_shared<const GeometryPoint::Data>(MappedPoint(_data->nodes, Type(), p)));
+    }
+    PointCellResult MappedP1Geometry::PointCell(const GeometryPoint &point, unsigned maximumIterations, real maximumReferenceRadius) const
+    {
+        DNDS_check_throw_info(maximumIterations <= 64 && std::isfinite(maximumReferenceRadius) && maximumReferenceRadius >= 0,
+                              "invalid mapped inverse iteration/error budget");
+        PointCellResult uncertain;
+        uncertain.status = Certificate().status;
+        if (uncertain.status != QueryStatus::Inside)
+            return uncertain;
+        if (!point.InBox(Bounds()))
+        {
+            uncertain.status = QueryStatus::Outside;
+            return uncertain;
+        }
+        uncertain.status = QueryStatus::Uncertain;
+        const auto &query = point._data->coordinates;
+        const auto standard = Elem::GetStandardCoord(Type());
+        for (size_t node = 0; node < _data->nodes.size(); ++node)
+            if (query == _data->nodes[node])
+                return MappedPointResult(Type(), Exact(standard.col(index(node))), 0);
+        auto seed = _data->anchor;
+        if (_data->kappa == 0)
+        {
+            const auto delta = Subtract(query, _data->anchorImage);
+            for (int axis = 0; axis < 3; ++axis)
+                seed[axis] += Dot(_data->inverse[axis], delta);
+            if (!MappedReferenceContains(Type(), seed))
+            {
+                uncertain.status = QueryStatus::Outside;
+                return uncertain;
+            }
+            return MappedPointResult(Type(), seed, 0);
+        }
+        for (unsigned iteration = 0; iteration <= maximumIterations; ++iteration)
+        {
+            uncertain.inverseIterations = iteration;
+            const auto delta = Subtract(query, MappedPoint(_data->nodes, Type(), seed));
+            Rational residual = 0;
+            for (const auto &row : _data->inverse)
+            {
+                const auto value = Dot(row, delta);
+                residual = std::max(residual, value < 0 ? -value : value);
+            }
+            const Rational radius = residual / (1 - _data->kappa);
+            // G(x)=x+B(q-F(x)) is a contraction on this closed reference ball.
+            // |G(seed)-seed|+k*radius<=radius proves an actual root exists.
+            // A small Newton residual alone is never a containment proof.
+            if (radius == 0 || (radius <= Rational(maximumReferenceRadius) && MappedReferenceBallInside(Type(), seed, radius)))
+            {
+                auto result = MappedPointResult(Type(), seed, radius);
+                result.inverseIterations = iteration;
+                return result;
+            }
+            if (iteration == maximumIterations || (Type() == Elem::Pyramid5 && seed[2] == 1))
+                return uncertain;
+            const auto inverse = InverseExactMatrix(MappedJacobian(_data->nodes, Type(), seed));
+            ExactPoint step;
+            for (int axis = 0; axis < 3; ++axis)
+                step[axis] = Dot(inverse[axis], delta);
+            bool advanced = false;
+            for (unsigned damping = 0; damping <= 32; ++damping)
+            {
+                auto candidate = seed;
+                for (int axis = 0; axis < 3; ++axis)
+                    candidate[axis] += step[axis];
+                if (MappedReferenceContains(Type(), candidate))
+                {
+                    // Retain a found exact root before rounding a proposal.
+                    if (MappedPoint(_data->nodes, Type(), candidate) == query)
+                    {
+                        auto result = MappedPointResult(Type(), candidate, 0);
+                        result.inverseIterations = iteration + 1;
+                        return result;
+                    }
+                    tPoint approximate;
+                    for (int axis = 0; axis < 3; ++axis)
+                        approximate[axis] = candidate[axis].convert_to<real>();
+                    if (approximate.allFinite())
+                    {
+                        candidate = Exact(approximate);
+                        if (MappedReferenceContains(Type(), candidate) && candidate != seed)
+                        {
+                            seed = std::move(candidate);
+                            advanced = true;
+                            break;
+                        }
+                    }
+                }
+                for (auto &value : step)
+                    value /= 2;
+            }
+            if (!advanced)
+                return uncertain;
+        }
+        return uncertain;
+    }
+    QueryBox MappedP1Geometry::ParameterImageBounds(const QueryBox &parameters) const
+    {
+        parameters.Validate();
+        DNDS_check_throw_info(MappedVolumeType(Type()), "unsupported mapped parameter enclosure");
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const real lower = Type() == Elem::Prism6 && axis < 2 ? 0 : Type() == Elem::Pyramid5 && axis == 2 ? 0
+                                                                                                              : -1;
+            DNDS_check_throw_info(parameters.lower[axis] >= lower && parameters.upper[axis] <= 1,
+                                  "mapped parameter box outside its chart");
+        }
+        if (Type() == Elem::Prism6)
+            DNDS_check_throw_info(Rational(parameters.lower[0]) + Rational(parameters.lower[1]) <= 1,
+                                  "mapped parameter box misses the prism reference triangle");
+        std::array<Rational, 3> lower, upper;
+        for (unsigned corner = 0; corner < 8; ++corner)
+        {
+            ExactPoint parameter;
+            for (unsigned axis = 0; axis < 3; ++axis)
+                parameter[axis] = Rational((corner & (1u << axis)) ? parameters.upper[axis] : parameters.lower[axis]);
+            const auto point = MappedPoint(_data->nodes, Type(), parameter, true);
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                lower[axis] = corner ? std::min(lower[axis], point[axis]) : point[axis];
+                upper[axis] = corner ? std::max(upper[axis], point[axis]) : point[axis];
+            }
+        }
+        QueryBox result;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            result.lower[axis] = Enclose(lower[axis]).lower;
+            result.upper[axis] = Enclose(upper[axis]).upper;
+        }
+        result.Validate();
+        return result;
     }
 
     ScalarInterval InterpolateScalar(const PointCellResult &location, const real *values,

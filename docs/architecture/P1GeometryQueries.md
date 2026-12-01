@@ -1,5 +1,9 @@
 # CPU P1 element predicates and cover certificates
 
+Original Hex8/Prism6/Pyramid5 map regularity and outer enclosures have a
+separate [mapped P1 preparation contract](MappedP1Geometry.md). A valid map
+certificate alone does not enable its volume containment or cover adapter.
+
 `Geom/Elements/Geometry/P1Queries.hpp` extends the existing Elements registry
 through `GeometryQueryTraits<T>`. `P1GeometryView` borrows column-major `[3,node]`
 coordinates; retain their owning mesh/read scope through use. It rejects every
