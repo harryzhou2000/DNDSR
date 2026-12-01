@@ -453,6 +453,42 @@ TEST_CASE("Overset manager checks domain membership before domain capture and pi
     CHECK_FALSE(manager.Current());
 }
 
+TEST_CASE("Published consumers may retain active geometry without ownership cycles")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 3, 1, D::SfcOrdering::Morton);
+    std::weak_ptr<const void> geometry, consumer, discarded;
+    {
+        O::TreeOversetManager<2> manager(context);
+        O::OversetSettings settings;
+        settings.partition.loadEnabled = settings.partition.localityEnabled = false;
+        auto update = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1);
+        auto active = std::make_shared<const O::ActiveAssembly<2>>(O::ActiveAssembly<2>::Build(update.Candidate(), {}));
+        geometry = update.Candidate().Publication();
+        consumer = active;
+        update.AttachConsumer(active, [active]
+                              { active->Validate(); });
+        const auto committed = update.Commit();
+        CHECK(committed.Consumer() == active);
+        CHECK_FALSE(committed.GeometryOnly().Consumer());
+        CHECK(manager.Current()->Consumer() == active);
+        {
+            auto pending = manager.PrepareNext({}, 2);
+            CHECK(pending.Source()->Consumer() == active);
+            auto rejected = std::make_shared<const O::ActiveAssembly<2>>(O::ActiveAssembly<2>::Build(pending.Candidate(), {}));
+            discarded = rejected;
+            pending.AttachConsumer(rejected, [rejected]
+                                   { rejected->Validate(); });
+            rejected.reset();
+            pending.Discard();
+            CHECK(discarded.expired());
+        }
+        CHECK_FALSE(consumer.expired());
+    }
+    CHECK(consumer.expired());
+    CHECK(geometry.expired());
+}
+
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

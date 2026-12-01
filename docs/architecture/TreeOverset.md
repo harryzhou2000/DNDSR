@@ -227,6 +227,12 @@ unchanged destination epoch, source/candidate mesh publications, field value and
 layout versions, and consumer readiness collectively before one nonthrowing
 epoch-pointer assignment. Consumers obtain the complete bundle through that
 epoch; separately held external solver handles are not automatically published.
+The publication bundle owns geometry and consumers separately. A consumer that
+depends on an epoch retains `GeometryOnly()`; `ActiveAssembly::Build` takes this
+dependency view automatically. Geometry does not own its consumers, preventing
+reference cycles when a facial plan retains its source assembly. Discarding a
+candidate releases its consumer token and validation closure. Retained external
+epoch handles intentionally keep their complete published bundle alive.
 Geometry-only clients explicitly call `Commit(false)`. A PDE application must
 not use that bypass as evidence of completed field/stencil preparation.
 

@@ -31,6 +31,7 @@ namespace DNDS::Geom::TreeOverset
         /// active-hole faces and the active part of each far set are enumerated.
         static ActiveAssembly Build(Epoch epoch, std::vector<std::vector<int32_t>> farZones)
         {
+            epoch = epoch.GeometryOnly();
             const auto context = epoch.Masks().Overlay().Tree().Context();
             Setup::AgreeControl(context, std::array<uint64_t, 2>{epoch.Id(), farZones.size()});
             std::vector<std::unordered_map<index, uint8_t>> activity;
