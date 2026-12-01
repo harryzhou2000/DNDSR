@@ -1,0 +1,536 @@
+#include "P1Queries.hpp"
+#include <boost/multiprecision/cpp_int.hpp>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace DNDS::Geom::ElementsGeometry
+{
+    namespace
+    {
+        // Exact rational evaluation of represented binary input, with eager
+        // expressions so stored intermediates never retain dangling operands.
+        using Rational = boost::multiprecision::number<boost::multiprecision::cpp_rational_backend,
+                                                       boost::multiprecision::et_off>;
+        using ExactPoint = std::array<Rational, 3>;
+        using Polygon = std::vector<ExactPoint>;
+        struct Polyhedron
+        {
+            std::vector<Polygon> faces;
+        };
+        struct Plane
+        {
+            ExactPoint normal;
+            Rational offset;
+        };
+
+        ExactPoint Exact(const tPoint &point) { return {Rational(point[0]), Rational(point[1]), Rational(point[2])}; }
+        ExactPoint Subtract(const ExactPoint &a, const ExactPoint &b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+        ExactPoint Cross(const ExactPoint &a, const ExactPoint &b)
+        {
+            return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+        }
+        Rational Dot(const ExactPoint &a, const ExactPoint &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+        Rational Determinant(const ExactPoint &a, const ExactPoint &b, const ExactPoint &c, const ExactPoint &d)
+        {
+            return Dot(Subtract(b, a), Cross(Subtract(c, a), Subtract(d, a)));
+        }
+        Rational Evaluate(const Plane &plane, const ExactPoint &point) { return Dot(plane.normal, point) + plane.offset; }
+        Plane Negate(const Plane &plane) { return {{-plane.normal[0], -plane.normal[1], -plane.normal[2]}, -plane.offset}; }
+
+        ScalarInterval Enclose(const Rational &value)
+        {
+            const real infinity = std::numeric_limits<real>::infinity();
+            const real approximate = value.convert_to<real>();
+            if (std::isinf(approximate))
+                return approximate > 0 ? ScalarInterval{std::numeric_limits<real>::max(), infinity}
+                                       : ScalarInterval{-infinity, -std::numeric_limits<real>::max()};
+            real lower = approximate, upper = approximate;
+            while (std::isfinite(lower) && Rational(lower) > value)
+                lower = std::nextafter(lower, -infinity);
+            while (std::isfinite(upper) && Rational(upper) < value)
+                upper = std::nextafter(upper, infinity);
+            return {lower, upper};
+        }
+        ScalarInterval SquareRoot(const Rational &value)
+        {
+            DNDS_check_throw_info(value >= 0, "negative exact squared measure");
+            const auto bounds = Enclose(value);
+            real lower = std::sqrt(std::max(bounds.lower, real(0))), upper = std::sqrt(bounds.upper);
+            while (Rational(lower) * Rational(lower) > value)
+                lower = std::nextafter(lower, real(0));
+            while (std::isfinite(upper) && Rational(upper) * Rational(upper) < value)
+                upper = std::nextafter(upper, std::numeric_limits<real>::infinity());
+            return {lower, upper};
+        }
+        std::vector<ExactPoint> Nodes(const P1GeometryView &cell)
+        {
+            std::vector<ExactPoint> nodes;
+            const auto coordinates = cell.Coordinates();
+            nodes.reserve(size_t(coordinates.cols()));
+            for (index node = 0; node < coordinates.cols(); ++node)
+                nodes.push_back(Exact(coordinates.col(node)));
+            return nodes;
+        }
+        void AppendUnique(Polygon &polygon, const ExactPoint &point)
+        {
+            if (polygon.empty() || polygon.back() != point)
+                polygon.push_back(point);
+        }
+        Polygon ClipPolygon(const Polygon &input, const Plane &plane, Polygon *crossings = nullptr)
+        {
+            Polygon output;
+            if (input.empty())
+                return output;
+            output.reserve(input.size() + 1);
+            auto previous = input.back();
+            auto previousValue = Evaluate(plane, previous);
+            for (const auto &point : input)
+            {
+                const auto value = Evaluate(plane, point);
+                if ((value >= 0) != (previousValue >= 0))
+                {
+                    const Rational fraction = previousValue / (previousValue - value);
+                    ExactPoint crossing;
+                    for (int axis = 0; axis < 3; ++axis)
+                        crossing[axis] = previous[axis] + fraction * (point[axis] - previous[axis]);
+                    AppendUnique(output, crossing);
+                    if (crossings)
+                        crossings->push_back(crossing);
+                }
+                if (value >= 0)
+                    AppendUnique(output, point);
+                previous = point;
+                previousValue = value;
+            }
+            if (output.size() > 1 && output.front() == output.back())
+                output.pop_back();
+            return output;
+        }
+        Polygon CapHull(Polygon points, const Plane &plane)
+        {
+            unsigned axis = 0;
+            while (axis < 3 && plane.normal[axis] == 0)
+                ++axis;
+            DNDS_check_throw_info(axis < 3, "zero clipping plane normal");
+            const unsigned a = (axis + 1) % 3, b = (axis + 2) % 3;
+            auto less = [=](const ExactPoint &x, const ExactPoint &y)
+            { return x[a] != y[a] ? x[a] < y[a] : x[b] < y[b]; };
+            std::sort(points.begin(), points.end(), less);
+            points.erase(std::unique(points.begin(), points.end()), points.end());
+            if (points.size() < 3)
+                return points;
+            auto turn = [=](const ExactPoint &x, const ExactPoint &y, const ExactPoint &z)
+            { return (y[a] - x[a]) * (z[b] - x[b]) - (y[b] - x[b]) * (z[a] - x[a]); };
+            Polygon hull;
+            hull.reserve(2 * points.size());
+            for (const auto &point : points)
+            {
+                while (hull.size() >= 2 && turn(hull[hull.size() - 2], hull.back(), point) <= 0)
+                    hull.pop_back();
+                hull.push_back(point);
+            }
+            const auto lower = hull.size();
+            for (size_t i = points.size() - 1; i-- > 0;)
+            {
+                while (hull.size() > lower && turn(hull[hull.size() - 2], hull.back(), points[i]) <= 0)
+                    hull.pop_back();
+                hull.push_back(points[i]);
+            }
+            hull.pop_back();
+            // Projected CCW normal has a positive axis component; retained
+            // halfspace has inward normal, so the cap points oppositely.
+            if (plane.normal[axis] > 0)
+                std::reverse(hull.begin(), hull.end());
+            return hull;
+        }
+        Polyhedron Clip(const Polyhedron &input, const Plane &plane, int dimension)
+        {
+            Polyhedron result;
+            Polygon crossings;
+            result.faces.reserve(input.faces.size() + 1);
+            for (const auto &face : input.faces)
+            {
+                auto clipped = ClipPolygon(face, plane, dimension == 3 ? &crossings : nullptr);
+                if (!clipped.empty())
+                    result.faces.push_back(std::move(clipped));
+            }
+            if (dimension == 3 && !crossings.empty())
+                result.faces.push_back(CapHull(std::move(crossings), plane));
+            return result;
+        }
+        ExactPoint AreaVector(const Polygon &polygon)
+        {
+            ExactPoint result{};
+            if (polygon.size() < 3)
+                return result;
+            for (size_t i = 1; i + 1 < polygon.size(); ++i)
+            {
+                const auto cross = Cross(Subtract(polygon[i], polygon[0]), Subtract(polygon[i + 1], polygon[0]));
+                for (int axis = 0; axis < 3; ++axis)
+                    result[axis] += cross[axis] / 2;
+            }
+            return result;
+        }
+        Rational Volume(const Polyhedron &polyhedron)
+        {
+            Rational volume = 0;
+            for (const auto &face : polyhedron.faces)
+                for (size_t i = 1; i + 1 < face.size(); ++i)
+                    volume += Dot(face[0], Cross(face[i], face[i + 1])) / 6;
+            return volume < 0 ? -volume : volume;
+        }
+        bool PositiveMeasure(const Polyhedron &polyhedron, int dimension)
+        {
+            if (dimension == 3)
+                return Volume(polyhedron) > 0;
+            return !polyhedron.faces.empty() && AreaVector(polyhedron.faces.front())[2] != 0;
+        }
+        std::vector<Plane> BoxPlanes(const QueryBox &box, int dimension = 3)
+        {
+            std::vector<Plane> planes;
+            for (int axis = 0; axis < dimension; ++axis)
+            {
+                ExactPoint normal{};
+                normal[axis] = 1;
+                planes.push_back({normal, -Rational(box.lower[axis])});
+                normal[axis] = -1;
+                planes.push_back({normal, Rational(box.upper[axis])});
+            }
+            return planes;
+        }
+        Polyhedron Tetrahedron(const std::vector<ExactPoint> &nodes)
+        {
+            Polyhedron result;
+            for (unsigned opposite = 0; opposite < 4; ++opposite)
+            {
+                Polygon face;
+                for (unsigned vertex = 0; vertex < 4; ++vertex)
+                    if (vertex != opposite)
+                        face.push_back(nodes[vertex]);
+                if (Dot(Cross(Subtract(face[1], face[0]), Subtract(face[2], face[0])), Subtract(nodes[opposite], face[0])) > 0)
+                    std::swap(face[1], face[2]);
+                result.faces.push_back(std::move(face));
+            }
+            return result;
+        }
+        std::vector<Plane> SimplexPlanes(const P1GeometryView &cell, int dimension)
+        {
+            const auto nodes = Nodes(cell);
+            std::vector<Plane> planes;
+            if (dimension == 2)
+            {
+                const auto orientation = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]))[2];
+                for (unsigned edge = 0; edge < 3; ++edge)
+                {
+                    const auto delta = Subtract(nodes[(edge + 1) % 3], nodes[edge]);
+                    Plane plane{{-delta[1], delta[0], 0}, delta[1] * nodes[edge][0] - delta[0] * nodes[edge][1]};
+                    planes.push_back(orientation > 0 ? plane : Negate(plane));
+                }
+            }
+            else
+                for (const auto &face : Tetrahedron(nodes).faces)
+                {
+                    const auto normal = Cross(Subtract(face[2], face[0]), Subtract(face[1], face[0]));
+                    planes.push_back({normal, -Dot(normal, face[0])});
+                }
+            return planes;
+        }
+        Polyhedron BoxPolyhedron(const QueryBox &box, int dimension)
+        {
+            std::array<ExactPoint, 8> corners;
+            for (unsigned code = 0; code < 8; ++code)
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    corners[code][axis] = (code & (1u << axis)) ? box.upper[axis] : box.lower[axis];
+            if (dimension == 2)
+                return {{{corners[0], corners[1], corners[3], corners[2]}}};
+            Polyhedron result;
+            const std::array<std::array<unsigned, 4>, 6> faces{{{0, 4, 6, 2}, {1, 3, 7, 5}, {0, 1, 5, 4}, {2, 6, 7, 3}, {0, 2, 3, 1}, {4, 5, 7, 6}}};
+            for (const auto &face : faces)
+                result.faces.push_back({corners[face[0]], corners[face[1]], corners[face[2]], corners[face[3]]});
+            return result;
+        }
+    }
+
+    void QueryBox::Validate() const
+    {
+        DNDS_check_throw_info(lower.allFinite() && upper.allFinite() && (lower.array() <= upper.array()).all(), "invalid geometry query box");
+    }
+    QueryBox QueryBox::Expanded(real radius) const
+    {
+        Validate();
+        DNDS_check_throw_info(radius >= 0 && std::isfinite(radius), "invalid geometric sweep/padding radius");
+        QueryBox result;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            result.lower[axis] = Enclose(Rational(lower[axis]) - Rational(radius)).lower;
+            result.upper[axis] = Enclose(Rational(upper[axis]) + Rational(radius)).upper;
+        }
+        result.Validate();
+        return result;
+    }
+    GeometryCapabilities Capabilities(Elem::ElemType type)
+    {
+        DNDS_check_throw_info(type > Elem::UnknownElem && type < Elem::ElemType_NUM, "unknown Elements type in geometry query");
+        return Elem::DispatchElementType(type, [](auto traits)
+                                         { return GeometryQueryTraits<decltype(traits)::elemType>::Capabilities(); });
+    }
+    P1GeometryView::P1GeometryView(Elem::ElemType type, const real *coordinates, index nodes)
+        : _type(type), _coordinates(coordinates), _nodes(nodes)
+    {
+        const auto capabilities = GetCapabilities();
+        DNDS_check_throw_info(capabilities.firstOrder && coordinates && nodes == capabilities.nodes,
+                              "geometry queries require supported first-order nodal coordinates; P2 is refused");
+        DNDS_check_throw_info(Coordinates().allFinite(), "nonfinite P1 geometry coordinates");
+    }
+    QueryBox P1GeometryView::Bounds() const
+    {
+        QueryBox result;
+        result.lower = Coordinates().rowwise().minCoeff();
+        result.upper = Coordinates().rowwise().maxCoeff();
+        return result;
+    }
+    tPoint P1GeometryView::ReferenceMap(const tPoint &reference) const
+    {
+        DNDS_check_throw_info(reference.allFinite(), "nonfinite geometry reference coordinate");
+        Elem::tD01Nj shape;
+        Elem::Element{_type}.GetD01Nj(reference, shape);
+        return Elem::PPhysicsCoordD01Nj(Coordinates(), shape);
+    }
+    tGPoint P1GeometryView::Jacobian(const tPoint &reference) const
+    {
+        DNDS_check_throw_info(reference.allFinite(), "nonfinite geometry reference coordinate");
+        Elem::tD01Nj shape;
+        Elem::Element{_type}.GetD01Nj(reference, shape);
+        return Elem::ShapeJacobianCoordD01Nj(Coordinates(), shape);
+    }
+    QueryStatus P1GeometryView::ValidateGeometry() const
+    {
+        if (!GetCapabilities().pointCell)
+            return QueryStatus::Unsupported;
+        const auto nodes = Nodes(*this);
+        if (_type == Elem::Line2)
+            return nodes[0] == nodes[1] ? QueryStatus::Degenerate : QueryStatus::Inside;
+        if (_type == Elem::Tri3)
+        {
+            const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]));
+            return Dot(normal, normal) == 0 ? QueryStatus::Degenerate : QueryStatus::Inside;
+        }
+        const auto determinant = Determinant(nodes[0], nodes[1], nodes[2], nodes[3]);
+        return determinant > 0 ? QueryStatus::Inside : determinant < 0 ? QueryStatus::Inverted
+                                                                       : QueryStatus::Degenerate;
+    }
+    PointCellResult P1GeometryView::PointCell(const tPoint &point) const
+    {
+        DNDS_check_throw_info(point.allFinite(), "nonfinite point-cell query");
+        PointCellResult result;
+        result.status = ValidateGeometry();
+        if (result.status != QueryStatus::Inside)
+            return result;
+        const auto nodes = Nodes(*this);
+        const auto query = Exact(point);
+        std::array<Rational, 4> weights{};
+        if (_type == Elem::Line2)
+        {
+            const auto direction = Subtract(nodes[1], nodes[0]), delta = Subtract(query, nodes[0]);
+            const auto perpendicular = Cross(direction, delta);
+            if (Dot(perpendicular, perpendicular) != 0)
+            {
+                result.status = QueryStatus::Outside;
+                return result;
+            }
+            weights[1] = Dot(direction, delta) / Dot(direction, direction);
+            weights[0] = 1 - weights[1];
+            result.reference[0] = (2 * weights[1] - 1).convert_to<real>();
+        }
+        else if (_type == Elem::Tri3)
+        {
+            const auto a = Subtract(nodes[1], nodes[0]), b = Subtract(nodes[2], nodes[0]), delta = Subtract(query, nodes[0]);
+            const auto normal = Cross(a, b);
+            if (Dot(normal, delta) != 0)
+            {
+                result.status = QueryStatus::Outside;
+                return result;
+            }
+            const auto scale = Dot(normal, normal);
+            weights[1] = Dot(Cross(delta, b), normal) / scale;
+            weights[2] = Dot(Cross(a, delta), normal) / scale;
+            weights[0] = 1 - weights[1] - weights[2];
+            result.reference[0] = weights[1].convert_to<real>();
+            result.reference[1] = weights[2].convert_to<real>();
+        }
+        else
+        {
+            const auto determinant = Determinant(nodes[0], nodes[1], nodes[2], nodes[3]);
+            weights[0] = Determinant(query, nodes[1], nodes[2], nodes[3]) / determinant;
+            weights[1] = Determinant(nodes[0], query, nodes[2], nodes[3]) / determinant;
+            weights[2] = Determinant(nodes[0], nodes[1], query, nodes[3]) / determinant;
+            weights[3] = Determinant(nodes[0], nodes[1], nodes[2], query) / determinant;
+            for (int axis = 0; axis < 3; ++axis)
+                result.reference[axis] = weights[size_t(axis + 1)].convert_to<real>();
+        }
+        result.count = int(_nodes);
+        for (int node = 0; node < result.count; ++node)
+        {
+            result.weights[size_t(node)] = Enclose(weights[size_t(node)]);
+            if (weights[size_t(node)] < 0)
+                result.status = QueryStatus::Outside;
+            else if (weights[size_t(node)] == 0 && result.status == QueryStatus::Inside)
+                result.status = QueryStatus::Boundary;
+        }
+        return result;
+    }
+    ClipResult P1GeometryView::ClipCellBox(const QueryBox &box) const
+    {
+        box.Validate();
+        const auto status = ValidateGeometry();
+        ClipResult result{status, {}, GetCapabilities().dimension};
+        if (status != QueryStatus::Inside)
+            return result;
+        const auto nodes = Nodes(*this);
+        bool contact = false;
+        if (_type == Elem::Line2)
+        {
+            Rational lower = 0, upper = 1;
+            const auto delta = Subtract(nodes[1], nodes[0]);
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                if (delta[axis] == 0)
+                {
+                    if (nodes[0][axis] < Rational(box.lower[axis]) || nodes[0][axis] > Rational(box.upper[axis]))
+                    {
+                        result.status = QueryStatus::Outside;
+                        return result;
+                    }
+                    continue;
+                }
+                Rational a = (Rational(box.lower[axis]) - nodes[0][axis]) / delta[axis];
+                Rational b = (Rational(box.upper[axis]) - nodes[0][axis]) / delta[axis];
+                if (a > b)
+                    std::swap(a, b);
+                lower = std::max(lower, a);
+                upper = std::min(upper, b);
+            }
+            contact = lower <= upper;
+            if (contact)
+                result.measure = SquareRoot((upper - lower) * (upper - lower) * Dot(delta, delta));
+        }
+        else
+        {
+            Polyhedron clipped = _type == Elem::Tri3 ? Polyhedron{{nodes}} : Tetrahedron(nodes);
+            for (const auto &plane : BoxPlanes(box))
+                clipped = Clip(clipped, plane, result.dimension);
+            contact = !clipped.faces.empty();
+            if (contact)
+            {
+                if (_type == Elem::Tet4)
+                    result.measure = Enclose(Volume(clipped));
+                else
+                {
+                    const auto area = AreaVector(clipped.faces.front());
+                    result.measure = SquareRoot(Dot(area, area));
+                }
+            }
+        }
+        result.status = contact ? QueryStatus::Intersects : QueryStatus::Outside;
+        if (contact)
+        {
+            bool covered = true;
+            for (unsigned code = 0; code < 8 && covered; ++code)
+            {
+                tPoint corner;
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    corner[axis] = code & (1u << axis) ? box.upper[axis] : box.lower[axis];
+                covered = PointCell(corner).Contained();
+            }
+            if (covered)
+                result.status = QueryStatus::Covered;
+        }
+        return result;
+    }
+
+    UnionCoverResult CertifySimplexUnionBox(const std::vector<P1GeometryView> &cells,
+                                            const QueryBox &box, int dimension, size_t maxPieces)
+    {
+        box.Validate();
+        DNDS_check_throw_info((dimension == 2 || dimension == 3) && maxPieces > 0, "invalid union coverage dimension/resource bound");
+        for (int axis = 0; axis < dimension; ++axis)
+            DNDS_check_throw_info(box.upper[axis] > box.lower[axis], "union cover needs a positive-measure box");
+        if (dimension == 2)
+            DNDS_check_throw_info(box.lower[2] == 0 && box.upper[2] == 0, "2D union cover uses the XY plane");
+        UnionCoverResult result{QueryStatus::Outside, 0, 1};
+        std::vector<Polyhedron> remaining{BoxPolyhedron(box, dimension)};
+        for (const auto &cell : cells)
+        {
+            ++result.processedCells;
+            if (cell.Type() != (dimension == 2 ? Elem::Tri3 : Elem::Tet4))
+            {
+                result.status = QueryStatus::Unsupported;
+                return result;
+            }
+            if (dimension == 2 && !cell.Coordinates().row(2).isZero(0))
+            {
+                result.status = QueryStatus::Unsupported;
+                return result;
+            }
+            const auto status = cell.ValidateGeometry();
+            if (status != QueryStatus::Inside)
+            {
+                result.status = status;
+                return result;
+            }
+            std::vector<Polyhedron> outside;
+            const auto planes = SimplexPlanes(cell, dimension);
+            for (const auto &piece : remaining)
+            {
+                auto inside = piece;
+                for (const auto &plane : planes)
+                {
+                    auto rejected = Clip(inside, Negate(plane), dimension);
+                    if (PositiveMeasure(rejected, dimension))
+                    {
+                        if (outside.size() == maxPieces)
+                        {
+                            result.status = QueryStatus::Uncertain;
+                            return result;
+                        }
+                        outside.push_back(std::move(rejected));
+                    }
+                    inside = Clip(inside, plane, dimension);
+                    if (!PositiveMeasure(inside, dimension))
+                        break;
+                }
+            }
+            result.peakPieces = std::max(result.peakPieces, outside.size());
+            remaining = std::move(outside);
+            if (remaining.empty())
+            {
+                result.status = QueryStatus::Covered;
+                return result;
+            }
+        }
+        return result;
+    }
+
+    ScalarInterval InterpolateScalar(const PointCellResult &location, const real *values,
+                                     const real *nodeErrors, int count, real cellInterpolationError)
+    {
+        DNDS_check_throw_info(location.Contained() && count == location.count && count > 0 && count <= 8 && values && nodeErrors &&
+                                  cellInterpolationError >= 0 && std::isfinite(cellInterpolationError),
+                              "invalid certified interpolation input");
+        Rational lower = -Rational(cellInterpolationError), upper = Rational(cellInterpolationError);
+        for (int node = 0; node < count; ++node)
+        {
+            const auto weights = location.weights[size_t(node)];
+            DNDS_check_throw_info(std::isfinite(values[node]) && std::isfinite(nodeErrors[node]) && nodeErrors[node] >= 0 &&
+                                      std::isfinite(weights.lower) && std::isfinite(weights.upper) && weights.lower <= weights.upper,
+                                  "invalid nodal value/error enclosure");
+            const Rational a = Rational(values[node]) - Rational(nodeErrors[node]), b = Rational(values[node]) + Rational(nodeErrors[node]);
+            const std::array<Rational, 4> products{Rational(weights.lower) * a, Rational(weights.lower) * b,
+                                                   Rational(weights.upper) * a, Rational(weights.upper) * b};
+            lower += *std::min_element(products.begin(), products.end());
+            upper += *std::max_element(products.begin(), products.end());
+        }
+        return {Enclose(lower).lower, Enclose(upper).upper};
+    }
+}

@@ -577,6 +577,8 @@ endforeach()
 # Geom tests
 # ===================================================================
 geom_add_unit_test(elements "Geom/test_Elements.cpp" "geom;dnds")
+geom_add_unit_test(p1_geometry_queries "Geom/test_P1GeometryQueries.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_p1_geometry_queries)
 geom_add_unit_test(dyadic_tree "Geom/test_DyadicTree.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_dyadic_tree)
 geom_add_mpi_test(distributed_dyadic_tree "Geom/test_DistributedDyadicTree.cpp" "geom;dnds")

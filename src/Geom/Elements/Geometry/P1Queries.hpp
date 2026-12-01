@@ -1,0 +1,121 @@
+#pragma once
+
+#include "Geom/Elements/Elements.hpp"
+#include <array>
+#include <vector>
+
+namespace DNDS::Geom::ElementsGeometry
+{
+    struct ScalarInterval
+    {
+        real lower = 0, upper = 0;
+        bool Contains(real value) const { return lower <= value && value <= upper; }
+    };
+
+    struct QueryBox
+    {
+        tPoint lower = tPoint::Zero(), upper = tPoint::Zero();
+        void Validate() const;
+        QueryBox Expanded(real radius) const;
+    };
+
+    enum class QueryStatus
+    {
+        Inside,
+        Boundary,
+        Outside,
+        Intersects,
+        Covered,
+        Uncertain,
+        Unsupported,
+        Degenerate,
+        Inverted
+    };
+
+    struct GeometryCapabilities
+    {
+        bool firstOrder = false;
+        bool bounds = false, pointCell = false, cellBox = false, clipCellBox = false;
+        int dimension = 0, nodes = 0;
+    };
+
+    /// Capabilities extend the existing Elements registry. Mapped P1 shapes
+    /// retain bounds/reference evaluation, but volume certification is refused
+    /// until their geometric adapter supplies an inclusion contract.
+    template <Elem::ElemType type>
+    struct GeometryQueryTraits
+    {
+        using Element = Elem::ElementTraits<type>;
+        static constexpr bool firstOrder = Element::order == 1;
+        static constexpr bool simplex = type == Elem::Line2 || type == Elem::Tri3 || type == Elem::Tet4;
+        static constexpr GeometryCapabilities Capabilities()
+        {
+            return {firstOrder, firstOrder, simplex, simplex, simplex, Element::dim, Element::numNodes};
+        }
+    };
+
+    GeometryCapabilities Capabilities(Elem::ElemType type);
+
+    struct PointCellResult
+    {
+        QueryStatus status = QueryStatus::Uncertain;
+        tPoint reference = tPoint::Zero();
+        std::array<ScalarInterval, 8> weights{};
+        int count = 0;
+        bool Contained() const { return status == QueryStatus::Inside || status == QueryStatus::Boundary; }
+    };
+
+    struct ClipResult
+    {
+        QueryStatus status = QueryStatus::Uncertain;
+        ScalarInterval measure{};
+        int dimension = 0;
+        bool HasContact() const { return status == QueryStatus::Intersects || status == QueryStatus::Covered; }
+    };
+
+    /// Borrowed column-major [3,node] CPU coordinates. Real predicates refer to
+    /// these exact binary input coordinates. Caller retains their read scope.
+    /// P2 and unknown types are rejected at construction, never demoted to P1.
+    class P1GeometryView
+    {
+        Elem::ElemType _type;
+        const real *_coordinates;
+        index _nodes;
+
+    public:
+        P1GeometryView(Elem::ElemType type, const real *coordinates, index nodes);
+        Elem::ElemType Type() const { return _type; }
+        Eigen::Map<const tSmallCoords> Coordinates() const { return {_coordinates, 3, _nodes}; }
+        GeometryCapabilities GetCapabilities() const { return Capabilities(_type); }
+        QueryBox Bounds() const;
+        /// Conservative sweep for any admitted displacement of every material
+        /// point by at most radius. Does not infer a bound from endpoint poses.
+        QueryBox SweptBounds(real radius) const { return Bounds().Expanded(radius); }
+        tPoint ReferenceMap(const tPoint &reference) const;
+        tGPoint Jacobian(const tPoint &reference) const;
+        QueryStatus ValidateGeometry() const;
+        PointCellResult PointCell(const tPoint &point) const;
+        ClipResult ClipCellBox(const QueryBox &box) const;
+        QueryStatus CellBox(const QueryBox &box) const { return ClipCellBox(box).status; }
+    };
+
+    struct UnionCoverResult
+    {
+        QueryStatus status = QueryStatus::Uncertain;
+        size_t processedCells = 0, peakPieces = 0;
+    };
+
+    /// Exact local union certificate by convex subtraction, permitting duplicate
+    /// or overlapping supplied support. Does not infer coverage from a rounded
+    /// sum of clipped measures. 2D requires Tri3 and an XY box; 3D requires Tet4.
+    /// A resource cap returns Uncertain; it never truncates into a hole vote.
+    UnionCoverResult CertifySimplexUnionBox(const std::vector<P1GeometryView> &cells,
+                                            const QueryBox &box, int dimension, size_t maxPieces = 4096);
+
+    /// Enclose FE interpolation plus supplied source and representation error.
+    /// cellInterpolationError bounds the difference between the FE field and
+    /// the intended continuous field; it cannot be inferred from real arithmetic.
+    ScalarInterval InterpolateScalar(const PointCellResult &location,
+                                     const real *values, const real *nodeErrors,
+                                     int count, real cellInterpolationError);
+}

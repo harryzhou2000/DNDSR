@@ -1,0 +1,194 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+#include "Geom/Elements/Geometry/P1Queries.hpp"
+#include <numeric>
+
+namespace G = DNDS::Geom;
+namespace E = DNDS::Geom::Elem;
+namespace Q = DNDS::Geom::ElementsGeometry;
+
+static G::tSmallCoords Coordinates(std::initializer_list<G::tPoint> points)
+{
+    G::tSmallCoords result(3, points.size());
+    DNDS::index column = 0;
+    for (const auto &point : points)
+        result.col(column++) = point;
+    return result;
+}
+
+TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order geometry")
+{
+    for (auto type : {E::Line2, E::Tri3, E::Quad4, E::Tet4, E::Hex8, E::Prism6, E::Pyramid5})
+    {
+        const auto coordinates = E::GetStandardCoord(type);
+        const Q::P1GeometryView shape(type, coordinates.data(), coordinates.cols());
+        CHECK(shape.GetCapabilities().firstOrder);
+        CHECK(shape.GetCapabilities().nodes == E::Element{type}.GetNumNodes());
+        const auto bounds = shape.Bounds();
+        for (DNDS::index node = 0; node < coordinates.cols(); ++node)
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                CHECK(bounds.lower[axis] <= coordinates(axis, node));
+                CHECK(bounds.upper[axis] >= coordinates(axis, node));
+            }
+        CHECK(shape.ReferenceMap({.1, .1, .1}).allFinite());
+        CHECK(shape.Jacobian({.1, .1, .1}).allFinite());
+        if (type == E::Quad4 || type == E::Hex8 || type == E::Prism6 || type == E::Pyramid5)
+        {
+            CHECK(shape.ValidateGeometry() == Q::QueryStatus::Unsupported);
+            CHECK(shape.PointCell({0, 0, 0}).status == Q::QueryStatus::Unsupported);
+            CHECK(shape.CellBox(bounds) == Q::QueryStatus::Unsupported);
+        }
+    }
+    for (auto type : {E::Line3, E::Tri6, E::Quad9, E::Tet10, E::Hex27, E::Prism18, E::Pyramid14})
+    {
+        const auto coordinates = E::GetStandardCoord(type);
+        CHECK_FALSE(Q::Capabilities(type).firstOrder);
+        CHECK_THROWS(Q::P1GeometryView(type, coordinates.data(), coordinates.cols()));
+    }
+    CHECK_THROWS(Q::Capabilities(E::UnknownElem));
+    CHECK_THROWS(Q::Capabilities(E::ElemType(100)));
+}
+
+TEST_CASE("Simplex point classification and interpolation keep exact signs and explicit field error")
+{
+    const auto coordinates = Coordinates({{0, 0, 0}, {2, 0, 0}, {0, 2, 0}});
+    const Q::P1GeometryView triangle(E::Tri3, coordinates.data(), 3);
+    const auto location = triangle.PointCell({.5, .5, 0});
+    CHECK(location.status == Q::QueryStatus::Inside);
+    CHECK(location.weights[0].lower == .5);
+    CHECK(location.weights[1].lower == .25);
+    CHECK(location.weights[2].lower == .25);
+    CHECK((triangle.ReferenceMap(location.reference) - G::tPoint(.5, .5, 0)).norm() < 1e-15);
+    CHECK(triangle.PointCell({1, 1, 0}).status == Q::QueryStatus::Boundary);
+    CHECK(triangle.PointCell({std::nextafter(1., 2.), 1, 0}).status == Q::QueryStatus::Outside);
+    CHECK(triangle.PointCell({std::nextafter(1., 0.), 1, 0}).status == Q::QueryStatus::Inside);
+    CHECK(triangle.PointCell({.5, .5, std::numeric_limits<double>::denorm_min()}).status == Q::QueryStatus::Outside);
+    const double values[]{2, 8, -6}, noError[]{0, 0, 0}, errors[]{.1, .1, .1};
+    const auto interpolated = Q::InterpolateScalar(location, values, noError, 3, 0);
+    CHECK(interpolated.lower == 1.5);
+    CHECK(interpolated.upper == 1.5);
+    const auto uncertain = Q::InterpolateScalar(location, values, errors, 3, .05);
+    CHECK(uncertain.Contains(1.35));
+    CHECK(uncertain.Contains(1.65));
+    CHECK(uncertain.upper - uncertain.lower > .29);
+    CHECK_THROWS(Q::InterpolateScalar(location, values, errors, 2, .05));
+    CHECK_THROWS(Q::InterpolateScalar(triangle.PointCell({3, 3, 0}), values, errors, 3, 0));
+    const double badErrors[]{0, -1, 0};
+    CHECK_THROWS(Q::InterpolateScalar(location, values, badErrors, 3, 0));
+
+    const auto tiny = Coordinates({{0, 0, 0}, {1, 0, 0}, {0, std::numeric_limits<double>::denorm_min(), 0}});
+    const Q::P1GeometryView thin(E::Tri3, tiny.data(), 3);
+    CHECK(thin.ValidateGeometry() == Q::QueryStatus::Inside);
+    CHECK(thin.PointCell({.5, 0, 0}).status == Q::QueryStatus::Boundary);
+    const auto zero = Coordinates({{0, 0, 0}, {1, 1, 1}, {2, 2, 2}});
+    CHECK(Q::P1GeometryView(E::Tri3, zero.data(), 3).ValidateGeometry() == Q::QueryStatus::Degenerate);
+}
+
+TEST_CASE("Closed simplex-box clipping distinguishes zero-measure contact from absence")
+{
+    const auto triangleCoordinates = Coordinates({{0, 0, 0}, {2, 0, 0}, {0, 2, 0}});
+    const Q::P1GeometryView triangle(E::Tri3, triangleCoordinates.data(), 3);
+    const auto covered = triangle.ClipCellBox({{0, 0, 0}, {1, 1, 0}});
+    CHECK(covered.status == Q::QueryStatus::Covered);
+    CHECK(covered.measure.lower == 1);
+    CHECK(covered.measure.upper == 1);
+    const auto clipped = triangle.ClipCellBox({{.5, .5, 0}, {1.5, 1.5, 0}});
+    CHECK(clipped.status == Q::QueryStatus::Intersects);
+    CHECK(clipped.measure.lower == .5);
+    CHECK(clipped.measure.upper == .5);
+    const auto tangent = triangle.ClipCellBox({{1, 1, 0}, {2, 2, 0}});
+    CHECK(tangent.HasContact());
+    CHECK(tangent.measure.upper == 0);
+    CHECK(triangle.CellBox({{1, 1, .01}, {2, 2, 1}}) == Q::QueryStatus::Outside);
+
+    const auto tetraCoordinates = Coordinates({{0, 0, 0}, {2, 0, 0}, {0, 2, 0}, {0, 0, 2}});
+    const Q::P1GeometryView tetra(E::Tet4, tetraCoordinates.data(), 4);
+    CHECK(tetra.PointCell({.25, .25, .25}).status == Q::QueryStatus::Inside);
+    CHECK(tetra.PointCell({1, 1, 0}).status == Q::QueryStatus::Boundary);
+    CHECK(tetra.PointCell({1, 1, std::numeric_limits<double>::denorm_min()}).status == Q::QueryStatus::Outside);
+    const auto cubeClip = tetra.ClipCellBox({{0, 0, 0}, {1, 1, 1}});
+    CHECK(cubeClip.status == Q::QueryStatus::Intersects);
+    CHECK(cubeClip.measure.Contains(5. / 6));
+    CHECK(cubeClip.measure.upper - cubeClip.measure.lower < 3e-16);
+    const auto cubeCovered = tetra.ClipCellBox({{0, 0, 0}, {.5, .5, .5}});
+    CHECK(cubeCovered.status == Q::QueryStatus::Covered);
+    CHECK(cubeCovered.measure.lower == .125);
+    CHECK(tetra.CellBox({{1, 1, 1}, {2, 2, 2}}) == Q::QueryStatus::Outside);
+    const auto tetraTangent = tetra.ClipCellBox({{2, 0, 0}, {3, 1, 1}});
+    CHECK(tetraTangent.HasContact());
+    CHECK(tetraTangent.measure.upper == 0);
+    auto inverted = tetraCoordinates;
+    inverted.col(1).swap(inverted.col(2));
+    CHECK(Q::P1GeometryView(E::Tet4, inverted.data(), 4).ValidateGeometry() == Q::QueryStatus::Inverted);
+    auto flat = tetraCoordinates;
+    flat.col(3) = flat.col(0);
+    CHECK(Q::P1GeometryView(E::Tet4, flat.data(), 4).ValidateGeometry() == Q::QueryStatus::Degenerate);
+}
+
+TEST_CASE("P1 segment and embedded triangle predicates use represented geometry")
+{
+    const auto coordinates = Coordinates({{0, 0, 1}, {1, 1, 1}});
+    const Q::P1GeometryView line(E::Line2, coordinates.data(), 2);
+    CHECK(line.PointCell({.5, .5, 1}).status == Q::QueryStatus::Inside);
+    CHECK(line.PointCell({1, 1, 1}).status == Q::QueryStatus::Boundary);
+    CHECK(line.PointCell({.5, .5, std::nextafter(1., 2.)}).status == Q::QueryStatus::Outside);
+    const auto clipped = line.ClipCellBox({{.25, 0, 1}, {.75, 1, 1}});
+    CHECK(clipped.measure.Contains(std::sqrt(.5)));
+    CHECK(clipped.status == Q::QueryStatus::Intersects);
+    const auto triangleCoordinates = Coordinates({{0, 0, 1}, {1, 0, 1}, {0, 1, 1}});
+    const Q::P1GeometryView triangle(E::Tri3, triangleCoordinates.data(), 3);
+    CHECK(triangle.PointCell({.25, .25, 1}).Contained());
+    CHECK_FALSE(triangle.PointCell({.25, .25, std::nextafter(1., 0.)}).Contained());
+    CHECK(triangle.ClipCellBox({{0, 0, 1}, {1, 1, 1}}).measure.lower == .5);
+    const auto swept = triangle.SweptBounds(.125);
+    CHECK(swept.lower == G::tPoint(-.125, -.125, .875));
+    CHECK(swept.upper == G::tPoint(1.125, 1.125, 1.125));
+    CHECK_THROWS(triangle.SweptBounds(-1));
+    const auto tinyPad = triangle.SweptBounds(std::numeric_limits<double>::denorm_min());
+    CHECK(tinyPad.upper[0] > 1.);
+    CHECK(tinyPad.lower[2] < 1.);
+}
+
+TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction")
+{
+    const auto a = Coordinates({{0, 0, 0}, {1, 0, 0}, {1, 1, 0}});
+    const auto b = Coordinates({{0, 0, 0}, {1, 1, 0}, {0, 1, 0}});
+    const Q::P1GeometryView first(E::Tri3, a.data(), 3), second(E::Tri3, b.data(), 3);
+    const Q::QueryBox square{{0, 0, 0}, {1, 1, 0}};
+    CHECK(Q::CertifySimplexUnionBox({first, second}, square, 2).status == Q::QueryStatus::Covered);
+    CHECK(Q::CertifySimplexUnionBox({first, first, second}, square, 2).status == Q::QueryStatus::Covered);
+    // Its summed clipped area equals the box area, but half the box is absent.
+    CHECK(Q::CertifySimplexUnionBox({first, first}, square, 2).status == Q::QueryStatus::Outside);
+    auto gap = b;
+    gap(0, 1) = std::nextafter(1., 0.);
+    CHECK(Q::CertifySimplexUnionBox({first, {E::Tri3, gap.data(), 3}}, square, 2).status == Q::QueryStatus::Outside);
+    const auto tiny = Coordinates({{.25, .25, 0}, {.75, .25, 0}, {.5, .75, 0}});
+    CHECK(Q::CertifySimplexUnionBox({{E::Tri3, tiny.data(), 3}}, square, 2, 1).status == Q::QueryStatus::Uncertain);
+    CHECK_THROWS(Q::CertifySimplexUnionBox({first}, {{0, 0, 0}, {0, 1, 0}}, 2));
+
+    std::vector<G::tSmallCoords> tetrahedra;
+    std::array<unsigned, 3> order{0, 1, 2};
+    do
+    {
+        G::tSmallCoords coordinates = G::tSmallCoords::Zero(3, 4);
+        for (unsigned step = 0; step < 3; ++step)
+        {
+            coordinates.col(step + 1) = coordinates.col(step);
+            coordinates(order[step], step + 1) = 1;
+        }
+        const double determinant = coordinates.col(1).dot(coordinates.col(2).cross(coordinates.col(3)));
+        if (determinant < 0)
+            coordinates.col(1).swap(coordinates.col(2));
+        tetrahedra.push_back(std::move(coordinates));
+    } while (std::next_permutation(order.begin(), order.end()));
+    std::vector<Q::P1GeometryView> views;
+    for (const auto &coordinates : tetrahedra)
+        views.emplace_back(E::Tet4, coordinates.data(), 4);
+    const Q::QueryBox cube{{0, 0, 0}, {1, 1, 1}};
+    CHECK(Q::CertifySimplexUnionBox(views, cube, 3).status == Q::QueryStatus::Covered);
+    CHECK(Q::CertifySimplexUnionBox(views, {{.25, .25, .25}, {.75, .75, .75}}, 3).status == Q::QueryStatus::Covered);
+    views.pop_back();
+    CHECK(Q::CertifySimplexUnionBox(views, cube, 3).status == Q::QueryStatus::Outside);
+    CHECK(Q::CertifySimplexUnionBox({first}, cube, 3).status == Q::QueryStatus::Unsupported);
+}

@@ -1,0 +1,74 @@
+# CPU P1 element predicates and cover certificates
+
+`Geom/Elements/Geometry/P1Queries.hpp` extends the existing Elements registry
+through `GeometryQueryTraits<T>`. `P1GeometryView` borrows column-major `[3,node]`
+coordinates; retain their owning mesh/read scope through use. It rejects every
+P2 type, unknown types, incorrect arity and nonfinite coordinates. It never
+converts a higher-order element into a first-order one.
+
+All P1 registry types expose nodal convex bounds, shape-function reference
+evaluation and Jacobian evaluation. Certified point/cell, cell/box and clipping
+operations currently support `Line2`, `Tri3` and `Tet4`. General mapped `Quad4`,
+`Hex8`, `Prism6` and `Pyramid5` report `Unsupported` for these predicates; no
+corner/center sampling is mistaken for a whole-cell geometry certificate.
+Tetrahedra require positive orientation. Surface triangles support either
+orientation in 3D, and degeneracy is tested exactly. Mesh aspect-ratio admission
+is separate from nondegeneracy.
+
+## Represented geometry and errors
+
+Predicates and intersection constructions use Boost exact rational arithmetic
+on the supplied binary floating-point coordinates. This establishes the result
+for that represented geometry; it does not certify a different curved wall or
+an ideal motion trajectory. Public measure and interpolation enclosures round
+outward and compare their endpoints against the rational result. The predicate
+translation unit explicitly disables fast-math reassociation/finite assumptions.
+
+`PointCell` distinguishes inside, boundary, outside, unsupported, degenerate
+and inverted geometry. It returns approximate reference coordinates plus
+outward enclosures for barycentric weights. For an embedded segment or
+triangle, being slightly off its represented line/plane is outside, not an
+implicit projection tolerance.
+
+`ClipCellBox` preserves closed contacts, including point/edge intersections
+with zero measure. `Covered` means every corner of the query box lies inside
+the accepted convex simplex. A rounded zero clipped measure does not mean
+there was no geometric contact. `SweptBounds(radius)` pads nodal bounds outward
+for a supplied bound on **every** material point's displacement throughout the
+interval. Endpoint poses alone do not establish that bound.
+
+`InterpolateScalar` combines enclosed shape weights, nodal values/errors and a
+separate supplied bound on the difference between the nodal FE field and the
+intended continuous field. Thus exact coordinates/predicates cannot remove
+FG-to-BG interpolation uncertainty. Infinity tags for solid/exterior regions
+are not valid numeric interpolation inputs; classification and finite values
+must remain separate in TreeOverset.
+
+## Local union coverage
+
+`CertifySimplexUnionBox` subtracts each convex simplex from the remaining query
+box using exact halfspaces. It supports XY-plane Tri3 unions in 2D and Tet4
+unions in 3D. Duplicate or overlapping supplied support is allowed: no
+disjoint-interior assumption is smuggled into a summed-volume check. A
+positive-measure box is required.
+
+The certificate is complete when no positive-measure remainder survives. The
+input is a finite union of closed simplexes; any missing point of a closed
+full-dimensional box would have an open relative neighborhood of positive
+measure. This is why removing zero-measure subtraction fragments is valid for
+this coverage question. It would not justify a lower-dimensional target-box
+certificate, which this operation rejects.
+
+The resource cap bounds retained convex pieces. Reaching it returns
+`Uncertain`, which cannot justify a BG hole. Query support must still be
+complete: the kernel cannot detect omitted remote cells. Computation and
+storage depend on the local supplied support and retained pieces; use the
+overset regularity/incidence contracts to bound those inputs. No distributed
+search, numbering, mesh ownership or MPI is hidden in these scalar kernels.
+
+Maintained tests cover analytic clipping areas/volumes, boundary tangencies,
+subnormal-coordinate signs, inverted/degenerate input, all P2 refusals,
+interpolation error, outward sweep padding, six-tetrahedron cube coverage,
+duplicate support and an overlap-plus-gap case that defeats naive area sums.
+Mapped-cell inclusion adapters, distance-to-boundary certificates and batched
+distributed FG support preparation remain separate implementation work.
