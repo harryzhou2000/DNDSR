@@ -577,6 +577,8 @@ endforeach()
 # Geom tests
 # ===================================================================
 geom_add_unit_test(elements "Geom/test_Elements.cpp" "geom;dnds")
+geom_add_unit_test(dyadic_tree "Geom/test_DyadicTree.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_dyadic_tree)
 geom_add_unit_test(bounding_box_tree "Geom/test_BoundingBoxTree.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_bounding_box_tree)
 geom_add_unit_test(quadrature "Geom/test_Quadrature.cpp" "geom;dnds")
