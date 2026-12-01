@@ -13,10 +13,35 @@ endif()
 
 set(LINKS dnds)
 
+set(DNDS_GEOM_EXACT_BACKEND "AUTO" CACHE STRING "Exact geometry arithmetic: AUTO, GMP or CPP")
+set_property(CACHE DNDS_GEOM_EXACT_BACKEND PROPERTY STRINGS AUTO GMP CPP)
+if(NOT DNDS_GEOM_EXACT_BACKEND MATCHES "^(AUTO|GMP|CPP)$")
+    message(FATAL_ERROR "DNDS_GEOM_EXACT_BACKEND must be AUTO, GMP or CPP")
+endif()
+set(DNDS_GEOM_USE_GMP OFF)
+if(NOT DNDS_GEOM_EXACT_BACKEND STREQUAL "CPP")
+    find_path(DNDS_GEOM_GMP_INCLUDE_DIR gmp.h)
+    find_library(DNDS_GEOM_GMP_LIBRARY NAMES gmp)
+    if(DNDS_GEOM_GMP_INCLUDE_DIR AND DNDS_GEOM_GMP_LIBRARY)
+        set(DNDS_GEOM_USE_GMP ON)
+        set_property(SOURCE Elements/Geometry/P1Queries.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS DNDS_GEOM_EXACT_GMP=1)
+        set_property(SOURCE Elements/Geometry/P1Queries.cpp APPEND PROPERTY
+            INCLUDE_DIRECTORIES "${DNDS_GEOM_GMP_INCLUDE_DIR}")
+        list(APPEND LINKS "${DNDS_GEOM_GMP_LIBRARY}")
+    elseif(DNDS_GEOM_EXACT_BACKEND STREQUAL "GMP")
+        message(FATAL_ERROR "GMP geometry arithmetic requested but gmp.h or libgmp is missing")
+    endif()
+endif()
+message(STATUS "Geom exact arithmetic uses GMP: ${DNDS_GEOM_USE_GMP}")
+
 set(LINKS_SHARED
 dnds_shared
 ${DNDS_EXTERNAL_LIBS}
 )
+if(DNDS_GEOM_USE_GMP)
+    list(APPEND LINKS_SHARED "${DNDS_GEOM_GMP_LIBRARY}")
+endif()
 
 message(STATUS "DNDS_PCH_TARGETS: ${DNDS_PCH_TARGETS}")
 

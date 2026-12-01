@@ -289,6 +289,8 @@ TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction"
     const auto partition = Q::CertifySimplexUnionBox({first, second}, square, 2);
     CHECK(partition.status == Q::QueryStatus::Covered);
     CHECK(partition.partitionCertificate);
+    CHECK(partition.planeSeparatedPairs == 1);
+    CHECK(partition.overlapTests == 0);
     CHECK(Q::CertifySimplexUnionBox({first, first, second}, square, 2).status == Q::QueryStatus::Covered);
     // Its summed clipped area equals the box area, but half the box is absent.
     const auto falseSum = Q::CertifySimplexUnionBox({first, first}, square, 2);
@@ -323,7 +325,9 @@ TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction"
     for (const auto &coordinates : tetrahedra)
         views.emplace_back(E::Tet4, coordinates.data(), 4);
     const Q::QueryBox cube{{0, 0, 0}, {1, 1, 1}};
-    CHECK(Q::CertifySimplexUnionBox(views, cube, 3).status == Q::QueryStatus::Covered);
+    const auto cubePartition = Q::CertifySimplexUnionBox(views, cube, 3);
+    CHECK(cubePartition.status == Q::QueryStatus::Covered);
+    CHECK(cubePartition.planeSeparatedPairs > 0);
     CHECK(Q::CertifySimplexUnionBox(views, {{.25, .25, .25}, {.75, .75, .75}}, 3).status == Q::QueryStatus::Covered);
     views.pop_back();
     CHECK(Q::CertifySimplexUnionBox(views, cube, 3).status == Q::QueryStatus::Outside);

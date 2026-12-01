@@ -8,6 +8,8 @@
 
 namespace DNDS::Geom::ElementsGeometry
 {
+    /// Diagnostic build identity; neither backend changes the exact predicates.
+    const char *ExactArithmeticBackend();
     struct ScalarInterval
     {
         real lower = 0, upper = 0;
@@ -189,6 +191,7 @@ namespace DNDS::Geom::ElementsGeometry
         QueryStatus status = QueryStatus::Uncertain;
         size_t processedCells = 0, peakPieces = 0;
         size_t boxPairTests = 0, overlapTests = 0;
+        size_t separationTests = 0, planeSeparatedPairs = 0;
         bool partitionCertificate = false;
     };
 

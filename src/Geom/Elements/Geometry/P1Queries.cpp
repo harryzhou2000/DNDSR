@@ -1,16 +1,33 @@
 #include "P1Queries.hpp"
-#include <boost/multiprecision/cpp_int.hpp>
+#ifdef DNDS_GEOM_EXACT_GMP
+#    include <boost/multiprecision/gmp.hpp>
+#else
+#    include <boost/multiprecision/cpp_int.hpp>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
 namespace DNDS::Geom::ElementsGeometry
 {
+    const char *ExactArithmeticBackend()
+    {
+#ifdef DNDS_GEOM_EXACT_GMP
+        return "GMP rational";
+#else
+        return "Boost C++ rational";
+#endif
+    }
     namespace
     {
         // Exact rational evaluation of represented binary input, with eager
         // expressions so stored intermediates never retain dangling operands.
-        using Rational = boost::multiprecision::number<boost::multiprecision::cpp_rational_backend,
+#ifdef DNDS_GEOM_EXACT_GMP
+        using RationalBackend = boost::multiprecision::backends::gmp_rational;
+#else
+        using RationalBackend = boost::multiprecision::cpp_rational_backend;
+#endif
+        using Rational = boost::multiprecision::number<RationalBackend,
                                                        boost::multiprecision::et_off>;
         using ExactPoint = std::array<Rational, 3>;
         using Polygon = std::vector<ExactPoint>;
@@ -842,6 +859,7 @@ namespace DNDS::Geom::ElementsGeometry
             UnionCoverResult result{QueryStatus::Outside, 0, 1};
             struct PreparedCell
             {
+                std::vector<ExactPoint> nodes;
                 std::vector<Plane> planes;
                 Polyhedron clipped;
                 QueryBox bounds;
@@ -855,7 +873,7 @@ namespace DNDS::Geom::ElementsGeometry
             for (const auto &cell : cells)
             {
                 ++result.processedCells;
-                const auto [type, nodes] = getNodes(cell);
+                auto [type, nodes] = getNodes(cell);
                 if (type != (dimension == 2 ? Elem::Tri3 : Elem::Tet4))
                 {
                     result.status = QueryStatus::Unsupported;
@@ -890,7 +908,8 @@ namespace DNDS::Geom::ElementsGeometry
                         bounds.lower = bounds.lower.cwiseMin(enclosure.lower);
                         bounds.upper = bounds.upper.cwiseMax(enclosure.upper);
                     }
-                prepared.push_back({SimplexPlanes(nodes, dimension), std::move(clipped), bounds});
+                auto planes = SimplexPlanes(nodes, dimension);
+                prepared.push_back({std::move(nodes), std::move(planes), std::move(clipped), bounds});
             }
             // Subadditivity proves absence even for overlapping support.
             if (total < target)
@@ -915,6 +934,29 @@ namespace DNDS::Geom::ElementsGeometry
                             separated |= a.bounds.upper[axis] <= b.bounds.lower[axis] || b.bounds.upper[axis] <= a.bounds.lower[axis];
                         if (separated)
                             continue;
+                        // A whole simplex lies in the nonpositive halfspace
+                        // of this face while the other lies in the nonnegative
+                        // halfspace. Their intersection has zero volume even
+                        // when they share the face. This exact filter avoids
+                        // constructing rational intersection vertices. Face
+                        // normals need not be a complete SAT family in 3D:
+                        // unresolved pairs still use the original clip test.
+                        const auto faceSeparates = [&](const PreparedCell &one, const PreparedCell &other)
+                        {
+                            for (const auto &plane : one.planes)
+                            {
+                                ++result.separationTests;
+                                if (std::all_of(other.nodes.begin(), other.nodes.end(), [&](const auto &point)
+                                                { return Evaluate(plane, point) <= 0; }))
+                                    return true;
+                            }
+                            return false;
+                        };
+                        if (faceSeparates(a, b) || faceSeparates(b, a))
+                        {
+                            ++result.planeSeparatedPairs;
+                            continue;
+                        }
                         ++result.overlapTests;
                         auto intersection = a.clipped;
                         for (const auto &plane : b.planes)

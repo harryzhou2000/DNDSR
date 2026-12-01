@@ -24,6 +24,13 @@ an ideal motion trajectory. Public measure and interpolation enclosures round
 outward and compare their endpoints against the rational result. The predicate
 translation unit explicitly disables fast-math reassociation/finite assumptions.
 
+`DNDS_GEOM_EXACT_BACKEND=AUTO` uses GMP rational arithmetic when its headers
+and library are available, otherwise the portable Boost C++ rational backend.
+`GMP` requires that dependency; `CPP` selects the portable implementation
+explicitly. Both use eager expressions, exact rational comparisons and checked
+outward conversion. `ExactArithmeticBackend()` reports the compiled choice.
+This choice changes arithmetic cost, not a tolerance or geometric predicate.
+
 `AffineImageBounds` and `AffinePreimageBounds` enclose the actual affine map
 represented by the coefficients. The latter computes an exact inverse and
 rejects a singular matrix; approximate orthogonality is not a substitute.
@@ -72,8 +79,13 @@ must remain separate in TreeOverset.
 `CertifySimplexUnionBox` first clips each local simplex once. If the summed
 exact measure is below the box measure, subadditivity proves absence of
 coverage even for overlapping input. If the measures are equal, it checks
-candidate pairs for positive intersection measure, using conservative bounds
-followed by exact clipping. Zero-measure shared faces are allowed. Only after
+candidate pairs for positive intersection measure, using conservative bounds,
+an exact separating-face test, then clipping for unresolved pairs. A separating
+face puts one whole simplex in the nonnegative halfspace and the other's
+vertices in the nonpositive halfspace. Convexity confines the intersection to
+the plane, which has zero volume. Face normals alone need not find every 3D
+separation; clipping still handles unresolved pairs. Zero-measure shared faces
+are allowed. Only after
 that local disjointness check does an exact measure sum certify coverage.
 It never assumes disjointness from a caller flag or a mesh-type name.
 
