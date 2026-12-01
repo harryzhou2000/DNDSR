@@ -5,6 +5,7 @@
 #include "Geom/Access/EntityField.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include <cstring>
+#include <map>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -25,7 +26,10 @@ namespace DNDS::Geom::Cartesian
 
     struct DistributedSizeCounters
     {
+        /// receivedCandidates counts reduced leaf minima; routedCandidates
+        /// counts geometric candidates before source-side box tests/reduction.
         uint64_t evaluations = 0, ownedContributions = 0, receivedCandidates = 0, boxTests = 0;
+        uint64_t routedCandidates = 0, issuedMinima = 0;
         DyadicTree::TreeQueryCounters queries;
         Setup::ExchangeCounters exchange;
     };
@@ -90,64 +94,68 @@ namespace DNDS::Geom::Cartesian
                 const auto &source = owned[row];
                 DNDS_check_throw_info(std::isfinite(source.cap) && source.cap > 0, "invalid distributed size cap");
                 const auto box = geometry.LatticeEnclosure(source.support);
-                if (box)
+                if (box && source.cap < backgroundCap)
                 {
                     queries.push_back(*box);
                     querySource.push_back(row);
                 }
             } });
         const auto locations = tree.IntersectBoxes(queries);
-        std::vector<std::array<uint64_t, 8>> records;
+        std::vector<std::array<uint64_t, 2>> records;
         std::vector<std::vector<index>> peers;
+        uint64_t routedCandidates = 0;
         context->LocalStage([&]
                             {
+            const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
             const auto read = locations.leaves.Read();
             peers.resize(size_t(mpi.size));
+            struct Target
+            {
+                ElementsGeometry::QueryBox bounds;
+                real cap;
+            };
+            std::map<std::pair<int, index>, Target> targets;
             for (size_t query = 0; query < queries.size(); ++query)
             {
                 const auto &source = owned[querySource[query]];
                 for (const auto &leaf : read.View()[query])
                 {
-                    std::array<uint64_t, 8> record;
-                    record[0] = uint64_t(leaf.local);
-                    record[1] = SizeDetail::Bits(source.cap);
-                    for (int axis = 0; axis < 3; ++axis)
-                    {
-                        record[size_t(2 + axis)] = SizeDetail::Bits(source.support.lower[axis]);
-                        record[size_t(5 + axis)] = SizeDetail::Bits(source.support.upper[axis]);
-                    }
-                    peers[size_t(leaf.owner)].push_back(index(records.size()));
-                    records.push_back(record);
+                    ++routedCandidates;
+                    const auto key = std::make_pair(leaf.owner, leaf.local);
+                    auto target = targets.find(key);
+                    if (target == targets.end())
+                        target = targets.emplace(key, Target{geometry.CellBounds(leaf.key), backgroundCap}).first;
+                    if (RootQueryGeometry<dim>::Intersects(source.support, target->second.bounds))
+                        target->second.cap = std::min(target->second.cap, source.cap);
                 }
-            } });
+            }
+            // The same closed-box predicate is evaluated at the source. Min
+            // commutes with distribution: one scalar per target/source retains
+            // every cap that could affect the receiving leaf's lower envelope.
+            for (const auto &entry : targets)
+                if (entry.second.cap < backgroundCap)
+                {
+                    peers[size_t(entry.first.first)].push_back(index(records.size()));
+                    records.push_back({uint64_t(entry.first.second), SizeDetail::Bits(entry.second.cap)});
+                } });
         const auto incoming = Setup::ExchangeRecords(context, records, peers);
         context->LocalStage([&]
                             {
-            const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
             const auto read = incoming.rows.Read();
-            std::vector<ElementsGeometry::QueryBox> boxes;
-            boxes.reserve(size_t(tree.OwnedCount()));
-            for (index row = 0; row < tree.OwnedCount(); ++row)
-                boxes.push_back(geometry.CellBounds(tree.OwnedNode(row)));
             for (size_t row = 0; row < size_t(incoming.rows.RowCount()); ++row)
             {
                 const auto fields = read.View()[row];
                 DNDS_check_throw_info(fields[0] < uint64_t(tree.OwnedCount()), "size contribution targets an invalid leaf");
-                ElementsGeometry::QueryBox support;
-                for (int axis = 0; axis < 3; ++axis)
-                {
-                    support.lower[axis] = SizeDetail::Value(fields[size_t(2 + axis)]);
-                    support.upper[axis] = SizeDetail::Value(fields[size_t(5 + axis)]);
-                }
-                if (RootQueryGeometry<dim>::Intersects(support, boxes[size_t(fields[0])]))
-                    result[size_t(fields[0])] = std::min(result[size_t(fields[0])], SizeDetail::Value(fields[1]));
+                result[size_t(fields[0])] = std::min(result[size_t(fields[0])], SizeDetail::Value(fields[1]));
             }
             if (counters)
             {
                 ++counters->evaluations;
                 counters->ownedContributions += owned.size();
                 counters->receivedCandidates += incoming.rows.RowCount();
-                counters->boxTests += incoming.rows.RowCount();
+                counters->boxTests += routedCandidates;
+                counters->routedCandidates += routedCandidates;
+                counters->issuedMinima += records.size();
                 SizeDetail::Accumulate(counters->queries, locations.counters);
                 counters->exchange += incoming.counters;
             } });

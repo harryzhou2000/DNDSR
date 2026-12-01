@@ -138,6 +138,54 @@ TEST_CASE("Native P1 cell size fields become distributed contributions through e
     CHECK_THROWS(C::NativeSizeContributions(*fixture.mesh, size, -1));
 }
 
+TEST_CASE("Repeated size supports reduce to one minimum per source and BG leaf")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (bool transformed : {false, true})
+        {
+            // Sparse actual level four at logical height twenty. A closed
+            // strip touches exactly six columns, including both endpoints.
+            const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 20, 4, order);
+            C::CartesianRoot<2> root;
+            C::SizeContribution strip;
+            strip.support.lower = G::tPoint(.125, 0, 0);
+            strip.support.upper = G::tPoint(.375, 1, 0);
+            if (transformed)
+            {
+                root.origin = {.25, -.5};
+                root.side = 2;
+                root.axes = {{{0, -1}, {1, 0}}};
+                strip.support.lower = G::tPoint(-1.75, -.25, 0);
+                strip.support.upper = G::tPoint(.25, .25, 0);
+            }
+            strip.cap = 1. / (16 + mpi.rank);
+            std::vector<C::SizeContribution> contributions(8, strip);
+            // Valid but ineffective caps are still validated, then skipped.
+            auto ineffective = strip;
+            ineffective.cap = 2;
+            contributions.push_back(ineffective);
+            C::DistributedSizeCounters stats;
+            const auto caps = C::EvaluateDistributedSize(tree, root, contributions, 1, 1, &stats);
+            const auto latticeSide = tree.Topology().LatticeSize();
+            for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            {
+                const auto key = tree.OwnedNode(row);
+                const auto column = key.anchor[0] / (latticeSide / 16);
+                CHECK(caps[size_t(row)] == ((column >= 1 && column <= 6) ? 1. / (15 + mpi.size) : 1.));
+            }
+            CHECK(stats.issuedMinima == 96);
+            CHECK(stats.routedCandidates == 8 * 96);
+            CHECK(stats.boxTests == stats.routedCandidates);
+            CHECK(stats.ownedContributions == 9);
+            const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(stats.receivedCandidates, mpi.comm);
+            CHECK(received == 96 * uint64_t(mpi.size));
+            if (mpi.rank == 0)
+                contributions.back().support.lower[0] = contributions.back().support.upper[0] + 1;
+            CHECK_THROWS(C::EvaluateDistributedSize(tree, root, contributions, 1, 2));
+        }
+}
+
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

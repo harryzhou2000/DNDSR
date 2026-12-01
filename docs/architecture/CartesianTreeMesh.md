@@ -74,6 +74,19 @@ not a certified box bound. Constant, box-region and minimum-composition
 providers are available. `DistributedSizeField.hpp` supplies a separate
 collective route for partitioned native mesh and box contributions.
 
+Distributed cap evaluation uses the complete tree-box route, then applies the
+closed world-box predicate at the contribution owner. A deterministic map
+caches bounds and the minimum cap for each requested `(rank, local leaf)`.
+Only one two-word leaf/cap record per target and source is sent; the receiver
+takes the minimum again. Associativity and commutativity of minimum preserve
+the lower envelope, including closed contacts. Valid caps no smaller than the
+background cap cannot affect the result and do not issue queries.
+For I routed incidences and K distinct requested leaves, the local reduction
+cost is O(I log(K+1)), with O(K) cached bounds and O(K) scalar records. Tree
+query costs and rounds remain separate. `routedCandidates`/`boxTests` count
+pre-reduction work, `issuedMinima`/`receivedCandidates` count reduced records;
+exchange byte counters exclude the separately recorded tree queries.
+
 `PrepareSizeUpdate` refines until each affected leaf side is no greater than
 the lower endpoint, while enforcing a prescribed positive minimum side and
 maximum level. Incompatible requested sizes are rejected. Coarsening requires
