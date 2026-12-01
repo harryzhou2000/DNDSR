@@ -176,6 +176,15 @@ static void CheckSizeUpdate(D::SfcOrdering order)
     const auto field = C::BoxSize<dim>(region, 1. / 32, .25, 1);
     C::SizeUpdateCounters first;
     const auto mesh = C::PrepareSizeUpdate<dim>(initial, root, field, 1, settings, {}, &first);
+    C::SizeUpdateCounters initialization;
+    const auto initialized = C::InitializeTree<dim>(context, 5, order, root, field, 1, settings, &initialization);
+    const auto initializedCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(initialized.OwnedCount()), context->Communicator());
+    const uint64_t perRankCeiling = (initializedCount + uint64_t(mpi.size) - 1) / uint64_t(mpi.size);
+    CHECK(uint64_t(initialized.OwnedCount()) <= perRankCeiling);
+    CHECK(initialization.peakLocalLeaves <= (1u << dim) * std::max(uint64_t(1), perRankCeiling));
+    const auto initializedBytes = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(initialization.migration.sentBytes, context->Communicator());
+    if (mpi.size > 1)
+        CHECK(initializedBytes > 0);
     CHECK(first.refinementRounds > 0);
     CHECK(mesh.Generation() > initial.Generation());
     uint64_t minimumLevel = 5, maximumLevel = 0;
@@ -226,6 +235,10 @@ static void CheckSizeUpdate(D::SfcOrdering order)
     const auto a = incrementalAnswers.leaves.Read(), b = rebuiltAnswers.leaves.Read();
     for (DNDS::index row = 0; row < DNDS::index(points.size()); ++row)
         CHECK(a.View()(row, 0).key == b.View()(row, 0).key);
+    const auto initAnswers = initialized.LocateLeaves(points), oldAnswers = mesh.LocateLeaves(points);
+    const auto initRead = initAnswers.leaves.Read(), oldRead = oldAnswers.leaves.Read();
+    for (DNDS::index row = 0; row < DNDS::index(points.size()); ++row)
+        CHECK(initRead.View()(row, 0).key == oldRead.View()(row, 0).key);
     CHECK_NOTHROW(C::CartesianTreeMesh<dim>::Build(moved, root));
     CHECK_THROWS(C::PrepareSizeUpdate<dim>(initial, root, C::ConstantSize<dim>(.01), 1, settings));
     CHECK_THROWS(C::PrepareSizeUpdate<dim>(initial, root, field, 999, settings));

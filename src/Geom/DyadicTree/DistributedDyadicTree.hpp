@@ -59,7 +59,9 @@ namespace DNDS::Geom::DyadicTree
     {
         unsigned rounds = 0;
         uint64_t localRefinements = 0;
+        uint64_t peakLocalLeaves = 0;
         TreeQueryCounters queries;
+        Setup::ExchangeCounters migration;
     };
 
     /// Immutable owned-leaf publication. Each rank owns one contiguous curve
@@ -650,7 +652,8 @@ namespace DNDS::Geom::DyadicTree
         /// partition the optional route maps old owned rows to the final rows,
         /// allowing companion Arrays to follow this exact distribution.
         DistributedDyadicTree Repartition(const std::vector<uint64_t> &cuts,
-                                          std::optional<Runtime::RowTransferPlan> *migration = nullptr) const
+                                          std::optional<Runtime::RowTransferPlan> *migration = nullptr,
+                                          Setup::ExchangeCounters *exchange = nullptr) const
         {
             Setup::AgreeControl(Context(), std::array<uint64_t, 3>{dim, Generation(), 6});
             std::optional<SfcPartition> partition;
@@ -669,6 +672,7 @@ namespace DNDS::Geom::DyadicTree
                 return *this;
             }
             std::vector<std::vector<index>> destinations;
+            Setup::ExchangeCounters measured;
             Context()->LocalStage([&]
                                   {
                 destinations.resize(size_t(Size()));
@@ -678,14 +682,23 @@ namespace DNDS::Geom::DyadicTree
                     const int owner = partition->Owner(interval.begin);
                     DNDS_check_throw_info(interval.end <= partition->RankInterval(owner).end, "SFC cut would split an indivisible leaf");
                     destinations[size_t(owner)].push_back(row);
-                } });
+                    measured.sentRows += owner != Rank();
+                }
+                measured.issuedRows = uint64_t(OwnedCount());
+                measured.sentBytes = measured.sentRows * (dim + 1) * sizeof(uint32_t);
+                measured.countMetadataBytes = 2 * uint64_t(Size()) * sizeof(index); });
             const auto route = Runtime::SparseBatchExchange::Build(Context(), OwnedCount(), std::move(destinations));
             auto destination = route.Exchange(OwnedKeys());
+            measured.receivedRows = uint64_t(destination.RowCount() -
+                                             (route.ReceiveOffsets()[size_t(Rank()) + 1] - route.ReceiveOffsets()[size_t(Rank())]));
+            measured.receivedBytes = measured.receivedRows * (dim + 1) * sizeof(uint32_t);
             // Source-rank order is global curve order, and each sender retained
             // its local curve order. No extra destination permutation is needed.
             auto next = FromOwnedArray(Context(), Topology().Height(), Codec().Ordering(), std::move(destination), Generation() + 1);
             if (migration)
                 *migration = route.Route();
+            if (exchange)
+                *exchange += measured;
             return next;
         }
 
@@ -741,11 +754,13 @@ namespace DNDS::Geom::DyadicTree
         /// Complete face-2:1 repair. Every round scans this rank's current
         /// leaves; the cost includes those full local scans. The round cap is
         /// an acceptance bound, never permission to publish a partial repair.
-        DistributedDyadicTree Balance(unsigned maxRounds, BalanceCounters *counters = nullptr) const
+        DistributedDyadicTree Balance(unsigned maxRounds, BalanceCounters *counters = nullptr,
+                                      bool redistributeRounds = false) const
         {
-            Setup::AgreeControl(Context(), std::array<uint64_t, 4>{dim, Generation(), 8, maxRounds});
+            Setup::AgreeControl(Context(), std::array<uint64_t, 5>{dim, Generation(), 8, maxRounds, redistributeRounds});
             auto current = *this;
             BalanceCounters measured;
+            measured.peakLocalLeaves = uint64_t(current.OwnedCount());
             for (unsigned round = 0;; ++round)
             {
                 std::vector<FaceNeighborQuery<dim>> queries;
@@ -781,6 +796,15 @@ namespace DNDS::Geom::DyadicTree
                 measured.localRefinements += changes;
                 ++measured.rounds;
                 current = current.RefineOwned(refine);
+                measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(current.OwnedCount()));
+                if (redistributeRounds)
+                {
+                    std::vector<double> weights;
+                    Context()->LocalStage([&]
+                                          { weights.assign(size_t(current.OwnedCount()), 1.); });
+                    current = current.Repartition(current.WeightedCuts(weights), nullptr, &measured.migration);
+                    measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(current.OwnedCount()));
+                }
             }
         }
 

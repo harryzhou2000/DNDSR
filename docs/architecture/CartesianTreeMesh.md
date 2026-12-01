@@ -83,6 +83,17 @@ projection. Size-update tests compare a moving refinement region with a full
 rebuild through finest-cell point locations, and check unchanged-field
 stability, empty dirty supports and incompatible size/version rejection.
 
+`InitializeTree` starts from one root and enables unit-weight redistribution
+after every refinement and balance round. It does not build the whole final
+tree on rank zero first. Each expansion has at most `2^d` times the preceding
+balanced local leaf count; counters report peak owned-leaf count and migration
+payload separately from other scratch/storage. Initialization currently needs
+the callback to cover every visited region on each new owner, as the analytic
+providers do. A partition-local FG cache needs a collective support-preparation
+service before it can satisfy this contract. Ordinary `PrepareSizeUpdate`
+retains its placement unless `redistributeRefinement` is explicitly enabled;
+TreeOverset's later weighted load/locality policy remains a separate decision.
+
 These are mesh geometry and setup facilities. They do not implement an
 embedded wall BC, active/hole selection, FG field interpolation or an ALE
 Cauchy update by themselves.

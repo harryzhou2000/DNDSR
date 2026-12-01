@@ -92,6 +92,11 @@ that O(N_local) scan as well as changed closure and remote service work. It
 does not promise a strict changed-only cost or arbitrary radius/edge/corner
 level-span bounds.
 
+Initialization may enable redistribution between balance rounds. This uses
+unit leaf weights and reports its migration payload separately from geometry
+queries. Incremental/solver callers retain placement by default and decide
+their final weighted distribution through the higher update policy.
+
 `WeightedCuts` takes positive finite indivisible leaf weights, gathers rank
 totals and resolves cuts at actual leaf edges through reductions. `Repartition`
 rejects cuts that split a leaf, migrates keys through Runtime and optionally
