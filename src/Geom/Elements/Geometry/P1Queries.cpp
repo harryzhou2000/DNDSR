@@ -731,6 +731,17 @@ namespace DNDS::Geom::ElementsGeometry
         DNDS_check_throw_info(worldPoint.allFinite(), "nonfinite posed query point");
         return PointCellExact(_reference, _pose._data->Inverse(Exact(worldPoint)));
     }
+    QueryBox PosedGeometryView::NodeAverageBounds() const
+    {
+        const auto nodes = Nodes(_reference);
+        ExactPoint average{};
+        for (const auto &point : nodes)
+            for (int axis = 0; axis < 3; ++axis)
+                average[axis] += point[axis];
+        for (auto &value : average)
+            value /= nodes.size();
+        return EnclosePoint(_pose._data->Apply(average));
+    }
     PointCellResult PosedGeometryView::PointCellFrom(const RigidPose &source, const tPoint &point) const
     {
         DNDS_check_throw_info(point.allFinite(), "nonfinite source query point");

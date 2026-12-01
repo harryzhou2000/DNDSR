@@ -185,6 +185,55 @@ a complete incremental overset update transaction.
 
 ## Work and communication contract
 
+`UnifiedPartition::Prepare` evaluates positive weighted bundles on the current
+BG curve. Each owned FG/solid record contributes maintenance and activity work
+to its exact posed node-average anchor; each BG leaf contributes maintenance,
+activity and serviced-incidence work. Anchor ties use the lowest closed-contact
+SFC interval. The anchor affects placement only. All safety tests continue to
+use complete material support. Setting `balancedCuts=false` evaluates migration
+to the current cuts without changing BG placement.
+
+`Current()` measures actual rank work and FG-only `rho`, the fraction of FG-BG
+incidences crossing ranks. `rhoAnchor` predicts that fraction if FG records
+follow their anchors under the current cuts. `Candidate()` predicts both work
+and locality under the proposed cuts. Auxiliary solid incidence and migration
+counts are separate. The work model includes inactive maintenance and can be
+configured; its load balance is not a measured wall-clock balance guarantee.
+No global cell list is collected: anchor routing, weight deposits and returned
+codes use the tree and retained Runtime routes, with O(P) rank/cut metadata.
+
+`PartitionPolicy` independently configures load/locality limits, hard or soft
+acceptance, early trigger fraction, cadence, cooldown, minimum benefit and a
+migration-count budget. The defaults are 10% load excess and 20% FG incidence
+locality. Hard violations are checked on every update, including between
+scheduled soft checks. One proposal produces Retain, Repartition or Reject;
+an infeasible hard target does not silently widen a tolerance or start a retry
+loop. Decisions and policy controls are agreed on the coupling communicator.
+
+`NativeForegroundTargets` binds proposed ownership to a captured native FG by
+body, persistent ID and represented geometry. `PrepareNativeMigration` applies
+those targets through `PreparedMeshTransition`, including primary topology,
+ghosts and registered native `EntityField` companions. It translates actual FG
+communicator ranks into coupling ranks; reversed subgroup ordering and absent
+domains are supported. Targets outside the existing FG communicator are
+rejected collectively. Changing domain membership is a separate operation.
+
+`NativeFieldBundle` is a typed registration catalog over existing host arrays.
+`EntityField::ForkHostSlot` creates an independent publication slot while
+retaining the current schema and storage. Migration publishes only to private
+candidate slots and preserves table strides, padded capacity or CSR layout.
+Source field handles remain associated with their original mesh. Forking is
+not a deep value copy: finish writers before preparing and publishing a
+transition. `MigrateSolid` moves auxiliary solid records; it is not a substitute
+for authoritative native FG mesh/field migration.
+
+The returned native migration is a prepared candidate. The caller must still
+rebuild final ownership-dependent assembly/routes, verify accepted metrics and
+coordinate the whole overset/consumer epoch publication. A successful local
+mesh preparation alone is not that transaction. Tests cover predicted versus
+actual weighted work/locality, persistent-ID mask and field preservation,
+reversed subgroup ranks, empty owners and injected preparation rejection.
+
 Let `N_r` be owned BG leaves, `M_r` owned material, `I_r` sent/received material
 incidences, `J_r` requested/served BG-neighborhood incidences and `K` maximum
 local cover support. Work includes explicit tree visits, `I_r` point/box tests,

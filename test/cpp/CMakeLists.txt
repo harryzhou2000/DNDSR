@@ -583,6 +583,8 @@ geom_add_mpi_test(foreground_snapshot "Geom/test_ForegroundSnapshot.cpp" "geom;d
 add_dependencies(geom_unit_tests geom_test_foreground_snapshot)
 geom_add_mpi_test(tree_overset_assembly "Geom/test_TreeOversetAssembly.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_tree_overset_assembly)
+geom_add_mpi_test(tree_overset_partition "Geom/test_TreeOversetPartition.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_tree_overset_partition)
 geom_add_unit_test(dyadic_tree "Geom/test_DyadicTree.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_dyadic_tree)
 geom_add_mpi_test(distributed_dyadic_tree "Geom/test_DistributedDyadicTree.cpp" "geom;dnds")

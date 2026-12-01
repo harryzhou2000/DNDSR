@@ -177,6 +177,9 @@ namespace DNDS::Geom::ElementsGeometry
         QueryStatus ValidateGeometry() const { return _reference.ValidateGeometry(); }
         QueryBox Bounds() const;
         PointCellResult PointCell(const tPoint &worldPoint) const;
+        /// Exact mean of material nodes, then the exact pose. This is the
+        /// geometric centroid for a simplex and a placement anchor otherwise.
+        QueryBox NodeAverageBounds() const;
         PointCellResult PointCellFrom(const RigidPose &source, const tPoint &sourcePoint) const;
         ClipResult ClipCellBox(const QueryBox &worldBox) const;
     };

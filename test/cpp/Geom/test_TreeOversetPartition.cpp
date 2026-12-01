@@ -1,0 +1,291 @@
+#define DOCTEST_CONFIG_IMPLEMENT
+#include "doctest.h"
+#include "Geom/TreeOverset/UnifiedPartition.hpp"
+#include "Geom/TreeOverset/NativeMigration.hpp"
+#include "Geom/Unstructured/NativeMeshBuilder.hpp"
+#include "Geom/Connectivity/NativeMeshTopology.hpp"
+#include "Geom/Interface/BoundaryCondition.hpp"
+
+namespace G = DNDS::Geom;
+namespace O = G::TreeOverset;
+namespace D = G::DyadicTree;
+namespace R = DNDS::Runtime;
+static DNDS::MPIInfo world;
+
+struct NativeFixture
+{
+    DNDS::ssp<G::UnstructuredMesh> mesh;
+    O::NativeFieldBundle fields;
+};
+
+static NativeFixture Fixture(const DNDS::MPIInfo &mpi)
+{
+    // Nodes and exterior faces are independently block distributed. Initial
+    // cells all reside on domain rank zero, including with reversed rank order.
+    constexpr DNDS::index width = 4, totalNodes = 25, totalCells = 32;
+    const auto nr = DNDS::EvenSplitRange(mpi.rank, mpi.size, totalNodes);
+    const auto br = DNDS::EvenSplitRange(mpi.rank, mpi.size, 4 * width);
+    const auto nodes = G::EntitySpace::CreateOwned(G::EntityKind::Node, mpi, nr.second - nr.first);
+    const auto cells = nodes.CreateSibling(G::EntityKind::Cell, mpi.rank == 0 ? totalCells : 0);
+    const auto boundaries = nodes.CreateSibling(G::EntityKind::Bnd, br.second - br.first);
+    auto node = [](DNDS::index x, DNDS::index y)
+    { return 5 * y + x; };
+    auto cones = R::BuildArrayRows<DNDS::index>(size_t(cells.NumOwned()), [](size_t)
+                                                { return size_t(3); }, [&](size_t row, auto out)
+                                                {
+            const auto square = DNDS::index(row)/2, x = square%width, y = square/width;
+            out[0] = node(x,y); out[1] = row%2 ? node(x+1,y+1) : node(x+1,y);
+            out[2] = row%2 ? node(x,y+1) : node(x+1,y+1); }, 3);
+    auto bcones = R::BuildArrayRows<DNDS::index>(size_t(boundaries.NumOwned()), [](size_t)
+                                                 { return size_t(2); }, [&](size_t row, auto out)
+                                                 {
+            const auto global = br.first + DNDS::index(row), side = global/width, k = global%width;
+            if (side == 0) { out[0] = node(k,0); out[1] = node(k+1,0); }
+            if (side == 1) { out[0] = node(width,k); out[1] = node(width,k+1); }
+            if (side == 2) { out[0] = node(width-k,width); out[1] = node(width-k-1,width); }
+            if (side == 3) { out[0] = node(0,width-k); out[1] = node(0,width-k-1); } }, 2);
+    auto coordinates = R::BuildArrayRows<double>(size_t(nodes.NumOwned()), [](size_t)
+                                                 { return size_t(3); }, [&](size_t row, auto out)
+                                                 {
+            const auto global = nr.first + DNDS::index(row);
+            out[0] = .125 + .75*(global%5)/width; out[1] = .125 + .75*(global/5)/width; out[2] = 0; }, 3);
+    auto cellInfo = R::BuildArrayRows<G::ElemInfo>(size_t(cells.NumOwned()), [](size_t)
+                                                   { return size_t(1); }, [](size_t, auto out)
+                                                   { out[0] = G::ElemInfo{G::Elem::Tri3, G::INTERNAL_ZONE}; }, 1);
+    auto bndInfo = R::BuildArrayRows<G::ElemInfo>(size_t(boundaries.NumOwned()), [](size_t)
+                                                  { return size_t(1); }, [](size_t, auto out)
+                                                  { out[0] = G::ElemInfo{G::Elem::Line2, G::BC_ID_DEFAULT_FAR}; }, 1);
+    G::NativeMeshInput input{mpi, 2, cells, nodes, boundaries, cones, bcones, coordinates, cellInfo, bndInfo, {}};
+    for (const auto &space : {nodes, cells, boundaries})
+        input.ids.emplace(space.Kind(), R::BuildArrayRows<DNDS::index>(size_t(space.NumOwned()), [](size_t)
+                                                                       { return size_t(1); }, [&](size_t row, auto out)
+                                                                       { out[0] = 100 + space.LocalToGlobal(DNDS::index(row)); }, 1));
+    auto state = G::ConstructNativeMesh(std::move(input));
+    state = G::PrepareNativeMeshTopology(*state, mpi, true, false);
+    NativeFixture result;
+    result.mesh = G::UnstructuredMesh::FromNative(mpi, std::move(state));
+    const auto ns = result.mesh->Entities(G::EntityKind::Node), cs = result.mesh->Entities(G::EntityKind::Cell);
+    R::Array<double> nodal(R::RowLayout::Dense(size_t(ns.NumOwned()), 2, 5));
+    R::Array<double> error(R::RowLayout::Dense(size_t(cs.NumOwned()), 1));
+    R::Array<double> values(R::RowLayout::Dense(size_t(cs.NumOwned()), 3, 7));
+    {
+        auto n = nodal.Write(), e = error.Write(), v = values.Write();
+        for (DNDS::index row = 0; row < ns.NumOwned(); ++row)
+        {
+            n.View()(size_t(row), 0) = double(result.mesh->OriginalEntityId(G::EntityKind::Node, row)) / 128;
+            n.View()(size_t(row), 1) = .125;
+        }
+        for (DNDS::index row = 0; row < cs.NumOwned(); ++row)
+        {
+            const auto id = result.mesh->OriginalEntityId(G::EntityKind::Cell, row);
+            e.View()(size_t(row), 0) = .25;
+            for (size_t j = 0; j < 3; ++j)
+                v.View()(size_t(row), j) = double(id * id + 7 * DNDS::index(j)) / 16;
+        }
+    }
+    result.fields.Add(*result.mesh, "distance", G::EntityKind::Node, std::make_shared<G::EntityField<double>>(ns, nodal));
+    result.fields.Add(*result.mesh, "error", G::EntityKind::Cell, std::make_shared<G::EntityField<double>>(cs, error));
+    result.fields.Add(*result.mesh, "state", G::EntityKind::Cell, std::make_shared<G::EntityField<double>>(cs, values));
+    return result;
+}
+
+static O::ForegroundSnapshot Capture(const NativeFixture &fixture)
+{
+    return O::ForegroundSnapshot::Capture(*fixture.mesh, 0, *fixture.fields.Get<double>(*fixture.mesh, "distance"),
+                                          *fixture.fields.Get<double>(*fixture.mesh, "error"), 1);
+}
+
+static void CheckFields(const NativeFixture &fixture)
+{
+    const auto cells = fixture.mesh->Entities(G::EntityKind::Cell), nodes = fixture.mesh->Entities(G::EntityKind::Node);
+    const auto field = fixture.fields.Get<double>(*fixture.mesh, "state"), nodal = fixture.fields.Get<double>(*fixture.mesh, "distance");
+    CHECK(field->UntypedValues(cells).Layout().Stride() == 7);
+    CHECK(nodal->UntypedValues(nodes).Layout().Stride() == 5);
+    const auto values = field->Read(cells), distance = nodal->Read(nodes);
+    for (DNDS::index row = 0; row < cells.NumOwned(); ++row)
+    {
+        const auto id = fixture.mesh->OriginalEntityId(G::EntityKind::Cell, row);
+        for (size_t j = 0; j < 3; ++j)
+            CHECK(values.View()(size_t(row), j) == double(id * id + 7 * DNDS::index(j)) / 16);
+    }
+    for (DNDS::index row = 0; row < nodes.NumOwned(); ++row)
+    {
+        CHECK(distance.View()(size_t(row), 0) == double(fixture.mesh->OriginalEntityId(G::EntityKind::Node, row)) / 128);
+        CHECK(distance.View()(size_t(row), 1) == .125);
+    }
+}
+
+TEST_CASE("Partition policy never hides a hard violation behind cadence or a migration budget")
+{
+    O::PartitionPolicy policy;
+    policy.cadence = 10;
+    policy.cooldown = 5;
+    O::PlacementMetrics current, candidate;
+    current.imbalance = .3;
+    current.rho = .4;
+    candidate.imbalance = .04;
+    candidate.rho = .08;
+    CHECK(policy.Decide(current, candidate, {1, 2, 3}, 3, 2).action == O::PartitionAction::Repartition);
+    policy.maximumMovedEntities = 5;
+    CHECK(policy.Decide(current, candidate, {1, 2, 3}, 3, 2).action == O::PartitionAction::Reject);
+    policy.hardLoad = policy.hardLocality = false;
+    const auto soft = policy.Decide(current, candidate, {1, 2, 3}, 3, 2);
+    CHECK(soft.action == O::PartitionAction::Retain);
+    CHECK(soft.degraded);
+    CHECK(soft.reason == O::PartitionReason::DeferredSoftTarget);
+    policy = {};
+    candidate.imbalance = .2;
+    CHECK(policy.Decide(current, candidate, {}, 1).reason == O::PartitionReason::UnattainableHardTarget);
+    CHECK_THROWS(policy.Decide(current, candidate, {}, 1, 2));
+    policy.cadence = 0;
+    CHECK_THROWS(policy.Validate());
+}
+
+TEST_CASE("Unified curve proposal predicts actual native mesh and field redistribution")
+{
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        auto fixture = Fixture(world);
+        const auto snapshot = Capture(fixture);
+        const auto context = R::CommunicationContext::Duplicate(world.comm);
+        const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 4, order);
+        const O::AssemblyMargins margins{{1. / 256, 1. / 256}, 1. / 512, 1. / 256, 4096};
+        auto material = snapshot.cells;
+        if (world.rank == world.size - 1)
+            for (int part = 0; part < 2; ++part)
+            {
+                O::MaterialCell solid;
+                solid.body = 1;
+                solid.role = O::MaterialRole::Solid;
+                solid.type = G::Elem::Tri3;
+                solid.persistentId = 999 + part;
+                const G::tPoint a{.90625, .40625, 0}, b{.953125, .40625, 0}, c{.953125, .453125, 0}, d{.90625, .453125, 0};
+                const std::array<G::tPoint, 3> points{a, part ? c : b, part ? d : c};
+                for (size_t j = 0; j < 3; ++j)
+                    for (size_t k = 0; k < 3; ++k)
+                        solid.coordinates[3 * j + k] = points[j][k];
+                material.push_back(solid);
+            }
+        const std::vector<double> padding{margins.CoverageRadius(0), margins.CoverageRadius(1)};
+        const auto initial = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(tree, {}, material, padding, 1), margins);
+        // Independent small test oracle only. Nearby foreign solid reservation
+        // can legitimately remove FG cells; repartition must preserve each ID's
+        // decision, rather than make every FG cell active.
+        std::array<int, 32> initialActivity{};
+        {
+            const auto read = initial.ReadForegroundActive();
+            for (size_t row = 0; row < snapshot.cells.size(); ++row)
+                initialActivity[size_t(snapshot.cells[row].persistentId - 100)] = read.View()(row, 0);
+        }
+        DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(initialActivity, world.comm);
+        const auto proposal = O::UnifiedPartition<2>::Prepare(initial);
+        O::PartitionPolicy policy;
+        policy.hardLoad = policy.hardLocality = false;
+        CHECK(proposal.Decide(policy, 0, {}, true).action == O::PartitionAction::Repartition);
+        const auto targets = O::NativeForegroundTargets(proposal, snapshot);
+        const auto sourcePublication = fixture.mesh->CurrentNativeState();
+        auto migrated = O::PrepareNativeMigration(context, 0, fixture.mesh, fixture.fields, targets);
+        CHECK(fixture.mesh->CurrentNativeState() == sourcePublication);
+        CHECK(migrated.movedCells == proposal.Migration().foreground);
+        CheckFields(fixture);
+        NativeFixture next{migrated.mesh, std::move(migrated.fields)};
+        CheckFields(next);
+        const auto nextSnapshot = Capture(next);
+        auto nextMaterial = nextSnapshot.cells;
+        const auto nextSolid = proposal.MigrateSolid();
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(nextSolid.size()), world.comm) == 2);
+        for (const auto &cell : nextSolid)
+        {
+            CHECK(cell.body == 1);
+            CHECK(cell.persistentId >= 999);
+            CHECK(cell.persistentId <= 1000);
+        }
+        nextMaterial.insert(nextMaterial.end(), nextSolid.begin(), nextSolid.end());
+        std::optional<R::RowTransferPlan> route;
+        const auto nextTree = tree.Repartition(proposal.Cuts(), &route);
+        const auto rebuilt = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(nextTree, {}, nextMaterial, padding, 2), margins);
+        const auto measured = O::UnifiedPartition<2>::Prepare(rebuilt, {}, false);
+        CHECK(measured.Current().rankWork == proposal.Candidate().rankWork);
+        CHECK(measured.Current().foregroundIncidences == proposal.Current().foregroundIncidences);
+        CHECK(measured.Current().remoteForegroundIncidences == proposal.Candidate().remoteForegroundIncidences);
+        CHECK(measured.Current().rho == measured.Current().rhoAnchor);
+        CHECK(measured.Current().solidIncidences > 0);
+        CHECK(measured.Current().solidIncidences == proposal.Current().solidIncidences);
+        CHECK_THROWS(proposal.ValidateFor(rebuilt));
+        const auto fg = rebuilt.ReadForegroundActive();
+        for (size_t row = 0; row < nextSnapshot.cells.size(); ++row)
+            CHECK(fg.View()(row, 0) == initialActivity[size_t(nextSnapshot.cells[row].persistentId - 100)]);
+        if (route)
+        {
+            R::Array<uint8_t> old = R::BuildArrayRows<uint8_t>(size_t(tree.OwnedCount()), [](size_t)
+                                                               { return size_t(1); }, [&](size_t row, auto out)
+                                                               {const auto r = initial.ReadBackgroundActive();out[0]=r.View()(row,0); }, 1);
+            R::PayloadPlan payload(*route, old.Layout(), R::ElementSchema::Arithmetic<uint8_t>());
+            R::Array<uint8_t> moved(payload.DestinationLayout());
+            auto binding = payload.Bind(old, moved);
+            auto op = binding.Begin();
+            op.Wait();
+            const auto a = moved.Read(), b = rebuilt.ReadBackgroundActive();
+            for (size_t row = 0; row < size_t(nextTree.OwnedCount()); ++row)
+                CHECK(a.View()(row, 0) == b.View()(row, 0));
+        }
+    }
+}
+
+TEST_CASE("Native FG migration handles reversed subcommunicators and coherent rejection without source publication")
+{
+    const bool member = world.size == 1 || world.rank < world.size - 1;
+    MPI_Comm domain = MPI_COMM_NULL;
+    MPI_Comm_split(world.comm, member ? 0 : MPI_UNDEFINED, world.size - world.rank, &domain);
+    {
+        const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+        NativeFixture fixture;
+        if (member)
+            fixture = Fixture(DNDS::MPIInfo(domain));
+        std::vector<int> targets;
+        if (member)
+            targets.assign(size_t(fixture.mesh->NumCell()), 0);
+        const auto source = member ? fixture.mesh->CurrentNativeState() : nullptr;
+        const auto moved = O::PrepareNativeMigration(coupling, 7, fixture.mesh, fixture.fields, targets);
+        if (member)
+        {
+            CHECK(moved.domainToCoupling.front() == (world.size == 1 ? 0 : world.size - 2));
+            CheckFields({moved.mesh, moved.fields});
+            CheckFields(fixture);
+            CHECK(fixture.mesh->CurrentNativeState() == source);
+        }
+        else
+            CHECK_FALSE(moved.mesh);
+        CHECK_THROWS(O::PrepareNativeMigration(coupling, 7, fixture.mesh, fixture.fields, targets,
+                                               [&](const char *phase)
+                                               { if(member && fixture.mesh->mpi.rank==0 && std::string(phase)=="reordered")
+                DNDS_check_throw_info(false,"injected failure after private reorder"); }));
+        if (member)
+        {
+            CHECK(fixture.mesh->CurrentNativeState() == source);
+            CheckFields(fixture);
+        }
+        if (world.size > 1)
+        {
+            for (auto &rank : targets)
+                rank = world.size - 1;
+            CHECK_THROWS(O::PrepareNativeMigration(coupling, 7, fixture.mesh, fixture.fields, targets));
+        }
+    }
+    if (domain != MPI_COMM_NULL)
+        MPI_Comm_free(&domain);
+}
+
+int main(int argc, char **argv)
+{
+    if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)
+        return 1;
+    world.setWorld();
+    int result;
+    {
+        doctest::Context context(argc, argv);
+        result = context.run();
+    }
+    DNDS::MPI::Finalize();
+    return result;
+}
