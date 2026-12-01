@@ -189,8 +189,16 @@ namespace DNDS::Geom::TreeOverset
                     gapBoxes.push_back(*world.LatticeEnclosure(world.Expand(box, margins.clearance)));
                     std::map<uint32_t, BodyDistanceStack<dim>> stack;
                     std::array<tPoint, (1u << dim) + 1> points;
+                    std::vector<ElementsGeometry::GeometryPoint> exactPoints;
+                    std::array<ElementsGeometry::QueryBox, (1u << dim) + 1> sampleBounds;
+                    if (!world.IsUnitFrame()) exactPoints.reserve(points.size());
                     for (unsigned sample = 0; sample < points.size(); ++sample)
-                        points[sample] = world.Sample(key, sample);
+                        if (world.IsUnitFrame()) points[sample]=world.Sample(key,sample);
+                        else
+                        {
+                            exactPoints.push_back(world.ExactSample(key,sample));
+                            sampleBounds[sample]=exactPoints.back().Bounds();
+                        }
                     for (index record : membership.View()[size_t(leaf)])
                     {
                         const auto &support = overlay.Support()[size_t(record)];
@@ -228,15 +236,19 @@ namespace DNDS::Geom::TreeOverset
                             if (value.tag == DistanceTag::Solid)
                                 continue;
                             const auto &bounds = supportBounds[size_t(support.geometryRow)];
-                            if ((points[sample].array() < bounds.lower.array()).any() ||
-                                (points[sample].array() > bounds.upper.array()).any())
+                            if (world.IsUnitFrame() ?
+                                ((points[sample].array() < bounds.lower.array()).any() || (points[sample].array() > bounds.upper.array()).any()) :
+                                !RootGeometry<dim>::Intersects(sampleBounds[sample],bounds))
                             {
                                 ++result->counters.pointBoxRejects;
                                 continue;
                             }
                             ++result->counters.pointTests;
-                            const auto located = geometry ? geometry->PointCell(points[sample]) :
-                                volume->PointCell(ElementsGeometry::GeometryPoint::FromCoordinates(points[sample]));
+                            const auto located=[&]
+                            {
+                                if (!world.IsUnitFrame()) return geometry ? geometry->PointCell(exactPoints[sample]) : volume->PointCell(exactPoints[sample]);
+                                return geometry ? geometry->PointCell(points[sample]) : volume->PointCell(ElementsGeometry::GeometryPoint::FromCoordinates(points[sample]));
+                            }();
                             result->counters.mappedExclusionBoxes+=located.exclusionBoxes;
                             if (located.status==ElementsGeometry::QueryStatus::Uncertain)
                             {

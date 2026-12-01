@@ -51,6 +51,7 @@ namespace DNDS::Geom::Cartesian
                 return normalized;
             return normalized.AffineImage(_scale, tPoint::Zero()).AffineImage(_axes, _origin);
         }
+        bool IsUnitFrame() const { return _unitFrame; }
         ElementsGeometry::GeometryPoint NormalizedPoint(const ElementsGeometry::GeometryPoint &world) const
         {
             if (_unitFrame)
@@ -102,6 +103,21 @@ namespace DNDS::Geom::Cartesian
             }
             return result;
         }
+        ElementsGeometry::GeometryPoint ExactSample(const DyadicTree::DyadicNodeKey<dim> &key, unsigned sample) const
+        {
+            _topology.Validate(key);
+            DNDS_check_throw_info(sample <= (1u << dim), "invalid BG stack sample");
+            tPoint normalized = tPoint::Zero();
+            const real scale = real(1) / real(_topology.LatticeSize());
+            for (int axis = 0; axis < dim; ++axis)
+                normalized[axis] = (real(key.anchor[axis]) + real(_topology.Side(key)) *
+                                                                 (sample == (1u << dim) ? .5 : real((sample >> axis) & 1u))) *
+                                   scale;
+            return WorldPoint(ElementsGeometry::GeometryPoint::FromCoordinates(normalized));
+        }
+        /// Numerical export; only the unit frame is guaranteed exactly
+        /// representable. Predicate/interpolation callers use ExactSample for
+        /// other roots or explicitly propagate the coordinate-export error.
         tPoint Sample(const DyadicTree::DyadicNodeKey<dim> &key, unsigned sample) const
         {
             _topology.Validate(key);

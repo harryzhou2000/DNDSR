@@ -47,6 +47,12 @@ as an exterior certificate; priority may fall back to another finite sample
 or body identity. Wall reservation and cover certificates remain independent
 of that heuristic.
 
+Samples are exact dyadic locations mapped by the represented exact root
+transform before FG interpolation. Nonunit roots use `ExactSample`; their
+numerical coordinate exports are not substituted for the geometric point.
+The unit frame retains its exactly representable numerical fast path. Supplied
+nodal/FE errors and mapped inverse-weight enclosures still apply separately.
+
 ## Assembly phases
 
 ```mermaid

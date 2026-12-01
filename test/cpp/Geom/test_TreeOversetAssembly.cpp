@@ -3,6 +3,7 @@
 #include "Geom/TreeOverset/Assembly.hpp"
 #include "Geom/TreeOverset/MotionInterval.hpp"
 #include <numeric>
+#include <boost/multiprecision/cpp_int.hpp>
 
 namespace G = DNDS::Geom;
 namespace O = DNDS::Geom::TreeOverset;
@@ -157,6 +158,61 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
         CHECK_THROWS(O::Assembly<2>::Prepare(overlay, bad));
         CHECK(Sum(assembly.Counters().activeBackground) == 156);
     }
+}
+
+TEST_CASE("Distance samples retain exact nonunit BG coordinates through FG interpolation")
+{
+    using Exact = boost::multiprecision::cpp_rational;
+    namespace Q = G::ElementsGeometry;
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 3, D::SfcOrdering::Morton);
+    C::CartesianRoot<2> root;
+    root.side = .1;
+    root.origin = {.3, .3};
+    auto cell = Triangle(0, 0, O::MaterialRole::Foreground, {.3125, .3125, 0}, {.375, .3125, 0}, {.3125, .375, 0});
+    cell.nodalError.fill(0);
+    cell.interpolationError = 0;
+    for (int node = 0; node < 3; ++node)
+        cell.distance[size_t(node)] = cell.coordinates[size_t(3 * node)];
+    const std::vector<O::MaterialCell> owned = mpi.rank == 0 ? std::vector<O::MaterialCell>{cell} : std::vector<O::MaterialCell>{};
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, root, owned, {0}, 1);
+    const auto assembly = O::Assembly<2>::Prepare(overlay, {{0}, 0, 0, 4096});
+    const O::RootGeometry<2> world(root, tree.Topology().Height());
+    CHECK_FALSE(world.IsUnitFrame());
+    uint64_t finite = 0, distinguished = 0;
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+    {
+        const auto key = tree.OwnedNode(row);
+        for (const auto &body : assembly.DistanceStack()[size_t(row)])
+            for (unsigned sample = 0; sample < 5; ++sample)
+            {
+                if (body.samples[sample].tag != O::DistanceTag::Finite)
+                    continue;
+                ++finite;
+                Exact normalized = key.anchor[0];
+                if (sample == 4)
+                    normalized += Exact(tree.Topology().Side(key)) / 2;
+                else if (sample & 1u)
+                    normalized += tree.Topology().Side(key);
+                normalized /= tree.Topology().LatticeSize();
+                const Exact expected = Exact(.3) + Exact(.1) * normalized;
+                const auto &value = body.samples[sample].value;
+                CHECK(bool(Exact(value.lower) <= expected));
+                CHECK(bool(expected <= Exact(value.upper)));
+                // Deliberate negative control: interpolation at a rounded BG
+                // point need not enclose the true field at the original point.
+                const auto rounded = cell.Geometry().PointCell(world.Sample(key, sample));
+                if (rounded.Contained())
+                {
+                    const auto previous = Q::InterpolateScalar(rounded, cell.distance.data(), cell.nodalError.data(), 3, 0);
+                    distinguished += Exact(previous.lower) > expected || Exact(previous.upper) < expected;
+                }
+                const auto encoded = world.ExactSample(key, sample).CanonicalEncoding();
+                CHECK(encoded.substr(0, encoded.find('\n')) == expected.str());
+            }
+    }
+    CHECK(Sum(finite) > 0);
+    CHECK(Sum(distinguished) > 0);
 }
 
 TEST_CASE("Mixed planar Quad4 and Tri3 collars retain exact distributed BG cover decisions")
