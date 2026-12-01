@@ -437,6 +437,66 @@ namespace DNDS::Geom::ElementsGeometry
         Elem::Element{_type}.GetD01Nj(reference, shape);
         return Elem::ShapeJacobianCoordD01Nj(Coordinates(), shape);
     }
+
+    BilinearFaceCertificate CertifyBilinearFace(const P1GeometryView &face, unsigned level)
+    {
+        DNDS_check_throw_info(level <= 30, "bilinear face depth exceeds reference-coordinate contract");
+        BilinearFaceCertificate result;
+        if (face.Type() != Elem::Quad4)
+        {
+            result.status = QueryStatus::Unsupported;
+            return result;
+        }
+        const auto nodes = Nodes(face);
+        const auto standard = Elem::GetStandardCoord(Elem::Quad4);
+        ExactPoint b{}, c{}, d{};
+        for (size_t node = 0; node < nodes.size(); ++node)
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                b[axis] += Rational(standard(0, node)) * nodes[node][axis] / 4;
+                c[axis] += Rational(standard(1, node)) * nodes[node][axis] / 4;
+                d[axis] += Rational(standard(0, node)) * Rational(standard(1, node)) * nodes[node][axis] / 4;
+            }
+        // F(u,v)=a+b*u+c*v+d*u*v. In a center fan the scalar error
+        // |u*v-linear(u*v)| is at most 1/4, attained halfway along a
+        // center-to-corner edge. Each refinement divides this by four.
+        Rational divisor = 16;
+        for (unsigned step = 0; step < level; ++step)
+            divisor *= 16;
+        result.parameterDeviation = SquareRoot(Dot(d, d) / divisor);
+        const auto centerNormal = Cross(b, c);
+        const auto normalSquared = Dot(centerNormal, centerNormal);
+        if (normalSquared == 0)
+        {
+            result.status = QueryStatus::Degenerate;
+            return result;
+        }
+        Rational minimum = normalSquared;
+        for (int u : {-1, 1})
+            for (int v : {-1, 1})
+            {
+                auto du = b, dv = c;
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    du[axis] += v * d[axis];
+                    dv[axis] += u * d[axis];
+                }
+                const auto projected = Dot(centerNormal, Cross(du, dv));
+                minimum = std::min(minimum, projected);
+            }
+        // The projected Jacobian is affine in u,v: d cross d is zero.
+        // Its corner minimum therefore bounds the whole square. Positivity
+        // gives a nonfolded convex planar projection; the surface is its graph.
+        // A failed projection test need not mean an arbitrary 3D face folds.
+        if (minimum <= 0)
+        {
+            result.status = QueryStatus::Uncertain;
+            return result;
+        }
+        result.minimumProjectedJacobian = SquareRoot(minimum * minimum / normalSquared);
+        result.status = QueryStatus::Inside;
+        return result;
+    }
     namespace
     {
         QueryStatus ValidateNodes(Elem::ElemType type, const std::vector<ExactPoint> &nodes)

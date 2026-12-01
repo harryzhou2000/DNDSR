@@ -143,3 +143,47 @@ duplicate support and an overlap-plus-gap case that defeats naive area sums.
 Mapped-cell inclusion adapters and distance-to-boundary certificates remain
 separate implementation work. [TreeOverset](TreeOverset.md) routes complete
 distributed FG support and carries finite field errors into the BG stack.
+
+## Certified bilinear face approximation
+
+`QuadFaceApproximation.hpp` provides a bounded, owning surface preparation for
+`Quad4`. It publishes exact `GeometryPoint` vertices, their material reference
+coordinates, compact triangle-node triples, the original nodal bounds, and an
+explicit error certificate. Rigidly posed faces retain exact coordinates;
+their reference coordinates, deviation and area bounds are unchanged by the
+isometry. A consumer exporting vertices to fp64 keeps the separate coordinate
+error reported by `GeometryPoint::Approximate`.
+
+Write the exact bilinear map as
+`F(u,v) = a + b*u + c*v + d*u*v` on `[-1,1]^2`. A center-to-corner fan has
+maximum pointwise parameter-map deviation `|d|/4`: on the bottom triangle the
+scalar remainder is `u*(v+1)`, with `|u| <= -v`, whose maximum absolute value
+is `1/4`. The other three triangles follow by symmetry. Level `l` uses
+`2^l` patches per direction and therefore reduces the maximum to
+`|d|/(4*4^l)`. The kernel computes the norm and outward interval exactly from
+the supplied nodal rationals. This bounds the Hausdorff distance between the
+two parameterized surfaces, but is not an inner/outer volume certificate.
+
+Whole-face regularity uses the center normal `n0 = b cross c`. The scalar
+`n0 dot ((b+d*v) cross (c+d*u))` is affine in `u,v`, because `d cross d=0`.
+Its four-corner minimum bounds the entire square. Strict positivity certifies
+a convex nonfolded planar projection and a surface that is a graph over it.
+This also supplies a lower bound for the projected area Jacobian. A zero
+center normal is degenerate. A failed projection bound is `Uncertain`; it
+does not assert that every possible 3D parameterization is folded.
+
+Uniform dyadic patches and four-triangle fans commute with the eight Quad4
+corner rotations/reflections. Shared faces therefore obtain identical exact
+physical triangle sets, with the appropriate orientation. The mesh still owns
+persistent face identity and must agree on the subdivision settings. The
+triangle/depth caps and absolute deviation target are explicit. If the
+regularity or error contract cannot be met, no partial facet set is returned
+as accepted geometry. Zero deviation is allowed for affine faces.
+
+This surface facility is a building block for mapped P1 adapters. It does not
+enable mapped volume predicates, authorize a hole from a Hausdorff estimate,
+or silently change the wall representation used by another consumer. Volume
+inner/outer inclusion and an explicit consistently faceted representation
+remain separate contracts. Tests exercise the analytic graph `z=u*v`, error
+convergence, all shared-face orientations, exact rigid motion, owned lifetime,
+affine zero error, degenerate/unresolved input and resource caps.

@@ -151,6 +151,22 @@ namespace DNDS::Geom::ElementsGeometry
         QueryStatus CellBox(const QueryBox &box) const { return ClipCellBox(box).status; }
     };
 
+    struct BilinearFaceCertificate
+    {
+        QueryStatus status = QueryStatus::Uncertain;
+        /// Maximum pointwise deviation from a uniform reference-patch center
+        /// fan. This bounds Hausdorff distance, not inner/outer inclusion.
+        ScalarInterval parameterDeviation{};
+        /// Lower bound over the whole face of its oriented area Jacobian
+        /// projected onto the unit normal at the reference center.
+        ScalarInterval minimumProjectedJacobian{};
+    };
+
+    /// Exact Quad4 coefficient calculation. Projection positivity is checked
+    /// over the whole bilinear face, not inferred from arbitrary samples.
+    /// A level l uses 2^l by 2^l patches and four fan triangles per patch.
+    BilinearFaceCertificate CertifyBilinearFace(const P1GeometryView &face, unsigned level);
+
     /// Exact rigid path in the represented real coefficients. q(lambda) is
     /// linear in [q0,q1]; R(q) is the rational Cayley rotation. Placement uses
     /// R(q(lambda))*R(q0)^T about center plus lambda*translation. No libm sine

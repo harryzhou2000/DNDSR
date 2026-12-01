@@ -1,7 +1,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "Geom/Elements/Geometry/P1Queries.hpp"
+#include "Geom/Elements/Geometry/QuadFaceApproximation.hpp"
 #include <numeric>
+#include <set>
 
 namespace G = DNDS::Geom;
 namespace E = DNDS::Geom::Elem;
@@ -14,6 +16,104 @@ static G::tSmallCoords Coordinates(std::initializer_list<G::tPoint> points)
     for (const auto &point : points)
         result.col(column++) = point;
     return result;
+}
+
+TEST_CASE("Bilinear face fans have certified error and orientation-independent shared geometry")
+{
+    // Independent analytic graph F(u,v)=(u,v,u*v). The center fan has
+    // error 1/4 at (1/2,1/2); its refinement error is exactly 1/(4*n*n).
+    auto coordinates = Coordinates({{-1, -1, 1}, {1, -1, -1}, {1, 1, 1}, {-1, 1, -1}});
+    const Q::P1GeometryView face(E::Quad4, coordinates.data(), 4);
+    for (unsigned level = 0; level <= 3; ++level)
+    {
+        const auto certificate = Q::CertifyBilinearFace(face, level);
+        CHECK(certificate.status == Q::QueryStatus::Inside);
+        CHECK(certificate.parameterDeviation.lower == std::ldexp(.25, -2 * int(level)));
+        CHECK(certificate.parameterDeviation.upper == certificate.parameterDeviation.lower);
+        CHECK(certificate.minimumProjectedJacobian.lower == 1);
+        CHECK(certificate.minimumProjectedJacobian.upper == 1);
+    }
+    const auto prepared = Q::QuadFaceApproximation::Prepare(face, {.02, 8, 4096});
+    CHECK(prepared.Certificate().status == Q::QueryStatus::Inside);
+    CHECK(prepared.Level() == 2);
+    CHECK(prepared.Triangles().size() == 64);
+    CHECK(prepared.Vertices().size() == 41);
+    for (size_t node = 0; node < prepared.Vertices().size(); ++node)
+    {
+        const auto ref = prepared.ReferenceVertices()[node];
+        const auto point = prepared.Vertices()[node].Approximate();
+        CHECK(point.errorUpper == 0);
+        CHECK(point.value == G::tPoint(ref[0], ref[1], ref[0] * ref[1]));
+    }
+    auto triangles = [](const Q::QuadFaceApproximation &surface)
+    {
+        std::set<std::array<std::string, 3>> keys;
+        for (const auto &triangle : surface.Triangles())
+        {
+            std::array<std::string, 3> key;
+            for (size_t vertex = 0; vertex < 3; ++vertex)
+                key[vertex] = surface.Vertices().at(triangle[vertex]).CanonicalEncoding();
+            std::sort(key.begin(), key.end());
+            CHECK(keys.insert(key).second);
+        }
+        return keys;
+    };
+    const auto expected = triangles(prepared);
+    for (int reverse : {-1, 1})
+        for (int shift = 0; shift < 4; ++shift)
+        {
+            G::tSmallCoords reordered(3, 4);
+            for (int node = 0; node < 4; ++node)
+                reordered.col(node) = coordinates.col((shift + reverse * node + 4) % 4);
+            const auto other = Q::QuadFaceApproximation::Prepare(Q::P1GeometryView(E::Quad4, reordered.data(), 4), {.02, 8, 4096});
+            CHECK(other.Certificate().status == Q::QueryStatus::Inside);
+            CHECK(other.Certificate().parameterDeviation.upper == .015625);
+            CHECK(triangles(other) == expected);
+        }
+    Q::RigidCayleyPath path;
+    path.dimension = 3;
+    path.q1[2] = 1;
+    const auto rotated = Q::QuadFaceApproximation::Prepare(Q::PosedGeometryView(face, Q::RigidPose::At(path, 1)), {.02, 8, 4096});
+    for (size_t node = 0; node < rotated.Vertices().size(); ++node)
+    {
+        const auto ref = rotated.ReferenceVertices()[node];
+        const auto point = rotated.Vertices()[node].Approximate();
+        CHECK(point.errorUpper == 0);
+        CHECK(point.value == G::tPoint(-ref[1], ref[0], ref[0] * ref[1]));
+    }
+    coordinates.setZero();
+    CHECK(triangles(prepared) == expected);
+    CHECK(prepared.OriginalBounds().lower == G::tPoint(-1, -1, -1));
+    CHECK(prepared.OriginalBounds().upper == G::tPoint(1, 1, 1));
+}
+
+TEST_CASE("Bilinear face caps and unresolved geometry never claim an accepted approximation")
+{
+    const auto graph = Coordinates({{-1, -1, 1}, {1, -1, -1}, {1, 1, 1}, {-1, 1, -1}});
+    const Q::P1GeometryView face(E::Quad4, graph.data(), 4);
+    for (const auto settings : {Q::QuadFaceApproximationSettings{.001, 2, 4096}, {.001, 8, 64}, {0, 8, 64}})
+    {
+        const auto capped = Q::QuadFaceApproximation::Prepare(face, settings);
+        CHECK(capped.Certificate().status == Q::QueryStatus::Uncertain);
+        CHECK(capped.Triangles().empty());
+        CHECK(capped.Vertices().empty());
+    }
+    const auto planar = E::GetStandardCoord(E::Quad4);
+    const auto flat = Q::QuadFaceApproximation::Prepare(Q::P1GeometryView(E::Quad4, planar.data(), 4), {0, 0, 4});
+    CHECK(flat.Certificate().status == Q::QueryStatus::Inside);
+    CHECK(flat.Certificate().parameterDeviation.upper == 0);
+    CHECK(flat.Triangles().size() == 4);
+    const auto folded = Coordinates({{-1, -1, 0}, {1, 1, 0}, {1, -1, 0}, {-1, 1, 0}});
+    CHECK(Q::CertifyBilinearFace(Q::P1GeometryView(E::Quad4, folded.data(), 4), 0).status == Q::QueryStatus::Degenerate);
+    const auto concave = Coordinates({{0, 0, 0}, {1, 0, 0}, {.25, .25, 0}, {0, 1, 0}});
+    CHECK(Q::CertifyBilinearFace(Q::P1GeometryView(E::Quad4, concave.data(), 4), 0).status == Q::QueryStatus::Uncertain);
+    const auto triangle = E::GetStandardCoord(E::Tri3);
+    CHECK(Q::QuadFaceApproximation::Prepare(Q::P1GeometryView(E::Tri3, triangle.data(), 3), {1, 0, 4}).Certificate().status == Q::QueryStatus::Unsupported);
+    CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {-1, 0, 4}));
+    CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {std::numeric_limits<double>::infinity(), 0, 4}));
+    CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {std::numeric_limits<double>::quiet_NaN(), 0, 4}));
+    CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {1, 31, 4}));
+    CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {1, 0, 3}));
 }
 
 TEST_CASE("Affine enclosures use the actual inverse and outward rounding")
