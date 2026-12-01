@@ -24,6 +24,12 @@ an ideal motion trajectory. Public measure and interpolation enclosures round
 outward and compare their endpoints against the rational result. The predicate
 translation unit explicitly disables fast-math reassociation/finite assumptions.
 
+`AffineImageBounds` and `AffinePreimageBounds` enclose the actual affine map
+represented by the coefficients. The latter computes an exact inverse and
+rejects a singular matrix; approximate orthogonality is not a substitute.
+`Diameter` encloses the maximum nodal distance and `NonnegativeSumUpper`
+safely combines nonnegative geometric margins.
+
 `PointCell` distinguishes inside, boundary, outside, unsupported, degenerate
 and inverted geometry. It returns approximate reference coordinates plus
 outward enclosures for barycentric weights. For an embedded segment or
@@ -70,5 +76,6 @@ Maintained tests cover analytic clipping areas/volumes, boundary tangencies,
 subnormal-coordinate signs, inverted/degenerate input, all P2 refusals,
 interpolation error, outward sweep padding, six-tetrahedron cube coverage,
 duplicate support and an overlap-plus-gap case that defeats naive area sums.
-Mapped-cell inclusion adapters, distance-to-boundary certificates and batched
-distributed FG support preparation remain separate implementation work.
+Mapped-cell inclusion adapters and distance-to-boundary certificates remain
+separate implementation work. [TreeOverset](TreeOverset.md) routes complete
+distributed FG support and carries finite field errors into the BG stack.

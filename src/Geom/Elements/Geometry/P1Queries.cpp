@@ -275,6 +275,93 @@ namespace DNDS::Geom::ElementsGeometry
         return Elem::DispatchElementType(type, [](auto traits)
                                          { return GeometryQueryTraits<decltype(traits)::elemType>::Capabilities(); });
     }
+
+    namespace
+    {
+        using ExactMatrix = std::array<ExactPoint, 3>;
+        QueryBox AffineBounds(const QueryBox &box, const ExactMatrix &matrix, const ExactPoint &offset)
+        {
+            box.Validate();
+            QueryBox result;
+            for (int row = 0; row < 3; ++row)
+            {
+                Rational lower = offset[row], upper = offset[row];
+                for (int col = 0; col < 3; ++col)
+                {
+                    const Rational a = matrix[row][col] * Rational(box.lower[col]);
+                    const Rational b = matrix[row][col] * Rational(box.upper[col]);
+                    lower += std::min(a, b);
+                    upper += std::max(a, b);
+                }
+                result.lower[row] = Enclose(lower).lower;
+                result.upper[row] = Enclose(upper).upper;
+            }
+            result.Validate();
+            return result;
+        }
+        ExactMatrix Matrix(const tGPoint &matrix)
+        {
+            DNDS_check_throw_info(matrix.allFinite(), "nonfinite affine matrix");
+            ExactMatrix result;
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    result[row][col] = Rational(matrix(row, col));
+            return result;
+        }
+    }
+
+    QueryBox AffineImageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset)
+    {
+        DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
+        return AffineBounds(box, Matrix(matrix), Exact(offset));
+    }
+
+    real NonnegativeSumUpper(real a, real b)
+    {
+        DNDS_check_throw_info(std::isfinite(a) && std::isfinite(b) && a >= 0 && b >= 0, "invalid nonnegative margin");
+        const real result = Enclose(Rational(a) + Rational(b)).upper;
+        DNDS_check_throw_info(std::isfinite(result), "margin addition overflow");
+        return result;
+    }
+
+    QueryBox AffinePreimageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset)
+    {
+        DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
+        auto a = Matrix(matrix);
+        ExactMatrix inverse{};
+        for (int axis = 0; axis < 3; ++axis)
+            inverse[axis][axis] = 1;
+        for (int col = 0; col < 3; ++col)
+        {
+            int pivot = col;
+            while (pivot < 3 && a[pivot][col] == 0)
+                ++pivot;
+            DNDS_check_throw_info(pivot < 3, "singular affine matrix");
+            std::swap(a[col], a[pivot]);
+            std::swap(inverse[col], inverse[pivot]);
+            const Rational scale = a[col][col];
+            for (int j = 0; j < 3; ++j)
+            {
+                a[col][j] /= scale;
+                inverse[col][j] /= scale;
+            }
+            for (int row = 0; row < 3; ++row)
+                if (row != col)
+                {
+                    const Rational factor = a[row][col];
+                    for (int j = 0; j < 3; ++j)
+                    {
+                        a[row][j] -= factor * a[col][j];
+                        inverse[row][j] -= factor * inverse[col][j];
+                    }
+                }
+        }
+        ExactPoint translated{};
+        const auto exactOffset = Exact(offset);
+        for (int row = 0; row < 3; ++row)
+            translated[row] = -Dot(inverse[row], exactOffset);
+        return AffineBounds(box, inverse, translated);
+    }
     P1GeometryView::P1GeometryView(Elem::ElemType type, const real *coordinates, index nodes)
         : _type(type), _coordinates(coordinates), _nodes(nodes)
     {
@@ -289,6 +376,18 @@ namespace DNDS::Geom::ElementsGeometry
         result.lower = Coordinates().rowwise().minCoeff();
         result.upper = Coordinates().rowwise().maxCoeff();
         return result;
+    }
+    ScalarInterval P1GeometryView::Diameter() const
+    {
+        const auto nodes = Nodes(*this);
+        Rational squared = 0;
+        for (size_t i = 0; i < nodes.size(); ++i)
+            for (size_t j = 0; j < i; ++j)
+            {
+                const auto difference = Subtract(nodes[i], nodes[j]);
+                squared = std::max(squared, Dot(difference, difference));
+            }
+        return SquareRoot(squared);
     }
     tPoint P1GeometryView::ReferenceMap(const tPoint &reference) const
     {

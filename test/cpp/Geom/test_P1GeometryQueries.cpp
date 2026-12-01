@@ -16,6 +16,36 @@ static G::tSmallCoords Coordinates(std::initializer_list<G::tPoint> points)
     return result;
 }
 
+TEST_CASE("Affine enclosures use the actual inverse and outward rounding")
+{
+    Q::QueryBox box{{0, 0, 0}, {1, 2, 3}};
+    G::tGPoint matrix = G::tGPoint::Identity();
+    matrix(0, 0) = 2;
+    matrix(0, 1) = .5;
+    matrix(1, 0) = -.25;
+    const G::tPoint offset{.25, -.5, 2};
+    const auto mapped = Q::AffineImageBounds(box, matrix, offset);
+    CHECK(mapped.lower == G::tPoint(.25, -.75, 2));
+    CHECK(mapped.upper == G::tPoint(3.25, 1.5, 5));
+    const auto inverse = Q::AffinePreimageBounds(mapped, matrix, offset);
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        CHECK(inverse.lower[axis] <= box.lower[axis]);
+        CHECK(inverse.upper[axis] >= box.upper[axis]);
+    }
+    matrix = G::tGPoint::Zero();
+    CHECK_THROWS(Q::AffinePreimageBounds(box, matrix, offset));
+    matrix = G::tGPoint::Identity();
+    const double tiny = std::numeric_limits<double>::denorm_min();
+    const auto shifted = Q::AffineImageBounds({{1, 0, 0}, {1, 0, 0}}, matrix, {tiny, 0, 0});
+    CHECK(shifted.lower[0] == 1);
+    CHECK(shifted.upper[0] == std::nextafter(1., 2.));
+    const auto coordinates = Coordinates({{0, 0, 0}, {3, 0, 0}, {0, 4, 0}});
+    const auto diameter = Q::P1GeometryView(E::Tri3, coordinates.data(), 3).Diameter();
+    CHECK(diameter.lower == 5);
+    CHECK(diameter.upper == 5);
+}
+
 TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order geometry")
 {
     for (auto type : {E::Line2, E::Tri3, E::Quad4, E::Tet4, E::Hex8, E::Prism6, E::Pyramid5})

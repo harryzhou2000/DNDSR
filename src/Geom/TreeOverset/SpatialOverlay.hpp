@@ -1,0 +1,202 @@
+#pragma once
+
+#include "MaterialGeometry.hpp"
+#include "RootGeometry.hpp"
+#include <cstring>
+#include <set>
+
+namespace DNDS::Geom::TreeOverset
+{
+    struct OverlayCounters
+    {
+        uint64_t ownedPrimitives = 0, requestedIncidences = 0, servedIncidences = 0;
+        uint64_t remoteRequestedIncidences = 0, remoteServedIncidences = 0;
+        uint64_t geometrySentBytes = 0, geometryReceivedBytes = 0;
+        /// Owner/row requests in the Runtime route, separate from payload.
+        uint64_t routeRequestRows = 0;
+        DyadicTree::TreeQueryCounters treeQueries;
+        Setup::ExchangeCounters headers;
+    };
+
+    struct OverlayIncidence
+    {
+        index leaf = -1, sourceRow = -1;
+        int sourceRank = -1;
+        MaterialCell material;
+    };
+
+    inline uint64_t RealBits(real value)
+    {
+        static_assert(sizeof(real) == sizeof(uint64_t));
+        uint64_t result;
+        std::memcpy(&result, &value, sizeof(result));
+        return result;
+    }
+
+    /// Complete cell-envelope incidence service. Geometry is sent only to BG
+    /// leaves touching each body's declared padding. It retains the original
+    /// owner-to-support route for all-hit votes and active-only donor filtering.
+    /// Each collective includes ranks without any FG or without any BG leaves.
+    /// Storage is owned primitives + received incidences + O(P) route metadata.
+    template <int dim>
+    class SpatialOverlay
+    {
+        struct State
+        {
+            DyadicTree::DistributedDyadicTree<dim> tree;
+            Cartesian::CartesianRoot<dim> root;
+            uint64_t revision;
+            std::shared_ptr<const std::vector<MaterialCell>> owned;
+            std::vector<real> padding;
+            std::vector<OverlayIncidence> support;
+            Runtime::Array<index> leafSupport;
+            std::optional<Runtime::RowTransferPlan> route;
+            OverlayCounters counters;
+            State(DyadicTree::DistributedDyadicTree<dim> t, Cartesian::CartesianRoot<dim> r, uint64_t v)
+                : tree(std::move(t)), root(r), revision(v) {}
+        };
+        std::shared_ptr<const State> _state;
+        explicit SpatialOverlay(std::shared_ptr<const State> state) : _state(std::move(state)) {}
+
+    public:
+        static SpatialOverlay Build(const DyadicTree::DistributedDyadicTree<dim> &tree,
+                                    const Cartesian::CartesianRoot<dim> &root,
+                                    std::vector<MaterialCell> owned, std::vector<real> padding,
+                                    uint64_t revision)
+        {
+            const auto context = tree.Context();
+            const MPIInfo mpi(context->Communicator());
+            Setup::AgreeControl(context, std::array<uint64_t, 4>{uint64_t(dim), tree.Generation(), revision, padding.size()});
+            std::shared_ptr<State> result;
+            std::vector<DyadicTree::LatticeBox<dim>> boxes;
+            Runtime::Array<real> geometry;
+            context->LocalStage([&]
+                                {
+                result = std::make_shared<State>(tree, root, revision);
+                result->owned = std::make_shared<const std::vector<MaterialCell>>(std::move(owned));
+                result->padding = padding;
+                const RootGeometry<dim> world(root, tree.Topology().Height());
+                for (real radius : padding)
+                    DNDS_check_throw_info(std::isfinite(radius) && radius >= 0, "invalid body support padding");
+                std::set<std::tuple<uint32_t, MaterialRole, index>> unique;
+                boxes.reserve(result->owned->size());
+                for (const auto &cell : *result->owned)
+                {
+                    cell.Validate(dim);
+                    DNDS_check_throw_info(cell.body < padding.size(), "material body has no agreed support contract");
+                    DNDS_check_throw_info(unique.emplace(cell.body, cell.role, cell.persistentId).second, "duplicate owned material identity");
+                    DNDS_check_throw_info(cell.Geometry().ValidateGeometry() == ElementsGeometry::QueryStatus::Inside,
+                                          "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
+                    boxes.push_back(*world.LatticeEnclosure(world.Expand(cell.Geometry().Bounds(), padding[cell.body]), true));
+                }
+                geometry = Runtime::BuildArrayRows<real>(result->owned->size(), [](size_t) { return size_t(41); },
+                    [&](size_t row, auto out)
+                    {
+                        const auto &cell = (*result->owned)[row];
+                        std::copy(cell.coordinates.begin(), cell.coordinates.end(), out.begin());
+                        std::copy(cell.distance.begin(), cell.distance.end(), out.begin() + 24);
+                        std::copy(cell.nodalError.begin(), cell.nodalError.end(), out.begin() + 32);
+                        out[40] = cell.interpolationError;
+                    }, 41);
+                result->counters.ownedPrimitives = result->owned->size(); });
+            for (real radius : padding)
+                Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(radius)});
+            Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(root.side)});
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(root.origin[axis])});
+                for (int row = 0; row < dim; ++row)
+                    Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(root.axes[row][axis])});
+            }
+            const auto touched = tree.IntersectBoxes(boxes);
+            std::vector<std::array<uint64_t, 6>> headers;
+            std::vector<std::vector<index>> peers;
+            context->LocalStage([&]
+                                {
+                result->counters.treeQueries = touched.counters;
+                peers.resize(size_t(mpi.size));
+                const auto read = touched.leaves.Read();
+                for (size_t row = 0; row < result->owned->size(); ++row)
+                {
+                    const auto &cell = (*result->owned)[row];
+                    const auto hits = read.View()[row];
+                    DNDS_check_throw_info(!hits.empty(), "complete material envelope has no BG support");
+                    result->counters.requestedIncidences += hits.size();
+                    for (const auto &hit : hits)
+                    {
+                        peers[size_t(hit.owner)].push_back(index(headers.size()));
+                        headers.push_back({uint64_t(hit.local), row, cell.body, uint64_t(cell.role), uint64_t(cell.type), uint64_t(cell.persistentId)});
+                        result->counters.remoteRequestedIncidences += hit.owner != mpi.rank;
+                    }
+                } });
+            const auto incoming = Setup::ExchangeRecords(context, headers, peers);
+            std::vector<Runtime::RowRequest> requests;
+            context->LocalStage([&]
+                                {
+                result->counters.headers = incoming.counters;
+                result->counters.servedIncidences = incoming.rows.RowCount();
+                result->support.resize(size_t(incoming.rows.RowCount()));
+                requests.reserve(result->support.size());
+                const auto read = incoming.rows.Read();
+                for (int rank = 0; rank < mpi.size; ++rank)
+                    for (index row = incoming.sourceOffsets[size_t(rank)]; row < incoming.sourceOffsets[size_t(rank) + 1]; ++row)
+                    {
+                        const auto fields = read.View()[size_t(row)];
+                        DNDS_check_throw_info(fields[0] < uint64_t(tree.OwnedCount()) && fields[1] <= uint64_t(INT64_MAX), "invalid overlay incidence row");
+                        DNDS_check_throw_info(fields[2] < padding.size() && fields[3] <= 1 && fields[4] < Elem::ElemType_NUM && fields[5] <= uint64_t(INT64_MAX), "invalid overlay material header");
+                        auto &support = result->support[size_t(row)];
+                        support.leaf = index(fields[0]);
+                        support.sourceRow = index(fields[1]);
+                        support.sourceRank = rank;
+                        support.material.body = uint32_t(fields[2]);
+                        support.material.role = MaterialRole(fields[3]);
+                        support.material.type = Elem::ElemType(fields[4]);
+                        support.material.persistentId = index(fields[5]);
+                        requests.push_back({rank, support.sourceRow, row});
+                        result->counters.remoteServedIncidences += rank != mpi.rank;
+                    }
+                result->counters.routeRequestRows = requests.size(); });
+            result->route.emplace(context, index(result->owned->size()), index(result->support.size()), requests);
+            const Runtime::PayloadPlan payload(*result->route, geometry.Layout(), Runtime::ElementSchema::Arithmetic<real>());
+            Runtime::Array<real> received;
+            context->LocalStage([&]
+                                { received = Runtime::Array<real>(payload.DestinationLayout()); });
+            auto binding = payload.Bind(geometry, received);
+            auto operation = binding.Begin();
+            operation.Wait();
+            context->LocalStage([&]
+                                {
+                const auto values = received.Read();
+                std::vector<std::vector<index>> incidence(size_t(tree.OwnedCount()));
+                for (size_t row = 0; row < result->support.size(); ++row)
+                {
+                    auto &support = result->support[row];
+                    const auto fields = values.View()[row];
+                    DNDS_check_throw_info(fields.size() == 41, "incomplete material geometry payload");
+                    std::copy_n(fields.begin(), 24, support.material.coordinates.begin());
+                    std::copy_n(fields.begin() + 24, 8, support.material.distance.begin());
+                    std::copy_n(fields.begin() + 32, 8, support.material.nodalError.begin());
+                    support.material.interpolationError = fields[40];
+                    support.material.Validate(dim);
+                    incidence[size_t(support.leaf)].push_back(index(row));
+                }
+                result->leafSupport = Runtime::BuildArrayRows<index>(incidence.size(),
+                    [&](size_t row) { return incidence[row].size(); },
+                    [&](size_t row, auto out) { std::copy(incidence[row].begin(), incidence[row].end(), out.begin()); });
+                result->counters.geometrySentBytes = result->counters.remoteRequestedIncidences * 41 * sizeof(real);
+                result->counters.geometryReceivedBytes = result->counters.remoteServedIncidences * 41 * sizeof(real); });
+            return SpatialOverlay(std::move(result));
+        }
+
+        const auto &Tree() const { return _state->tree; }
+        const auto &Root() const { return _state->root; }
+        const auto &Owned() const { return *_state->owned; }
+        const auto &Support() const { return _state->support; }
+        const auto &Padding() const { return _state->padding; }
+        auto ReadLeafSupport() const { return _state->leafSupport.Read(); }
+        const Runtime::RowTransferPlan &SourceToSupport() const { return *_state->route; }
+        const OverlayCounters &Counters() const { return _state->counters; }
+        uint64_t Revision() const { return _state->revision; }
+        std::shared_ptr<const void> Publication() const { return _state; }
+    };
+}

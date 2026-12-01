@@ -1,0 +1,341 @@
+#pragma once
+
+#include "SpatialOverlay.hpp"
+#include <map>
+
+namespace DNDS::Geom::TreeOverset
+{
+    struct AssemblyMargins
+    {
+        std::vector<real> displacement;
+        real overlap = 0, clearance = 0;
+        size_t coverPieceLimit = 4096;
+
+        real CoverageRadius(size_t body) const
+        {
+            return ElementsGeometry::NonnegativeSumUpper(overlap, displacement.at(body));
+        }
+        void Validate() const
+        {
+            DNDS_check_throw_info(std::isfinite(overlap) && overlap >= 0 && std::isfinite(clearance) && clearance >= 0,
+                                  "overset margins must be finite and nonnegative");
+            DNDS_check_throw_info(coverPieceLimit > 0, "union-cover resource limit must be positive");
+            for (size_t body = 0; body < displacement.size(); ++body)
+                (void)CoverageRadius(body);
+        }
+    };
+
+    enum class DistanceTag : uint8_t
+    {
+        Exterior,
+        Finite,
+        Solid
+    };
+    struct DistanceSample
+    {
+        DistanceTag tag = DistanceTag::Exterior;
+        ElementsGeometry::ScalarInterval value{};
+        index donorId = -1;
+    };
+    template <int dim>
+    struct BodyDistanceStack
+    {
+        uint32_t body = 0;
+        /// Geometric corners in axis-bit order, followed by the cell center.
+        std::array<DistanceSample, (1u << dim) + 1> samples;
+        bool available = false, reserved = false;
+    };
+    struct AssemblyCounters
+    {
+        uint64_t pointTests = 0, reservationTests = 0, guardTests = 0;
+        uint64_t gapPairs = 0, gapErasedLeaves = 0, stackEntries = 0;
+        uint64_t coverQueries = 0, coverProcessedCells = 0, uncertainCovers = 0, peakCoverPieces = 0;
+        uint64_t activeForeground = 0, activeBackground = 0;
+        uint64_t gapSentBytes = 0, gapReceivedBytes = 0;
+        uint64_t voteSentBytes = 0, voteReceivedBytes = 0;
+        uint64_t activeSentBytes = 0, activeReceivedBytes = 0;
+        DyadicTree::TreeQueryCounters gapQueries;
+    };
+
+    /// Immutable reference-time assembly. Its guarantees during motion are
+    /// conditional on forward/inverse displacement admission against Margins;
+    /// this type does not infer a continuous-path bound from endpoint samples.
+    template <int dim>
+    class Assembly
+    {
+        struct State
+        {
+            SpatialOverlay<dim> overlay;
+            AssemblyMargins margins;
+            Runtime::Array<int64_t> base, permission, holeWitness;
+            Runtime::Array<uint8_t> foregroundActive, backgroundActive, supportActive;
+            std::vector<std::vector<BodyDistanceStack<dim>>> stack;
+            AssemblyCounters counters;
+            State(SpatialOverlay<dim> source, AssemblyMargins settings)
+                : overlay(std::move(source)), margins(std::move(settings)) {}
+        };
+        std::shared_ptr<const State> _state;
+        explicit Assembly(std::shared_ptr<const State> state) : _state(std::move(state)) {}
+
+        template <class T>
+        static Runtime::Array<T> Filled(size_t count, T value)
+        {
+            return Runtime::BuildArrayRows<T>(count, [](size_t)
+                                              { return size_t(1); }, [&](size_t, auto out)
+                                              { out[0] = value; }, 1);
+        }
+        static std::pair<uint64_t, uint64_t> TransferBytes(const Runtime::RowTransferPlan &route, size_t width)
+        {
+            const MPIInfo mpi(route.Communicator());
+            uint64_t sent = 0, received = 0;
+            for (int peer = 0; peer < mpi.size; ++peer)
+                if (peer != mpi.rank)
+                {
+                    sent += route.SendRows()[size_t(peer)].size() * width;
+                    received += route.ReceiveRows()[size_t(peer)].size() * width;
+                }
+            return {sent, received};
+        }
+        static bool GuardTouches(const OverlayIncidence &record, const ElementsGeometry::QueryBox &box,
+                                 const AssemblyMargins &margins)
+        {
+            return RootGeometry<dim>::Intersects(
+                RootGeometry<dim>::Expand(record.material.Geometry().Bounds(), margins.displacement[record.material.body]), box);
+        }
+
+    public:
+        /// BG_ONLY and multiply reserved both forbid FG; keeping their base
+        /// labels distinct makes wall-reservation evidence directly inspectable.
+        static constexpr int64_t BackgroundOnly = -1, MultiplyReserved = -2;
+
+        static Assembly Prepare(SpatialOverlay<dim> overlay, AssemblyMargins margins)
+        {
+            const auto &tree = overlay.Tree();
+            const auto context = tree.Context();
+            Setup::AgreeControl(context, std::array<uint64_t, 4>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim});
+            context->LocalStage([&]
+                                {
+                margins.Validate();
+                DNDS_check_throw_info(margins.displacement.size() == overlay.Padding().size(), "body margin/support count mismatch");
+                for (size_t body = 0; body < margins.displacement.size(); ++body)
+                    DNDS_check_throw_info(overlay.Padding()[body] >= margins.CoverageRadius(body), "overlay padding is smaller than motion/overlap contract"); });
+            Setup::AgreeControl(context, std::array<uint64_t, 2>{RealBits(margins.overlap), RealBits(margins.clearance)});
+            for (real mu : margins.displacement)
+                Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(mu)});
+            std::shared_ptr<State> result;
+            std::vector<DyadicTree::LatticeBox<dim>> gapBoxes;
+            context->LocalStage([&]
+                                {
+                result = std::make_shared<State>(overlay, margins);
+                result->base = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
+                result->permission = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
+                result->stack.resize(size_t(tree.OwnedCount()));
+                gapBoxes.reserve(size_t(tree.OwnedCount()));
+                const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
+                const auto membership = overlay.ReadLeafSupport();
+                auto base = result->base.Write();
+                for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
+                {
+                    const auto key = tree.OwnedNode(leaf);
+                    const auto box = world.CellBounds(key);
+                    gapBoxes.push_back(*world.LatticeEnclosure(world.Expand(box, margins.clearance)));
+                    std::map<uint32_t, BodyDistanceStack<dim>> stack;
+                    std::array<tPoint, (1u << dim) + 1> points;
+                    for (unsigned sample = 0; sample < points.size(); ++sample)
+                        points[sample] = world.Sample(key, sample);
+                    for (index record : membership.View()[size_t(leaf)])
+                    {
+                        const auto &support = overlay.Support()[size_t(record)];
+                        const auto &cell = support.material;
+                        auto &body = stack[cell.body];
+                        body.body = cell.body;
+                        const auto geometry = cell.Geometry();
+                        if (cell.role == MaterialRole::Solid)
+                        {
+                            ++result->counters.reservationTests;
+                            body.reserved |= geometry.ClipCellBox(world.Expand(box, margins.displacement[cell.body])).HasContact();
+                        }
+                        else
+                        {
+                            ++result->counters.guardTests;
+                            body.available |= GuardTouches(support, box, margins);
+                        }
+                        for (unsigned sample = 0; sample < points.size(); ++sample)
+                        {
+                            auto &value = body.samples[sample];
+                            if (value.tag == DistanceTag::Solid)
+                                continue;
+                            ++result->counters.pointTests;
+                            const auto located = geometry.PointCell(points[sample]);
+                            if (!located.Contained())
+                                continue;
+                            if (cell.role == MaterialRole::Solid)
+                            {
+                                value = {DistanceTag::Solid, {}, -1};
+                                continue;
+                            }
+                            if (value.tag == DistanceTag::Exterior || cell.persistentId < value.donorId)
+                                value = {DistanceTag::Finite, ElementsGeometry::InterpolateScalar(located,
+                                    cell.distance.data(), cell.nodalError.data(), located.count, cell.interpolationError), cell.persistentId};
+                        }
+                    }
+                    int64_t reservation = BackgroundOnly, chosen = BackgroundOnly;
+                    real score = std::numeric_limits<real>::infinity();
+                    for (const auto &[bodyId, body] : stack)
+                    {
+                        if (body.reserved)
+                            reservation = reservation == BackgroundOnly ? int64_t(bodyId) : MultiplyReserved;
+                        if (body.available)
+                        {
+                            // Priority is a recorded heuristic, not a coverage
+                            // certificate. Prefer finite center data, otherwise
+                            // finite corners, otherwise stable body identity.
+                            real priority = std::numeric_limits<real>::infinity();
+                            const auto &center = body.samples[1u << dim];
+                            if (center.tag == DistanceTag::Finite)
+                                priority = center.value.upper;
+                            else
+                                for (const auto &sample : body.samples)
+                                    if (sample.tag == DistanceTag::Finite)
+                                        priority = std::min(priority, sample.value.upper);
+                            if (chosen == BackgroundOnly || priority < score)
+                            {
+                                chosen = int64_t(bodyId);
+                                score = priority;
+                            }
+                        }
+                        result->stack[size_t(leaf)].push_back(body);
+                    }
+                    result->counters.stackEntries += stack.size();
+                    base.View()(size_t(leaf), 0) = reservation == BackgroundOnly ? chosen : reservation;
+                } });
+
+            // Read the same unmodified base publication for every gap test.
+            // No rank-local erosion order can feed back into another decision.
+            const auto neighbors = tree.IntersectBoxes(gapBoxes);
+            std::vector<Runtime::RowRequest> gapRequests;
+            std::vector<size_t> gapOffsets;
+            context->LocalStage([&]
+                                {
+                result->counters.gapQueries = neighbors.counters;
+                const auto read = neighbors.leaves.Read();
+                gapOffsets.push_back(0);
+                for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
+                {
+                    for (const auto &neighbor : read.View()[size_t(leaf)])
+                        gapRequests.push_back({neighbor.owner, neighbor.local, index(gapRequests.size())});
+                    gapOffsets.push_back(gapRequests.size());
+                }
+                result->counters.gapPairs = gapRequests.size(); });
+            const Runtime::RowTransferPlan gapRoute(context, tree.OwnedCount(), index(gapRequests.size()), gapRequests);
+            const Runtime::PayloadPlan gapPayload(gapRoute, result->base.Layout(), Runtime::ElementSchema::Arithmetic<int64_t>());
+            Runtime::Array<int64_t> gapValues;
+            context->LocalStage([&]
+                                { gapValues = Runtime::Array<int64_t>(gapPayload.DestinationLayout()); });
+            auto gapBinding = gapPayload.Bind(result->base, gapValues);
+            auto gapOperation = gapBinding.Begin();
+            gapOperation.Wait();
+            Runtime::Array<uint8_t> votes;
+            context->LocalStage([&]
+                                {
+                std::tie(result->counters.gapSentBytes, result->counters.gapReceivedBytes) = TransferBytes(gapRoute, sizeof(int64_t));
+                const auto base = result->base.Read(), neighbor = gapValues.Read();
+                auto permission = result->permission.Write();
+                for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
+                {
+                    const auto label = base.View()(size_t(leaf), 0);
+                    bool conflict = false;
+                    if (label >= 0)
+                        for (size_t row = gapOffsets[size_t(leaf)]; row < gapOffsets[size_t(leaf) + 1]; ++row)
+                        {
+                            const auto other = neighbor.View()(row, 0);
+                            conflict |= other >= 0 && other != label;
+                        }
+                    permission.View()(size_t(leaf), 0) = conflict ? BackgroundOnly : label;
+                    result->counters.gapErasedLeaves += conflict;
+                }
+                const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
+                votes = Runtime::BuildArrayRows<uint8_t>(overlay.Support().size(), [](size_t) { return size_t(1); },
+                    [&](size_t row, auto out)
+                    {
+                        const auto &support = overlay.Support()[row];
+                        const bool foreground = support.material.role == MaterialRole::Foreground;
+                        const bool touches = foreground && GuardTouches(support, world.CellBounds(tree.OwnedNode(support.leaf)), margins);
+                        result->counters.guardTests += foreground;
+                        out[0] = uint8_t(!touches || permission.View()(size_t(support.leaf), 0) == int64_t(support.material.body));
+                    }, 1);
+                result->foregroundActive = Filled<uint8_t>(overlay.Owned().size(), 1); });
+            const auto voteRoute = overlay.SourceToSupport().Reverse();
+            const Runtime::PayloadPlan votePayload(voteRoute, votes.Layout(), Runtime::ElementSchema::Arithmetic<uint8_t>());
+            auto voteBinding = votePayload.Bind(votes, result->foregroundActive, Runtime::Reducer::Builtin<uint8_t>(Runtime::Reduction::Min));
+            auto voteOperation = voteBinding.Begin();
+            voteOperation.Wait();
+            context->LocalStage([&]
+                                {
+                std::tie(result->counters.voteSentBytes, result->counters.voteReceivedBytes) = TransferBytes(voteRoute, 1);
+                auto write = result->foregroundActive.Write();
+                for (size_t row = 0; row < overlay.Owned().size(); ++row)
+                {
+                    if (overlay.Owned()[row].role == MaterialRole::Solid)
+                        write.View()(row, 0) = 0;
+                    result->counters.activeForeground += write.View()(row, 0) != 0;
+                } });
+            const Runtime::PayloadPlan activePayload(overlay.SourceToSupport(), result->foregroundActive.Layout(), Runtime::ElementSchema::Arithmetic<uint8_t>());
+            context->LocalStage([&]
+                                { result->supportActive = Runtime::Array<uint8_t>(activePayload.DestinationLayout()); });
+            auto activeBinding = activePayload.Bind(result->foregroundActive, result->supportActive);
+            auto activeOperation = activeBinding.Begin();
+            activeOperation.Wait();
+            context->LocalStage([&]
+                                {
+                std::tie(result->counters.activeSentBytes, result->counters.activeReceivedBytes) = TransferBytes(overlay.SourceToSupport(), 1);
+                result->backgroundActive = Filled<uint8_t>(size_t(tree.OwnedCount()), 1);
+                result->holeWitness = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
+                const auto membership = overlay.ReadLeafSupport();
+                const auto active = result->supportActive.Read();
+                auto bg = result->backgroundActive.Write();
+                auto witness = result->holeWitness.Write();
+                const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
+                for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
+                {
+                    std::map<uint32_t, std::vector<ElementsGeometry::P1GeometryView>> cover;
+                    for (index row : membership.View()[size_t(leaf)])
+                    {
+                        const auto &cell = overlay.Support()[size_t(row)].material;
+                        if (cell.role == MaterialRole::Solid || active.View()(size_t(row), 0))
+                            cover[cell.body].push_back(cell.Geometry());
+                    }
+                    const auto box = world.CellBounds(tree.OwnedNode(leaf));
+                    for (const auto &[body, cells] : cover)
+                    {
+                        ++result->counters.coverQueries;
+                        const auto certificate = ElementsGeometry::CertifySimplexUnionBox(cells,
+                            world.Expand(box, margins.CoverageRadius(body)), dim, margins.coverPieceLimit);
+                        result->counters.coverProcessedCells += certificate.processedCells;
+                        result->counters.peakCoverPieces = std::max(uint64_t(certificate.peakPieces), result->counters.peakCoverPieces);
+                        result->counters.uncertainCovers += certificate.status == ElementsGeometry::QueryStatus::Uncertain;
+                        if (certificate.status == ElementsGeometry::QueryStatus::Covered)
+                        {
+                            bg.View()(size_t(leaf), 0) = 0;
+                            witness.View()(size_t(leaf), 0) = int64_t(body);
+                            break;
+                        }
+                    }
+                    result->counters.activeBackground += bg.View()(size_t(leaf), 0) != 0;
+                } });
+            return Assembly(std::move(result));
+        }
+
+        const SpatialOverlay<dim> &Overlay() const { return _state->overlay; }
+        const AssemblyMargins &Margins() const { return _state->margins; }
+        auto ReadBasePermission() const { return _state->base.Read(); }
+        auto ReadPermission() const { return _state->permission.Read(); }
+        auto ReadForegroundActive() const { return _state->foregroundActive.Read(); }
+        auto ReadBackgroundActive() const { return _state->backgroundActive.Read(); }
+        auto ReadSupportActive() const { return _state->supportActive.Read(); }
+        auto ReadHoleWitness() const { return _state->holeWitness.Read(); }
+        const auto &DistanceStack() const { return _state->stack; }
+        const AssemblyCounters &Counters() const { return _state->counters; }
+        std::shared_ptr<const void> Publication() const { return _state; }
+    };
+}

@@ -1,0 +1,268 @@
+#define DOCTEST_CONFIG_IMPLEMENT
+#include "doctest.h"
+#include "Geom/TreeOverset/Assembly.hpp"
+#include <numeric>
+
+namespace G = DNDS::Geom;
+namespace O = DNDS::Geom::TreeOverset;
+namespace D = DNDS::Geom::DyadicTree;
+namespace C = DNDS::Geom::Cartesian;
+namespace R = DNDS::Runtime;
+static DNDS::MPIInfo mpi;
+
+static O::MaterialCell Triangle(uint32_t body, DNDS::index id, O::MaterialRole role,
+                                const G::tPoint &a, const G::tPoint &b, const G::tPoint &c)
+{
+    O::MaterialCell result;
+    result.body = body;
+    result.persistentId = id;
+    result.role = role;
+    result.type = G::Elem::Tri3;
+    Eigen::Map<G::tSmallCoords> coordinates(result.coordinates.data(), 3, 3);
+    coordinates.col(0) = a;
+    coordinates.col(1) = b;
+    coordinates.col(2) = c;
+    // Intentionally imperfect supplied field. Safety must not depend on its
+    // interpretation as an exact distance or on infinitesimal error.
+    for (int node = 0; node < 3; ++node)
+    {
+        result.distance[node] = coordinates(0, node) + .125 * body;
+        result.nodalError[node] = .03125;
+    }
+    result.interpolationError = .015625;
+    return result;
+}
+
+/// Small independent fixture/oracle, regenerated analytically on test ranks.
+/// This intentionally global test vector is never used by the production
+/// assembly. Only locally assigned records are submitted to SpatialOverlay.
+static std::vector<O::MaterialCell> SquareCollar(uint32_t body, int x0, int x1, int y0, int y1,
+                                                 int sx0, int sx1, int sy0, int sy1, int resolution)
+{
+    std::vector<O::MaterialCell> result;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x)
+        {
+            const auto role = x >= sx0 && x < sx1 && y >= sy0 && y < sy1 ? O::MaterialRole::Solid : O::MaterialRole::Foreground;
+            const double h = 1. / resolution;
+            const G::tPoint a{x * h, y * h, 0}, b{(x + 1) * h, y * h, 0};
+            const G::tPoint c{(x + 1) * h, (y + 1) * h, 0}, d{x * h, (y + 1) * h, 0};
+            result.push_back(Triangle(body, DNDS::index(result.size()), role, a, b, c));
+            result.push_back(Triangle(body, DNDS::index(result.size()), role, a, c, d));
+        }
+    return result;
+}
+
+static int Owner(const O::MaterialCell &cell, bool scattered)
+{
+    return scattered ? int((cell.persistentId + 3 * cell.body) % mpi.size) : (cell.role == O::MaterialRole::Solid ? mpi.size - 1 : int(cell.body % uint32_t(mpi.size)));
+}
+
+static std::vector<O::MaterialCell> Owned(const std::vector<O::MaterialCell> &oracle, bool scattered)
+{
+    std::vector<O::MaterialCell> result;
+    for (const auto &cell : oracle)
+        if (Owner(cell, scattered) == mpi.rank)
+            result.push_back(cell);
+    return result;
+}
+
+static uint64_t Sum(uint64_t value)
+{
+    return DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(value, mpi.comm);
+}
+
+static std::vector<int> GlobalFixtureActivity(const O::Assembly<2> &assembly,
+                                              const std::vector<O::MaterialCell> &oracle, bool scattered)
+{
+    std::vector<int> result(oracle.size(), 0);
+    const auto read = assembly.ReadForegroundActive();
+    size_t local = 0;
+    for (size_t row = 0; row < oracle.size(); ++row)
+        if (Owner(oracle[row], scattered) == mpi.rank)
+            result[row] = read.View()(local++, 0);
+    DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(DNDS::MPI::ContiguousView<int>{result.data(), result.size()}, mpi.comm);
+    return result;
+}
+
+static std::vector<int> GlobalBGActivity(const O::Assembly<2> &assembly, unsigned level)
+{
+    const unsigned width = 1u << level;
+    std::vector<int> result(size_t(width) * width, 0);
+    const auto &tree = assembly.Overlay().Tree();
+    const auto read = assembly.ReadBackgroundActive();
+    const unsigned shift = tree.Topology().Height() - level;
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+    {
+        const auto key = tree.OwnedNode(row);
+        REQUIRE(key.level == level);
+        result[size_t(key.anchor[0] >> shift) + size_t(width) * (key.anchor[1] >> shift)] = read.View()(size_t(row), 0);
+    }
+    DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(DNDS::MPI::ContiguousView<int>{result.data(), result.size()}, mpi.comm);
+    return result;
+}
+
+TEST_CASE("BG moderator preserves an isolated FG including its far boundary and removes solid interior BG")
+{
+    const auto oracle = SquareCollar(0, 1, 7, 1, 7, 3, 5, 3, 5, 8);
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        auto context = R::CommunicationContext::Duplicate(mpi.comm);
+        const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, order);
+        const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+        const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, false), {margins.CoverageRadius(0)}, 1);
+        const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+        const auto fg = GlobalFixtureActivity(assembly, oracle, false);
+        for (size_t row = 0; row < oracle.size(); ++row)
+            CHECK(fg[row] == int(oracle[row].role == O::MaterialRole::Foreground));
+        const auto bg = GlobalBGActivity(assembly, 4);
+        for (unsigned y = 0; y < 16; ++y)
+            for (unsigned x = 0; x < 16; ++x)
+                CHECK(bg[x + 16 * y] == int(!(x >= 3 && x <= 12 && y >= 3 && y <= 12)));
+        CHECK(Sum(assembly.Counters().activeForeground) == 64);
+        CHECK(Sum(assembly.Counters().activeBackground) == 156);
+        CHECK(Sum(assembly.Counters().gapErasedLeaves) == 0);
+        CHECK(Sum(overlay.Counters().geometrySentBytes) == Sum(overlay.Counters().geometryReceivedBytes));
+        CHECK(Sum(overlay.Counters().headers.sentBytes) == Sum(overlay.Counters().headers.receivedBytes));
+        CHECK(Sum(assembly.Counters().voteSentBytes) == Sum(assembly.Counters().voteReceivedBytes));
+        CHECK(Sum(assembly.Counters().activeSentBytes) == Sum(assembly.Counters().activeReceivedBytes));
+        for (const auto &stack : assembly.DistanceStack())
+            for (const auto &body : stack)
+                for (const auto &sample : body.samples)
+                    if (sample.tag == O::DistanceTag::Finite)
+                        CHECK(sample.value.upper - sample.value.lower >= .09375);
+        auto bad = margins;
+        bad.displacement[0] = .125;
+        CHECK_THROWS(O::Assembly<2>::Prepare(overlay, bad));
+        CHECK(Sum(assembly.Counters().activeBackground) == 156);
+    }
+}
+
+static bool ContainsTranslated(const O::MaterialCell &cell, G::tPoint point, const G::tPoint &translation)
+{
+    point -= translation;
+    const auto coords = cell.Geometry().Coordinates();
+    // This independent cross-product oracle uses only dyadic inputs, whose
+    // products fit exactly in binary64 for this finite test fixture.
+    auto cross = [](const G::tPoint &a, const G::tPoint &b, const G::tPoint &p)
+    { return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]); };
+    const double a = cross(coords.col(0), coords.col(1), point);
+    const double b = cross(coords.col(1), coords.col(2), point);
+    const double c = cross(coords.col(2), coords.col(0), point);
+    return (a >= 0 && b >= 0 && c >= 0) || (a <= 0 && b <= 0 && c <= 0);
+}
+
+TEST_CASE("Near-contact assembly is partition independent with a simultaneous BG gap and fixed-mask translations")
+{
+    auto oracle = SquareCollar(0, 2, 10, 4, 12, 4, 8, 6, 10, 16);
+    const auto other = SquareCollar(1, 6, 14, 4, 12, 8, 12, 6, 10, 16);
+    oracle.insert(oracle.end(), other.begin(), other.end());
+    std::vector<int> referenceFG, referenceBG;
+    const O::AssemblyMargins margins{{1. / 256, 1. / 256}, 1. / 512, 1. / 128, 4096};
+    for (bool scattered : {false, true})
+    {
+        auto context = R::CommunicationContext::Duplicate(mpi.comm);
+        const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 5,
+                                                               scattered ? D::SfcOrdering::Hilbert : D::SfcOrdering::Morton);
+        const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, scattered),
+                                                         {margins.CoverageRadius(0), margins.CoverageRadius(1)}, 2);
+        const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+        const auto fg = GlobalFixtureActivity(assembly, oracle, scattered), bg = GlobalBGActivity(assembly, 5);
+        if (scattered)
+        {
+            CHECK(fg == referenceFG);
+            CHECK(bg == referenceBG);
+        }
+        else
+        {
+            referenceFG = fg;
+            referenceBG = bg;
+        }
+        CHECK(Sum(assembly.Counters().activeForeground) > 0);
+        CHECK(Sum(assembly.Counters().activeForeground) < 192);
+        CHECK(Sum(assembly.Counters().gapErasedLeaves) > 0);
+        // All selected boxes, expanded by each forward motion budget, have
+        // strict clearance from the other FG. Also exclude the foreign solid.
+        for (size_t a = 0; a < oracle.size(); ++a)
+            if (fg[a])
+                for (size_t b = 0; b < oracle.size(); ++b)
+                    if (oracle[a].body != oracle[b].body && (fg[b] || oracle[b].role == O::MaterialRole::Solid))
+                    {
+                        const auto aa = O::RootGeometry<2>::Expand(oracle[a].Geometry().Bounds(), margins.displacement[oracle[a].body]);
+                        const auto bb = O::RootGeometry<2>::Expand(oracle[b].Geometry().Bounds(), margins.displacement[oracle[b].body]);
+                        const double gap = std::max({aa.lower[0] - bb.upper[0], bb.lower[0] - aa.upper[0], aa.lower[1] - bb.upper[1], bb.lower[1] - aa.upper[1]});
+                        CHECK(gap > (fg[b] ? margins.clearance : 0));
+                    }
+        // Sample three admitted translations with the exact same masks. Solid
+        // points are excluded by the represented translated solid, not by phi.
+        for (int phase : {-1, 0, 1})
+            for (int y = 1; y < 64; ++y)
+                for (int x = 1; x < 64; ++x)
+                {
+                    const G::tPoint point{double(x) / 64, double(y) / 64, 0};
+                    bool solid = false, foreground = false;
+                    for (size_t row = 0; row < oracle.size(); ++row)
+                    {
+                        if (oracle[row].role != O::MaterialRole::Solid && !fg[row])
+                            continue;
+                        const G::tPoint translation{(oracle[row].body ? -1 : 1) * phase / 256., 0, 0};
+                        if (ContainsTranslated(oracle[row], point, translation))
+                        {
+                            solid |= oracle[row].role == O::MaterialRole::Solid;
+                            foreground |= fg[row] != 0;
+                        }
+                    }
+                    const bool background = bg[size_t(x / 2) + 32 * size_t(y / 2)] != 0;
+                    CHECK((solid || foreground || background));
+                }
+    }
+}
+
+TEST_CASE("Three-dimensional volume support and empty domains use the same complete protocol")
+{
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 6, 3, D::SfcOrdering::Hilbert);
+    std::vector<O::MaterialCell> owned;
+    std::array<int, 3> permutation{0, 1, 2};
+    DNDS::index id = 0;
+    do
+    {
+        O::MaterialCell cell;
+        cell.type = G::Elem::Tet4;
+        cell.persistentId = id++;
+        Eigen::Map<G::tSmallCoords> coords(cell.coordinates.data(), 3, 4);
+        coords.col(0).setConstant(.25);
+        coords.col(1) = coords.col(0);
+        coords(permutation[0], 1) = .75;
+        coords.col(2) = coords.col(1);
+        coords(permutation[1], 2) = .75;
+        coords.col(3).setConstant(.75);
+        if ((coords.col(1) - coords.col(0)).cross(coords.col(2) - coords.col(0)).dot(coords.col(3) - coords.col(0)) < 0)
+            coords.col(1).swap(coords.col(2));
+        if (cell.persistentId % mpi.size == mpi.rank)
+            owned.push_back(cell);
+    } while (std::next_permutation(permutation.begin(), permutation.end()));
+    const O::AssemblyMargins margins{{1. / 256}, 1. / 256, 1. / 128, 4096};
+    const auto overlay = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.CoverageRadius(0)}, 3);
+    const auto assembly = O::Assembly<3>::Prepare(overlay, margins);
+    CHECK(Sum(assembly.Counters().activeForeground) == 6);
+    CHECK(Sum(assembly.Counters().activeBackground) == 512 - 8);
+    const auto empty = O::SpatialOverlay<3>::Build(tree, {}, {}, {}, 4);
+    const auto bgOnly = O::Assembly<3>::Prepare(empty, {});
+    CHECK(Sum(bgOnly.Counters().activeBackground) == 512);
+    CHECK(Sum(bgOnly.Counters().activeForeground) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)
+        return 1;
+    mpi.setWorld();
+    int result;
+    {
+        doctest::Context context(argc, argv);
+        result = context.run();
+    }
+    DNDS::MPI::Finalize();
+    return result;
+}

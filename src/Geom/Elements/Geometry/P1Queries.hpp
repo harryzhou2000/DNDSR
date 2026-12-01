@@ -19,6 +19,12 @@ namespace DNDS::Geom::ElementsGeometry
         QueryBox Expanded(real radius) const;
     };
 
+    /// Bounds for the exact affine map represented by these coefficients.
+    /// No orthogonality or inverse-by-transpose assumption is made.
+    QueryBox AffineImageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset);
+    QueryBox AffinePreimageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset);
+    real NonnegativeSumUpper(real a, real b);
+
     enum class QueryStatus
     {
         Inside,
@@ -88,6 +94,8 @@ namespace DNDS::Geom::ElementsGeometry
         Eigen::Map<const tSmallCoords> Coordinates() const { return {_coordinates, 3, _nodes}; }
         GeometryCapabilities GetCapabilities() const { return Capabilities(_type); }
         QueryBox Bounds() const;
+        /// Outward enclosure of the maximum distance between input nodes.
+        ScalarInterval Diameter() const;
         /// Conservative sweep for any admitted displacement of every material
         /// point by at most radius. Does not infer a bound from endpoint poses.
         QueryBox SweptBounds(real radius) const { return Bounds().Expanded(radius); }
