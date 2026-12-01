@@ -53,6 +53,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t coverQueries = 0, coverProcessedCells = 0, uncertainCovers = 0, peakCoverPieces = 0;
         uint64_t coverBoxPairs = 0, coverOverlapTests = 0, partitionCovers = 0;
         uint64_t coverSeparationTests = 0, coverPlaneSeparatedPairs = 0;
+        uint64_t coverMaterialFramePairs = 0;
         uint64_t activeForeground = 0, activeBackground = 0;
         uint64_t gapSentBytes = 0, gapReceivedBytes = 0;
         uint64_t voteSentBytes = 0, voteReceivedBytes = 0;
@@ -348,6 +349,7 @@ namespace DNDS::Geom::TreeOverset
                         result->counters.coverOverlapTests += certificate.overlapTests;
                         result->counters.coverSeparationTests += certificate.separationTests;
                         result->counters.coverPlaneSeparatedPairs += certificate.planeSeparatedPairs;
+                        result->counters.coverMaterialFramePairs += certificate.materialFramePairs;
                         result->counters.partitionCovers += certificate.partitionCertificate;
                         result->counters.peakCoverPieces = std::max(uint64_t(certificate.peakPieces), result->counters.peakCoverPieces);
                         result->counters.uncertainCovers += certificate.status == ElementsGeometry::QueryStatus::Uncertain;

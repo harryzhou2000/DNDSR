@@ -234,6 +234,7 @@ namespace DNDS::Geom::ElementsGeometry
         size_t processedCells = 0, peakPieces = 0;
         size_t boxPairTests = 0, overlapTests = 0;
         size_t separationTests = 0, planeSeparatedPairs = 0;
+        size_t materialFramePairs = 0;
         bool partitionCertificate = false;
     };
 

@@ -322,6 +322,16 @@ Payload bytes count remote logical arithmetic data only; loopback, MPI framing
 and Runtime control exchanges are separate. O(P) directories/count metadata
 are allowed; no global-entity-sized production array is used.
 
+When a union query's cells share the same immutable exact rigid pose, simplex
+pair separation is proved in their original material frame. A common isometry
+preserves intersection and zero volume, so this avoids repeated arithmetic on
+large rotated rational coefficients. World-space clipping/measure certificates
+are unchanged; fallback constructs world halfspaces lazily. Distinct poses use
+world separation, and 2D material separation also requires the XY plane. The
+`coverMaterialFramePairs` counter identifies uses of this optimization. An
+exactly identity Cartesian root similarly uses its binary-representable dyadic
+coordinates directly; other roots retain conservative affine evaluation.
+
 Maintained tests include isolated-collar preservation, solid interior holes,
 near-contact reservations/gaps, fixed-mask translations, independent finite
 coverage/separation oracles, dislocated/scattered ownership, Morton/Hilbert

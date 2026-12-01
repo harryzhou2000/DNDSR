@@ -18,6 +18,7 @@ namespace DNDS::Geom::Cartesian
         DyadicTree::DyadicTopology<dim> _topology;
         tGPoint _axes = tGPoint::Identity(), _scale = tGPoint::Identity();
         tPoint _origin = tPoint::Zero();
+        bool _unitFrame = false;
 
     public:
         RootQueryGeometry(Cartesian::CartesianRoot<dim> root, unsigned height) : _root(root), _topology(height)
@@ -30,6 +31,8 @@ namespace DNDS::Geom::Cartesian
                 for (int row = 0; row < dim; ++row)
                     _axes(row, axis) = root.axes[row][axis];
             }
+            _unitFrame = root.side == 1 && (_origin.array() == 0).all() &&
+                         (_axes.array() == tGPoint::Identity().array()).all();
         }
         static ElementsGeometry::QueryBox Expand(ElementsGeometry::QueryBox box, real radius)
         {
@@ -44,10 +47,14 @@ namespace DNDS::Geom::Cartesian
         }
         ElementsGeometry::GeometryPoint WorldPoint(const ElementsGeometry::GeometryPoint &normalized) const
         {
+            if (_unitFrame)
+                return normalized;
             return normalized.AffineImage(_scale, tPoint::Zero()).AffineImage(_axes, _origin);
         }
         ElementsGeometry::GeometryPoint NormalizedPoint(const ElementsGeometry::GeometryPoint &world) const
         {
+            if (_unitFrame)
+                return world;
             return world.AffinePreimage(_axes, _origin).AffinePreimage(_scale, tPoint::Zero());
         }
         ElementsGeometry::QueryBox NormalizedCellBounds(const DyadicTree::DyadicNodeKey<dim> &key) const
@@ -64,14 +71,11 @@ namespace DNDS::Geom::Cartesian
         }
         ElementsGeometry::QueryBox CellBounds(const DyadicTree::DyadicNodeKey<dim> &key) const
         {
-            _topology.Validate(key);
-            ElementsGeometry::QueryBox normalized;
-            const real scale = real(1) / real(_topology.LatticeSize());
-            for (int axis = 0; axis < dim; ++axis)
-            {
-                normalized.lower[axis] = real(key.anchor[axis]) * scale;
-                normalized.upper[axis] = real(uint64_t(key.anchor[axis]) + _topology.Side(key)) * scale;
-            }
+            // These lattice coordinates are exactly representable binary
+            // values. An identity root requires no rational affine evaluation.
+            const auto normalized = NormalizedCellBounds(key);
+            if (_unitFrame)
+                return normalized;
             return ElementsGeometry::AffineImageBounds(
                 ElementsGeometry::AffineImageBounds(normalized, _scale, tPoint::Zero()), _axes, _origin);
         }
@@ -81,8 +85,7 @@ namespace DNDS::Geom::Cartesian
             world.Validate();
             if constexpr (dim == 2)
                 DNDS_check_throw_info(world.lower[2] == 0 && world.upper[2] == 0, "2D tree queries require the XY plane");
-            const auto normalized = ElementsGeometry::AffinePreimageBounds(
-                ElementsGeometry::AffinePreimageBounds(world, _axes, _origin), _scale, tPoint::Zero());
+            const auto normalized = _unitFrame ? world : ElementsGeometry::AffinePreimageBounds(ElementsGeometry::AffinePreimageBounds(world, _axes, _origin), _scale, tPoint::Zero());
             DyadicTree::LatticeBox<dim> result;
             for (int axis = 0; axis < dim; ++axis)
             {

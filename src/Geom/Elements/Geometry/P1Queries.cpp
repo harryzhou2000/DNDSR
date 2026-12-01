@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace DNDS::Geom::ElementsGeometry
 {
@@ -1014,8 +1015,8 @@ namespace DNDS::Geom::ElementsGeometry
 
     namespace
     {
-        template <class Cells, class GetNodes>
-        UnionCoverResult CertifyUnion(const Cells &cells, GetNodes getNodes,
+        template <class Cells, class GetNodes, class GetMaterialNodes>
+        UnionCoverResult CertifyUnion(const Cells &cells, GetNodes getNodes, GetMaterialNodes getMaterialNodes,
                                       const QueryBox &box, int dimension, size_t maxPieces)
         {
             box.Validate();
@@ -1028,9 +1029,20 @@ namespace DNDS::Geom::ElementsGeometry
             struct PreparedCell
             {
                 std::vector<ExactPoint> nodes;
-                std::vector<Plane> planes;
+                std::optional<std::vector<ExactPoint>> material;
+                std::vector<Plane> separationPlanes;
+                mutable std::vector<Plane> worldPlanes;
                 Polyhedron clipped;
                 QueryBox bounds;
+                const auto &SeparationNodes() const { return material ? *material : nodes; }
+                const auto &ClipPlanes(int dimension) const
+                {
+                    if (!material)
+                        return separationPlanes;
+                    if (worldPlanes.empty())
+                        worldPlanes = SimplexPlanes(nodes, dimension);
+                    return worldPlanes;
+                }
             };
             std::vector<PreparedCell> prepared;
             prepared.reserve(cells.size());
@@ -1076,8 +1088,9 @@ namespace DNDS::Geom::ElementsGeometry
                         bounds.lower = bounds.lower.cwiseMin(enclosure.lower);
                         bounds.upper = bounds.upper.cwiseMax(enclosure.upper);
                     }
-                auto planes = SimplexPlanes(nodes, dimension);
-                prepared.push_back({std::move(nodes), std::move(planes), std::move(clipped), bounds});
+                auto material = getMaterialNodes(cell);
+                auto planes = SimplexPlanes(material ? *material : nodes, dimension);
+                prepared.push_back({std::move(nodes), std::move(material), std::move(planes), {}, std::move(clipped), bounds});
             }
             // Subadditivity proves absence even for overlapping support.
             if (total < target)
@@ -1102,6 +1115,7 @@ namespace DNDS::Geom::ElementsGeometry
                             separated |= a.bounds.upper[axis] <= b.bounds.lower[axis] || b.bounds.upper[axis] <= a.bounds.lower[axis];
                         if (separated)
                             continue;
+                        result.materialFramePairs += bool(a.material);
                         // A whole simplex lies in the nonpositive halfspace
                         // of this face while the other lies in the nonnegative
                         // halfspace. Their intersection has zero volume even
@@ -1111,10 +1125,11 @@ namespace DNDS::Geom::ElementsGeometry
                         // unresolved pairs still use the original clip test.
                         const auto faceSeparates = [&](const PreparedCell &one, const PreparedCell &other)
                         {
-                            for (const auto &plane : one.planes)
+                            for (const auto &plane : one.separationPlanes)
                             {
                                 ++result.separationTests;
-                                if (std::all_of(other.nodes.begin(), other.nodes.end(), [&](const auto &point)
+                                const auto &otherNodes = other.SeparationNodes();
+                                if (std::all_of(otherNodes.begin(), otherNodes.end(), [&](const auto &point)
                                                 { return Evaluate(plane, point) <= 0; }))
                                     return true;
                             }
@@ -1127,7 +1142,7 @@ namespace DNDS::Geom::ElementsGeometry
                         }
                         ++result.overlapTests;
                         auto intersection = a.clipped;
-                        for (const auto &plane : b.planes)
+                        for (const auto &plane : b.ClipPlanes(dimension))
                         {
                             intersection = Clip(intersection, plane, dimension);
                             if (intersection.faces.empty())
@@ -1156,7 +1171,7 @@ namespace DNDS::Geom::ElementsGeometry
                 for (const auto &piece : remaining)
                 {
                     auto inside = piece;
-                    for (const auto &plane : cell.planes)
+                    for (const auto &plane : cell.ClipPlanes(dimension))
                     {
                         auto rejected = Clip(inside, Negate(plane), dimension);
                         if (PositiveMeasure(rejected, dimension))
@@ -1188,13 +1203,22 @@ namespace DNDS::Geom::ElementsGeometry
                                             const QueryBox &box, int dimension, size_t maxPieces)
     {
         return CertifyUnion(cells, [](const auto &cell)
-                            { return std::make_pair(cell.Type(), Nodes(cell)); }, box, dimension, maxPieces);
+                            { return std::make_pair(cell.Type(), Nodes(cell)); }, [](const auto &)
+                            { return std::optional<std::vector<ExactPoint>>{}; }, box, dimension, maxPieces);
     }
     UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces)
     {
+        // One exact isometry preserves zero-volume intersections. For a common
+        // pose, prove separation in the original material frame instead of
+        // multiplying large posed rationals at every pair. Different poses
+        // retain world-frame tests. A 2D material test additionally needs XY.
+        const bool common = !cells.empty() && std::all_of(cells.begin(), cells.end(), [&](const auto &cell)
+                                                          { return cell._pose._data == cells.front()._pose._data &&
+                                                                   (dimension == 3 || (cell._reference.Coordinates().row(2).array() == 0).all()); });
         return CertifyUnion(cells, [](const auto &cell)
-                            { return std::make_pair(cell._reference.Type(), cell._pose._data->Transform(cell._reference)); }, box, dimension, maxPieces);
+                            { return std::make_pair(cell._reference.Type(), cell._pose._data->Transform(cell._reference)); }, [&](const auto &cell)
+                            { return common ? std::make_optional(Nodes(cell._reference)) : std::optional<std::vector<ExactPoint>>{}; }, box, dimension, maxPieces);
     }
 
     ScalarInterval InterpolateScalar(const PointCellResult &location, const real *values,

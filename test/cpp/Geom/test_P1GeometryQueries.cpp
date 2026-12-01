@@ -336,6 +336,18 @@ TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction"
     CHECK(partition.partitionCertificate);
     CHECK(partition.planeSeparatedPairs == 1);
     CHECK(partition.overlapTests == 0);
+    Q::RigidCayleyPath turn;
+    turn.dimension = 2;
+    turn.center = {.5, .5, 0};
+    turn.q1[2] = 1;
+    const auto pose = Q::RigidPose::At(turn, 1);
+    const auto common = Q::CertifySimplexUnionBox(std::vector<Q::PosedGeometryView>{{first, pose}, {second, pose}}, square, 2);
+    CHECK(common.status == Q::QueryStatus::Covered);
+    CHECK(common.materialFramePairs == 1);
+    const auto separate = Q::CertifySimplexUnionBox(std::vector<Q::PosedGeometryView>{{first, pose}, {second, Q::RigidPose::At(turn, 1)}}, square, 2);
+    CHECK(separate.status == Q::QueryStatus::Covered);
+    CHECK(separate.materialFramePairs == 0);
+    CHECK(Q::CertifySimplexUnionBox(std::vector<Q::PosedGeometryView>{{first, pose}, {first, pose}}, square, 2).status == Q::QueryStatus::Outside);
     CHECK(Q::CertifySimplexUnionBox({first, first, second}, square, 2).status == Q::QueryStatus::Covered);
     // Its summed clipped area equals the box area, but half the box is absent.
     const auto falseSum = Q::CertifySimplexUnionBox({first, first}, square, 2);
@@ -373,6 +385,26 @@ TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction"
     const auto cubePartition = Q::CertifySimplexUnionBox(views, cube, 3);
     CHECK(cubePartition.status == Q::QueryStatus::Covered);
     CHECK(cubePartition.planeSeparatedPairs > 0);
+    Q::RigidCayleyPath rotate;
+    rotate.center = {.5, .5, .5};
+    rotate.q1 = {.125, .25, .375};
+    const auto rigid = Q::RigidPose::At(rotate, 1);
+    std::vector<Q::PosedGeometryView> moved, separateFrames;
+    for (const auto &cell : views)
+    {
+        moved.emplace_back(cell, rigid);
+        separateFrames.emplace_back(cell, Q::RigidPose::At(rotate, 1));
+    }
+    // This inner cube lies in the radius-1/2 insphere, so any rigid rotation
+    // about the cube center contains it. Shared pose and world-frame proofs
+    // must both establish that independent geometric fact.
+    const Q::QueryBox inner{{.375, .375, .375}, {.625, .625, .625}};
+    const auto movedCover = Q::CertifySimplexUnionBox(moved, inner, 3);
+    CHECK(movedCover.status == Q::QueryStatus::Covered);
+    CHECK(movedCover.materialFramePairs > 0);
+    const auto separateCover = Q::CertifySimplexUnionBox(separateFrames, inner, 3);
+    CHECK(separateCover.status == Q::QueryStatus::Covered);
+    CHECK(separateCover.materialFramePairs == 0);
     CHECK(Q::CertifySimplexUnionBox(views, {{.25, .25, .25}, {.75, .75, .75}}, 3).status == Q::QueryStatus::Covered);
     views.pop_back();
     CHECK(Q::CertifySimplexUnionBox(views, cube, 3).status == Q::QueryStatus::Outside);
