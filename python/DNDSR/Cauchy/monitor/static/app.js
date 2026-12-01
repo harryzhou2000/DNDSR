@@ -20,14 +20,34 @@
     timer: null,
     runsRefreshing: false,
     selectedRefreshing: false,
+    selectedRequest: null,
     refreshVersion: 0,
     dirtyOutput: {},
     dirtySteering: {},
     renderedSchemaKey: null,
     plotVisibility: new Map(),
+    pendingPlots: new Set(),
   };
 
   const $ = (id) => document.getElementById(id);
+  const plotTemplates = new Map(
+    Array.from(document.querySelectorAll(".plot-box"), el => [el.id, el.cloneNode(false)]),
+  );
+
+  function updateRefreshStatus() {
+    let message = "";
+    if (state.selectedRequest) {
+      message = state.detail ? "Refreshing data… Last update shown" : "Loading case…";
+    } else if (state.pendingPlots.size) {
+      message = "Updating figures…";
+    } else if (state.runsRefreshing) {
+      message = "Refreshing run list…";
+    }
+    const label = $("refresh-message");
+    if (label.textContent !== message) label.textContent = message;
+    $("refresh-status").hidden = !message;
+    $("run-workspace").setAttribute("aria-busy", String(state.selectedRefreshing || state.pendingPlots.size > 0));
+  }
 
   function fmtNum(v, digits = 3) {
     if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
@@ -181,10 +201,6 @@
   function renderPlot(containerId, traces, { logY = false, xTitle = "", yTitle = "", y2Title = null } = {}) {
     const el = $(containerId);
     if (!el) return;
-    if (typeof window.Plotly === "undefined") {
-      renderCanvasFallback(el, traces, { logY, xTitle, yTitle });
-      return;
-    }
     const tc = themeColors();
     const revision = `${state.selectedRunId}:${state.domain}:${containerId}:${state.bcName || ""}`;
     if (!state.plotVisibility.has(revision)) state.plotVisibility.set(revision, new Map());
@@ -235,7 +251,16 @@
     const schema = JSON.stringify(traces.map(t => [t.uid, t.type, t.yaxis || "y"]));
     // Dropdown changes and polling may otherwise mutate the same Plotly scene
     // concurrently. Recreate changed trace schemas to retire old GL selections.
-    el._plotQueue = (el._plotQueue || Promise.resolve()).then(async () => {
+    const update = (el._plotQueue || Promise.resolve()).then(async () => {
+      // Let the browser show the activity indicator before drawing the figure.
+      if (!document.hidden && el.isConnected) {
+        await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+      }
+      if (!el.isConnected) return;
+      if (typeof window.Plotly === "undefined") {
+        renderCanvasFallback(el, traces, { logY, xTitle, yTitle });
+        return;
+      }
       if (el._traceSchema !== undefined && el._traceSchema !== schema) {
         window.Plotly.purge(el);
         el._visibilityListener = false;
@@ -243,18 +268,27 @@
       el._traceSchema = schema;
       el._visibilityState = visibility;
       await window.Plotly.react(el, traces, layout, {
-      responsive: true,
-      displaylogo: false,
-      modeBarButtonsToRemove: ["lasso2d", "select2d"],
+        responsive: true,
+        displaylogo: false,
+        modeBarButtonsToRemove: ["lasso2d", "select2d"],
       });
-      if (el._visibilityListener) return;
+      if (!el.isConnected || el._visibilityListener) return;
       el._visibilityListener = true;
       el.on("plotly_restyle", () => {
         for (const trace of el.data) {
           el._visibilityState.set(trace.uid, trace.visible === undefined ? true : trace.visible);
         }
       });
-    }).catch(err => toast(`Plot update failed: ${err.message}`, true));
+    }).catch(err => {
+      if (el.isConnected) toast(`Plot update failed: ${err.message}`, true);
+    }).finally(() => {
+      state.pendingPlots.delete(update);
+      updateRefreshStatus();
+    });
+    el._plotQueue = update;
+    state.pendingPlots.add(update);
+    updateRefreshStatus();
+    return update;
   }
 
   function pickX(columns, indices) {
@@ -316,6 +350,8 @@
     const d = state.detail;
     if (!d) return;
     const s = d.summary;
+    $("btn-rename").disabled = false;
+    $("sel-domain").disabled = false;
     $("run-title").textContent = s.label || s.runId;
     const badge = $("run-status-badge");
     badge.textContent = s.state;
@@ -366,6 +402,7 @@
     const cols = h.columns || {};
     const { x, title: xTitle } = pickX(cols, h.indices || []);
     const logY = $("chk-log").checked;
+    const updates = [];
 
     const selection = h.downsampled
       ? ` · ${h.sampling === "tail" ? "latest" : "sampled"} ${h.returnedRows}`
@@ -390,7 +427,7 @@
       }));
     }
     $("res-series-hint").textContent = resKeys.join(", ");
-    renderPlot("plot-residuals", resTraces, { logY, xTitle, yTitle: "Residual" });
+    updates.push(renderPlot("plot-residuals", resTraces, { logY, xTitle, yTitle: "Residual" }));
 
     // 2. Solver dynamics
     const dynMode = $("sel-dynamics").value;
@@ -417,7 +454,7 @@
       if (cols[k]?.some((v) => v !== null)) dynTraces.push(makeTrace(k, x, cols[k], 4));
       yTitle = "Seconds";
     }
-    renderPlot("plot-dynamics", dynTraces, { logY: false, xTitle, yTitle, y2Title });
+    updates.push(renderPlot("plot-dynamics", dynTraces, { logY: false, xTitle, yTitle, y2Title }));
 
     // 3. Verbose state bounds
     const minKeys = (h.header || []).filter((k) => k.startsWith("min_"));
@@ -433,15 +470,17 @@
           makeTrace(`min_${comp}`, x, cols[`min_${comp}`] || [], 0),
           makeTrace(`max_${comp}`, x, cols[`max_${comp}`] || [], 1),
         ];
-        renderPlot("plot-bounds", bTraces, { logY: false, xTitle, yTitle: comp });
+        updates.push(renderPlot("plot-bounds", bTraces, { logY: false, xTitle, yTitle: comp }));
       }
     }
+    return Promise.all(updates);
   }
 
   function renderBoundaries() {
     const b = state.boundaries;
     if (!b) return;
     const avail = b.available || [];
+    const updates = [];
     $("bc-empty").hidden = avail.length > 0;
     $("bc-charts").hidden = avail.length === 0;
 
@@ -465,7 +504,7 @@
 
     const fluxKeys = (series.header || []).filter((k) => k.startsWith("flux_"));
     const fluxTraces = fluxKeys.map((k, idx) => makeTrace(k, x, cols[k] || [], idx));
-    renderPlot("plot-bc-flux", fluxTraces, { logY: false, xTitle, yTitle: "Integrated Flux" });
+    updates.push(renderPlot("plot-bc-flux", fluxTraces, { logY: false, xTitle, yTitle: "Integrated Flux" }));
 
     const tanTraces = [];
     ["force_t_x", "force_t_y", "force_t_z"].forEach((k, idx) => {
@@ -480,7 +519,7 @@
       });
       tanTraces.push(makeTrace("|force_t|", x, mag, 3, { line: { width: 2.2, dash: "dash", color: "#e879f9" } }));
     }
-    renderPlot("plot-bc-tangent", tanTraces, { logY: false, xTitle, yTitle: "Tangential Force" });
+    updates.push(renderPlot("plot-bc-tangent", tanTraces, { logY: false, xTitle, yTitle: "Tangential Force" }));
 
     // Verbose registry table
     const tbl = $("tbl-boundaries");
@@ -491,6 +530,7 @@
     } else {
       tbl.innerHTML = "";
     }
+    return Promise.all(updates);
   }
 
   function renderSteering() {
@@ -575,6 +615,7 @@
     const d = state.detail;
     if (!d) return;
     $("pre-config").textContent = JSON.stringify(d.configuration || {}, null, 2);
+    $("btn-copy-config").disabled = false;
     const cols = state.history?.columns || {};
     const rows = [];
     for (const key of state.history?.header || []) {
@@ -600,6 +641,7 @@
   async function refreshRuns(rescan = true) {
     if (state.runsRefreshing) return;
     state.runsRefreshing = true;
+    updateRefreshStatus();
     try {
       const data = await api(`/api/runs?statusOnly=1&rescan=${rescan ? "1" : "0"}`);
       state.runs = data.runs || [];
@@ -620,6 +662,7 @@
       toast(`Refresh failed: ${err.message}`, true);
     } finally {
       state.runsRefreshing = false;
+      updateRefreshStatus();
     }
   }
 
@@ -627,7 +670,11 @@
     if (!state.selectedRunId) return;
     const rid = state.selectedRunId;
     const version = ++state.refreshVersion;
+    state.selectedRequest?.abort();
+    const request = new AbortController();
+    state.selectedRequest = request;
     state.selectedRefreshing = true;
+    updateRefreshStatus();
     const tab = state.tab;
     const root = `/api/runs/${encodeURIComponent(rid)}`;
     const query = new URLSearchParams({
@@ -640,13 +687,15 @@
     if (state.history?.revision) historyQuery.set("revision", state.history.revision);
     if (state.bcName) query.set("bc", state.bcName);
     if (state.boundaries?.series?.revision) query.set("revision", state.boundaries.series.revision);
+    const options = { signal: request.signal };
     try {
       const [detail, history, boundaries] = await Promise.all([
-        details || state.detail?.summary?.runId !== rid ? api(`${root}/detail`) : null,
-        tab === "charts" || tab === "details" ? api(`${root}/history?${historyQuery}`) : null,
-        tab === "boundaries" ? api(`${root}/boundaries?${query}`) : null,
+        details || state.detail?.summary?.runId !== rid ? api(`${root}/detail`, options) : null,
+        tab === "charts" || tab === "details" ? api(`${root}/history?${historyQuery}`, options) : null,
+        tab === "boundaries" ? api(`${root}/boundaries?${query}`, options) : null,
       ]);
       if (rid !== state.selectedRunId || version !== state.refreshVersion) return;
+      state.selectedRequest = null;
       if (detail) state.detail = detail;
       if (history && !history.unchanged) state.history = history;
       const boundaryChanged = boundaries && !boundaries.series.unchanged;
@@ -654,30 +703,78 @@
         if (boundaries.series.unchanged) boundaries.series = state.boundaries.series;
         state.boundaries = boundaries;
       }
-      $("empty-state").hidden = true;
-      $("run-workspace").hidden = false;
       renderHeader();
-      if (tab === "charts" && history && !history.unchanged) renderCharts();
-      if (tab === "boundaries" && boundaryChanged) renderBoundaries();
+      if (tab === "charts" && history && !history.unchanged) await renderCharts();
+      if (tab === "boundaries" && boundaryChanged) await renderBoundaries();
       if (tab === "steering") renderSteering();
       if (tab === "details") renderDetails();
     } catch (err) {
+      request.abort();
       if (rid === state.selectedRunId && version === state.refreshVersion) {
         toast(`Failed to load run: ${err.message}`, true);
       }
     } finally {
-      if (version === state.refreshVersion) state.selectedRefreshing = false;
+      if (version === state.refreshVersion) {
+        state.selectedRequest = null;
+        state.selectedRefreshing = false;
+        updateRefreshStatus();
+      }
     }
   }
 
-  async function selectRun(runId) {
+  function resetRunView(runId) {
+    ++state.refreshVersion;
+    state.selectedRequest?.abort();
+    state.selectedRequest = null;
+    state.selectedRefreshing = false;
     state.selectedRunId = runId;
+    state.detail = null;
     state.domain = 0;
     state.bcName = null;
     state.history = null;
     state.boundaries = null;
     state.renderedSchemaKey = null;
+    state.dirtyOutput = {};
+    state.dirtySteering = {};
+    state.pendingPlots.clear();
+    state.plotVisibility.clear();
+
+    // In-flight Plotly work retains the old, detached node until it settles.
+    for (const [id, template] of plotTemplates) {
+      const plot = $(id);
+      plot.replaceWith(template.cloneNode(false));
+      if (plot._plotQueue) {
+        void plot._plotQueue.then(() => {
+          if (plot._traceSchema !== undefined) window.Plotly.purge(plot);
+        });
+      }
+    }
+    for (const id of ["sel-domain", "sel-bound-comp", "sel-bc", "tbl-boundaries",
+      "tbl-updates", "tbl-latest", "form-output-fields", "form-steering-fields",
+      "pre-config", "run-path-line", "res-series-hint"]) $(id).replaceChildren();
+    for (const id of ["kpi-step", "kpi-time", "kpi-wall", "kpi-res", "kpi-ratio",
+      "kpi-cfl", "history-meta", "bc-meta"]) $(id).textContent = "—";
+    for (const id of ["sel-domain", "btn-rename", "btn-copy-config", "btn-apply-output",
+      "btn-trigger-snapshot", "btn-apply-steering", "btn-stop-run"]) $(id).disabled = true;
+    $("tab-bc-count").textContent = "0";
+    $("updates-count").textContent = "0";
+    $("bc-area-badge").textContent = "Area: —";
+    $("bc-empty").hidden = true;
+    $("bc-charts").hidden = true;
+    $("steering-offline-banner").hidden = true;
+    delete $("sel-bc").dataset.key;
+    const run = state.runs.find(item => item.runId === runId);
+    $("run-title").textContent = run?.label || runId || "—";
+    $("run-status-badge").textContent = run?.state || "—";
+    $("run-status-badge").className = "status-badge " + statusClass(run?.state);
+    $("empty-state").hidden = Boolean(runId);
+    $("run-workspace").hidden = !runId;
     renderRunList();
+    updateRefreshStatus();
+  }
+
+  async function selectRun(runId) {
+    if (runId !== state.selectedRunId) resetRunView(runId);
     await refreshSelected();
   }
 
@@ -798,13 +895,15 @@
       if (!Object.keys(state.dirtyOutput).length) {
         toast("No output fields modified"); return;
       }
+      const rid = state.selectedRunId;
       try {
         const applyAt = $("sel-output-boundary").value;
-        const rec = await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/config`, {
+        const rec = await api(`/api/runs/${encodeURIComponent(rid)}/config`, {
           method: "PATCH",
           body: JSON.stringify({ applyAt, patch: state.dirtyOutput }),
         });
         toast(`Queued output update #${rec.revision} (apply at ${rec.applyAt})`);
+        if (rid !== state.selectedRunId) return;
         state.dirtyOutput = {};
         state.renderedSchemaKey = null;
         await refreshSelected();
@@ -833,12 +932,14 @@
       if (!window.confirm(`Apply simulation steering patch (${keys.length} field(s)) at next ${applyAt} boundary?\n\n${JSON.stringify(state.dirtySteering, null, 2)}`)) {
         return;
       }
+      const rid = state.selectedRunId;
       try {
-        const rec = await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}/config`, {
+        const rec = await api(`/api/runs/${encodeURIComponent(rid)}/config`, {
           method: "PATCH",
           body: JSON.stringify({ applyAt, patch: state.dirtySteering }),
         });
         toast(`Queued steering update #${rec.revision} (apply at ${rec.applyAt})`);
+        if (rid !== state.selectedRunId) return;
         state.dirtySteering = {};
         state.renderedSchemaKey = null;
         await refreshSelected();
@@ -899,13 +1000,11 @@
     });
 
     $("btn-detach").addEventListener("click", async () => {
-      if (!state.selectedRunId) return;
+      const rid = state.selectedRunId;
+      if (!rid) return;
       try {
-        await api(`/api/runs/${encodeURIComponent(state.selectedRunId)}`, { method: "DELETE" });
-        state.selectedRunId = null;
-        state.detail = null;
-        $("run-workspace").hidden = true;
-        $("empty-state").hidden = false;
+        await api(`/api/runs/${encodeURIComponent(rid)}`, { method: "DELETE" });
+        if (rid === state.selectedRunId) resetRunView(null);
         await refreshRuns(false);
         toast("Run detached from hub list");
       } catch (err) { toast(err.message, true); }

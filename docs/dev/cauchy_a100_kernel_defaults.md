@@ -9,7 +9,7 @@ five, A100 defaults are:
 
 | Operator | Automatic selection |
 | --- | --- |
-| RHS | `ctaSegments`, deterministic segmented reduction, 128 threads by default |
+| Modal RHS | FP64 defaults to `ctaSegments` with segmented reduction when no measured face-kernel preset matches |
 | VR Jacobi | `fp64V2`, one warp per cell for 3D P3, FP64 MMA on compact full-inverse or precomputed tables |
 | Polynomial PP | Warp per cell, 512 threads per block |
 | Diagonal inverse | `guardedLU`, retaining the condition guard and filtered SVD fallback |
@@ -24,9 +24,9 @@ Direct-P1 launch geometry is unchanged. The hardware families sharing the
 A100 preset inherit these shape choices; this is not a performance guarantee
 on every device or mesh.
 
-Cauchy selects `fp64V2` for A100 and A800 combined AoS polynomial relaxation.
-A800 uses the A100 VR preset at compute capability 8.0. The other automatic
-policies in the table retain their own device and shape criteria. CFV
+Cauchy selects `fp64V2` for A100-family combined AoS polynomial relaxation.
+The RHS preset registry and VR use the same device-name classifier. Each
+operator also checks its own shape and configuration requirements. CFV
 selects the mapping from the **placed** tables. For C4–7, M2/M3 use eight
 SIMT lanes per cell. M5/M9/M19 use one warp per cell. M5 with FP32 raw B
 uses SIMT for C4–6 and MMA for C7. Limited M5/C6 also selects SIMT for
@@ -47,9 +47,48 @@ and `polynomialPPThreads` override their respective automatic choices. Existing
 `implicit.linear.cudaDiagonalInverse` accepts explicit `batchedSVD` or
 `guardedLU`; `auto` selects guarded LU on A100 and batched SVD elsewhere.
 
-Outside the measured A100 shape, FP64 RHS uses the same CTA mapping because it
-is the sole consolidated mapping, not because every shape was benchmarked.
-Reduced-precision flow5 comparisons use thread mapping. ACM/SST P2/Q3 in
+## Compressible optimization coverage
+
+For coupled, perfect-gas AoS fields, the CUDA gradient reconstruction and
+WBAP limiter have fixed-width paths for five, six and seven components.
+Compact rows can also use a fixed memory pitch. The shared finite-volume
+face-neighbor table serves gradient, VR and LVR stencils when requested.
+Perfect-gas gradient WBAP defaults to matrix-free transformations. CUDA
+prepares its characteristic tuple inside WBAP, including the eligible fused
+WBAP–Barth–PP route; CPU retains the compact preparation pass. The
+[gradient dispatch diagram](../architecture/CauchyDispatch.md#direct-gradients-and-limiters)
+records the supported widths, fusion conditions and optional inverse check.
+The A100 modal benchmark (Plan 61-6) separately timed face evaluation
+(`face_ms`) and the flux RHS (`rhs_ms`). The latter clears numerical status,
+evaluates the faces, gathers into cell residuals and reduces status. The Orion
+benchmarks (Plans 62-8/9) timed complete nonlinear updates.
+
+| Compressible state | A100 modal flux RHS coverage | Orion update coverage |
+| --- | --- | --- |
+| Flow5, five conservative variables | 18 periodic profiles plus three extrapolation-boundary controls. The selected face mapping varies with shape. | Shared gradient and flux code. The separate 3D P3 preset also selects 512-thread polynomial positivity limiting. |
+| Flow5 + SA, six variables | 18 periodic profiles. All selected one thread per face with face-row addresses loaded before the quadrature loop. | Timed end to end with SA-IDDES, direct P1 and P2/Q3. The 256-thread RHS and 512-thread polynomial positivity defaults are specific to eligible 3D SA P2/Q3. |
+| Flow5 + SST, seven variables | 18 periodic profiles. All selected the same face-thread strategy as SA. | Shared gradient and flux code. The Orion measurements provide no complete-update timing for compressible SST. |
+
+Across the 18 periodic SA profiles the median speedup over the fastest
+segmented CTA for the same profile was **1.90× for the flux RHS** and
+**1.93× for face evaluation alone**. Each comparison uses the corresponding
+timer for both launches. Reconstruction, volume sources, Jacobian assembly
+and the linear solve fall outside both timers.
+
+In the periodic tests, automated selection matches the equation, dimension,
+polynomial modes, face rule and face-point count. The measured presets
+require one rank, fixed geometry, viscous Roe_M1 and other eligibility checks.
+An Orion wall case with a rotated flux uses separate dispatch. For automatic
+compressible FP64, unmatched modal cases use CTA segments and direct P1 uses
+one thread per face. Explicit modal mapping settings take precedence.
+[Preset registry and fallback](../../src/Cauchy/Config/CUDARHSKernelSelector.cpp) ·
+[Eligibility checks](../../src/Cauchy/Discretization/FiniteVolume_RHSQueued.cpp) ·
+[Gradient specializations](../../src/CFV/Operators/CUDA/GradientKernels_CUDA.cu) ·
+[SA-specific launch controls](../../src/Cauchy/Config/CUDAKernelDefaults.cpp).
+
+### Separate ACM routing
+
+Reduced-precision compressible flow5 comparisons use thread mapping. ACM/SST P2/Q3 in
 3D on A100 uses CTA segments for modal FP64 face flux. P3 with face rule
 order at least two retains CTA segments. Direct-gradient and mean face
 states use the face-thread route.

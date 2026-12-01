@@ -15,48 +15,95 @@ and cross-domain moving-wall distances have separate qualification requirements.
 The [equation-state and implicit implementation history](https://github.com/harryzhou2000/DNDSR/blob/cfab6865f30aa8ec21a31cbbdeada70e12d9d15b/docs/dev/cauchy_state_implicit_history.md)
 records earlier CPU-only milestones and case limitations.
 
+## Production execution order
+
+For operator-by-operator call graphs, see [the nonlinear loop, DITR and FV
+schedule](CauchyIteration.md) and [the CPU/CUDA dispatch diagrams](CauchyDispatch.md).
+
+The CLI selects the step size and handles retries and output. Within an attempt,
+`Simulation::Advance` coordinates every participating domain. The expanded loop
+below is the single-stage implicit policy used by steady and ESDIRK Orion runs.
+ESDIRK visits this loop for each implicit stage.
+
 ```mermaid
 flowchart TD
-    Config[Resolved SimulationConfig + capability plan] --> Simulation
-    Simulation --> Placement[DomainPlacement: control/domain communicators]
-    Simulation --> Domain
-    Simulation --> Interface[InterfaceCoupling: posed matching + sampling + frozen traces]
-    Interface --> InterfaceGeom[Geom distributed boundary correspondence]
-    Interface --> InterfaceCFV[CFV polynomial sampling + persistent result transfer]
-    Interface --> BCInput[Accepted/trial BoundaryInputs]
-    Domain --> State[Accepted/trial EquationDofs + physical epoch]
-    Domain --> Equation[EquationSystem: schema + thermodynamic preparation]
-    Domain --> FV[FiniteVolume: immutable preparation + per-run Workspace]
-    FV --> Geom[Geom mesh + cell-node-cell work partition]
-    FV --> CFV[FV metrics + gradient/VR + WBAP]
-    FV --> Flux[RiemannFlux: common prepared-state interface]
-    FV --> BC[BoundarySystem: quadrature/exterior values]
-    BCInput --> FV
-    Domain --> Engine[EagerEngine + direct MPI + optional access checking]
-    Domain --> Implicit[Native stage solves + time equations + optional p-FAS]
-    Domain --> IO[Persistent-ID HDF5 checkpoint + redistribution]
+    Init["Resolve case and restart controls<br/>Build domains and load the initial state"] --> Step["Begin a step attempt"]
+    Step --> Stage["Prepare the next time group<br/>Refresh interface traces if coupled"]
+    Stage --> Kind{"Group type"}
+    Kind -->|Explicit| Explicit["Apply explicit stage"]
+    Kind -->|Single implicit stage| Observe["Evaluate spatial residual<br/>Form and measure the stage defect"]
+    Observe --> Done{"Terminal for the group?"}
+    Done -->|No| Correct["Set pseudo-time and RHS positivity bound<br/>Prepare Jacobian and solve for mean increment"]
+    Correct --> Update["Limit increment if enabled<br/>Update trial means and publish iteration"]
+    Update --> Observe
+    Kind -->|Coupled DITR| DITR["Visit midpoint, then endpoint<br/>Observe coupled defect and iterate"]
+    Done -->|Yes| Group["Finish time group"]
+    Explicit --> Group
+    DITR --> Group
+    Group --> More{"Another group?"}
+    More -->|Yes| Stage
+    More -->|No| Commit["Reserve all destinations, then commit<br/>Record accepted step and scheduled output"]
+    Commit -->|Next step| Step
 ```
+
+A terminal implicit group can be converged or capped. A numerical rejection
+discards the trial and returns to the CLI, which can halve the step size and
+retry. An interrupted solve returns to the output controller. In steady mode
+the accepted-step counter advances while physical time stays fixed.
+[CLI](../../app/Cauchy/cauchy.cpp) ·
+[Stage coordination](../../src/Cauchy/Core/Simulation_Advance.cpp) ·
+[Nonlinear policies](../../src/Cauchy/Implicit/UpdatePolicy.cpp).
+
+The residual box has three main dependencies on the Orion path.
+
+1. Start the mean halo exchange and prepare boundary traces. Compute any mean
+   gradients required by the flux auxiliaries, source Jacobian or reconstruction.
+2. Prepare the shared direct P1 gradient when requested. In the Orion
+   `WBAP_Barth` configuration it passes through characteristic WBAP, Barth
+   clipping and gradient positivity limiting. Direct P1 uses the result for
+   its face states. On the variational route, LVR uses it to build the cell
+   gate and target before the penalized sweeps. Apply configured polynomial
+   positivity limiting and then the optional RANS P1 overlay.
+3. Evaluate face fluxes into each residual row, then add its volume sources.
+   With overlap enabled, core rows can run with transfers pending. Rows which
+   require ghost values wait for publication. The nonlinear solver consumes
+   this residual together with the time-method terms.
+   [FV schedule](../../src/Cauchy/Discretization/FiniteVolume_Evaluation.cpp) ·
+   [Single-stage defect and correction](../../src/Cauchy/Implicit/NonlinearSolver.cpp).
 
 ## Domain ownership and coordinated phases
 
-`Domain` is a facade over three explicit owners:
+Solid arrows show ownership or retained handles. The dashed arrow shows the
+output coordinator observing the simulation. A rank constructs `Domain`
+objects only for the domains it occupies.
 
 ```mermaid
 flowchart LR
-    Domain --> Problem[DomainProblem]
-    Domain --> State[DomainState]
-    Domain --> Execution[DomainExecution]
-    Simulation --> Domain
-    Simulation --> Policy[Prepared UpdatePolicy]
-    Policy --> Group[Scoped NonlinearSolveGroup]
-    Group --> Session[Per-domain NonlinearSession]
-    Problem --> P1[EquationSystem + FiniteVolume + admissibility]
-    State --> S1[accepted/trial means + time history]
-    State --> S2[durable reconstruction + epochs/cursors]
-    Execution --> E1[engine/stream/chemistry context]
-    Execution --> E2[workspaces + nonlinear/linear/pMG drivers]
-    Execution --> E3[auxiliary/interface scratch]
+    CLI["Cauchy CLI"] --> Sim["Simulation"]
+    CLI --> Out["OutputCoordinator"]
+    CLI --> Control["RunControl and ControlServer"]
+    Out -.->|observes| Sim
+    Sim --> Coord["DomainPlacement and UpdatePolicy<br/>Optional interface coupling and pressure gauge"]
+    Sim --> Domain["Domain per local domain"]
+    Domain --> Problem["DomainProblem<br/>Physical and numerical definitions"]
+    Domain --> State["DomainState<br/>Durable solution and time history"]
+    Domain --> Exec["DomainExecution<br/>Rebuildable execution resources"]
+    Problem --> Def["EquationSystem and admissibility<br/>FiniteVolume with mesh, CFV plans and flux policy"]
+    State --> Fields["EquationDofs and ReconstructionState<br/>EquationTimeStepper, stage history and clocks"]
+    Exec --> Work["FV workspace and interface buffers<br/>Execution context, engine and streams"]
+    Exec --> Solve["NonlinearSolver and mean linear solve<br/>Optional polynomial multigrid"]
 ```
+
+`NonlinearSolveGroup` and its per-domain `NonlinearSession` records are
+scoped to a group solve in `Simulation::Advance`. The retained `UpdatePolicy`
+operates on those records. Polynomial multigrid is a nonlinear correction
+option. AMG/AmgX V-cycles configured for the mean linear system belong to the
+linear solve inside a correction.
+[Simulation members](../../src/Cauchy/Core/Simulation.hpp) ·
+[Domain members](../../src/Cauchy/Core/DomainComponents.hpp).
+
+For CUDA performance coverage of flow5, SA and SST, see the
+[compressible kernel selection guide](../dev/cauchy_a100_kernel_defaults.md#compressible-optimization-coverage).
 
 `DomainProblem` owns long-lived physical and discretization definitions but no
 solution history or backend scratch. `DomainState` owns restart-relevant mutable
