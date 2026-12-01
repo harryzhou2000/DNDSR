@@ -589,6 +589,8 @@ geom_add_mpi_test(distributed_dyadic_tree "Geom/test_DistributedDyadicTree.cpp" 
 add_dependencies(geom_unit_tests geom_test_distributed_dyadic_tree)
 geom_add_mpi_test(cartesian_tree_mesh "Geom/test_CartesianTreeMesh.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_cartesian_tree_mesh)
+geom_add_mpi_test(distributed_size_field "Geom/test_DistributedSizeField.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_distributed_size_field)
 geom_add_unit_test(bounding_box_tree "Geom/test_BoundingBoxTree.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_bounding_box_tree)
 geom_add_unit_test(quadrature "Geom/test_Quadrature.cpp" "geom;dnds")

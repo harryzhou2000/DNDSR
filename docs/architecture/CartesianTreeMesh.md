@@ -56,8 +56,8 @@ O(N_local log N_local) preparation cost is distinct from constant-time FV loops.
 version}` over an entire world query box. Providers must prepare distributed
 support before evaluation; callbacks cannot perform MPI. A point sample is
 not a certified box bound. Constant, box-region and minimum-composition
-providers are available. A partitioned FG provider will use the same contract
-after its distributed overlap/interpolation support is ready.
+providers are available. `DistributedSizeField.hpp` supplies a separate
+collective route for partitioned native mesh and box contributions.
 
 `PrepareSizeUpdate` refines until each affected leaf side is no greater than
 the lower endpoint, while enforcing a prescribed positive minimum side and
@@ -89,10 +89,53 @@ tree on rank zero first. Each expansion has at most `2^d` times the preceding
 balanced local leaf count; counters report peak owned-leaf count and migration
 payload separately from other scratch/storage. Initialization currently needs
 the callback to cover every visited region on each new owner, as the analytic
-providers do. A partition-local FG cache needs a collective support-preparation
-service before it can satisfy this contract. Ordinary `PrepareSizeUpdate`
+providers do. Distributed contributions use the collective preparation below
+instead of treating a partition-local FG cache as globally available.
+Ordinary `PrepareSizeUpdate`
 retains its placement unless `redistributeRefinement` is explicitly enabled;
 TreeOverset's later weighted load/locality policy remains a separate decision.
+
+## Distributed native size contributions
+
+`NativeSizeContributions` reads owned P1 unstructured cells and a one-column
+positive size-cap `EntityField` with the exact cell-space association. Complete
+nodal boxes, optionally padded, become owned `SizeContribution` records. All
+P1 registry shapes have valid convex nodal bounds; this use does not require
+their volume-clipping adapters. P2 is refused. Two-dimensional support must
+lie in the XY plane. Domain nonmembers omit native capture and submit an empty
+contribution list on the coupling communicator.
+
+`EvaluateDistributedSize` routes every complete contribution box to affected
+BG owners through the tree. Arithmetic records carry the target leaf, cap and
+box endpoints; receivers prune against the containing world box before taking
+the minimum cap. `RootQueryGeometry` supplies exact affine/lattice enclosures
+and is also used by TreeOverset. Rank placement may change between evaluations;
+no global size-field object or global FG list is needed. Outside-root support
+is clipped from the routing region, and duplicate contributions simply take
+the same minimum again.
+
+`PrepareDistributedSizeUpdate` repeats this matching collective after leaf
+transitions. It supports refinement, complete-sibling coarsening, parent-face
+balance admission and optional per-round redistribution. Every sibling must
+allow the proposed parent side according to its whole-child cap; the union of
+child domains covers the parent. Supplied local BC/stencil eligibility may
+veto coarsening and must not perform MPI. Background and contribution caps,
+maximum level and the prescribed side floor must be compatible. Coarsening
+and refinement prepare detached geometry; final solver-field remap is separate.
+
+The current collective path requires `fullScan=true`: it refreshes local size
+support and scans local leaves each round. This is incremental **tree
+adaptation**, not a claim of changed-region-only communication or work. It
+reports contribution evaluations, received candidates, box tests, tree visits,
+exchange bytes, scanned leaves, transitions and migration separately. For
+rotated roots, containing world boxes can over-refine; no least-refined-tree
+claim is made. Service/memory bounds require the same local size/incidence
+regularity assumptions as other FG/BG queries.
+
+To initialize from native sources, pass a distributed root to
+`PrepareDistributedSizeUpdate` with coarsening disabled and
+`redistributeRefinement=true`. Each new owner receives fresh support before
+the next decision, avoiding root-rank construction of the full final tree.
 
 These are mesh geometry and setup facilities. They do not implement an
 embedded wall BC, active/hole selection, FG field interpolation or an ALE
