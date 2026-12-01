@@ -112,6 +112,18 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
         const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, order);
         const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
         const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, false), {margins.CoverageRadius(0)}, 1);
+        std::map<std::pair<int, DNDS::index>, const O::MaterialCell *> uniqueGeometry;
+        for (const auto &support : overlay.Support())
+        {
+            const auto [found, inserted] = uniqueGeometry.emplace(std::make_pair(support.sourceRank, support.sourceRow), &support.material);
+            CHECK(found->second == &support.material);
+            REQUIRE(support.geometryRow >= 0);
+            CHECK(&support.material == &overlay.SupportGeometry().at(size_t(support.geometryRow)));
+        }
+        CHECK(uniqueGeometry.size() == overlay.Counters().uniqueSupportGeometry);
+        CHECK(Sum(uint64_t(uniqueGeometry.size())) < Sum(overlay.Counters().servedIncidences));
+        if (mpi.size > 1)
+            CHECK(Sum(overlay.Counters().geometrySentBytes) < Sum(overlay.Counters().remoteRequestedIncidences) * 41 * sizeof(DNDS::real));
         const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
         const auto fg = GlobalFixtureActivity(assembly, oracle, false);
         for (size_t row = 0; row < oracle.size(); ++row)

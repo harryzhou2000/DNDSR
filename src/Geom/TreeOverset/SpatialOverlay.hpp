@@ -4,6 +4,7 @@
 #include "RootGeometry.hpp"
 #include <cstring>
 #include <set>
+#include <map>
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -12,6 +13,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t ownedPrimitives = 0, requestedIncidences = 0, servedIncidences = 0;
         uint64_t remoteRequestedIncidences = 0, remoteServedIncidences = 0;
         uint64_t geometrySentBytes = 0, geometryReceivedBytes = 0;
+        uint64_t uniqueSupportGeometry = 0, remoteGeometrySentRows = 0, remoteGeometryReceivedRows = 0;
         /// Owner/row requests in the Runtime route, separate from payload.
         uint64_t routeRequestRows = 0;
         DyadicTree::TreeQueryCounters treeQueries;
@@ -22,7 +24,10 @@ namespace DNDS::Geom::TreeOverset
     {
         index leaf = -1, sourceRow = -1;
         int sourceRank = -1;
-        MaterialCell material;
+        index geometryRow = -1;
+        /// Borrowed from the overlay's immutable unique geometry table. Retain
+        /// the overlay publication when copying an incidence descriptor.
+        const MaterialCell &material;
     };
 
     inline uint64_t RealBits(real value)
@@ -49,6 +54,7 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<const std::vector<MaterialCell>> owned;
             std::vector<real> padding;
             std::vector<ElementsGeometry::RigidPose> poses;
+            std::vector<MaterialCell> supportGeometry;
             std::vector<OverlayIncidence> support;
             Runtime::Array<index> leafSupport;
             std::optional<Runtime::RowTransferPlan> route;
@@ -146,13 +152,15 @@ namespace DNDS::Geom::TreeOverset
                     }
                 } });
             const auto incoming = Setup::ExchangeRecords(context, headers, peers);
-            std::vector<Runtime::RowRequest> requests;
+            std::vector<Runtime::RowRequest> requests, geometryRequests;
+            std::vector<std::array<index, 4>> supportMetadata;
             context->LocalStage([&]
                                 {
                 result->counters.headers = incoming.counters;
                 result->counters.servedIncidences = incoming.rows.RowCount();
-                result->support.resize(size_t(incoming.rows.RowCount()));
-                requests.reserve(result->support.size());
+                requests.reserve(size_t(incoming.rows.RowCount()));
+                supportMetadata.reserve(size_t(incoming.rows.RowCount()));
+                std::map<std::pair<int,index>,index> geometryRows;
                 const auto read = incoming.rows.Read();
                 for (int rank = 0; rank < mpi.size; ++rank)
                     for (index row = incoming.sourceOffsets[size_t(rank)]; row < incoming.sourceOffsets[size_t(rank) + 1]; ++row)
@@ -160,20 +168,29 @@ namespace DNDS::Geom::TreeOverset
                         const auto fields = read.View()[size_t(row)];
                         DNDS_check_throw_info(fields[0] < uint64_t(tree.OwnedCount()) && fields[1] <= uint64_t(INT64_MAX), "invalid overlay incidence row");
                         DNDS_check_throw_info(fields[2] < padding.size() && fields[3] <= 1 && fields[4] < Elem::ElemType_NUM && fields[5] <= uint64_t(INT64_MAX), "invalid overlay material header");
-                        auto &support = result->support[size_t(row)];
-                        support.leaf = index(fields[0]);
-                        support.sourceRow = index(fields[1]);
-                        support.sourceRank = rank;
-                        support.material.body = uint32_t(fields[2]);
-                        support.material.role = MaterialRole(fields[3]);
-                        support.material.type = Elem::ElemType(fields[4]);
-                        support.material.persistentId = index(fields[5]);
-                        requests.push_back({rank, support.sourceRow, row});
+                        const auto [found, inserted] = geometryRows.emplace(std::make_pair(rank,index(fields[1])), index(result->supportGeometry.size()));
+                        const index geometryRow = found->second;
+                        if (inserted)
+                        {
+                            MaterialCell material;
+                            material.body=uint32_t(fields[2]); material.role=MaterialRole(fields[3]);
+                            material.type=Elem::ElemType(fields[4]); material.persistentId=index(fields[5]);
+                            result->supportGeometry.push_back(material);
+                            geometryRequests.push_back({rank,index(fields[1]),geometryRow});
+                        }
+                        const auto &material = result->supportGeometry[size_t(geometryRow)];
+                        DNDS_check_throw_info(material.body == fields[2] && uint64_t(material.role) == fields[3] &&
+                            uint64_t(material.type) == fields[4] && uint64_t(material.persistentId) == fields[5],
+                            "one material source row has inconsistent incidence headers");
+                        supportMetadata.push_back({index(fields[0]),index(fields[1]),rank,geometryRow});
+                        requests.push_back({rank, index(fields[1]), row});
                         result->counters.remoteServedIncidences += rank != mpi.rank;
                     }
-                result->counters.routeRequestRows = requests.size(); });
-            result->route.emplace(context, index(result->owned->size()), index(result->support.size()), requests);
-            const Runtime::PayloadPlan payload(*result->route, geometry.Layout(), Runtime::ElementSchema::Arithmetic<real>());
+                result->counters.routeRequestRows = requests.size()+geometryRequests.size();
+                result->counters.uniqueSupportGeometry = geometryRequests.size(); });
+            result->route.emplace(context, index(result->owned->size()), index(requests.size()), requests);
+            const Runtime::RowTransferPlan geometryRoute(context, index(result->owned->size()), index(geometryRequests.size()), geometryRequests);
+            const Runtime::PayloadPlan payload(geometryRoute, geometry.Layout(), Runtime::ElementSchema::Arithmetic<real>());
             Runtime::Array<real> received;
             context->LocalStage([&]
                                 { received = Runtime::Array<real>(payload.DestinationLayout()); });
@@ -184,23 +201,36 @@ namespace DNDS::Geom::TreeOverset
                                 {
                 const auto values = received.Read();
                 std::vector<std::vector<index>> incidence(size_t(tree.OwnedCount()));
-                for (size_t row = 0; row < result->support.size(); ++row)
+                for (size_t row = 0; row < result->supportGeometry.size(); ++row)
                 {
-                    auto &support = result->support[row];
+                    auto &material = result->supportGeometry[row];
                     const auto fields = values.View()[row];
                     DNDS_check_throw_info(fields.size() == 41, "incomplete material geometry payload");
-                    std::copy_n(fields.begin(), 24, support.material.coordinates.begin());
-                    std::copy_n(fields.begin() + 24, 8, support.material.distance.begin());
-                    std::copy_n(fields.begin() + 32, 8, support.material.nodalError.begin());
-                    support.material.interpolationError = fields[40];
-                    support.material.Validate(dim);
-                    incidence[size_t(support.leaf)].push_back(index(row));
+                    std::copy_n(fields.begin(), 24, material.coordinates.begin());
+                    std::copy_n(fields.begin() + 24, 8, material.distance.begin());
+                    std::copy_n(fields.begin() + 32, 8, material.nodalError.begin());
+                    material.interpolationError = fields[40];
+                    material.Validate(dim);
+                }
+                // No geometry-table growth after these references are formed.
+                result->support.reserve(supportMetadata.size());
+                for (size_t row = 0; row < supportMetadata.size(); ++row)
+                {
+                    const auto &meta = supportMetadata[row];
+                    result->support.push_back({meta[0],meta[1],int(meta[2]),meta[3],result->supportGeometry[size_t(meta[3])]});
+                    incidence[size_t(meta[0])].push_back(index(row));
                 }
                 result->leafSupport = Runtime::BuildArrayRows<index>(incidence.size(),
                     [&](size_t row) { return incidence[row].size(); },
                     [&](size_t row, auto out) { std::copy(incidence[row].begin(), incidence[row].end(), out.begin()); });
-                result->counters.geometrySentBytes = result->counters.remoteRequestedIncidences * 41 * sizeof(real);
-                result->counters.geometryReceivedBytes = result->counters.remoteServedIncidences * 41 * sizeof(real); });
+                for (int rank=0; rank<mpi.size; ++rank)
+                    if (rank != mpi.rank)
+                    {
+                        result->counters.remoteGeometrySentRows += geometryRoute.SendRows()[size_t(rank)].size();
+                        result->counters.remoteGeometryReceivedRows += geometryRoute.ReceiveRows()[size_t(rank)].size();
+                    }
+                result->counters.geometrySentBytes = result->counters.remoteGeometrySentRows * 41 * sizeof(real);
+                result->counters.geometryReceivedBytes = result->counters.remoteGeometryReceivedRows * 41 * sizeof(real); });
             return SpatialOverlay(std::move(result));
         }
 
@@ -208,6 +238,7 @@ namespace DNDS::Geom::TreeOverset
         const auto &Root() const { return _state->root; }
         const auto &Owned() const { return *_state->owned; }
         const auto &Support() const { return _state->support; }
+        const auto &SupportGeometry() const { return _state->supportGeometry; }
         const auto &Padding() const { return _state->padding; }
         const auto &Poses() const { return _state->poses; }
         ElementsGeometry::PosedGeometryView Geometry(const MaterialCell &cell) const

@@ -128,12 +128,12 @@ namespace DNDS::Geom::TreeOverset
                 result->base = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
                 result->permission = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
                 result->stack.resize(size_t(tree.OwnedCount()));
-                supportBounds.reserve(overlay.Support().size());
-                guardBounds.reserve(overlay.Support().size());
-                for (const auto &support : overlay.Support())
+                supportBounds.reserve(overlay.SupportGeometry().size());
+                guardBounds.reserve(overlay.SupportGeometry().size());
+                for (const auto &cell : overlay.SupportGeometry())
                 {
-                    supportBounds.push_back(overlay.Geometry(support.material).Bounds());
-                    guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), margins.displacement[support.material.body]));
+                    supportBounds.push_back(overlay.Geometry(cell).Bounds());
+                    guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), margins.displacement[cell.body]));
                 }
                 result->counters.posedBounds = supportBounds.size();
                 gapBoxes.reserve(size_t(tree.OwnedCount()));
@@ -159,7 +159,7 @@ namespace DNDS::Geom::TreeOverset
                         if (cell.role == MaterialRole::Solid && !body.reserved)
                         {
                             const auto reservedBox = world.Expand(box, margins.displacement[cell.body]);
-                            if (RootGeometry<dim>::Intersects(supportBounds[size_t(record)], reservedBox))
+                            if (RootGeometry<dim>::Intersects(supportBounds[size_t(support.geometryRow)], reservedBox))
                             {
                                 ++result->counters.reservationTests;
                                 body.reserved = geometry.ClipCellBox(reservedBox).HasContact();
@@ -169,14 +169,14 @@ namespace DNDS::Geom::TreeOverset
                         else if (cell.role == MaterialRole::Foreground)
                         {
                             ++result->counters.guardTests;
-                            body.available |= RootGeometry<dim>::Intersects(guardBounds[size_t(record)], box);
+                            body.available |= RootGeometry<dim>::Intersects(guardBounds[size_t(support.geometryRow)], box);
                         }
                         for (unsigned sample = 0; sample < points.size(); ++sample)
                         {
                             auto &value = body.samples[sample];
                             if (value.tag == DistanceTag::Solid)
                                 continue;
-                            const auto &bounds = supportBounds[size_t(record)];
+                            const auto &bounds = supportBounds[size_t(support.geometryRow)];
                             if ((points[sample].array() < bounds.lower.array()).any() ||
                                 (points[sample].array() > bounds.upper.array()).any())
                             {
@@ -278,7 +278,7 @@ namespace DNDS::Geom::TreeOverset
                     {
                         const auto &support = overlay.Support()[row];
                         const bool foreground = support.material.role == MaterialRole::Foreground;
-                        const bool touches = foreground && RootGeometry<dim>::Intersects(guardBounds[row], world.CellBounds(tree.OwnedNode(support.leaf)));
+                        const bool touches = foreground && RootGeometry<dim>::Intersects(guardBounds[size_t(support.geometryRow)], world.CellBounds(tree.OwnedNode(support.leaf)));
                         result->counters.guardTests += foreground;
                         out[0] = uint8_t(!touches || permission.View()(size_t(support.leaf), 0) == int64_t(support.material.body));
                     }, 1);

@@ -57,10 +57,15 @@ flowchart TD
 ```
 
 `SpatialOverlay::Build` locates complete padded cell boxes through the BG tree.
-It sends arithmetic headers to touched BG owners, then uses a Runtime
-`RowTransferPlan` for geometry/error payload. The route is retained for reverse
-minimum votes and forward active masks. Storage contains owned material plus
-received incidences, never a copy of the global FG or BG mesh. Complete padded
+It sends arithmetic headers to touched BG owners, then sends geometry/error
+payload once per unique `(source rank, source row)` requested on each BG rank.
+All leaf incidences remain present and borrow the corresponding immutable
+geometry row; retain the overlay when copying an incidence descriptor. Cached
+posed bounds likewise use unique geometry rows. The separate full incidence
+route is retained for reverse minimum votes and forward active masks. Counters
+charge both route setups and distinguish unique geometry rows from incidences.
+Storage contains owned material, unique requested geometry and compact received
+incidences, never a copy of the global FG or BG mesh. Complete padded
 material enclosures must fit inside the root. This is a checked, deliberately
 stronger input condition for this adapter.
 
