@@ -51,6 +51,7 @@ Elements/Geometry/P1Queries.cpp
 TreeOverset/ForegroundSnapshot.cpp
 TreeOverset/PartitionPolicy.cpp
 TreeOverset/NativeMigration.cpp
+TreeOverset/ActiveCellFaces.cpp
 Cartesian/DistributedSizeField.cpp
 Periodic/PeriodicInfo.cpp
 Interface/BoundaryInterface.cpp

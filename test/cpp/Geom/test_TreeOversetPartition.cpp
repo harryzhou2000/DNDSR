@@ -3,6 +3,7 @@
 #include "Geom/TreeOverset/UnifiedPartition.hpp"
 #include "Geom/TreeOverset/NativeMigration.hpp"
 #include "Geom/TreeOverset/TreeOversetManager.hpp"
+#include "Geom/TreeOverset/ActiveAssembly.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Interface/BoundaryCondition.hpp"
@@ -307,6 +308,21 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     CheckFields(fixture);
     CHECK(epoch.Placement().imbalance <= .5);
     CHECK(epoch.Masks().Margins().displacement[0] == 1. / 64);
+    {
+        const auto active = O::ActiveAssembly<2>::Build(epoch, {{G::BC_ID_DEFAULT_FAR}});
+        CHECK_NOTHROW(active.Validate());
+        REQUIRE(active.Foreground()[0]);
+        const auto &fg = *active.Foreground()[0];
+        const auto count = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(fg.NumActiveOwned()), world.comm);
+        const auto receivers = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(fg.NumReceivers()), world.comm);
+        CHECK(count == 32);     // isolated FG remains intact, including its far ring
+        CHECK(receivers == 16); // one receiver per original exterior edge
+        const auto read = fg.AcquireRead();
+        const auto view = read.HostView();
+        for (DNDS::index row = 0; row < fg.NumReceivers(); ++row)
+            CHECK(view.receivers(row, 0).incidence.kind == O::ActiveFaceKind::OversetFar);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(active.Background().NumReceivers()), world.comm) > 0);
+    }
     CHECK_THROWS(initial.Commit(false));
     CHECK_THROWS(manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1));
 

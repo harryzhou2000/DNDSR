@@ -3,6 +3,7 @@
 #include "Geom/Cartesian/CartesianTreeMesh.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
+#include "Geom/TreeOverset/ActiveCellFaces.hpp"
 #include <set>
 
 namespace C = DNDS::Geom::Cartesian;
@@ -44,6 +45,70 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
     CHECK_NOTHROW(cellSpace.ValidateFor(mesh));
     CHECK(cellSpace.Cells().NumOwned() == view.ownedCells);
     CHECK(cellSpace.Cells().NumLocal() == view.localCells);
+    {
+        namespace O = DNDS::Geom::TreeOverset;
+        std::vector<uint8_t> mask(size_t(view.ownedCells));
+        for (DNDS::index row = 0; row < view.ownedCells; ++row)
+            mask[size_t(row)] = !adaptive || view.CellKey(row).anchor[0] < 8;
+        const auto maskIdentity = std::make_shared<const int>(9);
+        bool valid = true;
+        const auto active = O::ActiveCellFaces::Prepare(context, cellSpace.Cells(), view.Incidence(), mask, {},
+                                                        mesh.Publication(), maskIdentity, [&]
+                                                        { DNDS_check_throw_info(valid, "injected stale source"); });
+        CHECK_NOTHROW(active.ValidateFor(cellSpace.Cells(), mesh.Publication(), maskIdentity));
+        CHECK_THROWS(active.ValidateFor(cellSpace.Cells(), mesh.Publication(), std::make_shared<const int>(9)));
+        const auto read = active.AcquireRead();
+        const auto operatorView = read.HostView();
+        double interfaceMeasure = 0;
+        uint64_t activeCount = 0, receiverCount = 0;
+        for (DNDS::index row = 0; row < view.localCells; ++row)
+            CHECK(operatorView.IsActive(row) == (!adaptive || view.CellKey(row).anchor[0] < 8));
+        for (DNDS::index row = 0; row < view.ownedCells; ++row)
+        {
+            if (!operatorView.IsActive(row))
+            {
+                CHECK(operatorView.CellFaces(row).empty());
+                continue;
+            }
+            CHECK(operatorView.owned(activeCount++, 0) == row);
+            CHECK(operatorView.CellFaces(row).size() == view.CellFaces(row).size());
+            for (const auto &face : operatorView.CellFaces(row))
+            {
+                CHECK(view.CellFaces(row)[face.slot] == face.face);
+                const auto key = view.IntegrationFaceKey(face.face);
+                if (adaptive && key.axis == 0 && key.anchor[0] == 8)
+                {
+                    CHECK(face.kind == O::ActiveFaceKind::OversetHole);
+                    CHECK(face.neighbor == DNDS::UnInitIndex);
+                    interfaceMeasure += view.FaceGeometry(face.face).measure;
+                    ++receiverCount;
+                }
+                else if (key.anchor[key.axis] == 0 || key.anchor[key.axis] == 16)
+                {
+                    CHECK(face.kind == O::ActiveFaceKind::PhysicalBoundary);
+                    CHECK(face.neighbor == DNDS::UnInitIndex);
+                }
+                else
+                {
+                    CHECK(face.kind == O::ActiveFaceKind::Neighbor);
+                    REQUIRE(face.neighbor >= 0);
+                    CHECK(operatorView.IsActive(face.neighbor));
+                }
+            }
+        }
+        CHECK(activeCount == uint64_t(active.NumActiveOwned()));
+        CHECK(receiverCount == uint64_t(active.NumReceivers()));
+        for (DNDS::index row = 0; row < active.NumReceivers(); ++row)
+        {
+            const auto &receiver = operatorView.receivers(row, 0);
+            CHECK(operatorView.IsActive(receiver.cell));
+            CHECK(receiver.incidence.kind == O::ActiveFaceKind::OversetHole);
+        }
+        const auto area = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(interfaceMeasure, mpi.comm);
+        CHECK(area == doctest::Approx(adaptive ? std::pow(root.side, dim - 1) : 0));
+        valid = false;
+        CHECK_THROWS(active.AcquireRead());
+    }
     auto field = cellSpace.template BuildField<uint64_t>(2, 5);
     {
         auto values = field.Write(cellSpace.Cells());

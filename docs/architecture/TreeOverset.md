@@ -332,3 +332,36 @@ tests compare a transformed material mesh against an independent exactly
 representable world-coordinate fixture, then continue into a second interval.
 Small global
 analytic test vectors are independent oracles, not production assembly.
+
+## Active cell and face traversal
+
+`ActiveAssembly<dim>::Build(epoch, farZones)` prepares a CPU operator view for
+BG and each locally present native FG domain. Each body supplies its explicit
+overset far-zone set. It binds activity by persistent FG identity to the exact
+captured native owned order, then uses the domain's ordinary `EntityField`
+halo to populate only requested ghost masks. Absent domains participate in the
+coupling protocol but do not enter another domain's collectives.
+
+`ActiveCellFaces::AcquireRead().HostView()` exposes a compact list of active
+owned cells, their original face-slot incidences, and overset receiver faces.
+Material numbering is unchanged. Inactive owned cells have empty operator
+incidence rows. Each active incidence is one of `Neighbor`, `PhysicalBoundary`,
+`OversetFar` or `OversetHole`. Only `Neighbor` contains an ordinary local/ghost
+neighbor index; all other kinds carry the explicit absent sentinel. The
+original slot and parent side preserve orientation and periodic occurrences.
+BG incidences use the existing atomic coarse/fine integration patches.
+
+Receivers belong to the active cell's owner, which can differ from the stored
+face owner. An active-hole interface is therefore enumerated once, including
+across ranks. An active-active interior interface remains an ordinary neighbor
+on both sides. Solid-only BG receiver samples still require classification by
+the subsequent geometry plan; the topological view does not invent a cut-wall
+boundary condition. Likewise a physical root face with zone zero requires an
+explicit numerical BC configuration before PDE use.
+
+Keep the read scope through all CPU work. The publication retains geometry,
+mask identity and entity order, and rejects stale source bindings. Preparing
+an active view does not alter the source mesh. Attach the view with the rest
+of the prepared consumer state before committing an epoch. Facial donor
+containment and sampling are separate contracts; face enumeration alone is
+not a completed exchange stencil or a CFD update.
