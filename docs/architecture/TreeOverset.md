@@ -84,10 +84,17 @@ bound for `s+mu_i`.
 3. An FG cell remains active only if **every** BG leaf touching its complete
    `mu_i`-expanded enclosure permits body `i`. The reverse route reduces all
    votes with minimum. Centroid ownership is never a safety test.
-4. A BG cell becomes a hole only if exact convex subtraction certifies its
+4. A BG cell becomes a hole only if an exact union certificate covers its
    containing world box, padded by `s+mu_i`, inside one body's actual selected
    FG union represented solid. Duplicates cannot fake coverage. A resource
    cap returns uncertainty and keeps BG active.
+
+The union kernel first tries an exact clipped-measure certificate with checked
+local disjointness; overlapping support uses convex subtraction. This avoids
+repeated subtraction fragments for ordinary mesh partitions without treating
+a duplicate or an overlap-plus-gap as covered. Both paths certify the same
+selected FG/solid union. Counters distinguish box pair comparisons, exact
+overlap tests, partition certificates and subtraction work.
 
 Steps 1--3 give foreign-solid exclusion and strict FG separation for every
 admitted displacement. Step 4 gives fluid coverage and overlap when forward

@@ -186,6 +186,15 @@ namespace DNDS::Geom::ElementsGeometry
                 return Volume(polyhedron) > 0;
             return !polyhedron.faces.empty() && AreaVector(polyhedron.faces.front())[2] != 0;
         }
+        Rational Measure(const Polyhedron &polyhedron, int dimension)
+        {
+            if (dimension == 3)
+                return Volume(polyhedron);
+            if (polyhedron.faces.empty())
+                return 0;
+            const auto value = AreaVector(polyhedron.faces.front())[2];
+            return value < 0 ? -value : value;
+        }
         std::vector<Plane> BoxPlanes(const QueryBox &box, int dimension = 3)
         {
             std::vector<Plane> planes;
@@ -820,7 +829,18 @@ namespace DNDS::Geom::ElementsGeometry
             if (dimension == 2)
                 DNDS_check_throw_info(box.lower[2] == 0 && box.upper[2] == 0, "2D union cover uses the XY plane");
             UnionCoverResult result{QueryStatus::Outside, 0, 1};
-            std::vector<Polyhedron> remaining{BoxPolyhedron(box, dimension)};
+            struct PreparedCell
+            {
+                std::vector<Plane> planes;
+                Polyhedron clipped;
+                QueryBox bounds;
+            };
+            std::vector<PreparedCell> prepared;
+            prepared.reserve(cells.size());
+            Rational total = 0, target = 1;
+            for (int axis = 0; axis < dimension; ++axis)
+                target *= Rational(box.upper[axis]) - Rational(box.lower[axis]);
+            const auto boxPlanes = BoxPlanes(box, dimension);
             for (const auto &cell : cells)
             {
                 ++result.processedCells;
@@ -842,12 +862,80 @@ namespace DNDS::Geom::ElementsGeometry
                     result.status = status;
                     return result;
                 }
+                auto clipped = dimension == 2 ? Polyhedron{{nodes}} : Tetrahedron(nodes);
+                for (const auto &plane : boxPlanes)
+                    clipped = Clip(clipped, plane, dimension);
+                const auto measure = Measure(clipped, dimension);
+                if (measure == 0)
+                    continue;
+                total += measure;
+                QueryBox bounds;
+                bounds.lower.setConstant(std::numeric_limits<real>::infinity());
+                bounds.upper.setConstant(-std::numeric_limits<real>::infinity());
+                for (const auto &face : clipped.faces)
+                    for (const auto &point : face)
+                    {
+                        const auto enclosure = EnclosePoint(point);
+                        bounds.lower = bounds.lower.cwiseMin(enclosure.lower);
+                        bounds.upper = bounds.upper.cwiseMax(enclosure.upper);
+                    }
+                prepared.push_back({SimplexPlanes(nodes, dimension), std::move(clipped), bounds});
+            }
+            // Subadditivity proves absence even for overlapping support.
+            if (total < target)
+                return result;
+            if (total == target)
+            {
+                std::vector<size_t> order(prepared.size());
+                for (size_t i = 0; i < order.size(); ++i)
+                    order[i] = i;
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b)
+                          { return prepared[a].bounds.lower[0] < prepared[b].bounds.lower[0]; });
+                bool disjoint = true;
+                for (size_t i = 0; i < order.size() && disjoint; ++i)
+                    for (size_t j = i + 1; j < order.size(); ++j)
+                    {
+                        const auto &a = prepared[order[i]], &b = prepared[order[j]];
+                        ++result.boxPairTests;
+                        if (b.bounds.lower[0] >= a.bounds.upper[0])
+                            break;
+                        bool separated = false;
+                        for (int axis = 1; axis < dimension; ++axis)
+                            separated |= a.bounds.upper[axis] <= b.bounds.lower[axis] || b.bounds.upper[axis] <= a.bounds.lower[axis];
+                        if (separated)
+                            continue;
+                        ++result.overlapTests;
+                        auto intersection = a.clipped;
+                        for (const auto &plane : b.planes)
+                        {
+                            intersection = Clip(intersection, plane, dimension);
+                            if (intersection.faces.empty())
+                                break;
+                        }
+                        if (PositiveMeasure(intersection, dimension))
+                        {
+                            disjoint = false;
+                            break;
+                        }
+                    }
+                if (disjoint)
+                {
+                    result.status = QueryStatus::Covered;
+                    result.partitionCertificate = true;
+                    return result;
+                }
+            }
+            // Duplicates and positive overlap require the generic union path.
+            // Reuse prepared exact halfspaces; do not rebuild posed nodes.
+            std::vector<Polyhedron> remaining{BoxPolyhedron(box, dimension)};
+            for (const auto &cell : prepared)
+            {
+                ++result.processedCells;
                 std::vector<Polyhedron> outside;
-                const auto planes = SimplexPlanes(nodes, dimension);
                 for (const auto &piece : remaining)
                 {
                     auto inside = piece;
-                    for (const auto &plane : planes)
+                    for (const auto &plane : cell.planes)
                     {
                         auto rejected = Clip(inside, Negate(plane), dimension);
                         if (PositiveMeasure(rejected, dimension))

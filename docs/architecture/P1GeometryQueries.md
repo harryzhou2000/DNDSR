@@ -69,8 +69,17 @@ must remain separate in TreeOverset.
 
 ## Local union coverage
 
-`CertifySimplexUnionBox` subtracts each convex simplex from the remaining query
-box using exact halfspaces. It supports XY-plane Tri3 unions in 2D and Tet4
+`CertifySimplexUnionBox` first clips each local simplex once. If the summed
+exact measure is below the box measure, subadditivity proves absence of
+coverage even for overlapping input. If the measures are equal, it checks
+candidate pairs for positive intersection measure, using conservative bounds
+followed by exact clipping. Zero-measure shared faces are allowed. Only after
+that local disjointness check does an exact measure sum certify coverage.
+It never assumes disjointness from a caller flag or a mesh-type name.
+
+Positive overlap or excess summed measure uses the general path: subtract each
+convex simplex from the remaining query box using exact halfspaces. Prepared
+halfspaces are reused. It supports XY-plane Tri3 unions in 2D and Tet4
 unions in 3D. Duplicate or overlapping supplied support is allowed: no
 disjoint-interior assumption is smuggled into a summed-volume check. A
 positive-measure box is required.
@@ -88,6 +97,13 @@ complete: the kernel cannot detect omitted remote cells. Computation and
 storage depend on the local supplied support and retained pieces; use the
 overset regularity/incidence contracts to bound those inputs. No distributed
 search, numbering, mesh ownership or MPI is hidden in these scalar kernels.
+
+The early subadditivity rejection can decide absence even when general
+subtraction would hit its piece cap. Partition preparation uses O(K) local
+scratch for K supplied cells. The simple local sweep can perform O(K²) scalar
+box comparisons; counters report those comparisons, exact overlap tests and
+whether a partition certificate was used. A tighter cost needs a local
+incidence bound. No global mesh or unchecked nonoverlap assumption is added.
 
 Maintained tests cover analytic clipping areas/volumes, boundary tangencies,
 subnormal-coordinate signs, inverted/degenerate input, all P2 refusals,

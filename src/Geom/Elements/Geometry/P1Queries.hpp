@@ -185,11 +185,14 @@ namespace DNDS::Geom::ElementsGeometry
     {
         QueryStatus status = QueryStatus::Uncertain;
         size_t processedCells = 0, peakPieces = 0;
+        size_t boxPairTests = 0, overlapTests = 0;
+        bool partitionCertificate = false;
     };
 
-    /// Exact local union certificate by convex subtraction, permitting duplicate
-    /// or overlapping supplied support. Does not infer coverage from a rounded
-    /// sum of clipped measures. 2D requires Tri3 and an XY box; 3D requires Tet4.
+    /// Exact local union certificate. Clipped measures are additive only after
+    /// checking zero-volume pair intersections. Overlapping support falls back
+    /// to convex subtraction. No rounded measure sum is a coverage witness.
+    /// 2D requires Tri3 and an XY box; 3D requires Tet4.
     /// A resource cap returns Uncertain; it never truncates into a hole vote.
     UnionCoverResult CertifySimplexUnionBox(const std::vector<P1GeometryView> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces = 4096);
