@@ -1,0 +1,315 @@
+#define DOCTEST_CONFIG_IMPLEMENT
+#include "doctest.h"
+#include "Geom/DyadicTree/DistributedDyadicTree.hpp"
+#include "DNDS/Runtime/Communication/DynamicRowTransfer.hpp"
+#include <set>
+
+namespace D = DNDS::Geom::DyadicTree;
+namespace R = DNDS::Runtime;
+static DNDS::MPIInfo mpi;
+
+static int UniformOwner(uint64_t ordinal, uint64_t count)
+{
+    const auto quotient = count / uint64_t(mpi.size), remainder = count % uint64_t(mpi.size);
+    const auto extra = (quotient + 1) * remainder;
+    return ordinal < extra ? int(ordinal / (quotient + 1)) : int(remainder + (ordinal - extra) / quotient);
+}
+
+template <int dim>
+static void CheckUniformQueries(unsigned level, D::SfcOrdering ordering)
+{
+    constexpr unsigned height = 4;
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<dim>::Uniform(context, height, level, ordering);
+    const uint64_t global = uint64_t(1) << (dim * level);
+    CHECK(tree.OwnedCount() == DNDS::index(global / mpi.size + (uint64_t(mpi.rank) < global % mpi.size)));
+    CHECK(tree.Directory().Cuts().size() == size_t(mpi.size + 1));
+    auto alias = tree.OwnedKeys();
+    CHECK_THROWS(alias.Write());
+
+    std::vector<std::array<uint32_t, dim>> points;
+    // Include ranks serving geometry without issuing any local query.
+    if (mpi.rank % 2 || mpi.rank == mpi.size - 1)
+        for (uint32_t value : {0u, 1u, 3u, 4u, 7u, 8u, 12u, 15u})
+        {
+            std::array<uint32_t, dim> point;
+            point.fill(value);
+            points.push_back(point);
+        }
+    const auto locations = tree.LocateLeaves(points);
+    CHECK_NOTHROW(tree.ValidateFor(locations));
+    const auto separate = D::DistributedDyadicTree<dim>::Uniform(context, height, level, ordering);
+    CHECK_THROWS(separate.ValidateFor(locations));
+    auto pointRead = locations.leaves.Read();
+    CHECK(locations.generation == tree.Generation());
+    CHECK(locations.leaves.RowCount() == DNDS::index(points.size()));
+    const uint64_t side = uint64_t(1) << (height - level);
+    for (size_t query = 0; query < points.size(); ++query)
+    {
+        REQUIRE(pointRead.View()[DNDS::index(query)].size() == 1);
+        const auto found = pointRead.View()(DNDS::index(query), 0);
+        CHECK(found.key.level == level);
+        for (int axis = 0; axis < dim; ++axis)
+            CHECK(found.key.anchor[axis] == (points[query][axis] / side) * side);
+        const auto ordinal = tree.Codec().Encode(points[query]) >> (dim * (height - level));
+        CHECK(found.owner == UniformOwner(ordinal, global));
+    }
+
+    std::vector<D::LatticeBox<dim>> boxes;
+    if (mpi.rank % 2 == 0)
+    {
+        D::LatticeBox<dim> whole;
+        whole.upper.fill(16);
+        boxes.push_back(whole);
+        for (auto range : {std::array<uint64_t, 2>{0, 0}, {4, 4}, {3, 9}, {16, 16}})
+        {
+            D::LatticeBox<dim> box;
+            box.lower.fill(range[0]);
+            box.upper.fill(range[1]);
+            boxes.push_back(box);
+        }
+        D::LatticeBox<dim> plane = whole;
+        plane.lower[0] = plane.upper[0] = 8;
+        boxes.push_back(plane);
+    }
+    const auto matches = tree.IntersectBoxes(boxes);
+    const auto read = matches.leaves.Read();
+    for (size_t query = 0; query < boxes.size(); ++query)
+    {
+        std::set<D::DyadicNodeKey<dim>> expected, actual;
+        // Small independent Cartesian oracle in the test only. Production
+        // queries never enumerate global leaves on a requesting rank.
+        for (uint64_t lex = 0; lex < global; ++lex)
+        {
+            D::DyadicNodeKey<dim> key;
+            key.level = uint8_t(level);
+            auto digits = lex;
+            bool intersects = true;
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                key.anchor[axis] = uint32_t((digits % (uint64_t(1) << level)) * side);
+                digits >>= level;
+                intersects = intersects && key.anchor[axis] <= boxes[query].upper[axis] &&
+                             uint64_t(key.anchor[axis]) + side >= boxes[query].lower[axis];
+            }
+            if (intersects)
+                expected.insert(key);
+        }
+        for (const auto &found : read.View()[DNDS::index(query)])
+        {
+            CHECK(found.owner == UniformOwner(tree.Codec().Interval(found.key).begin >> (dim * (height - level)), global));
+            CHECK(actual.insert(found.key).second);
+        }
+        CHECK(actual == expected);
+    }
+    const auto sent = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(matches.counters.exchange.sentBytes, context->Communicator());
+    const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(matches.counters.exchange.receivedBytes, context->Communicator());
+    CHECK(sent == received);
+    const auto empty = tree.IntersectBoxes({});
+    CHECK(empty.leaves.RowCount() == 0);
+    CHECK(empty.counters.exchange.sentRows == 0);
+}
+
+TEST_CASE("Distributed dyadic queries match independent closed-box and half-open point oracles")
+{
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckUniformQueries<2>(0, order);
+        CheckUniformQueries<2>(2, order);
+        CheckUniformQueries<3>(2, order);
+    }
+}
+
+TEST_CASE("Distributed tree rejects local input failure collectively and remains usable")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    using Tree = D::DistributedDyadicTree<2>;
+    const auto tree = Tree::Uniform(context, 4, 2, D::SfcOrdering::Morton);
+    std::vector<D::LatticeBox<2>> boxes;
+    if (!mpi.rank)
+        boxes.push_back({{0, 0}, {17, 1}});
+    CHECK_THROWS(tree.IntersectBoxes(boxes));
+    std::vector<std::array<uint32_t, 2>> points;
+    if (mpi.rank == mpi.size - 1)
+        points.push_back({16, 0});
+    CHECK_THROWS(tree.LocateLeaves(points));
+    CHECK_NOTHROW(tree.IntersectBoxes({}));
+
+    std::vector<D::DyadicNodeKey<2>> invalid;
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        invalid.push_back(tree.OwnedNode(row));
+    if (!mpi.rank)
+        invalid.push_back(invalid.front());
+    CHECK_THROWS(Tree::FromOwned(context, 4, D::SfcOrdering::Morton, invalid));
+    if (mpi.size > 1)
+    {
+        std::vector<D::DyadicNodeKey<2>> root;
+        if (!mpi.rank)
+            root.push_back({});
+        CHECK_THROWS(Tree::FromOwned(context, 4, mpi.rank ? D::SfcOrdering::Hilbert : D::SfcOrdering::Morton, root));
+    }
+}
+
+template <int dim>
+static void CheckTransitions(D::SfcOrdering ordering)
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    using Tree = D::DistributedDyadicTree<dim>;
+    auto tree = Tree::Uniform(context, 4, 0, ordering);
+    D::TreeCellProvenance<dim> refineSources;
+    tree = tree.RefineOwned(std::vector<uint8_t>(size_t(tree.OwnedCount()), 1), &refineSources);
+    CHECK(tree.Generation() == 2);
+    CHECK(refineSources.sourceGeneration == 1);
+    CHECK(refineSources.sourcePublication);
+    {
+        const auto sources = refineSources.sources.Read();
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        {
+            CHECK(sources.View()[row].size() == 1);
+            CHECK(sources.View()(row, 0).key.level == 0);
+            CHECK(sources.View()(row, 0).owner == 0);
+        }
+    }
+    R::Array<double> values(R::RowLayout::Dense(size_t(tree.OwnedCount()), 2, 5));
+    {
+        auto write = values.Write();
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        {
+            write.View()(row, 0) = double(tree.Codec().Interval(tree.OwnedNode(row)).begin);
+            write.View()(row, 1) = 17;
+        }
+    }
+    const auto cuts = tree.WeightedCuts(std::vector<double>(size_t(tree.OwnedCount()), 1.));
+    std::optional<R::RowTransferPlan> route;
+    const auto distributed = tree.Repartition(cuts, &route);
+    if (route)
+    {
+        R::DynamicRowTransfer transfer(*route, values.SharedStorage(), R::ElementSchema::For<double>());
+        transfer.Wait();
+        values = R::Array<double>::FromSharedStorage(transfer.Commit());
+    }
+    CHECK(values.Layout().Kind() == R::RowLayoutKind::Table);
+    CHECK(values.Layout().Width() == 2);
+    CHECK(values.Layout().Stride() == 5);
+    CHECK(values.RowCount() == distributed.OwnedCount());
+    {
+        const auto read = values.Read();
+        for (DNDS::index row = 0; row < distributed.OwnedCount(); ++row)
+        {
+            CHECK(read.View()(row, 0) == double(distributed.Codec().Interval(distributed.OwnedNode(row)).begin));
+            CHECK(read.View()(row, 1) == 17);
+        }
+    }
+    D::TreeCellProvenance<dim> coarseSources;
+    auto coarse = distributed.CoarsenOwned(std::vector<uint8_t>(size_t(distributed.OwnedCount()), 1), &coarseSources);
+    CHECK(coarse.OwnedCount() == (mpi.rank == 0 ? 1 : 0));
+    if (!mpi.rank)
+    {
+        CHECK(coarse.OwnedNode(0) == coarse.Topology().Root());
+        const auto read = coarseSources.sources.Read();
+        CHECK(read.View()[0].size() == size_t(1u << dim));
+        std::set<D::DyadicNodeKey<dim>> children;
+        for (const auto &child : read.View()[0])
+            CHECK(children.insert(child.key).second);
+    }
+    // One missing vote must preserve the entire family and its distribution.
+    std::vector<uint8_t> incomplete(size_t(distributed.OwnedCount()), 1);
+    if (!mpi.rank)
+        incomplete.front() = 0;
+    const auto unchanged = distributed.CoarsenOwned(incomplete);
+    CHECK(unchanged.Generation() == distributed.Generation());
+    CHECK(unchanged.OwnedKeys().Identity() == distributed.OwnedKeys().Identity());
+    auto invalidWeights = std::vector<double>(size_t(distributed.OwnedCount()), 1.);
+    if (!mpi.rank)
+        invalidWeights.front() = 0;
+    CHECK_THROWS(distributed.WeightedCuts(invalidWeights));
+}
+
+TEST_CASE("Distributed refine, sibling coarsen and weighted migration preserve geometry and field layout")
+{
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckTransitions<2>(order);
+        CheckTransitions<3>(order);
+    }
+}
+
+template <int dim>
+static void CheckBalance(D::SfcOrdering ordering)
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    using Tree = D::DistributedDyadicTree<dim>;
+    auto tree = Tree::Uniform(context, 4, 1, ordering);
+    // Refine one chain crossing the middle plane. Other root children stay
+    // coarse, making the face-2:1 violation independently known.
+    std::array<uint32_t, dim> point;
+    point.fill(7);
+    for (unsigned step = 0; step < 3; ++step)
+    {
+        std::vector<uint8_t> marked(size_t(tree.OwnedCount()), 0);
+        const auto code = tree.Codec().Encode(point);
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            marked[size_t(row)] = tree.Codec().Interval(tree.OwnedNode(row)).Contains(code);
+        tree = tree.RefineOwned(marked);
+    }
+    CHECK_THROWS(tree.Balance(0));
+    D::BalanceCounters counts;
+    const auto balanced = tree.Balance(4, &counts);
+    CHECK(counts.rounds > 0);
+    CHECK(counts.rounds <= 4);
+    std::vector<D::FaceNeighborQuery<dim>> faces;
+    for (DNDS::index row = 0; row < balanced.OwnedCount(); ++row)
+        for (unsigned axis = 0; axis < dim; ++axis)
+            for (bool upper : {false, true})
+                faces.push_back({balanced.OwnedNode(row), axis, upper});
+    const auto adjacent = balanced.FaceLeafNeighbors(faces);
+    const auto read = adjacent.leaves.Read();
+    for (size_t query = 0; query < faces.size(); ++query)
+    {
+        const auto &face = faces[query];
+        const auto box = balanced.Bounds(face.node);
+        const bool boundary = face.upper ? box.upper[face.axis] == balanced.Topology().LatticeSize() : box.lower[face.axis] == 0;
+        CHECK(read.View()[DNDS::index(query)].size() <= size_t(1u << (dim - 1)));
+        CHECK((read.View()[DNDS::index(query)].size() == 0) == boundary);
+        uint64_t area = 0;
+        for (const auto &neighbor : read.View()[DNDS::index(query)])
+        {
+            CHECK(std::abs(int(neighbor.key.level) - int(face.node.level)) <= 1);
+            const auto other = balanced.Bounds(neighbor.key);
+            uint64_t patch = 1;
+            for (unsigned axis = 0; axis < dim; ++axis)
+                if (axis != face.axis)
+                    patch *= std::min(box.upper[axis], other.upper[axis]) - std::max(box.lower[axis], other.lower[axis]);
+            area += patch;
+        }
+        uint64_t sideArea = 1;
+        for (int axis = 1; axis < dim; ++axis)
+            sideArea *= balanced.Topology().Side(face.node);
+        CHECK(area == (boundary ? 0 : sideArea));
+    }
+    const auto unchanged = balanced.Balance(0);
+    CHECK(unchanged.OwnedKeys().Identity() == balanced.OwnedKeys().Identity());
+}
+
+TEST_CASE("Distributed face balance repairs cross-rank level jumps without truncating neighbors")
+{
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckBalance<2>(order);
+        CheckBalance<3>(order);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)
+        return 1;
+    mpi.setWorld();
+    int result;
+    {
+        doctest::Context context(argc, argv);
+        result = context.run();
+    }
+    DNDS::MPI::Finalize();
+    return result;
+}

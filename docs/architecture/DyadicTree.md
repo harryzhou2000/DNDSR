@@ -42,3 +42,67 @@ Maintained tests exercise pinned Hilbert orientations, exhaustive small trees,
 geometric subtree coverage and curve adjacency, random maximal-depth inverses,
 virtual-neighbor reciprocity and empty-rank partition cuts. Distributed mesh,
 Cartesian face and overset acceptance are separate from these pure queries.
+
+## Distributed leaf publication
+
+`DistributedDyadicTree<d>` stores owned, curve-sorted leaf keys in immutable
+Runtime host Arrays. Each rank owns one contiguous curve interval, which can
+be empty. `FromOwned`/`FromOwnedArray` collectively validate local tiling,
+cross-rank continuity, complete root coverage and matching codec/generation.
+The retained publication pins storage; shallow Array aliases cannot mutate it.
+`Uniform` constructs only the caller's share of a uniform level.
+
+The replicated directory contains P+1 cut codes and O(P) rank extents/counts.
+`LocateLeaves` uses half-open integer point ownership. `IntersectBoxes` uses
+closed lattice boxes, including edge/corner contacts and the root boundary.
+`FaceLeafNeighbors` returns only positive-measure opposite-face neighbors.
+All batch methods are collective, including empty query/owner ranks. Local
+`OwnedNode` and integer algebra perform no MPI.
+
+Box routing descends the dyadic hierarchy until a subtree belongs to one rank,
+deduplicating its owners in curve order. Each owner searches only its sorted
+local leaf intervals. Query and reply records use `Geom/Setup/RecordBatch.hpp`
+over Runtime `SparseBatchExchange`. Every queried peer returns an explicit
+completion record with a checked match count. Requests carry publication and
+query identities; phase disagreement is checked before payload preparation.
+No replicated entity directory, finest-level raster or volume BVH is built.
+
+Results contain actual leaf keys, authoritative ranks and source local rows.
+They retain the source publication and generation; `ValidateFor` checks exact
+publication identity, including separate trees with the same generation. A
+result cannot supply local rows to a different transition result. Issued/served query work, hierarchy
+visits and remote logical payload bytes are reported separately. Payload bytes
+exclude loopback, transport headers and control metadata. Count discovery is
+O(P) per phase; broad query/output size and service skew remain explicit costs.
+
+## Prepared topology and distribution changes
+
+`RefineOwned` splits each selected leaf once. `CoarsenOwned` sends eligible
+children to the owner of the parent's first curve code. A parent is created
+only when all immediate siblings agree, including siblings owned by other
+ranks. Incomplete families stay unchanged. Returned `TreeCellProvenance`
+retains the source publication and lists one source for retention/refinement,
+or all children for coarsening. The caller supplies numerical prolongation,
+restriction and any additional size/BC/stencil eligibility.
+
+`Balance` completes ordinary face 2:1 by refining coarse neighbors until an
+all-rank convergence test passes. Its explicit round cap rejects an incomplete
+repair. This implementation scans all local leaves/faces per round; charge
+that O(N_local) scan as well as changed closure and remote service work. It
+does not promise a strict changed-only cost or arbitrary radius/edge/corner
+level-span bounds.
+
+`WeightedCuts` takes positive finite indivisible leaf weights, gathers rank
+totals and resolves cuts at actual leaf edges through reductions. `Repartition`
+rejects cuts that split a leaf, migrates keys through Runtime and optionally
+returns the exact old-to-new `RowTransferPlan`. Companion Arrays can reuse that
+route and retain their physical layouts. A heavy indivisible leaf can prevent
+a desired load target; policy must check the achieved balance independently.
+No-op changes retain the old publication and Array identity.
+
+All methods prepare a new immutable result; they do not mutate a Cartesian
+mesh or solver fields. The higher coordinator decides when the whole mesh,
+fields and interface plans are ready to publish. Collective preflight protects
+local preparation rejection; transport failures retain Runtime's fail-fast
+contract. The tests include np1/2/4/8, rank-asymmetric bad input, empty ranks,
+independent lattice oracles, cross-rank families and stride-preserving fields.

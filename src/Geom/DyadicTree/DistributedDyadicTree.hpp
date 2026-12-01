@@ -1,0 +1,831 @@
+#pragma once
+
+#include "Sfc.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
+#include <cmath>
+#include <map>
+
+namespace DNDS::Geom::DyadicTree
+{
+    template <int dim>
+    struct LatticeBox
+    {
+        std::array<uint64_t, dim> lower{}, upper{};
+    };
+
+    template <int dim>
+    struct LeafLocation
+    {
+        DyadicNodeKey<dim> key;
+        int owner = -1;
+        index local = -1;
+    };
+
+    struct TreeQueryCounters
+    {
+        uint64_t routeNodeVisits = 0, localNodeVisits = 0, servedQueries = 0;
+        Setup::ExchangeCounters exchange;
+    };
+
+    template <int dim>
+    struct LeafQueryResult
+    {
+        Runtime::Array<LeafLocation<dim>> leaves;
+        std::shared_ptr<const void> sourcePublication;
+        uint64_t generation = 0;
+        TreeQueryCounters counters;
+    };
+
+    /// Sources for each destination row: one for retained/refined cells,
+    /// all immediate children for a coarsened cell. This describes geometry;
+    /// it does not prescribe numerical prolongation or restriction.
+    template <int dim>
+    struct TreeCellProvenance
+    {
+        Runtime::Array<LeafLocation<dim>> sources;
+        std::shared_ptr<const void> sourcePublication;
+        uint64_t sourceGeneration = 0;
+    };
+
+    template <int dim>
+    struct FaceNeighborQuery
+    {
+        DyadicNodeKey<dim> node;
+        unsigned axis = 0;
+        bool upper = false;
+    };
+
+    struct BalanceCounters
+    {
+        unsigned rounds = 0;
+        uint64_t localRefinements = 0;
+        TreeQueryCounters queries;
+    };
+
+    /// Immutable owned-leaf publication. Each rank owns one contiguous curve
+    /// interval (possibly empty). Only rank cut/count metadata is replicated.
+    /// All preparation and batch methods are matching setup collectives on the
+    /// supplied context; raw local reads and node algebra are noncollective.
+    template <int dim>
+    class DistributedDyadicTree
+    {
+        using Key = DyadicNodeKey<dim>;
+        struct State
+        {
+            std::shared_ptr<Runtime::CommunicationContext> context;
+            MPIInfo mpi;
+            SfcCodec<dim> codec;
+            uint64_t generation;
+            Runtime::Array<uint32_t> leaves;
+            Runtime::Array<uint32_t>::ReadLease pin;
+            std::vector<uint64_t> starts;
+            std::vector<std::array<uint64_t, 3>> rankExtents;
+            std::optional<SfcPartition> directory;
+
+            State(std::shared_ptr<Runtime::CommunicationContext> ctx, SfcCodec<dim> curve,
+                  uint64_t epoch, Runtime::Array<uint32_t> owned)
+                : context(std::move(ctx)), mpi(context->Communicator()), codec(curve),
+                  generation(epoch), leaves(std::move(owned)), pin(leaves.Read()) {}
+        };
+        std::shared_ptr<const State> _state;
+        explicit DistributedDyadicTree(std::shared_ptr<const State> state) : _state(std::move(state)) {}
+
+        static Key KeyAt(const State &state, index row)
+        {
+            const auto values = state.pin.View()[row];
+            Key key;
+            for (int axis = 0; axis < dim; ++axis)
+                key.anchor[axis] = values[axis];
+            DNDS_check_throw_info(values[dim] <= state.codec.Topology().Height(), "invalid stored dyadic level");
+            key.level = uint8_t(values[dim]);
+            return key;
+        }
+        static bool Intersects(const LatticeBox<dim> &a, const LatticeBox<dim> &b)
+        {
+            for (int axis = 0; axis < dim; ++axis)
+                if (a.upper[axis] < b.lower[axis] || b.upper[axis] < a.lower[axis])
+                    return false;
+            return true;
+        }
+        static bool Contains(const LatticeBox<dim> &outer, const LatticeBox<dim> &inner)
+        {
+            for (int axis = 0; axis < dim; ++axis)
+                if (outer.lower[axis] > inner.lower[axis] || inner.upper[axis] > outer.upper[axis])
+                    return false;
+            return true;
+        }
+        void ValidateBox(const LatticeBox<dim> &box) const
+        {
+            for (int axis = 0; axis < dim; ++axis)
+                DNDS_check_throw_info(box.lower[axis] <= box.upper[axis] &&
+                                          box.upper[axis] <= Topology().LatticeSize(),
+                                      "invalid closed lattice query box");
+        }
+        void RouteBox(const Key &node, const LatticeBox<dim> &box, std::vector<int> &peers,
+                      TreeQueryCounters &counters) const
+        {
+            ++counters.routeNodeVisits;
+            if (!Intersects(Bounds(node), box))
+                return;
+            const auto interval = Codec().Interval(node);
+            const int first = Directory().Owner(interval.begin), last = Directory().Owner(interval.end - 1);
+            if (first == last)
+            {
+                if (peers.empty() || peers.back() != first)
+                    peers.push_back(first);
+                return;
+            }
+            // Curve order keeps owner ranks monotone, so deduplication needs
+            // only the previous rank, without an O(P) bitmap per query.
+            for (unsigned ordinal = 0; ordinal < Topology().ChildCount; ++ordinal)
+                RouteBox(Topology().Child(node, Codec().GeometricChild(node, ordinal)), box, peers, counters);
+        }
+        template <class Emit>
+        void SearchLocal(const Key &node, const LatticeBox<dim> &box, size_t first, size_t last,
+                         Emit &emit, TreeQueryCounters &counters) const
+        {
+            ++counters.localNodeVisits;
+            if (first == last || !Intersects(Bounds(node), box))
+                return;
+            if (last == first + 1)
+            {
+                if (Intersects(Bounds(OwnedNode(index(first))), box))
+                    emit(index(first));
+                return;
+            }
+            if (Contains(box, Bounds(node)))
+            {
+                for (size_t row = first; row < last; ++row)
+                    emit(index(row));
+                return;
+            }
+            for (unsigned ordinal = 0; ordinal < Topology().ChildCount; ++ordinal)
+            {
+                const auto child = Topology().Child(node, Codec().GeometricChild(node, ordinal));
+                const auto interval = Codec().Interval(child);
+                const auto lower = std::lower_bound(_state->starts.begin() + first, _state->starts.begin() + last, interval.begin);
+                const auto upper = std::lower_bound(lower, _state->starts.begin() + last, interval.end);
+                SearchLocal(child, box, size_t(lower - _state->starts.begin()), size_t(upper - _state->starts.begin()), emit, counters);
+            }
+        }
+
+        LeafQueryResult<dim> Query(const std::vector<LatticeBox<dim>> &boxes, bool points) const
+        {
+            constexpr size_t requestWidth = 2 * dim + 3, replyWidth = dim + 5;
+            using Request = std::array<uint64_t, requestWidth>;
+            using Reply = std::array<uint64_t, replyWidth>;
+            const auto &context = Context();
+            Setup::AgreeControl(context, std::array<uint64_t, 3>{dim, Generation(), points ? 1u : 2u});
+            std::vector<Request> records;
+            std::vector<std::vector<index>> destinations;
+            LeafQueryResult<dim> result;
+            result.sourcePublication = _state;
+            result.generation = Generation();
+            context->LocalStage([&]
+                                {
+                records.resize(boxes.size());
+                destinations.resize(size_t(Size()));
+                std::vector<int> peers;
+                for (size_t query = 0; query < boxes.size(); ++query)
+                {
+                    ValidateBox(boxes[query]);
+                    auto &record = records[query];
+                    record[0] = Generation(); record[1] = query; record[2] = points;
+                    for (int axis = 0; axis < dim; ++axis)
+                    {
+                        record[3 + axis] = boxes[query].lower[axis];
+                        record[3 + dim + axis] = boxes[query].upper[axis];
+                    }
+                    peers.clear();
+                    if (points)
+                    {
+                        std::array<uint32_t, dim> point{};
+                        for (int axis = 0; axis < dim; ++axis)
+                        {
+                            DNDS_check_throw_info(boxes[query].lower[axis] < Topology().LatticeSize(), "point outside half-open root");
+                            point[axis] = uint32_t(boxes[query].lower[axis]);
+                        }
+                        peers.push_back(Directory().Owner(Codec().Encode(point)));
+                    }
+                    else
+                        RouteBox(Topology().Root(), boxes[query], peers, result.counters);
+                    for (int peer : peers)
+                        destinations[size_t(peer)].push_back(index(query));
+                } });
+            const auto requested = Setup::ExchangeRecords(context, records, destinations);
+            result.counters.exchange += requested.counters;
+            std::vector<Reply> replies;
+            std::vector<std::vector<index>> replyDestinations;
+            context->LocalStage([&]
+                                {
+                replyDestinations.resize(size_t(Size()));
+                auto read = requested.rows.Read();
+                for (int origin = 0; origin < Size(); ++origin)
+                    for (index row = requested.sourceOffsets[size_t(origin)]; row < requested.sourceOffsets[size_t(origin) + 1]; ++row)
+                    {
+                        const auto request = read.View()[row];
+                        DNDS_check_throw_info(request[0] == Generation() && request[2] == uint64_t(points), "stale or mismatched tree query phase");
+                        ++result.counters.servedQueries;
+                        LatticeBox<dim> box;
+                        for (int axis = 0; axis < dim; ++axis)
+                        { box.lower[axis] = request[3 + axis]; box.upper[axis] = request[3 + dim + axis]; }
+                        ValidateBox(box);
+                        uint64_t count = 0;
+                        auto emit = [&](index ownedRow)
+                        {
+                            const auto key = OwnedNode(ownedRow);
+                            Reply reply{};
+                            reply[0] = Generation(); reply[1] = request[1]; reply[2] = 0;
+                            reply[3] = uint64_t(ownedRow); reply[4] = key.level;
+                            for (int axis = 0; axis < dim; ++axis) reply[5 + axis] = key.anchor[axis];
+                            replyDestinations[size_t(origin)].push_back(index(replies.size()));
+                            replies.push_back(reply); ++count;
+                        };
+                        if (points)
+                        {
+                            std::array<uint32_t, dim> point{};
+                            for (int axis = 0; axis < dim; ++axis) point[axis] = uint32_t(box.lower[axis]);
+                            const auto code = Codec().Encode(point);
+                            const auto found = std::upper_bound(_state->starts.begin(), _state->starts.end(), code);
+                            DNDS_check_throw_info(found != _state->starts.begin(), "point routed to an owner without its leaf");
+                            const index ownedRow = index(found - _state->starts.begin() - 1);
+                            DNDS_check_throw_info(Codec().Interval(OwnedNode(ownedRow)).Contains(code), "point not contained by routed leaf");
+                            emit(ownedRow);
+                        }
+                        else
+                            SearchLocal(Topology().Root(), box, 0, _state->starts.size(), emit, result.counters);
+                        Reply complete{};
+                        complete[0] = Generation(); complete[1] = request[1]; complete[2] = 1; complete[3] = count;
+                        replyDestinations[size_t(origin)].push_back(index(replies.size()));
+                        replies.push_back(complete);
+                    } });
+            const auto received = Setup::ExchangeRecords(context, replies, std::move(replyDestinations));
+            result.counters.exchange += received.counters;
+            context->LocalStage([&]
+                                {
+                const auto read = received.rows.Read();
+                std::vector<size_t> sizes(boxes.size(), 0), cursor(boxes.size(), 0);
+                for (int peer = 0; peer < Size(); ++peer)
+                {
+                    size_t completed = 0;
+                    uint64_t count = 0;
+                    for (index row = received.sourceOffsets[size_t(peer)]; row < received.sourceOffsets[size_t(peer) + 1]; ++row)
+                    {
+                        const auto reply = read.View()[row];
+                        DNDS_check_throw_info(reply[0] == Generation() && completed < destinations[size_t(peer)].size() &&
+                            reply[1] == uint64_t(destinations[size_t(peer)][completed]), "unexpected tree query response");
+                        if (reply[2] == 1)
+                        {
+                            DNDS_check_throw_info(reply[3] == count && (!points || count == 1), "incomplete tree query response");
+                            ++completed; count = 0;
+                        }
+                        else
+                        {
+                            DNDS_check_throw_info(reply[2] == 0 && reply[3] < _state->rankExtents[size_t(peer)][2], "invalid tree response owner row");
+                            ++sizes[size_t(reply[1])]; ++count;
+                        }
+                    }
+                    DNDS_check_throw_info(completed == destinations[size_t(peer)].size() && !count, "missing tree query completion");
+                }
+                result.leaves = Runtime::Array<LeafLocation<dim>>(Runtime::RowLayout::Ragged(sizes));
+                auto write = result.leaves.Write();
+                for (int peer = 0; peer < Size(); ++peer)
+                    for (index row = received.sourceOffsets[size_t(peer)]; row < received.sourceOffsets[size_t(peer) + 1]; ++row)
+                    {
+                        const auto reply = read.View()[row];
+                        if (reply[2]) continue;
+                        LeafLocation<dim> location;
+                        DNDS_check_throw_info(reply[4] <= Topology().Height(), "invalid reply level");
+                        location.key.level = uint8_t(reply[4]);
+                        for (int axis = 0; axis < dim; ++axis)
+                        {
+                            DNDS_check_throw_info(reply[5 + axis] < Topology().LatticeSize(), "invalid reply coordinate");
+                            location.key.anchor[axis] = uint32_t(reply[5 + axis]);
+                        }
+                        Topology().Validate(location.key);
+                        location.owner = peer; location.local = index(reply[3]);
+                        write.View()(index(reply[1]), index(cursor[size_t(reply[1])]++)) = location;
+                    } });
+            return result;
+        }
+
+    public:
+        static DistributedDyadicTree FromOwnedArray(std::shared_ptr<Runtime::CommunicationContext> context,
+                                                    unsigned height, SfcOrdering ordering,
+                                                    Runtime::Array<uint32_t> owned, uint64_t generation = 1)
+        {
+            DNDS_check_throw_info(context, "distributed tree requires a communication context");
+            std::shared_ptr<State> state;
+            context->LocalStage([&]
+                                {
+                const SfcCodec<dim> codec(height, ordering);
+                DNDS_check_throw_info(owned.GetDevice() == Runtime::Device::Host() &&
+                    owned.Layout().Kind() == Runtime::RowLayoutKind::Table && owned.Layout().Width() == dim + 1,
+                    "tree keys require a host table with anchor/level columns");
+                state = std::make_shared<State>(context, codec, generation, std::move(owned));
+                state->starts.reserve(size_t(state->leaves.RowCount()));
+                uint64_t previousEnd = 0;
+                for (index row = 0; row < state->leaves.RowCount(); ++row)
+                {
+                    const auto interval = codec.Interval(KeyAt(*state, row));
+                    DNDS_check_throw_info(!row || interval.begin == previousEnd, "owned leaves must be sorted and tile a contiguous curve interval");
+                    state->starts.push_back(interval.begin); previousEnd = interval.end;
+                } });
+            Setup::AgreeControl(context, std::array<uint64_t, 4>{dim, height, uint64_t(ordering), generation});
+            const auto count = state->leaves.RowCount();
+            const uint64_t first = count ? state->starts.front() : 0;
+            const uint64_t end = count ? state->codec.Interval(KeyAt(*state, count - 1)).end : 0;
+            state->rankExtents = Setup::GatherRankMetadata(context, std::array<uint64_t, 3>{first, end, uint64_t(count)});
+            context->LocalStage([&]
+                                {
+                std::vector<uint64_t> cuts(size_t(state->mpi.size) + 1, 0);
+                uint64_t next = 0;
+                for (int rank = 0; rank < state->mpi.size; ++rank)
+                {
+                    cuts[size_t(rank)] = next;
+                    const auto &extent = state->rankExtents[size_t(rank)];
+                    if (extent[2])
+                    {
+                        DNDS_check_throw_info(extent[0] == next && extent[1] > next, "rank leaf intervals have a gap, overlap or wrong order");
+                        next = extent[1];
+                    }
+                }
+                cuts.back() = next;
+                state->directory.emplace(std::move(cuts), state->codec.Topology().RootEnd()); });
+            return DistributedDyadicTree(std::move(state));
+        }
+
+        static DistributedDyadicTree FromOwned(std::shared_ptr<Runtime::CommunicationContext> context,
+                                               unsigned height, SfcOrdering ordering,
+                                               const std::vector<Key> &owned, uint64_t generation = 1)
+        {
+            DNDS_check_throw_info(context, "distributed tree requires a communication context");
+            Runtime::Array<uint32_t> values;
+            context->LocalStage([&]
+                                {
+                const SfcCodec<dim> codec(height, ordering);
+                values = Runtime::BuildArrayRows<uint32_t>(owned.size(), [](size_t) { return dim + 1; },
+                    [&](size_t row, auto output)
+                    {
+                        codec.Topology().Validate(owned[row]);
+                        std::copy(owned[row].anchor.begin(), owned[row].anchor.end(), output.begin());
+                        output[dim] = owned[row].level;
+                    }, dim + 1); });
+            return FromOwnedArray(std::move(context), height, ordering, std::move(values), generation);
+        }
+
+        static DistributedDyadicTree Uniform(std::shared_ptr<Runtime::CommunicationContext> context,
+                                             unsigned height, unsigned level, SfcOrdering ordering)
+        {
+            DNDS_check_throw_info(context, "distributed tree requires a context");
+            const MPIInfo mpi(context->Communicator());
+            std::vector<Key> owned;
+            context->LocalStage([&]
+                                {
+                const SfcCodec<dim> codec(height, ordering);
+                DNDS_check_throw_info(level <= height, "uniform tree level exceeds maximum depth");
+                const uint64_t count = uint64_t(1) << (dim * level);
+                const uint64_t quotient = count / uint64_t(mpi.size), remainder = count % uint64_t(mpi.size);
+                const uint64_t local = quotient + (uint64_t(mpi.rank) < remainder);
+                const uint64_t first = uint64_t(mpi.rank) * quotient + std::min(uint64_t(mpi.rank), remainder);
+                DNDS_check_throw_info(local <= uint64_t(INT64_MAX), "uniform local leaf count exceeds index range");
+                owned.reserve(size_t(local));
+                for (uint64_t offset = 0; offset < local; ++offset)
+                    owned.push_back(codec.NodeAt((first + offset) << (dim * (height - level)), level)); });
+            return FromOwned(std::move(context), height, ordering, owned);
+        }
+
+        /// Refine selected owned leaves by one level. The caller subsequently
+        /// prepares any required 2:1 closure; this operation never publishes a
+        /// Cartesian/FV mesh. Source rows stay valid in the retained old tree.
+        DistributedDyadicTree RefineOwned(const std::vector<uint8_t> &selected,
+                                          TreeCellProvenance<dim> *provenance = nullptr) const
+        {
+            Setup::AgreeControl(Context(), std::array<uint64_t, 3>{dim, Generation(), 3});
+            uint64_t localCount = 0;
+            Context()->LocalStage([&]
+                                  {
+                DNDS_check_throw_info(selected.size() == size_t(OwnedCount()), "refinement mask differs from owned tree extent");
+                for (index row = 0; row < OwnedCount(); ++row)
+                {
+                    DNDS_check_throw_info(selected[size_t(row)] <= 1, "refinement mask is not boolean");
+                    if (selected[size_t(row)])
+                    {
+                        DNDS_check_throw_info(OwnedNode(row).level < Topology().Height(), "refinement exceeds tree depth");
+                        ++localCount;
+                    }
+                }
+                DNDS_check_throw_info(Generation() < UINT64_MAX, "tree generation overflow"); });
+            const auto globalCount = MPI::AllreduceValue<MPI::Reduction::Sum>(localCount, Context()->Communicator());
+            std::vector<Key> owned;
+            TreeCellProvenance<dim> prepared;
+            Context()->LocalStage([&]
+                                  {
+                const auto count = CheckedSize::Add(size_t(OwnedCount()),
+                    CheckedSize::Multiply(size_t(localCount), size_t(Topology().ChildCount - 1)));
+                std::vector<index> sources;
+                if (globalCount) owned.reserve(count);
+                if (provenance) sources.reserve(count);
+                for (index row = 0; row < OwnedCount(); ++row)
+                {
+                    const auto node = OwnedNode(row);
+                    if (selected[size_t(row)])
+                        for (unsigned ordinal = 0; ordinal < Topology().ChildCount; ++ordinal)
+                        {
+                            owned.push_back(Topology().Child(node, Codec().GeometricChild(node, ordinal)));
+                            if (provenance) sources.push_back(row);
+                        }
+                    else
+                    {
+                        if (globalCount) owned.push_back(node);
+                        if (provenance) sources.push_back(row);
+                    }
+                }
+                if (provenance)
+                {
+                    prepared.sources = Runtime::BuildArrayRows<LeafLocation<dim>>(sources.size(), [](size_t) { return 1; },
+                        [&](size_t row, auto output) { output[0] = {OwnedNode(sources[row]), Rank(), sources[row]}; }, 1);
+                    prepared.sourcePublication = _state;
+                    prepared.sourceGeneration = Generation();
+                } });
+            auto next = globalCount ? FromOwned(Context(), Topology().Height(), Codec().Ordering(), owned, Generation() + 1) : *this;
+            if (provenance)
+                *provenance = std::move(prepared);
+            return next;
+        }
+
+        /// Coarsen a family only if every immediate child is an eligible leaf.
+        /// Siblings may be on different ranks; the owner of the parent's first
+        /// curve code coordinates at most 2^dim records per candidate family.
+        /// Numerical/size/BC eligibility is the caller's boolean certificate.
+        DistributedDyadicTree CoarsenOwned(const std::vector<uint8_t> &eligible,
+                                           TreeCellProvenance<dim> *provenance = nullptr,
+                                           Setup::ExchangeCounters *exchange = nullptr) const
+        {
+            Setup::AgreeControl(Context(), std::array<uint64_t, 3>{dim, Generation(), 4});
+            using Record = std::array<uint64_t, dim + 4>;
+            struct Family
+            {
+                std::array<LeafLocation<dim>, 1u << dim> children{};
+                unsigned count = 0;
+            };
+            std::vector<Record> records;
+            std::vector<std::vector<index>> destinations;
+            Context()->LocalStage([&]
+                                  {
+                DNDS_check_throw_info(eligible.size() == size_t(OwnedCount()), "coarsening mask differs from owned tree extent");
+                DNDS_check_throw_info(Generation() < UINT64_MAX, "tree generation overflow");
+                destinations.resize(size_t(Size()));
+                for (index row = 0; row < OwnedCount(); ++row)
+                {
+                    DNDS_check_throw_info(eligible[size_t(row)] <= 1, "coarsening mask is not boolean");
+                    if (!eligible[size_t(row)]) continue;
+                    const auto node = OwnedNode(row);
+                    const auto parent = Topology().Parent(node);
+                    DNDS_check_throw_info(parent, "root cannot be coarsened");
+                    Record record{};
+                    record[0] = Generation(); record[1] = uint64_t(row); record[2] = parent->level;
+                    for (int axis = 0; axis < dim; ++axis) record[3 + axis] = parent->anchor[axis];
+                    record[3 + dim] = Topology().GeometricOctant(node);
+                    destinations[size_t(Directory().Owner(Codec().Interval(*parent).begin))].push_back(index(records.size()));
+                    records.push_back(record);
+                } });
+            const auto received = Setup::ExchangeRecords(Context(), records, destinations);
+            std::map<Key, Family> families;
+            std::vector<std::array<uint64_t, 3>> replies;
+            std::vector<std::vector<index>> replyDestinations;
+            uint64_t accepted = 0;
+            Context()->LocalStage([&]
+                                  {
+                const auto read = received.rows.Read();
+                for (int origin = 0; origin < Size(); ++origin)
+                    for (index row = received.sourceOffsets[size_t(origin)]; row < received.sourceOffsets[size_t(origin) + 1]; ++row)
+                    {
+                        const auto record = read.View()[row];
+                        DNDS_check_throw_info(record[0] == Generation() && record[1] < _state->rankExtents[size_t(origin)][2] &&
+                            record[2] < Topology().Height() && record[3 + dim] < Topology().ChildCount, "invalid coarsening request");
+                        Key parent;
+                        parent.level = uint8_t(record[2]);
+                        for (int axis = 0; axis < dim; ++axis)
+                        {
+                            DNDS_check_throw_info(record[3 + axis] < Topology().LatticeSize(), "invalid coarsening anchor");
+                            parent.anchor[axis] = uint32_t(record[3 + axis]);
+                        }
+                        Topology().Validate(parent);
+                        DNDS_check_throw_info(Directory().Owner(Codec().Interval(parent).begin) == Rank(), "coarsening family routed to wrong rank");
+                        auto &family = families[parent];
+                        const auto octant = unsigned(record[3 + dim]);
+                        DNDS_check_throw_info(family.children[octant].owner == -1, "duplicate coarsening child");
+                        family.children[octant] = {Topology().Child(parent, octant), origin, index(record[1])};
+                        ++family.count;
+                    }
+                replyDestinations.resize(size_t(Size()));
+                for (const auto &entry : families)
+                {
+                    const bool complete = entry.second.count == Topology().ChildCount;
+                    accepted += complete;
+                    for (unsigned octant = 0; octant < Topology().ChildCount; ++octant)
+                    {
+                        const auto &child = entry.second.children[octant];
+                        if (child.owner < 0) continue;
+                        // Keep=1, replace first curve child by parent=2, remove=3.
+                        const uint64_t decision = complete ? (Codec().CurveChild(entry.first, octant) == 0 ? 2 : 3) : 1;
+                        replyDestinations[size_t(child.owner)].push_back(index(replies.size()));
+                        replies.push_back({Generation(), uint64_t(child.local), decision});
+                    }
+                } });
+            const auto decisions = Setup::ExchangeRecords(Context(), replies, replyDestinations);
+            std::vector<uint8_t> action;
+            Context()->LocalStage([&]
+                                  {
+                action.assign(size_t(OwnedCount()), 0);
+                const auto read = decisions.rows.Read();
+                for (index row = 0; row < decisions.rows.RowCount(); ++row)
+                {
+                    const auto decision = read.View()[row];
+                    DNDS_check_throw_info(decision[0] == Generation() && decision[1] < uint64_t(OwnedCount()) &&
+                        eligible[size_t(decision[1])] && !action[size_t(decision[1])] && decision[2] >= 1 && decision[2] <= 3,
+                        "unexpected coarsening decision");
+                    action[size_t(decision[1])] = uint8_t(decision[2]);
+                }
+                for (index row = 0; row < OwnedCount(); ++row)
+                    DNDS_check_throw_info(!eligible[size_t(row)] || action[size_t(row)], "missing coarsening decision"); });
+            const auto global = MPI::AllreduceValue<MPI::Reduction::Sum>(accepted, Context()->Communicator());
+            std::vector<Key> owned;
+            TreeCellProvenance<dim> prepared;
+            Context()->LocalStage([&]
+                                  {
+                if (global) owned.reserve(size_t(OwnedCount()));
+                std::vector<size_t> lengths, offsets{0};
+                std::vector<LeafLocation<dim>> sources;
+                if (provenance) { lengths.reserve(size_t(OwnedCount())); sources.reserve(size_t(OwnedCount())); }
+                for (index row = 0; row < OwnedCount(); ++row)
+                {
+                    if (action[size_t(row)] == 3) continue;
+                    const auto node = OwnedNode(row);
+                    if (action[size_t(row)] == 2)
+                    {
+                        const auto parent = *Topology().Parent(node);
+                        owned.push_back(parent);
+                        if (provenance)
+                        {
+                            const auto &family = families.at(parent);
+                            lengths.push_back(Topology().ChildCount);
+                            sources.insert(sources.end(), family.children.begin(), family.children.end());
+                        }
+                    }
+                    else
+                    {
+                        if (global) owned.push_back(node);
+                        if (provenance) { lengths.push_back(1); sources.push_back({node, Rank(), row}); }
+                    }
+                }
+                if (provenance)
+                {
+                    for (auto length : lengths) offsets.push_back(offsets.back() + length);
+                    prepared.sources = Runtime::BuildArrayRows<LeafLocation<dim>>(lengths.size(),
+                        [&](size_t row) { return lengths[row]; },
+                        [&](size_t row, auto output) { std::copy_n(sources.begin() + offsets[row], lengths[row], output.begin()); });
+                    prepared.sourcePublication = _state;
+                    prepared.sourceGeneration = Generation();
+                } });
+            auto next = global ? FromOwned(Context(), Topology().Height(), Codec().Ordering(), owned, Generation() + 1) : *this;
+            if (provenance)
+                *provenance = std::move(prepared);
+            if (exchange)
+            {
+                *exchange += received.counters;
+                *exchange += decisions.counters;
+            }
+            return next;
+        }
+
+        /// Positive indivisible leaf weights. Every cut is an actual leaf edge;
+        /// one heavy leaf can make a requested load target infeasible. The
+        /// returned cuts do not claim that an arbitrary target was achieved.
+        std::vector<uint64_t> WeightedCuts(const std::vector<double> &weights) const
+        {
+            Setup::AgreeControl(Context(), std::array<uint64_t, 3>{dim, Generation(), 5});
+            std::vector<double> prefix, rankWeights, rankPrefix;
+            Context()->LocalStage([&]
+                                  {
+                DNDS_check_throw_info(weights.size() == size_t(OwnedCount()), "weight extent differs from owned tree");
+                prefix.assign(weights.size() + 1, 0);
+                rankWeights.resize(size_t(Size())); rankPrefix.assign(size_t(Size()) + 1, 0);
+                for (size_t row = 0; row < weights.size(); ++row)
+                {
+                    DNDS_check_throw_info(weights[row] > 0 && std::isfinite(weights[row]), "tree weights must be finite and positive");
+                    prefix[row + 1] = prefix[row] + weights[row];
+                    DNDS_check_throw_info(std::isfinite(prefix[row + 1]) && prefix[row + 1] > prefix[row], "tree weight sum overflow or lost positive increment");
+                } });
+            DNDS_check_throw_info(MPI::Allgather(&prefix.back(), 1, MPI_DOUBLE, rankWeights.data(), 1, MPI_DOUBLE,
+                                                 Context()->Communicator()) == MPI_SUCCESS,
+                                  "tree rank weight exchange failed");
+            std::vector<uint64_t> cuts;
+            Context()->LocalStage([&]
+                                  {
+                for (int rank = 0; rank < Size(); ++rank)
+                {
+                    rankPrefix[size_t(rank) + 1] = rankPrefix[size_t(rank)] + rankWeights[size_t(rank)];
+                    DNDS_check_throw_info(std::isfinite(rankPrefix[size_t(rank) + 1]) &&
+                        (!rankWeights[size_t(rank)] || rankPrefix[size_t(rank) + 1] > rankPrefix[size_t(rank)]), "invalid global tree weight sum");
+                }
+                DNDS_check_throw_info(rankPrefix.back() > 0, "tree partition has no positive work");
+                cuts.assign(size_t(Size()) + 1, Topology().RootEnd()); cuts.front() = 0;
+                for (int cut = 1; cut < Size(); ++cut)
+                {
+                    const double target = rankPrefix.back() * (double(cut) / Size());
+                    if (target >= rankPrefix[size_t(Rank())] && target < rankPrefix[size_t(Rank()) + 1])
+                    {
+                        const auto found = std::lower_bound(prefix.begin(), prefix.end(), target - rankPrefix[size_t(Rank())]);
+                        const auto row = size_t(found - prefix.begin());
+                        cuts[size_t(cut)] = row < _state->starts.size() ? _state->starts[row] : Directory().RankInterval(Rank()).end;
+                    }
+                } });
+            MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<uint64_t>{cuts.data(), cuts.size()}, Context()->Communicator());
+            return cuts;
+        }
+
+        /// Prepare authoritative leaf migration through Runtime. On a changed
+        /// partition the optional route maps old owned rows to the final rows,
+        /// allowing companion Arrays to follow this exact distribution.
+        DistributedDyadicTree Repartition(const std::vector<uint64_t> &cuts,
+                                          std::optional<Runtime::RowTransferPlan> *migration = nullptr) const
+        {
+            Setup::AgreeControl(Context(), std::array<uint64_t, 3>{dim, Generation(), 6});
+            std::optional<SfcPartition> partition;
+            std::vector<uint64_t> lower, upper;
+            Context()->LocalStage([&]
+                                  {
+                DNDS_check_throw_info(cuts.size() == size_t(Size()) + 1 && Generation() < UINT64_MAX, "invalid partition extent or generation");
+                partition.emplace(cuts, Topology().RootEnd()); lower = cuts; upper = cuts; });
+            MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<uint64_t>{lower.data(), lower.size()}, Context()->Communicator());
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<uint64_t>{upper.data(), upper.size()}, Context()->Communicator());
+            Context()->Preflight(lower == upper, "tree partition cuts differ between ranks");
+            if (cuts == Directory().Cuts())
+            {
+                if (migration)
+                    migration->reset();
+                return *this;
+            }
+            std::vector<std::vector<index>> destinations;
+            Context()->LocalStage([&]
+                                  {
+                destinations.resize(size_t(Size()));
+                for (index row = 0; row < OwnedCount(); ++row)
+                {
+                    const auto interval = Codec().Interval(OwnedNode(row));
+                    const int owner = partition->Owner(interval.begin);
+                    DNDS_check_throw_info(interval.end <= partition->RankInterval(owner).end, "SFC cut would split an indivisible leaf");
+                    destinations[size_t(owner)].push_back(row);
+                } });
+            const auto route = Runtime::SparseBatchExchange::Build(Context(), OwnedCount(), std::move(destinations));
+            auto destination = route.Exchange(OwnedKeys());
+            // Source-rank order is global curve order, and each sender retained
+            // its local curve order. No extra destination permutation is needed.
+            auto next = FromOwnedArray(Context(), Topology().Height(), Codec().Ordering(), std::move(destination), Generation() + 1);
+            if (migration)
+                *migration = route.Route();
+            return next;
+        }
+
+        /// Positive-measure face neighbors, excluding self and edge/corner
+        /// contacts. The source node may be virtual; the returned leaves are
+        /// real members of this publication. Unbalanced input is permitted.
+        LeafQueryResult<dim> FaceLeafNeighbors(const std::vector<FaceNeighborQuery<dim>> &queries) const
+        {
+            Setup::AgreeControl(Context(), std::array<uint64_t, 3>{dim, Generation(), 7});
+            std::vector<LatticeBox<dim>> boxes;
+            Context()->LocalStage([&]
+                                  {
+                boxes.reserve(queries.size());
+                for (const auto &query : queries)
+                {
+                    DNDS_check_throw_info(query.axis < unsigned(dim), "invalid tree face axis");
+                    auto box = Bounds(query.node);
+                    const auto face = query.upper ? box.upper[query.axis] : box.lower[query.axis];
+                    box.lower[query.axis] = box.upper[query.axis] = face;
+                    boxes.push_back(box);
+                } });
+            auto candidates = IntersectBoxes(boxes);
+            LeafQueryResult<dim> result;
+            result.sourcePublication = _state;
+            result.generation = Generation();
+            result.counters = candidates.counters;
+            Context()->LocalStage([&]
+                                  {
+                const auto read = candidates.leaves.Read();
+                std::vector<size_t> counts(queries.size(), 0);
+                auto accepted = [&](size_t row, const LeafLocation<dim> &neighbor)
+                {
+                    const auto &query = queries[row];
+                    const auto box = Bounds(neighbor.key);
+                    if ((query.upper ? box.lower[query.axis] : box.upper[query.axis]) != boxes[row].lower[query.axis]) return false;
+                    for (unsigned axis = 0; axis < unsigned(dim); ++axis)
+                        if (axis != query.axis && (box.lower[axis] >= boxes[row].upper[axis] || box.upper[axis] <= boxes[row].lower[axis])) return false;
+                    return true;
+                };
+                for (size_t row = 0; row < queries.size(); ++row)
+                    for (const auto &neighbor : read.View()[index(row)]) counts[row] += accepted(row, neighbor);
+                result.leaves = Runtime::BuildArrayRows<LeafLocation<dim>>(queries.size(),
+                    [&](size_t row) { return counts[row]; },
+                    [&](size_t row, auto output)
+                    {
+                        size_t slot = 0;
+                        for (const auto &neighbor : read.View()[index(row)])
+                            if (accepted(row, neighbor)) output[slot++] = neighbor;
+                    }); });
+            return result;
+        }
+
+        /// Complete face-2:1 repair. Every round scans this rank's current
+        /// leaves; the cost includes those full local scans. The round cap is
+        /// an acceptance bound, never permission to publish a partial repair.
+        DistributedDyadicTree Balance(unsigned maxRounds, BalanceCounters *counters = nullptr) const
+        {
+            Setup::AgreeControl(Context(), std::array<uint64_t, 4>{dim, Generation(), 8, maxRounds});
+            auto current = *this;
+            BalanceCounters measured;
+            for (unsigned round = 0;; ++round)
+            {
+                std::vector<FaceNeighborQuery<dim>> queries;
+                current.Context()->LocalStage([&]
+                                              {
+                    queries.reserve(CheckedSize::Multiply(size_t(current.OwnedCount()), size_t(2 * dim)));
+                    for (index row = 0; row < current.OwnedCount(); ++row)
+                        for (unsigned axis = 0; axis < unsigned(dim); ++axis)
+                            for (bool upper : {false, true}) queries.push_back({current.OwnedNode(row), axis, upper}); });
+                const auto adjacent = current.FaceLeafNeighbors(queries);
+                measured.queries.routeNodeVisits += adjacent.counters.routeNodeVisits;
+                measured.queries.localNodeVisits += adjacent.counters.localNodeVisits;
+                measured.queries.servedQueries += adjacent.counters.servedQueries;
+                measured.queries.exchange += adjacent.counters.exchange;
+                std::vector<uint8_t> refine;
+                uint64_t changes = 0;
+                current.Context()->LocalStage([&]
+                                              {
+                    refine.assign(size_t(current.OwnedCount()), 0);
+                    const auto read = adjacent.leaves.Read();
+                    for (size_t query = 0; query < queries.size(); ++query)
+                        for (const auto &neighbor : read.View()[index(query)])
+                            if (neighbor.key.level > queries[query].node.level + 1) refine[query / (2 * dim)] = 1;
+                    for (auto flag : refine) changes += flag; });
+                const auto globalChanges = MPI::AllreduceValue<MPI::Reduction::Sum>(changes, Context()->Communicator());
+                if (!globalChanges)
+                {
+                    if (counters)
+                        *counters = measured;
+                    return current;
+                }
+                Context()->Preflight(round < maxRounds, "face balance did not converge within the declared round budget");
+                measured.localRefinements += changes;
+                ++measured.rounds;
+                current = current.RefineOwned(refine);
+            }
+        }
+
+        const std::shared_ptr<Runtime::CommunicationContext> &Context() const { return _state->context; }
+        const SfcCodec<dim> &Codec() const { return _state->codec; }
+        const DyadicTopology<dim> &Topology() const { return Codec().Topology(); }
+        const SfcPartition &Directory() const { return *_state->directory; }
+        const Runtime::Array<uint32_t> &OwnedKeys() const { return _state->leaves; }
+        index OwnedCount() const { return _state->leaves.RowCount(); }
+        int Rank() const { return _state->mpi.rank; }
+        int Size() const { return _state->mpi.size; }
+        uint64_t Generation() const { return _state->generation; }
+        const void *PublicationIdentity() const { return _state.get(); }
+        void ValidateFor(const LeafQueryResult<dim> &result) const
+        {
+            DNDS_check_throw_info(result.sourcePublication.get() == PublicationIdentity() && result.generation == Generation(),
+                                  "tree query result belongs to a different publication");
+        }
+        Key OwnedNode(index row) const
+        {
+            DNDS_check_throw_info(row >= 0 && row < OwnedCount(), "tree local row outside owned range");
+            return KeyAt(*_state, row);
+        }
+        LatticeBox<dim> Bounds(const Key &node) const
+        {
+            const auto side = Topology().Side(node);
+            LatticeBox<dim> box;
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                box.lower[axis] = node.anchor[axis];
+                box.upper[axis] = uint64_t(node.anchor[axis]) + side;
+            }
+            return box;
+        }
+        LeafQueryResult<dim> IntersectBoxes(const std::vector<LatticeBox<dim>> &boxes) const { return Query(boxes, false); }
+        LeafQueryResult<dim> LocateLeaves(const std::vector<std::array<uint32_t, dim>> &points) const
+        {
+            std::vector<LatticeBox<dim>> boxes;
+            Context()->LocalStage([&]
+                                  {
+                boxes.resize(points.size());
+                for (size_t row = 0; row < points.size(); ++row)
+                    for (int axis = 0; axis < dim; ++axis)
+                        boxes[row].lower[axis] = boxes[row].upper[axis] = points[row][axis]; });
+            return Query(boxes, true);
+        }
+    };
+}

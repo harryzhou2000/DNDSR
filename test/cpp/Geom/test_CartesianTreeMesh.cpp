@@ -1,0 +1,255 @@
+#define DOCTEST_CONFIG_IMPLEMENT
+#include "doctest.h"
+#include "Geom/Cartesian/CartesianTreeMesh.hpp"
+#include "Geom/Cartesian/SizeField.hpp"
+#include <set>
+
+namespace C = DNDS::Geom::Cartesian;
+namespace D = DNDS::Geom::DyadicTree;
+namespace R = DNDS::Runtime;
+static DNDS::MPIInfo mpi;
+
+template <int dim>
+static void CheckMesh(D::SfcOrdering order, bool adaptive)
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto tree = D::DistributedDyadicTree<dim>::Uniform(context, 4, adaptive ? 2 : 0, order);
+    if (adaptive)
+    {
+        std::vector<uint8_t> selected(size_t(tree.OwnedCount()), 0);
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        {
+            const auto key = tree.OwnedNode(row);
+            selected[size_t(row)] = key.anchor[0] == 4;
+        }
+        tree = tree.RefineOwned(selected).Balance(4);
+        tree = tree.Repartition(tree.WeightedCuts(std::vector<double>(size_t(tree.OwnedCount()), 1)));
+    }
+    C::CartesianRoot<dim> root;
+    root.side = 2.5;
+    root.origin.fill(-1.3);
+    const double angle = .37;
+    root.axes[0][0] = std::cos(angle);
+    root.axes[0][1] = -std::sin(angle);
+    root.axes[1][0] = std::sin(angle);
+    root.axes[1][1] = std::cos(angle);
+    std::array<int32_t, 2 * dim> zones;
+    for (unsigned side = 0; side < zones.size(); ++side)
+        zones[side] = int32_t(10 + side);
+    const auto mesh = C::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones);
+    const auto scope = mesh.AcquireRead();
+    const auto view = scope.HostView();
+    const auto incidence = view.Incidence();
+    CHECK_NOTHROW(incidence.ValidateDevice(R::Device::Host()));
+    CHECK(incidence.cellFaces.RowCount() == view.ownedCells);
+    CHECK(incidence.faceCells.RowCount() == view.localFaces);
+    CHECK(view.ownedCells == tree.OwnedCount());
+    CHECK(view.localCells >= view.ownedCells);
+    CHECK(view.generation == tree.Generation());
+    double volume = 0, boundaryMeasure = 0;
+    uint64_t splitSides = 0;
+    std::set<C::FaceKey<dim>> identities;
+    for (DNDS::index face = 0; face < view.localFaces; ++face)
+    {
+        CHECK(identities.insert(view.IntegrationFaceKey(face)).second);
+        const auto parents = view.FaceCells(face);
+        CHECK(parents[0] >= 0);
+        CHECK(parents[0] < view.localCells);
+        CHECK((view.faceOwners(face, 0) == mpi.rank) == (face < view.ownedFaces));
+        if (parents[1] == DNDS::UnInitIndex)
+        {
+            CHECK(incidence.GetFaceZone(face) == zones[view.FaceInCell(parents[0], face).boxSide]);
+            CHECK(face < view.ownedFaces);
+            boundaryMeasure += view.FaceGeometry(face).measure;
+        }
+        else
+        {
+            CHECK(incidence.GetFaceZone(face) == DNDS::Geom::INTERNAL_ZONE);
+            CHECK(parents[1] >= 0);
+            CHECK(parents[1] < view.localCells);
+            CHECK(parents[0] != parents[1]);
+            CHECK(view.OtherCell(parents[0], face) == parents[1]);
+            CHECK(view.OtherCell(parents[1], face) == parents[0]);
+            const auto a = view.FaceInCell(parents[0], face), b = view.FaceInCell(parents[1], face);
+            CHECK(a.orientation == -b.orientation);
+            CHECK(a.boxSide / 2 == b.boxSide / 2);
+            CHECK(a.boxSide % 2 != b.boxSide % 2);
+        }
+    }
+    for (DNDS::index cell = 0; cell < view.ownedCells; ++cell)
+    {
+        CHECK(view.CellKey(cell) == tree.OwnedNode(cell));
+        CHECK(view.CellFaces(cell).size() <= size_t(2 * dim * (1u << (dim - 1))));
+        std::array<double, dim> areaNormal{};
+        double divergence = 0;
+        const auto center = view.CellCenter(cell);
+        volume += view.CellVolume(cell);
+        for (unsigned side = 0; side < 2u * dim; ++side)
+        {
+            const auto faces = view.FacesOnBoxSide(cell, side);
+            CHECK((faces.size() == 1 || faces.size() == (1u << (dim - 1))));
+            splitSides += faces.size() > 1;
+            std::set<uint8_t> subfaces;
+            double area = 0;
+            C::Point<dim> moment{};
+            const auto geometric = view.BoxSideGeometry(cell, side);
+            for (const auto face : faces)
+            {
+                const auto metric = view.FaceGeometry(face);
+                const auto mapping = view.FaceInCell(cell, face);
+                CHECK(mapping.boxSide == side);
+                CHECK(subfaces.insert(mapping.subface).second);
+                if (faces.size() == 1)
+                    CHECK(mapping.subface == 0);
+                else
+                    CHECK(mapping.subface >= 1);
+                for (int axis = 0; axis < dim; ++axis)
+                {
+                    CHECK(metric.normal[axis] * mapping.orientation == doctest::Approx(geometric.normal[axis]));
+                    moment[axis] += metric.measure * metric.center[axis];
+                    areaNormal[axis] += metric.measure * metric.normal[axis] * mapping.orientation;
+                    divergence += metric.measure * (metric.center[axis] - center[axis]) * metric.normal[axis] * mapping.orientation;
+                }
+                area += metric.measure;
+                const auto neighbor = view.OtherCell(cell, face);
+                CHECK(incidence.CellFaceOther(cell, face, 0) == neighbor);
+                if (neighbor != DNDS::UnInitIndex)
+                {
+                    CHECK(std::abs(int(view.CellKey(cell).level) - int(view.CellKey(neighbor).level)) <= 1);
+                    CHECK(std::isfinite(view.CellVolume(neighbor)));
+                }
+            }
+            CHECK(area == doctest::Approx(geometric.measure).epsilon(1e-12));
+            for (int axis = 0; axis < dim; ++axis)
+                CHECK(moment[axis] == doctest::Approx(geometric.measure * geometric.center[axis]).epsilon(1e-11));
+        }
+        for (auto component : areaNormal)
+            CHECK(std::abs(component) < 1e-12);
+        CHECK(divergence == doctest::Approx(dim * view.CellVolume(cell)).epsilon(1e-12));
+    }
+    const auto totalVolume = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(volume, context->Communicator());
+    const auto totalBoundary = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(boundaryMeasure, context->Communicator());
+    const auto totalSplit = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(splitSides, context->Communicator());
+    CHECK(totalVolume == doctest::Approx(std::pow(root.side, dim)).epsilon(1e-12));
+    CHECK(totalBoundary == doctest::Approx(2 * dim * std::pow(root.side, dim - 1)).epsilon(1e-12));
+    CHECK((totalSplit > 0) == adaptive);
+}
+
+TEST_CASE("Cartesian hanging faces provide complete bounded CPU FV geometry")
+{
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (bool adaptive : {false, true})
+        {
+            CheckMesh<2>(order, adaptive);
+            CheckMesh<3>(order, adaptive);
+        }
+}
+
+TEST_CASE("Cartesian publication rejects incompatible root transforms collectively")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 3, 1, D::SfcOrdering::Hilbert);
+    C::CartesianRoot<2> bad;
+    if (!mpi.rank)
+        bad.axes[0][0] = 2;
+    CHECK_THROWS(C::CartesianTreeMesh<2>::Build(tree, bad));
+    if (mpi.size > 1)
+    {
+        C::CartesianRoot<2> different;
+        different.side = 1. + mpi.rank;
+        CHECK_THROWS(C::CartesianTreeMesh<2>::Build(tree, different));
+    }
+    CHECK_NOTHROW(C::CartesianTreeMesh<2>::Build(tree, {}));
+}
+
+template <int dim>
+static void CheckSizeUpdate(D::SfcOrdering order)
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    using Tree = D::DistributedDyadicTree<dim>;
+    const auto initial = Tree::Uniform(context, 5, 2, order);
+    C::CartesianRoot<dim> root;
+    C::SizeUpdateSettings settings{1. / 32, 5, true, true, 5};
+    C::Box<dim> region;
+    region.lower.fill(.2);
+    region.upper.fill(.4);
+    const auto field = C::BoxSize<dim>(region, 1. / 32, .25, 1);
+    C::SizeUpdateCounters first;
+    const auto mesh = C::PrepareSizeUpdate<dim>(initial, root, field, 1, settings, {}, &first);
+    CHECK(first.refinementRounds > 0);
+    CHECK(mesh.Generation() > initial.Generation());
+    uint64_t minimumLevel = 5, maximumLevel = 0;
+    for (DNDS::index row = 0; row < mesh.OwnedCount(); ++row)
+    {
+        const auto key = mesh.OwnedNode(row);
+        minimumLevel = std::min(minimumLevel, uint64_t(key.level));
+        maximumLevel = std::max(maximumLevel, uint64_t(key.level));
+        CHECK(std::ldexp(root.side, -int(key.level)) <= field(root.WorldBounds(key, 5)).lower);
+        CHECK(std::ldexp(root.side, -int(key.level)) >= settings.minimumSide);
+    }
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(minimumLevel, context->Communicator()) < 5);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(maximumLevel, context->Communicator()) == 5);
+    C::SizeUpdateCounters second;
+    const auto stable = C::PrepareSizeUpdate<dim>(mesh, root, field, 1, settings, {}, &second);
+    CHECK(stable.Generation() == mesh.Generation());
+    CHECK(second.refinementRounds == 0);
+    CHECK(second.coarseningRounds == 0);
+    settings.fullScan = false;
+    C::SizeUpdateCounters empty;
+    const auto untouched = C::PrepareSizeUpdate<dim>(mesh, root, field, 1, settings, {}, &empty);
+    CHECK(untouched.Generation() == mesh.Generation());
+    CHECK(empty.localProviderCalls == 0);
+    C::Box<dim> whole;
+    whole.upper.fill(1);
+    region.lower.fill(.6);
+    region.upper.fill(.8);
+    const auto movedField = C::BoxSize<dim>(region, 1. / 32, .25, 2);
+    const auto moved = C::PrepareSizeUpdate<dim>(mesh, root, movedField, 2, settings, {whole});
+    settings.fullScan = true;
+    const auto rebuilt = C::PrepareSizeUpdate<dim>(initial, root, movedField, 2, settings);
+    // Compare real leaf geometry through independently distributed finest
+    // sample points, without relying on ownership or generation equality.
+    std::vector<std::array<uint32_t, dim>> points;
+    const uint64_t finestCount = uint64_t(1) << (5 * dim);
+    for (uint64_t lex = mpi.rank; lex < finestCount; lex += mpi.size)
+    {
+        auto digits = lex;
+        std::array<uint32_t, dim> point;
+        for (int axis = 0; axis < dim; ++axis)
+        {
+            point[axis] = uint32_t(digits % 32);
+            digits /= 32;
+        }
+        points.push_back(point);
+    }
+    const auto incrementalAnswers = moved.LocateLeaves(points), rebuiltAnswers = rebuilt.LocateLeaves(points);
+    const auto a = incrementalAnswers.leaves.Read(), b = rebuiltAnswers.leaves.Read();
+    for (DNDS::index row = 0; row < DNDS::index(points.size()); ++row)
+        CHECK(a.View()(row, 0).key == b.View()(row, 0).key);
+    CHECK_NOTHROW(C::CartesianTreeMesh<dim>::Build(moved, root));
+    CHECK_THROWS(C::PrepareSizeUpdate<dim>(initial, root, C::ConstantSize<dim>(.01), 1, settings));
+    CHECK_THROWS(C::PrepareSizeUpdate<dim>(initial, root, field, 999, settings));
+}
+
+TEST_CASE("Cartesian size envelopes drive bounded adaptive initialization and stable incremental updates")
+{
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckSizeUpdate<2>(order);
+        CheckSizeUpdate<3>(order);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)
+        return 1;
+    mpi.setWorld();
+    int result;
+    {
+        doctest::Context context(argc, argv);
+        result = context.run();
+    }
+    DNDS::MPI::Finalize();
+    return result;
+}
