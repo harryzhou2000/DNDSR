@@ -2,6 +2,7 @@
 
 #include "SpatialOverlay.hpp"
 #include <map>
+#include <chrono>
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -48,12 +49,16 @@ namespace DNDS::Geom::TreeOverset
     struct AssemblyCounters
     {
         uint64_t pointTests = 0, reservationTests = 0, guardTests = 0;
-        uint64_t pointBoxRejects = 0, reservationBoxRejects = 0, posedBounds = 0;
+        uint64_t pointBoxRejects = 0, reservationBoxRejects = 0, posedBounds = 0, preparedSimplexes = 0;
         uint64_t gapPairs = 0, gapErasedLeaves = 0, stackEntries = 0;
         uint64_t coverQueries = 0, coverProcessedCells = 0, uncertainCovers = 0, peakCoverPieces = 0;
         uint64_t coverBoxPairs = 0, coverOverlapTests = 0, partitionCovers = 0;
         uint64_t coverSeparationTests = 0, coverPlaneSeparatedPairs = 0;
         uint64_t coverMaterialFramePairs = 0, coverBoxRejects = 0;
+        uint64_t coverBoxPlaneClips = 0, coverWholeContainedCells = 0;
+        /// Local phase wall time ends before collective error agreement. It
+        /// observes setup work and is never a geometry or policy input.
+        real localModeratorSeconds = 0, localCoverSeconds = 0;
         uint64_t activeForeground = 0, activeBackground = 0;
         uint64_t gapSentBytes = 0, gapReceivedBytes = 0;
         uint64_t voteSentBytes = 0, voteReceivedBytes = 0;
@@ -134,20 +139,25 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<State> result;
             std::vector<DyadicTree::LatticeBox<dim>> gapBoxes;
             std::vector<ElementsGeometry::QueryBox> supportBounds, guardBounds;
+            std::vector<ElementsGeometry::PreparedSimplex> supportGeometry;
             context->LocalStage([&]
                                 {
                 result = std::make_shared<State>(overlay, margins);
+                const auto localStart=std::chrono::steady_clock::now();
                 result->base = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
                 result->permission = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
                 result->stack.resize(size_t(tree.OwnedCount()));
                 supportBounds.reserve(overlay.SupportGeometry().size());
                 guardBounds.reserve(overlay.SupportGeometry().size());
+                supportGeometry.reserve(overlay.SupportGeometry().size());
                 for (const auto &cell : overlay.SupportGeometry())
                 {
-                    supportBounds.push_back(overlay.Geometry(cell).Bounds());
+                    supportGeometry.push_back(ElementsGeometry::PreparedSimplex::Prepare(overlay.Geometry(cell)));
+                    supportBounds.push_back(supportGeometry.back().Bounds());
                     guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), margins.displacement[cell.body]));
                 }
                 result->counters.posedBounds = supportBounds.size();
+                result->counters.preparedSimplexes = supportGeometry.size();
                 gapBoxes.reserve(size_t(tree.OwnedCount()));
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 const auto membership = overlay.ReadLeafSupport();
@@ -167,7 +177,7 @@ namespace DNDS::Geom::TreeOverset
                         const auto &cell = support.material;
                         auto &body = stack[cell.body];
                         body.body = cell.body;
-                        const auto geometry = overlay.Geometry(cell);
+                        const auto &geometry = supportGeometry[size_t(support.geometryRow)];
                         if (cell.role == MaterialRole::Solid && !body.reserved)
                         {
                             const auto reservedBox = world.Expand(box, margins.displacement[cell.body]);
@@ -238,7 +248,8 @@ namespace DNDS::Geom::TreeOverset
                     }
                     result->counters.stackEntries += stack.size();
                     base.View()(size_t(leaf), 0) = reservation == BackgroundOnly ? chosen : reservation;
-                } });
+                }
+                result->counters.localModeratorSeconds=std::chrono::duration<real>(std::chrono::steady_clock::now()-localStart).count(); });
 
             check("moderator");
             // Read the same unmodified base publication for every gap test.
@@ -323,6 +334,7 @@ namespace DNDS::Geom::TreeOverset
                                 {
                 std::tie(result->counters.activeSentBytes, result->counters.activeReceivedBytes) = TransferBytes(overlay.SourceToSupport(), 1);
                 result->backgroundActive = Filled<uint8_t>(size_t(tree.OwnedCount()), 1);
+                const auto localStart=std::chrono::steady_clock::now();
                 result->holeWitness = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
                 const auto membership = overlay.ReadLeafSupport();
                 const auto active = result->supportActive.Read();
@@ -334,7 +346,7 @@ namespace DNDS::Geom::TreeOverset
                     struct CoverPatch
                     {
                         ElementsGeometry::QueryBox box;
-                        std::vector<ElementsGeometry::PosedGeometryView> cells;
+                        std::vector<ElementsGeometry::PreparedSimplex> cells;
                     };
                     const auto box = world.CellBounds(tree.OwnedNode(leaf));
                     std::map<uint32_t, CoverPatch> cover;
@@ -356,7 +368,7 @@ namespace DNDS::Geom::TreeOverset
                                 ++result->counters.coverBoxRejects;
                                 continue;
                             }
-                            patch->second.cells.push_back(overlay.Geometry(cell));
+                            patch->second.cells.push_back(supportGeometry[size_t(support.geometryRow)]);
                         }
                     }
                     for (const auto &[body, patch] : cover)
@@ -370,6 +382,8 @@ namespace DNDS::Geom::TreeOverset
                         result->counters.coverSeparationTests += certificate.separationTests;
                         result->counters.coverPlaneSeparatedPairs += certificate.planeSeparatedPairs;
                         result->counters.coverMaterialFramePairs += certificate.materialFramePairs;
+                        result->counters.coverBoxPlaneClips += certificate.boxPlaneClips;
+                        result->counters.coverWholeContainedCells += certificate.wholeContainedCells;
                         result->counters.partitionCovers += certificate.partitionCertificate;
                         result->counters.peakCoverPieces = std::max(uint64_t(certificate.peakPieces), result->counters.peakCoverPieces);
                         result->counters.uncertainCovers += certificate.status == ElementsGeometry::QueryStatus::Uncertain;
@@ -381,7 +395,8 @@ namespace DNDS::Geom::TreeOverset
                         }
                     }
                     result->counters.activeBackground += bg.View()(size_t(leaf), 0) != 0;
-                } });
+                }
+                result->counters.localCoverSeconds=std::chrono::duration<real>(std::chrono::steady_clock::now()-localStart).count(); });
             check("bg-holes");
             return Assembly(std::move(result));
         }

@@ -454,10 +454,11 @@ namespace DNDS::Geom::ElementsGeometry
             return determinant > 0 ? QueryStatus::Inside : determinant < 0 ? QueryStatus::Inverted
                                                                            : QueryStatus::Degenerate;
         }
-        PointCellResult PointCellNodes(Elem::ElemType type, const std::vector<ExactPoint> &nodes, const ExactPoint &query)
+        PointCellResult PointCellNodes(Elem::ElemType type, const std::vector<ExactPoint> &nodes, const ExactPoint &query,
+                                       QueryStatus validated = QueryStatus::Uncertain)
         {
             PointCellResult result;
-            result.status = ValidateNodes(type, nodes);
+            result.status = validated == QueryStatus::Uncertain ? ValidateNodes(type, nodes) : validated;
             if (result.status != QueryStatus::Inside)
                 return result;
             std::array<Rational, 4> weights{};
@@ -794,8 +795,23 @@ namespace DNDS::Geom::ElementsGeometry
     {
         ExactMatrix matrix{};
         ExactPoint offset{};
+        bool identity = false;
+        bool IsIdentity() const
+        {
+            for (int row = 0; row < 3; ++row)
+            {
+                if (offset[row] != 0)
+                    return false;
+                for (int col = 0; col < 3; ++col)
+                    if (matrix[row][col] != (row == col ? 1 : 0))
+                        return false;
+            }
+            return true;
+        }
         ExactPoint Apply(const ExactPoint &point) const
         {
+            if (identity)
+                return point;
             auto result = offset;
             for (int axis = 0; axis < 3; ++axis)
                 result[axis] += Dot(matrix[axis], point);
@@ -803,6 +819,8 @@ namespace DNDS::Geom::ElementsGeometry
         }
         ExactPoint Inverse(const ExactPoint &point) const
         {
+            if (identity)
+                return point;
             const auto delta = Subtract(point, offset);
             ExactPoint result{};
             for (int row = 0; row < 3; ++row)
@@ -813,6 +831,8 @@ namespace DNDS::Geom::ElementsGeometry
         std::vector<ExactPoint> Transform(const P1GeometryView &cell) const
         {
             auto result = Nodes(cell);
+            if (identity)
+                return result;
             for (auto &node : result)
                 node = Apply(node);
             return result;
@@ -827,6 +847,7 @@ namespace DNDS::Geom::ElementsGeometry
             auto data = std::make_shared<Data>();
             for (int axis = 0; axis < 3; ++axis)
                 data->matrix[axis][axis] = 1;
+            data->identity = true;
             return std::shared_ptr<const Data>(std::move(data));
         }();
         _data = identity;
@@ -838,16 +859,22 @@ namespace DNDS::Geom::ElementsGeometry
         const auto center = Exact(path.center), shift = Exact(path.translation);
         for (int axis = 0; axis < 3; ++axis)
             data->offset[axis] = center[axis] + Rational(lambda) * shift[axis] - Dot(data->matrix[axis], center);
+        data->identity = data->IsIdentity();
         return RigidPose(std::move(data));
     }
     RigidPose RigidPose::Then(const RigidPose &after) const
     {
+        if (after._data->identity)
+            return *this;
+        if (_data->identity)
+            return after;
         auto data = std::make_shared<Data>();
         for (int row = 0; row < 3; ++row)
             for (int col = 0; col < 3; ++col)
                 for (int axis = 0; axis < 3; ++axis)
                     data->matrix[row][col] += after._data->matrix[row][axis] * _data->matrix[axis][col];
         data->offset = after._data->Apply(_data->offset);
+        data->identity = data->IsIdentity();
         return RigidPose(std::move(data));
     }
     bool RigidPose::PreservesXY() const
@@ -936,10 +963,11 @@ namespace DNDS::Geom::ElementsGeometry
 
     namespace
     {
-        ClipResult ClipNodesBox(Elem::ElemType type, const std::vector<ExactPoint> &nodes, const QueryBox &box)
+        ClipResult ClipNodesBox(Elem::ElemType type, const std::vector<ExactPoint> &nodes, const QueryBox &box,
+                                QueryStatus validated = QueryStatus::Uncertain)
         {
             box.Validate();
-            const auto status = ValidateNodes(type, nodes);
+            const auto status = validated == QueryStatus::Uncertain ? ValidateNodes(type, nodes) : validated;
             ClipResult result{status, {}, Capabilities(type).dimension};
             if (status != QueryStatus::Inside)
                 return result;
@@ -1013,72 +1041,160 @@ namespace DNDS::Geom::ElementsGeometry
         return ClipNodesBox(_reference.Type(), _pose._data->Transform(_reference), box);
     }
 
-    namespace
+    struct PreparedSimplex::Data
     {
-        template <class Cells, class GetNodes, class GetMaterialNodes>
-        UnionCoverResult CertifyUnion(const Cells &cells, GetNodes getNodes, GetMaterialNodes getMaterialNodes,
-                                      const QueryBox &box, int dimension, size_t maxPieces)
+        Elem::ElemType type;
+        QueryStatus status;
+        bool materialXY = true, worldXY = true;
+        std::vector<ExactPoint> reference, posed;
+        std::vector<Plane> referencePlanes;
+        Polyhedron shape;
+        QueryBox bounds;
+        Rational measure = 0;
+        std::shared_ptr<const RigidPose::Data> pose;
+        const auto &WorldNodes() const { return pose ? posed : reference; }
+    };
+    PreparedSimplex::PreparedSimplex(P1GeometryView reference, const RigidPose *pose)
+    {
+        auto data = std::make_shared<Data>();
+        data->type = reference.Type();
+        data->reference = Nodes(reference);
+        data->status = ValidateNodes(data->type, data->reference);
+        if (pose)
         {
-            box.Validate();
-            DNDS_check_throw_info((dimension == 2 || dimension == 3) && maxPieces > 0, "invalid union coverage dimension/resource bound");
-            for (int axis = 0; axis < dimension; ++axis)
-                DNDS_check_throw_info(box.upper[axis] > box.lower[axis], "union cover needs a positive-measure box");
-            if (dimension == 2)
-                DNDS_check_throw_info(box.lower[2] == 0 && box.upper[2] == 0, "2D union cover uses the XY plane");
-            UnionCoverResult result{QueryStatus::Outside, 0, 1};
-            struct PreparedCell
+            data->pose = pose->_data;
+            data->posed.reserve(data->reference.size());
+            for (const auto &point : data->reference)
+                data->posed.push_back(data->pose->Apply(point));
+        }
+        for (const auto &point : data->reference)
+            data->materialXY &= point[2] == 0;
+        data->bounds.lower.setConstant(std::numeric_limits<real>::infinity());
+        data->bounds.upper.setConstant(-std::numeric_limits<real>::infinity());
+        for (const auto &point : data->WorldNodes())
+        {
+            data->worldXY &= point[2] == 0;
+            const auto enclosure = EnclosePoint(point);
+            data->bounds.lower = data->bounds.lower.cwiseMin(enclosure.lower);
+            data->bounds.upper = data->bounds.upper.cwiseMax(enclosure.upper);
+        }
+        data->bounds.Validate();
+        if (data->status == QueryStatus::Inside && (data->type == Elem::Tri3 || data->type == Elem::Tet4))
+        {
+            const int dimension = data->type == Elem::Tri3 ? 2 : 3;
+            if (dimension == 3 || data->materialXY)
+                data->referencePlanes = SimplexPlanes(data->reference, dimension);
+            data->shape = dimension == 2 ? Polyhedron{{data->WorldNodes()}} : Tetrahedron(data->WorldNodes());
+            if (dimension == 3)
+                data->measure = Determinant(data->reference[0], data->reference[1], data->reference[2], data->reference[3]) / 6;
+            else if (data->worldXY)
             {
-                std::vector<ExactPoint> nodes;
-                std::optional<std::vector<ExactPoint>> material;
-                std::vector<Plane> separationPlanes;
-                mutable std::vector<Plane> worldPlanes;
-                Polyhedron clipped;
-                QueryBox bounds;
-                const auto &SeparationNodes() const { return material ? *material : nodes; }
-                const auto &ClipPlanes(int dimension) const
-                {
-                    if (!material)
-                        return separationPlanes;
-                    if (worldPlanes.empty())
-                        worldPlanes = SimplexPlanes(nodes, dimension);
-                    return worldPlanes;
-                }
-            };
-            std::vector<PreparedCell> prepared;
-            prepared.reserve(cells.size());
-            Rational total = 0, target = 1;
-            for (int axis = 0; axis < dimension; ++axis)
-                target *= Rational(box.upper[axis]) - Rational(box.lower[axis]);
-            const auto boxPlanes = BoxPlanes(box, dimension);
-            for (const auto &cell : cells)
+                const auto &nodes = data->materialXY ? data->reference : data->WorldNodes();
+                const auto area = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]))[2];
+                data->measure = (area < 0 ? -area : area) / 2;
+            }
+        }
+        _data = std::move(data);
+    }
+    QueryStatus PreparedSimplex::ValidateGeometry() const { return _data->status; }
+    QueryBox PreparedSimplex::Bounds() const { return _data->bounds; }
+    PointCellResult PreparedSimplex::PointCell(const tPoint &point) const
+    {
+        DNDS_check_throw_info(point.allFinite(), "nonfinite prepared simplex query point");
+        const auto exact = Exact(point);
+        return PointCellNodes(_data->type, _data->reference, _data->pose ? _data->pose->Inverse(exact) : exact, _data->status);
+    }
+    PointCellResult PreparedSimplex::PointCell(const GeometryPoint &point) const
+    {
+        const auto &exact = point._data->coordinates;
+        return PointCellNodes(_data->type, _data->reference, _data->pose ? _data->pose->Inverse(exact) : exact, _data->status);
+    }
+    ClipResult PreparedSimplex::ClipCellBox(const QueryBox &box) const
+    {
+        return ClipNodesBox(_data->type, _data->WorldNodes(), box, _data->status);
+    }
+    UnionCoverResult CertifySimplexUnionBox(const std::vector<PreparedSimplex> &cells,
+                                            const QueryBox &box, int dimension, size_t maxPieces)
+    {
+        box.Validate();
+        DNDS_check_throw_info((dimension == 2 || dimension == 3) && maxPieces > 0, "invalid union coverage dimension/resource bound");
+        for (int axis = 0; axis < dimension; ++axis)
+            DNDS_check_throw_info(box.upper[axis] > box.lower[axis], "union cover needs a positive-measure box");
+        if (dimension == 2)
+            DNDS_check_throw_info(box.lower[2] == 0 && box.upper[2] == 0, "2D union cover uses the XY plane");
+        UnionCoverResult result{QueryStatus::Outside, 0, 1};
+        const bool common = !cells.empty() && cells.front()._data->pose &&
+                            std::all_of(cells.begin(), cells.end(), [&](const auto &cell)
+                                        { return cell._data->pose == cells.front()._data->pose && (dimension == 3 || cell._data->materialXY); });
+        struct PreparedCell
+        {
+            const PreparedSimplex::Data *geometry;
+            bool material;
+            Polyhedron clipped;
+            QueryBox bounds;
+            mutable std::vector<Plane> worldPlanes;
+            const auto &SeparationNodes() const { return material ? geometry->reference : geometry->WorldNodes(); }
+            const auto &ClipPlanes() const
             {
-                ++result.processedCells;
-                auto [type, nodes] = getNodes(cell);
-                if (type != (dimension == 2 ? Elem::Tri3 : Elem::Tet4))
+                if (!geometry->pose)
+                    return geometry->referencePlanes;
+                if (worldPlanes.empty())
+                    worldPlanes = SimplexPlanes(geometry->WorldNodes(), geometry->type == Elem::Tri3 ? 2 : 3);
+                return worldPlanes;
+            }
+            const auto &SeparationPlanes() const { return material ? geometry->referencePlanes : ClipPlanes(); }
+        };
+        std::vector<PreparedCell> prepared;
+        prepared.reserve(cells.size());
+        Rational total = 0, target = 1;
+        for (int axis = 0; axis < dimension; ++axis)
+            target *= Rational(box.upper[axis]) - Rational(box.lower[axis]);
+        const auto boxPlanes = BoxPlanes(box, dimension);
+        for (const auto &cell : cells)
+        {
+            ++result.processedCells;
+            const auto &geometry = *cell._data;
+            if (geometry.type != (dimension == 2 ? Elem::Tri3 : Elem::Tet4))
+            {
+                result.status = QueryStatus::Unsupported;
+                return result;
+            }
+            if (dimension == 2 && !geometry.worldXY)
+            {
+                result.status = QueryStatus::Unsupported;
+                return result;
+            }
+            const auto status = geometry.status;
+            if (status != QueryStatus::Inside)
+            {
+                result.status = status;
+                return result;
+            }
+            auto clipped = geometry.shape;
+            bool complete = true;
+            for (int axis = 0; axis < dimension; ++axis)
+            {
+                if (geometry.bounds.lower[axis] < box.lower[axis])
                 {
-                    result.status = QueryStatus::Unsupported;
-                    return result;
+                    clipped = Clip(clipped, boxPlanes[size_t(2 * axis)], dimension);
+                    ++result.boxPlaneClips;
+                    complete = false;
                 }
-                if (dimension == 2 && std::any_of(nodes.begin(), nodes.end(), [](const auto &node)
-                                                  { return node[2] != 0; }))
+                if (geometry.bounds.upper[axis] > box.upper[axis])
                 {
-                    result.status = QueryStatus::Unsupported;
-                    return result;
+                    clipped = Clip(clipped, boxPlanes[size_t(2 * axis + 1)], dimension);
+                    ++result.boxPlaneClips;
+                    complete = false;
                 }
-                const auto status = ValidateNodes(type, nodes);
-                if (status != QueryStatus::Inside)
-                {
-                    result.status = status;
-                    return result;
-                }
-                auto clipped = dimension == 2 ? Polyhedron{{nodes}} : Tetrahedron(nodes);
-                for (const auto &plane : boxPlanes)
-                    clipped = Clip(clipped, plane, dimension);
-                const auto measure = Measure(clipped, dimension);
-                if (measure == 0)
-                    continue;
-                total += measure;
-                QueryBox bounds;
+            }
+            result.wholeContainedCells += complete;
+            const auto measure = complete ? geometry.measure : Measure(clipped, dimension);
+            if (measure == 0)
+                continue;
+            total += measure;
+            QueryBox bounds = geometry.bounds;
+            if (!complete)
+            {
                 bounds.lower.setConstant(std::numeric_limits<real>::infinity());
                 bounds.upper.setConstant(-std::numeric_limits<real>::infinity());
                 for (const auto &face : clipped.faces)
@@ -1088,137 +1204,132 @@ namespace DNDS::Geom::ElementsGeometry
                         bounds.lower = bounds.lower.cwiseMin(enclosure.lower);
                         bounds.upper = bounds.upper.cwiseMax(enclosure.upper);
                     }
-                auto material = getMaterialNodes(cell);
-                auto planes = SimplexPlanes(material ? *material : nodes, dimension);
-                prepared.push_back({std::move(nodes), std::move(material), std::move(planes), {}, std::move(clipped), bounds});
             }
-            // Subadditivity proves absence even for overlapping support.
-            if (total < target)
-                return result;
-            if (total == target)
-            {
-                std::vector<size_t> order(prepared.size());
-                for (size_t i = 0; i < order.size(); ++i)
-                    order[i] = i;
-                std::sort(order.begin(), order.end(), [&](size_t a, size_t b)
-                          { return prepared[a].bounds.lower[0] < prepared[b].bounds.lower[0]; });
-                bool disjoint = true;
-                for (size_t i = 0; i < order.size() && disjoint; ++i)
-                    for (size_t j = i + 1; j < order.size(); ++j)
-                    {
-                        const auto &a = prepared[order[i]], &b = prepared[order[j]];
-                        ++result.boxPairTests;
-                        if (b.bounds.lower[0] >= a.bounds.upper[0])
-                            break;
-                        bool separated = false;
-                        for (int axis = 1; axis < dimension; ++axis)
-                            separated |= a.bounds.upper[axis] <= b.bounds.lower[axis] || b.bounds.upper[axis] <= a.bounds.lower[axis];
-                        if (separated)
-                            continue;
-                        result.materialFramePairs += bool(a.material);
-                        // A whole simplex lies in the nonpositive halfspace
-                        // of this face while the other lies in the nonnegative
-                        // halfspace. Their intersection has zero volume even
-                        // when they share the face. This exact filter avoids
-                        // constructing rational intersection vertices. Face
-                        // normals need not be a complete SAT family in 3D:
-                        // unresolved pairs still use the original clip test.
-                        const auto faceSeparates = [&](const PreparedCell &one, const PreparedCell &other)
-                        {
-                            for (const auto &plane : one.separationPlanes)
-                            {
-                                ++result.separationTests;
-                                const auto &otherNodes = other.SeparationNodes();
-                                if (std::all_of(otherNodes.begin(), otherNodes.end(), [&](const auto &point)
-                                                { return Evaluate(plane, point) <= 0; }))
-                                    return true;
-                            }
-                            return false;
-                        };
-                        if (faceSeparates(a, b) || faceSeparates(b, a))
-                        {
-                            ++result.planeSeparatedPairs;
-                            continue;
-                        }
-                        ++result.overlapTests;
-                        auto intersection = a.clipped;
-                        for (const auto &plane : b.ClipPlanes(dimension))
-                        {
-                            intersection = Clip(intersection, plane, dimension);
-                            if (intersection.faces.empty())
-                                break;
-                        }
-                        if (PositiveMeasure(intersection, dimension))
-                        {
-                            disjoint = false;
-                            break;
-                        }
-                    }
-                if (disjoint)
-                {
-                    result.status = QueryStatus::Covered;
-                    result.partitionCertificate = true;
-                    return result;
-                }
-            }
-            // Duplicates and positive overlap require the generic union path.
-            // Reuse prepared exact halfspaces; do not rebuild posed nodes.
-            std::vector<Polyhedron> remaining{BoxPolyhedron(box, dimension)};
-            for (const auto &cell : prepared)
-            {
-                ++result.processedCells;
-                std::vector<Polyhedron> outside;
-                for (const auto &piece : remaining)
-                {
-                    auto inside = piece;
-                    for (const auto &plane : cell.ClipPlanes(dimension))
-                    {
-                        auto rejected = Clip(inside, Negate(plane), dimension);
-                        if (PositiveMeasure(rejected, dimension))
-                        {
-                            if (outside.size() == maxPieces)
-                            {
-                                result.status = QueryStatus::Uncertain;
-                                return result;
-                            }
-                            outside.push_back(std::move(rejected));
-                        }
-                        inside = Clip(inside, plane, dimension);
-                        if (!PositiveMeasure(inside, dimension))
-                            break;
-                    }
-                }
-                result.peakPieces = std::max(result.peakPieces, outside.size());
-                remaining = std::move(outside);
-                if (remaining.empty())
-                {
-                    result.status = QueryStatus::Covered;
-                    return result;
-                }
-            }
-            return result;
+            prepared.push_back({&geometry, common, std::move(clipped), bounds, {}});
         }
+        // Subadditivity proves absence even for overlapping support.
+        if (total < target)
+            return result;
+        if (total == target)
+        {
+            std::vector<size_t> order(prepared.size());
+            for (size_t i = 0; i < order.size(); ++i)
+                order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b)
+                      { return prepared[a].bounds.lower[0] < prepared[b].bounds.lower[0]; });
+            bool disjoint = true;
+            for (size_t i = 0; i < order.size() && disjoint; ++i)
+                for (size_t j = i + 1; j < order.size(); ++j)
+                {
+                    const auto &a = prepared[order[i]], &b = prepared[order[j]];
+                    ++result.boxPairTests;
+                    if (b.bounds.lower[0] >= a.bounds.upper[0])
+                        break;
+                    bool separated = false;
+                    for (int axis = 1; axis < dimension; ++axis)
+                        separated |= a.bounds.upper[axis] <= b.bounds.lower[axis] || b.bounds.upper[axis] <= a.bounds.lower[axis];
+                    if (separated)
+                        continue;
+                    result.materialFramePairs += bool(a.material);
+                    // A whole simplex lies in the nonpositive halfspace
+                    // of this face while the other lies in the nonnegative
+                    // halfspace. Their intersection has zero volume even
+                    // when they share the face. This exact filter avoids
+                    // constructing rational intersection vertices. Face
+                    // normals need not be a complete SAT family in 3D:
+                    // unresolved pairs still use the original clip test.
+                    const auto faceSeparates = [&](const PreparedCell &one, const PreparedCell &other)
+                    {
+                        for (const auto &plane : one.SeparationPlanes())
+                        {
+                            ++result.separationTests;
+                            const auto &otherNodes = other.SeparationNodes();
+                            if (std::all_of(otherNodes.begin(), otherNodes.end(), [&](const auto &point)
+                                            { return Evaluate(plane, point) <= 0; }))
+                                return true;
+                        }
+                        return false;
+                    };
+                    if (faceSeparates(a, b) || faceSeparates(b, a))
+                    {
+                        ++result.planeSeparatedPairs;
+                        continue;
+                    }
+                    ++result.overlapTests;
+                    auto intersection = a.clipped;
+                    for (const auto &plane : b.ClipPlanes())
+                    {
+                        intersection = Clip(intersection, plane, dimension);
+                        if (intersection.faces.empty())
+                            break;
+                    }
+                    if (PositiveMeasure(intersection, dimension))
+                    {
+                        disjoint = false;
+                        break;
+                    }
+                }
+            if (disjoint)
+            {
+                result.status = QueryStatus::Covered;
+                result.partitionCertificate = true;
+                return result;
+            }
+        }
+        // Duplicates and positive overlap require the generic union path.
+        // Reuse prepared exact halfspaces; do not rebuild posed nodes.
+        std::vector<Polyhedron> remaining{BoxPolyhedron(box, dimension)};
+        for (const auto &cell : prepared)
+        {
+            ++result.processedCells;
+            std::vector<Polyhedron> outside;
+            for (const auto &piece : remaining)
+            {
+                auto inside = piece;
+                for (const auto &plane : cell.ClipPlanes())
+                {
+                    auto rejected = Clip(inside, Negate(plane), dimension);
+                    if (PositiveMeasure(rejected, dimension))
+                    {
+                        if (outside.size() == maxPieces)
+                        {
+                            result.status = QueryStatus::Uncertain;
+                            return result;
+                        }
+                        outside.push_back(std::move(rejected));
+                    }
+                    inside = Clip(inside, plane, dimension);
+                    if (!PositiveMeasure(inside, dimension))
+                        break;
+                }
+            }
+            result.peakPieces = std::max(result.peakPieces, outside.size());
+            remaining = std::move(outside);
+            if (remaining.empty())
+            {
+                result.status = QueryStatus::Covered;
+                return result;
+            }
+        }
+        return result;
     }
     UnionCoverResult CertifySimplexUnionBox(const std::vector<P1GeometryView> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces)
     {
-        return CertifyUnion(cells, [](const auto &cell)
-                            { return std::make_pair(cell.Type(), Nodes(cell)); }, [](const auto &)
-                            { return std::optional<std::vector<ExactPoint>>{}; }, box, dimension, maxPieces);
+        std::vector<PreparedSimplex> prepared;
+        prepared.reserve(cells.size());
+        for (const auto &cell : cells)
+            prepared.push_back(PreparedSimplex::Prepare(cell));
+        return CertifySimplexUnionBox(prepared, box, dimension, maxPieces);
     }
     UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces)
     {
-        // One exact isometry preserves zero-volume intersections. For a common
-        // pose, prove separation in the original material frame instead of
-        // multiplying large posed rationals at every pair. Different poses
-        // retain world-frame tests. A 2D material test additionally needs XY.
-        const bool common = !cells.empty() && std::all_of(cells.begin(), cells.end(), [&](const auto &cell)
-                                                          { return cell._pose._data == cells.front()._pose._data &&
-                                                                   (dimension == 3 || (cell._reference.Coordinates().row(2).array() == 0).all()); });
-        return CertifyUnion(cells, [](const auto &cell)
-                            { return std::make_pair(cell._reference.Type(), cell._pose._data->Transform(cell._reference)); }, [&](const auto &cell)
-                            { return common ? std::make_optional(Nodes(cell._reference)) : std::optional<std::vector<ExactPoint>>{}; }, box, dimension, maxPieces);
+        std::vector<PreparedSimplex> prepared;
+        prepared.reserve(cells.size());
+        for (const auto &cell : cells)
+            prepared.push_back(PreparedSimplex::Prepare(cell));
+        return CertifySimplexUnionBox(prepared, box, dimension, maxPieces);
     }
 
     ScalarInterval InterpolateScalar(const PointCellResult &location, const real *values,

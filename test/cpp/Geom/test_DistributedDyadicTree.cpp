@@ -120,6 +120,106 @@ TEST_CASE("Distributed dyadic queries match independent closed-box and half-open
     }
 }
 
+template <int dim>
+static void CheckLogicalDepthIndependence(D::SfcOrdering ordering)
+{
+    using Tree = D::DistributedDyadicTree<dim>;
+    constexpr unsigned referenceHeight = 4;
+    constexpr unsigned extraBits = D::DyadicTopology<dim>::MaxHeight - referenceHeight;
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto make = [&](unsigned height)
+    {
+        auto tree = Tree::Uniform(context, height, 1, ordering);
+        std::array<uint32_t, dim> point;
+        point.fill(uint32_t(7) << (height - referenceHeight));
+        for (unsigned step = 0; step < 3; ++step)
+        {
+            std::vector<uint8_t> selected(size_t(tree.OwnedCount()), 0);
+            const auto code = tree.Codec().Encode(point);
+            for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+                selected[size_t(row)] = tree.Codec().Interval(tree.OwnedNode(row)).Contains(code);
+            tree = tree.RefineOwned(selected);
+        }
+        return tree.Repartition(tree.WeightedCuts(std::vector<double>(size_t(tree.OwnedCount()), 1.)));
+    };
+    const auto shallow = make(referenceHeight);
+    const auto deep = make(D::DyadicTopology<dim>::MaxHeight);
+    CHECK(shallow.OwnedCount() == deep.OwnedCount());
+    // Only the coordinate/code precision changes. The actual adaptive tree,
+    // partition and queries have exactly the same physical geometry.
+    auto normalized = [](D::DyadicNodeKey<dim> key)
+    {
+        for (auto &coordinate : key.anchor)
+            coordinate >>= extraBits;
+        return key;
+    };
+    for (DNDS::index row = 0; row < shallow.OwnedCount(); ++row)
+        CHECK(shallow.OwnedNode(row) == normalized(deep.OwnedNode(row)));
+    auto check = [&](const D::LeafQueryResult<dim> &a, const D::LeafQueryResult<dim> &b)
+    {
+        REQUIRE(a.leaves.RowCount() == b.leaves.RowCount());
+        const auto ar = a.leaves.Read(), br = b.leaves.Read();
+        for (DNDS::index row = 0; row < a.leaves.RowCount(); ++row)
+        {
+            REQUIRE(ar.View()[row].size() == br.View()[row].size());
+            for (size_t slot = 0; slot < ar.View()[row].size(); ++slot)
+            {
+                const auto &left = ar.View()[row][slot], &right = br.View()[row][slot];
+                CHECK(left.key == normalized(right.key));
+                CHECK(left.owner == right.owner);
+                CHECK(left.local == right.local);
+            }
+        }
+        CHECK(a.counters.routeNodeVisits == b.counters.routeNodeVisits);
+        CHECK(a.counters.localNodeVisits == b.counters.localNodeVisits);
+        CHECK(a.counters.servedQueries == b.counters.servedQueries);
+        CHECK(a.counters.exchange.sentRows == b.counters.exchange.sentRows);
+        CHECK(a.counters.exchange.receivedRows == b.counters.exchange.receivedRows);
+    };
+    std::vector<std::array<uint32_t, dim>> shallowPoints, deepPoints;
+    std::vector<D::LatticeBox<dim>> shallowBoxes, deepBoxes;
+    if (mpi.rank % 2 || mpi.rank == mpi.size - 1)
+        for (uint32_t value : {0u, 1u, 4u, 7u, 8u, 15u})
+        {
+            std::array<uint32_t, dim> point;
+            point.fill(value);
+            shallowPoints.push_back(point);
+            point.fill(value << extraBits);
+            deepPoints.push_back(point);
+        }
+    if (mpi.rank % 2 == 0)
+        for (auto range : {std::array<uint64_t, 2>{0, 16}, {0, 0}, {4, 4}, {3, 9}, {16, 16}})
+        {
+            D::LatticeBox<dim> box;
+            box.lower.fill(range[0]);
+            box.upper.fill(range[1]);
+            shallowBoxes.push_back(box);
+            box.lower.fill(range[0] << extraBits);
+            box.upper.fill(range[1] << extraBits);
+            deepBoxes.push_back(box);
+        }
+    check(shallow.LocateLeaves(shallowPoints), deep.LocateLeaves(deepPoints));
+    check(shallow.IntersectBoxes(shallowBoxes), deep.IntersectBoxes(deepBoxes));
+    std::vector<D::FaceNeighborQuery<dim>> shallowFaces, deepFaces;
+    for (DNDS::index row = 0; row < shallow.OwnedCount(); ++row)
+        for (unsigned axis = 0; axis < unsigned(dim); ++axis)
+            for (bool upper : {false, true})
+            {
+                shallowFaces.push_back({shallow.OwnedNode(row), axis, upper});
+                deepFaces.push_back({deep.OwnedNode(row), axis, upper});
+            }
+    check(shallow.FaceLeafNeighbors(shallowFaces), deep.FaceLeafNeighbors(deepFaces));
+}
+
+TEST_CASE("Logical maximum depth does not rasterize sparse tree queries")
+{
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckLogicalDepthIndependence<2>(order);
+        CheckLogicalDepthIndependence<3>(order);
+    }
+}
+
 TEST_CASE("Distributed tree rejects local input failure collectively and remains usable")
 {
     const auto context = R::CommunicationContext::Duplicate(mpi.comm);

@@ -137,6 +137,60 @@ TEST_CASE("Facial points retain exact geometry through poses, affine routing and
     CHECK(exact.InBox({{.5, -.5, .21875}, {.5, -.5, .21875}}));
 }
 
+TEST_CASE("Prepared simplex queries own immutable exact geometry across many boxes")
+{
+    auto xyz = Coordinates({{0, 0, 0}, {2, 0, 0}, {0, 2, 0}});
+    const Q::P1GeometryView original(E::Tri3, xyz.data(), 3);
+    Q::RigidCayleyPath path;
+    path.dimension = 2;
+    path.q1[2] = 1;
+    const auto pose = Q::RigidPose::At(path, 1);
+    const auto prepared = Q::PreparedSimplex::Prepare(Q::PosedGeometryView(original, pose));
+    const auto exact = pose.Apply(original.FacePoint({.25, .25, 0}));
+    xyz.setZero(); // The prepared value must not borrow the source coordinates.
+    CHECK(prepared.ValidateGeometry() == Q::QueryStatus::Inside);
+    CHECK(prepared.Bounds().lower == G::tPoint(-2, 0, 0));
+    CHECK(prepared.Bounds().upper == G::tPoint(0, 2, 0));
+    CHECK(prepared.PointCell(exact).status == Q::QueryStatus::Inside);
+    CHECK(prepared.PointCell(exact).reference == G::tPoint(.25, .25, 0));
+    CHECK(prepared.PointCell(G::tPoint(-1, 1, 0)).status == Q::QueryStatus::Boundary);
+    CHECK(prepared.PointCell(G::tPoint(-1, std::nextafter(1., 2.), 0)).status == Q::QueryStatus::Outside);
+    for (int y = 0; y < 8; ++y)
+        for (int x = -8; x < 0; ++x)
+        {
+            const Q::QueryBox box{{double(x) / 4, double(y) / 4, 0}, {double(x + 1) / 4, double(y + 1) / 4, 0}};
+            const bool covered = double(-x + y + 1) / 4 <= 2;
+            CHECK((Q::CertifySimplexUnionBox(std::vector<Q::PreparedSimplex>{prepared}, box, 2).status == Q::QueryStatus::Covered) == covered);
+            if (covered)
+                CHECK(prepared.ClipCellBox(box).measure.lower == .0625);
+        }
+    CHECK(Q::P1GeometryView(E::Tri3, xyz.data(), 3).ValidateGeometry() == Q::QueryStatus::Degenerate);
+    const auto invalid = Q::PreparedSimplex::Prepare(Q::P1GeometryView(E::Tri3, xyz.data(), 3));
+    CHECK(invalid.PointCell(G::tPoint::Zero()).status == Q::QueryStatus::Degenerate);
+    CHECK(Q::CertifySimplexUnionBox(std::vector<Q::PreparedSimplex>{invalid}, {{0, 0, 0}, {1, 1, 0}}, 2).status == Q::QueryStatus::Degenerate);
+    const auto quad = E::GetStandardCoord(E::Quad4);
+    const auto unsupported = Q::PreparedSimplex::Prepare(Q::P1GeometryView(E::Quad4, quad.data(), 4));
+    CHECK(unsupported.ValidateGeometry() == Q::QueryStatus::Unsupported);
+    CHECK(unsupported.ClipCellBox({{0, 0, 0}, {1, 1, 0}}).status == Q::QueryStatus::Unsupported);
+
+    // Arbitrary rational 3D placement retains original barycentric values,
+    // including exact face contact; preparation does not snap the point.
+    const auto tetra = Coordinates({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}});
+    const Q::P1GeometryView cell(E::Tet4, tetra.data(), 4);
+    path.dimension = 3;
+    path.q1 = {.125, .25, .375};
+    path.translation = {.25, -.5, .125};
+    const auto moved = Q::RigidPose::At(path, .75);
+    const auto cache = Q::PreparedSimplex::Prepare(Q::PosedGeometryView(cell, moved));
+    const auto point = moved.Apply(Q::GeometryPoint::FromCoordinates({.25, .25, .25}));
+    const auto result = cache.PointCell(point);
+    CHECK(result.status == Q::QueryStatus::Inside);
+    for (int node = 0; node < 4; ++node)
+        CHECK(result.weights[node].lower == .25);
+    const auto boundary = moved.Apply(Q::GeometryPoint::FromCoordinates({.25, .25, 0}));
+    CHECK(cache.PointCell(boundary).status == Q::QueryStatus::Boundary);
+}
+
 TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order geometry")
 {
     for (auto type : {E::Line2, E::Tri3, E::Quad4, E::Tet4, E::Hex8, E::Prism6, E::Pyramid5})
@@ -336,6 +390,8 @@ TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction"
     CHECK(partition.partitionCertificate);
     CHECK(partition.planeSeparatedPairs == 1);
     CHECK(partition.overlapTests == 0);
+    CHECK(partition.wholeContainedCells == 2);
+    CHECK(partition.boxPlaneClips == 0);
     Q::RigidCayleyPath turn;
     turn.dimension = 2;
     turn.center = {.5, .5, 0};

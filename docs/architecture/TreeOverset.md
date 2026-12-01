@@ -200,8 +200,10 @@ fields and reassembles ownership-dependent routes. BG leaf changes use the
 existing incremental refinement/coarsening/balance implementation; the current
 moderator/cover refresh is a full local pass, with no surface-only cost claim.
 
-After migration the manager measures actual load and FG locality and checks
-hard targets again. Every body communicator is validated against coupling
+After migration the manager measures the configured work weights and FG
+locality and checks hard targets again. Weighted load is a work proxy, not
+measured CPU time; exact arithmetic can cost more for one body's represented
+pose than another's. Every body communicator is validated against coupling
 membership before domain-only capture begins. Native fields follow the native
 mesh transition, including nodes/faces/ghost closure; represented solid records
 follow the same curve separately. Targets outside a fixed domain communicator
@@ -428,3 +430,19 @@ remain included. `coverBoxRejects` counts this local pruning separately from
 `coverProcessedCells`; complete routed incidences and all-hit FG votes remain
 unchanged. A wider search envelope therefore adds candidates without changing
 the geometric coverage certificate.
+
+One `PreparedSimplex` snapshot per unique received geometry row is reused
+through the moderator and hole phase of `Assembly::Prepare`. Validation,
+material halfspaces, exact transformed vertices, outward bounds and supported
+volume measures are prepared once. These immutable snapshots are released
+when preparation returns; no update history or global geometry cache grows.
+Query-specific clipping scratch remains local to each coverage call. Exact
+identity poses and whole-contained simplexes avoid redundant arithmetic and
+box-plane clips without changing closed-contact or coverage rules.
+
+`preparedSimplexes`, `coverBoxPlaneClips` and `coverWholeContainedCells`
+expose this work. `localModeratorSeconds` and `localCoverSeconds` end inside
+the local preparation stage, before collective error agreement, allowing
+clients to distinguish local work imbalance from time waiting for other ranks.
+They measure wall time, so OS scheduling still contributes. These observations
+never enter geometric decisions or silently replace the configured load model.

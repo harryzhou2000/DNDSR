@@ -67,6 +67,28 @@ completion record with a checked match count. Requests carry publication and
 query identities; phase disagreement is checked before payload preparation.
 No replicated entity directory, finest-level raster or volume BVH is built.
 
+The finest lattice is an integer address space, not an allocated grid.
+`LocateLeaves` encodes one point in O(dH) bit operations, finds its rank in
+O(log P), and searches that owner's stored leaf starts in O(log N_local).
+It does not walk the point through every tree level. Box routing splits only
+intersected subtrees that straddle rank cuts; local search splits only
+intersected ranges containing multiple stored leaves. A single stored leaf
+terminates that branch, and a wholly contained range emits its existing
+leaves directly. `FaceLeafNeighbors` uses this closed-box search and filters
+to positive-measure face contacts. None of these operations enumerates the
+2^(dH) possible finest cells.
+
+Query cost still includes visited hierarchy nodes, SFC bit operations,
+binary searches, candidate owners and returned leaves. A broad box can
+return the whole actual mesh; a deeply refined, unbalanced face can have
+many neighbors. Ordinary face 2:1 limits accepted opposite-face leaves,
+but does not by itself bound all edge/corner candidates of the closed-box
+broad phase. Retain the overset local-size and incidence assumptions for
+those bounds. Increasing H with unchanged physical leaves and queries
+changes code arithmetic, not the number of visited query nodes. Maintained
+2D/3D MPI regressions compare this count at H=4 and the maximal H for both
+Morton and Hilbert, including sparse adaptive trees and empty issuers.
+
 Results contain actual leaf keys, authoritative ranks and source local rows.
 They retain the source publication and generation; `ValidateFor` checks exact
 publication identity, including separate trees with the same generation. A

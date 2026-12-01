@@ -54,6 +54,23 @@ Canonical pose encodings contain the exact rational coefficients, permitting
 distributed agreement without relying on a hash. Composition keeps a fixed
 number of coefficients, but their bit lengths remain part of arithmetic cost.
 
+`PreparedSimplex::Prepare` takes an owning exact snapshot of one P1 simplex
+and optional rigid pose. It caches validation, material/world coordinates,
+material halfspaces, outward bounds, and the rigidly preserved measure for
+supported volume cells. Copies share immutable data. Later changes to the
+input coordinates do not change that snapshot; preparing a new geometry or
+pose requires a new snapshot. Point, clipping and union queries reuse it
+without revalidating or transforming the same nodes for each BG cell.
+Query-specific clipped polytopes and mixed-pose halfspaces remain temporary
+local scratch. Unsupported, degenerate and inverted statuses remain explicit.
+
+Clipping skips a box plane only when the cached outward bounds prove that
+the whole simplex satisfies that halfspace. A whole-contained cell reuses
+its exact measure. Closed contacts and all unresolved exact tests are
+preserved. Exact identity poses bypass transform arithmetic; an approximately
+identity matrix does not qualify. These shortcuts change work, not geometric
+admission or interpolation-error bounds.
+
 `PointCell` distinguishes inside, boundary, outside, unsupported, degenerate
 and inverted geometry. It returns approximate reference coordinates plus
 outward enclosures for barycentric weights. For an embedded segment or
@@ -116,6 +133,8 @@ scratch for K supplied cells. The simple local sweep can perform O(K²) scalar
 box comparisons; counters report those comparisons, exact overlap tests and
 whether a partition certificate was used. A tighter cost needs a local
 incidence bound. No global mesh or unchecked nonoverlap assumption is added.
+`boxPlaneClips` counts performed box-plane clips; `wholeContainedCells`
+counts cells whose cached bounds avoided every box-plane clip.
 
 Maintained tests cover analytic clipping areas/volumes, boundary tangencies,
 subnormal-coordinate signs, inverted/degenerate input, all P2 refusals,

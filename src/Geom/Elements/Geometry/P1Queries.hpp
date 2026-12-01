@@ -41,6 +41,7 @@ namespace DNDS::Geom::ElementsGeometry
         friend class P1GeometryView;
         friend class RigidPose;
         friend class PosedGeometryView;
+        friend class PreparedSimplex;
 
     public:
         static GeometryPoint FromCoordinates(const tPoint &point);
@@ -185,6 +186,7 @@ namespace DNDS::Geom::ElementsGeometry
         std::shared_ptr<const Data> _data;
         explicit RigidPose(std::shared_ptr<const Data> data);
         friend class PosedGeometryView;
+        friend class PreparedSimplex;
         friend UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &,
                                                        const QueryBox &, int, size_t);
 
@@ -228,6 +230,28 @@ namespace DNDS::Geom::ElementsGeometry
         ClipResult ClipCellBox(const QueryBox &worldBox) const;
     };
 
+    /// Immutable exact geometry for repeated CPU simplex queries at one pose.
+    /// Owns its coordinates and halfspaces; no borrowed input or mutable cache
+    /// survives construction. Query-specific clipped pieces remain temporary.
+    class PreparedSimplex
+    {
+        struct Data;
+        std::shared_ptr<const Data> _data;
+        PreparedSimplex(P1GeometryView reference, const RigidPose *pose);
+        friend UnionCoverResult CertifySimplexUnionBox(const std::vector<PreparedSimplex> &,
+                                                       const QueryBox &, int, size_t);
+
+    public:
+        static PreparedSimplex Prepare(P1GeometryView reference) { return PreparedSimplex(reference, nullptr); }
+        static PreparedSimplex Prepare(const PosedGeometryView &geometry) { return PreparedSimplex(geometry.Reference(), &geometry.Pose()); }
+        QueryStatus ValidateGeometry() const;
+        QueryBox Bounds() const;
+        PointCellResult PointCell(const tPoint &point) const;
+        PointCellResult PointCell(const GeometryPoint &point) const;
+        ClipResult ClipCellBox(const QueryBox &box) const;
+        std::shared_ptr<const void> Publication() const { return _data; }
+    };
+
     struct UnionCoverResult
     {
         QueryStatus status = QueryStatus::Uncertain;
@@ -235,6 +259,7 @@ namespace DNDS::Geom::ElementsGeometry
         size_t boxPairTests = 0, overlapTests = 0;
         size_t separationTests = 0, planeSeparatedPairs = 0;
         size_t materialFramePairs = 0;
+        size_t boxPlaneClips = 0, wholeContainedCells = 0;
         bool partitionCertificate = false;
     };
 
@@ -246,6 +271,8 @@ namespace DNDS::Geom::ElementsGeometry
     UnionCoverResult CertifySimplexUnionBox(const std::vector<P1GeometryView> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces = 4096);
     UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &cells,
+                                            const QueryBox &box, int dimension, size_t maxPieces = 4096);
+    UnionCoverResult CertifySimplexUnionBox(const std::vector<PreparedSimplex> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces = 4096);
 
     /// Enclose FE interpolation plus supplied source and representation error.
