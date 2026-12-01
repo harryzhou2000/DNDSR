@@ -12,6 +12,7 @@ namespace DNDS::CFV
     DistributedInterfaceSamplingPlan DistributedInterfaceSamplingPlan::Placed(R::Device device, R::ExecutionContext context) const
     {
         Validate();
+        DNDS_check_throw_info(!_data->map.HostOnly() || device == R::Device::Host(), "volume overset sampling is CPU-only");
         DNDS_check_throw_info(context.device == (device == R::Device::Host() ? Device() : device), "sampling placement context differs");
         if (device == Device())
             return *this;

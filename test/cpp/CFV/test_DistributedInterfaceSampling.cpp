@@ -10,6 +10,96 @@ namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
 
+TEST_CASE("Volume donor routes preserve time identity and evaluate CFV in the retained physical reference frame")
+{
+    auto fixture = G::OverlapTest::BuildNativeFixture(mpi, true, 8);
+    auto mesh = fixture.mesh;
+    auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh);
+    const auto cells = mesh->Entities(G::EntityKind::Cell);
+    const auto publication = mesh->CurrentNativeState();
+    const auto stamp = mesh->versions.Stamp(R::Change::Topology | R::Change::Geometry | R::Change::Distribution | R::Change::Layout);
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto mean = metrics.BuildField(1), gradient = metrics.BuildField(2);
+    {
+        const auto geometry = metrics.AcquireRead();
+        auto u = mean.Owned().Write(), g = gradient.Owned().Write();
+        for (I row = 0; row < metrics.NumCell(); ++row)
+        {
+            const auto center = geometry.HostView().GetCellCent(row);
+            u.View()(row, 0) = 1 + 2 * center[0] - .5 * center[1] + 10 * mpi.rank;
+            g.View()(row, 0) = 2;
+            g.View()(row, 1) = -.5;
+        }
+    }
+    std::vector<G::DonorPointMatch> matches;
+    for (I row = 0; row < 3; ++row)
+    {
+        const I global = (11 * mpi.rank + 17 * row) % 64;
+        // Independent known rectangular volume containment. Points are strictly
+        // interior; no BoundaryPatch or surface projection supplies the match.
+        const G::tPoint reference{(double(global % 8) + .25) / 8, (double(global / 8) + .75) / 8, 0};
+        matches.push_back({100 - row * 7, cells.Owner(global), cells.OwnerLocalRow(global), global,
+                           reference + G::tPoint(.75, -.25, 0), reference, G::DonorPointKind::VolumeContainment, 0.});
+    }
+    const auto validate = [stamp, cells]
+    { stamp.Validate(); cells.Validate(); };
+    const auto originalId = [publication](I row)
+    { return publication->OriginalEntityId(G::EntityKind::Cell, row); };
+    const G::DonorRouteIdentity identity{23, 11, 3, 7};
+    const auto route = G::DistributedDonorPointRoute::Prepare(context, cells, matches, publication, validate, originalId, identity);
+    CHECK(route.HostOnly());
+    CHECK(route.Size() == 3);
+    CHECK_NOTHROW(route.ValidateFor(publication, identity));
+    auto otherTime = identity;
+    ++otherTime.time;
+    CHECK_THROWS(route.ValidateFor(publication, otherTime));
+    CHECK_THROWS(route.ValidateFor(std::make_shared<const int>(0), identity));
+    {
+        auto buffer = route.DonorQueryPoints();
+        CHECK_THROWS(buffer.Write());
+    }
+    C::DistributedInterfaceSamplingPlan sampler(std::make_optional(metrics), std::nullopt, route);
+    CHECK(sampler.GeometryIdentity() == identity);
+    CHECK_NOTHROW(sampler.ValidateGeometryFor(publication, identity));
+    CHECK_THROWS(sampler.ValidateGeometryFor(publication, otherTime));
+    CHECK_THROWS(sampler.Placed(R::Device::CUDA(0), R::ExecutionContext::Host()));
+    auto work = sampler.BuildWorkspace(1);
+    R::Array<double> values(R::RowLayout::Dense(3, 1));
+    auto binding = sampler.BindResult(work, values);
+    for (int repeat = 0; repeat < 2; ++repeat)
+    {
+        sampler.EvaluateDonors(std::make_optional(C::DonorInputs::Gradient(mean, gradient)), work);
+        binding.Begin().Wait();
+        const auto read = values.Read();
+        for (I row = 0; row < 3; ++row)
+        {
+            const auto match = route.Get(row);
+            CHECK(match.receiverPoint != match.donorPoint);
+            CHECK(read.View()(row, 0) == doctest::Approx(1 + 2 * match.donorPoint[0] - .5 * match.donorPoint[1] + 10 * match.donorRank));
+        }
+    }
+    auto badId = matches;
+    if (mpi.rank == 0)
+        ++badId[0].donorCellId;
+    CHECK_THROWS(G::DistributedDonorPointRoute::Prepare(context, cells, badId, publication, validate, originalId, identity));
+    auto badError = matches;
+    if (mpi.rank == 0)
+        badError[0].coordinateError.reset();
+    CHECK_THROWS(G::DistributedDonorPointRoute::Prepare(context, cells, badError, publication, validate, originalId, identity));
+    auto duplicate = matches;
+    if (mpi.rank == 0)
+        duplicate[1].queryId = duplicate[0].queryId;
+    CHECK_THROWS(G::DistributedDonorPointRoute::Prepare(context, cells, duplicate, publication, validate, originalId, identity));
+    if (mpi.size > 1)
+    {
+        auto disagreed = identity;
+        if (mpi.rank == mpi.size - 1)
+            ++disagreed.layout;
+        CHECK_THROWS(G::DistributedDonorPointRoute::Prepare(context, cells, matches, publication, validate, originalId, disagreed));
+    }
+    CHECK_NOTHROW(route.Validate());
+}
+
 TEST_CASE("Distributed polynomial sampling evaluates on cell owners and returns query order")
 {
     auto fixture = G::OverlapTest::BuildNativeFixture(mpi, true);
@@ -90,6 +180,10 @@ TEST_CASE("Distributed polynomial sampling evaluates on cell owners and returns 
                 {
                     const auto match = map.Get(iQuery);
                     const auto p = match.geometry.donorPoint;
+                    const auto queries = points.Read();
+                    for (int axis = 0; axis < 3; ++axis)
+                        CHECK(match.geometry.queryPoint[axis] == queries.View()(iQuery, axis));
+                    CHECK(match.donorCellOriginalId >= 0);
                     CHECK(read.View()(iQuery, 0) == doctest::Approx(1 + 2 * p[0] - 0.5 * p[1] + 10 * match.donorRank).epsilon(1e-12));
                     CHECK(read.View()(iQuery, 1) == doctest::Approx(-3 + 0.7 * p[0] + 4 * p[1] + 3 * match.donorRank).epsilon(1e-12));
                 }

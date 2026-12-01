@@ -83,6 +83,7 @@ snapping and nonlinear checkpoints.
 | Optional stream-ordered NCCL payloads and caller ordering | [NCCL transfers](architecture/NCCLTransfer.md) |
 | Resident CUDA Jacobi/WBAP, placements and caller ordering | [Device reconstruction](architecture/DeviceReconstruction.md) |
 | Native CPU FV/VR, explicit WBAP and boundary point interfaces | [FV and interface facilities](architecture/FVFacility.md) |
+| Common geometry/time/ownership route for surface and CPU volume sampling | [Distributed donor points](architecture/DonorPointRoute.md) |
 | Shared PP/RHS quadrature, cache placement and direct evaluation | [Quadrature and basis ownership](architecture/QuadratureBasis.md) |
 | CPU reconstruction operation profiles and storage accounting | [Reconstruction capabilities](architecture/ReconstructionCapabilities.md) |
 | Reusable element projection and distributed surface location | [Surface geometry and location](architecture/SurfaceLocation.md) |

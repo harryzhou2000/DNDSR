@@ -501,6 +501,11 @@ cannot independently discover an unannounced update on another rank.
 `DistributedInterfaceSamplingPlan` routes selected query points to the actual
 donor-cell owners once, then evaluates their reference-frame polynomials and
 returns values to the receivers through the reversed canonical row route.
+It consumes the common [distributed donor-point route](DonorPointRoute.md).
+Existing surface constructors adapt their maps; volume producers can supply
+actual active-cell matches with explicit reference/world frames and
+domain/epoch/time/layout identity. CPU volume routes require coordinate-error
+descriptors and actual donor-cell ID validation, without inventing boundary rows.
 Allocate a `DistributedSamplingWorkspace` with `BuildWorkspace(components)`.
 `Evaluate` provides synchronous collective evaluation/return; alternatively
 `EvaluateDonors` and `BindResult` separate compute from a reusable persistent
