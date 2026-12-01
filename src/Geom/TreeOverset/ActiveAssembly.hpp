@@ -19,6 +19,7 @@ namespace DNDS::Geom::TreeOverset
             Epoch epoch;
             ActiveCellFaces background;
             std::vector<std::optional<ActiveCellFaces>> foreground;
+            Runtime::Array<index> supportNativeRows;
             State(Epoch source, ActiveCellFaces bg) : epoch(std::move(source)), background(std::move(bg)) {}
         };
         std::shared_ptr<const State> _state;
@@ -118,11 +119,33 @@ namespace DNDS::Geom::TreeOverset
                 }
                 context->Preflight(failure.empty(), failure.empty() ? "another FG domain failed active-face preparation" : failure.c_str());
             }
+            Runtime::Array<index> nativeRows;
+            context->LocalStage([&]
+                                {
+                std::vector<std::unordered_map<index,index>> native(activity.size());
+                for (size_t body=0;body<native.size();++body)
+                    if (const auto &capture=epoch.Snapshots()[body])
+                        for (size_t row=0;row<capture->cells.size();++row)
+                            DNDS_check_throw_info(native[body].emplace(capture->cells[row].persistentId,index(row)).second,
+                                                  "duplicate native FG persistent identity");
+                const auto &owned=epoch.Masks().Overlay().Owned();
+                nativeRows=Runtime::BuildArrayRows<index>(owned.size(),[](size_t) { return size_t(1); },
+                    [&](size_t row, auto out) { out[0]=owned[row].role==MaterialRole::Foreground ?
+                        native[owned[row].body].at(owned[row].persistentId) : UnInitIndex; },1); });
+            const auto &route = epoch.Masks().Overlay().SourceToSupport();
+            const Runtime::PayloadPlan payload(route, nativeRows.Layout(), Runtime::ElementSchema::Arithmetic<index>());
+            context->LocalStage([&]
+                                { result->supportNativeRows = Runtime::Array<index>(payload.DestinationLayout()); });
+            auto binding = payload.Bind(nativeRows, result->supportNativeRows);
+            binding.Begin().Wait();
             return ActiveAssembly(std::move(result));
         }
         const Epoch &AssemblyEpoch() const { return _state->epoch; }
         const ActiveCellFaces &Background() const { return _state->background; }
         const auto &Foreground() const { return _state->foreground; }
+        /// Incidence-ordered native donor rows, resolved once per epoch from
+        /// authoritative body/persistent IDs. Solid entries are explicitly absent.
+        auto ReadSupportNativeRows() const { return _state->supportNativeRows.Read(); }
         void Validate() const
         {
             _state->epoch.Validate();

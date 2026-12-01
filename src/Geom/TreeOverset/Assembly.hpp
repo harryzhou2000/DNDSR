@@ -105,11 +105,22 @@ namespace DNDS::Geom::TreeOverset
         /// labels distinct makes wall-reservation evidence directly inspectable.
         static constexpr int64_t BackgroundOnly = -1, MultiplyReserved = -2;
 
-        static Assembly Prepare(SpatialOverlay<dim> overlay, AssemblyMargins margins)
+        /// Optional read-only local phase observer. Every rank supplies the
+        /// same presence/absence and drains it at each matching phase boundary.
+        /// It may record timings or inject a coherent preparation rejection;
+        /// it must not enter collectives or mutate source publications.
+        static Assembly Prepare(SpatialOverlay<dim> overlay, AssemblyMargins margins,
+                                const std::function<void(const char *)> &checkpoint = {})
         {
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 4>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim});
+            Setup::AgreeControl(context, std::array<uint64_t, 5>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim, bool(checkpoint)});
+            auto check = [&](const char *phase)
+            {
+                if (checkpoint)
+                    context->LocalStage([&]
+                                        { checkpoint(phase); });
+            };
             context->LocalStage([&]
                                 {
                 margins.Validate();
@@ -228,6 +239,7 @@ namespace DNDS::Geom::TreeOverset
                     base.View()(size_t(leaf), 0) = reservation == BackgroundOnly ? chosen : reservation;
                 } });
 
+            check("moderator");
             // Read the same unmodified base publication for every gap test.
             // No rank-local erosion order can feed back into another decision.
             const auto neighbors = tree.IntersectBoxes(gapBoxes);
@@ -283,6 +295,7 @@ namespace DNDS::Geom::TreeOverset
                         out[0] = uint8_t(!touches || permission.View()(size_t(support.leaf), 0) == int64_t(support.material.body));
                     }, 1);
                 result->foregroundActive = Filled<uint8_t>(overlay.Owned().size(), 1); });
+            check("permission-gap");
             const auto voteRoute = overlay.SourceToSupport().Reverse();
             const Runtime::PayloadPlan votePayload(voteRoute, votes.Layout(), Runtime::ElementSchema::Arithmetic<uint8_t>());
             auto voteBinding = votePayload.Bind(votes, result->foregroundActive, Runtime::Reducer::Builtin<uint8_t>(Runtime::Reduction::Min));
@@ -304,6 +317,7 @@ namespace DNDS::Geom::TreeOverset
             auto activeBinding = activePayload.Bind(result->foregroundActive, result->supportActive);
             auto activeOperation = activeBinding.Begin();
             activeOperation.Wait();
+            check("fg-selection");
             context->LocalStage([&]
                                 {
                 std::tie(result->counters.activeSentBytes, result->counters.activeReceivedBytes) = TransferBytes(overlay.SourceToSupport(), 1);
@@ -346,6 +360,7 @@ namespace DNDS::Geom::TreeOverset
                     }
                     result->counters.activeBackground += bg.View()(size_t(leaf), 0) != 0;
                 } });
+            check("bg-holes");
             return Assembly(std::move(result));
         }
 

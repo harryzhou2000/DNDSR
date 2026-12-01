@@ -92,6 +92,51 @@ TEST_CASE("Rational rigid paths preserve reference geometry and certify an entir
     CHECK_THROWS(path.Validate());
 }
 
+TEST_CASE("Facial points retain exact geometry through poses, affine routing and encoding")
+{
+    const auto xyz = Coordinates({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}});
+    const Q::P1GeometryView triangle(E::Tri3, xyz.data(), 3);
+    const auto center = triangle.NodeAverage();
+    CHECK(center.CanonicalEncoding() == "1/3\n1/3\n0\n");
+    CHECK(triangle.PointCell(center).status == Q::QueryStatus::Inside);
+    const auto approximation = center.Approximate();
+    CHECK(approximation.errorUpper > 0);
+    CHECK(approximation.errorUpper < 1e-15);
+    CHECK(center.InBox(center.Bounds()));
+    const auto encoded = center.CanonicalEncoding();
+    CHECK(Q::GeometryPoint::FromCanonicalEncoding(encoded).CanonicalEncoding() == encoded);
+    CHECK_THROWS(Q::GeometryPoint::FromCanonicalEncoding(encoded, encoded.size() - 1));
+    for (const std::string bad : {"0\n0\n", "0\n0\n0\n0\n", "0/0\n0\n0\n", "1/00\n0\n0\n", "1/3\nNaN\n0\n", "2/6\n0\n0\n", "1e-3\n0\n0\n"})
+    {
+        CAPTURE(bad);
+        CHECK_THROWS(Q::GeometryPoint::FromCanonicalEncoding(bad));
+    }
+    Q::RigidCayleyPath path;
+    path.dimension = 3;
+    path.q1 = {.125, .25, .375};
+    path.translation = {.5, .25, -.125};
+    const auto pose = Q::RigidPose::At(path, .75);
+    const auto moved = pose.Apply(center);
+    CHECK(Q::PosedGeometryView(triangle, pose).PointCell(moved).status == Q::QueryStatus::Inside);
+    CHECK(pose.Inverse(moved).CanonicalEncoding() == encoded);
+    // The exact mapped edge point remains on the triangle plane; a rounded
+    // world point is not silently substituted in the containment predicate.
+    const auto edge = triangle.FacePoint({.5, .5, 0});
+    CHECK(Q::PosedGeometryView(triangle, pose).PointCell(pose.Apply(edge)).status == Q::QueryStatus::Boundary);
+    G::tGPoint matrix = G::tGPoint::Identity();
+    matrix(0, 1) = .125;
+    matrix(1, 2) = .375;
+    const G::tPoint offset{.375, .5, .625};
+    CHECK(moved.AffineImage(matrix, offset).AffinePreimage(matrix, offset).CanonicalEncoding() == moved.CanonicalEncoding());
+    CHECK_THROWS(moved.AffinePreimage(G::tGPoint::Zero(), offset));
+    CHECK_THROWS(triangle.FacePoint({.75, .75, 0}));
+    const auto quad = Coordinates({{-1, -1, 0}, {1, -1, .25}, {1, 1, .5}, {-1, 1, -.25}});
+    const Q::P1GeometryView quadrilateral(E::Quad4, quad.data(), 4);
+    CHECK(quadrilateral.FacePoint({0, 0, 0}).CanonicalEncoding() == quadrilateral.NodeAverage().CanonicalEncoding());
+    const auto exact = quadrilateral.FacePoint({.5, -.5, 0});
+    CHECK(exact.InBox({{.5, -.5, .21875}, {.5, -.5, .21875}}));
+}
+
 TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order geometry")
 {
     for (auto type : {E::Line2, E::Tri3, E::Quad4, E::Tet4, E::Hex8, E::Prism6, E::Pyramid5})

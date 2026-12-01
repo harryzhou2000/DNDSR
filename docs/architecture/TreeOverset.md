@@ -365,3 +365,44 @@ an active view does not alter the source mesh. Attach the view with the rest
 of the prepared consumer state before committing an epoch. Facial donor
 containment and sampling are separate contracts; face enumeration alone is
 not a completed exchange stencil or a CFD update.
+
+## Facial geometry and donor routes
+
+`FaceSamplingLayout<dim>::Build(active, layoutId, rule)` enumerates every active
+overset receiver. With no rule it uses one exact face center; an explicit local
+rule supplies reference locations and positive consumer-defined coefficients.
+An empty rule result is rejected. FG geometry comes from each original cell's
+Elements face slot, preserving periodic cell images. BG samples use atomic
+integration patches in exact dyadic root coordinates. The layout retains its
+active assembly and leaves numerical integration order to the consumer.
+
+`OversetFaceGeometryPlan::Prepare(layout, lambda, timeId)` constructs a separate
+geometry plan at any admitted interval location. `GeometryPoint` retains an
+exact represented centroid/reference-map point through poses and routing.
+Canonical, bounded-length rational payloads use the existing Runtime variable
+row transfer facilities; numerical donor coordinates carry an explicit
+Euclidean conversion-error bound. This coordinate bound is separate from the
+supplied distance interpolation-error certificate used by the moderator.
+
+The underlying `VolumeDonorPlan` queries all closed-contact BG leaves, then
+tests only their requested support at the selected time. All active FG receiver
+points seek active BG; BG receivers seek active FG. No FG-FG donor search is
+performed. Native FG donor rows are resolved from authoritative body/persistent
+IDs once per active assembly. A represented solid point is recorded explicitly
+as nonfluid; any other point without an active opposite-mesh donor rejects the
+whole preparation. Each candidate returns an explicit result, and complete
+receiver accounting is checked before creating common `DistributedDonorPointRoute`
+objects. Ties use domain, persistent cell ID and current owner/row order.
+
+Retained routes are keyed by assembly, exact time location and layout. Multiple
+time plans can coexist; a changed mask, pose/time or ownership cannot validate
+against an older binding. Solid-only sample classification does not implement
+cut-wall BCs. These facilities publish geometric stencils and native field
+associations; the current delivery is a Geom-only dry run, without an FV/CFV/
+Cauchy numerical operator.
+
+Optional read-only phase observers on `Assembly` and the epoch manager expose
+moderation, gap, selection, hole certification, motion and placement boundaries.
+Observers must not communicate or mutate sources. All ranks agree whether an
+observer is present. A repeated initial/repartition phase must be accumulated
+by timing clients. Counters and observers do not change the geometry rules.

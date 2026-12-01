@@ -42,6 +42,26 @@ namespace DNDS::Geom::Cartesian
         {
             return (a.lower.array() <= b.upper.array()).all() && (b.lower.array() <= a.upper.array()).all();
         }
+        ElementsGeometry::GeometryPoint WorldPoint(const ElementsGeometry::GeometryPoint &normalized) const
+        {
+            return normalized.AffineImage(_scale, tPoint::Zero()).AffineImage(_axes, _origin);
+        }
+        ElementsGeometry::GeometryPoint NormalizedPoint(const ElementsGeometry::GeometryPoint &world) const
+        {
+            return world.AffinePreimage(_axes, _origin).AffinePreimage(_scale, tPoint::Zero());
+        }
+        ElementsGeometry::QueryBox NormalizedCellBounds(const DyadicTree::DyadicNodeKey<dim> &key) const
+        {
+            _topology.Validate(key);
+            ElementsGeometry::QueryBox result;
+            const real scale = real(1) / real(_topology.LatticeSize());
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                result.lower[axis] = real(key.anchor[axis]) * scale;
+                result.upper[axis] = real(uint64_t(key.anchor[axis]) + _topology.Side(key)) * scale;
+            }
+            return result;
+        }
         ElementsGeometry::QueryBox CellBounds(const DyadicTree::DyadicNodeKey<dim> &key) const
         {
             _topology.Validate(key);

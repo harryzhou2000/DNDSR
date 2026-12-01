@@ -273,7 +273,7 @@ namespace DNDS::Geom::TreeOverset
             const auto context = _slot->context;
             PreparedOversetUpdate prepared(_slot, source);
             const uint64_t id = source ? source->id + 1 : 0;
-            Setup::AgreeControl(context, std::array<uint64_t, 6>{id, beginTime, endTime, foreground.size(), size.has_value(), uint64_t(settings.ghostLayers)});
+            Setup::AgreeControl(context, std::array<uint64_t, 7>{id, beginTime, endTime, foreground.size(), size.has_value(), uint64_t(settings.ghostLayers), bool(checkpoint)});
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(!source || source->id < UINT64_MAX - 1, "overset epoch overflow");
@@ -324,6 +324,7 @@ namespace DNDS::Geom::TreeOverset
                 return result;
             };
             auto snapshots = capture();
+            check("captured");
             OversetUpdateCounters counters;
             if (size)
                 tree = Cartesian::PrepareDistributedSizeUpdate(tree, root, size->owned, size->backgroundCap,
@@ -342,17 +343,21 @@ namespace DNDS::Geom::TreeOverset
                         padding.push_back(settings.margins.CoverageRadius(body));
                     } });
                 ++counters.assemblies;
-                auto result = Assembly<dim>::Prepare(SpatialOverlay<dim>::Build(tree, root, material, padding, id + 1, poses), settings.margins);
+                auto overlay = SpatialOverlay<dim>::Build(tree, root, material, padding, id + 1, poses);
+                check("overlay");
+                auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint);
                 counters.overlays.push_back(result.Overlay().Counters());
                 counters.assemblyPasses.push_back(result.Counters());
                 return result;
             };
             auto assembly = assemble();
             auto interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
+            check("motion-admitted");
             const auto proposal = UnifiedPartition<dim>::Prepare(assembly, settings.weights);
             counters.partitionPasses.push_back(proposal.Counters());
             const auto last = source ? source->lastMigration : std::optional<uint64_t>{};
             const auto decision = proposal.Decide(settings.partition, id, last);
+            check("placement-evaluated");
             context->Preflight(decision.action != PartitionAction::Reject, "overset placement cannot satisfy the configured hard policy");
             check("selected");
             auto metrics = proposal.Current();
@@ -376,7 +381,9 @@ namespace DNDS::Geom::TreeOverset
                 snapshots = capture();
                 assembly = assemble();
                 interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
+                check("motion-admitted");
                 const auto measured = UnifiedPartition<dim>::Prepare(assembly, settings.weights, false);
+                check("placement-evaluated");
                 metrics = measured.Current();
                 counters.partitionPasses.push_back(measured.Counters());
                 context->LocalStage([&]

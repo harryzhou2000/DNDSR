@@ -23,6 +23,39 @@ namespace DNDS::Geom::ElementsGeometry
         QueryBox Expanded(real radius) const;
     };
 
+    struct PointApproximation
+    {
+        tPoint value = tPoint::Zero();
+        real errorUpper = 0;
+    };
+
+    /// An exact represented point, independent of an element or pose lifetime.
+    /// This keeps a facial centroid or quadrature point on its represented
+    /// geometry through distributed routing. Conversion to numerical sampling
+    /// coordinates has an explicit Euclidean error bound.
+    class GeometryPoint
+    {
+        struct Data;
+        std::shared_ptr<const Data> _data;
+        explicit GeometryPoint(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
+        friend class P1GeometryView;
+        friend class RigidPose;
+        friend class PosedGeometryView;
+
+    public:
+        static GeometryPoint FromCoordinates(const tPoint &point);
+        /// Canonical rational text is a variable-sized setup payload. The
+        /// receiver applies a configured byte cap before parsing, never silently
+        /// rounding or truncating a coordinate. Noncanonical encodings reject.
+        static GeometryPoint FromCanonicalEncoding(const std::string &encoded, size_t maximumBytes = 65536);
+        std::string CanonicalEncoding() const;
+        QueryBox Bounds() const;
+        PointApproximation Approximate() const;
+        bool InBox(const QueryBox &box) const;
+        GeometryPoint AffineImage(const tGPoint &matrix, const tPoint &offset) const;
+        GeometryPoint AffinePreimage(const tGPoint &matrix, const tPoint &offset) const;
+    };
+
     /// Bounds for the exact affine map represented by these coefficients.
     /// No orthogonality or inverse-by-transpose assumption is made.
     QueryBox AffineImageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset);
@@ -104,9 +137,15 @@ namespace DNDS::Geom::ElementsGeometry
         /// point by at most radius. Does not infer a bound from endpoint poses.
         QueryBox SweptBounds(real radius) const { return Bounds().Expanded(radius); }
         tPoint ReferenceMap(const tPoint &reference) const;
+        GeometryPoint NodeAverage() const;
+        /// Exact reference map for Line2, Tri3 and Quad4 facial samples. The
+        /// supplied reference coordinates must lie in the closed reference
+        /// face. Quadrature weights/integration error belong to the consumer.
+        GeometryPoint FacePoint(const tPoint &reference) const;
         tGPoint Jacobian(const tPoint &reference) const;
         QueryStatus ValidateGeometry() const;
         PointCellResult PointCell(const tPoint &point) const;
+        PointCellResult PointCell(const GeometryPoint &point) const;
         ClipResult ClipCellBox(const QueryBox &box) const;
         QueryStatus CellBox(const QueryBox &box) const { return ClipCellBox(box).status; }
     };
@@ -161,6 +200,8 @@ namespace DNDS::Geom::ElementsGeometry
         QueryBox InversePointBounds(const tPoint &worldPoint) const;
         QueryBox ReferencePointFrom(const RigidPose &source, const tPoint &sourcePoint) const;
         bool PointInBall(const tPoint &referencePoint, const tPoint &worldCenter, real radius) const;
+        GeometryPoint Apply(const GeometryPoint &point) const;
+        GeometryPoint Inverse(const GeometryPoint &point) const;
     };
 
     /// Borrowed material geometry plus an owned immutable pose. Point-cell
@@ -179,6 +220,7 @@ namespace DNDS::Geom::ElementsGeometry
         QueryStatus ValidateGeometry() const { return _reference.ValidateGeometry(); }
         QueryBox Bounds() const;
         PointCellResult PointCell(const tPoint &worldPoint) const;
+        PointCellResult PointCell(const GeometryPoint &worldPoint) const;
         /// Exact mean of material nodes, then the exact pose. This is the
         /// geometric centroid for a simplex and a placement anchor otherwise.
         QueryBox NodeAverageBounds() const;

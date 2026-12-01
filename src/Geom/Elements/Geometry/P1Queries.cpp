@@ -349,38 +349,46 @@ namespace DNDS::Geom::ElementsGeometry
         return result;
     }
 
+    namespace
+    {
+        ExactMatrix InverseMatrix(const tGPoint &matrix)
+        {
+            auto a = Matrix(matrix);
+            ExactMatrix inverse{};
+            for (int axis = 0; axis < 3; ++axis)
+                inverse[axis][axis] = 1;
+            for (int col = 0; col < 3; ++col)
+            {
+                int pivot = col;
+                while (pivot < 3 && a[pivot][col] == 0)
+                    ++pivot;
+                DNDS_check_throw_info(pivot < 3, "singular affine matrix");
+                std::swap(a[col], a[pivot]);
+                std::swap(inverse[col], inverse[pivot]);
+                const Rational scale = a[col][col];
+                for (int j = 0; j < 3; ++j)
+                {
+                    a[col][j] /= scale;
+                    inverse[col][j] /= scale;
+                }
+                for (int row = 0; row < 3; ++row)
+                    if (row != col)
+                    {
+                        const Rational factor = a[row][col];
+                        for (int j = 0; j < 3; ++j)
+                        {
+                            a[row][j] -= factor * a[col][j];
+                            inverse[row][j] -= factor * inverse[col][j];
+                        }
+                    }
+            }
+            return inverse;
+        }
+    }
     QueryBox AffinePreimageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset)
     {
         DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
-        auto a = Matrix(matrix);
-        ExactMatrix inverse{};
-        for (int axis = 0; axis < 3; ++axis)
-            inverse[axis][axis] = 1;
-        for (int col = 0; col < 3; ++col)
-        {
-            int pivot = col;
-            while (pivot < 3 && a[pivot][col] == 0)
-                ++pivot;
-            DNDS_check_throw_info(pivot < 3, "singular affine matrix");
-            std::swap(a[col], a[pivot]);
-            std::swap(inverse[col], inverse[pivot]);
-            const Rational scale = a[col][col];
-            for (int j = 0; j < 3; ++j)
-            {
-                a[col][j] /= scale;
-                inverse[col][j] /= scale;
-            }
-            for (int row = 0; row < 3; ++row)
-                if (row != col)
-                {
-                    const Rational factor = a[row][col];
-                    for (int j = 0; j < 3; ++j)
-                    {
-                        a[row][j] -= factor * a[col][j];
-                        inverse[row][j] -= factor * inverse[col][j];
-                    }
-                }
-        }
+        const auto inverse = InverseMatrix(matrix);
         ExactPoint translated{};
         const auto exactOffset = Exact(offset);
         for (int row = 0; row < 3; ++row)
@@ -580,6 +588,154 @@ namespace DNDS::Geom::ElementsGeometry
             return result;
         }
     }
+    struct GeometryPoint::Data
+    {
+        ExactPoint coordinates;
+        explicit Data(ExactPoint point) : coordinates(std::move(point)) {}
+    };
+    GeometryPoint GeometryPoint::FromCoordinates(const tPoint &point)
+    {
+        DNDS_check_throw_info(point.allFinite(), "nonfinite exact geometry point");
+        return GeometryPoint(std::make_shared<const Data>(Exact(point)));
+    }
+    std::string GeometryPoint::CanonicalEncoding() const
+    {
+        std::string result;
+        for (const auto &value : _data->coordinates)
+            result += value.str() + '\n';
+        return result;
+    }
+    GeometryPoint GeometryPoint::FromCanonicalEncoding(const std::string &encoded, size_t maximumBytes)
+    {
+        DNDS_check_throw_info(!encoded.empty() && encoded.size() <= maximumBytes, "exact point payload exceeds its configured byte cap");
+        ExactPoint point;
+        size_t begin = 0;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const auto end = encoded.find('\n', begin);
+            DNDS_check_throw_info(end != std::string::npos && end > begin, "incomplete exact point encoding");
+            const auto token = encoded.substr(begin, end - begin);
+            // Parse only integer or integer/positive-integer syntax; do not
+            // admit a backend's decimal, exponent or nonfinite extensions.
+            size_t digit = token[0] == '-' ? 1 : 0;
+            DNDS_check_throw_info(digit < token.size(), "invalid exact point numerator");
+            bool slash = false, hasDigit = false;
+            for (; digit < token.size(); ++digit)
+            {
+                const auto c = token[digit];
+                if (c == '/' && !slash && hasDigit)
+                {
+                    slash = true;
+                    hasDigit = false;
+                }
+                else
+                {
+                    DNDS_check_throw_info(c >= '0' && c <= '9', "invalid exact point rational syntax");
+                    hasDigit = true;
+                }
+            }
+            DNDS_check_throw_info(hasDigit, "missing exact point denominator");
+            const auto separator = token.find('/');
+            if (separator != std::string::npos)
+                DNDS_check_throw_info(token.find_first_not_of('0', separator + 1) != std::string::npos, "zero exact point denominator");
+            // Some rational backends preserve a string numerator/denominator
+            // verbatim. Parse canonical integer operands and perform division
+            // so the resulting value is normalized on both supported backends.
+            point[axis] = separator == std::string::npos ? Rational(token) : Rational(token.substr(0, separator)) / Rational(token.substr(separator + 1));
+            DNDS_check_throw_info(point[axis].str() == token, "noncanonical exact point rational");
+            begin = end + 1;
+        }
+        DNDS_check_throw_info(begin == encoded.size(), "trailing exact point payload");
+        return GeometryPoint(std::make_shared<const Data>(std::move(point)));
+    }
+    QueryBox GeometryPoint::Bounds() const { return EnclosePoint(_data->coordinates); }
+    PointApproximation GeometryPoint::Approximate() const
+    {
+        PointApproximation result;
+        for (int axis = 0; axis < 3; ++axis)
+            result.value[axis] = _data->coordinates[axis].convert_to<real>();
+        DNDS_check_throw_info(result.value.allFinite(), "geometry point conversion overflow");
+        const auto delta = Subtract(_data->coordinates, Exact(result.value));
+        result.errorUpper = SquareRoot(Dot(delta, delta)).upper;
+        DNDS_check_throw_info(std::isfinite(result.errorUpper), "geometry point error conversion overflow");
+        return result;
+    }
+    bool GeometryPoint::InBox(const QueryBox &box) const
+    {
+        box.Validate();
+        for (int axis = 0; axis < 3; ++axis)
+            if (_data->coordinates[axis] < Rational(box.lower[axis]) || _data->coordinates[axis] > Rational(box.upper[axis]))
+                return false;
+        return true;
+    }
+    GeometryPoint GeometryPoint::AffineImage(const tGPoint &matrix, const tPoint &offset) const
+    {
+        DNDS_check_throw_info(offset.allFinite(), "nonfinite affine point offset");
+        const auto coefficients = Matrix(matrix);
+        auto point = Exact(offset);
+        for (int axis = 0; axis < 3; ++axis)
+            point[axis] += Dot(coefficients[axis], _data->coordinates);
+        return GeometryPoint(std::make_shared<const Data>(std::move(point)));
+    }
+    GeometryPoint GeometryPoint::AffinePreimage(const tGPoint &matrix, const tPoint &offset) const
+    {
+        DNDS_check_throw_info(offset.allFinite(), "nonfinite affine point offset");
+        const auto inverse = InverseMatrix(matrix);
+        const auto delta = Subtract(_data->coordinates, Exact(offset));
+        ExactPoint point{};
+        for (int axis = 0; axis < 3; ++axis)
+            point[axis] = Dot(inverse[axis], delta);
+        return GeometryPoint(std::make_shared<const Data>(std::move(point)));
+    }
+    GeometryPoint P1GeometryView::NodeAverage() const
+    {
+        const auto nodes = Nodes(*this);
+        ExactPoint point{};
+        for (const auto &node : nodes)
+            for (int axis = 0; axis < 3; ++axis)
+                point[axis] += node[axis];
+        for (auto &value : point)
+            value /= nodes.size();
+        return GeometryPoint(std::make_shared<const GeometryPoint::Data>(std::move(point)));
+    }
+    GeometryPoint P1GeometryView::FacePoint(const tPoint &reference) const
+    {
+        DNDS_check_throw_info(reference.allFinite(), "nonfinite facial reference point");
+        const auto p = Exact(reference);
+        std::array<Rational, 4> weights{};
+        if (_type == Elem::Line2)
+        {
+            DNDS_check_throw_info(p[0] >= -1 && p[0] <= 1 && p[1] == 0 && p[2] == 0, "point outside Line2 reference face");
+            weights[0] = (1 - p[0]) / 2;
+            weights[1] = (1 + p[0]) / 2;
+        }
+        else if (_type == Elem::Tri3)
+        {
+            DNDS_check_throw_info(p[0] >= 0 && p[1] >= 0 && p[0] + p[1] <= 1 && p[2] == 0, "point outside Tri3 reference face");
+            weights[0] = 1 - p[0] - p[1];
+            weights[1] = p[0];
+            weights[2] = p[1];
+        }
+        else
+        {
+            DNDS_check_throw_info(_type == Elem::Quad4, "exact facial map requires Line2, Tri3 or Quad4");
+            DNDS_check_throw_info(p[0] >= -1 && p[0] <= 1 && p[1] >= -1 && p[1] <= 1 && p[2] == 0, "point outside Quad4 reference face");
+            const auto standard = Elem::GetStandardCoord(_type);
+            for (int node = 0; node < 4; ++node)
+                weights[node] = (1 + Rational(standard(0, node)) * p[0]) * (1 + Rational(standard(1, node)) * p[1]) / 4;
+        }
+        const auto nodes = Nodes(*this);
+        ExactPoint point{};
+        for (size_t node = 0; node < nodes.size(); ++node)
+            for (int axis = 0; axis < 3; ++axis)
+                point[axis] += weights[node] * nodes[node][axis];
+        return GeometryPoint(std::make_shared<const GeometryPoint::Data>(std::move(point)));
+    }
+    PointCellResult P1GeometryView::PointCell(const GeometryPoint &point) const
+    {
+        return PointCellExact(*this, point._data->coordinates);
+    }
+
     void RigidCayleyPath::Validate() const
     {
         DNDS_check_throw_info(dimension == 2 || dimension == 3, "rigid path needs dimension 2 or 3");
@@ -729,6 +885,14 @@ namespace DNDS::Geom::ElementsGeometry
         const auto delta = Subtract(_data->Apply(Exact(point)), Exact(center));
         return Dot(delta, delta) <= Rational(radius) * Rational(radius);
     }
+    GeometryPoint RigidPose::Apply(const GeometryPoint &point) const
+    {
+        return GeometryPoint(std::make_shared<const GeometryPoint::Data>(_data->Apply(point._data->coordinates)));
+    }
+    GeometryPoint RigidPose::Inverse(const GeometryPoint &point) const
+    {
+        return GeometryPoint(std::make_shared<const GeometryPoint::Data>(_data->Inverse(point._data->coordinates)));
+    }
     QueryBox PosedGeometryView::Bounds() const
     {
         QueryBox result;
@@ -747,6 +911,10 @@ namespace DNDS::Geom::ElementsGeometry
     {
         DNDS_check_throw_info(worldPoint.allFinite(), "nonfinite posed query point");
         return PointCellExact(_reference, _pose._data->Inverse(Exact(worldPoint)));
+    }
+    PointCellResult PosedGeometryView::PointCell(const GeometryPoint &worldPoint) const
+    {
+        return PointCellExact(_reference, _pose._data->Inverse(worldPoint._data->coordinates));
     }
     QueryBox PosedGeometryView::NodeAverageBounds() const
     {

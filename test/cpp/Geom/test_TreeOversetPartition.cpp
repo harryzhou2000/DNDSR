@@ -4,6 +4,7 @@
 #include "Geom/TreeOverset/NativeMigration.hpp"
 #include "Geom/TreeOverset/TreeOversetManager.hpp"
 #include "Geom/TreeOverset/ActiveAssembly.hpp"
+#include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Interface/BoundaryCondition.hpp"
@@ -322,6 +323,39 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
         for (DNDS::index row = 0; row < fg.NumReceivers(); ++row)
             CHECK(view.receivers(row, 0).incidence.kind == O::ActiveFaceKind::OversetFar);
         CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(active.Background().NumReceivers()), world.comm) > 0);
+        const auto layout = O::FaceSamplingLayout<2>::Build(active, 17);
+        const auto sampleCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(layout.Samples().size()), world.comm);
+        CHECK(sampleCount == 56); // 16 FG edges and 40 BG edges around the padded hole
+        for (const double lambda : {0., .5, 1.})
+        {
+            const auto geometry = O::OversetFaceGeometryPlan<2>::Prepare(layout, lambda, 100 + uint64_t(2 * lambda));
+            CHECK_NOTHROW(geometry.ValidateFor(layout, lambda, 100 + uint64_t(2 * lambda)));
+            CHECK_THROWS(geometry.ValidateFor(layout, lambda, 999));
+            const auto &donors = geometry.Donors();
+            CHECK(donors.Locations().size() == layout.Samples().size());
+            CHECK(donors.Counters().solidQueries == 0);
+            CHECK(donors.Counters().fluidQueries == layout.Samples().size());
+            for (size_t row = 0; row < layout.Samples().size(); ++row)
+            {
+                const auto &sample = layout.Samples()[row];
+                const auto &match = donors.Locations()[row];
+                CHECK_FALSE(match.solid);
+                CHECK(match.donorDomain == 1 - sample.domain);
+                CHECK(match.match.coordinateError.value() >= 0);
+                CHECK(match.match.coordinateError.value() < 1e-14);
+                CHECK(match.match.queryId == DNDS::index(row));
+            }
+            CHECK(donors.Routes().size() == 2);
+            const auto sent = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(donors.Counters().sentBytes, world.comm);
+            const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(donors.Counters().receivedBytes, world.comm);
+            CHECK(sent == received);
+        }
+        CHECK_THROWS(O::FaceSamplingLayout<2>::Build(active, 18, [](auto, const auto &, auto)
+                                                     { return std::vector<O::FacialSamplePoint>{}; }));
+        std::vector<O::VolumeQuery> missing;
+        if (world.rank == 0)
+            missing.push_back({0, 1, G::ElementsGeometry::GeometryPoint::FromCoordinates({0, 0, 0})});
+        CHECK_THROWS(O::VolumeDonorPlan<2>::Prepare(active, std::move(missing), 0, 100, 19));
     }
     CHECK_THROWS(initial.Commit(false));
     CHECK_THROWS(manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1));
