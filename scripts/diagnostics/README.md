@@ -58,3 +58,30 @@ It checks pointer/focus tooltips, one-level navigation, exact leaf metadata,
 preserved paths, stale state echoes, navigation response time and the 320px
 layout. See `docs/architecture/AllocationDiagnostics.md` for solver output
 controls and the limits of the underlying allocation registry.
+
+## CUDA update timelines in Perfetto
+
+Export a warmed window of a single-process, single-device Nsight Systems trace.
+Choose a Caliper NVTX range or a GPU kernel that occurs once per update.
+Confirm its count and spacing against the solver history before interpreting a
+marker-to-marker interval as a nonlinear update.
+
+```sh
+nsys export --type sqlite --output run.sqlite run.nsys-rep
+python3 scripts/diagnostics/nsys_to_perfetto.py run.sqlite updates.json.gz \
+  --nvtx-marker Cauchy/NonlinearUpdate --skip 2 --count 4
+```
+
+Open `updates.json.gz` with **Open trace file** in Perfetto UI. The trace puts
+kernels, copies and memsets on their device streams, CUDA API calls on host
+threads, NVTX ranges on separate tracks when available, and update intervals
+on a reference track. GPU slices carry their full kernel signature and
+correlation ID. The phases CSV groups GPU time by the innermost enclosing Cauchy or CFV host range at submission. Use `--marker` for captures with a known per-update GPU kernel instead. All timestamps are relative to the start of the window.
+
+The sibling CSV gives total calls and device execution time, plus averages per interval for each
+kernel signature and transfer type. The JSON summary includes both interval
+wall time and the union of observed GPU work across streams. Their difference
+measures time with no recorded GPU activity in the window. A long host CUDA
+synchronization may coincide with GPU work; its duration cannot be added to
+the GPU idle time. With multiple devices or processes, select one pair with
+`--device` and `--process` (the encoded Nsight `globalPid`).
