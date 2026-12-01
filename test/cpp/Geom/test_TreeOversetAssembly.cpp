@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/TreeOverset/Assembly.hpp"
+#include "Geom/TreeOverset/MotionInterval.hpp"
 #include <numeric>
 
 namespace G = DNDS::Geom;
@@ -251,6 +252,68 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     const auto bgOnly = O::Assembly<3>::Prepare(empty, {});
     CHECK(Sum(bgOnly.Counters().activeBackground) == 512);
     CHECK(Sum(bgOnly.Counters().activeForeground) == 0);
+}
+
+TEST_CASE("Continuous rotation admission keeps predefined masks and rejects invalid budgets or publication reuse")
+{
+    const auto oracle = SquareCollar(0, 1, 7, 1, 7, 3, 5, 3, 5, 8);
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, D::SfcOrdering::Hilbert);
+    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, true), {margins.CoverageRadius(0)}, 7);
+    const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+    O::BodyMotion body;
+    body.referenceRadius = .625;
+    body.path.dimension = 2;
+    body.path.center = {.5, .5, 0};
+    body.path.q0[2] = .25;
+    body.path.q1[2] = .25 + 1. / 320;
+    body.path.translation[0] = 1. / 512;
+    const auto interval = O::MotionInterval<2>::Admit(assembly, {body}, 3, 4);
+    CHECK(interval.BeginTimeId() == 3);
+    CHECK(interval.EndTimeId() == 4);
+    CHECK(interval.ReferenceAssembly().Publication() == assembly.Publication());
+    const auto oldFG = GlobalFixtureActivity(assembly, oracle, true);
+    const auto oldBG = GlobalBGActivity(assembly, 4);
+    for (double lambda : {0., .25, .5, .75, 1.})
+    {
+        for (size_t row = 0; row < overlay.Owned().size(); ++row)
+        {
+            const auto enclosure = interval.CellBounds(row, lambda);
+            const auto guard = O::RootGeometry<2>::Expand(overlay.Owned()[row].Geometry().Bounds(), margins.displacement[0]);
+            CHECK((guard.lower.array() <= enclosure.lower.array()).all());
+            CHECK((guard.upper.array() >= enclosure.upper.array()).all());
+        }
+        // Exact posed point tests on an independent sparse set of BG-hole
+        // centers complement the analytic whole-interval admission bound.
+        for (size_t row = size_t(mpi.rank); row < oldBG.size(); row += size_t(mpi.size))
+            if (!oldBG[row] && row % 7 == 0)
+            {
+                const G::tPoint point{(double(row % 16) + .5) / 16, (double(row / 16) + .5) / 16, 0};
+                bool covered = false;
+                for (size_t source = 0; source < oracle.size(); ++source)
+                    if (oldFG[source] || oracle[source].role == O::MaterialRole::Solid)
+                        covered |= body.path.PointCell(oracle[source].Geometry(), point, lambda).Contained();
+                CHECK(covered);
+            }
+    }
+    CHECK(GlobalFixtureActivity(assembly, oracle, true) == oldFG);
+    CHECK(GlobalBGActivity(assembly, 4) == oldBG);
+    auto overBudget = body;
+    overBudget.path.q1[2] = 1;
+    CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {overBudget}, 3, 4));
+    auto tooSmall = body;
+    tooSmall.referenceRadius = .125;
+    CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {tooSmall}, 3, 4));
+    auto disagree = body;
+    if (mpi.size > 1 && mpi.rank == mpi.size - 1)
+        disagree.path.translation[1] = 1. / 1024;
+    if (mpi.size > 1)
+        CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {disagree}, 3, 4));
+    CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {body}, 4, 4));
+    const auto replacement = O::Assembly<2>::Prepare(overlay, margins);
+    CHECK_THROWS(interval.ValidateFor(replacement));
+    CHECK_NOTHROW(interval.ValidateFor(assembly));
 }
 
 int main(int argc, char **argv)

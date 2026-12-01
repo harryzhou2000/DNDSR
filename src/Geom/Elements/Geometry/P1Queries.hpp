@@ -107,6 +107,29 @@ namespace DNDS::Geom::ElementsGeometry
         QueryStatus CellBox(const QueryBox &box) const { return ClipCellBox(box).status; }
     };
 
+    /// Exact rigid path in the represented real coefficients. q(lambda) is
+    /// linear in [q0,q1]; R(q) is the rational Cayley rotation. Placement uses
+    /// R(q(lambda))*R(q0)^T about center plus lambda*translation. No libm sine
+    /// accuracy or endpoint-only motion bound is assumed. Dimension 2 uses q_z.
+    struct RigidCayleyPath
+    {
+        int dimension = 3;
+        tPoint center = tPoint::Zero(), q0 = tPoint::Zero(), q1 = tPoint::Zero();
+        tPoint translation = tPoint::Zero();
+
+        void Validate() const;
+        /// Uniform forward AND inverse displacement on the reference ball:
+        /// 2*|q1-q0|*radius + |translation|, enclosed outward.
+        real DisplacementUpper(real radius) const;
+        bool ReferenceBallContains(const tPoint &point, real radius) const;
+        QueryBox PointBounds(const tPoint &referencePoint, real lambda) const;
+        QueryBox InversePointBounds(const tPoint &worldPoint, real lambda) const;
+        QueryBox CellBounds(const P1GeometryView &referenceCell, real lambda) const;
+        /// Inverse transformation and barycentric tests use exact rationals.
+        /// The returned reference coordinates belong to the original cell.
+        PointCellResult PointCell(const P1GeometryView &referenceCell, const tPoint &worldPoint, real lambda) const;
+    };
+
     struct UnionCoverResult
     {
         QueryStatus status = QueryStatus::Uncertain;

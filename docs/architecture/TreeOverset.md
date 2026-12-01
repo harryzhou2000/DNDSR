@@ -3,8 +3,9 @@
 `Geom/TreeOverset` implements distributed reference-time assembly over a
 `DyadicTree::DistributedDyadicTree<2/3>`. Its current certified geometry adapter
 accepts XY `Tri3` in 2D and positively oriented `Tet4` in 3D. General mapped P1
-certificates, continuous-path admission, update transactions and facial PDE
-exchange plans are separate facilities. P2 geometry is refused.
+certificates, update transactions and facial PDE exchange plans remain separate
+work. `MotionInterval` admits continuous rigid paths over a fixed assembly.
+P2 geometry is refused.
 
 ## Material input and native fields
 
@@ -94,12 +95,56 @@ material displacement and inverse displacement on bounded reference solid/FG
 support both stay within `mu_i`. Masks, material IDs, topology and ownership
 must remain fixed throughout the interval. `Assembly` supplies the reference
 certificates; **it does not admit a trajectory by checking a few poses**.
-A controller must establish continuous-path assumptions before using it as a
-moving epoch. Adaptation/repartition occurs at stationary update boundaries.
+`MotionInterval::Admit` establishes these assumptions for its supported rigid
+paths before they become a moving interval. Adaptation/repartition occurs at
+stationary update boundaries.
 
 Arrays and routes belong to retained immutable publications. Reads pin mask
 arrays; preparing a replacement leaves the previous publication usable. This
 is preparation, not a coordinated solver-field commit protocol.
+
+## Continuous rigid motion
+
+`BodyMotion` provides a center, reference support radius, two Cayley vectors
+`q0,q1`, and an endpoint translation `v`. At normalized time `lambda` in `[0,1]`,
+the placement is
+
+`T_lambda(x) = c + R(q0+lambda*(q1-q0))*R(q0)^T*(x-c) + lambda*v`.
+
+Here `R(q)=(I+K(q))*(I-K(q))^-1`, with `K(q)` the skew cross-product matrix.
+This is an exact rational rotation on the represented real coefficients. For
+2D, only the z component of `q` is nonzero. Rational evaluation avoids relying
+on a trigonometric library's rounding behavior. `PointCell` transforms a query
+back to the original geometry with exact rational arithmetic, preserving its
+reference coordinates and interpolation weights. Posed point/cell bounds are
+outward enclosures; approximate rendering coordinates are not certificates.
+
+The matrix identity `R(q)=2*(I-K(q))^-1-I` and
+`||(I-K(q))^-1||_2 <= 1` give
+`||R(q)-R(p)||_2 <= 2*|q-p|`. Thus on a reference support ball of radius `r`,
+the entire path has displacement at most
+
+`2*|q1-q0|*r + |v|`.
+
+The scalar calculation rounds upward. Admission verifies every supplied
+FG/solid vertex lies in the reference ball, which covers the complete convex
+P1 simplex. It requires the bound to be no larger than the already fixed
+`mu_i`; it never widens that margin. Since each `T_lambda` is an isometry,
+`|T_lambda^-1(x)-x| = |T_lambda(x)-x|` at the same reference point, so this also
+provides the required bounded-support inverse displacement. The hypotheses
+hold for every time, independently of any finite pose sampling.
+
+For the quarter-turn preset, Cayley parameters from 0 to 1 describe 90 degrees.
+Intervals of width `1/160` with `r=9/32` have bound `0.003515625`, below a fixed
+`mu=1/256` with zero translation. Smaller radii or later rotation angles do not
+change that configured budget. Translations consume the same fixed allowance.
+
+Paths and radius contracts are agreed on all coupling ranks. The interval
+retains the exact assembly publication, carries distinct begin/end time IDs,
+and rejects reuse against another publication even when row counts match.
+Its point queries accept only `lambda` in `[0,1]`. Preparing replacement
+geometry, numerical rebasing at update boundaries, solver GCL terms and
+time-specific facial routes remain separate responsibilities.
 
 ## Work and communication contract
 
@@ -126,5 +171,7 @@ are allowed; no global-entity-sized production array is used.
 Maintained tests include isolated-collar preservation, solid interior holes,
 near-contact reservations/gaps, fixed-mask translations, independent finite
 coverage/separation oracles, dislocated/scattered ownership, Morton/Hilbert
-equivalence, empty body lists and 3D simplex support. Small global analytic
-test vectors are independent oracles and are not part of production assembly.
+equivalence, empty body lists and 3D simplex support. Motion tests add exact
+quarter-turn geometry, reference-ball checks, fixed masks, full-path budget
+rejection, rank disagreement and stale-publication rejection. Small global
+analytic test vectors are independent oracles, not production assembly.

@@ -30,6 +30,14 @@ rejects a singular matrix; approximate orthogonality is not a substitute.
 `Diameter` encloses the maximum nodal distance and `NonnegativeSumUpper`
 safely combines nonnegative geometric margins.
 
+`RigidCayleyPath` evaluates exact rational rigid poses and inverse donor-point
+queries over a continuous path. It exposes outward geometry enclosures and a
+uniform support-radius displacement bound. See the
+[motion admission contract](TreeOverset.md#continuous-rigid-motion) for the
+path definition and the forward/inverse bound. It does not infer motion from
+unbounded endpoint interpolation or silently convert a rounded render mesh
+into an exact geometric witness.
+
 `PointCell` distinguishes inside, boundary, outside, unsupported, degenerate
 and inverted geometry. It returns approximate reference coordinates plus
 outward enclosures for barycentric weights. For an embedded segment or

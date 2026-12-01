@@ -46,6 +46,52 @@ TEST_CASE("Affine enclosures use the actual inverse and outward rounding")
     CHECK(diameter.upper == 5);
 }
 
+TEST_CASE("Rational rigid paths preserve reference geometry and certify an entire motion interval")
+{
+    Q::RigidCayleyPath path;
+    path.dimension = 2;
+    path.q1[2] = 1;
+    CHECK(path.DisplacementUpper(1) == 2);
+    CHECK(path.ReferenceBallContains({1, 0, 0}, 1));
+    CHECK_FALSE(path.ReferenceBallContains({1, .125, 0}, 1));
+    const auto quarter = path.PointBounds({1, 0, 0}, 1);
+    CHECK(quarter.lower == G::tPoint(0, 1, 0));
+    CHECK(quarter.upper == quarter.lower);
+    const auto back = path.InversePointBounds({0, 1, 0}, 1);
+    CHECK(back.lower == G::tPoint(1, 0, 0));
+    CHECK(back.upper == back.lower);
+    const auto halfway = path.PointBounds({1, 0, 0}, .5);
+    CHECK(halfway.lower[0] <= .6);
+    CHECK(halfway.upper[0] >= .6);
+    CHECK(halfway.lower[1] <= .8);
+    CHECK(halfway.upper[1] >= .8);
+    const auto coordinates = Coordinates({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}});
+    const Q::P1GeometryView triangle(E::Tri3, coordinates.data(), 3);
+    const auto located = path.PointCell(triangle, {-.25, .25, 0}, 1);
+    CHECK(located.status == Q::QueryStatus::Inside);
+    CHECK(located.reference == G::tPoint(.25, .25, 0));
+    CHECK(path.PointCell(triangle, {0, .5, 0}, 1).status == Q::QueryStatus::Boundary);
+    CHECK(path.PointCell(triangle, {0, std::nextafter(1., 2.), 0}, 1).status == Q::QueryStatus::Outside);
+    CHECK_THROWS(path.PointBounds({1, 0, 0}, -1));
+    CHECK_THROWS(path.PointBounds({1, 0, 0}, std::numeric_limits<double>::quiet_NaN()));
+    path.q0 = path.q1;
+    path.translation = {.125, 0, 0};
+    CHECK(path.DisplacementUpper(.5) == .125);
+    CHECK(path.PointBounds({1, 0, 0}, .5).lower == G::tPoint(1.0625, 0, 0));
+    path.dimension = 3;
+    path.q0.setZero();
+    path.q1 = {1, 0, 0};
+    path.translation.setZero();
+    const auto tetraCoords = Coordinates({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}});
+    const Q::P1GeometryView tetrahedron(E::Tet4, tetraCoords.data(), 4);
+    const auto located3 = path.PointCell(tetrahedron, {.25, -.25, .25}, 1);
+    CHECK(located3.status == Q::QueryStatus::Inside);
+    CHECK(located3.reference == G::tPoint(.25, .25, .25));
+    CHECK_THROWS(path.DisplacementUpper(-1));
+    path.dimension = 2;
+    CHECK_THROWS(path.Validate());
+}
+
 TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order geometry")
 {
     for (auto type : {E::Line2, E::Tri3, E::Quad4, E::Tet4, E::Hex8, E::Prism6, E::Pyramid5})

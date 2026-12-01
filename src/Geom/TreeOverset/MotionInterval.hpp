@@ -1,0 +1,96 @@
+#pragma once
+
+#include "Assembly.hpp"
+
+namespace DNDS::Geom::TreeOverset
+{
+    struct BodyMotion
+    {
+        ElementsGeometry::RigidCayleyPath path;
+        real referenceRadius = 0;
+    };
+
+    /// Admitted continuous motion over one immutable reference assembly. This
+    /// object never changes margins, topology, ownership or masks. Rebinding a
+    /// path to another assembly is a new collective admission, even when its
+    /// local row counts and numerical generation happen to be equal.
+    template <int dim>
+    class MotionInterval
+    {
+        struct State
+        {
+            Assembly<dim> assembly;
+            std::vector<BodyMotion> bodies;
+            uint64_t beginTime, endTime;
+            State(Assembly<dim> source, std::vector<BodyMotion> motion, uint64_t begin, uint64_t end)
+                : assembly(std::move(source)), bodies(std::move(motion)), beginTime(begin), endTime(end) {}
+        };
+        std::shared_ptr<const State> _state;
+        explicit MotionInterval(std::shared_ptr<const State> state) : _state(std::move(state)) {}
+
+    public:
+        static MotionInterval Admit(Assembly<dim> assembly, std::vector<BodyMotion> bodies,
+                                    uint64_t beginTime, uint64_t endTime)
+        {
+            const auto context = assembly.Overlay().Tree().Context();
+            Setup::AgreeControl(context, std::array<uint64_t, 4>{beginTime, endTime, bodies.size(), assembly.Overlay().Revision()});
+            context->LocalStage([&]
+                                {
+                DNDS_check_throw_info(beginTime < endTime, "motion interval time identities must increase");
+                DNDS_check_throw_info(bodies.size() == assembly.Margins().displacement.size(), "motion/body contract count mismatch");
+                for (size_t body = 0; body < bodies.size(); ++body)
+                {
+                    const auto &motion = bodies[body];
+                    motion.path.Validate();
+                    DNDS_check_throw_info(motion.path.dimension == dim, "motion/mesh dimension mismatch");
+                    DNDS_check_throw_info(motion.path.DisplacementUpper(motion.referenceRadius) <= assembly.Margins().displacement[body],
+                                          "continuous rigid motion exceeds the predefined displacement budget");
+                }
+                for (const auto &cell : assembly.Overlay().Owned())
+                {
+                    const auto &motion = bodies.at(cell.body);
+                    const auto coordinates = cell.Geometry().Coordinates();
+                    for (index node = 0; node < coordinates.cols(); ++node)
+                        DNDS_check_throw_info(motion.path.ReferenceBallContains(coordinates.col(node), motion.referenceRadius),
+                                              "represented FG/solid support exceeds the admitted reference ball");
+                } });
+            for (const auto &body : bodies)
+            {
+                std::array<uint64_t, 13> fields;
+                fields[0] = RealBits(body.referenceRadius);
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    fields[size_t(1 + axis)] = RealBits(body.path.center[axis]);
+                    fields[size_t(4 + axis)] = RealBits(body.path.q0[axis]);
+                    fields[size_t(7 + axis)] = RealBits(body.path.q1[axis]);
+                    fields[size_t(10 + axis)] = RealBits(body.path.translation[axis]);
+                }
+                Setup::AgreeControl(context, fields);
+            }
+            std::shared_ptr<const State> state;
+            context->LocalStage([&]
+                                { state = std::make_shared<const State>(std::move(assembly), std::move(bodies), beginTime, endTime); });
+            return MotionInterval(std::move(state));
+        }
+
+        const Assembly<dim> &ReferenceAssembly() const { return _state->assembly; }
+        const std::vector<BodyMotion> &Bodies() const { return _state->bodies; }
+        uint64_t BeginTimeId() const { return _state->beginTime; }
+        uint64_t EndTimeId() const { return _state->endTime; }
+        std::shared_ptr<const void> Publication() const { return _state; }
+        void ValidateFor(const Assembly<dim> &assembly) const
+        {
+            DNDS_check_throw_info(assembly.Publication() == _state->assembly.Publication(), "motion belongs to another assembly publication");
+        }
+        ElementsGeometry::QueryBox CellBounds(size_t ownedRow, real lambda) const
+        {
+            const auto &cell = _state->assembly.Overlay().Owned().at(ownedRow);
+            return _state->bodies[cell.body].path.CellBounds(cell.Geometry(), lambda);
+        }
+        ElementsGeometry::PointCellResult PointCell(size_t ownedRow, const tPoint &worldPoint, real lambda) const
+        {
+            const auto &cell = _state->assembly.Overlay().Owned().at(ownedRow);
+            return _state->bodies[cell.body].path.PointCell(cell.Geometry(), worldPoint, lambda);
+        }
+    };
+}

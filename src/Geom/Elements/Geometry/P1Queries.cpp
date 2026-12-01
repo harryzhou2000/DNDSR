@@ -419,65 +419,187 @@ namespace DNDS::Geom::ElementsGeometry
         return determinant > 0 ? QueryStatus::Inside : determinant < 0 ? QueryStatus::Inverted
                                                                        : QueryStatus::Degenerate;
     }
+    namespace
+    {
+        PointCellResult PointCellExact(const P1GeometryView &cell, const ExactPoint &query)
+        {
+            PointCellResult result;
+            result.status = cell.ValidateGeometry();
+            if (result.status != QueryStatus::Inside)
+                return result;
+            const auto nodes = Nodes(cell);
+            std::array<Rational, 4> weights{};
+            if (cell.Type() == Elem::Line2)
+            {
+                const auto direction = Subtract(nodes[1], nodes[0]), delta = Subtract(query, nodes[0]);
+                const auto perpendicular = Cross(direction, delta);
+                if (Dot(perpendicular, perpendicular) != 0)
+                {
+                    result.status = QueryStatus::Outside;
+                    return result;
+                }
+                weights[1] = Dot(direction, delta) / Dot(direction, direction);
+                weights[0] = 1 - weights[1];
+                result.reference[0] = (2 * weights[1] - 1).convert_to<real>();
+            }
+            else if (cell.Type() == Elem::Tri3)
+            {
+                const auto a = Subtract(nodes[1], nodes[0]), b = Subtract(nodes[2], nodes[0]), delta = Subtract(query, nodes[0]);
+                const auto normal = Cross(a, b);
+                if (Dot(normal, delta) != 0)
+                {
+                    result.status = QueryStatus::Outside;
+                    return result;
+                }
+                const auto scale = Dot(normal, normal);
+                weights[1] = Dot(Cross(delta, b), normal) / scale;
+                weights[2] = Dot(Cross(a, delta), normal) / scale;
+                weights[0] = 1 - weights[1] - weights[2];
+                result.reference[0] = weights[1].convert_to<real>();
+                result.reference[1] = weights[2].convert_to<real>();
+            }
+            else
+            {
+                const auto determinant = Determinant(nodes[0], nodes[1], nodes[2], nodes[3]);
+                weights[0] = Determinant(query, nodes[1], nodes[2], nodes[3]) / determinant;
+                weights[1] = Determinant(nodes[0], query, nodes[2], nodes[3]) / determinant;
+                weights[2] = Determinant(nodes[0], nodes[1], query, nodes[3]) / determinant;
+                weights[3] = Determinant(nodes[0], nodes[1], nodes[2], query) / determinant;
+                for (int axis = 0; axis < 3; ++axis)
+                    result.reference[axis] = weights[size_t(axis + 1)].convert_to<real>();
+            }
+            result.count = cell.GetCapabilities().nodes;
+            for (int node = 0; node < result.count; ++node)
+            {
+                result.weights[size_t(node)] = Enclose(weights[size_t(node)]);
+                if (weights[size_t(node)] < 0)
+                    result.status = QueryStatus::Outside;
+                else if (weights[size_t(node)] == 0 && result.status == QueryStatus::Inside)
+                    result.status = QueryStatus::Boundary;
+            }
+            return result;
+        }
+    }
     PointCellResult P1GeometryView::PointCell(const tPoint &point) const
     {
         DNDS_check_throw_info(point.allFinite(), "nonfinite point-cell query");
-        PointCellResult result;
-        result.status = ValidateGeometry();
-        if (result.status != QueryStatus::Inside)
+        return PointCellExact(*this, Exact(point));
+    }
+
+    namespace
+    {
+        ExactMatrix Cayley(const ExactPoint &q)
+        {
+            const Rational norm2 = Dot(q, q), denominator = 1 + norm2;
+            ExactMatrix result{};
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    result[row][col] = ((row == col ? Rational(1) - norm2 : Rational(0)) + 2 * q[row] * q[col]) / denominator;
+            result[0][1] -= 2 * q[2] / denominator;
+            result[1][0] += 2 * q[2] / denominator;
+            result[0][2] += 2 * q[1] / denominator;
+            result[2][0] -= 2 * q[1] / denominator;
+            result[1][2] -= 2 * q[0] / denominator;
+            result[2][1] += 2 * q[0] / denominator;
             return result;
-        const auto nodes = Nodes(*this);
-        const auto query = Exact(point);
-        std::array<Rational, 4> weights{};
-        if (_type == Elem::Line2)
-        {
-            const auto direction = Subtract(nodes[1], nodes[0]), delta = Subtract(query, nodes[0]);
-            const auto perpendicular = Cross(direction, delta);
-            if (Dot(perpendicular, perpendicular) != 0)
-            {
-                result.status = QueryStatus::Outside;
-                return result;
-            }
-            weights[1] = Dot(direction, delta) / Dot(direction, direction);
-            weights[0] = 1 - weights[1];
-            result.reference[0] = (2 * weights[1] - 1).convert_to<real>();
         }
-        else if (_type == Elem::Tri3)
+        ExactMatrix RelativeRotation(const RigidCayleyPath &path, real lambda)
         {
-            const auto a = Subtract(nodes[1], nodes[0]), b = Subtract(nodes[2], nodes[0]), delta = Subtract(query, nodes[0]);
-            const auto normal = Cross(a, b);
-            if (Dot(normal, delta) != 0)
-            {
-                result.status = QueryStatus::Outside;
-                return result;
-            }
-            const auto scale = Dot(normal, normal);
-            weights[1] = Dot(Cross(delta, b), normal) / scale;
-            weights[2] = Dot(Cross(a, delta), normal) / scale;
-            weights[0] = 1 - weights[1] - weights[2];
-            result.reference[0] = weights[1].convert_to<real>();
-            result.reference[1] = weights[2].convert_to<real>();
-        }
-        else
-        {
-            const auto determinant = Determinant(nodes[0], nodes[1], nodes[2], nodes[3]);
-            weights[0] = Determinant(query, nodes[1], nodes[2], nodes[3]) / determinant;
-            weights[1] = Determinant(nodes[0], query, nodes[2], nodes[3]) / determinant;
-            weights[2] = Determinant(nodes[0], nodes[1], query, nodes[3]) / determinant;
-            weights[3] = Determinant(nodes[0], nodes[1], nodes[2], query) / determinant;
+            path.Validate();
+            DNDS_check_throw_info(std::isfinite(lambda) && lambda >= 0 && lambda <= 1, "motion time is outside the admitted interval");
+            const auto start = Exact(path.q0), finish = Exact(path.q1);
+            ExactPoint q;
             for (int axis = 0; axis < 3; ++axis)
-                result.reference[axis] = weights[size_t(axis + 1)].convert_to<real>();
+                q[axis] = start[axis] + Rational(lambda) * (finish[axis] - start[axis]);
+            const auto a = Cayley(q), b = Cayley(start);
+            ExactMatrix result{};
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    for (int axis = 0; axis < 3; ++axis)
+                        result[row][col] += a[row][axis] * b[col][axis];
+            return result;
         }
-        result.count = int(_nodes);
-        for (int node = 0; node < result.count; ++node)
+        ExactPoint PosedPoint(const RigidCayleyPath &path, const tPoint &point, real lambda, bool inverse)
         {
-            result.weights[size_t(node)] = Enclose(weights[size_t(node)]);
-            if (weights[size_t(node)] < 0)
-                result.status = QueryStatus::Outside;
-            else if (weights[size_t(node)] == 0 && result.status == QueryStatus::Inside)
-                result.status = QueryStatus::Boundary;
+            DNDS_check_throw_info(point.allFinite(), "nonfinite rigid point");
+            const auto matrix = RelativeRotation(path, lambda);
+            const auto center = Exact(path.center), shift = Exact(path.translation);
+            auto input = Subtract(Exact(point), center);
+            ExactPoint result = center;
+            for (int axis = 0; axis < 3; ++axis)
+                if (inverse)
+                    input[axis] -= Rational(lambda) * shift[axis];
+                else
+                    result[axis] += Rational(lambda) * shift[axis];
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    result[row] += (inverse ? matrix[col][row] : matrix[row][col]) * input[col];
+            return result;
+        }
+        QueryBox EnclosePoint(const ExactPoint &point)
+        {
+            QueryBox result;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const auto interval = Enclose(point[axis]);
+                result.lower[axis] = interval.lower;
+                result.upper[axis] = interval.upper;
+            }
+            result.Validate();
+            return result;
+        }
+    }
+    void RigidCayleyPath::Validate() const
+    {
+        DNDS_check_throw_info(dimension == 2 || dimension == 3, "rigid path needs dimension 2 or 3");
+        DNDS_check_throw_info(center.allFinite() && q0.allFinite() && q1.allFinite() && translation.allFinite(), "nonfinite rigid path");
+        if (dimension == 2)
+            DNDS_check_throw_info(center[2] == 0 && translation[2] == 0 && q0[0] == 0 && q0[1] == 0 && q1[0] == 0 && q1[1] == 0,
+                                  "2D rigid path must preserve the XY plane");
+    }
+    real RigidCayleyPath::DisplacementUpper(real radius) const
+    {
+        Validate();
+        DNDS_check_throw_info(std::isfinite(radius) && radius >= 0, "invalid rigid support radius");
+        const auto delta = Subtract(Exact(q1), Exact(q0)), shift = Exact(translation);
+        const Rational result = 2 * Rational(SquareRoot(Dot(delta, delta)).upper) * Rational(radius) +
+                                Rational(SquareRoot(Dot(shift, shift)).upper);
+        const real bound = Enclose(result).upper;
+        DNDS_check_throw_info(std::isfinite(bound), "rigid motion bound overflow");
+        return bound;
+    }
+    bool RigidCayleyPath::ReferenceBallContains(const tPoint &point, real radius) const
+    {
+        Validate();
+        DNDS_check_throw_info(point.allFinite() && std::isfinite(radius) && radius >= 0, "invalid rigid support point/radius");
+        const auto delta = Subtract(Exact(point), Exact(center));
+        return Dot(delta, delta) <= Rational(radius) * Rational(radius);
+    }
+    QueryBox RigidCayleyPath::PointBounds(const tPoint &referencePoint, real lambda) const
+    {
+        return EnclosePoint(PosedPoint(*this, referencePoint, lambda, false));
+    }
+    QueryBox RigidCayleyPath::InversePointBounds(const tPoint &worldPoint, real lambda) const
+    {
+        return EnclosePoint(PosedPoint(*this, worldPoint, lambda, true));
+    }
+    QueryBox RigidCayleyPath::CellBounds(const P1GeometryView &referenceCell, real lambda) const
+    {
+        QueryBox result;
+        result.lower.setConstant(std::numeric_limits<real>::infinity());
+        result.upper.setConstant(-std::numeric_limits<real>::infinity());
+        for (index node = 0; node < referenceCell.Coordinates().cols(); ++node)
+        {
+            const auto box = PointBounds(referenceCell.Coordinates().col(node), lambda);
+            result.lower = result.lower.cwiseMin(box.lower);
+            result.upper = result.upper.cwiseMax(box.upper);
         }
         return result;
+    }
+    PointCellResult RigidCayleyPath::PointCell(const P1GeometryView &referenceCell, const tPoint &worldPoint, real lambda) const
+    {
+        DNDS_check_throw_info(referenceCell.GetCapabilities().dimension == dimension, "rigid donor dimension mismatch");
+        return PointCellExact(referenceCell, PosedPoint(*this, worldPoint, lambda, true));
     }
     ClipResult P1GeometryView::ClipCellBox(const QueryBox &box) const
     {
