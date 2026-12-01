@@ -48,6 +48,7 @@ namespace DNDS::Geom::TreeOverset
             uint64_t revision;
             std::shared_ptr<const std::vector<MaterialCell>> owned;
             std::vector<real> padding;
+            std::vector<ElementsGeometry::RigidPose> poses;
             std::vector<OverlayIncidence> support;
             Runtime::Array<index> leafSupport;
             std::optional<Runtime::RowTransferPlan> route;
@@ -62,7 +63,7 @@ namespace DNDS::Geom::TreeOverset
         static SpatialOverlay Build(const DyadicTree::DistributedDyadicTree<dim> &tree,
                                     const Cartesian::CartesianRoot<dim> &root,
                                     std::vector<MaterialCell> owned, std::vector<real> padding,
-                                    uint64_t revision)
+                                    uint64_t revision, std::vector<ElementsGeometry::RigidPose> poses = {})
         {
             const auto context = tree.Context();
             const MPIInfo mpi(context->Communicator());
@@ -75,6 +76,13 @@ namespace DNDS::Geom::TreeOverset
                 result = std::make_shared<State>(tree, root, revision);
                 result->owned = std::make_shared<const std::vector<MaterialCell>>(std::move(owned));
                 result->padding = padding;
+                if (poses.empty())
+                    poses.resize(padding.size());
+                DNDS_check_throw_info(poses.size() == padding.size(), "material pose/body count mismatch");
+                if constexpr (dim == 2)
+                    for (const auto &pose : poses)
+                        DNDS_check_throw_info(pose.PreservesXY(), "2D material pose leaves the XY plane");
+                result->poses = std::move(poses);
                 const RootGeometry<dim> world(root, tree.Topology().Height());
                 for (real radius : padding)
                     DNDS_check_throw_info(std::isfinite(radius) && radius >= 0, "invalid body support padding");
@@ -87,7 +95,8 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(unique.emplace(cell.body, cell.role, cell.persistentId).second, "duplicate owned material identity");
                     DNDS_check_throw_info(cell.Geometry().ValidateGeometry() == ElementsGeometry::QueryStatus::Inside,
                                           "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
-                    boxes.push_back(*world.LatticeEnclosure(world.Expand(cell.Geometry().Bounds(), padding[cell.body]), true));
+                    const ElementsGeometry::PosedGeometryView posed(cell.Geometry(), result->poses[cell.body]);
+                    boxes.push_back(*world.LatticeEnclosure(world.Expand(posed.Bounds(), padding[cell.body]), true));
                 }
                 geometry = Runtime::BuildArrayRows<real>(result->owned->size(), [](size_t) { return size_t(41); },
                     [&](size_t row, auto out)
@@ -101,6 +110,13 @@ namespace DNDS::Geom::TreeOverset
                 result->counters.ownedPrimitives = result->owned->size(); });
             for (real radius : padding)
                 Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(radius)});
+            for (const auto &pose : result->poses)
+            {
+                std::string encoded;
+                context->LocalStage([&]
+                                    { encoded = pose.CanonicalEncoding(); });
+                Setup::AgreeControl(context, encoded);
+            }
             Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(root.side)});
             for (int axis = 0; axis < dim; ++axis)
             {
@@ -193,6 +209,11 @@ namespace DNDS::Geom::TreeOverset
         const auto &Owned() const { return *_state->owned; }
         const auto &Support() const { return _state->support; }
         const auto &Padding() const { return _state->padding; }
+        const auto &Poses() const { return _state->poses; }
+        ElementsGeometry::PosedGeometryView Geometry(const MaterialCell &cell) const
+        {
+            return {cell.Geometry(), _state->poses.at(cell.body)};
+        }
         auto ReadLeafSupport() const { return _state->leafSupport.Read(); }
         const Runtime::RowTransferPlan &SourceToSupport() const { return *_state->route; }
         const OverlayCounters &Counters() const { return _state->counters; }

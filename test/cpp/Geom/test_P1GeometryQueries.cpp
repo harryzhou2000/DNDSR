@@ -126,6 +126,60 @@ TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order 
     CHECK_THROWS(Q::Capabilities(E::ElemType(100)));
 }
 
+TEST_CASE("Cached exact poses compose without rebasing nodes or losing shared boundaries")
+{
+    Q::RigidCayleyPath path;
+    path.dimension = 2;
+    path.center = {.5, .5, 0};
+    path.q1[2] = 1;
+    const auto quarter = Q::RigidPose::At(path, 1);
+    Q::RigidPose cumulative;
+    for (int step = 0; step < 160; ++step)
+    {
+        path.q0[2] = double(step) / 160;
+        path.q1[2] = double(step + 1) / 160;
+        cumulative = cumulative.Then(Q::RigidPose::At(path, 1));
+    }
+    // Telescoping rational rotations reach the exact quarter-turn, even though
+    // most input time coefficients have no exact decimal binary representation.
+    CHECK(cumulative.CanonicalEncoding() == quarter.CanonicalEncoding());
+    const auto end = cumulative.PointBounds({.75, .5, 0});
+    CHECK(end.lower == G::tPoint(.5, .75, 0));
+    CHECK(end.lower == end.upper);
+    CHECK(cumulative.PreservesXY());
+    CHECK(cumulative.PointInBall({.75, .5, 0}, {.5, .75, 0}, 0));
+    CHECK_FALSE(cumulative.PointInBall({.75, .5, 0}, {.75, .5, 0}, .125));
+
+    path.q0.setZero();
+    path.q1[2] = .5;
+    const auto pose = Q::RigidPose::At(path, 1);
+    const auto a = Coordinates({{0, 0, 0}, {1, 0, 0}, {1, 1, 0}});
+    const auto b = Coordinates({{0, 0, 0}, {1, 1, 0}, {0, 1, 0}});
+    const Q::PosedGeometryView first({E::Tri3, a.data(), 3}, pose), second({E::Tri3, b.data(), 3}, pose);
+    const G::tPoint boundary{.375, .375, 0};
+    CHECK(first.PointCellFrom(pose, boundary).status == Q::QueryStatus::Boundary);
+    CHECK(second.PointCellFrom(pose, boundary).status == Q::QueryStatus::Boundary);
+    const auto reference = pose.ReferencePointFrom(pose, boundary);
+    CHECK(reference.lower == boundary);
+    CHECK(reference.upper == boundary);
+    CHECK(first.PointCellFrom(pose, {.375, std::nextafter(.375, 0.), 0}).status == Q::QueryStatus::Inside);
+    CHECK(second.PointCellFrom(pose, {.375, std::nextafter(.375, 0.), 0}).status == Q::QueryStatus::Outside);
+    const Q::QueryBox box{{.375, .375, 0}, {.625, .625, 0}};
+    CHECK(Q::CertifySimplexUnionBox({first, second}, box, 2).status == Q::QueryStatus::Covered);
+    CHECK(Q::CertifySimplexUnionBox({first, first}, box, 2).status == Q::QueryStatus::Outside);
+    const Q::PosedGeometryView rotated({E::Tri3, a.data(), 3}, quarter);
+    const auto explicitCoords = Coordinates({{1, 0, 0}, {1, 1, 0}, {0, 1, 0}});
+    const auto actual = rotated.ClipCellBox(box);
+    const auto expected = Q::P1GeometryView(E::Tri3, explicitCoords.data(), 3).ClipCellBox(box);
+    CHECK(actual.status == expected.status);
+    CHECK(actual.measure.lower == expected.measure.lower);
+    CHECK(actual.measure.upper == expected.measure.upper);
+    Q::RigidCayleyPath threeD;
+    threeD.q1[0] = 1;
+    CHECK_FALSE(Q::RigidPose::At(threeD, 1).PreservesXY());
+    CHECK_THROWS(Q::RigidPose::At(path, 2));
+}
+
 TEST_CASE("Simplex point classification and interpolation keep exact signs and explicit field error")
 {
     const auto coordinates = Coordinates({{0, 0, 0}, {2, 0, 0}, {0, 2, 0}});

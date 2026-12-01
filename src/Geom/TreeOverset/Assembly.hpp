@@ -97,10 +97,10 @@ namespace DNDS::Geom::TreeOverset
             return {sent, received};
         }
         static bool GuardTouches(const OverlayIncidence &record, const ElementsGeometry::QueryBox &box,
-                                 const AssemblyMargins &margins)
+                                 const AssemblyMargins &margins, const SpatialOverlay<dim> &overlay)
         {
             return RootGeometry<dim>::Intersects(
-                RootGeometry<dim>::Expand(record.material.Geometry().Bounds(), margins.displacement[record.material.body]), box);
+                RootGeometry<dim>::Expand(overlay.Geometry(record.material).Bounds(), margins.displacement[record.material.body]), box);
         }
 
     public:
@@ -149,7 +149,7 @@ namespace DNDS::Geom::TreeOverset
                         const auto &cell = support.material;
                         auto &body = stack[cell.body];
                         body.body = cell.body;
-                        const auto geometry = cell.Geometry();
+                        const auto geometry = overlay.Geometry(cell);
                         if (cell.role == MaterialRole::Solid)
                         {
                             ++result->counters.reservationTests;
@@ -158,7 +158,7 @@ namespace DNDS::Geom::TreeOverset
                         else
                         {
                             ++result->counters.guardTests;
-                            body.available |= GuardTouches(support, box, margins);
+                            body.available |= GuardTouches(support, box, margins, overlay);
                         }
                         for (unsigned sample = 0; sample < points.size(); ++sample)
                         {
@@ -260,7 +260,7 @@ namespace DNDS::Geom::TreeOverset
                     {
                         const auto &support = overlay.Support()[row];
                         const bool foreground = support.material.role == MaterialRole::Foreground;
-                        const bool touches = foreground && GuardTouches(support, world.CellBounds(tree.OwnedNode(support.leaf)), margins);
+                        const bool touches = foreground && GuardTouches(support, world.CellBounds(tree.OwnedNode(support.leaf)), margins, overlay);
                         result->counters.guardTests += foreground;
                         out[0] = uint8_t(!touches || permission.View()(size_t(support.leaf), 0) == int64_t(support.material.body));
                     }, 1);
@@ -298,12 +298,12 @@ namespace DNDS::Geom::TreeOverset
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
                 {
-                    std::map<uint32_t, std::vector<ElementsGeometry::P1GeometryView>> cover;
+                    std::map<uint32_t, std::vector<ElementsGeometry::PosedGeometryView>> cover;
                     for (index row : membership.View()[size_t(leaf)])
                     {
                         const auto &cell = overlay.Support()[size_t(row)].material;
                         if (cell.role == MaterialRole::Solid || active.View()(size_t(row), 0))
-                            cover[cell.body].push_back(cell.Geometry());
+                            cover[cell.body].push_back(overlay.Geometry(cell));
                     }
                     const auto box = world.CellBounds(tree.OwnedNode(leaf));
                     for (const auto &[body, cells] : cover)

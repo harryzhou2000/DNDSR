@@ -3,6 +3,7 @@
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include <array>
+#include <string>
 
 namespace DNDS::Geom::Setup
 {
@@ -31,6 +32,24 @@ namespace DNDS::Geom::Setup
         MPI::AllreduceInPlace<MPI::Reduction::Min>(lower, context->Communicator());
         MPI::AllreduceInPlace<MPI::Reduction::Max>(upper, context->Communicator());
         context->Preflight(lower == upper, "tree setup phase/control disagreement");
+    }
+
+    /// Exact agreement for small variable-size control descriptions (for
+    /// example rational body poses). No hash collision can hide a difference.
+    /// This is replicated metadata, never a mesh/entity transfer mechanism.
+    inline void AgreeControl(const std::shared_ptr<Runtime::CommunicationContext> &context,
+                             const std::string &local)
+    {
+        AgreeControl(context, std::array<uint64_t, 1>{local.size()});
+        std::vector<uint64_t> encoded, lower;
+        context->LocalStage([&]
+                            {
+            encoded.assign(local.size() / 8 + (local.size() % 8 != 0), 0);
+            for (size_t i = 0; i < local.size(); ++i)
+                encoded[i / 8] |= uint64_t(static_cast<unsigned char>(local[i])) << (8 * (i % 8));
+            lower = encoded; });
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<uint64_t>{lower.data(), lower.size()}, context->Communicator());
+        context->Preflight(lower == encoded, "tree setup variable control disagreement");
     }
 
     template <class T>

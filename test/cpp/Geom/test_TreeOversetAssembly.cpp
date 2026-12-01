@@ -316,6 +316,63 @@ TEST_CASE("Continuous rotation admission keeps predefined masks and rejects inva
     CHECK_NOTHROW(interval.ValidateFor(assembly));
 }
 
+TEST_CASE("Stationary assembly accepts exact current poses and continues motion in the same material frame")
+{
+    namespace Q = G::ElementsGeometry;
+    const auto material = SquareCollar(0, 1, 5, 2, 6, 2, 4, 3, 5, 8);
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, D::SfcOrdering::Morton);
+    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+    Q::RigidCayleyPath initial;
+    initial.dimension = 2;
+    initial.center = {.5, .5, 0};
+    initial.q1[2] = 1;
+    initial.translation[0] = 1. / 16;
+    const auto pose = Q::RigidPose::At(initial, 1);
+    auto explicitWorld = material;
+    for (auto &cell : explicitWorld)
+        for (int node = 0; node < 3; ++node)
+        {
+            const auto x = cell.coordinates[size_t(3 * node)], y = cell.coordinates[size_t(3 * node + 1)];
+            cell.coordinates[size_t(3 * node)] = 1.0625 - y;
+            cell.coordinates[size_t(3 * node + 1)] = x;
+        }
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 10, {pose});
+    const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+    const auto oracle = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(
+                                                    tree, {}, Owned(explicitWorld, true), {margins.CoverageRadius(0)}, 10),
+                                                margins);
+    CHECK(GlobalFixtureActivity(assembly, material, true) == GlobalFixtureActivity(oracle, explicitWorld, true));
+    CHECK(GlobalBGActivity(assembly, 4) == GlobalBGActivity(oracle, 4));
+    O::BodyMotion movement;
+    movement.referenceRadius = .625;
+    movement.path.dimension = 2;
+    movement.path.center = {.5625, .5, 0};
+    movement.path.q1[2] = 1. / 512;
+    const auto interval = O::MotionInterval<2>::Admit(assembly, {movement}, 10, 11);
+    const auto nextPoses = interval.Poses(1);
+    const auto next = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(
+                                                  tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 11, nextPoses),
+                                              margins);
+    CHECK(next.Overlay().Poses()[0].CanonicalEncoding() == pose.Then(Q::RigidPose::At(movement.path, 1)).CanonicalEncoding());
+    for (size_t row = 0; row < overlay.Owned().size(); ++row)
+    {
+        CHECK(overlay.Owned()[row].coordinates == next.Overlay().Owned()[row].coordinates);
+        const auto end = interval.CellBounds(row, 1), start = next.Overlay().Geometry(next.Overlay().Owned()[row]).Bounds();
+        CHECK(end.lower == start.lower);
+        CHECK(end.upper == start.upper);
+    }
+    CHECK_THROWS(interval.ValidateFor(next));
+    if (mpi.size > 1)
+    {
+        const auto rankPose = mpi.rank == mpi.size - 1 ? Q::RigidPose() : pose;
+        CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 12, {rankPose}));
+    }
+    Q::RigidCayleyPath offPlane;
+    offPlane.q1[0] = 1;
+    CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 12, {Q::RigidPose::At(offPlane, 1)}));
+}
+
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

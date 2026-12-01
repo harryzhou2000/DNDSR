@@ -214,9 +214,8 @@ namespace DNDS::Geom::ElementsGeometry
             }
             return result;
         }
-        std::vector<Plane> SimplexPlanes(const P1GeometryView &cell, int dimension)
+        std::vector<Plane> SimplexPlanes(const std::vector<ExactPoint> &nodes, int dimension)
         {
-            const auto nodes = Nodes(cell);
             std::vector<Plane> planes;
             if (dimension == 2)
             {
@@ -403,33 +402,31 @@ namespace DNDS::Geom::ElementsGeometry
         Elem::Element{_type}.GetD01Nj(reference, shape);
         return Elem::ShapeJacobianCoordD01Nj(Coordinates(), shape);
     }
-    QueryStatus P1GeometryView::ValidateGeometry() const
-    {
-        if (!GetCapabilities().pointCell)
-            return QueryStatus::Unsupported;
-        const auto nodes = Nodes(*this);
-        if (_type == Elem::Line2)
-            return nodes[0] == nodes[1] ? QueryStatus::Degenerate : QueryStatus::Inside;
-        if (_type == Elem::Tri3)
-        {
-            const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]));
-            return Dot(normal, normal) == 0 ? QueryStatus::Degenerate : QueryStatus::Inside;
-        }
-        const auto determinant = Determinant(nodes[0], nodes[1], nodes[2], nodes[3]);
-        return determinant > 0 ? QueryStatus::Inside : determinant < 0 ? QueryStatus::Inverted
-                                                                       : QueryStatus::Degenerate;
-    }
     namespace
     {
-        PointCellResult PointCellExact(const P1GeometryView &cell, const ExactPoint &query)
+        QueryStatus ValidateNodes(Elem::ElemType type, const std::vector<ExactPoint> &nodes)
+        {
+            if (!Capabilities(type).pointCell)
+                return QueryStatus::Unsupported;
+            if (type == Elem::Line2)
+                return nodes[0] == nodes[1] ? QueryStatus::Degenerate : QueryStatus::Inside;
+            if (type == Elem::Tri3)
+            {
+                const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]));
+                return Dot(normal, normal) == 0 ? QueryStatus::Degenerate : QueryStatus::Inside;
+            }
+            const auto determinant = Determinant(nodes[0], nodes[1], nodes[2], nodes[3]);
+            return determinant > 0 ? QueryStatus::Inside : determinant < 0 ? QueryStatus::Inverted
+                                                                           : QueryStatus::Degenerate;
+        }
+        PointCellResult PointCellNodes(Elem::ElemType type, const std::vector<ExactPoint> &nodes, const ExactPoint &query)
         {
             PointCellResult result;
-            result.status = cell.ValidateGeometry();
+            result.status = ValidateNodes(type, nodes);
             if (result.status != QueryStatus::Inside)
                 return result;
-            const auto nodes = Nodes(cell);
             std::array<Rational, 4> weights{};
-            if (cell.Type() == Elem::Line2)
+            if (type == Elem::Line2)
             {
                 const auto direction = Subtract(nodes[1], nodes[0]), delta = Subtract(query, nodes[0]);
                 const auto perpendicular = Cross(direction, delta);
@@ -442,7 +439,7 @@ namespace DNDS::Geom::ElementsGeometry
                 weights[0] = 1 - weights[1];
                 result.reference[0] = (2 * weights[1] - 1).convert_to<real>();
             }
-            else if (cell.Type() == Elem::Tri3)
+            else if (type == Elem::Tri3)
             {
                 const auto a = Subtract(nodes[1], nodes[0]), b = Subtract(nodes[2], nodes[0]), delta = Subtract(query, nodes[0]);
                 const auto normal = Cross(a, b);
@@ -468,7 +465,7 @@ namespace DNDS::Geom::ElementsGeometry
                 for (int axis = 0; axis < 3; ++axis)
                     result.reference[axis] = weights[size_t(axis + 1)].convert_to<real>();
             }
-            result.count = cell.GetCapabilities().nodes;
+            result.count = Capabilities(type).nodes;
             for (int node = 0; node < result.count; ++node)
             {
                 result.weights[size_t(node)] = Enclose(weights[size_t(node)]);
@@ -479,6 +476,14 @@ namespace DNDS::Geom::ElementsGeometry
             }
             return result;
         }
+        PointCellResult PointCellExact(const P1GeometryView &cell, const ExactPoint &query)
+        {
+            return PointCellNodes(cell.Type(), Nodes(cell), query);
+        }
+    }
+    QueryStatus P1GeometryView::ValidateGeometry() const
+    {
+        return ValidateNodes(_type, Nodes(*this));
     }
     PointCellResult P1GeometryView::PointCell(const tPoint &point) const
     {
@@ -601,136 +606,286 @@ namespace DNDS::Geom::ElementsGeometry
         DNDS_check_throw_info(referenceCell.GetCapabilities().dimension == dimension, "rigid donor dimension mismatch");
         return PointCellExact(referenceCell, PosedPoint(*this, worldPoint, lambda, true));
     }
-    ClipResult P1GeometryView::ClipCellBox(const QueryBox &box) const
+
+    struct RigidPose::Data
     {
-        box.Validate();
-        const auto status = ValidateGeometry();
-        ClipResult result{status, {}, GetCapabilities().dimension};
-        if (status != QueryStatus::Inside)
-            return result;
-        const auto nodes = Nodes(*this);
-        bool contact = false;
-        if (_type == Elem::Line2)
+        ExactMatrix matrix{};
+        ExactPoint offset{};
+        ExactPoint Apply(const ExactPoint &point) const
         {
-            Rational lower = 0, upper = 1;
-            const auto delta = Subtract(nodes[1], nodes[0]);
+            auto result = offset;
             for (int axis = 0; axis < 3; ++axis)
-            {
-                if (delta[axis] == 0)
-                {
-                    if (nodes[0][axis] < Rational(box.lower[axis]) || nodes[0][axis] > Rational(box.upper[axis]))
-                    {
-                        result.status = QueryStatus::Outside;
-                        return result;
-                    }
-                    continue;
-                }
-                Rational a = (Rational(box.lower[axis]) - nodes[0][axis]) / delta[axis];
-                Rational b = (Rational(box.upper[axis]) - nodes[0][axis]) / delta[axis];
-                if (a > b)
-                    std::swap(a, b);
-                lower = std::max(lower, a);
-                upper = std::min(upper, b);
-            }
-            contact = lower <= upper;
-            if (contact)
-                result.measure = SquareRoot((upper - lower) * (upper - lower) * Dot(delta, delta));
+                result[axis] += Dot(matrix[axis], point);
+            return result;
         }
-        else
+        ExactPoint Inverse(const ExactPoint &point) const
         {
-            Polyhedron clipped = _type == Elem::Tri3 ? Polyhedron{{nodes}} : Tetrahedron(nodes);
-            for (const auto &plane : BoxPlanes(box))
-                clipped = Clip(clipped, plane, result.dimension);
-            contact = !clipped.faces.empty();
-            if (contact)
-            {
-                if (_type == Elem::Tet4)
-                    result.measure = Enclose(Volume(clipped));
-                else
-                {
-                    const auto area = AreaVector(clipped.faces.front());
-                    result.measure = SquareRoot(Dot(area, area));
-                }
-            }
+            const auto delta = Subtract(point, offset);
+            ExactPoint result{};
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    result[row] += matrix[col][row] * delta[col];
+            return result;
         }
-        result.status = contact ? QueryStatus::Intersects : QueryStatus::Outside;
-        if (contact)
+        std::vector<ExactPoint> Transform(const P1GeometryView &cell) const
         {
-            bool covered = true;
-            for (unsigned code = 0; code < 8 && covered; ++code)
-            {
-                tPoint corner;
-                for (unsigned axis = 0; axis < 3; ++axis)
-                    corner[axis] = code & (1u << axis) ? box.upper[axis] : box.lower[axis];
-                covered = PointCell(corner).Contained();
-            }
-            if (covered)
-                result.status = QueryStatus::Covered;
+            auto result = Nodes(cell);
+            for (auto &node : result)
+                node = Apply(node);
+            return result;
         }
+    };
+    RigidPose::RigidPose(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
+    RigidPose::RigidPose()
+    {
+        // All default poses share one immutable exact identity.
+        static const auto identity = []
+        {
+            auto data = std::make_shared<Data>();
+            for (int axis = 0; axis < 3; ++axis)
+                data->matrix[axis][axis] = 1;
+            return std::shared_ptr<const Data>(std::move(data));
+        }();
+        _data = identity;
+    }
+    RigidPose RigidPose::At(const RigidCayleyPath &path, real lambda)
+    {
+        auto data = std::make_shared<Data>();
+        data->matrix = RelativeRotation(path, lambda);
+        const auto center = Exact(path.center), shift = Exact(path.translation);
+        for (int axis = 0; axis < 3; ++axis)
+            data->offset[axis] = center[axis] + Rational(lambda) * shift[axis] - Dot(data->matrix[axis], center);
+        return RigidPose(std::move(data));
+    }
+    RigidPose RigidPose::Then(const RigidPose &after) const
+    {
+        auto data = std::make_shared<Data>();
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                for (int axis = 0; axis < 3; ++axis)
+                    data->matrix[row][col] += after._data->matrix[row][axis] * _data->matrix[axis][col];
+        data->offset = after._data->Apply(_data->offset);
+        return RigidPose(std::move(data));
+    }
+    bool RigidPose::PreservesXY() const
+    {
+        return _data->matrix[2][0] == 0 && _data->matrix[2][1] == 0 && _data->offset[2] == 0;
+    }
+    std::string RigidPose::CanonicalEncoding() const
+    {
+        std::string result;
+        for (const auto &row : _data->matrix)
+            for (const auto &value : row)
+                result += value.str() + '\n';
+        for (const auto &value : _data->offset)
+            result += value.str() + '\n';
         return result;
     }
+    QueryBox RigidPose::PointBounds(const tPoint &point) const
+    {
+        DNDS_check_throw_info(point.allFinite(), "nonfinite posed point");
+        return EnclosePoint(_data->Apply(Exact(point)));
+    }
+    QueryBox RigidPose::InversePointBounds(const tPoint &point) const
+    {
+        DNDS_check_throw_info(point.allFinite(), "nonfinite posed point");
+        return EnclosePoint(_data->Inverse(Exact(point)));
+    }
+    QueryBox RigidPose::ReferencePointFrom(const RigidPose &source, const tPoint &point) const
+    {
+        DNDS_check_throw_info(point.allFinite(), "nonfinite source point");
+        return EnclosePoint(_data->Inverse(source._data->Apply(Exact(point))));
+    }
+    bool RigidPose::PointInBall(const tPoint &point, const tPoint &center, real radius) const
+    {
+        DNDS_check_throw_info(point.allFinite() && center.allFinite() && std::isfinite(radius) && radius >= 0,
+                              "invalid posed support point/radius");
+        const auto delta = Subtract(_data->Apply(Exact(point)), Exact(center));
+        return Dot(delta, delta) <= Rational(radius) * Rational(radius);
+    }
+    QueryBox PosedGeometryView::Bounds() const
+    {
+        QueryBox result;
+        result.lower.setConstant(std::numeric_limits<real>::infinity());
+        result.upper.setConstant(-std::numeric_limits<real>::infinity());
+        for (const auto &node : _pose._data->Transform(_reference))
+        {
+            const auto bounds = EnclosePoint(node);
+            result.lower = result.lower.cwiseMin(bounds.lower);
+            result.upper = result.upper.cwiseMax(bounds.upper);
+        }
+        result.Validate();
+        return result;
+    }
+    PointCellResult PosedGeometryView::PointCell(const tPoint &worldPoint) const
+    {
+        DNDS_check_throw_info(worldPoint.allFinite(), "nonfinite posed query point");
+        return PointCellExact(_reference, _pose._data->Inverse(Exact(worldPoint)));
+    }
+    PointCellResult PosedGeometryView::PointCellFrom(const RigidPose &source, const tPoint &point) const
+    {
+        DNDS_check_throw_info(point.allFinite(), "nonfinite source query point");
+        return PointCellExact(_reference, _pose._data->Inverse(source._data->Apply(Exact(point))));
+    }
 
+    namespace
+    {
+        ClipResult ClipNodesBox(Elem::ElemType type, const std::vector<ExactPoint> &nodes, const QueryBox &box)
+        {
+            box.Validate();
+            const auto status = ValidateNodes(type, nodes);
+            ClipResult result{status, {}, Capabilities(type).dimension};
+            if (status != QueryStatus::Inside)
+                return result;
+            bool contact = false;
+            if (type == Elem::Line2)
+            {
+                Rational lower = 0, upper = 1;
+                const auto delta = Subtract(nodes[1], nodes[0]);
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    if (delta[axis] == 0)
+                    {
+                        if (nodes[0][axis] < Rational(box.lower[axis]) || nodes[0][axis] > Rational(box.upper[axis]))
+                        {
+                            result.status = QueryStatus::Outside;
+                            return result;
+                        }
+                        continue;
+                    }
+                    Rational a = (Rational(box.lower[axis]) - nodes[0][axis]) / delta[axis];
+                    Rational b = (Rational(box.upper[axis]) - nodes[0][axis]) / delta[axis];
+                    if (a > b)
+                        std::swap(a, b);
+                    lower = std::max(lower, a);
+                    upper = std::min(upper, b);
+                }
+                contact = lower <= upper;
+                if (contact)
+                    result.measure = SquareRoot((upper - lower) * (upper - lower) * Dot(delta, delta));
+            }
+            else
+            {
+                Polyhedron clipped = type == Elem::Tri3 ? Polyhedron{{nodes}} : Tetrahedron(nodes);
+                for (const auto &plane : BoxPlanes(box))
+                    clipped = Clip(clipped, plane, result.dimension);
+                contact = !clipped.faces.empty();
+                if (contact)
+                {
+                    if (type == Elem::Tet4)
+                        result.measure = Enclose(Volume(clipped));
+                    else
+                    {
+                        const auto area = AreaVector(clipped.faces.front());
+                        result.measure = SquareRoot(Dot(area, area));
+                    }
+                }
+            }
+            result.status = contact ? QueryStatus::Intersects : QueryStatus::Outside;
+            if (contact)
+            {
+                bool covered = true;
+                for (unsigned code = 0; code < 8 && covered; ++code)
+                {
+                    tPoint corner;
+                    for (unsigned axis = 0; axis < 3; ++axis)
+                        corner[axis] = code & (1u << axis) ? box.upper[axis] : box.lower[axis];
+                    covered = PointCellNodes(type, nodes, Exact(corner)).Contained();
+                }
+                if (covered)
+                    result.status = QueryStatus::Covered;
+            }
+            return result;
+        }
+    }
+    ClipResult P1GeometryView::ClipCellBox(const QueryBox &box) const
+    {
+        return ClipNodesBox(_type, Nodes(*this), box);
+    }
+    ClipResult PosedGeometryView::ClipCellBox(const QueryBox &box) const
+    {
+        return ClipNodesBox(_reference.Type(), _pose._data->Transform(_reference), box);
+    }
+
+    namespace
+    {
+        template <class Cells, class GetNodes>
+        UnionCoverResult CertifyUnion(const Cells &cells, GetNodes getNodes,
+                                      const QueryBox &box, int dimension, size_t maxPieces)
+        {
+            box.Validate();
+            DNDS_check_throw_info((dimension == 2 || dimension == 3) && maxPieces > 0, "invalid union coverage dimension/resource bound");
+            for (int axis = 0; axis < dimension; ++axis)
+                DNDS_check_throw_info(box.upper[axis] > box.lower[axis], "union cover needs a positive-measure box");
+            if (dimension == 2)
+                DNDS_check_throw_info(box.lower[2] == 0 && box.upper[2] == 0, "2D union cover uses the XY plane");
+            UnionCoverResult result{QueryStatus::Outside, 0, 1};
+            std::vector<Polyhedron> remaining{BoxPolyhedron(box, dimension)};
+            for (const auto &cell : cells)
+            {
+                ++result.processedCells;
+                const auto [type, nodes] = getNodes(cell);
+                if (type != (dimension == 2 ? Elem::Tri3 : Elem::Tet4))
+                {
+                    result.status = QueryStatus::Unsupported;
+                    return result;
+                }
+                if (dimension == 2 && std::any_of(nodes.begin(), nodes.end(), [](const auto &node)
+                                                  { return node[2] != 0; }))
+                {
+                    result.status = QueryStatus::Unsupported;
+                    return result;
+                }
+                const auto status = ValidateNodes(type, nodes);
+                if (status != QueryStatus::Inside)
+                {
+                    result.status = status;
+                    return result;
+                }
+                std::vector<Polyhedron> outside;
+                const auto planes = SimplexPlanes(nodes, dimension);
+                for (const auto &piece : remaining)
+                {
+                    auto inside = piece;
+                    for (const auto &plane : planes)
+                    {
+                        auto rejected = Clip(inside, Negate(plane), dimension);
+                        if (PositiveMeasure(rejected, dimension))
+                        {
+                            if (outside.size() == maxPieces)
+                            {
+                                result.status = QueryStatus::Uncertain;
+                                return result;
+                            }
+                            outside.push_back(std::move(rejected));
+                        }
+                        inside = Clip(inside, plane, dimension);
+                        if (!PositiveMeasure(inside, dimension))
+                            break;
+                    }
+                }
+                result.peakPieces = std::max(result.peakPieces, outside.size());
+                remaining = std::move(outside);
+                if (remaining.empty())
+                {
+                    result.status = QueryStatus::Covered;
+                    return result;
+                }
+            }
+            return result;
+        }
+    }
     UnionCoverResult CertifySimplexUnionBox(const std::vector<P1GeometryView> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces)
     {
-        box.Validate();
-        DNDS_check_throw_info((dimension == 2 || dimension == 3) && maxPieces > 0, "invalid union coverage dimension/resource bound");
-        for (int axis = 0; axis < dimension; ++axis)
-            DNDS_check_throw_info(box.upper[axis] > box.lower[axis], "union cover needs a positive-measure box");
-        if (dimension == 2)
-            DNDS_check_throw_info(box.lower[2] == 0 && box.upper[2] == 0, "2D union cover uses the XY plane");
-        UnionCoverResult result{QueryStatus::Outside, 0, 1};
-        std::vector<Polyhedron> remaining{BoxPolyhedron(box, dimension)};
-        for (const auto &cell : cells)
-        {
-            ++result.processedCells;
-            if (cell.Type() != (dimension == 2 ? Elem::Tri3 : Elem::Tet4))
-            {
-                result.status = QueryStatus::Unsupported;
-                return result;
-            }
-            if (dimension == 2 && !cell.Coordinates().row(2).isZero(0))
-            {
-                result.status = QueryStatus::Unsupported;
-                return result;
-            }
-            const auto status = cell.ValidateGeometry();
-            if (status != QueryStatus::Inside)
-            {
-                result.status = status;
-                return result;
-            }
-            std::vector<Polyhedron> outside;
-            const auto planes = SimplexPlanes(cell, dimension);
-            for (const auto &piece : remaining)
-            {
-                auto inside = piece;
-                for (const auto &plane : planes)
-                {
-                    auto rejected = Clip(inside, Negate(plane), dimension);
-                    if (PositiveMeasure(rejected, dimension))
-                    {
-                        if (outside.size() == maxPieces)
-                        {
-                            result.status = QueryStatus::Uncertain;
-                            return result;
-                        }
-                        outside.push_back(std::move(rejected));
-                    }
-                    inside = Clip(inside, plane, dimension);
-                    if (!PositiveMeasure(inside, dimension))
-                        break;
-                }
-            }
-            result.peakPieces = std::max(result.peakPieces, outside.size());
-            remaining = std::move(outside);
-            if (remaining.empty())
-            {
-                result.status = QueryStatus::Covered;
-                return result;
-            }
-        }
-        return result;
+        return CertifyUnion(cells, [](const auto &cell)
+                            { return std::make_pair(cell.Type(), Nodes(cell)); }, box, dimension, maxPieces);
+    }
+    UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &cells,
+                                            const QueryBox &box, int dimension, size_t maxPieces)
+    {
+        return CertifyUnion(cells, [](const auto &cell)
+                            { return std::make_pair(cell._reference.Type(), cell._pose._data->Transform(cell._reference)); }, box, dimension, maxPieces);
     }
 
     ScalarInterval InterpolateScalar(const PointCellResult &location, const real *values,

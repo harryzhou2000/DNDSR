@@ -2,6 +2,8 @@
 
 #include "Geom/Elements/Elements.hpp"
 #include <array>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace DNDS::Geom::ElementsGeometry
@@ -130,6 +132,55 @@ namespace DNDS::Geom::ElementsGeometry
         PointCellResult PointCell(const P1GeometryView &referenceCell, const tPoint &worldPoint, real lambda) const;
     };
 
+    struct UnionCoverResult;
+    class PosedGeometryView;
+
+    /// Immutable exact isometry, prepared once per body/time. Material nodes
+    /// remain in their original frame; copying or composing a pose never rounds
+    /// their positions. Bounds alone are rounded outward for spatial routing.
+    class RigidPose
+    {
+        struct Data;
+        std::shared_ptr<const Data> _data;
+        explicit RigidPose(std::shared_ptr<const Data> data);
+        friend class PosedGeometryView;
+        friend UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &,
+                                                       const QueryBox &, int, size_t);
+
+    public:
+        RigidPose();
+        static RigidPose At(const RigidCayleyPath &path, real lambda);
+        /// Result applies this pose, then the supplied world-frame motion.
+        RigidPose Then(const RigidPose &after) const;
+        bool PreservesXY() const;
+        /// Canonical exact coefficients for agreement/restart, never a hash.
+        std::string CanonicalEncoding() const;
+        QueryBox PointBounds(const tPoint &referencePoint) const;
+        QueryBox InversePointBounds(const tPoint &worldPoint) const;
+        QueryBox ReferencePointFrom(const RigidPose &source, const tPoint &sourcePoint) const;
+        bool PointInBall(const tPoint &referencePoint, const tPoint &worldCenter, real radius) const;
+    };
+
+    /// Borrowed material geometry plus an owned immutable pose. Point-cell
+    /// weights refer to the original element, including after many updates.
+    class PosedGeometryView
+    {
+        P1GeometryView _reference;
+        RigidPose _pose;
+        friend UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &,
+                                                       const QueryBox &, int, size_t);
+
+    public:
+        PosedGeometryView(P1GeometryView reference, RigidPose pose) : _reference(reference), _pose(std::move(pose)) {}
+        const P1GeometryView &Reference() const { return _reference; }
+        const RigidPose &Pose() const { return _pose; }
+        QueryStatus ValidateGeometry() const { return _reference.ValidateGeometry(); }
+        QueryBox Bounds() const;
+        PointCellResult PointCell(const tPoint &worldPoint) const;
+        PointCellResult PointCellFrom(const RigidPose &source, const tPoint &sourcePoint) const;
+        ClipResult ClipCellBox(const QueryBox &worldBox) const;
+    };
+
     struct UnionCoverResult
     {
         QueryStatus status = QueryStatus::Uncertain;
@@ -141,6 +192,8 @@ namespace DNDS::Geom::ElementsGeometry
     /// sum of clipped measures. 2D requires Tri3 and an XY box; 3D requires Tet4.
     /// A resource cap returns Uncertain; it never truncates into a hole vote.
     UnionCoverResult CertifySimplexUnionBox(const std::vector<P1GeometryView> &cells,
+                                            const QueryBox &box, int dimension, size_t maxPieces = 4096);
+    UnionCoverResult CertifySimplexUnionBox(const std::vector<PosedGeometryView> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces = 4096);
 
     /// Enclose FE interpolation plus supplied source and representation error.

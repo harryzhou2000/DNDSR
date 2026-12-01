@@ -142,9 +142,39 @@ change that configured budget. Translations consume the same fixed allowance.
 Paths and radius contracts are agreed on all coupling ranks. The interval
 retains the exact assembly publication, carries distinct begin/end time IDs,
 and rejects reuse against another publication even when row counts match.
-Its point queries accept only `lambda` in `[0,1]`. Preparing replacement
-geometry, numerical rebasing at update boundaries, solver GCL terms and
-time-specific facial routes remain separate responsibilities.
+Its point queries accept only `lambda` in `[0,1]`.
+
+`SpatialOverlay::Build` accepts a current `RigidPose` per body; omitted poses
+are identities. The pose is an immutable exact rational isometry. Material
+nodes, persistent IDs and supplied distance/error coefficients remain in their
+original mesh frame. Bounds used for routing enclose the posed cell, while
+point tests, solid clipping and union-cover witnesses use the exact posed
+geometry. Independently rounding transformed vertices would change the wall
+and could open cracks; those coordinates are never certificate input.
+
+At the next stationary update, pass `interval.Poses(1)` to the new overlay.
+This composes the admitted world-frame motion with the existing body pose.
+`MotionInterval::Admit` checks the **currently posed** FG/solid vertices against
+the new world-space reference ball. The new displacement allowance is measured
+from that current assembly, not from the original material frame. Material
+geometry is never numerically rebased by this path. Poses must preserve XY in
+2D. Coupling ranks agree on their canonical exact coefficients, with a length
+check and elementwise reduction; agreement does not depend on a hash.
+
+Cache `interval.Poses(lambda)` once per requested time location. Reuse those
+poses in `PosedGeometryView` queries; convenience per-cell interval methods
+reconstruct them and are not the bulk-query path. `PointCellFrom` can take an
+exact posed receiver without first rounding it to world coordinates. Its
+interpolation weights remain those of the donor's original element.
+`ReferencePointFrom` returns an outward enclosure for numerical evaluation in
+the donor's original physical frame. Its width contributes to the downstream
+coordinate/transfer error contract. It is not permission to enlarge the donor
+containment predicate.
+
+Preparing the replacement overlay still refreshes complete local support.
+Cache invalidation, solver GCL terms, native field publication and time-specific
+facial routes remain separate responsibilities; pose composition alone is not
+a complete incremental overset update transaction.
 
 ## Work and communication contract
 
@@ -162,6 +192,13 @@ combinatorial work, not arbitrary numerical bit growth under unspecified input
 representations. Geometry/size admission remains required before quoting a
 regular-regime bound.
 
+Pose preparation stores twelve exact scalar coefficients per body, plus small
+replicated agreement metadata. Bulk queries do not retain the full motion
+history. General compositions can grow rational bit lengths; the arithmetic
+cost must include that growth. Consecutive Cayley increments about the same
+center telescope exactly, so the quarter-turn preset can also be specified by
+its absolute current Cayley parameter without accumulating node rounding.
+
 Counters separate issued/served incidence, tree visits, geometry payload,
 headers, route requests, vote/active/gap payload, stack entries and predicates.
 Payload bytes count remote logical arithmetic data only; loopback, MPI framing
@@ -173,5 +210,8 @@ near-contact reservations/gaps, fixed-mask translations, independent finite
 coverage/separation oracles, dislocated/scattered ownership, Morton/Hilbert
 equivalence, empty body lists and 3D simplex support. Motion tests add exact
 quarter-turn geometry, reference-ball checks, fixed masks, full-path budget
-rejection, rank disagreement and stale-publication rejection. Small global
+rejection, rank disagreement and stale-publication rejection. Posed assembly
+tests compare a transformed material mesh against an independent exactly
+representable world-coordinate fixture, then continue into a second interval.
+Small global
 analytic test vectors are independent oracles, not production assembly.

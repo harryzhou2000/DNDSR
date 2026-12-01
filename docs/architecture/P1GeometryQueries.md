@@ -38,6 +38,15 @@ path definition and the forward/inverse bound. It does not infer motion from
 unbounded endpoint interpolation or silently convert a rounded render mesh
 into an exact geometric witness.
 
+`RigidPose::At` caches one exact isometry. `Then` composes it without rewriting
+material coordinates. `PosedGeometryView` borrows the original element and
+retains that pose for point tests, clipping and union coverage. Both ordinary
+world points and points expressed in another exact pose can be tested; the
+second form avoids intermediate world-coordinate rounding at shared faces.
+Canonical pose encodings contain the exact rational coefficients, permitting
+distributed agreement without relying on a hash. Composition keeps a fixed
+number of coefficients, but their bit lengths remain part of arithmetic cost.
+
 `PointCell` distinguishes inside, boundary, outside, unsupported, degenerate
 and inverted geometry. It returns approximate reference coordinates plus
 outward enclosures for barycentric weights. For an embedded segment or

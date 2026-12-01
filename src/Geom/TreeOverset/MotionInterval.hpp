@@ -51,7 +51,8 @@ namespace DNDS::Geom::TreeOverset
                     const auto &motion = bodies.at(cell.body);
                     const auto coordinates = cell.Geometry().Coordinates();
                     for (index node = 0; node < coordinates.cols(); ++node)
-                        DNDS_check_throw_info(motion.path.ReferenceBallContains(coordinates.col(node), motion.referenceRadius),
+                        DNDS_check_throw_info(assembly.Overlay().Poses()[cell.body].PointInBall(
+                                                  coordinates.col(node), motion.path.center, motion.referenceRadius),
                                               "represented FG/solid support exceeds the admitted reference ball");
                 } });
             for (const auto &body : bodies)
@@ -82,15 +83,27 @@ namespace DNDS::Geom::TreeOverset
         {
             DNDS_check_throw_info(assembly.Publication() == _state->assembly.Publication(), "motion belongs to another assembly publication");
         }
+        /// Cache these once per time location and reuse across all local
+        /// queries. At lambda=1 they can seed the next stationary assembly.
+        std::vector<ElementsGeometry::RigidPose> Poses(real lambda) const
+        {
+            std::vector<ElementsGeometry::RigidPose> result;
+            result.reserve(_state->bodies.size());
+            DNDS_check_throw_info(std::isfinite(lambda) && lambda >= 0 && lambda <= 1, "motion time is outside the admitted interval");
+            for (size_t body = 0; body < _state->bodies.size(); ++body)
+                result.push_back(_state->assembly.Overlay().Poses()[body].Then(
+                    ElementsGeometry::RigidPose::At(_state->bodies[body].path, lambda)));
+            return result;
+        }
         ElementsGeometry::QueryBox CellBounds(size_t ownedRow, real lambda) const
         {
             const auto &cell = _state->assembly.Overlay().Owned().at(ownedRow);
-            return _state->bodies[cell.body].path.CellBounds(cell.Geometry(), lambda);
+            return ElementsGeometry::PosedGeometryView(cell.Geometry(), Poses(lambda)[cell.body]).Bounds();
         }
         ElementsGeometry::PointCellResult PointCell(size_t ownedRow, const tPoint &worldPoint, real lambda) const
         {
             const auto &cell = _state->assembly.Overlay().Owned().at(ownedRow);
-            return _state->bodies[cell.body].path.PointCell(cell.Geometry(), worldPoint, lambda);
+            return ElementsGeometry::PosedGeometryView(cell.Geometry(), Poses(lambda)[cell.body]).PointCell(worldPoint);
         }
     };
 }
