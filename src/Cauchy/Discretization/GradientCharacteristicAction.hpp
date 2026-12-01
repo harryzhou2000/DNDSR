@@ -1,6 +1,7 @@
 #pragma once
 #include "Cauchy/Physics/CompactGradientCharacteristics.hpp"
 #include "CFV/Math/GradientLimiting.hpp"
+#include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -55,6 +56,62 @@ namespace DNDS::Cauchy
             for (int j = 0; j < CompactGradientCharacteristics::Width; ++j)
                 result.basis.value[j] = parameters(face, j);
             return result;
+        }
+    };
+
+    /// Prepare in the canonical face frame, identical on either cell visit.
+    /// Means must already have their required halo; this helper communicates
+    /// nothing and owns no face-sized storage.
+    template <class Means>
+    DNDS_DEVICE_CALLABLE NumericalResult<CompactGradientCharacteristics> PrepareCompactGradientFace(
+        const FiniteVolumeStencilView &stencil, Means means, index first,
+        index face, PerfectGas gas, bool checkInverse) noexcept
+    {
+        const auto parents = stencil.topology.FaceCells(face);
+        FlowState left{}, right{};
+        for (int j = 0; j < 5; ++j)
+        {
+            left[j] = means(parents[0], first + j);
+            right[j] = parents[1] == UnInitIndex ? left[j] : means(parents[1], first + j);
+        }
+        if (parents[1] != UnInitIndex && stencil.metric.periodic.Rotates(face))
+        {
+            const auto rotation = stencil.metric.periodic.OtherRotation(face, 0);
+            const auto original = right;
+            for (int i = 0; i < 3; ++i)
+            {
+                right[1 + i] = 0;
+                for (int j = 0; j < 3; ++j)
+                    right[1 + i] += rotation(i, j) * original[1 + j];
+            }
+        }
+        const auto normal = stencil.metric.GetFaceMeanNorm(face);
+        return CompactGradientCharacteristics::TryPrepare(gas, left, right,
+                                                          {normal[0], normal[1], normal[2]}, checkInverse);
+    }
+
+    template <class Means>
+    struct InlineCompactGradientAction
+    {
+        const FiniteVolumeStencilView &stencil;
+        Means means;
+        PerfectGas gas;
+        index first, cell, owned;
+        bool checkInverse;
+        NumericalStatus &status;
+        int &fallbacks;
+        template <class Values>
+        DNDS_DEVICE_CALLABLE typename CompactGradientAction<Means>::FaceAction Face(const Values &, index face) const noexcept
+        {
+            const auto result = PrepareCompactGradientFace(stencil, means, first, face, gas, checkInverse);
+            if (!result && status)
+                status = result.status.At(cell, face);
+            const auto parents = stencil.topology.FaceCells(face);
+            // Count each locally consumed face once, including a partition
+            // face whose canonical first parent is a ghost on this rank.
+            if (result && result.value.value[14] == 0 && (parents[0] == cell || parents[0] >= owned))
+                ++fallbacks;
+            return {result.value};
         }
     };
 }

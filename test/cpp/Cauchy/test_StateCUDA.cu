@@ -922,11 +922,11 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
     }
 }
 
-TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across the halo")
+TEST_CASE("P1 WBAP and WBAP_Barth preserve staged slopes and diagnostics across the halo")
 {
     for (const bool periodic2D : {false, true})
         for (const int components : {5, 6, 7})
-            for (const auto characteristicMode : {C::GradientCharacteristics::Dense, C::GradientCharacteristics::MatrixFree})
+            for (const auto characteristicMode : {C::GradientCharacteristics::Dense, C::GradientCharacteristics::MatrixFree, C::GradientCharacteristics::Auto})
             {
                 if (periodic2D && components != 5)
                     continue;
@@ -941,6 +941,7 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                                             { return zone == 7; });
                 C::DomainSettings settings;
                 settings.numerics.gradientCharacteristics = characteristicMode;
+                settings.numerics.characteristicFallbackCheck = components == 7 || periodic2D;
                 if (withSA)
                 {
                     settings.equation.transport = "NewtonianFourier";
@@ -991,11 +992,14 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                 barth.BindHalo(referenceState.CoupledField()).Begin().Wait();
                 auto referenceWork = barth.BuildWorkspace(referenceState);
                 const auto &unlimited = wbapWork->fields.front().gradient->Owned();
-                for (const bool useWBAP : {false, true})
+                for (const std::string limiter : {"Barth", "WBAP", "WBAP_Barth"})
                 {
+                    CAPTURE(limiter);
+                    const bool useWBAP = limiter != "Barth";
+                    const bool useBarth = limiter != "WBAP";
                     const auto &incomingSlope = useWBAP ? wbapSlopes : unlimited;
                     referenceWork->fields.front().gradient->Owned().CopyFrom(incomingSlope).Wait();
-                    referenceWork->PrepareDirectGradientLimiter(referenceState, true);
+                    referenceWork->PrepareDirectGradientLimiter(referenceState, useBarth);
                     referenceWork->ApplyDirectGradientPositivity(referenceState);
                     const auto reference = referenceWork->directGradients.front().Owned().Read();
                     const auto original = incomingSlope.Read();
@@ -1004,8 +1008,9 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                         for (I j = 0; j < reference.View().Width(); ++j)
                             changed += std::abs(reference.View()(cell, j) - original.View()(cell, j)) > 1e-10;
                     MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_SUM, mpi.comm);
-                    CHECK(changed > 0);
-                    settings.numerics.p1Limiter = useWBAP ? "WBAP_Barth" : "Barth";
+                    if (useBarth)
+                        CHECK(changed > 0);
+                    settings.numerics.p1Limiter = limiter;
                     for (const bool overlap : {false, true})
                     {
                         settings.execution.overlap = overlap;
@@ -1022,9 +1027,10 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                             state.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned(), context).Wait();
                             auto rec = plan.BuildReconstructionState(state);
                             auto work = plan.BuildWorkspace(state);
-                            if (useWBAP && characteristicMode == C::GradientCharacteristics::MatrixFree)
+                            if (useWBAP && characteristicMode != C::GradientCharacteristics::Dense)
                             {
-                                CHECK(work->gradientFlowCompact.has_value());
+                                CHECK(work->gradientFlowCompact.has_value() == !cuda);
+                                CHECK(work->inlineGradientCharacteristics == cuda);
                                 CHECK_FALSE(work->gradientFlowCharacteristic.has_value());
                                 CHECK_FALSE(work->flowCharacteristic.has_value());
                             }

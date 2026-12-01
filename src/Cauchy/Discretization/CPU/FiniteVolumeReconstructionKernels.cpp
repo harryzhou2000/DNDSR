@@ -22,7 +22,8 @@ namespace DNDS::Cauchy::CPU
                                                              Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> r,
                                                              std::optional<PerfectGas> gas,
                                                              std::optional<MeanThermodynamicView> thermodynamics,
-                                                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> compact) noexcept
+                                                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> compact,
+                                                             bool checkInverse) noexcept
     {
         const auto &metric = stencil.metric;
         // The wrapper selects one provider, once. No EOS/worker call occurs
@@ -61,8 +62,8 @@ namespace DNDS::Cauchy::CPU
             const index rightCell = cells[1] >= 0 && cells[1] < metric.NumCellProc() ? cells[1] : cells[0];
             const auto result = thermodynamics
                                     ? TryCachedMeanCharacteristics(left, right, thermodynamics->Characteristics(cells[0]),
-                                                                   thermodynamics->Characteristics(rightCell), {normal[0], normal[1], normal[2]})
-                                    : TryPerfectGasCharacteristics(*gas, left, right, {normal[0], normal[1], normal[2]});
+                                                                   thermodynamics->Characteristics(rightCell), {normal[0], normal[1], normal[2]}, checkInverse)
+                                    : TryPerfectGasCharacteristics(*gas, left, right, {normal[0], normal[1], normal[2]}, checkInverse);
             if (!result)
                 return result.status.At(cells[0], iFace);
             const auto &matrices = result.value;

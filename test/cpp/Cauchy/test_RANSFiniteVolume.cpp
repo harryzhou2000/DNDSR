@@ -55,7 +55,7 @@ TEST_CASE("Matrix-free gradient WBAP keeps dense tables only for modal consumers
             settings.numerics.viscousGradient = "polynomial";
             const auto equation = C::EquationSystem::Resolve(settings.equation);
             std::optional<R::Array<DNDS::real>> reference;
-            for (const auto mode : {C::GradientCharacteristics::Dense, C::GradientCharacteristics::MatrixFree})
+            for (const auto mode : {C::GradientCharacteristics::Dense, C::GradientCharacteristics::MatrixFree, C::GradientCharacteristics::Auto})
             {
                 settings.numerics.gradientCharacteristics = mode;
                 const C::FiniteVolume plan(mesh, settings, equation);
@@ -74,7 +74,7 @@ TEST_CASE("Matrix-free gradient WBAP keeps dense tables only for modal consumers
                 }
                 auto rec = plan.BuildReconstructionState(state);
                 auto work = plan.BuildWorkspace(state);
-                if (mode == C::GradientCharacteristics::MatrixFree)
+                if (mode != C::GradientCharacteristics::Dense)
                 {
                     REQUIRE(work->gradientFlowCompact);
                     CHECK(work->gradientFlowCompact->Layout().Width() == 20);

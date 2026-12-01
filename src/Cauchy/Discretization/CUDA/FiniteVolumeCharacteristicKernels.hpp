@@ -22,8 +22,8 @@ namespace DNDS::Cauchy::CUDA
      * identity. No RANS scalar is transformed. Status/fallback are per face;
      * the controller checks/reduces them at an existing segment boundary.
      * Invalid physical states write identity plus failure, not a successful
-     * fallback. The near-singular componentwise fallback preserves the CPU
-     * policy. Optional CFV inverse diagnostics are separate and off by default.
+     * fallback. The optional inverse-residual componentwise fallback preserves
+     * the CPU policy. CFV inverse diagnostics are separate and off by default.
      * Normally enqueue producer then WBAP on the same stream, without a drain.
      */
     void PrepareFaceCharacteristicMatrices(Runtime::ExecutionContext, CharacteristicGeometry,
@@ -31,7 +31,7 @@ namespace DNDS::Cauchy::CUDA
                                            PerfectGas gas, CharacteristicOutput forward, CharacteristicOutput inverse,
                                            Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> status,
                                            Runtime::ArrayView<int, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> fallback,
-                                           CharacteristicOutput compact = {});
+                                           bool checkInverse = false);
     /// Deterministic integer summary; partial rows = min(256, ceil(faces/128)),
     /// with at least one row for an empty mesh. Result has one row. No host wait.
     void ReduceCharacteristicFallbacks(Runtime::ExecutionContext,

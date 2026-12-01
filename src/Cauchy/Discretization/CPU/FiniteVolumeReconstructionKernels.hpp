@@ -17,7 +17,8 @@ namespace DNDS::Cauchy::CPU
                                                              Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> r,
                                                              std::optional<PerfectGas> gas,
                                                              std::optional<MeanThermodynamicView> thermodynamics = {},
-                                                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> compact = {}) noexcept;
+                                                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> compact = {},
+                                                             bool checkInverse = false) noexcept;
     /// Opt-in diagnostic only; preserves the host finite/L*R identity check.
     /// The production producer and limiter do not need a numerical scan.
     NumericalStatus ValidateFaceCharacteristicMatrices(

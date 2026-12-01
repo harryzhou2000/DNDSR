@@ -335,6 +335,7 @@ namespace DNDS::Cauchy
         OptionalRef<const R::Array<real>> incoming, incomingCenters;
         std::vector<std::shared_ptr<Workspace::RHSSubmission>> rhsSubmissions;
         std::shared_ptr<Workspace::CharacteristicSubmission> characteristicSubmission;
+        std::shared_ptr<Workspace::CharacteristicSubmission> inlineCharacteristicSubmission;
         std::shared_ptr<Workspace::GradientPositivitySubmission> gradientPositivitySubmission;
         local([&]
               {
@@ -589,7 +590,7 @@ namespace DNDS::Cauchy
                         work.SubmitFusedGradient(engine, stream, state, region);
                         return;
                     }
-                    if (work.gradientFlowCompact)
+                    if (work.gradientFlowCompact || work.inlineGradientCharacteristics)
                     {
                         work.SubmitMatrixFreeGradient(engine, stream, state, region);
                         return;
@@ -607,6 +608,8 @@ namespace DNDS::Cauchy
                     limit(CFV::ReconstructionRegion::Core);
                 schedule.Await(rawGradientOperations);
                 limit(rest);
+                if (work.inlineGradientCharacteristics)
+                    inlineCharacteristicSubmission = work.FinalizeInlineCharacteristics(engine, stream);
                 if (!fusedGradient && limiter == "WBAP_Barth")
                     work.SubmitGradientLimiter(engine, stream, state, true, true);
             }
@@ -812,7 +815,7 @@ namespace DNDS::Cauchy
             local(submitResidualConsumer);
         auto publish = [this, &work, &state, &reconstruction, residual, auxiliary, time, boundary, checks,
                         separateMeanGradient, gradientAuxiliary, rhsSubmissions = std::move(rhsSubmissions),
-                        characteristicSubmission, gradientPositivitySubmission, preparation = std::move(auxiliaryPreparation),
+                        characteristicSubmission, inlineCharacteristicSubmission, gradientPositivitySubmission, preparation = std::move(auxiliaryPreparation),
                         binding = std::move(activeReconstruction), session, reconstructionSession]() mutable
         {
             work.CheckNumericalStatus(bool(residual), residual && checks);
@@ -831,6 +834,8 @@ namespace DNDS::Cauchy
                 else
                     preparation->Finish(*auxiliary);
             }
+            if (inlineCharacteristicSubmission)
+                work.PublishCharacteristics(inlineCharacteristicSubmission);
             if (characteristicSubmission)
                 work.PublishCharacteristics(characteristicSubmission);
             if (gradientPositivitySubmission)

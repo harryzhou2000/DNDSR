@@ -283,12 +283,14 @@ namespace DNDS::Cauchy
     {
         Unknown,
         Dense,
-        MatrixFree
+        MatrixFree,
+        Auto
     };
     NLOHMANN_JSON_SERIALIZE_ENUM(GradientCharacteristics,
                                  {{GradientCharacteristics::Unknown, nullptr},
                                   {GradientCharacteristics::Dense, "dense"},
-                                  {GradientCharacteristics::MatrixFree, "matrixFree"}})
+                                  {GradientCharacteristics::MatrixFree, "matrixFree"},
+                                  {GradientCharacteristics::Auto, "auto"}})
 
     struct NumericsSettings
     {
@@ -300,7 +302,8 @@ namespace DNDS::Cauchy
         real reconstructionTolerance = 0;
         ReconstructionSolverSettings reconstructionSolver;
         bool characteristicLimiter = true, faceFallback = true;
-        GradientCharacteristics gradientCharacteristics = GradientCharacteristics::Dense;
+        GradientCharacteristics gradientCharacteristics = GradientCharacteristics::Auto;
+        bool characteristicFallbackCheck = false;
         bool characteristicDiagnostics = false;
         bool reconstructionBoundaryFromPolynomial = true;
         /// VR boundary equation target only. Direct gradients and flux exterior
@@ -364,8 +367,9 @@ namespace DNDS::Cauchy
             DNDS_FIELD(reconstructionResidualCheckInterval, "Observe the VR update norm every N sweeps and at the final sweep when reconstructionTolerance is positive; each observation is an explicit host stopping boundary");
             DNDS_FIELD(reconstructionTolerance, "Relative reconstruction update tolerance for relaxation or AMG; zero uses the fixed correction count");
             DNDS_FIELD(characteristicLimiter, "Use equation-provided cell-mean face characteristics for modal and physical-gradient WBAP");
-            DNDS_FIELD(gradientCharacteristics, "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false.");
-            DNDS_FIELD(characteristicDiagnostics, "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check");
+            DNDS_FIELD(gradientCharacteristics, "Physical-gradient WBAP representation: auto (default) chooses matrixFree for perfect-gas flow5 with optional SA/two-equation scalars and dense otherwise; dense and matrixFree explicitly select a representation. CPU matrixFree stores 20 face scalars; CUDA prepares those scalars inside WBAP without a persistent face array. Modal WBAP still needs dense tables. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false.");
+            DNDS_FIELD(characteristicFallbackCheck, "Opt-in limiter-basis LR/RL identity-residual check on CPU and CUDA, for both dense and matrix-free, staged and fused paths. If either squared Frobenius identity error exceeds 1e-22*min(5, squared product norm), use componentwise limiting on that face. Default false skips both products. Physical-input and finite-coefficient checks always remain active.");
+            DNDS_FIELD(characteristicDiagnostics, "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; a failed diagnostic reports an error. Separate from characteristicFallbackCheck, which substitutes a componentwise basis. Not an execution-order check");
             DNDS_FIELD(faceFallback, "Fall back to the cell mean at inadmissible face values; disable for non-PP accuracy studies");
             DNDS_FIELD(reconstructionBoundaryFromPolynomial, "Project current face polynomial through BC each VR sweep; false uses mean-based boundary values");
             DNDS_FIELD(vrBoundaryValue, "VR-only boundary target: physicalTrace or physicalMirrored (Euler reflected-state target); interface values remain prescribed samples");

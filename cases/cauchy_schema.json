@@ -739,13 +739,18 @@
               },
               "gradientCharacteristics": {
                 "type": "string",
-                "default": "dense",
-                "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+                "default": "auto",
+                "description": "Physical-gradient WBAP representation: auto (default) chooses matrixFree for perfect-gas flow5 with optional SA/two-equation scalars and dense otherwise; dense and matrixFree explicitly select a representation. CPU matrixFree stores 20 face scalars; CUDA prepares those scalars inside WBAP without a persistent face array. Modal WBAP still needs dense tables. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+              },
+              "characteristicFallbackCheck": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt-in limiter-basis LR/RL identity-residual check on CPU and CUDA, for both dense and matrix-free, staged and fused paths. If either squared Frobenius identity error exceeds 1e-22*min(5, squared product norm), use componentwise limiting on that face. Default false skips both products. Physical-input and finite-coefficient checks always remain active."
               },
               "characteristicDiagnostics": {
                 "type": "boolean",
                 "default": false,
-                "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
+                "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; a failed diagnostic reports an error. Separate from characteristicFallbackCheck, which substitutes a componentwise basis. Not an execution-order check"
               },
               "faceFallback": {
                 "type": "boolean",
@@ -3564,13 +3569,18 @@
             },
             "gradientCharacteristics": {
               "type": "string",
-              "default": "dense",
-              "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+              "default": "auto",
+              "description": "Physical-gradient WBAP representation: auto (default) chooses matrixFree for perfect-gas flow5 with optional SA/two-equation scalars and dense otherwise; dense and matrixFree explicitly select a representation. CPU matrixFree stores 20 face scalars; CUDA prepares those scalars inside WBAP without a persistent face array. Modal WBAP still needs dense tables. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+            },
+            "characteristicFallbackCheck": {
+              "type": "boolean",
+              "default": false,
+              "description": "Opt-in limiter-basis LR/RL identity-residual check on CPU and CUDA, for both dense and matrix-free, staged and fused paths. If either squared Frobenius identity error exceeds 1e-22*min(5, squared product norm), use componentwise limiting on that face. Default false skips both products. Physical-input and finite-coefficient checks always remain active."
             },
             "characteristicDiagnostics": {
               "type": "boolean",
               "default": false,
-              "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
+              "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; a failed diagnostic reports an error. Separate from characteristicFallbackCheck, which substitutes a componentwise basis. Not an execution-order check"
             },
             "faceFallback": {
               "type": "boolean",
@@ -6414,13 +6424,18 @@
                   },
                   "gradientCharacteristics": {
                     "type": "string",
-                    "default": "dense",
-                    "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+                    "default": "auto",
+                    "description": "Physical-gradient WBAP representation: auto (default) chooses matrixFree for perfect-gas flow5 with optional SA/two-equation scalars and dense otherwise; dense and matrixFree explicitly select a representation. CPU matrixFree stores 20 face scalars; CUDA prepares those scalars inside WBAP without a persistent face array. Modal WBAP still needs dense tables. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+                  },
+                  "characteristicFallbackCheck": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Opt-in limiter-basis LR/RL identity-residual check on CPU and CUDA, for both dense and matrix-free, staged and fused paths. If either squared Frobenius identity error exceeds 1e-22*min(5, squared product norm), use componentwise limiting on that face. Default false skips both products. Physical-input and finite-coefficient checks always remain active."
                   },
                   "characteristicDiagnostics": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
+                    "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; a failed diagnostic reports an error. Separate from characteristicFallbackCheck, which substitutes a componentwise basis. Not an execution-order check"
                   },
                   "faceFallback": {
                     "type": "boolean",

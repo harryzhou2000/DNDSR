@@ -430,7 +430,8 @@ namespace DNDS::Cauchy
             if (thermal)
                 thermal->values.ValidateDevice(R::Device::Host());
             fallbacks = RequireNumericalSuccess(CPU::PrepareFaceCharacteristicMatrices(stencilRead.View(), u, flow.firstComponent,
-                                                                                       forward.View<R::TableRows>(), inverse.View<R::TableRows>(), gas, thermal),
+                                                                                       forward.View<R::TableRows>(), inverse.View<R::TableRows>(), gas, thermal, {},
+                                                                                       _data->settings.numerics.characteristicFallbackCheck),
                                                 "PrepareFaceCharacteristicMatrices");
         }
         return fallbacks;

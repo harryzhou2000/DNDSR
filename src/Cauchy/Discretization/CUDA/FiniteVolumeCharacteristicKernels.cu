@@ -1,6 +1,5 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeCharacteristicKernels.hpp"
-#include "Cauchy/Physics/CompactGradientCharacteristics.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include "DNDS/Algebra/CUDA/CountRows.cuh"
 #include <cuda_runtime.h>
@@ -21,7 +20,8 @@ namespace DNDS::Cauchy::CUDA
             return value;
         }
         __global__ void Characteristics(CharacteristicGeometry geometry, Means mean, PerfectGas gas,
-                                        CharacteristicOutput forward, CharacteristicOutput inverse, Status status, Flags fallback, CharacteristicOutput compact)
+                                        CharacteristicOutput forward, CharacteristicOutput inverse, Status status, Flags fallback,
+                                        bool checkInverse)
         {
             const auto &stencil = geometry.stencil(0, 0);
             for (index iFace = index(blockIdx.x) * blockDim.x + threadIdx.x; iFace < status.RowCount(); iFace += index(gridDim.x) * blockDim.x)
@@ -29,9 +29,6 @@ namespace DNDS::Cauchy::CUDA
                 if (forward.RowCount())
                     for (int j = 0; j < 25; ++j)
                         forward(iFace, j) = inverse(iFace, j) = (j % 6 == 0);
-                if (compact.RowCount())
-                    for (int j = 0; j < CompactGradientCharacteristics::Width; ++j)
-                        compact(iFace, j) = 0;
                 status(iFace, 0) = {};
                 fallback(iFace, 0) = 0;
                 if (stencil.routing(iFace, 0).auxiliaryFace == UnInitIndex)
@@ -52,7 +49,7 @@ namespace DNDS::Cauchy::CUDA
                 }
                 const auto direction = stencil.metric.GetFaceMeanNorm(iFace);
                 const Vector3 normal{direction[0], direction[1], direction[2]};
-                const auto result = TryPerfectGasCharacteristics(gas, left, right, normal);
+                const auto result = TryPerfectGasCharacteristics(gas, left, right, normal, checkInverse);
                 status(iFace, 0) = result.status.At(-1, iFace);
                 if (!result)
                     continue;
@@ -63,12 +60,6 @@ namespace DNDS::Cauchy::CUDA
                         forward(iFace, j) = result.value.forward[j];
                         inverse(iFace, j) = result.value.inverse[j];
                     }
-                if (compact.RowCount())
-                {
-                    const auto basis = CompactGradientCharacteristics::Prepare(normal, result.value);
-                    for (int j = 0; j < CompactGradientCharacteristics::Width; ++j)
-                        compact(iFace, j) = basis.value[j];
-                }
             }
         }
     }
@@ -90,26 +81,23 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "characteristic fallback reduction launch failed");
     }
     void PrepareFaceCharacteristicMatrices(R::ExecutionContext context, CharacteristicGeometry geometry, Means mean,
-                                           PerfectGas gas, CharacteristicOutput forward, CharacteristicOutput inverse, Status status, Flags fallback, CharacteristicOutput compact)
+                                           PerfectGas gas, CharacteristicOutput forward, CharacteristicOutput inverse, Status status, Flags fallback,
+                                           bool checkInverse)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA characteristics require a CUDA context");
         gas.Validate();
         R::ValidateViewDevices(context.device, geometry, mean, forward, inverse, status, fallback);
-        if (compact.RowCount())
-            R::ValidateViewDevices(context.device, compact);
         DNDS_check_throw_info(mean.owned.kind == R::RowLayoutKind::Table && mean.owned.Width() >= 5 && mean.owned.Width() <= 7 &&
                                   (!mean.ghost.RowCount() || (mean.ghost.kind == R::RowLayoutKind::Table && mean.ghost.Width() == mean.owned.Width())) &&
-                                  ((!forward.RowCount() && !inverse.RowCount()) ||
-                                   (forward.kind == R::RowLayoutKind::Table && inverse.kind == R::RowLayoutKind::Table &&
-                                    forward.Width() == 25 && inverse.Width() == 25 && forward.RowCount() == status.RowCount() && inverse.RowCount() == status.RowCount())) &&
-                                  (!compact.RowCount() || (compact.kind == R::RowLayoutKind::Table && compact.Width() == CompactGradientCharacteristics::Width && compact.RowCount() == status.RowCount())) &&
+                                  forward.kind == R::RowLayoutKind::Table && inverse.kind == R::RowLayoutKind::Table &&
+                                  forward.Width() == 25 && inverse.Width() == 25 && forward.RowCount() == status.RowCount() && inverse.RowCount() == status.RowCount() &&
                                   geometry.stencil.RowCount() == 1 && fallback.RowCount() == status.RowCount(),
                               "CUDA characteristic field/geometry shape differs");
-        R::CheckKernelArgumentBudget<CharacteristicGeometry, Means, PerfectGas, CharacteristicOutput, CharacteristicOutput, Status, Flags, CharacteristicOutput>();
+        R::CheckKernelArgumentBudget<CharacteristicGeometry, Means, PerfectGas, CharacteristicOutput, CharacteristicOutput, Status, Flags, bool>();
         if (!status.RowCount())
             return;
         Characteristics<<<unsigned(std::min<index>(256, (status.RowCount() + 127) / 128)), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
-            geometry, mean, gas, forward, inverse, status, fallback, compact);
+            geometry, mean, gas, forward, inverse, status, fallback, checkInverse);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA characteristic producer launch failed");
     }
 }

@@ -52,6 +52,19 @@ TEST_CASE("Cauchy case accepts an editor schema reference")
     CHECK_FALSE(config.Root().contains("$schema"));
     CHECK_THROWS(C::SimulationConfig::Resolve({{"$schema", 1}}, 1));
 }
+TEST_CASE("Gradient characteristics default to automatic with inverse fallback opt-in")
+{
+    const auto defaults = C::SimulationConfig::Resolve(C::Json::object(), 1);
+    CHECK(defaults.Domains()[0].settings.numerics.gradientCharacteristics == C::GradientCharacteristics::Auto);
+    CHECK_FALSE(defaults.Domains()[0].settings.numerics.characteristicFallbackCheck);
+    for (const auto mode : {"auto", "dense", "matrixFree"})
+    {
+        const C::Json input{{"defaults", {{"numerics", {{"gradientCharacteristics", mode}, {"characteristicFallbackCheck", true}}}}}};
+        const auto resolved = C::SimulationConfig::Resolve(input, 1);
+        CHECK(resolved.Domains()[0].settings.numerics.characteristicFallbackCheck);
+        CHECK(resolved.Root()["domains"][0]["settings"]["numerics"]["gradientCharacteristics"] == mode);
+    }
+}
 TEST_CASE("Restart policies select normalized controls before setup")
 {
     C::Json input{{"defaults", {{"boundaries", {{"20", {{"kind", "slipWall"}}}}}}}};

@@ -189,13 +189,20 @@ namespace DNDS::Cauchy
             const auto flow = state.LocateBlock("flow");
             DNDS_check_throw_info(flow.componentNumber == 5, "characteristic limiter requires one five-component flow block");
             flowCharacteristicField = flow.physicalField;
-            const bool compact = gradientWBAP && numerics.gradientCharacteristics == GradientCharacteristics::MatrixFree;
+            const bool compact = gradientWBAP &&
+                                 (numerics.gradientCharacteristics == GradientCharacteristics::MatrixFree ||
+                                  (numerics.gradientCharacteristics == GradientCharacteristics::Auto &&
+                                   !owner->equation.HasMixture() && !owner->equation.IsACM()));
             if (compact)
             {
                 DNDS_check_throw_info(!owner->equation.HasMixture() && !owner->equation.IsACM(),
                                       "matrixFree gradient WBAP requires perfect-gas flow5");
-                gradientFlowCompact.emplace(R::RowLayout::Dense(owner->metrics.NumFaceProc(), CompactGradientCharacteristics::Width), owner->metrics.Device());
-                gradientFlowCompact->SetName("Cauchy/gradient/compactCharacteristics", DNDS_ALLOCATION_SITE());
+                inlineGradientCharacteristics = owner->metrics.Device().space == R::MemorySpace::CUDA;
+                if (!inlineGradientCharacteristics)
+                {
+                    gradientFlowCompact.emplace(R::RowLayout::Dense(owner->metrics.NumFaceProc(), CompactGradientCharacteristics::Width), owner->metrics.Device());
+                    gradientFlowCompact->SetName("Cauchy/gradient/compactCharacteristics", DNDS_ALLOCATION_SITE());
+                }
             }
             if (modalWBAP && gradientWBAP && !compact)
                 std::tie(flowCharacteristic, gradientFlowCharacteristic) =
