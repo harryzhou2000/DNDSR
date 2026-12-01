@@ -83,18 +83,19 @@ namespace DNDS::Geom::ElementsGeometry
         int dimension = 0, nodes = 0;
     };
 
-    /// Capabilities extend the existing Elements registry. Mapped P1 shapes
-    /// retain bounds/reference evaluation, but volume certification is refused
-    /// until their geometric adapter supplies an inclusion contract.
+    /// Capabilities extend the existing Elements registry. Quad4 predicates
+    /// require a planar strictly convex geometry; warped quads and other
+    /// mapped P1 volumes retain bounds/reference evaluation only.
     template <Elem::ElemType type>
     struct GeometryQueryTraits
     {
         using Element = Elem::ElementTraits<type>;
         static constexpr bool firstOrder = Element::order == 1;
         static constexpr bool simplex = type == Elem::Line2 || type == Elem::Tri3 || type == Elem::Tet4;
+        static constexpr bool predicates = simplex || type == Elem::Quad4;
         static constexpr GeometryCapabilities Capabilities()
         {
-            return {firstOrder, firstOrder, simplex, simplex, simplex, Element::dim, Element::numNodes};
+            return {firstOrder, firstOrder, predicates, predicates, predicates, Element::dim, Element::numNodes};
         }
     };
 
@@ -103,9 +104,13 @@ namespace DNDS::Geom::ElementsGeometry
     struct PointCellResult
     {
         QueryStatus status = QueryStatus::Uncertain;
+        /// Convenient numerical representative; use referenceBounds when
+        /// propagating error. A contained bilinear inverse may be irrational.
         tPoint reference = tPoint::Zero();
+        std::array<ScalarInterval, 3> referenceBounds{};
         std::array<ScalarInterval, 8> weights{};
         int count = 0;
+        unsigned inverseIterations = 0;
         bool Contained() const { return status == QueryStatus::Inside || status == QueryStatus::Boundary; }
     };
 
@@ -246,7 +251,8 @@ namespace DNDS::Geom::ElementsGeometry
         ClipResult ClipCellBox(const QueryBox &worldBox) const;
     };
 
-    /// Immutable exact geometry for repeated CPU simplex queries at one pose.
+    /// Immutable exact geometry for repeated CPU affine-simplex or planar
+    /// convex Quad4 queries at one pose. The historical name is retained.
     /// Owns its coordinates and halfspaces; no borrowed input or mutable cache
     /// survives construction. Query-specific clipped pieces remain temporary.
     class PreparedSimplex

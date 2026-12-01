@@ -247,9 +247,9 @@ namespace DNDS::Geom::ElementsGeometry
             if (dimension == 2)
             {
                 const auto orientation = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]))[2];
-                for (unsigned edge = 0; edge < 3; ++edge)
+                for (size_t edge = 0; edge < nodes.size(); ++edge)
                 {
-                    const auto delta = Subtract(nodes[(edge + 1) % 3], nodes[edge]);
+                    const auto delta = Subtract(nodes[(edge + 1) % nodes.size()], nodes[edge]);
                     Plane plane{{-delta[1], delta[0], 0}, delta[1] * nodes[edge][0] - delta[0] * nodes[edge][1]};
                     planes.push_back(orientation > 0 ? plane : Negate(plane));
                 }
@@ -499,6 +499,123 @@ namespace DNDS::Geom::ElementsGeometry
     }
     namespace
     {
+        struct BilinearCoefficients
+        {
+            ExactPoint a{}, b{}, c{}, d{};
+            explicit BilinearCoefficients(const std::vector<ExactPoint> &nodes)
+            {
+                const auto standard = Elem::GetStandardCoord(Elem::Quad4);
+                for (size_t node = 0; node < 4; ++node)
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        a[axis] += nodes[node][axis] / 4;
+                        b[axis] += Rational(standard(0, node)) * nodes[node][axis] / 4;
+                        c[axis] += Rational(standard(1, node)) * nodes[node][axis] / 4;
+                        d[axis] += Rational(standard(0, node)) * Rational(standard(1, node)) * nodes[node][axis] / 4;
+                    }
+            }
+        };
+        QueryStatus ValidatePlanarQuad(const std::vector<ExactPoint> &nodes)
+        {
+            const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[3], nodes[0]));
+            if (Dot(normal, normal) == 0)
+                return QueryStatus::Degenerate;
+            if (Dot(normal, Subtract(nodes[2], nodes[0])) != 0)
+                return QueryStatus::Unsupported;
+            for (size_t corner = 0; corner < 4; ++corner)
+            {
+                const auto value = Dot(normal, Cross(Subtract(nodes[(corner + 1) % 4], nodes[corner]),
+                                                     Subtract(nodes[(corner + 3) % 4], nodes[corner])));
+                if (value < 0)
+                    return QueryStatus::Inverted;
+                if (value == 0)
+                    return QueryStatus::Degenerate;
+            }
+            return QueryStatus::Inside;
+        }
+        PointCellResult PointPlanarQuad(const std::vector<ExactPoint> &nodes, const ExactPoint &query)
+        {
+            PointCellResult result;
+            const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[3], nodes[0]));
+            if (Dot(normal, Subtract(query, nodes[0])) != 0)
+            {
+                result.status = QueryStatus::Outside;
+                return result;
+            }
+            result.status = QueryStatus::Inside;
+            for (size_t edge = 0; edge < 4; ++edge)
+            {
+                const auto value = Dot(normal, Cross(Subtract(nodes[(edge + 1) % 4], nodes[edge]), Subtract(query, nodes[edge])));
+                if (value < 0)
+                {
+                    result.status = QueryStatus::Outside;
+                    return result;
+                }
+                if (value == 0)
+                    result.status = QueryStatus::Boundary;
+            }
+            const BilinearCoefficients coefficients(nodes);
+            const auto q = Subtract(query, coefficients.a);
+            std::array<std::array<Rational, 2>, 2> bounds;
+            for (int axis = 0; axis < 2; ++axis)
+            {
+                // Constant-u and constant-v images are straight segments in a
+                // convex quadrilateral. Their oriented side signs bracket the
+                // unique inverse coordinate, including exact boundary roots.
+                const auto evaluate = [&](const Rational &parameter)
+                {
+                    auto first = q, second = axis == 0 ? coefficients.c : coefficients.b;
+                    for (int component = 0; component < 3; ++component)
+                    {
+                        first[component] -= parameter * (axis == 0 ? coefficients.b[component] : coefficients.c[component]);
+                        second[component] += parameter * coefficients.d[component];
+                    }
+                    return Dot(normal, axis == 0 ? Cross(first, second) : Cross(second, first));
+                };
+                Rational lower = -1, upper = 1;
+                const auto left = evaluate(lower), right = evaluate(upper);
+                DNDS_check_throw_info(left >= 0 && right <= 0, "convex Quad4 inverse failed exact bracketing");
+                if (left == 0)
+                    upper = lower;
+                else if (right == 0)
+                    lower = upper;
+                else if (left + right == 2 * evaluate(Rational(0)))
+                    lower = upper = 2 * left / (left - right) - 1;
+                else
+                    for (unsigned iteration = 0; iteration < 64; ++iteration)
+                    {
+                        ++result.inverseIterations;
+                        const Rational middle = (lower + upper) / 2;
+                        const auto value = evaluate(middle);
+                        if (value == 0)
+                        {
+                            lower = upper = middle;
+                            break;
+                        }
+                        if (value > 0)
+                            lower = middle;
+                        else
+                            upper = middle;
+                    }
+                bounds[axis] = {lower, upper};
+                result.referenceBounds[axis] = {Enclose(lower).lower, Enclose(upper).upper};
+                result.reference[axis] = ((lower + upper) / 2).convert_to<real>();
+            }
+            result.count = 4;
+            const auto standard = Elem::GetStandardCoord(Elem::Quad4);
+            for (int node = 0; node < 4; ++node)
+            {
+                Rational lower = 1, upper = 1;
+                for (int axis = 0; axis < 2; ++axis)
+                {
+                    const bool positive = standard(axis, node) > 0;
+                    lower *= positive ? 1 + bounds[axis][0] : 1 - bounds[axis][1];
+                    upper *= positive ? 1 + bounds[axis][1] : 1 - bounds[axis][0];
+                }
+                result.weights[node] = {Enclose(lower / 4).lower, Enclose(upper / 4).upper};
+            }
+            return result;
+        }
         QueryStatus ValidateNodes(Elem::ElemType type, const std::vector<ExactPoint> &nodes)
         {
             if (!Capabilities(type).pointCell)
@@ -510,6 +627,8 @@ namespace DNDS::Geom::ElementsGeometry
                 const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]));
                 return Dot(normal, normal) == 0 ? QueryStatus::Degenerate : QueryStatus::Inside;
             }
+            if (type == Elem::Quad4)
+                return ValidatePlanarQuad(nodes);
             const auto determinant = Determinant(nodes[0], nodes[1], nodes[2], nodes[3]);
             return determinant > 0 ? QueryStatus::Inside : determinant < 0 ? QueryStatus::Inverted
                                                                            : QueryStatus::Degenerate;
@@ -521,6 +640,8 @@ namespace DNDS::Geom::ElementsGeometry
             result.status = validated == QueryStatus::Uncertain ? ValidateNodes(type, nodes) : validated;
             if (result.status != QueryStatus::Inside)
                 return result;
+            if (type == Elem::Quad4)
+                return PointPlanarQuad(nodes, query);
             std::array<Rational, 4> weights{};
             if (type == Elem::Line2)
             {
@@ -534,6 +655,7 @@ namespace DNDS::Geom::ElementsGeometry
                 weights[1] = Dot(direction, delta) / Dot(direction, direction);
                 weights[0] = 1 - weights[1];
                 result.reference[0] = (2 * weights[1] - 1).convert_to<real>();
+                result.referenceBounds[0] = Enclose(2 * weights[1] - 1);
             }
             else if (type == Elem::Tri3)
             {
@@ -550,6 +672,8 @@ namespace DNDS::Geom::ElementsGeometry
                 weights[0] = 1 - weights[1] - weights[2];
                 result.reference[0] = weights[1].convert_to<real>();
                 result.reference[1] = weights[2].convert_to<real>();
+                result.referenceBounds[0] = Enclose(weights[1]);
+                result.referenceBounds[1] = Enclose(weights[2]);
             }
             else
             {
@@ -559,7 +683,10 @@ namespace DNDS::Geom::ElementsGeometry
                 weights[2] = Determinant(nodes[0], nodes[1], query, nodes[3]) / determinant;
                 weights[3] = Determinant(nodes[0], nodes[1], nodes[2], query) / determinant;
                 for (int axis = 0; axis < 3; ++axis)
+                {
                     result.reference[axis] = weights[size_t(axis + 1)].convert_to<real>();
+                    result.referenceBounds[axis] = Enclose(weights[size_t(axis + 1)]);
+                }
             }
             result.count = Capabilities(type).nodes;
             for (int node = 0; node < result.count; ++node)
@@ -1060,7 +1187,7 @@ namespace DNDS::Geom::ElementsGeometry
             }
             else
             {
-                Polyhedron clipped = type == Elem::Tri3 ? Polyhedron{{nodes}} : Tetrahedron(nodes);
+                Polyhedron clipped = type == Elem::Tet4 ? Tetrahedron(nodes) : Polyhedron{{nodes}};
                 for (const auto &plane : BoxPlanes(box))
                     clipped = Clip(clipped, plane, result.dimension);
                 contact = !clipped.faces.empty();
@@ -1139,9 +1266,9 @@ namespace DNDS::Geom::ElementsGeometry
             data->bounds.upper = data->bounds.upper.cwiseMax(enclosure.upper);
         }
         data->bounds.Validate();
-        if (data->status == QueryStatus::Inside && (data->type == Elem::Tri3 || data->type == Elem::Tet4))
+        if (data->status == QueryStatus::Inside && (data->type == Elem::Tri3 || data->type == Elem::Quad4 || data->type == Elem::Tet4))
         {
-            const int dimension = data->type == Elem::Tri3 ? 2 : 3;
+            const int dimension = data->type == Elem::Tet4 ? 3 : 2;
             if (dimension == 3 || data->materialXY)
                 data->referencePlanes = SimplexPlanes(data->reference, dimension);
             data->shape = dimension == 2 ? Polyhedron{{data->WorldNodes()}} : Tetrahedron(data->WorldNodes());
@@ -1150,8 +1277,8 @@ namespace DNDS::Geom::ElementsGeometry
             else if (data->worldXY)
             {
                 const auto &nodes = data->materialXY ? data->reference : data->WorldNodes();
-                const auto area = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]))[2];
-                data->measure = (area < 0 ? -area : area) / 2;
+                const auto area = AreaVector(nodes)[2];
+                data->measure = area < 0 ? -area : area;
             }
         }
         _data = std::move(data);
@@ -1199,7 +1326,7 @@ namespace DNDS::Geom::ElementsGeometry
                 if (!geometry->pose)
                     return geometry->referencePlanes;
                 if (worldPlanes.empty())
-                    worldPlanes = SimplexPlanes(geometry->WorldNodes(), geometry->type == Elem::Tri3 ? 2 : 3);
+                    worldPlanes = SimplexPlanes(geometry->WorldNodes(), geometry->type == Elem::Tet4 ? 3 : 2);
                 return worldPlanes;
             }
             const auto &SeparationPlanes() const { return material ? geometry->referencePlanes : ClipPlanes(); }
@@ -1214,7 +1341,7 @@ namespace DNDS::Geom::ElementsGeometry
         {
             ++result.processedCells;
             const auto &geometry = *cell._data;
-            if (geometry.type != (dimension == 2 ? Elem::Tri3 : Elem::Tet4))
+            if (!(dimension == 2 ? geometry.type == Elem::Tri3 || geometry.type == Elem::Quad4 : geometry.type == Elem::Tet4))
             {
                 result.status = QueryStatus::Unsupported;
                 return result;

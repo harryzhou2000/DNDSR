@@ -159,6 +159,48 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
     }
 }
 
+TEST_CASE("Mixed planar Quad4 and Tri3 collars retain exact distributed BG cover decisions")
+{
+    const auto triangles = SquareCollar(0, 1, 7, 1, 7, 3, 5, 3, 5, 8);
+    std::vector<O::MaterialCell> mixed;
+    for (size_t pair = 0; pair < triangles.size(); pair += 2)
+    {
+        if ((pair / 2) % 2)
+        {
+            mixed.push_back(triangles[pair]);
+            mixed.back().persistentId = DNDS::index(mixed.size() - 1);
+            mixed.push_back(triangles[pair + 1]);
+            mixed.back().persistentId = DNDS::index(mixed.size() - 1);
+            continue;
+        }
+        auto quad = triangles[pair];
+        quad.type = G::Elem::Quad4;
+        quad.persistentId = DNDS::index(mixed.size());
+        for (int axis = 0; axis < 3; ++axis)
+            quad.coordinates[size_t(9 + axis)] = triangles[pair + 1].coordinates[size_t(6 + axis)];
+        quad.distance[3] = triangles[pair + 1].distance[2];
+        quad.nodalError[3] = triangles[pair + 1].nodalError[2];
+        mixed.push_back(quad);
+    }
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (bool scattered : {false, true})
+        {
+            const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+            const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, order);
+            const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+            const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(mixed, scattered), {margins.CoverageRadius(0)}, 1);
+            const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+            const auto foreground = GlobalFixtureActivity(assembly, mixed, scattered);
+            for (size_t row = 0; row < mixed.size(); ++row)
+                CHECK(foreground[row] == int(mixed[row].role == O::MaterialRole::Foreground));
+            const auto background = GlobalBGActivity(assembly, 4);
+            for (unsigned y = 0; y < 16; ++y)
+                for (unsigned x = 0; x < 16; ++x)
+                    CHECK(background[x + 16 * y] == int(!(x >= 3 && x <= 12 && y >= 3 && y <= 12)));
+            CHECK(Sum(assembly.Counters().activeBackground) == 156);
+        }
+}
+
 static bool ContainsTranslated(const O::MaterialCell &cell, G::tPoint point, const G::tPoint &translation)
 {
     point -= translation;

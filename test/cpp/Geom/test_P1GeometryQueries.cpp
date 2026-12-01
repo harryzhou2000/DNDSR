@@ -4,6 +4,7 @@
 #include "Geom/Elements/Geometry/QuadFaceApproximation.hpp"
 #include <numeric>
 #include <set>
+#include <boost/multiprecision/cpp_int.hpp>
 
 namespace G = DNDS::Geom;
 namespace E = DNDS::Geom::Elem;
@@ -114,6 +115,67 @@ TEST_CASE("Bilinear face caps and unresolved geometry never claim an accepted ap
     CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {std::numeric_limits<double>::quiet_NaN(), 0, 4}));
     CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {1, 31, 4}));
     CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {1, 0, 3}));
+}
+
+TEST_CASE("Planar convex Quad4 has exact inclusion and enclosed bilinear inverse weights")
+{
+    // F(u,v)=(u+u*v/4,v+u*v/4,0) is a strictly convex planar map.
+    const auto coordinates = Coordinates({{-.75, -.75, 0}, {.75, -1.25, 0}, {1.25, 1.25, 0}, {-1.25, .75, 0}});
+    const Q::P1GeometryView quad(E::Quad4, coordinates.data(), 4);
+    CHECK(quad.ValidateGeometry() == Q::QueryStatus::Inside);
+    for (double u : {-1., -.75, 0., .25, 1.})
+        for (double v : {-1., -.5, 0., .75, 1.})
+        {
+            const G::tPoint point{u + .25 * u * v, v + .25 * u * v, 0};
+            const auto result = quad.PointCell(point);
+            CHECK(result.status == ((std::abs(u) == 1 || std::abs(v) == 1) ? Q::QueryStatus::Boundary : Q::QueryStatus::Inside));
+            CHECK(result.referenceBounds[0].Contains(u));
+            CHECK(result.referenceBounds[1].Contains(v));
+            const std::array<double, 4> weights{(1 - u) * (1 - v) / 4, (1 + u) * (1 - v) / 4, (1 + u) * (1 + v) / 4, (1 - u) * (1 + v) / 4};
+            REQUIRE(result.count == 4);
+            for (int node = 0; node < 4; ++node)
+                CHECK(result.weights[node].Contains(weights[node]));
+            CHECK(result.inverseIterations <= 128);
+        }
+    // At (1/2,1/2), u=v=sqrt(6)-2 is irrational. Check the enclosing
+    // endpoints by exact squaring in an independent rational backend.
+    const auto inverse = quad.PointCell({.5, .5, 0});
+    using Exact = boost::multiprecision::cpp_rational;
+    CHECK(inverse.status == Q::QueryStatus::Inside);
+    for (int axis = 0; axis < 2; ++axis)
+    {
+        const Exact low = Exact(inverse.referenceBounds[axis].lower) + 2;
+        const Exact high = Exact(inverse.referenceBounds[axis].upper) + 2;
+        CHECK(bool(low * low <= 6));
+        CHECK(bool(high * high >= 6));
+        CHECK(inverse.referenceBounds[axis].upper - inverse.referenceBounds[axis].lower < 1e-14);
+    }
+    const std::array<double, 4> xValues{-.75, .75, 1.25, -1.25}, errors{0, 0, 0, 0};
+    const auto interpolated = Q::InterpolateScalar(inverse, xValues.data(), errors.data(), 4, 0);
+    CHECK(interpolated.Contains(.5));
+    CHECK(interpolated.upper - interpolated.lower < 1e-13);
+    CHECK(quad.PointCell({.5, .5, 1e-300}).status == Q::QueryStatus::Outside);
+    CHECK(quad.PointCell({2, 0, 0}).status == Q::QueryStatus::Outside);
+    const auto clip = quad.ClipCellBox({{-.25, -.25, 0}, {.25, .25, 0}});
+    CHECK(clip.status == Q::QueryStatus::Covered);
+    CHECK(clip.measure.lower == .25);
+    CHECK(clip.measure.upper == .25);
+    const auto cache = Q::PreparedSimplex::Prepare(quad);
+    CHECK(Q::CertifySimplexUnionBox(std::vector<Q::PreparedSimplex>{cache}, {{-.25, -.25, 0}, {.25, .25, 0}}, 2).status == Q::QueryStatus::Covered);
+    Q::RigidCayleyPath path;
+    path.dimension = 3;
+    path.q1 = {.125, .25, .375};
+    const auto pose = Q::RigidPose::At(path, 1);
+    const auto moved = pose.Apply(quad.FacePoint({.25, .5, 0}));
+    const Q::PosedGeometryView placed(quad, pose);
+    CHECK(placed.PointCell(moved).referenceBounds[0].Contains(.25));
+    CHECK(placed.PointCell(moved).referenceBounds[1].Contains(.5));
+    CHECK(Q::PreparedSimplex::Prepare(placed).PointCell(moved).Contained());
+
+    const auto warped = Coordinates({{-1, -1, 1}, {1, -1, -1}, {1, 1, 1}, {-1, 1, -1}});
+    CHECK(Q::P1GeometryView(E::Quad4, warped.data(), 4).ValidateGeometry() == Q::QueryStatus::Unsupported);
+    const auto concave = Coordinates({{0, 0, 0}, {1, 0, 0}, {.25, .25, 0}, {0, 1, 0}});
+    CHECK(Q::P1GeometryView(E::Quad4, concave.data(), 4).ValidateGeometry() == Q::QueryStatus::Inverted);
 }
 
 TEST_CASE("Affine enclosures use the actual inverse and outward rounding")
@@ -268,7 +330,7 @@ TEST_CASE("Prepared simplex queries own immutable exact geometry across many box
     const auto invalid = Q::PreparedSimplex::Prepare(Q::P1GeometryView(E::Tri3, xyz.data(), 3));
     CHECK(invalid.PointCell(G::tPoint::Zero()).status == Q::QueryStatus::Degenerate);
     CHECK(Q::CertifySimplexUnionBox(std::vector<Q::PreparedSimplex>{invalid}, {{0, 0, 0}, {1, 1, 0}}, 2).status == Q::QueryStatus::Degenerate);
-    const auto quad = E::GetStandardCoord(E::Quad4);
+    const auto quad = Coordinates({{-1, -1, 1}, {1, -1, -1}, {1, 1, 1}, {-1, 1, -1}});
     const auto unsupported = Q::PreparedSimplex::Prepare(Q::P1GeometryView(E::Quad4, quad.data(), 4));
     CHECK(unsupported.ValidateGeometry() == Q::QueryStatus::Unsupported);
     CHECK(unsupported.ClipCellBox({{0, 0, 0}, {1, 1, 0}}).status == Q::QueryStatus::Unsupported);
@@ -308,7 +370,7 @@ TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order 
             }
         CHECK(shape.ReferenceMap({.1, .1, .1}).allFinite());
         CHECK(shape.Jacobian({.1, .1, .1}).allFinite());
-        if (type == E::Quad4 || type == E::Hex8 || type == E::Prism6 || type == E::Pyramid5)
+        if (type == E::Hex8 || type == E::Prism6 || type == E::Pyramid5)
         {
             CHECK(shape.ValidateGeometry() == Q::QueryStatus::Unsupported);
             CHECK(shape.PointCell({0, 0, 0}).status == Q::QueryStatus::Unsupported);

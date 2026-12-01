@@ -8,8 +8,8 @@ converts a higher-order element into a first-order one.
 
 All P1 registry types expose nodal convex bounds, shape-function reference
 evaluation and Jacobian evaluation. Certified point/cell, cell/box and clipping
-operations currently support `Line2`, `Tri3` and `Tet4`. General mapped `Quad4`,
-`Hex8`, `Prism6` and `Pyramid5` report `Unsupported` for these predicates; no
+operations support `Line2`, `Tri3`, `Tet4` and planar strictly convex `Quad4`.
+Warped `Quad4`, `Hex8`, `Prism6` and `Pyramid5` report `Unsupported` for these predicates; no
 corner/center sampling is mistaken for a whole-cell geometry certificate.
 Tetrahedra require positive orientation. Surface triangles support either
 orientation in 3D, and degeneracy is tested exactly. Mesh aspect-ratio admission
@@ -54,7 +54,7 @@ Canonical pose encodings contain the exact rational coefficients, permitting
 distributed agreement without relying on a hash. Composition keeps a fixed
 number of coefficients, but their bit lengths remain part of arithmetic cost.
 
-`PreparedSimplex::Prepare` takes an owning exact snapshot of one P1 simplex
+`PreparedSimplex::Prepare` takes an owning exact snapshot of one supported P1 cell
 and optional rigid pose. It caches validation, material/world coordinates,
 material halfspaces, outward bounds, and the rigidly preserved measure for
 supported volume cells. Copies share immutable data. Later changes to the
@@ -77,9 +77,29 @@ outward enclosures for barycentric weights. For an embedded segment or
 triangle, being slightly off its represented line/plane is outside, not an
 implicit projection tolerance.
 
+Planar Quad4 admission checks exact coplanarity and strictly consistent convex
+corner turns, which also certify positive oriented Jacobian throughout its
+bilinear reference square. The geometric image is exactly the convex polygon:
+point/box and union operations do not replace it with a different wall. A
+warped face returns `Unsupported`; a folded/concave or degenerate planar input
+is rejected explicitly. Embedded planar quads work in any plane for point and
+clip queries; 2D union coverage still requires the XY plane.
+
+Quad4 donor coordinates retain the bilinear map. Exact oriented signs of its
+constant-u/v line segments independently bracket both inverse coordinates.
+Linear equations are solved exactly; otherwise each coordinate gets at most
+64 exact bisections. `referenceBounds` and the four shape-weight intervals
+enclose the true inverse even when it is irrational. `reference` is a convenient
+approximation, not an exact root; consumers requiring error bounds must use
+the enclosures. Containment is decided by exact polygon signs, never by the
+bisection tolerance. `inverseIterations` exposes the bounded extra work.
+All simplex point results now publish their reference-coordinate enclosures
+as well. Distance interpolation consumes weight intervals and the separately
+supplied field errors.
+
 `ClipCellBox` preserves closed contacts, including point/edge intersections
 with zero measure. `Covered` means every corner of the query box lies inside
-the accepted convex simplex. A rounded zero clipped measure does not mean
+the accepted convex cell. A rounded zero clipped measure does not mean
 there was no geometric contact. `SweptBounds(radius)` pads nodal bounds outward
 for a supplied bound on **every** material point's displacement throughout the
 interval. Endpoint poses alone do not establish that bound.
@@ -108,7 +128,7 @@ It never assumes disjointness from a caller flag or a mesh-type name.
 
 Positive overlap or excess summed measure uses the general path: subtract each
 convex simplex from the remaining query box using exact halfspaces. Prepared
-halfspaces are reused. It supports XY-plane Tri3 unions in 2D and Tet4
+halfspaces are reused. It supports XY-plane Tri3/convex Quad4 unions in 2D and Tet4
 unions in 3D. Duplicate or overlapping supplied support is allowed: no
 disjoint-interior assumption is smuggled into a summed-volume check. A
 positive-measure box is required.
