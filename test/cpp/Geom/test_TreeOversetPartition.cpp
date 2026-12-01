@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/TreeOverset/UnifiedPartition.hpp"
 #include "Geom/TreeOverset/NativeMigration.hpp"
+#include "Geom/TreeOverset/TreeOversetManager.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Interface/BoundaryCondition.hpp"
@@ -274,6 +275,129 @@ TEST_CASE("Native FG migration handles reversed subcommunicators and coherent re
     }
     if (domain != MPI_COMM_NULL)
         MPI_Comm_free(&domain);
+}
+
+TEST_CASE("Overset manager commits one complete epoch and rejects stale or failed prepared state")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 4, D::SfcOrdering::Hilbert);
+    auto fixture = Fixture(world);
+    O::TreeOversetManager<2> manager(context);
+    O::OversetSettings settings;
+    settings.margins = {{1. / 64}, 1. / 512, 1. / 256, 4096};
+    // Small indivisible fixture bundles need a looser load target than the
+    // large-demo preset. The policy's exact 10%/20% logic is tested separately.
+    settings.partition.loadTolerance = .5;
+    settings.partition.localityTolerance = 1;
+    O::BodyMotion motion;
+    motion.path.dimension = 2;
+    motion.path.center = {.5, .5, 0};
+    motion.referenceRadius = .6;
+    motion.path.translation = {1. / 512, 0, 0};
+    auto initial = manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1);
+    CHECK_FALSE(manager.Current());
+    CHECK_THROWS(initial.Commit()); // explicit consumer contract
+    auto token = std::make_shared<const int>(42);
+    initial.AttachConsumer(token, [] {});
+    const auto epoch = initial.Commit();
+    REQUIRE(manager.Current());
+    CHECK(manager.Current()->Publication() == epoch.Publication());
+    CHECK(epoch.Consumer() == token);
+    CheckFields({epoch.Foreground()[0].mesh, epoch.Foreground()[0].fields});
+    CheckFields(fixture);
+    CHECK(epoch.Placement().imbalance <= .5);
+    CHECK(epoch.Masks().Margins().displacement[0] == 1. / 64);
+    CHECK_THROWS(initial.Commit(false));
+    CHECK_THROWS(manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1));
+
+    CHECK_THROWS(manager.PrepareNext({motion}, 2, {}, {}, [&](const char *phase)
+                                     {
+        if (world.rank == 0 && std::string(phase) == "migrated")
+            DNDS_check_throw_info(false,"injected failure after private overset preparation"); }));
+    CHECK(manager.Current()->Publication() == epoch.Publication());
+    auto first = manager.PrepareNext({motion}, 2);
+    auto stale = manager.PrepareNext({motion}, 2);
+    const auto next = first.Commit(false);
+    CHECK(next.Id() == 1);
+    CHECK(next.Motion().BeginTimeId() == 1);
+    CHECK(next.Motion().EndTimeId() == 2);
+    CHECK(next.Masks().Overlay().Poses()[0].CanonicalEncoding() == epoch.Motion().Poses(1)[0].CanonicalEncoding());
+    CHECK_THROWS(stale.Commit(false));
+    stale.Discard();
+    epoch.Validate(); // retained old epoch remains usable
+    CHECK(epoch.Motion().EndTimeId() == 1);
+    CheckFields({next.Foreground()[0].mesh, next.Foreground()[0].fields});
+
+    auto changed = manager.PrepareNext({motion}, 3);
+    const auto &fg = next.Foreground()[0];
+    const auto cells = fg.mesh->Entities(G::EntityKind::Cell);
+    auto state = fg.fields.Get<double>(*fg.mesh, "state");
+    if (cells.NumOwned())
+    {
+        auto write = state->Write(cells);
+        write.View()(0, 0) += 1;
+    }
+    CHECK_THROWS(changed.Commit(false));
+    changed.Discard();
+    CHECK(manager.Current()->Publication() == next.Publication());
+    if (cells.NumOwned())
+    {
+        auto write = state->Write(cells);
+        write.View()(0, 0) -= 1;
+    }
+    auto badConsumer = manager.PrepareNext({motion}, 3);
+    bool allowed = true;
+    badConsumer.AttachConsumer(token, [&]
+                               { DNDS_check_throw_info(allowed || world.rank != 0, "consumer changed before commit"); });
+    allowed = false;
+    CHECK_THROWS(badConsumer.Commit());
+    badConsumer.Discard();
+    CHECK(manager.Current()->Publication() == next.Publication());
+
+    O::BackgroundSizeUpdate size;
+    size.backgroundCap = 1. / 32;
+    size.version = 2;
+    size.settings.maximumLevel = 7;
+    size.settings.minimumSide = 1. / 128;
+    size.settings.balanceRoundLimit = 7;
+    size.settings.redistributeRefinement = true;
+    auto adapted = manager.PrepareNext({motion}, 3, size);
+    const auto final = adapted.Commit(false);
+    CHECK(final.Counters().size.tree.refinementRounds > 0);
+    const auto oldCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(next.Background().Topology().OwnedCount()), world.comm);
+    const auto newCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(final.Background().Topology().OwnedCount()), world.comm);
+    CHECK(newCount > oldCount);
+    CheckFields({final.Foreground()[0].mesh, final.Foreground()[0].fields});
+}
+
+TEST_CASE("Overset manager checks domain membership before domain capture and pins its destination slot")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 5, 3, D::SfcOrdering::Morton);
+    auto fixture = Fixture(world);
+    O::OversetSettings settings;
+    settings.margins = {{0}, 0, 0, 4096};
+    settings.partition.loadEnabled = settings.partition.localityEnabled = false;
+    O::BodyMotion motion;
+    motion.path.dimension = 2;
+    motion.path.center = {.5, .5, 0};
+    motion.referenceRadius = .6;
+    O::TreeOversetManager<2> manager(context);
+    if (world.size > 1)
+    {
+        O::NativeForeground incomplete;
+        if (world.rank != 0)
+            incomplete = {fixture.mesh, fixture.fields};
+        CHECK_THROWS(manager.PrepareInitial(tree, {}, {incomplete}, {}, settings, {motion}, 0, 1));
+    }
+    auto pending = [&]
+    {
+        O::TreeOversetManager<2> temporary(context);
+        return temporary.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1);
+    }();
+    CHECK_THROWS(pending.Commit(false));
+    pending.Discard();
+    CHECK_FALSE(manager.Current());
 }
 
 int main(int argc, char **argv)

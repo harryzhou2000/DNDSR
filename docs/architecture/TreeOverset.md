@@ -3,8 +3,9 @@
 `Geom/TreeOverset` implements distributed reference-time assembly over a
 `DyadicTree::DistributedDyadicTree<2/3>`. Its current certified geometry adapter
 accepts XY `Tri3` in 2D and positively oriented `Tet4` in 3D. General mapped P1
-certificates, update transactions and facial PDE exchange plans remain separate
-work. `MotionInterval` admits continuous rigid paths over a fixed assembly.
+certificates and facial PDE exchange plans remain separate work.
+`TreeOversetManager` prepares and commits stationary CPU epochs;
+`MotionInterval` admits continuous rigid paths over a fixed assembly.
 P2 geometry is refused.
 
 ## Material input and native fields
@@ -179,9 +180,57 @@ coordinate/transfer error contract. It is not permission to enlarge the donor
 containment predicate.
 
 Preparing the replacement overlay still refreshes complete local support.
-Cache invalidation, solver GCL terms, native field publication and time-specific
-facial routes remain separate responsibilities; pose composition alone is not
-a complete incremental overset update transaction.
+Cached hole reuse, solver GCL terms and time-specific facial routes remain
+separate responsibilities.
+
+## Stationary epoch publication
+
+`TreeOversetManager<dim>` owns a stable publication slot. `PrepareInitial`
+captures native material fields, optionally adapts BG from supplied world-space
+size supports, assembles masks and admits the next complete rigid interval.
+`PrepareNext` starts at the committed interval's endpoint poses and keeps its
+predefined margins. It repeats the distributed moderator locally, repairs
+placement when the configured policy requests it, recaptures migrated native
+fields and reassembles ownership-dependent routes. BG leaf changes use the
+existing incremental refinement/coarsening/balance implementation; the current
+moderator/cover refresh is a full local pass, with no surface-only cost claim.
+
+After migration the manager measures actual load and FG locality and checks
+hard targets again. Every body communicator is validated against coupling
+membership before domain-only capture begins. Native fields follow the native
+mesh transition, including nodes/faces/ghost closure; represented solid records
+follow the same curve separately. Targets outside a fixed domain communicator
+still reject. Publication does not mutate the source mesh facade or field slots.
+
+`PreparedOversetUpdate::Candidate()` supplies the final geometry/distribution
+to a consumer. `Source()` retains the previous epoch. The optional
+`BackgroundRepartitionRoute()` maps the explicitly retained
+`BackgroundRepartitionSource()` to final BG rows; it does **not** include AMR
+prolongation, restriction or newly activated-cell initialization. Those numerical
+operations remain consumer preparation responsibilities.
+
+Consumers attach an owning state token and a local validation callback after
+completing their field transfers and plan construction. `Commit()` checks the
+unchanged destination epoch, source/candidate mesh publications, field value and
+layout versions, and consumer readiness collectively before one nonthrowing
+epoch-pointer assignment. Consumers obtain the complete bundle through that
+epoch; separately held external solver handles are not automatically published.
+Geometry-only clients explicitly call `Commit(false)`. A PDE application must
+not use that bypass as evidence of completed field/stencil preparation.
+
+Coherent preparation/validation failure or `Discard()` leaves the current epoch
+unchanged. Retained old epochs remain readable after a successful commit.
+Concurrent preparation commits from the same source reject as stale after one
+succeeds; an expired manager destination also rejects. Calls and source writers
+must be serialized, with previous asynchronous operations drained. Transport
+failure during divergent MPI is outside this rollback contract.
+
+Counters retain each of the at most two assembly/overlay passes and placement
+measurements, so a repartition-triggered reassembly is not hidden from workload
+accounting. Native mesh/field transition traffic is not yet included in the
+geometry-only payload counters. The manager tests include delayed field edits,
+consumer rejection, old-epoch retention, fixed-margin endpoint composition,
+BG refinement and missing communicator members at np1/2/4/8.
 
 ## Work and communication contract
 

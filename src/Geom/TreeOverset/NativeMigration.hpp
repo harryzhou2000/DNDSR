@@ -71,13 +71,37 @@ namespace DNDS::Geom::TreeOverset
                 result._entries.emplace(name, entry->Fork(mesh));
             return result;
         }
-        std::vector<CompanionEntry> Register()
+        std::vector<CompanionEntry> Register() const
         {
             std::vector<CompanionEntry> result;
             result.reserve(_entries.size());
             for (const auto &[name, entry] : _entries)
                 result.push_back(entry->Register(name));
             return result;
+        }
+
+        /// Local delayed-publication check. Values may advance between epochs,
+        /// but must not change while a detached update is being prepared.
+        std::function<void()> PublicationGuard(const UnstructuredMesh &mesh) const
+        {
+            for (const auto &[name, entry] : _entries)
+                entry->Validate(mesh);
+            auto entries = Register();
+            std::vector<CompanionAttachment> stamps;
+            for (const auto &entry : entries)
+                stamps.push_back(entry.attachment());
+            return [entries = std::move(entries), stamps = std::move(stamps)]
+            {
+                for (size_t row = 0; row < entries.size(); ++row)
+                {
+                    const auto now = entries[row].attachment();
+                    const auto &old = stamps[row];
+                    DNDS_check_throw_info(now.destination == old.destination && now.allocation == old.allocation &&
+                                              now.valuesVersion == old.valuesVersion && now.shapeVersion == old.shapeVersion &&
+                                              now.rows == old.rows && now.schema == old.schema,
+                                          "native field changed during overset preparation");
+                }
+            };
         }
     };
 
@@ -88,6 +112,11 @@ namespace DNDS::Geom::TreeOverset
         std::vector<int> domainToCoupling;
         uint64_t movedCells = 0;
     };
+
+    /// Agree the body communicator membership before entering domain-only
+    /// collectives. Returns the domain-to-coupling map on every coupling rank.
+    std::vector<int> NativeDomainRanks(const std::shared_ptr<Runtime::CommunicationContext> &coupling,
+                                       uint64_t bodyId, const std::shared_ptr<UnstructuredMesh> &source);
 
     /// Collective on coupling; nonmembers supply null mesh and empty fields /
     /// targets. Members prepare on their existing FG communicator in its true
