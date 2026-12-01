@@ -30,7 +30,8 @@ namespace DNDS::Geom::TreeOverset
     {
         Exterior,
         Finite,
-        Solid
+        Solid,
+        Unresolved
     };
     struct DistanceSample
     {
@@ -50,6 +51,9 @@ namespace DNDS::Geom::TreeOverset
     {
         uint64_t pointTests = 0, reservationTests = 0, guardTests = 0;
         uint64_t pointBoxRejects = 0, reservationBoxRejects = 0, posedBounds = 0, preparedSimplexes = 0;
+        uint64_t preparedVolumes = 0, boundaryVertices = 0, boundaryTriangles = 0;
+        uint64_t mappedExclusionBoxes = 0, unresolvedPointTests = 0, conservativeReservations = 0;
+        uint64_t patchCoverQueries = 0, patchResidualFaces = 0, patchTriangleTests = 0;
         uint64_t gapPairs = 0, gapErasedLeaves = 0, stackEntries = 0;
         uint64_t coverQueries = 0, coverProcessedCells = 0, uncertainCovers = 0, peakCoverPieces = 0;
         uint64_t coverBoxPairs = 0, coverOverlapTests = 0, partitionCovers = 0;
@@ -139,7 +143,8 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<State> result;
             std::vector<DyadicTree::LatticeBox<dim>> gapBoxes;
             std::vector<ElementsGeometry::QueryBox> supportBounds, guardBounds;
-            std::vector<ElementsGeometry::PreparedSimplex> supportGeometry;
+            std::vector<std::optional<ElementsGeometry::PreparedSimplex>> supportGeometry;
+            std::vector<std::optional<ElementsGeometry::PreparedP1Volume>> supportVolumes;
             context->LocalStage([&]
                                 {
                 result = std::make_shared<State>(overlay, margins);
@@ -150,14 +155,29 @@ namespace DNDS::Geom::TreeOverset
                 supportBounds.reserve(overlay.SupportGeometry().size());
                 guardBounds.reserve(overlay.SupportGeometry().size());
                 supportGeometry.reserve(overlay.SupportGeometry().size());
+                supportVolumes.reserve(overlay.SupportGeometry().size());
                 for (const auto &cell : overlay.SupportGeometry())
                 {
-                    supportGeometry.push_back(ElementsGeometry::PreparedSimplex::Prepare(overlay.Geometry(cell)));
-                    supportBounds.push_back(supportGeometry.back().Bounds());
+                    supportGeometry.emplace_back();supportVolumes.emplace_back();
+                    if (cell.Geometry().GetCapabilities().pointCell)
+                    {
+                        supportGeometry.back()=ElementsGeometry::PreparedSimplex::Prepare(overlay.Geometry(cell));
+                        supportBounds.push_back(supportGeometry.back()->Bounds());
+                        ++result->counters.preparedSimplexes;
+                    }
+                    else
+                    {
+                        supportVolumes.back()=ElementsGeometry::PreparedP1Volume::Prepare(overlay.Geometry(cell),overlay.GeometrySettings());
+                        DNDS_check_throw_info(supportVolumes.back()->ValidateGeometry()==ElementsGeometry::QueryStatus::Inside,
+                            "mapped overset boundary preparation did not certify the declared geometry budget");
+                        supportBounds.push_back(supportVolumes.back()->Bounds());
+                        ++result->counters.preparedVolumes;
+                        result->counters.boundaryVertices+=supportVolumes.back()->BoundaryVertexCount();
+                        result->counters.boundaryTriangles+=supportVolumes.back()->BoundaryTriangleCount();
+                    }
                     guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), margins.displacement[cell.body]));
                 }
                 result->counters.posedBounds = supportBounds.size();
-                result->counters.preparedSimplexes = supportGeometry.size();
                 gapBoxes.reserve(size_t(tree.OwnedCount()));
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 const auto membership = overlay.ReadLeafSupport();
@@ -178,13 +198,22 @@ namespace DNDS::Geom::TreeOverset
                         auto &body = stack[cell.body];
                         body.body = cell.body;
                         const auto &geometry = supportGeometry[size_t(support.geometryRow)];
+                        const auto &volume = supportVolumes[size_t(support.geometryRow)];
                         if (cell.role == MaterialRole::Solid && !body.reserved)
                         {
                             const auto reservedBox = world.Expand(box, margins.displacement[cell.body]);
                             if (RootGeometry<dim>::Intersects(supportBounds[size_t(support.geometryRow)], reservedBox))
                             {
                                 ++result->counters.reservationTests;
-                                body.reserved = geometry.ClipCellBox(reservedBox).HasContact();
+                                if (geometry) body.reserved=geometry->ClipCellBox(reservedBox).HasContact();
+                                else
+                                {
+                                    const auto excluded=volume->ExcludeBox(reservedBox);
+                                    result->counters.mappedExclusionBoxes+=excluded.visitedBoxes;
+                                    result->counters.pointTests+=excluded.pointTests;
+                                    body.reserved=excluded.status!=ElementsGeometry::QueryStatus::Outside;
+                                    result->counters.conservativeReservations+=excluded.status==ElementsGeometry::QueryStatus::Uncertain;
+                                }
                             }
                             else ++result->counters.reservationBoxRejects;
                         }
@@ -206,7 +235,14 @@ namespace DNDS::Geom::TreeOverset
                                 continue;
                             }
                             ++result->counters.pointTests;
-                            const auto located = geometry.PointCell(points[sample]);
+                            const auto located = geometry ? geometry->PointCell(points[sample]) :
+                                volume->PointCell(ElementsGeometry::GeometryPoint::FromCoordinates(points[sample]));
+                            result->counters.mappedExclusionBoxes+=located.exclusionBoxes;
+                            if (located.status==ElementsGeometry::QueryStatus::Uncertain)
+                            {
+                                ++result->counters.unresolvedPointTests;
+                                if (value.tag==DistanceTag::Exterior) value.tag=DistanceTag::Unresolved;
+                            }
                             if (!located.Contained())
                                 continue;
                             if (cell.role == MaterialRole::Solid)
@@ -214,7 +250,7 @@ namespace DNDS::Geom::TreeOverset
                                 value = {DistanceTag::Solid, {}, -1};
                                 continue;
                             }
-                            if (value.tag == DistanceTag::Exterior || cell.persistentId < value.donorId)
+                            if (value.tag != DistanceTag::Finite || cell.persistentId < value.donorId)
                                 value = {DistanceTag::Finite, ElementsGeometry::InterpolateScalar(located,
                                     cell.distance.data(), cell.nodalError.data(), located.count, cell.interpolationError), cell.persistentId};
                         }
@@ -346,7 +382,7 @@ namespace DNDS::Geom::TreeOverset
                     struct CoverPatch
                     {
                         ElementsGeometry::QueryBox box;
-                        std::vector<ElementsGeometry::PreparedSimplex> cells;
+                        std::vector<size_t> rows;
                     };
                     const auto box = world.CellBounds(tree.OwnedNode(leaf));
                     std::map<uint32_t, CoverPatch> cover;
@@ -368,14 +404,53 @@ namespace DNDS::Geom::TreeOverset
                                 ++result->counters.coverBoxRejects;
                                 continue;
                             }
-                            patch->second.cells.push_back(supportGeometry[size_t(support.geometryRow)]);
+                            patch->second.rows.push_back(size_t(support.geometryRow));
                         }
                     }
                     for (const auto &[body, patch] : cover)
                     {
                         ++result->counters.coverQueries;
-                        const auto certificate = ElementsGeometry::CertifySimplexUnionBox(patch.cells,
-                            patch.box, dim, margins.coverPieceLimit);
+                        ElementsGeometry::UnionCoverResult certificate;
+                        const bool mapped=std::any_of(patch.rows.begin(),patch.rows.end(),
+                            [&](size_t row) { return !supportGeometry[row]; });
+                        if (mapped && patch.rows.size()>margins.coverPieceLimit)
+                        {
+                            ++result->counters.patchCoverQueries;
+                            certificate.processedCells=patch.rows.size();
+                            // The complete incidence has been read, but no
+                            // capped partial patch may become a hole witness.
+                        }
+                        else if (mapped)
+                        {
+                            std::vector<ElementsGeometry::PreparedP1Volume> cells;
+                            cells.reserve(patch.rows.size());
+                            for (size_t row:patch.rows)
+                            {
+                                if (!supportVolumes[row])
+                                {
+                                    supportVolumes[row]=ElementsGeometry::PreparedP1Volume::Prepare(
+                                        overlay.Geometry(overlay.SupportGeometry()[row]),overlay.GeometrySettings());
+                                    ++result->counters.preparedVolumes;
+                                    result->counters.boundaryVertices+=supportVolumes[row]->BoundaryVertexCount();
+                                    result->counters.boundaryTriangles+=supportVolumes[row]->BoundaryTriangleCount();
+                                }
+                                cells.push_back(*supportVolumes[row]);
+                            }
+                            const auto patchCertificate=ElementsGeometry::PreparedP1Volume::CertifyUnionBox(cells,patch.box,margins.coverPieceLimit);
+                            certificate.status=patchCertificate.status;certificate.processedCells=patchCertificate.inputCells;
+                            ++result->counters.patchCoverQueries;
+                            result->counters.patchResidualFaces+=patchCertificate.residualFaces;
+                            result->counters.patchTriangleTests+=patchCertificate.testedTriangles;
+                            result->counters.pointTests+=patchCertificate.pointTests;
+                            result->counters.mappedExclusionBoxes+=patchCertificate.exclusionBoxes;
+                        }
+                        else
+                        {
+                            std::vector<ElementsGeometry::PreparedSimplex> cells;
+                            cells.reserve(patch.rows.size());
+                            for (size_t row:patch.rows) cells.push_back(*supportGeometry[row]);
+                            certificate=ElementsGeometry::CertifySimplexUnionBox(cells,patch.box,dim,margins.coverPieceLimit);
+                        }
                         result->counters.coverProcessedCells += certificate.processedCells;
                         result->counters.coverBoxPairs += certificate.boxPairTests;
                         result->counters.coverOverlapTests += certificate.overlapTests;

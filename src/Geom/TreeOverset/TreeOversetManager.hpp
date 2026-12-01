@@ -23,6 +23,7 @@ namespace DNDS::Geom::TreeOverset
         PartitionPolicy partition;
         PartitionWeights weights;
         int ghostLayers = 1;
+        ElementsGeometry::P1VolumePreparationSettings geometry;
     };
 
     /// Supplied world-space size support at a stationary update. The caller
@@ -361,7 +362,7 @@ namespace DNDS::Geom::TreeOverset
                         padding.push_back(settings.margins.CoverageRadius(body));
                     } });
                 ++counters.assemblies;
-                auto overlay = SpatialOverlay<dim>::Build(tree, root, material, padding, id + 1, poses);
+                auto overlay = SpatialOverlay<dim>::Build(tree, root, material, padding, id + 1, poses, settings.geometry);
                 check("overlay");
                 auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint);
                 counters.overlays.push_back(result.Overlay().Counters());

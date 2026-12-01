@@ -354,6 +354,54 @@ static G::tSmallCoords WarpedHex(double center, double halfWidth)
     return coordinates;
 }
 
+TEST_CASE("Bounded mapped exclusion separates loose AABB candidates without inventing containment")
+{
+    for (auto type : {E::Hex8, E::Prism6, E::Pyramid5})
+    {
+        auto nodes = E::GetStandardCoord(type);
+        for (int node = 0; node < nodes.cols(); ++node)
+        {
+            const double x = nodes(0, node), y = nodes(1, node), z = nodes(2, node);
+            if (type == E::Hex8)
+                nodes(0, node) += y * z / 8;
+            if (type == E::Prism6)
+                nodes(2, node) += x * z / 4;
+            if (type == E::Pyramid5 && z != 1)
+                nodes(2, node) += x * y / (8 * (1 - z));
+        }
+        const auto mapped = Q::MappedP1Geometry::Prepare(Q::P1GeometryView(type, nodes.data(), nodes.cols()));
+        REQUIRE(mapped.Certificate().status == Q::QueryStatus::Inside);
+        // Independent analytic exclusions: x>1+yz/8; x+y>1;
+        // pyramid x=y=3/4 implies z_ref<=1/4, so z_phys<=11/32.
+        const G::tPoint outside = type == E::Hex8 ? G::tPoint{1 + 1. / 16, .5, .5} : type == E::Prism6 ? G::tPoint{.75, .5, 0}
+                                                                                                       : G::tPoint{.75, .75, .75};
+        const auto query = Q::GeometryPoint::FromCoordinates(outside);
+        CHECK(query.InBox(mapped.Bounds()));
+        const auto exclusion = mapped.ExcludePoint(query);
+        CHECK(exclusion.status == Q::QueryStatus::Outside);
+        CHECK(exclusion.visitedBoxes <= 256);
+        CHECK(exclusion.deepestBox <= 60);
+        CHECK(exclusion.peakPendingBoxes <= 61);
+        CHECK(mapped.ExcludeBox(query.Bounds().Expanded(1. / 1024)).status == Q::QueryStatus::Outside);
+        CHECK(mapped.ExcludePoint(query, {0, 60}).status == Q::QueryStatus::Uncertain);
+        CHECK_THROWS(mapped.ExcludePoint(query, {256, 91}));
+        for (const auto &reference : std::array<G::tPoint, 3>{{{0, 0, 0}, {.25, .25, .25}, {0, 0, 1}}})
+        {
+            const auto point = mapped.ReferencePoint(reference);
+            CHECK(mapped.ExcludePoint(point).status == Q::QueryStatus::Uncertain);
+            CHECK(mapped.ExcludeBox(point.Bounds().Expanded(1. / 1024)).status == Q::QueryStatus::Uncertain);
+        }
+        Q::P1VolumePreparationSettings settings;
+        settings.faces.maximumDeviation = .0625;
+        const auto prepared = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(type, nodes.data(), nodes.cols()), settings);
+        REQUIRE(prepared.ValidateGeometry() == Q::QueryStatus::Inside);
+        const auto located = prepared.PointCell(query);
+        CHECK(located.status == Q::QueryStatus::Outside);
+        CHECK(located.exclusionBoxes > 0);
+        CHECK(prepared.ExcludeBox(query.Bounds().Expanded(1. / 1024)).status == Q::QueryStatus::Outside);
+    }
+}
+
 TEST_CASE("Original curved shared faces cancel for whole-patch box coverage")
 {
     auto left = WarpedHex(-.5, .5), right = WarpedHex(.5, .5);
@@ -366,7 +414,10 @@ TEST_CASE("Original curved shared faces cancel for whole-patch box coverage")
     REQUIRE(a.ValidateGeometry() == Q::QueryStatus::Inside);
     REQUIRE(b.ValidateGeometry() == Q::QueryStatus::Inside);
     CHECK(a.BoundaryTriangleCount() == 24);
+    CHECK(a.BoundaryVertexCount() == 30);
     CHECK(b.BoundaryTriangleCount() > a.BoundaryTriangleCount());
+    CHECK(b.BoundaryTriangleCount() == 528);
+    CHECK(b.BoundaryVertexCount() == 310);
     const Q::QueryBox box{{-.25, -.25, -.25}, {.25, .25, .25}};
     CHECK(Q::PreparedP1Volume::CertifyUnionBox({a}, box).status == Q::QueryStatus::Uncertain);
     CHECK(Q::PreparedP1Volume::CertifyUnionBox({b}, box).status == Q::QueryStatus::Uncertain);
@@ -445,6 +496,7 @@ TEST_CASE("Mapped patch boundary deviation remains a containment obligation")
     const auto capped = Q::PreparedP1Volume::Prepare(Q::P1GeometryView(E::Hex8, coordinates.data(), 8), settings);
     CHECK(capped.ValidateGeometry() == Q::QueryStatus::Uncertain);
     CHECK(capped.BoundaryTriangleCount() == 0);
+    CHECK(capped.BoundaryVertexCount() == 0);
     CHECK(Q::PreparedP1Volume::CertifyUnionBox({capped}, near).status == Q::QueryStatus::Uncertain);
 }
 

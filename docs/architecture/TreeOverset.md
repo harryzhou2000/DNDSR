@@ -2,8 +2,11 @@
 
 `Geom/TreeOverset` implements distributed reference-time assembly over a
 `DyadicTree::DistributedDyadicTree<2/3>`. Its current certified geometry adapter
-accepts XY `Tri3` in 2D and positively oriented `Tet4` in 3D. General mapped P1
-certificates and facial PDE exchange plans remain separate work.
+accepts XY `Tri3`/planar convex `Quad4` in 2D, positive `Tet4` and certified
+original `Hex8`/`Prism6`/`Pyramid5` in 3D. Mapped volumes require the explicit
+[whole-map and boundary budgets](P1VolumeCoverage.md); unresolved preparation
+rejects coherently. Geometric facial donors are supported; PDE integration is
+separate work.
 `TreeOversetManager` prepares and commits stationary CPU epochs;
 `MotionInterval` admits continuous rigid paths over a fixed assembly.
 P2 geometry is refused.
@@ -35,10 +38,14 @@ Material persistent IDs are unique within each body's role and native mesh.
 
 Distance values are never regenerated or extrapolated into a solid or outside
 the FG collar. The sparse BG stack stores corner and center samples per locally
-relevant body, tagged `Finite`, `Solid` or `Exterior`. Finite samples enclose
+relevant body, tagged `Finite`, `Solid`, `Exterior` or `Unresolved`. Finite samples enclose
 nodal interpolation, supplied nodal errors and separate cell interpolation
 error. Deterministic donor identity resolves shared-cell ties; the producer
 must ensure consistency of the represented field.
+An unresolved mapped inverse supplies no distance value. It cannot be relabeled
+as an exterior certificate; priority may fall back to another finite sample
+or body identity. Wall reservation and cover certificates remain independent
+of that heuristic.
 
 ## Assembly phases
 
@@ -69,6 +76,12 @@ incidences, never a copy of the global FG or BG mesh. Complete padded
 material enclosures must fit inside the root. This is a checked, deliberately
 stronger input condition for this adapter.
 
+The coupling context also keeps one contract/pose/domain entry per global body.
+For B bodies, replicated control storage is O(P+B), not O(P) independently of B.
+The usual bound assumes B is fixed or O(P); bounded local overlap alone does
+not establish that condition. A domain count proportional to global cells
+would need a separate distributed domain catalog.
+
 `RootGeometry` bridges world boxes and integer lattice boxes with outward
 exact-affine bounds. It computes the inverse of the represented axes rather
 than assuming a floating rotation has an exact inverse equal to its transpose.
@@ -79,8 +92,10 @@ For body `i`, let `mu_i` be a predefined displacement budget, `s` the BG
 overlap and `tau` the FG clearance. Overlay padding is at least an outward
 bound for `s+mu_i`.
 
-1. Reserve a BG cell for any solid meeting its `mu_i`-padded box. A unique
-   reservation wins; multiple reservations forbid every FG. Otherwise select
+1. Reserve a BG cell for any solid possibly meeting its `mu_i`-padded box. A unique
+   reservation wins; multiple reservations forbid every FG. Simplex/planar
+   contact is exact; a mapped candidate is retained unless certified outside.
+   A capped mapped exclusion therefore reserves conservatively. Otherwise select
    available swept FG support by deterministic priority: finite center upper
    distance bound, then finite corner bounds, then body identity. Infinities
    are not interpolated.
@@ -95,12 +110,29 @@ bound for `s+mu_i`.
    FG union represented solid. Duplicates cannot fake coverage. A resource
    cap returns uncertainty and keeps BG active.
 
-The union kernel first tries an exact clipped-measure certificate with checked
+For simplex/planar patches, the union kernel first tries an exact clipped-measure certificate with checked
 local disjointness; overlapping support uses convex subtraction. This avoids
 repeated subtraction fragments for ordinary mesh partitions without treating
 a duplicate or an overlap-plus-gap as covered. Both paths certify the same
 selected FG/solid union. Counters distinguish box pair comparisons, exact
 overlap tests, partition certificates and subtraction work.
+
+A patch containing mapped volumes instead uses exact original-face cancellation,
+certified residual-boundary exclusion and an interior witness. Matching curved
+faces can cancel despite different enclosure levels. Mapped preparation and
+point geometry are cached once per unique received cell (and requested time
+for donors). Pure simplex patches retain their existing fast path. Tet4 boundary
+preparation needed by a mixed mapped patch is cached on first use. No global
+geometry list or BVH is introduced.
+
+`OversetSettings::geometry` supplies the mapped Jacobian, boundary-error,
+triangle and bounded exclusion budgets. The overlay agrees these settings
+across coupling ranks and retains them for every phase. Error refines a query
+enclosure; it does not change the original wall, overlap or motion budgets.
+Counters expose prepared boundary vertices/triangles, exclusion boxes,
+conservative reservations and original-patch cover work. Mapped donor
+classification must resolve as inside, boundary or outside; an unresolved
+candidate rejects the required plan rather than becoming fluid or a donor.
 
 Steps 1--3 give foreign-solid exclusion and strict FG separation for every
 admitted displacement. Step 4 gives fluid coverage and overlap when forward

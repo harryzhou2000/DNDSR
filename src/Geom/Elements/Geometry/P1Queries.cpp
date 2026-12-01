@@ -1899,6 +1899,108 @@ namespace DNDS::Geom::ElementsGeometry
         }
         return uncertain;
     }
+    namespace
+    {
+        MappedExclusionResult ExcludeMappedBox(Elem::ElemType type, const std::vector<ExactPoint> &nodes,
+                                               const ExactMatrix &inverse, const ExactPoint &queryLower,
+                                               const ExactPoint &queryUpper, MappedExclusionSettings settings)
+        {
+            // Affine preconditioning preserves disjointness and reduces loose
+            // AABB candidates for rotated/sheared maps. Exact chart images are
+            // multi-affine, so every image lies in its corner convex hull.
+            std::vector<ExactPoint> transformed(nodes.size());
+            for (size_t node = 0; node < nodes.size(); ++node)
+                for (int axis = 0; axis < 3; ++axis)
+                    transformed[node][axis] = Dot(inverse[axis], nodes[node]);
+            ExactPoint lower{}, upper{};
+            for (unsigned corner = 0; corner < 8; ++corner)
+            {
+                ExactPoint point;
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    point[axis] = (corner & (1u << axis)) ? queryUpper[axis] : queryLower[axis];
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    const auto value = Dot(inverse[axis], point);
+                    lower[axis] = corner ? std::min(lower[axis], value) : value;
+                    upper[axis] = corner ? std::max(upper[axis], value) : value;
+                }
+            }
+            struct Box
+            {
+                ExactPoint lower, upper;
+                unsigned depth = 0;
+            };
+            Box root{{-1, -1, -1}, {1, 1, 1}, 0};
+            if (type == Elem::Prism6)
+                root.lower[0] = root.lower[1] = 0;
+            if (type == Elem::Pyramid5)
+                root.lower[2] = 0;
+            std::vector<Box> pending{root};
+            MappedExclusionResult result;
+            result.peakPendingBoxes = 1;
+            while (!pending.empty())
+            {
+                if (result.visitedBoxes == settings.maximumBoxes)
+                    return result;
+                auto box = std::move(pending.back());
+                pending.pop_back();
+                ++result.visitedBoxes;
+                result.deepestBox = std::max(result.deepestBox, box.depth);
+                if (type == Elem::Prism6 && box.lower[0] + box.lower[1] > 1)
+                    continue;
+                ExactPoint imageLower{}, imageUpper{};
+                for (unsigned corner = 0; corner < 8; ++corner)
+                {
+                    ExactPoint parameter;
+                    for (unsigned axis = 0; axis < 3; ++axis)
+                        parameter[axis] = (corner & (1u << axis)) ? box.upper[axis] : box.lower[axis];
+                    const auto image = MappedPoint(transformed, type, parameter, true);
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        imageLower[axis] = corner ? std::min(imageLower[axis], image[axis]) : image[axis];
+                        imageUpper[axis] = corner ? std::max(imageUpper[axis], image[axis]) : image[axis];
+                    }
+                }
+                bool disjoint = false;
+                for (int axis = 0; axis < 3; ++axis)
+                    disjoint |= upper[axis] < imageLower[axis] || imageUpper[axis] < lower[axis];
+                if (disjoint)
+                    continue;
+                if (box.depth == settings.maximumDepth)
+                    return result;
+                const auto axis = box.depth % 3;
+                const Rational middle = (box.lower[axis] + box.upper[axis]) / 2;
+                ++box.depth;
+                auto high = box;
+                high.lower[axis] = middle;
+                box.upper[axis] = middle;
+                pending.push_back(std::move(high));
+                pending.push_back(std::move(box));
+                result.peakPendingBoxes = std::max(result.peakPendingBoxes, pending.size());
+            }
+            result.status = QueryStatus::Outside;
+            return result;
+        }
+        void ValidateExclusionSettings(MappedExclusionSettings settings)
+        {
+            DNDS_check_throw_info(settings.maximumDepth <= 90, "mapped exclusion depth exceeds its supported cap");
+        }
+    }
+    MappedExclusionResult MappedP1Geometry::ExcludePoint(const GeometryPoint &point, MappedExclusionSettings settings) const
+    {
+        ValidateExclusionSettings(settings);
+        if (Certificate().status != QueryStatus::Inside)
+            return {Certificate().status};
+        return ExcludeMappedBox(Type(), _data->nodes, _data->inverse, point._data->coordinates, point._data->coordinates, settings);
+    }
+    MappedExclusionResult MappedP1Geometry::ExcludeBox(const QueryBox &box, MappedExclusionSettings settings) const
+    {
+        box.Validate();
+        ValidateExclusionSettings(settings);
+        if (Certificate().status != QueryStatus::Inside)
+            return {Certificate().status};
+        return ExcludeMappedBox(Type(), _data->nodes, _data->inverse, Exact(box.lower), Exact(box.upper), settings);
+    }
     QueryBox MappedP1Geometry::ParameterImageBounds(const QueryBox &parameters) const
     {
         parameters.Validate();
@@ -1969,31 +2071,39 @@ namespace DNDS::Geom::ElementsGeometry
             int orientation = 0;
             QueryBox bounds;
             real deviation = 0;
-            std::vector<Polygon> triangles;
+            std::vector<ExactPoint> vertices;
+            std::vector<std::array<size_t, 3>> triangles;
         };
         Elem::ElemType type;
         QueryStatus status = QueryStatus::Unsupported;
         QueryBox bounds;
         RigidPose pose;
+        MappedExclusionSettings exclusion;
         std::optional<PreparedSimplex> simplex;
         std::optional<MappedP1Geometry> mapped;
         std::vector<Face> faces;
-        size_t triangleCount = 0;
+        size_t triangleCount = 0, vertexCount = 0;
     };
-    PreparedP1Volume PreparedP1Volume::Prepare(const PosedGeometryView &cell, P1VolumePreparationSettings settings)
+    void P1VolumePreparationSettings::Validate() const
     {
-        DNDS_check_throw_info(std::isfinite(settings.maximumRelativeJacobianDeviation) &&
-                                  settings.maximumRelativeJacobianDeviation >= 0 && settings.maximumRelativeJacobianDeviation < 1 &&
-                                  settings.maximumBoundaryTriangles > 0,
+        DNDS_check_throw_info(std::isfinite(maximumRelativeJacobianDeviation) &&
+                                  maximumRelativeJacobianDeviation >= 0 && maximumRelativeJacobianDeviation < 1 &&
+                                  maximumBoundaryTriangles > 0,
                               "invalid P1 volume preparation limits");
         // Validate face settings even for Tet4, which does not need them.
-        (void)NonnegativeSumUpper(settings.faces.maximumDeviation, 0);
-        DNDS_check_throw_info(settings.faces.maximumLevel <= 30 && settings.faces.maximumTriangles >= 4,
+        (void)NonnegativeSumUpper(faces.maximumDeviation, 0);
+        DNDS_check_throw_info(faces.maximumLevel <= 30 && faces.maximumTriangles >= 4,
                               "invalid P1 volume face approximation limits");
+        ValidateExclusionSettings(exclusion);
+    }
+    PreparedP1Volume PreparedP1Volume::Prepare(const PosedGeometryView &cell, P1VolumePreparationSettings settings)
+    {
+        settings.Validate();
         auto data = std::make_shared<Data>();
         data->type = cell.Reference().Type();
         data->bounds = cell.Bounds();
         data->pose = cell.Pose();
+        data->exclusion = settings.exclusion;
         if (data->type == Elem::Tet4)
         {
             data->simplex = PreparedSimplex::Prepare(cell);
@@ -2046,7 +2156,9 @@ namespace DNDS::Geom::ElementsGeometry
             prepared.orientation = key.second;
             if (faceType == Elem::Tri3)
             {
-                prepared.triangles.push_back({worldNodes[0]._data->coordinates, worldNodes[1]._data->coordinates, worldNodes[2]._data->coordinates});
+                for (const auto &point : worldNodes)
+                    prepared.vertices.push_back(point._data->coordinates);
+                prepared.triangles.push_back({0, 1, 2});
             }
             else if (face.ValidateGeometry() == QueryStatus::Inside)
             {
@@ -2055,9 +2167,11 @@ namespace DNDS::Geom::ElementsGeometry
                 // physical center fan is an exact set enclosure with zero
                 // error; a parameter-map deviation would over-refine it.
                 const auto center = cell.Pose().Apply(face.FacePoint({0, 0, 0}));
+                for (const auto &point : worldNodes)
+                    prepared.vertices.push_back(point._data->coordinates);
+                prepared.vertices.push_back(center._data->coordinates);
                 for (size_t edge = 0; edge < 4; ++edge)
-                    prepared.triangles.push_back({worldNodes[edge]._data->coordinates,
-                                                  worldNodes[(edge + 1) % 4]._data->coordinates, center._data->coordinates});
+                    prepared.triangles.push_back({edge, (edge + 1) % 4, 4});
             }
             else
             {
@@ -2066,6 +2180,7 @@ namespace DNDS::Geom::ElementsGeometry
                     data->status = QueryStatus::Uncertain;
                     data->faces.clear();
                     data->triangleCount = 0;
+                    data->vertexCount = 0;
                     return PreparedP1Volume(std::move(data));
                 }
                 auto faceSettings = settings.faces;
@@ -2076,23 +2191,27 @@ namespace DNDS::Geom::ElementsGeometry
                     data->status = approximation.Certificate().status;
                     data->faces.clear();
                     data->triangleCount = 0;
+                    data->vertexCount = 0;
                     return PreparedP1Volume(std::move(data));
                 }
                 prepared.deviation = approximation.Certificate().parameterDeviation.upper;
+                prepared.vertices.reserve(approximation.Vertices().size());
+                for (const auto &point : approximation.Vertices())
+                    prepared.vertices.push_back(point._data->coordinates);
                 prepared.triangles.reserve(approximation.Triangles().size());
                 for (const auto &triangle : approximation.Triangles())
-                    prepared.triangles.push_back({approximation.Vertices()[triangle[0]]._data->coordinates,
-                                                  approximation.Vertices()[triangle[1]]._data->coordinates,
-                                                  approximation.Vertices()[triangle[2]]._data->coordinates});
+                    prepared.triangles.push_back({size_t(triangle[0]), size_t(triangle[1]), size_t(triangle[2])});
             }
             if (prepared.triangles.size() > settings.maximumBoundaryTriangles - data->triangleCount)
             {
                 data->status = QueryStatus::Uncertain;
                 data->faces.clear();
                 data->triangleCount = 0;
+                data->vertexCount = 0;
                 return PreparedP1Volume(std::move(data));
             }
             data->triangleCount += prepared.triangles.size();
+            data->vertexCount += prepared.vertices.size();
             data->faces.push_back(std::move(prepared));
         }
         return PreparedP1Volume(std::move(data));
@@ -2101,6 +2220,7 @@ namespace DNDS::Geom::ElementsGeometry
     Elem::ElemType PreparedP1Volume::Type() const { return _data->type; }
     QueryBox PreparedP1Volume::Bounds() const { return _data->bounds; }
     size_t PreparedP1Volume::BoundaryTriangleCount() const { return _data->triangleCount; }
+    size_t PreparedP1Volume::BoundaryVertexCount() const { return _data->vertexCount; }
     PointCellResult PreparedP1Volume::PointCell(const GeometryPoint &point) const
     {
         PointCellResult result;
@@ -2109,7 +2229,51 @@ namespace DNDS::Geom::ElementsGeometry
             return result;
         if (_data->simplex)
             return _data->simplex->PointCell(point);
-        return _data->mapped->PointCell(_data->pose.Inverse(point));
+        const auto reference = _data->pose.Inverse(point);
+        return _data->mapped->PointCell(reference, _data->exclusion);
+    }
+    MappedExclusionResult PreparedP1Volume::ExcludeBox(const QueryBox &box) const
+    {
+        box.Validate();
+        if (ValidateGeometry() != QueryStatus::Inside)
+            return {ValidateGeometry()};
+        if (_data->simplex)
+            return {_data->simplex->ClipCellBox(box).status};
+        if (ClosedBoxesDisjoint(Bounds(), box))
+            return {QueryStatus::Outside};
+        ExactPoint center;
+        for (int axis = 0; axis < 3; ++axis)
+            center[axis] = (Rational(box.lower[axis]) + Rational(box.upper[axis])) / 2;
+        const GeometryPoint witness(std::make_shared<const GeometryPoint::Data>(std::move(center)));
+        if (_data->mapped->PointCell(_data->pose.Inverse(witness)).Contained())
+        {
+            MappedExclusionResult result{QueryStatus::Intersects};
+            result.pointTests = 1;
+            return result;
+        }
+        ExactPoint lower{}, upper{};
+        for (unsigned corner = 0; corner < 8; ++corner)
+        {
+            tPoint point;
+            for (unsigned axis = 0; axis < 3; ++axis)
+                point[axis] = (corner & (1u << axis)) ? box.upper[axis] : box.lower[axis];
+            const auto reference = _data->pose.Inverse(GeometryPoint::FromCoordinates(point));
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const auto &value = reference._data->coordinates[axis];
+                lower[axis] = corner ? std::min(lower[axis], value) : value;
+                upper[axis] = corner ? std::max(upper[axis], value) : value;
+            }
+        }
+        QueryBox enclosure;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            enclosure.lower[axis] = Enclose(lower[axis]).lower;
+            enclosure.upper[axis] = Enclose(upper[axis]).upper;
+        }
+        auto result = _data->mapped->ExcludeBox(enclosure, _data->exclusion);
+        result.pointTests = 1;
+        return result;
     }
     P1VolumeCoverResult PreparedP1Volume::CertifyUnionBox(const std::vector<PreparedP1Volume> &cells,
                                                           const QueryBox &box, size_t maximumCells, unsigned maximumProbes)
@@ -2178,7 +2342,7 @@ namespace DNDS::Geom::ElementsGeometry
             for (const auto &triangle : face.triangles)
             {
                 ++result.testedTriangles;
-                auto clipped = triangle;
+                Polygon clipped{face.vertices[triangle[0]], face.vertices[triangle[1]], face.vertices[triangle[2]]};
                 for (const auto &plane : planes)
                 {
                     clipped = ClipPolygon(clipped, plane);
@@ -2207,7 +2371,9 @@ namespace DNDS::Geom::ElementsGeometry
                 if (!point.InBox(cells[cell].Bounds()))
                     continue;
                 ++result.pointTests;
-                if (cells[cell].PointCell(point).Contained())
+                const auto located = cells[cell].PointCell(point);
+                result.exclusionBoxes += located.exclusionBoxes;
+                if (located.Contained())
                 {
                     result.status = QueryStatus::Covered;
                     result.witnessCell = index(cell);

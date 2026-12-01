@@ -10,6 +10,8 @@ namespace DNDS::Geom::ElementsGeometry
         real maximumRelativeJacobianDeviation = .95;
         QuadFaceApproximationSettings faces;
         size_t maximumBoundaryTriangles = 4096;
+        MappedExclusionSettings exclusion;
+        void Validate() const;
     };
 
     struct P1VolumeCoverResult
@@ -17,6 +19,7 @@ namespace DNDS::Geom::ElementsGeometry
         QueryStatus status = QueryStatus::Uncertain;
         size_t inputCells = 0, inputFaces = 0, cancelledFacePairs = 0;
         size_t residualFaces = 0, testedTriangles = 0, pointTests = 0;
+        size_t exclusionBoxes = 0;
         index witnessCell = -1;
         unsigned witnessProbe = 0;
         real maximumBoundaryDeviation = 0;
@@ -43,7 +46,11 @@ namespace DNDS::Geom::ElementsGeometry
         Elem::ElemType Type() const;
         QueryBox Bounds() const;
         PointCellResult PointCell(const GeometryPoint &point) const;
+        /// Outside is a certified exclusion. Other valid-geometry results may
+        /// be uncertain and must remain candidates in a reservation search.
+        MappedExclusionResult ExcludeBox(const QueryBox &box) const;
         size_t BoundaryTriangleCount() const;
+        size_t BoundaryVertexCount() const;
         std::shared_ptr<const void> Publication() const { return _data; }
 
         /// Certify a full-dimensional closed box inside the original union.

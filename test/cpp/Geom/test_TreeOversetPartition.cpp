@@ -21,6 +21,35 @@ struct NativeFixture
     O::NativeFieldBundle fields;
 };
 
+static NativeFixture WithFields(DNDS::ssp<G::UnstructuredMesh> mesh)
+{
+    NativeFixture result;
+    result.mesh = std::move(mesh);
+    const auto ns = result.mesh->Entities(G::EntityKind::Node), cs = result.mesh->Entities(G::EntityKind::Cell);
+    R::Array<double> nodal(R::RowLayout::Dense(size_t(ns.NumOwned()), 2, 5));
+    R::Array<double> error(R::RowLayout::Dense(size_t(cs.NumOwned()), 1));
+    R::Array<double> values(R::RowLayout::Dense(size_t(cs.NumOwned()), 3, 7));
+    {
+        auto n = nodal.Write(), e = error.Write(), v = values.Write();
+        for (DNDS::index row = 0; row < ns.NumOwned(); ++row)
+        {
+            n.View()(size_t(row), 0) = double(result.mesh->OriginalEntityId(G::EntityKind::Node, row)) / 128;
+            n.View()(size_t(row), 1) = .125;
+        }
+        for (DNDS::index row = 0; row < cs.NumOwned(); ++row)
+        {
+            const auto id = result.mesh->OriginalEntityId(G::EntityKind::Cell, row);
+            e.View()(size_t(row), 0) = .25;
+            for (size_t j = 0; j < 3; ++j)
+                v.View()(size_t(row), j) = double(id * id + 7 * DNDS::index(j)) / 16;
+        }
+    }
+    result.fields.Add(*result.mesh, "distance", G::EntityKind::Node, std::make_shared<G::EntityField<double>>(ns, nodal));
+    result.fields.Add(*result.mesh, "error", G::EntityKind::Cell, std::make_shared<G::EntityField<double>>(cs, error));
+    result.fields.Add(*result.mesh, "state", G::EntityKind::Cell, std::make_shared<G::EntityField<double>>(cs, values));
+    return result;
+}
+
 static NativeFixture Fixture(const DNDS::MPIInfo &mpi)
 {
     // Nodes and exterior faces are independently block distributed. Initial
@@ -65,31 +94,46 @@ static NativeFixture Fixture(const DNDS::MPIInfo &mpi)
                                                                        { out[0] = 100 + space.LocalToGlobal(DNDS::index(row)); }, 1));
     auto state = G::ConstructNativeMesh(std::move(input));
     state = G::PrepareNativeMeshTopology(*state, mpi, true, false);
-    NativeFixture result;
-    result.mesh = G::UnstructuredMesh::FromNative(mpi, std::move(state));
-    const auto ns = result.mesh->Entities(G::EntityKind::Node), cs = result.mesh->Entities(G::EntityKind::Cell);
-    R::Array<double> nodal(R::RowLayout::Dense(size_t(ns.NumOwned()), 2, 5));
-    R::Array<double> error(R::RowLayout::Dense(size_t(cs.NumOwned()), 1));
-    R::Array<double> values(R::RowLayout::Dense(size_t(cs.NumOwned()), 3, 7));
-    {
-        auto n = nodal.Write(), e = error.Write(), v = values.Write();
-        for (DNDS::index row = 0; row < ns.NumOwned(); ++row)
-        {
-            n.View()(size_t(row), 0) = double(result.mesh->OriginalEntityId(G::EntityKind::Node, row)) / 128;
-            n.View()(size_t(row), 1) = .125;
-        }
-        for (DNDS::index row = 0; row < cs.NumOwned(); ++row)
-        {
-            const auto id = result.mesh->OriginalEntityId(G::EntityKind::Cell, row);
-            e.View()(size_t(row), 0) = .25;
-            for (size_t j = 0; j < 3; ++j)
-                v.View()(size_t(row), j) = double(id * id + 7 * DNDS::index(j)) / 16;
-        }
-    }
-    result.fields.Add(*result.mesh, "distance", G::EntityKind::Node, std::make_shared<G::EntityField<double>>(ns, nodal));
-    result.fields.Add(*result.mesh, "error", G::EntityKind::Cell, std::make_shared<G::EntityField<double>>(cs, error));
-    result.fields.Add(*result.mesh, "state", G::EntityKind::Cell, std::make_shared<G::EntityField<double>>(cs, values));
-    return result;
+    return WithFields(G::UnstructuredMesh::FromNative(mpi, std::move(state)));
+}
+
+static NativeFixture MappedFixture(const DNDS::MPIInfo &mpi)
+{
+    const auto nr = DNDS::EvenSplitRange(mpi.rank, mpi.size, 8), br = DNDS::EvenSplitRange(mpi.rank, mpi.size, 6);
+    const auto nodes = G::EntitySpace::CreateOwned(G::EntityKind::Node, mpi, nr.second - nr.first);
+    const auto cells = nodes.CreateSibling(G::EntityKind::Cell, mpi.rank == 0 ? 1 : 0);
+    const auto boundaries = nodes.CreateSibling(G::EntityKind::Bnd, br.second - br.first);
+    auto cones = R::BuildArrayRows<DNDS::index>(size_t(cells.NumOwned()), [](size_t)
+                                                { return size_t(8); }, [](size_t, auto row)
+                                                {for (size_t i=0;i<8;++i) row[i]=DNDS::index(i); }, 8);
+    auto bcones = R::BuildArrayRows<DNDS::index>(size_t(boundaries.NumOwned()), [](size_t)
+                                                 { return size_t(4); }, [&](size_t row, auto out)
+                                                 {
+            G::Elem::Element cell{G::Elem::Hex8};
+            const std::array<DNDS::index,8> ids{0,1,2,3,4,5,6,7};
+            std::array<DNDS::index,4> face{};cell.ExtractFaceNodes(int(br.first+DNDS::index(row)),ids,face);
+            std::copy(face.begin(),face.end(),out.begin()); }, 4);
+    const auto reference = G::Elem::GetStandardCoord(G::Elem::Hex8);
+    auto coordinates = R::BuildArrayRows<double>(size_t(nodes.NumOwned()), [](size_t)
+                                                 { return size_t(3); }, [&](size_t row, auto out)
+                                                 {
+            const auto node=nr.first+DNDS::index(row);
+            for (int axis=0;axis<3;++axis) out[size_t(axis)]=.5+.25*reference(axis,node);
+            out[0]+=(out[1]-.5)*(out[2]-.5)/8; }, 3);
+    auto cellInfo = R::BuildArrayRows<G::ElemInfo>(size_t(cells.NumOwned()), [](size_t)
+                                                   { return size_t(1); }, [](size_t, auto out)
+                                                   { out[0] = G::ElemInfo{G::Elem::Hex8, G::INTERNAL_ZONE}; }, 1);
+    auto bndInfo = R::BuildArrayRows<G::ElemInfo>(size_t(boundaries.NumOwned()), [](size_t)
+                                                  { return size_t(1); }, [](size_t, auto out)
+                                                  { out[0] = G::ElemInfo{G::Elem::Quad4, G::BC_ID_DEFAULT_FAR}; }, 1);
+    G::NativeMeshInput input{mpi, 3, cells, nodes, boundaries, cones, bcones, coordinates, cellInfo, bndInfo, {}};
+    for (const auto &space : {nodes, cells, boundaries})
+        input.ids.emplace(space.Kind(), R::BuildArrayRows<DNDS::index>(size_t(space.NumOwned()), [](size_t)
+                                                                       { return size_t(1); }, [&](size_t row, auto out)
+                                                                       { out[0] = 100 + space.LocalToGlobal(DNDS::index(row)); }, 1));
+    auto state = G::ConstructNativeMesh(std::move(input));
+    state = G::PrepareNativeMeshTopology(*state, mpi, true, false);
+    return WithFields(G::UnstructuredMesh::FromNative(mpi, std::move(state)));
 }
 
 static O::ForegroundSnapshot Capture(const NativeFixture &fixture)
@@ -421,6 +465,65 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     CHECK_FALSE(final.BackgroundCells().Cells().SameOrder(next.BackgroundCells().Cells()));
     CHECK_NOTHROW(next.BackgroundCells().ValidateFor(next.Background()));
     CheckFields({final.Foreground()[0].mesh, final.Foreground()[0].fields});
+}
+
+TEST_CASE("Native mapped Hex8 epochs supply exact facial FG BG donors at multiple times")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 20, 3, D::SfcOrdering::Hilbert);
+    const auto fixture = MappedFixture(world);
+    O::TreeOversetManager<3> manager(context);
+    O::OversetSettings settings;
+    settings.margins = {{1. / 128}, 1. / 256, 1. / 64, 4096};
+    settings.geometry.faces.maximumDeviation = 1. / 1024;
+    // One indivisible cell deliberately tests dislocated service and empty
+    // owners. Load/locality controls are exercised by the multi-cell fixtures.
+    settings.partition.loadEnabled = settings.partition.localityEnabled = false;
+    O::BodyMotion motion;
+    motion.path.center = {.5, .5, .5};
+    motion.referenceRadius = .5;
+    motion.path.translation = {1. / 256, 0, 0};
+    auto sum = [](uint64_t value)
+    { return DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(value, world.comm); };
+    for (uint64_t step = 0; step < 2; ++step)
+    {
+        auto update = step == 0 ? manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1) : manager.PrepareNext({motion}, step + 1);
+        const auto candidate = update.Candidate();
+        CheckFields({candidate.Foreground()[0].mesh, candidate.Foreground()[0].fields});
+        CHECK(sum(candidate.Masks().Counters().activeForeground) == 1);
+        CHECK(sum(candidate.Masks().Counters().activeBackground) == 504);
+        const auto active = O::ActiveAssembly<3>::Build(candidate, {{G::BC_ID_DEFAULT_FAR}});
+        const auto layout = O::FaceSamplingLayout<3>::Build(active, 200 + step);
+        CHECK(sum(layout.Samples().size()) == 30); // Six FG faces plus 24 BG hole faces.
+        for (const double lambda : {0., .5, 1.})
+        {
+            const auto plan = O::OversetFaceGeometryPlan<3>::Prepare(layout, lambda, 1000 + step * 3 + uint64_t(lambda * 2));
+            const auto &donors = plan.Donors();
+            CHECK(donors.Counters().fluidQueries == layout.Samples().size());
+            CHECK(donors.Counters().solidQueries == 0);
+            CHECK(donors.Counters().preparedPointGeometries <= candidate.Masks().Overlay().SupportGeometry().size());
+            for (size_t row = 0; row < layout.Samples().size(); ++row)
+            {
+                const auto &located = donors.Locations()[row];
+                CHECK_FALSE(located.solid);
+                CHECK(located.donorDomain == 1 - layout.Samples()[row].domain);
+                if (located.donorDomain == 0)
+                {
+                    const auto &p = located.match.donorPoint;
+                    const double originalX = p[0] - (p[1] - .5) * (p[2] - .5) / 8;
+                    CHECK(originalX > .25);
+                    CHECK(originalX < .75);
+                    CHECK(p[1] > .25);
+                    CHECK(p[1] < .75);
+                    CHECK(p[2] > .25);
+                    CHECK(p[2] < .75);
+                }
+            }
+            CHECK(sum(donors.Counters().sentBytes) == sum(donors.Counters().receivedBytes));
+        }
+        update.Commit(false); // This fixture prepares geometry, never a PDE state.
+    }
+    CheckFields(fixture);
 }
 
 TEST_CASE("Overset manager checks domain membership before domain capture and pins its destination slot")

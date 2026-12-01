@@ -2,6 +2,7 @@
 
 #include "MaterialGeometry.hpp"
 #include "RootGeometry.hpp"
+#include "Geom/Elements/Geometry/P1VolumeCoverage.hpp"
 #include <cstring>
 #include <set>
 #include <map>
@@ -54,6 +55,7 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<const std::vector<MaterialCell>> owned;
             std::vector<real> padding;
             std::vector<ElementsGeometry::RigidPose> poses;
+            ElementsGeometry::P1VolumePreparationSettings geometrySettings;
             std::vector<MaterialCell> supportGeometry;
             std::vector<OverlayIncidence> support;
             Runtime::Array<index> leafSupport;
@@ -69,17 +71,23 @@ namespace DNDS::Geom::TreeOverset
         static SpatialOverlay Build(const DyadicTree::DistributedDyadicTree<dim> &tree,
                                     const Cartesian::CartesianRoot<dim> &root,
                                     std::vector<MaterialCell> owned, std::vector<real> padding,
-                                    uint64_t revision, std::vector<ElementsGeometry::RigidPose> poses = {})
+                                    uint64_t revision, std::vector<ElementsGeometry::RigidPose> poses = {},
+                                    ElementsGeometry::P1VolumePreparationSettings geometrySettings = {})
         {
             const auto context = tree.Context();
             const MPIInfo mpi(context->Communicator());
             Setup::AgreeControl(context, std::array<uint64_t, 4>{uint64_t(dim), tree.Generation(), revision, padding.size()});
+            Setup::AgreeControl(context, std::array<uint64_t, 7>{RealBits(geometrySettings.maximumRelativeJacobianDeviation),
+                                                                 RealBits(geometrySettings.faces.maximumDeviation), geometrySettings.faces.maximumLevel,
+                                                                 geometrySettings.faces.maximumTriangles, geometrySettings.maximumBoundaryTriangles,
+                                                                 geometrySettings.exclusion.maximumBoxes, geometrySettings.exclusion.maximumDepth});
             std::shared_ptr<State> result;
             std::vector<DyadicTree::LatticeBox<dim>> boxes;
             Runtime::Array<real> geometry;
             context->LocalStage([&]
                                 {
                 result = std::make_shared<State>(tree, root, revision);
+                geometrySettings.Validate();result->geometrySettings=geometrySettings;
                 result->owned = std::make_shared<const std::vector<MaterialCell>>(std::move(owned));
                 result->padding = padding;
                 if (poses.empty())
@@ -99,7 +107,12 @@ namespace DNDS::Geom::TreeOverset
                     cell.Validate(dim);
                     DNDS_check_throw_info(cell.body < padding.size(), "material body has no agreed support contract");
                     DNDS_check_throw_info(unique.emplace(cell.body, cell.role, cell.persistentId).second, "duplicate owned material identity");
-                    DNDS_check_throw_info(cell.Geometry().ValidateGeometry() == ElementsGeometry::QueryStatus::Inside,
+                    auto status=cell.Geometry().ValidateGeometry();
+                    if constexpr(dim==3)
+                        if (!cell.Geometry().GetCapabilities().pointCell)
+                            status=ElementsGeometry::MappedP1Geometry::Prepare(cell.Geometry(),
+                                geometrySettings.maximumRelativeJacobianDeviation).Certificate().status;
+                    DNDS_check_throw_info(status == ElementsGeometry::QueryStatus::Inside,
                                           "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
                     const ElementsGeometry::PosedGeometryView posed(cell.Geometry(), result->poses[cell.body]);
                     boxes.push_back(*world.LatticeEnclosure(world.Expand(posed.Bounds(), padding[cell.body]), true));
@@ -239,6 +252,7 @@ namespace DNDS::Geom::TreeOverset
         const auto &Owned() const { return *_state->owned; }
         const auto &Support() const { return _state->support; }
         const auto &SupportGeometry() const { return _state->supportGeometry; }
+        const auto &GeometrySettings() const { return _state->geometrySettings; }
         const auto &Padding() const { return _state->padding; }
         const auto &Poses() const { return _state->poses; }
         ElementsGeometry::PosedGeometryView Geometry(const MaterialCell &cell) const

@@ -316,6 +316,100 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     CHECK(Sum(bgOnly.Counters().activeForeground) == 0);
 }
 
+TEST_CASE("Original warped Hex8 collar assembles across curved faces on distributed owners")
+{
+    std::vector<O::MaterialCell> oracle;
+    for (int z = 2; z < 6; ++z)
+        for (int y = 2; y < 6; ++y)
+            for (int x = 2; x < 6; ++x)
+            {
+                O::MaterialCell cell;
+                cell.persistentId = DNDS::index(oracle.size());
+                cell.type = G::Elem::Hex8;
+                cell.role = (x >= 3 && x < 5 && y >= 3 && y < 5 && z >= 3 && z < 5) ? O::MaterialRole::Solid : O::MaterialRole::Foreground;
+                Eigen::Map<G::tSmallCoords> nodes(cell.coordinates.data(), 3, 8);
+                const auto standard = G::Elem::GetStandardCoord(cell.type);
+                for (int node = 0; node < 8; ++node)
+                {
+                    nodes.col(node) = G::tPoint{(x + (standard(0, node) + 1) / 2) / 8, (y + (standard(1, node) + 1) / 2) / 8, (z + (standard(2, node) + 1) / 2) / 8};
+                    nodes(0, node) += (nodes(1, node) - .5) * (nodes(2, node) - .5) / 8;
+                    cell.distance[node] = nodes(0, node);
+                    cell.nodalError[node] = 1. / 1024;
+                }
+                cell.interpolationError = 1. / 512;
+                oracle.push_back(cell);
+            }
+    for (auto ordering : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (bool scattered : {false, true})
+        {
+            auto context = R::CommunicationContext::Duplicate(mpi.comm);
+            const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 20, 3, ordering);
+            const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+            G::ElementsGeometry::P1VolumePreparationSettings geometry;
+            geometry.faces.maximumDeviation = 1. / 1024;
+            const auto owned = Owned(oracle, scattered);
+            const auto overlay = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.CoverageRadius(0)}, 1, {}, geometry);
+            const auto assembly = O::Assembly<3>::Prepare(overlay, margins);
+            CHECK(Sum(assembly.Counters().activeForeground) == 56);
+            CHECK(Sum(assembly.Counters().activeBackground) == 504);
+            CHECK(Sum(assembly.Counters().preparedVolumes) > 0);
+            CHECK(Sum(assembly.Counters().patchCoverQueries) > 0);
+            if (ordering == D::SfcOrdering::Morton && !scattered)
+            {
+                auto limited = margins;
+                limited.coverPieceLimit = 1;
+                const auto noCover = O::Assembly<3>::Prepare(overlay, limited);
+                CHECK(Sum(noCover.Counters().activeForeground) == 56);
+                CHECK(Sum(noCover.Counters().activeBackground) == 512);
+            }
+            const auto foreground = assembly.ReadForegroundActive(), background = assembly.ReadBackgroundActive();
+            for (size_t row = 0; row < owned.size(); ++row)
+                CHECK(bool(foreground.View()(row, 0)) == (owned[row].role == O::MaterialRole::Foreground));
+            O::BodyMotion motion;
+            motion.referenceRadius = .5;
+            motion.path.center = {.5, .5, .5};
+            motion.path.translation = {1. / 256, 0, 0};
+            const auto interval = O::MotionInterval<3>::Admit(assembly, {motion}, 0, 1);
+            const O::RootGeometry<3> world({}, tree.Topology().Height());
+            for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            {
+                const auto box = world.CellBounds(tree.OwnedNode(row));
+                const bool expected = box.lower[0] >= .375 && box.upper[0] <= .625 &&
+                                      box.lower[1] >= .375 && box.upper[1] <= .625 && box.lower[2] >= .375 && box.upper[2] <= .625;
+                CHECK(!bool(background.View()(size_t(row), 0)) == expected);
+                if (!expected)
+                    continue;
+                // Independent inverse of the original global graph map, with
+                // every corner of the overlap-padded box at all three test poses.
+                const auto padded = box.Expanded(margins.overlap);
+                for (double time : {0., .5, 1.})
+                    for (unsigned corner = 0; corner < 8; ++corner)
+                    {
+                        const double px = (corner & 1) ? padded.upper[0] : padded.lower[0];
+                        const double py = (corner & 2) ? padded.upper[1] : padded.lower[1];
+                        const double pz = (corner & 4) ? padded.upper[2] : padded.lower[2];
+                        const double materialX = px - time / 256 - (py - .5) * (pz - .5) / 8;
+                        CHECK(materialX > .25);
+                        CHECK(materialX < .75);
+                        CHECK(py > .25);
+                        CHECK(py < .75);
+                        CHECK(pz > .25);
+                        CHECK(pz < .75);
+                    }
+            }
+            for (size_t row = 0; row < owned.size(); ++row)
+            {
+                const G::tPoint center = owned[row].Geometry().Coordinates().rowwise().mean();
+                CHECK(interval.PointCell(row, center + G::tPoint{1. / 512, 0, 0}, .5).Contained());
+            }
+            auto capped = geometry;
+            capped.maximumBoundaryTriangles = 4;
+            const auto incomplete = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.CoverageRadius(0)}, 2, {}, capped);
+            CHECK_THROWS(O::Assembly<3>::Prepare(incomplete, margins));
+            CHECK(Sum(assembly.Counters().activeBackground) == 504);
+        }
+}
+
 TEST_CASE("Continuous rotation admission keeps predefined masks and rejects invalid budgets or publication reuse")
 {
     const auto oracle = SquareCollar(0, 1, 7, 1, 7, 3, 5, 3, 5, 8);

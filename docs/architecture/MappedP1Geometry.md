@@ -4,8 +4,9 @@
 `Hex8`, `Prism6` and `Pyramid5`. It supplies regularity, exact reference-point
 mapping, certified inverse points and conservative parameter-box images.
 A separate [original volume patch certificate](P1VolumeCoverage.md) can prove
-box coverage across matching curved faces. Clipped measures and distributed
-overset admission remain separate unfinished adapters.
+box coverage across matching curved faces. TreeOverset uses these certificates
+for distributed assembly and time-specific point donors. General mapped clipped
+measures remain a separate adapter.
 
 Preparation copies P1 nodes as exact rationals, using registry node ordering.
 P2/unknown types are refused before preparation. These CPU-local primitives
@@ -103,7 +104,31 @@ An unresolved point returns `Uncertain`, including a nonlinear boundary root
 whose enclosing cube cannot fit inside the domain. Exact boundary roots and
 affine boundary roots are accepted. Outer-box rejection is sufficient for an
 `Outside` result; an exhausted search is not. More complete boundary inversion
-and certified clipped/union supports remain separate work.
+and clipped measures remain separate work.
+
+## Bounded outside certificates
+
+`ExcludePoint` and `ExcludeBox` can resolve candidates inside a loose nodal
+AABB. Apply the exact invertible preconditioner B to both query and map. For
+each parameter box, the multi-affine chart image lies in the convex hull of its
+eight exact corner images. Strictly disjoint transformed boxes reject that
+parameter region. Prism rectangles wholly beyond x+y=1 are skipped; the
+remaining rectangles enclose their triangular part. Pyramid uses its continuous
+collapsed chart, including the apex.
+
+A depth-first binary split cycles through the three chart axes. `Outside`
+requires exhausting the complete parameter cover; contact, a depth cap or a
+work cap remains `Uncertain`. Defaults are 256 visited boxes and depth 60;
+the supported depth cap is 90. Pending scratch is at most depth+1 boxes, and
+the visited/depth/peak counts are returned. This is bounded local geometry
+work, unrelated to the BG tree's logical height, with no persistent volume BVH.
+Exact rational bit cost remains separate from the box count. Preconditioning
+improves bounds but does not change the represented cell.
+
+The `PointCell(point, MappedExclusionSettings)` overload tries the positive
+inverse certificate first and then this exclusion. Neither a small residual nor
+an exhausted negative search becomes a geometric classification. Prepared
+volume and distributed donor queries use this combined path.
 
 Tests compare warped graph maps with independent rational formulas, check
 image enclosures and exact apex/lifetime behavior, and exercise inverted,

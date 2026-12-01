@@ -113,6 +113,7 @@ namespace DNDS::Geom::ElementsGeometry
         std::array<ScalarInterval, 8> weights{};
         int count = 0;
         unsigned inverseIterations = 0;
+        size_t exclusionBoxes = 0;
         bool Contained() const { return status == QueryStatus::Inside || status == QueryStatus::Boundary; }
     };
 

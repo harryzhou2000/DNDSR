@@ -3,8 +3,9 @@
 `Geom/Elements/Geometry/P1VolumeCoverage.hpp` prepares owning Tet4, Hex8,
 Prism6 and Pyramid5 geometry and certifies a closed three-dimensional box
 inside a supplied union. Mapped cells retain their original geometry; boundary
-triangles are query enclosures only. This local primitive is separate from
-distributed overset admission and from computing a clipped-volume measure.
+triangles are query enclosures only. TreeOverset composes this local primitive
+with distributed incidence and fixed-motion contracts. Computing a general
+mapped clipped-volume measure remains a separate operation.
 
 ## Preparation and exact face identity
 
@@ -38,6 +39,9 @@ do unnecessary work. Face subdivision, total
 triangles per cell and cells per query have explicit caps; an exhausted cap
 returns uncertainty rather than a partial admitted boundary. No mesh IDs,
 global entity arrays, distributed search or volume BVH are introduced here.
+Each face stores unique exact vertices and compact triangle indices. Preparation
+and triangle/vertex counts are explicit; a clipping query copies only its
+current triangle. Shared input/approximation lifetimes need not be retained.
 
 ## Box certificate
 
@@ -113,5 +117,10 @@ A missing witness, unresolved boundary, cap or invalid cell never returns
 `Covered`. Empty or wholly outer-box-disjoint input returns `Outside`. Other
 unresolved queries remain `Uncertain`; they need not prove noncoverage.
 Planar contacts and nonmatching shared-face subdivisions can also be
-inconclusive. Distributed integration, complete mapped donor routing and
-clipped-measure brackets remain subsequent work.
+inconclusive. Mapped donor routing rejects unresolved point classification.
+Clipped-measure brackets remain subsequent work.
+
+`ExcludeBox` first uses certified bounds and a genuine contained center, then
+the bounded mapped chart exclusion in the material frame. It can return
+`Outside`, certified contact, or `Uncertain`. Reservation keeps every uncertain
+candidate. This outer contact search is not a positive hole certificate.
