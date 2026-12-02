@@ -400,6 +400,104 @@ TEST_CASE("Distributed face balance repairs cross-rank level jumps without trunc
     }
 }
 
+// These fixtures are deliberately tiny. The independent all-pairs oracle is
+// test-only; the implementation stores only local/requested boundary rows.
+template <int dim>
+static void CheckContactModes(D::SfcOrdering order, bool edgeFixture, unsigned height)
+{
+    using Tree = D::DistributedDyadicTree<dim>;
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto tree = Tree::Uniform(context, height, 1, order);
+    const uint32_t half = uint32_t(1) << (height - 1);
+    for (unsigned step = 0; step < 2; ++step)
+    {
+        std::vector<uint8_t> flags(size_t(tree.OwnedCount()), 0);
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        {
+            const auto key = tree.OwnedNode(row);
+            if (step == 0)
+            {
+                bool nonzero = false;
+                for (auto v : key.anchor)
+                    nonzero = nonzero || v != 0;
+                flags[size_t(row)] = nonzero && (!edgeFixture || key.anchor[dim - 1] == 0);
+            }
+            else
+            {
+                bool chosen = key.level == 2;
+                for (int axis = 0; axis < dim; ++axis)
+                    chosen = chosen && key.anchor[axis] == (edgeFixture && axis == dim - 1 ? 0 : half);
+                flags[size_t(row)] = chosen;
+            }
+        }
+        tree = tree.RefineOwned(flags);
+    }
+    CHECK(tree.IsBalanced(D::BalanceMode::Face));
+    CHECK(tree.IsBalanced(D::BalanceMode::FaceEdge) == (!edgeFixture && dim == 3));
+    CHECK_FALSE(tree.IsBalanced(D::BalanceMode::Full));
+    const auto originalGeneration = tree.Generation();
+    const auto originalKeys = tree.OwnedKeys().Identity();
+    std::vector<D::LatticeBox<dim>> whole(1);
+    whole[0].upper.fill(tree.Topology().LatticeSize());
+    const auto global = tree.IntersectBoxes(whole);
+    const auto all = global.leaves.Read();
+    for (auto mode : {D::BalanceMode::Face, D::BalanceMode::FaceEdge, D::BalanceMode::Full})
+    {
+        std::vector<D::DyadicNodeKey<dim>> queries;
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            queries.push_back(tree.OwnedNode(row));
+        // Include a virtual parent to catch accidental interior descendants.
+        queries.push_back(tree.Topology().Root());
+        const auto actual = tree.BoundaryLeafNeighbors(queries, mode);
+        const auto read = actual.leaves.Read();
+        for (size_t row = 0; row < queries.size(); ++row)
+        {
+            std::set<D::DyadicNodeKey<dim>> expected, found;
+            const auto a = tree.Bounds(queries[row]);
+            for (const auto &leaf : all.View()[0])
+            {
+                const auto b = tree.Bounds(leaf.key);
+                unsigned contacts = 0;
+                bool intersects = true;
+                for (int axis = 0; axis < dim; ++axis)
+                {
+                    intersects = intersects && a.lower[axis] <= b.upper[axis] && b.lower[axis] <= a.upper[axis];
+                    contacts += a.lower[axis] == b.upper[axis] || a.upper[axis] == b.lower[axis];
+                }
+                if (intersects && contacts && contacts <= unsigned(mode))
+                    expected.insert(leaf.key);
+            }
+            for (const auto &leaf : read.View()[DNDS::index(row)])
+                found.insert(leaf.key);
+            CHECK(found == expected);
+            CHECK(found.size() == read.View()[DNDS::index(row)].size());
+        }
+        if (!tree.IsBalanced(mode))
+            CHECK_THROWS(tree.Balance(mode, 0));
+        D::BalanceCounters counts;
+        const auto repaired = tree.Balance(mode, height, &counts, true);
+        CHECK(repaired.IsBalanced(mode));
+        CHECK(counts.mode == mode);
+        CHECK(repaired.Balance(mode, 0).OwnedKeys().Identity() == repaired.OwnedKeys().Identity());
+        CHECK(tree.Generation() == originalGeneration);
+        CHECK(tree.OwnedKeys().Identity() == originalKeys);
+    }
+    CHECK_THROWS(tree.IsBalanced(static_cast<D::BalanceMode>(0)));
+    if (mpi.size > 1)
+        CHECK_THROWS(tree.Balance(mpi.rank ? D::BalanceMode::Face : D::BalanceMode::Full, height));
+}
+
+TEST_CASE("Contact balance distinguishes faces edges and corners at arbitrary logical depth")
+{
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (unsigned height : {3u, 20u})
+        {
+            CheckContactModes<2>(order, false, height);
+            CheckContactModes<3>(order, true, height);
+            CheckContactModes<3>(order, false, height);
+        }
+}
+
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

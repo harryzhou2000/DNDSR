@@ -77,6 +77,7 @@ namespace DNDS::Geom::Cartesian
         bool fullScan = true;
         unsigned balanceRoundLimit = 0;
         bool redistributeRefinement = false;
+        DyadicTree::BalanceMode balanceMode = DyadicTree::BalanceMode::Face;
     };
 
     struct SizeUpdateCounters
@@ -101,14 +102,15 @@ namespace DNDS::Geom::Cartesian
         const std::function<bool(const DyadicTree::DyadicNodeKey<dim> &)> &coarseningAllowed = {})
     {
         const auto context = tree.Context();
-        Setup::AgreeControl(context, std::array<uint64_t, 8>{dim, tree.Generation(), providerVersion,
-                                                             settings.maximumLevel, settings.allowCoarsening, settings.fullScan, settings.balanceRoundLimit, settings.redistributeRefinement});
+        Setup::AgreeControl(context, std::array<uint64_t, 9>{dim, tree.Generation(), providerVersion,
+                                                             settings.maximumLevel, settings.allowCoarsening, settings.fullScan, settings.balanceRoundLimit, settings.redistributeRefinement, uint64_t(settings.balanceMode)});
         double floor = settings.minimumSide;
         const auto minFloor = MPI::AllreduceValue<MPI::Reduction::Min>(floor, context->Communicator());
         const auto maxFloor = MPI::AllreduceValue<MPI::Reduction::Max>(floor, context->Communicator());
         context->LocalStage([&]
                             {
             root.Validate();
+            DNDS_check_throw_info(unsigned(settings.balanceMode) >= 1 && unsigned(settings.balanceMode) <= 3, "invalid size update balance connectivity");
             DNDS_check_throw_info(field && floor > 0 && std::isfinite(floor) && minFloor == maxFloor &&
                 settings.maximumLevel <= tree.Topology().Height(), "invalid size update contract");
             DNDS_check_throw_info(std::ldexp(root.side, -int(settings.maximumLevel)) >= floor,
@@ -167,7 +169,7 @@ namespace DNDS::Geom::Cartesian
                 // Keep refinement required by existing fine neighbors. Without
                 // this admission, each unchanged update could coarsen graded
                 // cells only to recreate them immediately during balance.
-                std::vector<DyadicTree::FaceNeighborQuery<dim>> parentFaces;
+                std::vector<DyadicTree::DyadicNodeKey<dim>> parents;
                 std::map<DyadicTree::DyadicNodeKey<dim>, size_t> parentIndices;
                 context->LocalStage([&]
                                     {
@@ -175,12 +177,11 @@ namespace DNDS::Geom::Cartesian
                         if (eligible[size_t(row)])
                         {
                             const auto parent = *tree.Topology().Parent(tree.OwnedNode(row));
-                            const auto inserted = parentIndices.emplace(parent, parentFaces.size() / (2 * dim));
+                            const auto inserted = parentIndices.emplace(parent, parents.size());
                             if (inserted.second)
-                                for (unsigned axis = 0; axis < unsigned(dim); ++axis)
-                                    for (bool upper : {false, true}) parentFaces.push_back({parent, axis, upper});
+                                parents.push_back(parent);
                         } });
-                const auto parentNeighbors = tree.FaceLeafNeighbors(parentFaces);
+                const auto parentNeighbors = tree.BoundaryLeafNeighbors(parents, settings.balanceMode);
                 measured.balance.queries.routeNodeVisits += parentNeighbors.counters.routeNodeVisits;
                 measured.balance.queries.localNodeVisits += parentNeighbors.counters.localNodeVisits;
                 measured.balance.queries.servedQueries += parentNeighbors.counters.servedQueries;
@@ -189,9 +190,9 @@ namespace DNDS::Geom::Cartesian
                                     {
                     const auto read = parentNeighbors.leaves.Read();
                     std::vector<uint8_t> compatible(parentIndices.size(), 1);
-                    for (size_t query = 0; query < parentFaces.size(); ++query)
+                    for (size_t query = 0; query < parents.size(); ++query)
                         for (const auto &neighbor : read.View()[index(query)])
-                            if (neighbor.key.level > parentFaces[query].node.level + 1) compatible[query / (2 * dim)] = 0;
+                            if (neighbor.key.level > parents[query].level + 1) compatible[query] = 0;
                     for (index row = 0; row < tree.OwnedCount(); ++row)
                         if (eligible[size_t(row)]) eligible[size_t(row)] = compatible[parentIndices.at(*tree.Topology().Parent(tree.OwnedNode(row)))]; });
                 auto next = tree.CoarsenOwned(eligible, nullptr, &measured.coarseningExchange);
@@ -234,7 +235,8 @@ namespace DNDS::Geom::Cartesian
             }
         }
         DyadicTree::BalanceCounters balance;
-        tree = tree.Balance(settings.balanceRoundLimit, &balance, settings.redistributeRefinement);
+        tree = tree.Balance(settings.balanceMode, settings.balanceRoundLimit, &balance, settings.redistributeRefinement);
+        measured.balance.mode = balance.mode;
         measured.balance.rounds = balance.rounds;
         measured.balance.localRefinements = balance.localRefinements;
         measured.balance.peakLocalLeaves = balance.peakLocalLeaves;

@@ -107,12 +107,22 @@ retains the source publication and lists one source for retention/refinement,
 or all children for coarsening. The caller supplies numerical prolongation,
 restriction and any additional size/BC/stencil eligibility.
 
-`Balance` completes ordinary face 2:1 by refining coarse neighbors until an
-all-rank convergence test passes. Its explicit round cap rejects an incomplete
-repair. This implementation scans all local leaves/faces per round; charge
-that O(N_local) scan as well as changed closure and remote service work. It
-does not promise a strict changed-only cost or arbitrary radius/edge/corner
-level-span bounds.
+`Balance(BalanceMode, ...)` refines coarse neighbors until an all-rank 2:1
+convergence test passes. `Face` constrains face contacts, `FaceEdge` also
+constrains edge contacts in 3D, and `Full` includes corners. In 2D `FaceEdge`
+and `Full` have the same contact relation (faces and vertices). The overload
+without a mode preserves the `Face` default. `IsBalanced` collectively checks
+the selected relation. `BoundaryLeafNeighbors` returns unique incident leaves
+up to that contact codimension; source queries may be virtual parents, whose
+contained descendants are excluded. It uses closed surface queries, without
+searching a virtual parent's entire interior.
+
+The explicit round cap rejects an incomplete repair. This implementation
+scans all local leaves/boundary incidences per round; charge that O(N_local)
+scan as well as closure and remote service work. A stronger contact mode
+does not promise a strict changed-only cost or a physical-radius size bound.
+Within a complete Cartesian root, face 2:1 gives a direct edge-contact span
+of at most two levels in 3D; selecting `FaceEdge` reduces it to one.
 
 Initialization may enable redistribution between balance rounds. This uses
 unit leaf weights and reports its migration payload separately from geometry

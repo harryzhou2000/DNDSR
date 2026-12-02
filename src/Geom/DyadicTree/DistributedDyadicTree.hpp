@@ -7,6 +7,15 @@
 
 namespace DNDS::Geom::DyadicTree
 {
+    /// Maximum contact codimension constrained to one level of difference.
+    /// In 2D FaceEdge and Full both include vertices; Face remains face-only.
+    enum class BalanceMode : uint8_t
+    {
+        Face = 1,
+        FaceEdge = 2,
+        Full = 3
+    };
+
     template <int dim>
     struct LatticeBox
     {
@@ -57,6 +66,7 @@ namespace DNDS::Geom::DyadicTree
 
     struct BalanceCounters
     {
+        BalanceMode mode = BalanceMode::Face;
         unsigned rounds = 0;
         uint64_t localRefinements = 0;
         uint64_t peakLocalLeaves = 0;
@@ -751,26 +761,111 @@ namespace DNDS::Geom::DyadicTree
             return result;
         }
 
-        /// Complete face-2:1 repair. Every round scans this rank's current
+        /// Actual boundary neighbors by contact codimension. Source nodes may
+        /// be virtual parents: contained descendants are excluded. Surface
+        /// queries avoid traversing the entire interior of a virtual parent.
+        LeafQueryResult<dim> BoundaryLeafNeighbors(const std::vector<Key> &nodes, BalanceMode mode) const
+        {
+            Setup::AgreeControl(Context(), std::array<uint64_t, 4>{dim, Generation(), 9, uint64_t(mode)});
+            std::vector<LatticeBox<dim>> boxes;
+            Context()->LocalStage([&]
+                                  {
+                DNDS_check_throw_info(unsigned(mode) >= 1 && unsigned(mode) <= 3, "invalid tree balance connectivity");
+                boxes.reserve(CheckedSize::Multiply(nodes.size(), size_t(2 * dim)));
+                for (const auto &node : nodes)
+                    for (unsigned axis = 0; axis < unsigned(dim); ++axis)
+                        for (bool upper : {false, true})
+                        {
+                            auto box = Bounds(node);
+                            box.lower[axis] = box.upper[axis] = upper ? box.upper[axis] : box.lower[axis];
+                            boxes.push_back(box);
+                        } });
+            auto candidates = IntersectBoxes(boxes);
+            LeafQueryResult<dim> result;
+            result.sourcePublication = _state;
+            result.generation = Generation();
+            result.counters = candidates.counters;
+            Context()->LocalStage([&]
+                                  {
+                const auto read = candidates.leaves.Read();
+                std::vector<std::map<Key, LeafLocation<dim>>> rows(nodes.size());
+                for (size_t row = 0; row < nodes.size(); ++row)
+                {
+                    const auto source = Bounds(nodes[row]);
+                    for (unsigned face = 0; face < 2u * dim; ++face)
+                        for (const auto &neighbor : read.View()[index(row * (2 * dim) + face)])
+                        {
+                            const auto target = Bounds(neighbor.key);
+                            unsigned codimension = 0;
+                            bool touching = true;
+                            for (unsigned axis = 0; axis < unsigned(dim); ++axis)
+                            {
+                                const auto lower = std::max(source.lower[axis], target.lower[axis]);
+                                const auto upper = std::min(source.upper[axis], target.upper[axis]);
+                                touching = touching && lower <= upper;
+                                codimension += lower == upper;
+                            }
+                            if (touching && codimension > 0 && codimension <= unsigned(mode))
+                                rows[row].emplace(neighbor.key, neighbor);
+                        }
+                }
+                result.leaves = Runtime::BuildArrayRows<LeafLocation<dim>>(rows.size(),
+                    [&](size_t row) { return rows[row].size(); },
+                    [&](size_t row, auto output)
+                    {
+                        size_t slot = 0;
+                        for (const auto &[key, neighbor] : rows[row]) output[slot++] = neighbor;
+                    }); });
+            return result;
+        }
+
+        /// Collective validation over owned/requested boundary incidences.
+        bool IsBalanced(BalanceMode mode, TreeQueryCounters *counters = nullptr) const
+        {
+            std::vector<Key> nodes;
+            Context()->LocalStage([&]
+                                  {
+                nodes.reserve(size_t(OwnedCount()));
+                for (index row = 0; row < OwnedCount(); ++row) nodes.push_back(OwnedNode(row)); });
+            const auto neighbors = BoundaryLeafNeighbors(nodes, mode);
+            bool valid = true;
+            Context()->LocalStage([&]
+                                  {
+                const auto read = neighbors.leaves.Read();
+                for (size_t row = 0; row < nodes.size(); ++row)
+                    for (const auto &neighbor : read.View()[index(row)])
+                        valid = valid && std::abs(int(nodes[row].level) - int(neighbor.key.level)) <= 1; });
+            if (counters)
+                *counters = neighbors.counters;
+            return MPI::AllreduceValue<MPI::Reduction::Min>(int(valid), Context()->Communicator()) != 0;
+        }
+
+        /// Complete 2:1 repair. Every round scans this rank's current
         /// leaves; the cost includes those full local scans. The round cap is
         /// an acceptance bound, never permission to publish a partial repair.
         DistributedDyadicTree Balance(unsigned maxRounds, BalanceCounters *counters = nullptr,
                                       bool redistributeRounds = false) const
         {
-            Setup::AgreeControl(Context(), std::array<uint64_t, 5>{dim, Generation(), 8, maxRounds, redistributeRounds});
+            return Balance(BalanceMode::Face, maxRounds, counters, redistributeRounds);
+        }
+
+        DistributedDyadicTree Balance(BalanceMode mode, unsigned maxRounds, BalanceCounters *counters = nullptr,
+                                      bool redistributeRounds = false) const
+        {
+            Setup::AgreeControl(Context(), std::array<uint64_t, 6>{dim, Generation(), 8, maxRounds, redistributeRounds, uint64_t(mode)});
             auto current = *this;
             BalanceCounters measured;
+            measured.mode = mode;
             measured.peakLocalLeaves = uint64_t(current.OwnedCount());
             for (unsigned round = 0;; ++round)
             {
-                std::vector<FaceNeighborQuery<dim>> queries;
+                std::vector<Key> queries;
                 current.Context()->LocalStage([&]
                                               {
-                    queries.reserve(CheckedSize::Multiply(size_t(current.OwnedCount()), size_t(2 * dim)));
+                    queries.reserve(size_t(current.OwnedCount()));
                     for (index row = 0; row < current.OwnedCount(); ++row)
-                        for (unsigned axis = 0; axis < unsigned(dim); ++axis)
-                            for (bool upper : {false, true}) queries.push_back({current.OwnedNode(row), axis, upper}); });
-                const auto adjacent = current.FaceLeafNeighbors(queries);
+                        queries.push_back(current.OwnedNode(row)); });
+                const auto adjacent = current.BoundaryLeafNeighbors(queries, mode);
                 measured.queries.routeNodeVisits += adjacent.counters.routeNodeVisits;
                 measured.queries.localNodeVisits += adjacent.counters.localNodeVisits;
                 measured.queries.servedQueries += adjacent.counters.servedQueries;
@@ -783,7 +878,7 @@ namespace DNDS::Geom::DyadicTree
                     const auto read = adjacent.leaves.Read();
                     for (size_t query = 0; query < queries.size(); ++query)
                         for (const auto &neighbor : read.View()[index(query)])
-                            if (neighbor.key.level > queries[query].node.level + 1) refine[query / (2 * dim)] = 1;
+                            if (neighbor.key.level > queries[query].level + 1) refine[query] = 1;
                     for (auto flag : refine) changes += flag; });
                 const auto globalChanges = MPI::AllreduceValue<MPI::Reduction::Sum>(changes, Context()->Communicator());
                 if (!globalChanges)
@@ -792,7 +887,7 @@ namespace DNDS::Geom::DyadicTree
                         *counters = measured;
                     return current;
                 }
-                Context()->Preflight(round < maxRounds, "face balance did not converge within the declared round budget");
+                Context()->Preflight(round < maxRounds, "tree balance did not converge within the declared round budget");
                 measured.localRefinements += changes;
                 ++measured.rounds;
                 current = current.RefineOwned(refine);

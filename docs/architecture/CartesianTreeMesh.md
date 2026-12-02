@@ -92,15 +92,18 @@ the lower endpoint, while enforcing a prescribed positive minimum side and
 maximum level. Incompatible requested sizes are rejected. Coarsening requires
 all immediate sibling votes, provider permission over the complete parent,
 any caller-supplied BC/stencil eligibility, and no adjacent leaf more than one
-level finer than the candidate parent. This last check avoids repeatedly
+level finer than the candidate parent in `SizeUpdateSettings::balanceMode`.
+The mode defaults to `Face`; `FaceEdge` and `Full` also apply during initial
+construction, coarsening admission, and final repair. In 2D the latter two
+select the same face/vertex relation. This check avoids repeatedly
 coarsening and recreating balance-required leaves on an unchanged field.
 
 Full mode evaluates every local leaf. Incremental mode evaluates only boxes
 intersecting declared changed regions, including candidate parent boxes. The
 caller must include every changed provider support in those regions. This
-implementation still scans local leaves and runs complete face-balance queries;
+implementation still scans local leaves and runs complete balance queries;
 the counters charge those scans explicitly. Refinement/coarsening returns a
-new tree, followed by face 2:1 repair. It does not transfer solver fields or
+new tree, followed by the configured 2:1 repair. It does not transfer solver fields or
 publish a partially prepared Cartesian/overset state.
 
 Runtime tests exercise both dimensions and both SFC codecs at np1/2/4/8.
@@ -143,7 +146,7 @@ is clipped from the routing region, and duplicate contributions simply take
 the same minimum again.
 
 `PrepareDistributedSizeUpdate` repeats this matching collective after leaf
-transitions. It supports refinement, complete-sibling coarsening, parent-face
+transitions. It supports refinement, complete-sibling coarsening, parent-contact
 balance admission and optional per-round redistribution. Every sibling must
 allow the proposed parent side according to its whole-child cap; the union of
 child domains covers the parent. Supplied local BC/stencil eligibility may

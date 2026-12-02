@@ -32,7 +32,7 @@ static void Compare(const D::DistributedDyadicTree<dim> &a, const D::Distributed
 }
 
 template <int dim>
-static void CheckDistributedSizes(D::SfcOrdering order)
+static void CheckDistributedSizes(D::SfcOrdering order, D::BalanceMode mode)
 {
     const auto context = R::CommunicationContext::Duplicate(mpi.comm);
     const C::CartesianRoot<dim> root;
@@ -43,6 +43,7 @@ static void CheckDistributedSizes(D::SfcOrdering order)
     settings.balanceRoundLimit = 6;
     settings.allowCoarsening = false;
     settings.redistributeRefinement = true;
+    settings.balanceMode = mode;
     C::SizeContribution region;
     for (int axis = 0; axis < dim; ++axis)
     {
@@ -65,6 +66,8 @@ static void CheckDistributedSizes(D::SfcOrdering order)
     };
     const auto independentlyBuilt = C::InitializeTree<dim>(context, 6, order, root, analytic(region), 1, settings);
     Compare(initial, independentlyBuilt);
+    CHECK(initial.IsBalanced(mode));
+    CHECK(initialStats.tree.balance.mode == mode);
     CHECK_NOTHROW(C::CartesianTreeMesh<dim>::Build(initial, root));
     CHECK(initialStats.tree.refinementRounds > 0);
     CHECK(initialStats.field.evaluations > 1);
@@ -86,6 +89,7 @@ static void CheckDistributedSizes(D::SfcOrdering order)
     const auto moved = C::PrepareDistributedSizeUpdate(initial, root, owned, .25, 2, settings, &movedStats);
     const auto rebuilt = C::InitializeTree<dim>(context, 6, order, root, analytic(region), 1, settings);
     Compare(moved, rebuilt);
+    CHECK(moved.IsBalanced(mode));
     CHECK(movedStats.tree.coarseningRounds > 0);
     CHECK(movedStats.tree.refinementRounds > 0);
     CHECK_NOTHROW(C::CartesianTreeMesh<dim>::Build(moved, root));
@@ -102,10 +106,11 @@ static void CheckDistributedSizes(D::SfcOrdering order)
 TEST_CASE("Distributed box size fields follow moving support with bounded local growth")
 {
     for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
-    {
-        CheckDistributedSizes<2>(order);
-        CheckDistributedSizes<3>(order);
-    }
+        for (auto mode : {D::BalanceMode::Face, D::BalanceMode::FaceEdge, D::BalanceMode::Full})
+        {
+            CheckDistributedSizes<2>(order, mode);
+            CheckDistributedSizes<3>(order, mode);
+        }
 }
 
 TEST_CASE("Native P1 cell size fields become distributed contributions through exact EntitySpace association")
