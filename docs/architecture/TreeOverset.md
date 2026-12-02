@@ -37,14 +37,16 @@ certified inner cover support. Body IDs name an agreed ordered contract list.
 Material persistent IDs are unique within each body's role and native mesh.
 
 Distance values are never regenerated or extrapolated into a solid or outside
-the FG collar. The sparse BG stack stores corner and center samples per locally
+the FG collar. The sparse BG stack stores the `2^d` corner samples per locally
 relevant body, tagged `Finite`, `Solid`, `Exterior` or `Unresolved`. Finite samples enclose
 nodal interpolation, supplied nodal errors and separate cell interpolation
-error. Deterministic donor identity resolves shared-cell ties; the producer
+error. A separate nominal value uses the interpolation weights and supplied
+values alone; changing nodal/cell error allowances cannot change its priority.
+Deterministic donor identity resolves shared-cell ties; the producer
 must ensure consistency of the represented field.
 An unresolved mapped inverse supplies no distance value. It cannot be relabeled
-as an exterior certificate; priority may fall back to another finite sample
-or body identity. Wall reservation and cover certificates remain independent
+as an exterior certificate; that body cannot cast a finite vote at that corner.
+All-abstain vote ties use body identity. Wall reservation and cover certificates remain independent
 of that heuristic.
 
 Samples are exact dyadic locations mapped by the represented exact root
@@ -102,10 +104,19 @@ bound for `s+mu_i`.
    reservation wins; multiple reservations forbid every FG. Simplex/planar
    contact is exact; a mapped candidate is retained unless certified outside.
    A capped mapped exclusion therefore reserves conservatively. Otherwise select
-   available swept FG support by deterministic priority: finite center upper
-   distance bound, then finite corner bounds, then body identity. Infinities
-   are not interpolated.
-2. Fetch all base labels in each BG cell's `tau` neighborhood. Erase any label
+   available swept FG support by corner plurality. Each corner votes for the
+   smallest finite nominal distance at that point; equal scores use body ID.
+   Equal vote counts, including all-abstain cases, also use body ID. A sole
+   candidate therefore keeps its permission at the outer collar. Center
+   samples and error-interval endpoints are not priority inputs. Infinities
+   are not interpolated; mixed corner votes do not impose unanimity.
+2. Query candidates for each BG cell's `tau` neighborhood, then test physical
+   distance of the represented affine cells before fetching their base labels.
+   Outward lattice/world-AABB extras do not define the gap. The distance kernel
+   uses an outward numerical filter for the unit frame and exact fixed-dimension
+   quadratic minimization otherwise; exact threshold contacts are retained.
+   Counters separate candidate pairs, distance rejections and requested labels.
+   Erase any label
    encountering a different nonnegative base label. Every decision reads the
    same base publication; erosion results never feed another erosion decision.
 3. An FG cell remains active only if **every** BG leaf touching its complete

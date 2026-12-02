@@ -2385,13 +2385,116 @@ namespace DNDS::Geom::ElementsGeometry
         return result;
     }
 
+    bool AffineBoxesWithinDistance(const QueryBox &a, const QueryBox &b,
+                                   const tGPoint &axes, real scale, int dimension, real radius)
+    {
+        a.Validate();
+        b.Validate();
+        DNDS_check_throw_info((dimension == 2 || dimension == 3) && axes.allFinite() &&
+                                  std::isfinite(scale) && scale > 0 && std::isfinite(radius) && radius >= 0,
+                              "invalid affine box-distance input");
+        bool touching = true;
+        for (int axis = 0; axis < dimension; ++axis)
+            touching &= a.lower[axis] <= b.upper[axis] && b.lower[axis] <= a.upper[axis];
+        if (touching)
+            return true;
+        // Cheap outward interval filter for the common unit frame. Include
+        // exact threshold contacts; uncertain arithmetic falls through below.
+        if (scale == 1 && (axes.array() == tGPoint::Identity().array()).all())
+        {
+            const real infinity = std::numeric_limits<real>::infinity();
+            const auto down = [&](real x)
+            { return std::max(real(0), std::nextafter(x, -infinity)); };
+            const auto up = [&](real x)
+            { return std::nextafter(x, infinity); };
+            real lower = 0, upper = 0;
+            for (int axis = 0; axis < dimension; ++axis)
+            {
+                const real delta = std::max({real(0), a.lower[axis] - b.upper[axis], b.lower[axis] - a.upper[axis]});
+                const real lo = down(delta), hi = up(delta);
+                lower = down(lower + down(lo * lo));
+                upper = up(upper + up(hi * hi));
+            }
+            if (lower > up(radius * radius))
+                return false;
+            if (upper < down(radius * radius))
+                return true;
+        }
+        std::array<Rational, 3> lo{}, hi{};
+        std::array<std::array<Rational, 3>, 3> metric{};
+        for (int i = 0; i < dimension; ++i)
+        {
+            lo[i] = Rational(a.lower[i]) - Rational(b.upper[i]);
+            hi[i] = Rational(a.upper[i]) - Rational(b.lower[i]);
+            for (int j = 0; j < dimension; ++j)
+                for (int row = 0; row < dimension; ++row)
+                    metric[i][j] += Rational(axes(row, i)) * Rational(axes(row, j));
+        }
+        const Rational determinant = dimension == 2 ? metric[0][0] * metric[1][1] - metric[0][1] * metric[1][0] : metric[0][0] * (metric[1][1] * metric[2][2] - metric[1][2] * metric[2][1]) - metric[0][1] * (metric[1][0] * metric[2][2] - metric[1][2] * metric[2][0]) + metric[0][2] * (metric[1][0] * metric[2][1] - metric[1][1] * metric[2][0]);
+        DNDS_check_throw_info(determinant > 0, "affine box-distance axes are singular");
+        const Rational threshold = Rational(radius) * Rational(radius) / (Rational(scale) * Rational(scale));
+        // The difference of the parameter boxes is [lo,hi]. Minimize its
+        // positive-definite quadratic metric by enumerating free/lower/upper
+        // coordinates: at most 3^3 small exact systems, independent of height.
+        const unsigned combinations = dimension == 2 ? 9 : 27;
+        for (unsigned code = 0; code < combinations; ++code)
+        {
+            unsigned state = code;
+            std::array<Rational, 3> x{};
+            std::array<int, 3> free{};
+            int count = 0;
+            for (int i = 0; i < dimension; ++i, state /= 3)
+                if (state % 3 == 0)
+                    free[count++] = i;
+                else
+                    x[i] = state % 3 == 1 ? lo[i] : hi[i];
+            std::array<std::array<Rational, 4>, 3> system{};
+            for (int i = 0; i < count; ++i)
+            {
+                for (int j = 0; j < count; ++j)
+                    system[i][j] = metric[free[i]][free[j]];
+                for (int j = 0; j < dimension; ++j)
+                    system[i][count] -= metric[free[i]][j] * x[j];
+            }
+            for (int i = 0; i < count; ++i)
+            {
+                const Rational pivot = system[i][i];
+                DNDS_assert(pivot > 0);
+                for (int j = i; j <= count; ++j)
+                    system[i][j] /= pivot;
+                for (int row = 0; row < count; ++row)
+                    if (row != i)
+                    {
+                        const Rational factor = system[row][i];
+                        for (int j = i; j <= count; ++j)
+                            system[row][j] -= factor * system[i][j];
+                    }
+            }
+            for (int i = 0; i < count; ++i)
+                x[free[i]] = system[i][count];
+            bool feasible = true;
+            for (int i = 0; i < dimension; ++i)
+                feasible &= x[i] >= lo[i] && x[i] <= hi[i];
+            if (!feasible)
+                continue;
+            Rational value = 0;
+            for (int i = 0; i < dimension; ++i)
+                for (int j = 0; j < dimension; ++j)
+                    value += x[i] * metric[i][j] * x[j];
+            if (value <= threshold)
+                return true;
+        }
+        return false;
+    }
+
     ScalarInterval InterpolateScalar(const PointCellResult &location, const real *values,
-                                     const real *nodeErrors, int count, real cellInterpolationError)
+                                     const real *nodeErrors, int count, real cellInterpolationError, real *nominal)
     {
         DNDS_check_throw_info(location.Contained() && count == location.count && count > 0 && count <= 8 && values && nodeErrors &&
                                   cellInterpolationError >= 0 && std::isfinite(cellInterpolationError),
                               "invalid certified interpolation input");
         Rational lower = -Rational(cellInterpolationError), upper = Rational(cellInterpolationError);
+        Rational nominalValue = 0;
         for (int node = 0; node < count; ++node)
         {
             const auto weights = location.weights[size_t(node)];
@@ -2403,6 +2506,13 @@ namespace DNDS::Geom::ElementsGeometry
                                                    Rational(weights.upper) * a, Rational(weights.upper) * b};
             lower += *std::min_element(products.begin(), products.end());
             upper += *std::max_element(products.begin(), products.end());
+            if (nominal)
+                nominalValue += (Rational(weights.lower) + Rational(weights.upper)) * Rational(values[node]) / 2;
+        }
+        if (nominal)
+        {
+            *nominal = nominalValue.convert_to<real>();
+            DNDS_check_throw_info(std::isfinite(*nominal), "nonfinite nominal interpolation");
         }
         return {Enclose(lower).lower, Enclose(upper).upper};
     }

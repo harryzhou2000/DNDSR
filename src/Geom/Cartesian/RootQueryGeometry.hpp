@@ -80,6 +80,14 @@ namespace DNDS::Geom::Cartesian
             return ElementsGeometry::AffineImageBounds(
                 ElementsGeometry::AffineImageBounds(normalized, _scale, tPoint::Zero()), _axes, _origin);
         }
+        /// True distance of the represented affine cells, not distance of
+        /// their enclosing world AABBs or their rounded query neighborhoods.
+        bool WithinDistance(const DyadicTree::DyadicNodeKey<dim> &a,
+                            const DyadicTree::DyadicNodeKey<dim> &b, real radius) const
+        {
+            return ElementsGeometry::AffineBoxesWithinDistance(
+                NormalizedCellBounds(a), NormalizedCellBounds(b), _axes, _root.side, dim, radius);
+        }
         std::optional<DyadicTree::LatticeBox<dim>> LatticeEnclosure(const ElementsGeometry::QueryBox &world,
                                                                     bool requireContained = false) const
         {

@@ -64,6 +64,11 @@ namespace DNDS::Geom::ElementsGeometry
     QueryBox AffineImageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset);
     QueryBox AffinePreimageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset);
     real NonnegativeSumUpper(real a, real b);
+    /// Closed physical distance test between two axis-aligned parameter boxes
+    /// mapped by the same full-rank axes and positive uniform scale. Origin
+    /// cancels. Arithmetic refers to the represented input coefficients.
+    bool AffineBoxesWithinDistance(const QueryBox &a, const QueryBox &b,
+                                   const tGPoint &axes, real scale, int dimension, real radius);
 
     enum class QueryStatus
     {
@@ -303,7 +308,9 @@ namespace DNDS::Geom::ElementsGeometry
     /// Enclose FE interpolation plus supplied source and representation error.
     /// cellInterpolationError bounds the difference between the FE field and
     /// the intended continuous field; it cannot be inferred from real arithmetic.
+    /// Optional nominal uses only the represented nodal values and midpoints
+    /// of weight enclosures. Supplied error allowances never change its value.
     ScalarInterval InterpolateScalar(const PointCellResult &location,
                                      const real *values, const real *nodeErrors,
-                                     int count, real cellInterpolationError);
+                                     int count, real cellInterpolationError, real *nominal = nullptr);
 }

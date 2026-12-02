@@ -104,6 +104,84 @@ static std::vector<int> GlobalBGActivity(const O::Assembly<2> &assembly, unsigne
     return result;
 }
 
+TEST_CASE("Corner plurality separates nominal priority from error and handles tags and reservations")
+{
+    std::map<uint32_t, O::BodyDistanceStack<2>> stack;
+    stack[4].available = stack[9].available = true;
+    for (unsigned corner = 0; corner < 4; ++corner)
+    {
+        // Three corners prefer body 9, even though one large negative score
+        // would make averaging prefer body 4. Error upper bounds also favor 4.
+        stack[4].samples[corner] = {O::DistanceTag::Finite, {-101, 0}, 0, corner ? 0. : -100.};
+        stack[9].samples[corner] = {O::DistanceTag::Finite, {-1000, 1000}, 1, -1.};
+    }
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 9);
+    stack[4].samples[1].nominal = -1;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 4); // point tie, then vote tie
+    for (auto &[body, data] : stack)
+        for (auto &sample : data.samples)
+            sample.tag = body == 4 ? O::DistanceTag::Exterior : O::DistanceTag::Unresolved;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 4); // all abstain
+    stack[4].available = false;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 9); // sole support
+    stack[4].reserved = true;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 4);
+    stack[9].reserved = true;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == O::Assembly<2>::MultiplyReserved);
+    stack.clear();
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == O::Assembly<2>::BackgroundOnly);
+    std::map<uint32_t, O::BodyDistanceStack<3>> octants;
+    octants[0].available = octants[1].available = true;
+    for (unsigned corner = 0; corner < 8; ++corner)
+    {
+        octants[0].samples[corner] = {O::DistanceTag::Finite, {}, 0, 0};
+        octants[1].samples[corner] = {O::DistanceTag::Finite, {}, 1, corner < 5 ? -1. : 1.};
+    }
+    CHECK(O::Assembly<3>::BaseLabelFromCornerVotes(octants) == 1);
+}
+
+TEST_CASE("Physical gap labels and FG masks do not depend on logical tree address depth")
+{
+    auto oracle = SquareCollar(0, 0, 8, 0, 8, 9, 10, 9, 10, 8);
+    const auto other = SquareCollar(1, 0, 8, 0, 8, 9, 10, 9, 10, 8);
+    oracle.insert(oracle.end(), other.begin(), other.end());
+    for (auto &cell : oracle)
+    {
+        for (int node = 0; node < 3; ++node)
+            cell.distance[size_t(node)] = cell.body ? 1 - cell.coordinates[size_t(3 * node)] : cell.coordinates[size_t(3 * node)];
+        cell.interpolationError = cell.body ? 0 : 2;
+    }
+    std::vector<int> previousFG, previousBG;
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (unsigned height : {3u, 7u, 30u})
+        {
+            auto context = R::CommunicationContext::Duplicate(mpi.comm);
+            const auto tree = D::DistributedDyadicTree<2>::Uniform(context, height, 3, order);
+            const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, true), {0, 0}, 1);
+            const auto assembly = O::Assembly<2>::Prepare(overlay, {{0, 0}, 0, 1. / 32, 4096});
+            const auto base = assembly.ReadBasePermission(), permission = assembly.ReadPermission();
+            for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            {
+                const unsigned x = tree.OwnedNode(row).anchor[0] >> (height - 3);
+                CHECK(base.View()(size_t(row), 0) == (x <= 4 ? 0 : 1));
+                CHECK(permission.View()(size_t(row), 0) == (x == 4 || x == 5 ? -1 : x <= 4 ? 0
+                                                                                           : 1));
+            }
+            CHECK(Sum(assembly.Counters().gapCandidatePairs) ==
+                  Sum(assembly.Counters().gapPairs + assembly.Counters().gapDistanceRejects));
+            if (height == 3)
+                CHECK(Sum(assembly.Counters().gapDistanceRejects) > 0);
+            const auto fg = GlobalFixtureActivity(assembly, oracle, true), bg = GlobalBGActivity(assembly, 3);
+            if (!previousFG.empty())
+            {
+                CHECK(fg == previousFG);
+                CHECK(bg == previousBG);
+            }
+            previousFG = fg;
+            previousBG = bg;
+        }
+}
+
 TEST_CASE("BG moderator preserves an isolated FG including its far boundary and removes solid interior BG")
 {
     const auto oracle = SquareCollar(0, 1, 7, 1, 7, 3, 5, 3, 5, 8);
@@ -184,7 +262,7 @@ TEST_CASE("Distance samples retain exact nonunit BG coordinates through FG inter
     {
         const auto key = tree.OwnedNode(row);
         for (const auto &body : assembly.DistanceStack()[size_t(row)])
-            for (unsigned sample = 0; sample < 5; ++sample)
+            for (unsigned sample = 0; sample < body.samples.size(); ++sample)
             {
                 if (body.samples[sample].tag != O::DistanceTag::Finite)
                     continue;

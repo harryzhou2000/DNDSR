@@ -38,13 +38,14 @@ namespace DNDS::Geom::TreeOverset
         DistanceTag tag = DistanceTag::Exterior;
         ElementsGeometry::ScalarInterval value{};
         index donorId = -1;
+        real nominal = 0;
     };
     template <int dim>
     struct BodyDistanceStack
     {
         uint32_t body = 0;
-        /// Geometric corners in axis-bit order, followed by the cell center.
-        std::array<DistanceSample, (1u << dim) + 1> samples;
+        /// Geometric corners in axis-bit order. Priority never samples a center.
+        std::array<DistanceSample, 1u << dim> samples;
         bool available = false, reserved = false;
     };
     struct AssemblyCounters
@@ -55,6 +56,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t mappedExclusionBoxes = 0, unresolvedPointTests = 0, conservativeReservations = 0;
         uint64_t patchCoverQueries = 0, patchResidualFaces = 0, patchTriangleTests = 0;
         uint64_t gapPairs = 0, gapErasedLeaves = 0, stackEntries = 0;
+        uint64_t gapCandidatePairs = 0, gapDistanceRejects = 0;
         uint64_t coverQueries = 0, coverProcessedCells = 0, uncertainCovers = 0, peakCoverPieces = 0;
         uint64_t coverBoxPairs = 0, coverOverlapTests = 0, partitionCovers = 0;
         uint64_t coverSeparationTests = 0, coverPlaneSeparatedPairs = 0;
@@ -114,6 +116,51 @@ namespace DNDS::Geom::TreeOverset
         /// BG_ONLY and multiply reserved both forbid FG; keeping their base
         /// labels distinct makes wall-reservation evidence directly inspectable.
         static constexpr int64_t BackgroundOnly = -1, MultiplyReserved = -2;
+
+        /// Wall-first plurality of same-corner nominal-distance winners.
+        /// Ordered body IDs resolve point ties, vote ties and all-abstain ties.
+        /// Unknown/exterior/solid samples never enter finite score arithmetic.
+        static int64_t BaseLabelFromCornerVotes(const std::map<uint32_t, BodyDistanceStack<dim>> &stack)
+        {
+            int64_t reservation = BackgroundOnly;
+            std::map<uint32_t, unsigned> votes;
+            for (const auto &[bodyId, body] : stack)
+            {
+                if (body.reserved)
+                    reservation = reservation == BackgroundOnly ? int64_t(bodyId) : MultiplyReserved;
+                if (body.available)
+                    votes.emplace(bodyId, 0);
+            }
+            if (reservation != BackgroundOnly)
+                return reservation;
+            for (unsigned corner = 0; corner < (1u << dim); ++corner)
+            {
+                int64_t winner = BackgroundOnly;
+                real score = std::numeric_limits<real>::infinity();
+                for (const auto &[bodyId, body] : stack)
+                    if (body.available && body.samples[corner].tag == DistanceTag::Finite)
+                    {
+                        const real value = body.samples[corner].nominal;
+                        DNDS_assert(std::isfinite(value));
+                        if (winner == BackgroundOnly || value < score)
+                        {
+                            winner = int64_t(bodyId);
+                            score = value;
+                        }
+                    }
+                if (winner != BackgroundOnly)
+                    ++votes.at(uint32_t(winner));
+            }
+            int64_t chosen = BackgroundOnly;
+            unsigned best = 0;
+            for (const auto &[bodyId, count] : votes)
+                if (chosen == BackgroundOnly || count > best)
+                {
+                    chosen = int64_t(bodyId);
+                    best = count;
+                }
+            return chosen;
+        }
 
         /// Optional read-only local phase observer. Every rank supplies the
         /// same presence/absence and drains it at each matching phase boundary.
@@ -188,9 +235,9 @@ namespace DNDS::Geom::TreeOverset
                     const auto box = world.CellBounds(key);
                     gapBoxes.push_back(*world.LatticeEnclosure(world.Expand(box, margins.clearance)));
                     std::map<uint32_t, BodyDistanceStack<dim>> stack;
-                    std::array<tPoint, (1u << dim) + 1> points;
+                    std::array<tPoint, 1u << dim> points;
                     std::vector<ElementsGeometry::GeometryPoint> exactPoints;
-                    std::array<ElementsGeometry::QueryBox, (1u << dim) + 1> sampleBounds;
+                    std::array<ElementsGeometry::QueryBox, 1u << dim> sampleBounds;
                     if (!world.IsUnitFrame()) exactPoints.reserve(points.size());
                     for (unsigned sample = 0; sample < points.size(); ++sample)
                         if (world.IsUnitFrame()) points[sample]=world.Sample(key,sample);
@@ -263,39 +310,18 @@ namespace DNDS::Geom::TreeOverset
                                 continue;
                             }
                             if (value.tag != DistanceTag::Finite || cell.persistentId < value.donorId)
-                                value = {DistanceTag::Finite, ElementsGeometry::InterpolateScalar(located,
-                                    cell.distance.data(), cell.nodalError.data(), located.count, cell.interpolationError), cell.persistentId};
-                        }
-                    }
-                    int64_t reservation = BackgroundOnly, chosen = BackgroundOnly;
-                    real score = std::numeric_limits<real>::infinity();
-                    for (const auto &[bodyId, body] : stack)
-                    {
-                        if (body.reserved)
-                            reservation = reservation == BackgroundOnly ? int64_t(bodyId) : MultiplyReserved;
-                        if (body.available)
-                        {
-                            // Priority is a recorded heuristic, not a coverage
-                            // certificate. Prefer finite center data, otherwise
-                            // finite corners, otherwise stable body identity.
-                            real priority = std::numeric_limits<real>::infinity();
-                            const auto &center = body.samples[1u << dim];
-                            if (center.tag == DistanceTag::Finite)
-                                priority = center.value.upper;
-                            else
-                                for (const auto &sample : body.samples)
-                                    if (sample.tag == DistanceTag::Finite)
-                                        priority = std::min(priority, sample.value.upper);
-                            if (chosen == BackgroundOnly || priority < score)
                             {
-                                chosen = int64_t(bodyId);
-                                score = priority;
+                                real nominal = 0;
+                                value = {DistanceTag::Finite, ElementsGeometry::InterpolateScalar(located,
+                                    cell.distance.data(), cell.nodalError.data(), located.count, cell.interpolationError, &nominal), cell.persistentId};
+                                value.nominal = nominal;
                             }
                         }
-                        result->stack[size_t(leaf)].push_back(body);
                     }
+                    base.View()(size_t(leaf), 0) = BaseLabelFromCornerVotes(stack);
+                    for (const auto &[bodyId, body] : stack)
+                        result->stack[size_t(leaf)].push_back(body);
                     result->counters.stackEntries += stack.size();
-                    base.View()(size_t(leaf), 0) = reservation == BackgroundOnly ? chosen : reservation;
                 }
                 result->counters.localModeratorSeconds=std::chrono::duration<real>(std::chrono::steady_clock::now()-localStart).count(); });
 
@@ -309,11 +335,18 @@ namespace DNDS::Geom::TreeOverset
                                 {
                 result->counters.gapQueries = neighbors.counters;
                 const auto read = neighbors.leaves.Read();
+                const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 gapOffsets.push_back(0);
                 for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
                 {
                     for (const auto &neighbor : read.View()[size_t(leaf)])
-                        gapRequests.push_back({neighbor.owner, neighbor.local, index(gapRequests.size())});
+                    {
+                        ++result->counters.gapCandidatePairs;
+                        if (world.WithinDistance(tree.OwnedNode(leaf), neighbor.key, margins.clearance))
+                            gapRequests.push_back({neighbor.owner, neighbor.local, index(gapRequests.size())});
+                        else
+                            ++result->counters.gapDistanceRejects;
+                    }
                     gapOffsets.push_back(gapRequests.size());
                 }
                 result->counters.gapPairs = gapRequests.size(); });

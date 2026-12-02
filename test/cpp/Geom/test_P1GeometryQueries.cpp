@@ -865,10 +865,13 @@ TEST_CASE("Simplex point classification and interpolation keep exact signs and e
     CHECK(triangle.PointCell({std::nextafter(1., 0.), 1, 0}).status == Q::QueryStatus::Inside);
     CHECK(triangle.PointCell({.5, .5, std::numeric_limits<double>::denorm_min()}).status == Q::QueryStatus::Outside);
     const double values[]{2, 8, -6}, noError[]{0, 0, 0}, errors[]{.1, .1, .1};
-    const auto interpolated = Q::InterpolateScalar(location, values, noError, 3, 0);
+    DNDS::real nominal = 0, nominalUncertain = 0;
+    const auto interpolated = Q::InterpolateScalar(location, values, noError, 3, 0, &nominal);
     CHECK(interpolated.lower == 1.5);
     CHECK(interpolated.upper == 1.5);
-    const auto uncertain = Q::InterpolateScalar(location, values, errors, 3, .05);
+    const auto uncertain = Q::InterpolateScalar(location, values, errors, 3, .05, &nominalUncertain);
+    CHECK(nominal == 1.5);
+    CHECK(nominalUncertain == nominal);
     CHECK(uncertain.Contains(1.35));
     CHECK(uncertain.Contains(1.65));
     CHECK(uncertain.upper - uncertain.lower > .29);
@@ -883,6 +886,47 @@ TEST_CASE("Simplex point classification and interpolation keep exact signs and e
     CHECK(thin.PointCell({.5, 0, 0}).status == Q::QueryStatus::Boundary);
     const auto zero = Coordinates({{0, 0, 0}, {1, 1, 1}, {2, 2, 2}});
     CHECK(Q::P1GeometryView(E::Tri3, zero.data(), 3).ValidateGeometry() == Q::QueryStatus::Degenerate);
+}
+
+TEST_CASE("Physical affine-box distance rejects rounded candidates and retains exact thresholds")
+{
+    const auto identity = G::tGPoint::Identity().eval();
+    const Q::QueryBox a{{0, 0, 0}, {.125, .125, .125}};
+    const Q::QueryBox axial{{.25, 0, 0}, {.375, .125, .125}};
+    for (int dim : {2, 3})
+    {
+        CHECK(Q::AffineBoxesWithinDistance(a, axial, identity, 1, dim, .125));
+        CHECK_FALSE(Q::AffineBoxesWithinDistance(a, axial, identity, 1, dim, std::nextafter(.125, 0.)));
+        CHECK(Q::AffineBoxesWithinDistance(a, axial, identity, 2, dim, .25));
+        CHECK_FALSE(Q::AffineBoxesWithinDistance(a, axial, identity, 2, dim, std::nextafter(.25, 0.)));
+        CHECK_FALSE(Q::AffineBoxesWithinDistance(a, axial, identity, 1, dim, .0625));
+        CHECK(Q::AffineBoxesWithinDistance(a, {{.125, 0, 0}, {.25, .125, .125}}, identity, 1, dim, 0));
+    }
+    // An independent integer oracle includes axial, diagonal and 3D corner
+    // distances. Fractional cutoffs deliberately straddle exact thresholds.
+    for (int x = 0; x < 5; ++x)
+        for (int y = 0; y < 5; ++y)
+            for (int z = 0; z < 3; ++z)
+                for (int radius = 0; radius < 9; ++radius)
+                {
+                    const Q::QueryBox b{{x / 8., y / 8., z / 8.}, {(x + 1) / 8., (y + 1) / 8., (z + 1) / 8.}};
+                    const int dx = std::max(x - 1, 0), dy = std::max(y - 1, 0), dz = std::max(z - 1, 0);
+                    CHECK(Q::AffineBoxesWithinDistance(a, b, identity, 1, 3, radius / 16.) ==
+                          (4 * (dx * dx + dy * dy + dz * dz) <= radius * radius));
+                }
+    // The physical metric matters: the minimizing point need not be the
+    // coordinatewise closest point once the affine axes have a cross term.
+    G::tGPoint shear = identity;
+    shear(0, 1) = 1;
+    const Q::QueryBox origin{{0, 0, 0}, {0, 0, 0}}, strip{{1, -1, 0}, {2, 1, 0}};
+    CHECK_FALSE(Q::AffineBoxesWithinDistance(origin, strip, shear, 1, 2, .7));
+    CHECK(Q::AffineBoxesWithinDistance(origin, strip, shear, 1, 2, .75));
+    G::tGPoint rotation = identity;
+    rotation(0, 0) = rotation(1, 1) = .6;
+    rotation(0, 1) = -.8;
+    rotation(1, 0) = .8;
+    CHECK_FALSE(Q::AffineBoxesWithinDistance(a, axial, rotation, .1, 2, .0124));
+    CHECK(Q::AffineBoxesWithinDistance(a, axial, rotation, .1, 2, .0126));
 }
 
 TEST_CASE("Closed simplex-box clipping distinguishes zero-measure contact from absence")
