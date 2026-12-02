@@ -4,6 +4,10 @@
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
 #include "Geom/TreeOverset/ActiveCellFaces.hpp"
+#include "DNDS/Serializer/SerializerH5.hpp"
+#include "DNDS/Serializer/SerializerJSON.hpp"
+#include <filesystem>
+#include <unistd.h>
 #include <set>
 
 namespace C = DNDS::Geom::Cartesian;
@@ -348,6 +352,139 @@ TEST_CASE("Cartesian size envelopes drive bounded adaptive initialization and st
     {
         CheckSizeUpdate<2>(order);
         CheckSizeUpdate<3>(order);
+    }
+}
+
+template <int dim>
+static void CheckArchive(D::SfcOrdering ordering)
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    // A root leaf includes empty ranks; the finer case exercises split faces.
+    for (unsigned level : {0u, 2u})
+    {
+        auto tree = D::DistributedDyadicTree<dim>::Uniform(context, 4, level, ordering);
+        if (level)
+        {
+            std::vector<uint8_t> refine(size_t(tree.OwnedCount()));
+            for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+                refine[size_t(row)] = tree.Codec().Interval(tree.OwnedNode(row)).begin == 0;
+            tree = tree.RefineOwned(refine);
+        }
+        C::CartesianRoot<dim> root;
+        root.side = 2;
+        root.origin[0] = -1;
+        root.axes[0][0] = 0;
+        root.axes[0][1] = -1;
+        root.axes[1][0] = 1;
+        root.axes[1][1] = 0;
+        std::array<int32_t, 2 * dim> zones{};
+        for (size_t i = 0; i < zones.size(); ++i)
+            zones[i] = int32_t(100 + i);
+        auto mesh = C::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones);
+        auto holes = R::BuildArrayRows<uint8_t>(size_t(tree.OwnedCount()), [](size_t)
+                                                { return 1; }, [&](size_t row, auto out)
+                                                { out[0] = tree.OwnedNode(DNDS::index(row)).anchor[0] == 0; }, 1);
+        int token = mpi.rank == 0 ? int(getpid()) : 0;
+        MPI_Bcast(&token, 1, MPI_INT, 0, mpi.comm);
+        const auto base = (std::filesystem::temp_directory_path() /
+                           ("dnds-tree-archive-" + std::to_string(token) + "-" + std::to_string(dim) + "-" +
+                            std::to_string(int(ordering)) + "-" + std::to_string(level)))
+                              .string();
+        auto values = R::BuildArrayRows<double>(size_t(tree.OwnedCount()), [](size_t)
+                                                { return 2; }, [&](size_t row, auto out)
+                                                { out[0] = tree.OwnedNode(DNDS::index(row)).level; out[1] = 7; }, 2);
+        DNDS::Geom::VTKHDFSettings settings;
+        settings.chunkSize = 16;
+        settings.deflateLevel = 1;
+        mesh.WriteVTKHDF(base + "-visible", "", 0, {{"level_and_constant", values}}, holes, true, settings);
+        mesh.WriteVTKHDF(base + "-hidden", "", 1, {{"level_and_constant", values}}, holes, false, settings);
+        if (mpi.rank == 0)
+        {
+            const hid_t visible = H5Fopen((base + "-visible.vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            const hid_t hidden = H5Fopen((base + "-hidden.vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            REQUIRE(visible >= 0);
+            REQUIRE(hidden >= 0);
+            CHECK(H5Lexists(visible, "/VTKHDF/CellData/vtkGhostType", H5P_DEFAULT) == 0);
+            CHECK(H5Lexists(hidden, "/VTKHDF/CellData/vtkGhostType", H5P_DEFAULT) > 0);
+            const hid_t data = H5Dopen(hidden, "/VTKHDF/CellData/level_and_constant", H5P_DEFAULT);
+            const hid_t shape = H5Dget_space(data);
+            hsize_t extent[2]{};
+            CHECK(H5Sget_simple_extent_dims(shape, extent, nullptr) == 2);
+            CHECK(extent[1] == 2);
+            H5Sclose(shape);
+            H5Dclose(data);
+            H5Fclose(visible);
+            H5Fclose(hidden);
+            std::filesystem::remove(base + "-visible.vtkhdf");
+            std::filesystem::remove(base + "-hidden.vtkhdf");
+        }
+        MPI_Barrier(mpi.comm);
+        auto writer = std::make_shared<DNDS::Serializer::SerializerH5>(mpi);
+        writer->OpenFile(base + ".h5", false);
+        CHECK_NOTHROW(mesh.WriteArchive(writer, "tree", holes, D::BalanceMode::Full));
+        writer->CloseFile();
+        for (const auto partition : {DNDS::Serializer::ArrayGlobalOffset_Unknown, DNDS::Serializer::ArrayGlobalOffset_EvenSplit})
+        {
+            writer->OpenFile(base + ".h5", true);
+            R::Array<uint8_t> restoredHoles;
+            D::BalanceMode mode{};
+            auto restored = C::CartesianTreeMesh<dim>::ReadArchive(context, writer, "tree", restoredHoles, partition, &mode);
+            writer->CloseFile();
+            CHECK(mode == D::BalanceMode::Full);
+            CHECK(restored.Root().origin == root.origin);
+            CHECK(restored.Root().axes == root.axes);
+            CHECK(restored.Root().side == root.side);
+            CHECK(restored.BoundaryZones() == zones);
+            CHECK(restored.Topology().Generation() == tree.Generation());
+            CHECK(restored.Topology().Codec().Ordering() == ordering);
+            const auto mask = restoredHoles.Read();
+            for (DNDS::index row = 0; row < restored.Topology().OwnedCount(); ++row)
+                CHECK(mask.View()(row, 0) == (restored.Topology().OwnedNode(row).anchor[0] == 0));
+        }
+        MPI_Barrier(mpi.comm);
+        if (mpi.rank == 0)
+        {
+            const DNDS::MPIInfo single(MPI_COMM_SELF);
+            auto reader = std::make_shared<DNDS::Serializer::SerializerH5>(single);
+            reader->OpenFile(base + ".h5", true);
+            R::Array<uint8_t> restoredHoles;
+            auto restored = C::CartesianTreeMesh<dim>::ReadArchive(R::CommunicationContext::Duplicate(single.comm),
+                                                                   reader, "tree", restoredHoles, DNDS::Serializer::ArrayGlobalOffset_EvenSplit);
+            CHECK(restored.Topology().OwnedCount() == (level ? (DNDS::index(1) << (dim * level)) + (1 << dim) - 1 : 1));
+            reader->CloseFile();
+            std::filesystem::remove(base + ".h5");
+        }
+        MPI_Barrier(mpi.comm);
+        // Per-rank JSON uses exactly the same logical schema and owned flags.
+        auto json = std::make_shared<DNDS::Serializer::SerializerJSON>();
+        const auto local = base + "-" + std::to_string(mpi.rank) + ".json";
+        json->OpenFile(local, false);
+        mesh.WriteArchive(json, "tree", holes);
+        json->CloseFile();
+        json->OpenFile(local, true);
+        R::Array<uint8_t> decoded;
+        auto restored = C::CartesianTreeMesh<dim>::ReadArchive(context, json, "tree", decoded);
+        CHECK(restored.Topology().OwnedCount() == tree.OwnedCount());
+        json->CloseFile();
+        std::filesystem::remove(local);
+        if (holes.RowCount())
+        {
+            auto write = holes.Write();
+            write.View()(0, 0) = 2;
+        }
+        json->OpenFile(local, false);
+        CHECK_THROWS(mesh.WriteArchive(json, "tree", holes));
+        json->CloseFile();
+        std::filesystem::remove(local);
+    }
+}
+
+TEST_CASE("Cartesian archives preserve compact keys holes roots and read partitions")
+{
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckArchive<2>(order);
+        CheckArchive<3>(order);
     }
 }
 

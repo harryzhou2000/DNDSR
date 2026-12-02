@@ -14,6 +14,7 @@
 #include "Geom/Access/MeshMutation.hpp"
 #include "Geom/Unstructured/UnstructuredMeshState.hpp"
 #include "Geom/IO/NativeMeshSerialOutput.hpp"
+#include "Geom/IO/VTKHDFTypes.hpp"
 // Legacy field/output schedule types; no legacy mesh allocations are owned.
 #include "Geom/Compat/LegacyMeshDeviceView.hpp"
 
@@ -101,17 +102,8 @@ namespace DNDS::Geom
         Periodicity periodicInfo;
         Runtime::VersionTracker versions;
         std::vector<index> node2parentNode, node2bndNode, cell2parentCell;
-        struct HDF5OutSetting
-        {
-            size_t chunkSize = 0; ///< Zero selects contiguous storage. Positive sizes count dataset rows.
-            int deflateLevel = 0;
-            bool coll_on_data = false;
-            bool coll_on_meta = true;
-            bool sharedMesh = false; ///< Store immutable mesh datasets as relative HDF5 external links.
-            bool bitshuffleLZ4 = false;
-            std::string compression = "none";
-            int compressionLevel = 1;
-        } hdf5OutSetting;
+        using HDF5OutSetting = VTKHDFSettings;
+        HDF5OutSetting hdf5OutSetting;
         struct ElevationInfo
         {
             real RBFRadius = 1;
@@ -356,12 +348,7 @@ namespace DNDS::Geom
             double t, MPI_Comm commDup);
         /// Additional typed arrays. Integer cell rows follow the owned cell
         /// order; field arrays are identical across the output communicator.
-        struct VTKHDFExtraFields
-        {
-            std::vector<std::pair<std::string, SpanView<const int>>> cellIntegers;
-            std::vector<std::pair<std::string, std::vector<int>>> fieldIntegers;
-            std::vector<std::pair<std::string, std::vector<std::string>>> fieldStrings;
-        };
+        using VTKHDFExtraFields = Geom::VTKHDFExtraFields;
         /// Per-call settings avoid mutating the shared mesh for independent
         /// output consumers. The historical overload retains its ABI.
         void PrintParallelVTKHDFDataArray(

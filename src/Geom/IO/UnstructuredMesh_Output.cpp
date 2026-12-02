@@ -1,6 +1,8 @@
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/IO/NativeMeshOutput.hpp"
+#include "Geom/IO/VTKHDFOutput.hpp"
+#include "Geom/IO/ArchiveProtocol.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/IO/CGNS.hpp"
 #include "DNDS/IO/OutputDir.hpp"
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <set>
 
 #include <nanoflann.hpp>
 #include "Geom/Spatial/PointCloud.hpp"
@@ -1415,8 +1418,27 @@ namespace DNDS::Geom
         const tFGetVecData &vectorDataPoint,
         double t, MPI_Comm commDup, const HDF5OutSetting *settings, const VTKHDFExtraFields &extra)
     {
+        EntitySpace::CheckCommunicator(mpi.comm, commDup);
+        auto outputMPI = mpi;
+        outputMPI.comm = commDup;
+        CurrentOutputFieldCounts(*this, arraySiz, vecArraySiz, arraySizPoint, vecArraySizPoint, commDup);
+        auto retained = CurrentOutputRead(*this, commDup);
+        auto nativeOutput = NativeMeshOutput::Build(*CurrentNativeState(), outputMPI);
+        WriteVTKHDF(nativeOutput, outputMPI, mRank, std::move(fname), std::move(seriesName), t,
+                    settings ? *settings : hdf5OutSetting, extra, arraySiz, vecArraySiz, arraySizPoint, vecArraySizPoint,
+                    names, data, vectorNames, vectorData, namesPoint, dataPoint, vectorNamesPoint, vectorDataPoint);
+    }
+
+    void WriteVTKHDF(const NativeMeshOutput &nativeOutput, const MPIInfo &mpi, int mRank,
+                     std::string fname, std::string seriesName, double t, const VTKHDFSettings &hdf5OutSetting,
+                     const VTKHDFExtraFields &extra, int arraySiz, int vecArraySiz, int arraySizPoint, int vecArraySizPoint,
+                     const std::function<std::string(int)> &names, const std::function<real(int, index)> &data,
+                     const std::function<std::string(int)> &vectorNames, const std::function<real(int, index, rowsize)> &vectorData,
+                     const std::function<std::string(int)> &namesPoint, const std::function<real(int, index)> &dataPoint,
+                     const std::function<std::string(int)> &vectorNamesPoint, const std::function<real(int, index, rowsize)> &vectorDataPoint)
+    {
         const Serializer::HDF5Access hdf5Access(Serializer::HDF5Mutex());
-        const auto hdf5OutSetting = settings ? *settings : this->hdf5OutSetting;
+        const auto commDup = mpi.comm;
         const Serializer::HDF5Compression compression{hdf5OutSetting.deflateLevel, hdf5OutSetting.bitshuffleLZ4,
                                                       hdf5OutSetting.compression, hdf5OutSetting.compressionLevel};
         const bool profileOutput = std::getenv("DNDS_VTKHDF_PROFILE") != nullptr;
@@ -1436,12 +1458,11 @@ namespace DNDS::Geom
             profileCPU = cpu;
         };
         DNDS_check_throw_info(commDup != MPI_COMM_NULL, "VTKHDF output requires its output communicator");
-        EntitySpace::CheckCommunicator(mpi.comm, commDup);
         auto outputMPI = mpi;
         outputMPI.comm = commDup;
         FieldTransferDetail::LocalStage(outputMPI, [&]
                                         {
-            DNDS_check_throw_info(HasNativeState(), "mesh output requires native authority");
+            DNDS_check_throw_info(mRank >= 0 && mRank < mpi.size, "VTKHDF master rank is invalid");
             DNDS_check_throw_info(compression.Valid() && (!compression.Enabled() || hdf5OutSetting.chunkSize > 0) &&
                                       hdf5OutSetting.chunkSize <= size_t(std::numeric_limits<index>::max()),
                                   "invalid VTKHDF chunk/compression settings");
@@ -1453,9 +1474,6 @@ namespace DNDS::Geom
         MPI_Allreduce(MPI_IN_PLACE, settingsRange, 12, DNDS_MPI_INDEX, MPI_MIN, commDup);
         for (int i = 0; i < 6; ++i)
             DNDS_check_throw_info(settingsRange[i] == -settingsRange[i + 6], "VTKHDF settings differ between ranks");
-        CurrentOutputFieldCounts(*this, arraySiz, vecArraySiz, arraySizPoint, vecArraySizPoint, commDup);
-        auto retained = CurrentOutputRead(*this, commDup);
-        auto nativeOutput = NativeMeshOutput::Build(*CurrentNativeState(), outputMPI);
         profileMark("prepare_mesh");
         auto nativeCoordinates = nativeOutput.coordinates.Read();
         fname += ".vtkhdf";
@@ -1481,6 +1499,51 @@ namespace DNDS::Geom
                                             {
                 for (const auto &[name, values] : extra.cellIntegers)
                     DNDS_check_throw_info(values.size() == outputCellCount, "VTKHDF integer field row count differs"); });
+        std::string schema;
+        ArchiveProtocol::Local(outputMPI, [&]
+                               {
+            DNDS_check_throw_info(arraySiz >= 0 && vecArraySiz >= 0 && arraySizPoint >= 0 && vecArraySizPoint >= 0,
+                                  "VTKHDF callback counts must be nonnegative");
+            nlohmann::json description;
+            std::set<std::string> cellNames, pointNames, fieldNames;
+            const auto accept = [](auto &used, const std::string &name)
+            {
+                DNDS_check_throw_info(!name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos &&
+                    used.insert(name).second, "invalid or duplicate VTKHDF field name");
+            };
+            for (int i = 0; i < arraySiz; ++i) { accept(cellNames, names(i)); description["cell_scalar"].push_back(names(i)); }
+            for (int i = 0; i < vecArraySiz; ++i) { accept(cellNames, vectorNames(i)); description["cell_vector"].push_back(vectorNames(i)); }
+            for (int i = 0; i < arraySizPoint; ++i) { accept(pointNames, namesPoint(i)); description["point_scalar"].push_back(namesPoint(i)); }
+            for (int i = 0; i < vecArraySizPoint; ++i) { accept(pointNames, vectorNamesPoint(i)); description["point_vector"].push_back(vectorNamesPoint(i)); }
+            for (const auto &[name, values] : extra.cellIntegers) { accept(cellNames, name); description["cell_int"].push_back(name); }
+            for (const auto &[name, values] : extra.cellBytes)
+            {
+                accept(cellNames, name); description["cell_byte"].push_back(name);
+                DNDS_check_throw_info(values.size() == outputCellCount, "VTKHDF byte field row count differs");
+            }
+            for (const auto *list : {&extra.cellArrays, &extra.pointArrays})
+                for (const auto &[name, values] : *list)
+                {
+                    const bool cell = list == &extra.cellArrays;
+                    accept(cell ? cellNames : pointNames, name);
+                    DNDS_check_throw_info(values.GetDevice() == Runtime::Device::Host() && !values.Layout().IsVariable() &&
+                        values.Layout().Width() > 0 && values.Layout().Width() <= INT_MAX,
+                        "VTKHDF arrays need fixed positive CPU component widths");
+                    if (cell) DNDS_check_throw_info(values.RowCount() == outputCellCount, "VTKHDF cell array rows differ");
+                    else for (auto row : nativeOutput.pointSourceRows)
+                        DNDS_check_throw_info(row >= 0 && row < values.RowCount(), "VTKHDF point array rows differ");
+                    description[cell ? "cell_arrays" : "point_arrays"].push_back({name, values.Layout().Width()});
+                }
+            for (const auto &[name, values] : extra.fieldIntegers) { accept(fieldNames, name); description["field_int"].push_back({name, values}); }
+            for (const auto &[name, values] : extra.fieldStrings) { accept(fieldNames, name); description["field_string"].push_back({name, values}); }
+            for (const auto &[name, values] : extra.fieldReals)
+            {
+                accept(fieldNames, name); for (real v : values) DNDS_check_throw_info(std::isfinite(v), "nonfinite VTKHDF field metadata");
+                description["field_real"].push_back({name, values});
+            }
+            description["master"] = mRank; description["filename"] = fname; description["series"] = seriesName;
+            schema = description.dump(); });
+        Runtime::Detail::IOAgree(schema, outputMPI, false);
         auto sourcePointRow = [&](index row)
         { return nativeOutput.pointSourceRows.at(size_t(row)); };
 
@@ -1690,6 +1753,9 @@ namespace DNDS::Geom
             for (const auto &[name, values] : extra.cellIntegers)
                 H5_WriteDataset(CellData_group_id, name.c_str(), numberOfCells, vtkCellOffset, outputCellCount,
                                 H5T_STD_I32LE, H5T_NATIVE_INT, plist_id, dcpl_id, values.data(), -1);
+            for (const auto &[name, values] : extra.cellBytes)
+                H5_WriteDataset(CellData_group_id, name.c_str(), numberOfCells, vtkCellOffset, outputCellCount,
+                                H5T_STD_U8LE, H5T_NATIVE_UINT8, plist_id, dcpl_id, values.data(), -1);
 
             herr = H5Gclose(CellData_group_id), H5S_Close;
         }
@@ -1729,6 +1795,35 @@ namespace DNDS::Geom
             herr = H5Gclose(PointData_group_id), H5S_Close;
         }
 
+        const auto writeArrays = [&](const char *groupName, const VTKHDFArrayList &arrays, bool cells)
+        {
+            const hid_t group = H5Gopen(VTKHDF_group_id, groupName, H5P_DEFAULT);
+            DNDS_assert(group >= 0);
+            for (const auto &[name, array] : arrays)
+            {
+                const auto read = array.Read();
+                const index width = array.Layout().Width();
+                const index rows = cells ? outputCellCount : outputNodeCount;
+                std::vector<real> packed(CheckedSize::Multiply(size_t(rows), size_t(width)));
+                for (index i = 0; i < rows; ++i)
+                    for (index j = 0; j < width; ++j)
+                        packed[size_t(i * width + j)] = read.View()(cells ? i : sourcePointRow(i), j);
+                const hid_t creation = H5Pcreate(H5P_DATASET_CREATE);
+                if (chunkSize > 0)
+                {
+                    hsize_t chunks[]{hsize_t(chunkSize), hsize_t(width)};
+                    DNDS_assert(H5Pset_chunk(creation, width == 1 ? 1 : 2, chunks) >= 0);
+                    DNDS_assert(compression.Apply(creation) >= 0);
+                }
+                H5_WriteDataset(group, name.c_str(), cells ? numberOfCells : numberOfNodes,
+                                cells ? vtkCellOffset : vtkNodeOffset, rows, H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE,
+                                plist_id, creation, packed.data(), width == 1 ? -1 : int(width));
+                DNDS_assert(H5Pclose(creation) >= 0);
+            }
+            DNDS_assert(H5Gclose(group) >= 0);
+        };
+        writeArrays("CellData", extra.cellArrays, true);
+        writeArrays("PointData", extra.pointArrays, false);
         herr = H5Pclose(plist_id), H5S_Close;
         herr = H5Pclose(dcpl_id), H5S_Close;
         herr = H5Pclose(dcpl_id_3arr), H5S_Close;
@@ -1738,7 +1833,7 @@ namespace DNDS::Geom
 
         profileMark("close_file");
 
-        if (!extra.fieldIntegers.empty() || !extra.fieldStrings.empty())
+        if (!extra.fieldIntegers.empty() || !extra.fieldStrings.empty() || !extra.fieldReals.empty())
         {
             // The VTK reader uses variable-length strings. Parallel HDF5
             // cannot write them, so append the small common dictionary once
@@ -1765,6 +1860,8 @@ namespace DNDS::Geom
                 };
                 for (const auto &[name, values] : extra.fieldIntegers)
                     writeField(name, values.size(), H5T_STD_I32LE, H5T_NATIVE_INT, values.data());
+                for (const auto &[name, values] : extra.fieldReals)
+                    writeField(name, values.size(), H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, values.data());
                 if (!extra.fieldStrings.empty())
                 {
                     const hid_t type = H5Tcopy(H5T_C_S1);

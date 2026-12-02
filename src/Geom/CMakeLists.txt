@@ -92,6 +92,7 @@ Refinement/NativeMeshRefinement_Elevation.cpp
 Refinement/NativeMeshExtraction.cpp
 Geometry/NativeMeshSmoothing.cpp
 IO/NativeMeshOutput.cpp
+IO/PosedMeshOutput.cpp
 IO/NativeMeshSerialOutput.cpp
 Transition/MeshTransition.cpp
 Access/EntitySpace.cpp

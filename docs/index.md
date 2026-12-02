@@ -64,6 +64,7 @@ snapping and nonlinear checkpoints.
 | Mesh ownership, relation semantics, construction closure and ghost assembly | [Mesh connectivity and construction](architecture/MeshConnectivity.md) |
 | Single-root integer topology and Morton/Hilbert codes | [Dyadic tree geometry](architecture/DyadicTree.md) |
 | Adaptive Cartesian leaf mesh, split faces and CPU FV views | [Cartesian tree mesh](architecture/CartesianTreeMesh.md) |
+| Compact tree archives, BG holes and reusable posed VTKHDF | [Tree and posed mesh output](guides/tree_mesh_output.md) |
 | P1 simplex predicates, clipping and union-cover certificates | [P1 geometry queries](architecture/P1GeometryQueries.md) |
 | Original mapped P1 volume regularity and outer enclosures | [Mapped P1 geometry](architecture/MappedP1Geometry.md) |
 | Original P1 patch boundaries and box coverage | [P1 volume coverage](architecture/P1VolumeCoverage.md) |

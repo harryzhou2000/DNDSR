@@ -3,6 +3,7 @@
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
 #include "Geom/IO/NativeMeshOutput.hpp"
+#include "Geom/IO/PosedMeshOutput.hpp"
 #include "Geom/IO/NativeMeshCGNS.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Compat/NativeMeshLegacyArchive.hpp"
@@ -649,6 +650,98 @@ TEST_CASE("Output rejects unpublished authority before file creation and permits
     CHECK_THROWS(reader.PrintSerialPartPltBinaryDataArray("/unused/unpublished", 0, 0, {}, {}, {}, {}, 0, 1));
     CHECK(stamp.Valid());
     CHECK_NOTHROW(NativeMeshOutput::Build(*source->CurrentNativeState(), mpi));
+}
+
+TEST_CASE("Posed output shares reference geometry and remaps migrated fields by identity")
+{
+    const MPIInfo mpi(MPI_COMM_WORLD);
+    auto fixture = OverlapTest::BuildNativeFixture(mpi, true, 4);
+    auto reference = fixture.mesh;
+    auto output = PosedMeshOutput::Capture(*reference);
+    int token = mpi.rank == 0 ? int(getpid()) : 0;
+    MPI_Bcast(&token, 1, MPI_INT, 0, mpi.comm);
+    auto directory = std::filesystem::temp_directory_path() / ("dnds-posed-" + std::to_string(token));
+    if (mpi.rank == 0)
+        std::filesystem::create_directories(directory);
+    MPI_Barrier(mpi.comm);
+    auto serializer = make_ssp<Serializer::SerializerH5>(mpi);
+    serializer->OpenFile((directory / "reference.h5").string(), false);
+    reference->WriteNativeArchive(serializer, "mesh");
+    serializer->CloseFile();
+    for (int step = 0; step < 2; ++step)
+    {
+        if (step)
+            OverlapTest::RedistributeCurrent(fixture);
+        auto &mesh = *fixture.mesh;
+        auto holes = Runtime::BuildArrayRows<uint8_t>(size_t(mesh.NumCell()), [](size_t)
+                                                      { return 1; }, [&](size_t i, auto row)
+                                                      { row[0] = mesh.OriginalEntityId(EntityKind::Cell, DNDS::index(i)) % 3 == 0; }, 1);
+        auto cells = Runtime::BuildArrayRows<real>(size_t(mesh.NumCell()), [](size_t)
+                                                   { return 2; }, [&](size_t i, auto row)
+                                                   { row[0] = mesh.OriginalEntityId(EntityKind::Cell, DNDS::index(i)); row[1] = step; }, 2);
+        auto nodes = Runtime::BuildArrayRows<real>(size_t(mesh.Entities(EntityKind::Node).NumOwned()), [](size_t)
+                                                   { return 1; }, [&](size_t i, auto row)
+                                                   { row[0] = mesh.OriginalEntityId(EntityKind::Node, DNDS::index(i)); }, 1);
+        ElementsGeometry::RigidCayleyPath path;
+        path.translation = tPoint{.25, -.5, 0};
+        const auto pose = ElementsGeometry::RigidPose::At(path, double(step));
+        auto frame = output.Prepare(mesh, pose, holes, {{"identity_step", cells}}, {{"node_identity", nodes}});
+        const auto read = frame.CellArrays().at(0).second.Read();
+        const auto mask = frame.Holes().Read();
+        for (DNDS::index i = 0; i < reference->NumCell(); ++i)
+        {
+            const auto id = reference->OriginalEntityId(EntityKind::Cell, i);
+            CHECK(read.View()(i, 0) == id);
+            CHECK(read.View()(i, 1) == step);
+            CHECK(mask.View()(i, 0) == (id % 3 == 0));
+        }
+        const auto base = (directory / ("frame-" + std::to_string(step))).string();
+        serializer->OpenFile(base + ".h5", false);
+        frame.WriteArchive(serializer, "frame", "reference.h5#mesh", step);
+        serializer->CloseFile();
+        serializer->OpenFile(base + ".h5", true);
+        serializer->GoToPath("frame");
+        auto loaded = Runtime::ReadArray<uint8_t>(serializer, "holes", mpi);
+        CHECK(loaded.RowCount() == frame.Holes().RowCount());
+        const auto flags = loaded.Read();
+        for (DNDS::index i = 0; i < loaded.RowCount(); ++i)
+            CHECK(flags.View()(i, 0) == mask.View()(i, 0));
+        serializer->CloseFile();
+        frame.WriteVTKHDF(base, "", step, step == 0);
+    }
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+    {
+        int pointFiles = 0, topologyFiles = 0;
+        for (const auto &item : std::filesystem::directory_iterator(directory))
+        {
+            pointFiles += item.path().filename().string().find("dnds-vtk-points-") == 0;
+            topologyFiles += item.path().filename().string().find("dnds-vtk-topology-") == 0;
+        }
+        CHECK(pointFiles == 1);
+        CHECK(topologyFiles == 1);
+        for (int step = 0; step < 2; ++step)
+        {
+            auto file = H5Fopen((directory / ("frame-" + std::to_string(step) + ".vtkhdf")).c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            REQUIRE(file >= 0);
+            H5L_info_t link{};
+            REQUIRE(H5Lget_info(file, "/VTKHDF/Points", &link, H5P_DEFAULT) >= 0);
+            CHECK(link.type == H5L_TYPE_EXTERNAL);
+            CHECK(H5Lexists(file, "/VTKHDF/CellData/vtkGhostType", H5P_DEFAULT) == step);
+            auto ids = ReadCurrentOutputDataset(file, "/VTKHDF/CellData/identity_step");
+            auto mask = ReadCurrentOutputDataset(file, "/VTKHDF/CellData/Hole");
+            CHECK(ids.size() == 32);
+            CHECK(mask.size() == 16);
+            for (size_t i = 0; i < mask.size(); ++i)
+            {
+                CHECK(mask[i] == (int(ids[2 * i]) % 3 == 0));
+                CHECK(ids[2 * i + 1] == step);
+            }
+            H5Fclose(file);
+        }
+        std::filesystem::remove_all(directory);
+    }
+    MPI_Barrier(mpi.comm);
 }
 
 int main(int argc, char **argv)

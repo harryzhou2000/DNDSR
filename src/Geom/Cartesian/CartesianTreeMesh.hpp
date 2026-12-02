@@ -3,6 +3,8 @@
 #include "CartesianGeometry.hpp"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include "Geom/Access/MeshView.hpp"
+#include "DNDS/Serializer/SerializerBase.hpp"
+#include "Geom/IO/VTKHDFTypes.hpp"
 #include <numeric>
 #include <tuple>
 
@@ -150,6 +152,7 @@ namespace DNDS::Geom::Cartesian
         {
             Tree tree;
             CartesianRoot<dim> root;
+            std::array<int32_t, 2 * dim> boundaryZones{};
             index ownedFaces = 0;
             Runtime::Array<uint32_t> cells, faces;
             Runtime::Array<index> cellFaces, faceCells, cellOwners;
@@ -222,6 +225,7 @@ namespace DNDS::Geom::Cartesian
             context->LocalStage([&]
                                 {
                 state = std::make_shared<State>(tree, root);
+                state->boundaryZones = boundaryZones;
                 const auto neighbors = adjacent.leaves.Read();
                 std::map<Key, index> cellIndex;
                 std::vector<DyadicTree::LeafLocation<dim>> cells;
@@ -379,6 +383,25 @@ namespace DNDS::Geom::Cartesian
         Read AcquireRead() const { return Read(_state); }
         const Tree &Topology() const { return _state->tree; }
         const CartesianRoot<dim> &Root() const { return _state->root; }
+        const auto &BoundaryZones() const { return _state->boundaryZones; }
+        /// Collective compact owned-leaf checkpoint; holes are 0 active / 1 hole.
+        /// Ghosts and conforming faces are reconstructed on read. No geometry is expanded.
+        void WriteArchive(Serializer::SerializerBaseSSP serializer, const std::string &name,
+                          const Runtime::Array<uint8_t> &holes,
+                          DyadicTree::BalanceMode balance = DyadicTree::BalanceMode::Face) const;
+        static CartesianTreeMesh ReadArchive(std::shared_ptr<Runtime::CommunicationContext> context,
+                                             Serializer::SerializerBaseSSP serializer, const std::string &name, Runtime::Array<uint8_t> &holes,
+                                             Serializer::ArrayGlobalOffset partition = Serializer::ArrayGlobalOffset_Unknown,
+                                             DyadicTree::BalanceMode *balance = nullptr);
+        /// Output-only Quad4/Hex8 cells; cell arrays follow owned leaf order.
+        /// Hole=1 is retained as data; includeHoles=false additionally sets the
+        /// standard VTK hidden-cell ghost flag without changing array ordering.
+        void WriteVTKHDF(std::string filename, std::string series, double time,
+                         const VTKHDFArrayList &cellArrays, const Runtime::Array<uint8_t> &holes,
+                         bool includeHoles = true, const VTKHDFSettings &settings = {}) const;
         std::shared_ptr<const void> Publication() const { return _state; }
     };
 }
+
+#include "CartesianTreeArchive.tpp"
+#include "CartesianTreeOutput.tpp"
