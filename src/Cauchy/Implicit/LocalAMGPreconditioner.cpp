@@ -72,10 +72,11 @@ namespace DNDS::Cauchy
         // native DNDS blocks. It copies into its private provider storage; DNDS
         // neither assembles another matrix nor transposes, filters or converts.
         settings.blockFormat = Algebra::AmgXBlockFormat::RowMajor;
-        settings.guardedFlowInverse = !settings.robustACMInverse && n >= 5 && n <= 7;
         const auto &weights = problem.GeometricWeights();
         settings.geometricAggregation = true;
         settings.measureFirstCorrection = data.diagnostics;
+        // Mandatory Cauchy inverse: the adapter registers the custom guarded
+        // inverse/fallback for every level; native AmgX inversion is not allowed.
         data.provider = std::make_shared<Algebra::AmgXPreconditioner>(problem.Device(), settings);
 #ifdef DNDS_USE_CUDA
         if (problem.Space().GhostRows())

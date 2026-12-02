@@ -297,11 +297,11 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     settings.implicit.diagonal = "block";
     settings.implicit.linear.method = "amgx";
     CHECK(settings.implicit.linear.amgxAggregateSize == 2);
-    const auto defaults = C::NonlinearDetail::ResolveLinear(settings.implicit, false);
+    const auto defaults = C::NonlinearDetail::ResolveLinear(settings.implicit);
     CHECK(defaults.amgxAggregateSize == 2);
     CHECK(defaults.amgMaxLevels == 6);
     settings.implicit.linear.amgxAggregateSize = 0;
-    CHECK(C::NonlinearDetail::ResolveLinear(settings.implicit, false).amgxAggregateSize == 2);
+    CHECK(C::NonlinearDetail::ResolveLinear(settings.implicit).amgxAggregateSize == 2);
     settings.implicit.linear.amgxAggregateSize = 8;
     settings.implicit.linear.amgMaxLevels = 10;
     settings.implicit.linear.stopping = "fixedCount";
@@ -311,7 +311,7 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     CHECK(restored.numerics.reconstructionSolver.amgxStorage == "native");
     CHECK(restored.numerics.reconstructionSolver.amgxCycles == 2);
     CHECK(restored.implicit.linear.matrixStorage.amgxStorage == "native");
-    const auto flow = C::NonlinearDetail::ResolveLinear(restored.implicit, false);
+    const auto flow = C::NonlinearDetail::ResolveLinear(restored.implicit);
     CHECK(flow.amgxAggregateSize == 8);
     CHECK(flow.amgMaxLevels == 10);
     CHECK_THROWS_WITH(C::SimulationConfig::Resolve({{"defaults", {{"implicit", {{"linear", {{"amgMaxLevels", 0}}}}}}}}, 1),

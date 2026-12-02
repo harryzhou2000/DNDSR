@@ -202,7 +202,7 @@ namespace DNDS::Cauchy
             execution.reductions = discrete.Reductions();
             execution.streams = LinearExecution::Streams{stream, executionOwner ? executionOwner->CommunicationStream() : stream};
             linear = std::make_unique<DofLinearSolver>(problem, state, [&](auto &field)
-                                                       { return discrete.BindHalo(field); }, NonlinearDetail::ResolveLinear(settings, discrete.Equation().IsACM()), execution);
+                                                       { return discrete.BindHalo(field); }, NonlinearDetail::ResolveLinear(settings), execution);
         }
         OptionalRef<IterationChecks> QueuedChecks() const
         {

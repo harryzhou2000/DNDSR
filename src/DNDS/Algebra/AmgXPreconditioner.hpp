@@ -23,14 +23,6 @@ namespace DNDS::Algebra
         real relaxation = 0.75;
         AmgXBlockFormat blockFormat = AmgXBlockFormat::RowMajor;
         int aggregateSize = 2;
-        /// Use DNDSR's row-scaled partial-pivot LU / filtered SVD for every
-        /// FP64 ACM block-Jacobi level, including coefficient-only refresh.
-        bool robustACMInverse = false;
-        /// FP64 5/6/7 blocks only: native-order Gauss-Jordan for finite blocks
-        /// passing scale/pivot/growth guards; exceptional blocks replay the
-        /// original diagonal through row-max-scaled LU / filtered SVD. Distinct
-        /// from robustACMInverse, which applies the normalized policy to all rows.
-        bool guardedFlowInverse = false;
         /// Freeze aggregation from supplied face conductances and refresh only
         /// numeric coarse operators and smoother data on coefficient changes.
         bool geometricAggregation = false;
@@ -76,6 +68,9 @@ namespace DNDS::Algebra
     };
 
     /** Single-device FP64 AMG for one rank's owned-owned principal matrix.
+     * All hierarchies register the same application-owned guarded GJ / row-max
+     * LU-SVD inverse, including numeric refresh and runtime-selected widths.
+     * There is no native AmgX inversion fallback or equation-system selector.
      * DNDS owns the global operator and every MPI operation. This adapter never
      * receives a communicator. CSR includes all entries of coupled blocks;
      * callers must not discard off-rank contributions from their global operator.

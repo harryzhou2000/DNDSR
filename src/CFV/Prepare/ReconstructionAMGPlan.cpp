@@ -126,6 +126,8 @@ namespace DNDS::CFV
         data.neighbors.SetName("CFV/AMG/neighbors", DNDS_ALLOCATION_SITE());
         data.boundaryOffsets.SetName("CFV/AMG/boundaryOffsets", DNDS_ALLOCATION_SITE());
         settings.blockFormat = Algebra::AmgXBlockFormat::RowMajor;
+        // Cauchy reconstruction AMG must use the adapter's custom inverse with
+        // fallback too, including runtime-selected modal widths and coarse levels.
         data.provider = std::make_unique<Algebra::AmgXPreconditioner>(context.device, settings);
         data.provider->SetPattern(data.offsets, data.columns, int(n), false);
         if (storage == ReconstructionAMGStorage::NativeStorage)

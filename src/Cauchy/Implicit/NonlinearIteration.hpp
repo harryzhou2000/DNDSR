@@ -57,7 +57,7 @@ namespace DNDS::Cauchy::NonlinearDetail
         result.amgxNativeStorage = settings.matrixStorage.amgxStorage == "native";
         return result;
     }
-    inline LinearSolveSettings ResolveLinear(const ImplicitSettings &settings, bool acm)
+    inline LinearSolveSettings ResolveLinear(const ImplicitSettings &settings)
     {
         LinearSolveSettings result;
         result.method = settings.linear.method;
@@ -69,7 +69,6 @@ namespace DNDS::Cauchy::NonlinearDetail
         result.relativeTolerance = settings.linear.relativeTolerance;
         result.absoluteTolerance = settings.linear.absoluteTolerance;
         result.sgsSweeps = settings.sgs.sweeps;
-        result.robustACMInverse = acm;
         if (settings.linear.amgxAggregateSize != 0)
             result.amgxAggregateSize = settings.linear.amgxAggregateSize;
         result.amgMaxLevels = settings.linear.amgMaxLevels;

@@ -2,7 +2,7 @@
 
 namespace DNDS::Algebra
 {
-    /// Completed diagnostic counts for the guarded 5/6/7 block inverse. Reason
+    /// Completed diagnostic counts for the custom block inverse. Reason
     /// counts can overlap; truncatedModes counts discarded singular directions.
     struct GuardedAmgXInverseStatistics
     {
@@ -17,4 +17,10 @@ namespace DNDS::Algebra
     int ComputeGuardedAmgXBlockInverse(int rows, int width, const int *diag,
                                        const double *values, double *inverse,
                                        GuardedAmgXInverseStatistics *statistics = nullptr);
+
+    /// AmgX C callback: the same guarded GJ / row-max LU-SVD family for every
+    /// caller. Widths 1..10 and 19 are runtime-selected compiled specializations;
+    /// other widths fail explicitly. Width 1 retains the checked scalar diagonal.
+    int ComputeAmgXBlockInverse(int rows, int width, const int *diag,
+                                const double *values, double *inverse);
 }

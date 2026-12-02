@@ -36,7 +36,6 @@ namespace DNDS::Cauchy
         int jacobiLocalSweeps = 1;
         int amgxAggregateSize = 2;
         int amgMaxLevels = 6;
-        bool robustACMInverse = false;
         /// Optional block-inverse residual corrections: 0 preserves the
         /// original policy, 1..3 preserves the SVD cutoff/retained subspace.
         /// Applies to SGS/Jacobi, not ILU or provider-owned AMG inverses.

@@ -18,12 +18,15 @@ namespace DNDS::Direct
         DNDS_DEVICE_CALLABLE real operator()(int i, int j) const { return values[i + N * j]; }
     };
 
-    /** @brief Allocation-free partial-pivot LU for the 5/6/7 block experiment.
+    /** @brief Allocation-free partial-pivot LU retained for small-block inversion.
      * @details P*A=L*U. Solve and transpose-solve use the same factorization.
      * ConditionReciprocal implements the Hager/Higham 1-norm estimator used by
      * Eigen PartialPivLU::rcond: at most four sign/simplex iterations followed
      * by the alternating-vector safeguard. Thus the CPU guard is preserved;
      * using pivot ratios or an exact inverse norm here would change the policy.
+     * Cauchy's AmgX inverse uses this algorithm after a rejected Gauss-Jordan
+     * block. Keep the LU implementation available independently for numerical
+     * inspection and comparison; it is not a physics-specific inverse family.
      */
     template <int N>
     struct SmallPartialPivLU

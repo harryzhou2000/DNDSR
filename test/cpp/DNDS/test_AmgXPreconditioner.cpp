@@ -12,11 +12,11 @@
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 
-TEST_CASE("Guarded flow Gauss-Jordan replays exceptional original diagonals")
+TEST_CASE("Guarded Gauss-Jordan replays exceptional original diagonals")
 {
     const auto device = R::Device::CUDA(0);
     const auto context = R::ExecutionContext::CUDA(0);
-    for (const int width : {5, 6, 7})
+    for (const int width : {2, 3, 4, 5, 6, 7, 8, 9, 10, 19})
     {
         CAPTURE(width);
         constexpr int rows = 47; // Incomplete final warp/group, noncontiguous diagonals.
@@ -291,7 +291,7 @@ TEST_CASE("Single-device AmgX applies a fixed linear local preconditioner and re
     REQUIRE(DNDS::Algebra::AmgXPreconditioner::Available());
     // Each physical cell remains one native block row through aggregation,
     // restriction and smoothing, including the RANS widths six and seven.
-    for (const I components : {1, 2, 3, 4, 5, 6, 7, 8, 9, 19})
+    for (const I components : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 19})
     {
         INFO("components = ", components);
         constexpr I cells = 31;
@@ -468,7 +468,7 @@ TEST_CASE("Native matrix attachment shares values with fixed-cycle upload equiva
 {
     // One inline/native operator, one provider-private uploaded copy. Exercise
     // ordinary flow and the largest modal width without component padding.
-    for (const I width : {I(5), I(6), I(7), I(19)})
+    for (const I width : {I(4), I(5), I(6), I(7), I(19)})
         for (const bool separate : {false, true})
         {
             CAPTURE(width);
@@ -513,7 +513,6 @@ TEST_CASE("Native matrix attachment shares values with fixed-cycle upload equiva
             R::Array<double> expected(hostRhs.Layout(), device), actual(hostRhs.Layout(), device);
             DNDS::Algebra::AmgXSettings settings;
             settings.geometricAggregation = separate;
-            settings.guardedFlowInverse = width >= 5 && width <= 7;
             settings.aggregateSize = 4;
             settings.minCoarseRows = 3;
             DNDS::Algebra::AmgXPreconditioner upload(device, settings), attached(device, settings);
@@ -640,7 +639,6 @@ TEST_CASE("ACM block Jacobi preserves a null component through every geometric l
             o.View()(cells, 0) = 2 * cells;
         }
         DNDS::Algebra::AmgXSettings settings;
-        settings.robustACMInverse = true;
         settings.geometricAggregation = true;
         settings.minCoarseRows = 2;
         settings.relaxation = 1;
@@ -674,6 +672,9 @@ TEST_CASE("ACM block Jacobi preserves a null component through every geometric l
             const auto snapshot = provider.MemorySnapshot();
             CHECK(snapshot.levels.size() > 1);
             CHECK(snapshot.copies.numericRefreshes == scale - 1);
+            // Retained restriction/contributor maps promise fixed topology.
+            // A changed pattern must create a new application provider.
+            CHECK_THROWS(provider.SetPattern(offsets, columns, width, true));
             const auto result = x.To(R::Device::Host());
             const auto read = result.Read();
             for (int cell = 0; cell < cells; ++cell)
@@ -723,7 +724,6 @@ TEST_CASE("ACM block Jacobi converges for the finite SUBOFF diagonal after 49 re
         }
     }
     DNDS::Algebra::AmgXSettings settings;
-    settings.robustACMInverse = true;
     settings.relaxation = 1;
     DNDS::Algebra::AmgXPreconditioner provider(device, settings);
     provider.SetPattern(offsets, columns, width);
@@ -742,11 +742,11 @@ TEST_CASE("ACM block Jacobi converges for the finite SUBOFF diagonal after 49 re
         CHECK(read.View()(i, 0) == doctest::Approx(exact[i]).epsilon(1e-6));
 }
 
-TEST_CASE("Robust ACM block inverse supports all accepted widths including 1..10 and 19")
+TEST_CASE("Custom block inverse supports all accepted widths including 1..10 and 19")
 {
     const auto device = R::Device::CUDA(0);
     const auto context = R::ExecutionContext::CUDA(0);
-    for (const int width : {1, 2, 3, 7, 10, 19})
+    for (const int width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 19})
     {
         CAPTURE(width);
         constexpr int cells = 4;
@@ -776,7 +776,6 @@ TEST_CASE("Robust ACM block inverse supports all accepted widths including 1..10
             o.View()(cells, 0) = cells;
         }
         DNDS::Algebra::AmgXSettings settings;
-        settings.robustACMInverse = true;
         settings.maxLevels = 1;
         settings.coarseSweeps = 1;
         settings.relaxation = 1;

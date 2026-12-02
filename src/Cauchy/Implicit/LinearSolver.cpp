@@ -359,9 +359,10 @@ namespace DNDS::Cauchy
                 if (UsesAMG(settings))
                 {
                     Algebra::AmgXSettings amgx;
-                    amgx.robustACMInverse = settings.robustACMInverse;
                     amgx.aggregateSize = settings.amgxAggregateSize;
                     amgx.maxLevels = settings.amgMaxLevels;
+                    // Every Cauchy mean/pMG AMG owner must retain the custom
+                    // inverse/fallback registered by LocalAMG's adapter.
                     localAMG = std::make_unique<LocalAMGPreconditioner>(*problem, amgx);
                 }
                 else if (UsesCPUAMG(settings))
@@ -965,7 +966,7 @@ namespace DNDS::Cauchy
                                   "invalid linear solver controls");
             DNDS_check_throw_info((!settings.exchangeBetweenSweeps || EffectiveLinearProvider(settings) == "sgs"),
                                   "inter-scan exchange requires SGS"); });
-            const std::array<int64_t, 24> integers{settings.method == "gmres" ? 1 : settings.method == "ilu"  ? 2
+            const std::array<int64_t, 23> integers{settings.method == "gmres" ? 1 : settings.method == "ilu"  ? 2
                                                                                 : settings.method == "jacobi" ? 3
                                                                                 : settings.method == "amgx"   ? 4
                                                                                 : settings.method == "amg"    ? 5
@@ -981,7 +982,7 @@ namespace DNDS::Cauchy
                                                                                    : settings.iluOrdering == "boostMmd"   ? 3
                                                                                    : settings.iluOrdering == "metis"      ? 4
                                                                                                                           : 0,
-                                                   settings.iluPreconditionerCorrections, settings.jacobiLocalSweeps, settings.residualCheckInterval, int(prototype.Device().space), settings.diagonalInverseRefinement, settings.cudaDiagonalInverse == "guardedLU", settings.cudaJacobiMapping == "componentGroup", settings.amgxAggregateSize, settings.amgMaxLevels, settings.robustACMInverse};
+                                                   settings.iluPreconditionerCorrections, settings.jacobiLocalSweeps, settings.residualCheckInterval, int(prototype.Device().space), settings.diagonalInverseRefinement, settings.cudaDiagonalInverse == "guardedLU", settings.cudaJacobiMapping == "componentGroup", settings.amgxAggregateSize, settings.amgMaxLevels};
             auto lowest = integers, highest = integers;
             const std::array<real, 2> tolerances{settings.relativeTolerance, settings.absoluteTolerance};
             auto lowTolerance = tolerances, highTolerance = tolerances;
