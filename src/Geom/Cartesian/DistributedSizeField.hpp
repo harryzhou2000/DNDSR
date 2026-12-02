@@ -197,10 +197,11 @@ namespace DNDS::Geom::Cartesian
                 DNDS_check_throw_info(tree.OwnedNode(row).level <= settings.maximumLevel, "input BG tree exceeds admitted depth"); });
         DistributedSizeUpdateCounters measured;
         measured.tree.peakLocalLeaves = tree.OwnedCount();
+        std::optional<std::vector<real>> finalCoarseningCaps;
         if (settings.allowCoarsening)
             for (unsigned round = 0; round <= tree.Topology().Height(); ++round)
             {
-                const auto caps = EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field);
+                auto caps = EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field);
                 std::vector<uint8_t> eligible;
                 std::vector<DyadicTree::DyadicNodeKey<dim>> parents;
                 std::map<DyadicTree::DyadicNodeKey<dim>, size_t> parentIndices;
@@ -230,13 +231,19 @@ namespace DNDS::Geom::Cartesian
                         if (eligible[size_t(row)]) eligible[size_t(row)] = compatible[parentIndices.at(*tree.Topology().Parent(tree.OwnedNode(row)))]; });
                 auto next = tree.CoarsenOwned(eligible, nullptr, &measured.tree.coarseningExchange);
                 if (next.Generation() == tree.Generation())
+                {
+                    // The refinement scan starts on this identical partition
+                    // with the same provider, geometry and field version.
+                    finalCoarseningCaps = std::move(caps);
                     break;
+                }
                 ++measured.tree.coarseningRounds;
                 tree = std::move(next);
             }
         for (unsigned round = 0; round <= tree.Topology().Height(); ++round)
         {
-            const auto caps = EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field);
+            const auto caps = finalCoarseningCaps ? std::move(*finalCoarseningCaps) : EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field);
+            finalCoarseningCaps.reset();
             std::vector<uint8_t> refine;
             context->LocalStage([&]
                                 {

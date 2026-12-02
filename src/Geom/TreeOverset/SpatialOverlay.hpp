@@ -59,7 +59,9 @@ namespace DNDS::Geom::TreeOverset
             std::vector<MaterialCell> supportGeometry;
             std::vector<OverlayIncidence> support;
             Runtime::Array<index> leafSupport;
-            std::optional<Runtime::RowTransferPlan> route;
+            Runtime::Array<DyadicTree::LeafLocation<dim>> ownedHits;
+            std::vector<ElementsGeometry::QueryBox> ownedBounds;
+            std::optional<Runtime::RowTransferPlan> route, geometryRoute;
             OverlayCounters counters;
             State(DyadicTree::DistributedDyadicTree<dim> t, Cartesian::CartesianRoot<dim> r, uint64_t v)
                 : tree(std::move(t)), root(r), revision(v) {}
@@ -102,6 +104,7 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(std::isfinite(radius) && radius >= 0, "invalid body support padding");
                 std::set<std::tuple<uint32_t, MaterialRole, index>> unique;
                 boxes.reserve(result->owned->size());
+                result->ownedBounds.reserve(result->owned->size());
                 for (const auto &cell : *result->owned)
                 {
                     cell.Validate(dim);
@@ -115,7 +118,8 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(status == ElementsGeometry::QueryStatus::Inside,
                                           "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
                     const ElementsGeometry::PosedGeometryView posed(cell.Geometry(), result->poses[cell.body]);
-                    boxes.push_back(*world.LatticeEnclosure(world.Expand(posed.Bounds(), padding[cell.body]), true));
+                    result->ownedBounds.push_back(posed.Bounds());
+                    boxes.push_back(*world.LatticeEnclosure(world.Expand(result->ownedBounds.back(), padding[cell.body]), true));
                 }
                 geometry = Runtime::BuildArrayRows<real>(result->owned->size(), [](size_t) { return size_t(41); },
                     [&](size_t row, auto out)
@@ -149,6 +153,7 @@ namespace DNDS::Geom::TreeOverset
             context->LocalStage([&]
                                 {
                 result->counters.treeQueries = touched.counters;
+                result->ownedHits = touched.leaves;
                 peers.resize(size_t(mpi.size));
                 const auto read = touched.leaves.Read();
                 for (size_t row = 0; row < result->owned->size(); ++row)
@@ -202,7 +207,7 @@ namespace DNDS::Geom::TreeOverset
                 result->counters.routeRequestRows = requests.size()+geometryRequests.size();
                 result->counters.uniqueSupportGeometry = geometryRequests.size(); });
             result->route.emplace(context, index(result->owned->size()), index(requests.size()), requests);
-            const Runtime::RowTransferPlan geometryRoute(context, index(result->owned->size()), index(geometryRequests.size()), geometryRequests);
+            const auto &geometryRoute = result->geometryRoute.emplace(context, index(result->owned->size()), index(geometryRequests.size()), geometryRequests);
             const Runtime::PayloadPlan payload(geometryRoute, geometry.Layout(), Runtime::ElementSchema::Arithmetic<real>());
             Runtime::Array<real> received;
             context->LocalStage([&]
@@ -260,7 +265,10 @@ namespace DNDS::Geom::TreeOverset
             return {cell.Geometry(), _state->poses.at(cell.body)};
         }
         auto ReadLeafSupport() const { return _state->leafSupport.Read(); }
+        auto ReadOwnedHits() const { return _state->ownedHits.Read(); }
+        const auto &OwnedBounds() const { return _state->ownedBounds; }
         const Runtime::RowTransferPlan &SourceToSupport() const { return *_state->route; }
+        const Runtime::RowTransferPlan &SourceToGeometry() const { return *_state->geometryRoute; }
         const OverlayCounters &Counters() const { return _state->counters; }
         uint64_t Revision() const { return _state->revision; }
         std::shared_ptr<const void> Publication() const { return _state; }

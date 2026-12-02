@@ -3,6 +3,7 @@
 #include "Geom/Elements/Elements.hpp"
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -265,6 +266,7 @@ namespace DNDS::Geom::ElementsGeometry
     /// survives construction. Query-specific clipped pieces remain temporary.
     class PreparedSimplex
     {
+        friend class PlanarCoverIndex;
         struct Data;
         std::shared_ptr<const Data> _data;
         PreparedSimplex(P1GeometryView reference, const RigidPose *pose);
@@ -280,6 +282,21 @@ namespace DNDS::Geom::ElementsGeometry
         PointCellResult PointCell(const GeometryPoint &point) const;
         ClipResult ClipCellBox(const QueryBox &box) const;
         std::shared_ptr<const void> Publication() const { return _data; }
+    };
+
+    /// Local acceleration for repeated positive-area XY box queries on selected
+    /// subsets of the same prepared Tri3/Quad4 table. Opposite full edges
+    /// cancel only when both rows occur in the individual query. Uncertain
+    /// delegates to CertifySimplexUnionBox, including for unsupported cells.
+    class PlanarCoverIndex
+    {
+        struct Data;
+        std::unique_ptr<Data> _data;
+
+    public:
+        explicit PlanarCoverIndex(const std::vector<std::optional<PreparedSimplex>> &cells);
+        ~PlanarCoverIndex();
+        QueryStatus Classify(const std::vector<size_t> &rows, const QueryBox &box);
     };
 
     struct UnionCoverResult

@@ -362,9 +362,9 @@ namespace DNDS::Geom::TreeOverset
                         padding.push_back(settings.margins.SupportRadius(body));
                     } });
                 ++counters.assemblies;
-                auto overlay = SpatialOverlay<dim>::Build(tree, root, material, padding, id + 1, poses, settings.geometry);
+                auto overlay = SpatialOverlay<dim>::Build(tree, root, std::move(material), padding, id + 1, poses, settings.geometry);
                 check("overlay");
-                auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint);
+                auto result = Assembly<dim>::Prepare(std::move(overlay), settings.margins, checkpoint, source ? &source->assembly : nullptr);
                 counters.overlays.push_back(result.Overlay().Counters());
                 counters.assemblyPasses.push_back(result.Counters());
                 return result;

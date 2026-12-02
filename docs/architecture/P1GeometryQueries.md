@@ -117,6 +117,25 @@ must remain separate in TreeOverset.
 
 ## Local union coverage
 
+`PlanarCoverIndex` accelerates repeated XY queries against subsets of a
+prepared Tri3/convex Quad4 table. It pairs full material edges within the
+same rigid pose, normalizing each polygon's winding. An opposite edge cancels
+only when its partner occurs in the current subset. Duplicate, unmatched and
+partially shared edges stay in the contour. Conservative world edge bounds
+exclude contact with the entire closed query box. Away from these residual
+edges the sum of the polygon indicators is constant almost everywhere, since
+each crossing of a cancelled edge contributes opposite jumps. An exact
+off-edge probe of multiplicity one therefore proves a single cover. Closure
+includes every box boundary point. Multiplicity zero proves absence of cover.
+A probe on an edge, multiple coverage, invalid input geometry or a possible
+residual crossing delegates the query to the full union kernel.
+
+For a contained planar Quad4 point the implementation reconstructs the exact
+quadratic of each oriented parameter line. A floating estimate and a rational
+Newton step nominate a depth-64 dyadic bin. Exact endpoint signs accept the
+same interval as bisection, including exact grid roots. A failed nomination
+uses rational bisection of the scalar polynomial. Affine roots remain exact.
+
 `CertifySimplexUnionBox` first clips each local simplex once. If the summed
 exact measure is below the box measure, subadditivity proves absence of
 coverage even for overlapping input. If the measures are equal, it checks

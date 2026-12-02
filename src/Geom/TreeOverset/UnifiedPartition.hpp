@@ -86,27 +86,26 @@ namespace DNDS::Geom::TreeOverset
                 result->counters.localMaterialRows = materialWork.size();
                 result->counters.localLeafRows = leafWork.size();
                 result->counters.localIncidenceRows = overlay.Support().size(); });
-            const auto located = tree.IntersectBoxes(queries);
             std::vector<std::array<uint64_t, 2>> deposits;
             std::vector<std::vector<index>> peers;
             Runtime::Array<uint64_t> anchorCodes;
             context->LocalStage([&]
                                 {
-                result->counters.anchors = located.counters;
-                const auto read = located.leaves.Read();
+                const auto read = overlay.ReadOwnedHits();
                 peers.resize(size_t(mpi.size));
                 deposits.reserve(queries.size());
                 for (size_t row = 0; row < queries.size(); ++row)
                 {
                     const auto hits = read.View()[row];
-                    DNDS_check_throw_info(!hits.empty(), "placement anchor has no BG leaf");
-                    auto anchor = hits[0];
-                    auto code = tree.Codec().Interval(anchor.key).begin;
+                    DyadicTree::LeafLocation<dim> anchor;
+                    auto code = std::numeric_limits<uint64_t>::max();
                     for (const auto &hit : hits)
                     {
+                        if (!tree.Bounds(hit.key).Intersects(queries[row])) continue;
                         const auto next = tree.Codec().Interval(hit.key).begin;
                         if (next < code) { code = next; anchor = hit; }
                     }
+                    DNDS_check_throw_info(anchor.owner >= 0, "placement anchor has no BG leaf");
                     // Closed contacts and outward rounding may yield ties.
                     // Lowest curve interval is the agreed placement rule.
                     result->anchors[row] = code;
@@ -128,7 +127,7 @@ namespace DNDS::Geom::TreeOverset
                 } });
             result->cuts = balancedCuts ? tree.WeightedCuts(result->leafWeights) : tree.Directory().Cuts();
             const DyadicTree::SfcPartition candidate(result->cuts, tree.Topology().RootEnd());
-            const Runtime::PayloadPlan anchorPayload(overlay.SourceToSupport(), anchorCodes.Layout(), Runtime::ElementSchema::Arithmetic<uint64_t>());
+            const Runtime::PayloadPlan anchorPayload(overlay.SourceToGeometry(), anchorCodes.Layout(), Runtime::ElementSchema::Arithmetic<uint64_t>());
             Runtime::Array<uint64_t> supportAnchors;
             context->LocalStage([&]
                                 { supportAnchors = Runtime::Array<uint64_t>(anchorPayload.DestinationLayout()); });
@@ -160,7 +159,7 @@ namespace DNDS::Geom::TreeOverset
                 for (size_t row = 0; row < overlay.Support().size(); ++row)
                 {
                     const auto &support = overlay.Support()[row];
-                    const auto anchor = read.View()(row, 0);
+                    const auto anchor = read.View()(size_t(support.geometryRow), 0);
                     const int futureBG = candidate.Owner(tree.Codec().Interval(tree.OwnedNode(support.leaf)).begin);
                     const bool remote = support.sourceRank != mpi.rank;
                     const bool futureRemote = candidate.Owner(anchor) != futureBG;
@@ -172,7 +171,7 @@ namespace DNDS::Geom::TreeOverset
                     }
                     else { ++totals[3]; totals[4] += remote; totals[6] += futureRemote; }
                 }
-                const auto &route = overlay.SourceToSupport();
+                const auto &route = overlay.SourceToGeometry();
                 for (int rank = 0; rank < mpi.size; ++rank)
                     if (rank != mpi.rank)
                     {

@@ -226,7 +226,13 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
         // exact coverage or FG decisions. Exercise strict box rejection while
         // retaining every actual closed contact with the padded query.
         const auto wideOverlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, false), {.125}, 3);
-        const auto wideAssembly = O::Assembly<2>::Prepare(wideOverlay, margins);
+        const auto wideAssembly = O::Assembly<2>::Prepare(wideOverlay, margins, {}, &assembly);
+        CHECK(wideAssembly.Counters().gapLayoutReused);
+        CHECK(Sum(wideAssembly.Counters().reusedCornerSamples) > 0);
+        CHECK(Sum(wideAssembly.Counters().activeSentBytes) == Sum(wideOverlay.Counters().remoteGeometrySentRows));
+        auto changedGap = margins;
+        changedGap.clearance *= 2;
+        CHECK_FALSE(O::Assembly<2>::Prepare(wideOverlay, changedGap, {}, &wideAssembly).Counters().gapLayoutReused);
         CHECK(Sum(wideAssembly.Counters().coverBoxRejects) > 0);
         CHECK(GlobalFixtureActivity(wideAssembly, oracle, false) == fg);
         CHECK(GlobalBGActivity(wideAssembly, 4) == bg);

@@ -214,12 +214,33 @@ bound for `s+mu_i`.
    FG union represented solid. Duplicates cannot fake coverage. A resource
    cap returns uncertainty and keeps BG active.
 
-For simplex/planar patches, the union kernel first tries an exact clipped-measure certificate with checked
+For planar patches, a local index first cancels opposite selected edges and
+checks the residual contour and probe multiplicity. Its certificate and
+fallback conditions are described in [P1 geometry queries](P1GeometryQueries.md).
+For remaining simplex/planar patches the union kernel tries an exact clipped-measure certificate with checked
 local disjointness; overlapping support uses convex subtraction. This avoids
 repeated subtraction fragments for ordinary mesh partitions without treating
 a duplicate or an overlap-plus-gap as covered. Both paths certify the same
 selected FG/solid union. Counters distinguish box pair comparisons, exact
 overlap tests, partition certificates and subtraction work.
+
+Within one assembly, repeated material-cell/lattice-corner queries share the
+same tag, persistent donor, represented score and interpolation-error interval.
+FG hole A reduces all local incidences to one minimum vote per material cell
+and serving rank. B queries the shared Q1 field over its entire guard. When
+all nodal gap enclosures on a finite leaf have one strict positive sign or
+have nonpositive upper bounds, the convex Q1 weights decide the sign on
+every touched subpiece. Mixed bounds use the restricted piece test.
+The overlay's retained owner-side hits also serve smaller guard and
+placement-anchor queries after filtering against their own bounds.
+
+Each update obtains new base labels, selected FG cells and BG witnesses.
+The gap neighborhood and its remote-row route can be shared by consecutive
+epochs with the same tree publication, root frame and physical clearance.
+Each consumer reads fresh local base rows and fetches each required remote
+base row once per serving peer. Topology, ownership, root or clearance changes
+rebuild the neighborhood. Scratch and retained support scale with the
+material and leaves owned, requested or served on that rank.
 
 A patch containing mapped volumes instead uses exact original-face cancellation,
 certified residual-boundary exclusion and an interior witness. Matching curved

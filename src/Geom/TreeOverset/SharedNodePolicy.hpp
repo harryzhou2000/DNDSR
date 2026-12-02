@@ -23,6 +23,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t guardIncidences = 0, fetchedLeaves = 0, nodeEvaluations = 0, finiteComparisons = 0;
         uint64_t soleCandidate = 0, acceptedMargin = 0, foreignWall = 0, nonfiniteGuard = 0, failedMargin = 0;
         uint64_t boundaryPermission = 0, finiteBoxReject = 0, finitePieceTests = 0;
+        uint64_t uniformGapComparisons = 0;
         uint64_t sentBytes = 0, receivedBytes = 0;
         real maximumSourceError = 0, maximumGapLipschitz = 0;
         SharedFieldCounters field;
@@ -45,31 +46,43 @@ namespace DNDS::Geom::TreeOverset
         const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
         std::vector<size_t> materialRows;
         std::vector<DyadicTree::LatticeBox<dim>> boxes;
+        std::vector<real> guardRadii;
+        bool reuseHits = true;
         std::vector<ElementsGeometry::QueryBox> cells, guards;
         context->LocalStage([&]
                             {
             field.ValidateFor(tree,overlay.Root(),overlay.Revision());
+            for (size_t body = 0; body < overlay.Padding().size(); ++body)
+            {
+                guardRadii.push_back(NodeGuardRadius(displacement.at(body),clearance));
+                reuseHits &= guardRadii.back() <= overlay.Padding()[body];
+            }
             for(size_t row=0;row<overlay.Owned().size();++row)
             {
                 const auto &cell=overlay.Owned()[row];if(cell.role!=MaterialRole::Foreground) continue;
                 materialRows.push_back(row);
-                const auto bounds=overlay.Geometry(cell).Bounds();
-                const auto guard=world.Expand(bounds,NodeGuardRadius(displacement.at(cell.body),clearance));
-                boxes.push_back(*world.LatticeEnclosure(guard,true));
+                const auto &bounds=overlay.OwnedBounds()[row];
+                const auto guard=world.Expand(bounds,guardRadii[cell.body]);
+                if (!reuseHits) boxes.push_back(*world.LatticeEnclosure(guard,true));
                 cells.push_back(world.NormalizedBounds(bounds));guards.push_back(world.NormalizedBounds(guard));
             } });
-        const auto found = tree.IntersectBoxes(boxes);
-        counters.queries = found.counters;
+        Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseHits});
+        std::optional<DyadicTree::LeafQueryResult<dim>> found;
+        if (!reuseHits)
+        {
+            found = tree.IntersectBoxes(boxes);
+            counters.queries = found->counters;
+        }
         std::vector<Runtime::RowRequest> requests;
         std::vector<typename Field::Key> keys;
         std::vector<std::vector<size_t>> hits(materialRows.size());
         context->LocalStage([&]
                             {
             std::map<typename Field::Key,size_t> unique;
-            const auto read=found.leaves.Read();
+            const auto read=found ? found->leaves.Read() : overlay.ReadOwnedHits();
             for(size_t row=0;row<materialRows.size();++row)
             {
-                for(const auto &hit:read.View()[index(row)])
+                for(const auto &hit:read.View()[found ? row : materialRows[row]])
                 {
                     // Lattice outward rounding can add a layer. Pruning in
                     // normalized coordinates retains all closed guard contacts.
@@ -117,6 +130,9 @@ namespace DNDS::Geom::TreeOverset
                             {
             active=Runtime::BuildArrayRows<uint8_t>(overlay.Owned().size(),[](size_t){return size_t(1);},[](size_t,auto out){out[0]=0;},1);
             auto write=active.Write();
+            // Sign of the complete Q1 gap for a queried ordered pair on one
+            // finite leaf. Mixed signs retain the guard-restricted piece test.
+            std::vector<std::map<std::pair<uint32_t,uint32_t>, int>> gapSigns(boundaryBase ? keys.size() : 0);
             for(size_t row=0;row<materialRows.size();++row)
             {
                 const auto &cell=overlay.Owned()[materialRows[row]];
@@ -144,10 +160,29 @@ namespace DNDS::Geom::TreeOverset
                         for(const auto &[body,data]:halo[hit]) if(body!=cell.body && data.available)
                         {
                             ++counters.finiteComparisons;
-                            const real lower=own.GapLowerOnBox(data.patch,keys[hit],guards[row],tree.Topology().Height(),counters.finitePieceTests);
-                            selected=selected && lower>0;
-                            for(const auto &value:own.values) counters.maximumSourceError=std::max(counters.maximumSourceError,value.sourceError);
-                            for(const auto &value:data.patch.values) counters.maximumSourceError=std::max(counters.maximumSourceError,value.sourceError);
+                            auto [it,inserted]=gapSigns[hit].try_emplace(std::make_pair(cell.body,body),0);
+                            if (inserted)
+                            {
+                                bool positive=true,nonpositive=true;
+                                for (size_t i=0;i<own.values.size();++i)
+                                {
+                                    const auto gap=Q1Arithmetic::Sub(data.patch.values[i].represented,own.values[i].represented);
+                                    positive &= Q1Arithmetic::Finite(gap) && gap.lower>0;
+                                    nonpositive &= Q1Arithmetic::Finite(gap) && gap.upper<=0;
+                                    counters.maximumSourceError=std::max({counters.maximumSourceError,own.values[i].sourceError,data.patch.values[i].sourceError});
+                                }
+                                it->second=positive ? 1 : nonpositive ? -1 : 0;
+                            }
+                            if (it->second)
+                            {
+                                ++counters.uniformGapComparisons;
+                                selected &= it->second>0;
+                            }
+                            else
+                            {
+                                const real lower=own.GapLowerOnBox(data.patch,keys[hit],guards[row],tree.Topology().Height(),counters.finitePieceTests);
+                                selected &= lower>0;
+                            }
                         }
                     }
                     if(!selected) ++counters.finiteBoxReject;

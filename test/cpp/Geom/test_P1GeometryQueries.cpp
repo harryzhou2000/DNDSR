@@ -119,6 +119,32 @@ TEST_CASE("Bilinear face caps and unresolved geometry never claim an accepted ap
     CHECK_THROWS(Q::QuadFaceApproximation::Prepare(face, {1, 0, 3}));
 }
 
+TEST_CASE("Planar cover index cancels only paired selected edges and preserves exact union decisions")
+{
+    const auto left = Coordinates({{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}});
+    // Reversed winding across the shared face.
+    const auto right = Coordinates({{1, 0, 0}, {1, 1, 0}, {2, 1, 0}, {2, 0, 0}});
+    auto make = [](const auto &xy)
+    { return Q::PreparedSimplex::Prepare(Q::P1GeometryView(E::Quad4, xy.data(), 4)); };
+    const auto a = make(left), b = make(right);
+    Q::PlanarCoverIndex index({a, b, a, std::nullopt});
+    const Q::QueryBox patch{{.5, .25, 0}, {1.75, .75, 0}};
+    CHECK(index.Classify({0, 1}, patch) == Q::QueryStatus::Covered);
+    CHECK(Q::CertifySimplexUnionBox(std::vector<Q::PreparedSimplex>{a, b}, patch, 2, 1).status == Q::QueryStatus::Covered);
+    CHECK(index.Classify({0}, patch) == Q::QueryStatus::Uncertain);
+    CHECK(index.Classify({0, 1, 2}, patch) == Q::QueryStatus::Uncertain);
+    CHECK(index.Classify({0, 0}, patch) == Q::QueryStatus::Uncertain);
+    CHECK(index.Classify({0, 3}, patch) == Q::QueryStatus::Uncertain);
+    CHECK(index.Classify({0, 1}, {{2.1, .25, 0}, {2.5, .75, 0}}) == Q::QueryStatus::Outside);
+    CHECK(index.Classify({0, 1}, {{.5, .25, 0}, {1.5, .75, 0}}) == Q::QueryStatus::Uncertain); // probe on internal edge
+    auto shifted = right;
+    shifted(0, 0) = shifted(0, 1) = std::nextafter(1., 2.);
+    const auto slit = make(shifted);
+    Q::PlanarCoverIndex split({a, slit});
+    CHECK(split.Classify({0, 1}, patch) == Q::QueryStatus::Uncertain);
+    CHECK(Q::CertifySimplexUnionBox(std::vector<Q::PreparedSimplex>{a, slit}, patch, 2).status == Q::QueryStatus::Outside);
+}
+
 TEST_CASE("Planar convex Quad4 has exact inclusion and enclosed bilinear inverse weights")
 {
     // F(u,v)=(u+u*v/4,v+u*v/4,0) is a strictly convex planar map.
@@ -143,6 +169,26 @@ TEST_CASE("Planar convex Quad4 has exact inclusion and enclosed bilinear inverse
     // endpoints by exact squaring in an independent rational backend.
     const auto inverse = quad.PointCell({.5, .5, 0});
     using Exact = boost::multiprecision::cpp_rational;
+    // Powers of two leave the inverse unchanged and take the floating
+    // bin guide through normal, underflow and overflow regimes.
+    for (int exponent : {-500, -160, 160, 500})
+    {
+        const double scale = std::ldexp(1., exponent);
+        const auto scaled = (coordinates * scale).eval();
+        const auto located = Q::P1GeometryView(E::Quad4, scaled.data(), 4).PointCell({.5 * scale, .5 * scale, 0});
+        REQUIRE(located.status == inverse.status);
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            CHECK(located.reference[axis] == inverse.reference[axis]);
+            CHECK(located.referenceBounds[axis].lower == inverse.referenceBounds[axis].lower);
+            CHECK(located.referenceBounds[axis].upper == inverse.referenceBounds[axis].upper);
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            CHECK(located.weights[i].lower == inverse.weights[i].lower);
+            CHECK(located.weights[i].upper == inverse.weights[i].upper);
+        }
+    }
     CHECK(inverse.status == Q::QueryStatus::Inside);
     for (int axis = 0; axis < 2; ++axis)
     {

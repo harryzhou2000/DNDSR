@@ -20,6 +20,13 @@ namespace DNDS::Geom::DyadicTree
     struct LatticeBox
     {
         std::array<uint64_t, dim> lower{}, upper{};
+        bool Intersects(const LatticeBox &other) const
+        {
+            for (int axis = 0; axis < dim; ++axis)
+                if (upper[axis] < other.lower[axis] || other.upper[axis] < lower[axis])
+                    return false;
+            return true;
+        }
     };
 
     template <int dim>
@@ -114,10 +121,7 @@ namespace DNDS::Geom::DyadicTree
         }
         static bool Intersects(const LatticeBox<dim> &a, const LatticeBox<dim> &b)
         {
-            for (int axis = 0; axis < dim; ++axis)
-                if (a.upper[axis] < b.lower[axis] || b.upper[axis] < a.lower[axis])
-                    return false;
-            return true;
+            return a.Intersects(b);
         }
         static bool Contains(const LatticeBox<dim> &outer, const LatticeBox<dim> &inner)
         {
@@ -159,16 +163,20 @@ namespace DNDS::Geom::DyadicTree
             ++counters.localNodeVisits;
             if (first == last || !Intersects(Bounds(node), box))
                 return;
-            if (last == first + 1)
-            {
-                if (Intersects(Bounds(OwnedNode(index(first))), box))
-                    emit(index(first));
-                return;
-            }
             if (Contains(box, Bounds(node)))
             {
                 for (size_t row = first; row < last; ++row)
                     emit(index(row));
+                return;
+            }
+            // Small contiguous SFC ranges are cheaper to test directly than
+            // decoding child orientations and binary-searching all siblings.
+            if (last - first <= Topology().ChildCount * 2)
+            {
+                counters.localNodeVisits += last - first;
+                for (size_t row = first; row < last; ++row)
+                    if (Intersects(Bounds(OwnedNode(index(row))), box))
+                        emit(index(row));
                 return;
             }
             for (unsigned ordinal = 0; ordinal < Topology().ChildCount; ++ordinal)
@@ -181,6 +189,23 @@ namespace DNDS::Geom::DyadicTree
             }
         }
 
+        template <class Emit>
+        void VisitQuery(const LatticeBox<dim> &box, bool points, Emit &emit, TreeQueryCounters &counters) const
+        {
+            ++counters.servedQueries;
+            if (!points)
+                return SearchLocal(Topology().Root(), box, 0, _state->starts.size(), emit, counters);
+            std::array<uint32_t, dim> point{};
+            for (int axis = 0; axis < dim; ++axis)
+                point[axis] = uint32_t(box.lower[axis]);
+            const auto code = Codec().Encode(point);
+            const auto found = std::upper_bound(_state->starts.begin(), _state->starts.end(), code);
+            DNDS_check_throw_info(found != _state->starts.begin(), "point routed to an owner without its leaf");
+            const index row = index(found - _state->starts.begin() - 1);
+            DNDS_check_throw_info(Codec().Interval(OwnedNode(row)).Contains(code), "point not contained by routed leaf");
+            emit(row);
+        }
+
         LeafQueryResult<dim> Query(const std::vector<LatticeBox<dim>> &boxes, bool points) const
         {
             constexpr size_t requestWidth = 2 * dim + 3, replyWidth = dim + 5;
@@ -190,12 +215,16 @@ namespace DNDS::Geom::DyadicTree
             Setup::AgreeControl(context, std::array<uint64_t, 3>{dim, Generation(), points ? 1u : 2u});
             std::vector<Request> records;
             std::vector<std::vector<index>> destinations;
+            std::vector<index> localHits;
+            std::vector<size_t> localOffsets;
             LeafQueryResult<dim> result;
             result.sourcePublication = _state;
             result.generation = Generation();
             context->LocalStage([&]
                                 {
                 records.resize(boxes.size());
+                localOffsets.reserve(boxes.size() + 1);
+                localOffsets.push_back(0);
                 destinations.resize(size_t(Size()));
                 std::vector<int> peers;
                 for (size_t query = 0; query < boxes.size(); ++query)
@@ -222,7 +251,13 @@ namespace DNDS::Geom::DyadicTree
                     else
                         RouteBox(Topology().Root(), boxes[query], peers, result.counters);
                     for (int peer : peers)
-                        destinations[size_t(peer)].push_back(index(query));
+                        if (peer != Rank()) destinations[size_t(peer)].push_back(index(query));
+                        else
+                        {
+                            auto emit = [&](index row) { localHits.push_back(row); };
+                            VisitQuery(boxes[query], points, emit, result.counters);
+                        }
+                    localOffsets.push_back(localHits.size());
                 } });
             const auto requested = Setup::ExchangeRecords(context, records, destinations);
             result.counters.exchange += requested.counters;
@@ -237,7 +272,6 @@ namespace DNDS::Geom::DyadicTree
                     {
                         const auto request = read.View()[row];
                         DNDS_check_throw_info(request[0] == Generation() && request[2] == uint64_t(points), "stale or mismatched tree query phase");
-                        ++result.counters.servedQueries;
                         LatticeBox<dim> box;
                         for (int axis = 0; axis < dim; ++axis)
                         { box.lower[axis] = request[3 + axis]; box.upper[axis] = request[3 + dim + axis]; }
@@ -253,19 +287,7 @@ namespace DNDS::Geom::DyadicTree
                             replyDestinations[size_t(origin)].push_back(index(replies.size()));
                             replies.push_back(reply); ++count;
                         };
-                        if (points)
-                        {
-                            std::array<uint32_t, dim> point{};
-                            for (int axis = 0; axis < dim; ++axis) point[axis] = uint32_t(box.lower[axis]);
-                            const auto code = Codec().Encode(point);
-                            const auto found = std::upper_bound(_state->starts.begin(), _state->starts.end(), code);
-                            DNDS_check_throw_info(found != _state->starts.begin(), "point routed to an owner without its leaf");
-                            const index ownedRow = index(found - _state->starts.begin() - 1);
-                            DNDS_check_throw_info(Codec().Interval(OwnedNode(ownedRow)).Contains(code), "point not contained by routed leaf");
-                            emit(ownedRow);
-                        }
-                        else
-                            SearchLocal(Topology().Root(), box, 0, _state->starts.size(), emit, result.counters);
+                        VisitQuery(box, points, emit, result.counters);
                         Reply complete{};
                         complete[0] = Generation(); complete[1] = request[1]; complete[2] = 1; complete[3] = count;
                         replyDestinations[size_t(origin)].push_back(index(replies.size()));
@@ -277,6 +299,7 @@ namespace DNDS::Geom::DyadicTree
                                 {
                 const auto read = received.rows.Read();
                 std::vector<size_t> sizes(boxes.size(), 0), cursor(boxes.size(), 0);
+                for (size_t q = 0; q < boxes.size(); ++q) sizes[q] = localOffsets[q + 1] - localOffsets[q];
                 for (int peer = 0; peer < Size(); ++peer)
                 {
                     size_t completed = 0;
@@ -302,6 +325,11 @@ namespace DNDS::Geom::DyadicTree
                 result.leaves = Runtime::Array<LeafLocation<dim>>(Runtime::RowLayout::Ragged(sizes));
                 auto write = result.leaves.Write();
                 for (int peer = 0; peer < Size(); ++peer)
+                {
+                    if (peer == Rank())
+                        for (size_t q = 0; q < boxes.size(); ++q)
+                            for (size_t i = localOffsets[q]; i < localOffsets[q + 1]; ++i)
+                                write.View()(q, cursor[q]++) = {OwnedNode(localHits[i]), peer, localHits[i]};
                     for (index row = received.sourceOffsets[size_t(peer)]; row < received.sourceOffsets[size_t(peer) + 1]; ++row)
                     {
                         const auto reply = read.View()[row];
@@ -317,7 +345,8 @@ namespace DNDS::Geom::DyadicTree
                         Topology().Validate(location.key);
                         location.owner = peer; location.local = index(reply[3]);
                         write.View()(index(reply[1]), index(cursor[size_t(reply[1])]++)) = location;
-                    } });
+                    }
+                } });
             return result;
         }
 

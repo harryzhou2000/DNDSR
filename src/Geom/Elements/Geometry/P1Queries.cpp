@@ -536,6 +536,78 @@ namespace DNDS::Geom::ElementsGeometry
             }
             return QueryStatus::Inside;
         }
+        // The inverse of a strictly convex planar bilinear map has one root
+        // in [-1,1] for each oriented parameter-line equation. Return exactly
+        // the dyadic bracket produced by 64 bisections (or an exact grid root).
+        std::array<Rational, 2> QuadRootBracket(const Rational &left, const Rational &center,
+                                                const Rational &right, unsigned &iterations)
+        {
+            DNDS_check_throw_info(left >= 0 && right <= 0, "convex Quad4 inverse failed exact bracketing");
+            if (left == 0)
+                return {-1, -1};
+            if (right == 0)
+                return {1, 1};
+            const Rational linear = (right - left) / 2;
+            const Rational quadratic = (left + right) / 2 - center;
+            if (quadratic == 0)
+            {
+                const Rational root = -center / linear;
+                return {root, root};
+            }
+            const auto evaluate = [&](const Rational &x)
+            { return (quadratic * x + linear) * x + center; };
+            // The decreasing root uses the cancellation-free conjugate.
+            // A floating guess only nominates a bin. One rational Newton
+            // step usually resolves all 64 bits even on a double-only host.
+            const real a = quadratic.convert_to<real>(), b = linear.convert_to<real>(), c = center.convert_to<real>();
+            const real scale = std::max({std::abs(a), std::abs(b), std::abs(c)});
+            const auto nominate = [&]() -> std::optional<std::array<Rational, 2>>
+            {
+                if (!(scale > 0 && std::isfinite(scale)))
+                    return {};
+                const real A = a / scale, B = b / scale, C = c / scale;
+                const real discriminant = B * B - 4 * A * C;
+                const real divisor = discriminant >= 0 ? std::sqrt(discriminant) - B : 0;
+                if (!(divisor > 0))
+                    return {};
+                const real guess = 2 * C / divisor;
+                if (!(guess >= -1 && guess <= 1))
+                    return {};
+                const Rational x(guess), derivative = 2 * quadratic * x + linear;
+                if (derivative == 0)
+                    return {};
+                const Rational next = x - evaluate(x) / derivative;
+                if (next < -1 || next >= 1)
+                    return {};
+                constexpr uint64_t binsPerUnit = uint64_t(1) << 63;
+                const Rational scaled = (next + 1) * binsPerUnit;
+                const auto bin = (numerator(scaled) / denominator(scaled)).convert_to<uint64_t>();
+                const Rational lo = Rational(bin) / binsPerUnit - 1, hi = lo + Rational(1) / binsPerUnit;
+                const auto loSign = evaluate(lo), hiSign = evaluate(hi);
+                if (loSign == 0)
+                    return std::array<Rational, 2>{lo, lo};
+                if (hiSign == 0)
+                    return std::array<Rational, 2>{hi, hi};
+                if (loSign > 0 && hiSign < 0)
+                    return std::array<Rational, 2>{lo, hi};
+                return {};
+            };
+            if (auto bracket = nominate())
+                return *bracket;
+            Rational lo = -1, hi = 1;
+            for (unsigned i = 0; i < 64; ++i)
+            {
+                ++iterations;
+                const Rational mid = (lo + hi) / 2, sign = evaluate(mid);
+                if (sign == 0)
+                    return {mid, mid};
+                if (sign > 0)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            return {lo, hi};
+        }
         PointCellResult PointPlanarQuad(const std::vector<ExactPoint> &nodes, const ExactPoint &query)
         {
             PointCellResult result;
@@ -575,32 +647,8 @@ namespace DNDS::Geom::ElementsGeometry
                     }
                     return Dot(normal, axis == 0 ? Cross(first, second) : Cross(second, first));
                 };
-                Rational lower = -1, upper = 1;
-                const auto left = evaluate(lower), right = evaluate(upper);
-                DNDS_check_throw_info(left >= 0 && right <= 0, "convex Quad4 inverse failed exact bracketing");
-                if (left == 0)
-                    upper = lower;
-                else if (right == 0)
-                    lower = upper;
-                else if (left + right == 2 * evaluate(Rational(0)))
-                    lower = upper = 2 * left / (left - right) - 1;
-                else
-                    for (unsigned iteration = 0; iteration < 64; ++iteration)
-                    {
-                        ++result.inverseIterations;
-                        const Rational middle = (lower + upper) / 2;
-                        const auto value = evaluate(middle);
-                        if (value == 0)
-                        {
-                            lower = upper = middle;
-                            break;
-                        }
-                        if (value > 0)
-                            lower = middle;
-                        else
-                            upper = middle;
-                    }
-                bounds[axis] = {lower, upper};
+                bounds[axis] = QuadRootBracket(evaluate(-1), evaluate(0), evaluate(1), result.inverseIterations);
+                const auto &[lower, upper] = bounds[axis];
                 result.referenceBounds[axis] = {Enclose(lower).lower, Enclose(upper).upper};
                 result.reference[axis] = ((lower + upper) / 2).convert_to<real>();
             }
@@ -1113,6 +1161,8 @@ namespace DNDS::Geom::ElementsGeometry
     }
     QueryBox PosedGeometryView::Bounds() const
     {
+        if (_pose._data->identity)
+            return _reference.Bounds();
         QueryBox result;
         result.lower.setConstant(std::numeric_limits<real>::infinity());
         result.upper.setConstant(-std::numeric_limits<real>::infinity());
@@ -1303,6 +1353,149 @@ namespace DNDS::Geom::ElementsGeometry
     {
         return ClipNodesBox(_data->type, _data->WorldNodes(), box, _data->status);
     }
+
+    struct PlanarCoverIndex::Data
+    {
+        static constexpr size_t absent = std::numeric_limits<size_t>::max();
+        struct Edge
+        {
+            QueryBox bounds;
+            size_t opposite = absent;
+        };
+        struct Cell
+        {
+            std::shared_ptr<const PreparedSimplex::Data> geometry;
+            std::array<Edge, 4> edges;
+            uint64_t stamp = 0;
+        };
+        std::vector<Cell> cells;
+        uint64_t stamp = 0;
+    };
+
+    PlanarCoverIndex::PlanarCoverIndex(const std::vector<std::optional<PreparedSimplex>> &cells)
+        : _data(std::make_unique<Data>())
+    {
+        _data->cells.resize(cells.size());
+        std::map<const void *, size_t, std::less<>> poses;
+        std::map<std::pair<size_t, std::array<real, 2>>, size_t> vertices;
+        std::vector<QueryBox> vertexBounds;
+        struct Occurrence
+        {
+            size_t row, edge;
+            bool forward, paired = false;
+        };
+        std::map<std::pair<size_t, size_t>, Occurrence> edges;
+        for (size_t row = 0; row < cells.size(); ++row)
+        {
+            if (!cells[row])
+                continue;
+            const auto &geometry = *cells[row]->_data;
+            if (geometry.status != QueryStatus::Inside || !geometry.worldXY || !geometry.materialXY ||
+                (geometry.type != Elem::Tri3 && geometry.type != Elem::Quad4))
+                continue;
+            auto &cell = _data->cells[row];
+            cell.geometry = cells[row]->_data;
+            const auto pose = poses.try_emplace(geometry.pose.get(), poses.size()).first->second;
+            // Reference coordinates are the exact binary input. Matching the
+            // pose publication as well makes a shared endpoint exact in world space.
+            std::array<size_t, 4> ids{};
+            const auto count = geometry.reference.size();
+            for (size_t i = 0; i < count; ++i)
+            {
+                const auto &p = geometry.reference[i];
+                const std::array<real, 2> xy{p[0].convert_to<real>(), p[1].convert_to<real>()};
+                const auto [it, inserted] = vertices.try_emplace(std::make_pair(pose, xy), vertices.size());
+                ids[i] = it->second;
+                if (inserted)
+                    vertexBounds.push_back(EnclosePoint(geometry.WorldNodes()[i]));
+            }
+            const bool ccw = Cross(Subtract(geometry.reference[1], geometry.reference[0]),
+                                   Subtract(geometry.reference[2], geometry.reference[0]))[2] > 0;
+            for (size_t i = 0; i < count; ++i)
+            {
+                const size_t a = ids[i], b = ids[(i + 1) % count];
+                auto &edge = cell.edges[i];
+                edge.bounds.lower = vertexBounds[a].lower.cwiseMin(vertexBounds[b].lower);
+                edge.bounds.upper = vertexBounds[a].upper.cwiseMax(vertexBounds[b].upper);
+                const bool forward = (a < b) == ccw;
+                const auto [it, inserted] = edges.try_emplace(std::minmax(a, b), Occurrence{row, i, forward});
+                // Any one opposite pair cancels. Additional copies remain
+                // residual edges, so duplicates and nonmanifold data are safe.
+                auto &other = it->second;
+                if (!inserted && !other.paired && forward != other.forward)
+                {
+                    edge.opposite = other.row;
+                    _data->cells[other.row].edges[other.edge].opposite = row;
+                    other.paired = true;
+                }
+            }
+        }
+    }
+    PlanarCoverIndex::~PlanarCoverIndex() = default;
+
+    QueryStatus PlanarCoverIndex::Classify(const std::vector<size_t> &rows, const QueryBox &box)
+    {
+        box.Validate();
+        DNDS_check_throw_info(box.lower[2] == 0 && box.upper[2] == 0 && box.lower[0] < box.upper[0] &&
+                                  box.lower[1] < box.upper[1],
+                              "planar coverage needs a positive-area XY box");
+        if (++_data->stamp == 0)
+        {
+            for (auto &cell : _data->cells)
+                cell.stamp = 0;
+            ++_data->stamp;
+        }
+        for (const auto row : rows)
+        {
+            auto &cell = _data->cells.at(row);
+            if (!cell.geometry || cell.stamp == _data->stamp)
+                return QueryStatus::Uncertain;
+            cell.stamp = _data->stamp;
+        }
+        for (const auto row : rows)
+        {
+            const auto &cell = _data->cells[row];
+            for (size_t i = 0; i < cell.geometry->reference.size(); ++i)
+            {
+                const auto &edge = cell.edges[i];
+                if (edge.opposite != Data::absent && _data->cells[edge.opposite].stamp == _data->stamp)
+                    continue;
+                if ((edge.bounds.lower.array() <= box.upper.array()).all() &&
+                    (box.lower.array() <= edge.bounds.upper.array()).all())
+                    return QueryStatus::Uncertain;
+            }
+        }
+        // No uncancelled edge meets the box. The sum of polygon winding
+        // numbers is constant there off the edges. A strict interior witness
+        // of multiplicity one gives a single cover, zero gives an empty box.
+        const tPoint probe = (box.lower * .5 + box.upper * .5).cwiseMax(box.lower).cwiseMin(box.upper);
+        const auto exact = Exact(probe);
+        unsigned count = 0;
+        for (const auto row : rows)
+        {
+            const auto &g = *_data->cells[row].geometry;
+            if ((probe.array() < g.bounds.lower.array()).any() || (probe.array() > g.bounds.upper.array()).any())
+                continue;
+            const auto point = g.pose ? g.pose->Inverse(exact) : exact;
+            bool outside = false, boundary = false;
+            for (const auto &plane : g.referencePlanes)
+            {
+                const auto sign = Evaluate(plane, point);
+                if (sign < 0)
+                {
+                    outside = true;
+                    break;
+                }
+                boundary |= sign == 0;
+            }
+            if (outside)
+                continue;
+            if (boundary || ++count > 1)
+                return QueryStatus::Uncertain;
+        }
+        return count == 1 ? QueryStatus::Covered : QueryStatus::Outside;
+    }
+
     UnionCoverResult CertifySimplexUnionBox(const std::vector<PreparedSimplex> &cells,
                                             const QueryBox &box, int dimension, size_t maxPieces)
     {
