@@ -5,6 +5,7 @@
 #include "Cauchy/Discretization/CPU/FiniteVolumeGradientKernels.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "CompactStencilFixture.hpp"
+#include "CFV/Detail/GradientKernels.hpp"
 #include <cuda_runtime.h>
 
 namespace C = DNDS::Cauchy;
@@ -112,6 +113,57 @@ TEST_CASE("CUDA Cauchy centered Barth PP and primitive means match generic CPU")
             REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
         }
         Compare(actual, reference);
+        // Fused producer has the same boundary targets, periodic means and
+        // barycentric increments as staged CFV gradient + Cauchy Barth. Keep
+        // raw output too: SST auxiliary evaluation must not receive limited G.
+        for (const int dimension : {2, 3})
+        {
+            namespace F = DNDS::CFV::Detail;
+            auto offsets = Table<I>(2, 1, [](I row, I)
+                                    { return 2 * row; })
+                               .To(device);
+            auto boundaryIds = Table<I>(2, 1, [](I row, I)
+                                        { return row ? 0 : DNDS::UnInitIndex; })
+                                   .To(device);
+            auto weights = Table<real>(2, 3, [](I row, I d)
+                                       { return (row ? -.7 : .6) * (d + 1); })
+                               .To(device);
+            auto prescribed = Table<real>(1, components, [](I, I j)
+                                          { return .05 * (j + 1); })
+                                  .To(device);
+            auto starts = Table<I>(1, 1, [](I, I)
+                                   { return 0; })
+                              .To(device);
+            auto centers = Table<real>(2, 3, [](I row, I d)
+                                       { return row && d == 0 ? real(1) : real(0); })
+                               .To(device);
+            auto faces = Table<real>(2, 3, [](I row, I d)
+                                     { return d == 0 ? (row ? -.5 : .5) : d == 1 ? .1
+                                                                                 : 0; })
+                             .To(device);
+            R::Array<real> raw(R::RowLayout::Dense(1, components * dimension), device), staged(raw.Layout(), device);
+            R::Array<real> fusedRaw(raw.Layout(), device), fusedLimited(raw.Layout(), device);
+            {
+                const auto u = dCenter.Read(context), g = dNeighbor.Read(context), b = prescribed.Read(context), w = weights.Read(context);
+                const auto o = offsets.Read(context), ids = boundaryIds.Read(context), v = starts.Read(context), rows = selection.Read(context);
+                const auto c = centers.Read(context), f = faces.Read(context);
+                auto rawOut = raw.Write(context), stageOut = staged.Write(context), fusedOut = fusedRaw.Write(context), limitedOut = fusedLimited.Write(context);
+                const auto stencil = gpuGeometry.View();
+                const F::GradientKernelView plan{o.View<R::FixedRows<1>>(), ids.View<R::FixedRows<1>>(), w.View<R::FixedRows<3>>(), stencil.topology, stencil.metric.periodic, dimension};
+                const F::GradientField values{u.View<R::UniformTableRows>(), g.View<R::UniformTableRows>()};
+                const DNDS::CFV::Detail::DevicePeriodicBlocks vectors{v.View()};
+                const R::RowSelection selectedRows{R::RowSelectionShape::AllRows(1)};
+                F::LaunchGradient(context, plan, selectedRows, vectors, values, b.View<R::UniformTableRows>(), rawOut.View<R::UniformTableRows>());
+                K::LimitPhysicalGradients(context, {gpuGeometry.Descriptor(), 1, 2},
+                                          {u.View<R::TableRows>(), g.View<R::TableRows>()},
+                                          rawOut.View<R::TableRows>().ConstView(), stageOut.View<R::TableRows>(), rows.View<R::FixedRows<1>>(), dimension, 0, true);
+                F::LaunchGradientBarth(context, plan, {c.View<R::FixedRows<3>>(), f.View<R::FixedRows<3>>()}, selectedRows,
+                                       vectors, values, b.View<R::UniformTableRows>(), fusedOut.View<R::UniformTableRows>(), limitedOut.View<R::UniformTableRows>());
+                REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
+            }
+            Compare(fusedRaw, raw.To(host));
+            Compare(fusedLimited, staged.To(host));
+        }
     }
     auto dm = mean.To(device), dghost = ghost.To(device), dg = gradient.To(device);
     auto rows = selected.To(device);

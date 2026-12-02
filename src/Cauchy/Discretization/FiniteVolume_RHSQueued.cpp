@@ -167,7 +167,10 @@ namespace DNDS::Cauchy
             cellStatus = R::Array<NumericalStatus>(R::RowLayout::Dense(cells, 1), device);
             partial = R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(cells + 1), 1), device);
             result = R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), device);
-            fallbackCounts = R::Array<index>(R::RowLayout::Dense(faces, 1), device);
+            // ACM has no thermodynamic face fallback. Its former face-sized
+            // all-zero array had no consumer; the shared kernel API accepts
+            // an empty count output for this profile.
+            fallbackCounts = R::Array<index>(R::RowLayout::Dense(controls.mechanical ? 0 : faces, 1), device);
             emptySelection = R::Array<index>(R::RowLayout::Dense(0, 1), device);
             faceStatus.SetName("Cauchy/fluxFaceStatus", DNDS_ALLOCATION_SITE());
             cellStatus.SetName("Cauchy/fluxCellStatus", DNDS_ALLOCATION_SITE());

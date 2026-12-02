@@ -44,11 +44,12 @@ TEST_CASE("CUDA candidate publication honors the earliest failed update on its l
 
 TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST")
 {
-    for (const std::string profile : {"none", "SA", "KOmegaSST", "SST-eulerScalar", "flow4-pMG"})
+    for (const std::string profile : {"none", "SA", "KOmegaSST", "SST-eulerScalar", "SST-P2", "flow4-pMG"})
     {
         CAPTURE(profile);
         const bool multigrid = profile == "flow4-pMG";
         const bool eulerScalar = profile == "SST-eulerScalar";
+        const bool sstP2 = profile == "SST-P2";
         C::DomainSettings settings;
         settings.mesh.dimension = 3;
         settings.equation.system = "incompressibleACM";
@@ -56,8 +57,8 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
         settings.equation.acmPressureMean = 0;
         settings.equation.transport = "Newtonian";
         settings.equation.viscosity = .001;
-        settings.equation.rans.model = multigrid ? "none" : eulerScalar ? "KOmegaSST"
-                                                                        : profile;
+        settings.equation.rans.model = multigrid ? "none" : (eulerScalar || sstP2) ? "KOmegaSST"
+                                                                                   : profile;
         settings.equation.rans.viscosityReference = .001;
         settings.equation.referenceScales = {{"rho0", 1}, {"U0", 1}, {"L0", 1}, {"T0", 300}};
         std::vector<double> initial{.2, -.03, .04, -.1};
@@ -93,8 +94,10 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
         if (polynomial)
         {
             settings.numerics.reconstruction = "variational";
-            settings.numerics.cfv.maxOrder = multigrid ? 2 : profile == "SA" ? 1
-                                                                             : 3;
+            settings.numerics.cfv.maxOrder = (multigrid || sstP2) ? 2 : profile == "SA" ? 1
+                                                                                        : 3;
+            if (sstP2)
+                settings.numerics.cfv.intOrder = 3;
             settings.numerics.cfv.SORInstead = false;
             settings.numerics.reconstructionIterations = 4;
             settings.numerics.reconstructionTolerance = 0;
@@ -110,7 +113,10 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
         auto mesh = CFVTest::CartesianHexes(mpi, 3);
         std::optional<R::Array<double>> reference;
         std::vector<DNDS::real> referenceBounds;
-        for (const auto *mapping : {"cpu", "thread", "ctaSegments"})
+        const std::vector<const char *> mappings = sstP2
+                                                       ? std::vector<const char *>{"cpu", "thread", "ctaSegments", "cta512"}
+                                                       : std::vector<const char *>{"cpu", "thread", "ctaSegments"};
+        for (const auto *mapping : mappings)
         {
             CAPTURE(std::string_view(mapping));
             const bool cpu = std::string_view(mapping) == "cpu";
@@ -124,7 +130,12 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
                     ? "nccl"
                     : "mpi";
             settings.execution.device = cpu ? "cpu" : "cuda";
-            settings.execution.kernels.rhsMapping = cpu ? "auto" : mapping;
+            settings.execution.kernels.rhsMapping = cpu ? "auto" : std::string_view(mapping) == "cta512" ? "ctaSegments"
+                                                                                                         : mapping;
+            if (sstP2)
+                // Both the register-rich 128-thread route and the unchanged
+                // 512-thread catalog must agree with the CPU correction.
+                settings.execution.kernels.rhsBlockSize = std::string_view(mapping) == "cta512" ? 512 : 128;
             settings.execution.reconstructionKernel = !cpu && polynomial ? "fp64V2" : "fp64";
             C::Domain domain("acm", mesh, settings, time);
             CHECK(domain.CaptureStateSnapshot(false).PressureGauge() == std::optional<DNDS::real>(0));

@@ -117,7 +117,8 @@ namespace DNDS::Cauchy::CUDA
             output.wallForce.ValidateDevice(context.device);
         const index owned = g.stencil.jacobianOffsets.RowCount() - 1, ghost = g.cellCent.RowCount() - owned, nFaces = g.stencil.stencilFaces.RowCount();
         DNDS_check_throw_info((controls.mechanical ? g.acm.RowCount() == 1 : parameters.RowCount() == 1 && !g.acm.RowCount()) && output.high.RowCount() == nFaces && output.high.Width() == controls.components &&
-                                  output.high.kind == R::RowLayoutKind::Table && output.high.stride == controls.components && output.status.RowCount() == nFaces && output.fallbackCounts.RowCount() == nFaces,
+                                  output.high.kind == R::RowLayoutKind::Table && output.high.stride == controls.components && output.status.RowCount() == nFaces &&
+                                  (output.fallbackCounts.RowCount() == nFaces || (controls.mechanical && !output.fallbackCounts.RowCount())),
                               "CUDA RHS face output/profile mismatch");
         ValidateField(fields.mean, owned, ghost, controls.components, requireGhost);
         const bool reconstruct = !controls.firstOrder && (!controls.direct || controls.linear);

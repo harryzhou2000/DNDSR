@@ -398,6 +398,14 @@ namespace DNDS::Cauchy
             work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false; });
         if (gradientAuxiliary || centerSourceGradient || ransP1Overlay)
             EnsureMeanGradientWorkspace(state, work);
+        // Mean-only Barth bounds require no raw-gradient halo. Publish both
+        // outputs at the existing producer, leaving SST's raw halo and the
+        // limited-gradient consumer halo in their original schedule positions.
+        OptionalRef<CFV::FVField> producerBarth;
+        if (Device().space == R::MemorySpace::CUDA && _data->equation.IsACM() && work.prepareP1 &&
+            _data->settings.numerics.P1Limiter() == "Barth" && state.PhysicalFieldNumber() == 1 &&
+            state.ComponentNumber() >= 4 && state.ComponentNumber() <= 6)
+            producerBarth.Emplace(work.directGradients.front());
         const bool needsAuxiliaryPreparation = auxiliary && !gradientAuxiliary;
         if (needsAuxiliaryPreparation)
             local([&]
@@ -450,7 +458,7 @@ namespace DNDS::Cauchy
         {
             const auto timing = work.BeginQueuedPhase(engine, stream, Workspace::GradientPhase);
             if (work.meanGradients && !gradientAuxiliary)
-                SubmitMeanGradientRows(engine, stream, state, *work.meanGradients, region);
+                SubmitMeanGradientRows(engine, stream, state, *work.meanGradients, region, producerBarth);
             work.SubmitPrimitiveGradients(engine, stream, state, region);
             work.EndQueuedPhase(engine, stream, timing);
         };
@@ -546,7 +554,7 @@ namespace DNDS::Cauchy
                 inputs.boundary.Emplace(*boundary);
             inputs.deferBoundary = bool(dependency);
             auxiliaryPreparation.emplace(QueueMeanGradientAuxValues(state, *auxiliary, *work.meanGradients,
-                                                                    engine, stream, communication, time, work.workers, inputs, false));
+                                                                    engine, stream, communication, time, work.workers, inputs, false, producerBarth));
         }
         if (gradientWork)
             gradient(rest);
@@ -613,7 +621,7 @@ namespace DNDS::Cauchy
                 if (!fusedGradient && limiter == "WBAP_Barth")
                     work.SubmitGradientLimiter(engine, stream, state, true, true);
             }
-            else if (limiter == "Barth" || _data->settings.PreparedP1Positivity())
+            else if (!producerBarth && (limiter == "Barth" || _data->settings.PreparedP1Positivity()))
                 work.SubmitGradientLimiter(engine, stream, state, limiter == "Barth");
             if (_data->settings.PreparedP1Positivity())
             {

@@ -170,6 +170,16 @@ namespace DNDS::CFV
         void Evaluate(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
                       const FVField &mean, const Runtime::Array<real> &boundaryValues, FVField &gradient,
                       const GradientWorkspace &workspace, ReconstructionRegion region = ReconstructionRegion::All) const;
+        /// Produce raw and componentwise Barth-limited physical gradients in
+        /// one cell traversal. The raw result remains available to viscous and
+        /// turbulence consumers. Bounds use neighboring means (mapped through
+        /// periodic rotations); increments use every face center about the cell
+        /// barycenter. No gradient halo, thermal PP, or communication is added.
+        /// Supports combined 4--6 component fields in 2D/3D; outputs are distinct.
+        void EvaluateBarth(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
+                           const FVField &mean, const Runtime::Array<real> &boundaryValues,
+                           FVField &gradient, FVField &limited, const GradientWorkspace &workspace,
+                           ReconstructionRegion region = ReconstructionRegion::All) const;
         /// Apply one physical-gradient 3WBAP level. Neighbor gradients are first
         /// mapped into the center cell's periodic spatial/component frame. A
         /// nonempty characteristic range is transformed per spatial direction;

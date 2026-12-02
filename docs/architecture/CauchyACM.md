@@ -217,6 +217,10 @@ reconstruction, set `numerics.reconstruction = "gradient"` and
 `numerics.limiter = "Barth"` to limit the gradients used in the RHS. The
 limiter bounds each velocity, pressure and turbulence component by cell
 means. It rotates only the velocity triplet for periodic neighbor reads.
+On CUDA, combined 4/5/6-component fields fuse the raw-gradient producer and
+Barth clipping. The raw gradients remain published for SST auxiliary and
+unlimited viscous consumers, and the existing halo schedule is unchanged.
+No additional persistent gradient scratch is allocated by this fusion.
 Positivity limiting is disabled for ACM. CUDA requires combined AoS and the resident Jacobi
 or supported Krylov path. Both CUDA face mappings have generated polynomial
 specializations for flow4, SA and two-equation profiles, in 2D and 3D for

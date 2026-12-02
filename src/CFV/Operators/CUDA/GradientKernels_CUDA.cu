@@ -3,6 +3,7 @@
 #include "CFV/Detail/GradientKernels.hpp"
 #include "CFV/Math/GradientEvaluation.hpp"
 #include "CFV/Math/GradientLimiting.hpp"
+#include "CFV/Math/GradientBarth.hpp"
 #include <cuda_runtime.h>
 
 namespace DNDS::CFV::Detail
@@ -66,6 +67,58 @@ namespace DNDS::CFV::Detail
     {
         for (index iWork = index(blockIdx.x) * blockDim.x + threadIdx.x; iWork < selection.RowCount(); iWork += index(gridDim.x) * blockDim.x)
             Math::EvaluateGradientCell(plan, vectors, mean, boundary, output, selection.RowAt(iWork), components);
+    }
+    template <int Components, int Dimension>
+    __global__ void EvaluateBarthRows(GradientKernelView plan, GradientBarthGeometry geometry, Runtime::RowSelection selection,
+                                      DevicePeriodicBlocks vectors, GradientField mean, GradientInput boundary,
+                                      GradientOutput raw, GradientOutput limited)
+    {
+        const bool tight = mean.owned.stride == Components && (!mean.ghost.rows || mean.ghost.stride == Components) &&
+                           (!boundary.rows || boundary.stride == Components);
+        for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < selection.RowCount(); row += index(gridDim.x) * blockDim.x)
+            if (tight)
+                Math::EvaluateGradientBarthCell<Components, Dimension>(plan, geometry, vectors, TightPair<Components>(mean),
+                                                                       TightRows<Components>(boundary), raw, limited, selection.RowAt(row));
+            else
+                Math::EvaluateGradientBarthCell<Components, Dimension>(plan, geometry, vectors, mean, boundary, raw, limited, selection.RowAt(row));
+    }
+    void LaunchGradientBarth(R::ExecutionContext context, GradientKernelView plan, GradientBarthGeometry geometry,
+                             Runtime::RowSelection selection, DevicePeriodicBlocks vectors, GradientField mean,
+                             GradientInput boundary, GradientOutput raw, GradientOutput limited)
+    {
+        R::ValidateViewDevices(context.device, plan, geometry, selection, vectors, mean, boundary, raw, limited);
+        R::CheckKernelArgumentBudget<decltype(plan), decltype(geometry), decltype(selection), decltype(vectors), decltype(mean), decltype(boundary), decltype(raw), decltype(limited)>();
+        DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && (plan.dimension == 2 || plan.dimension == 3) &&
+                                  raw.Width() == plan.dimension * mean.owned.Width() && limited.Width() == raw.Width() &&
+                                  raw.RowCount() == mean.owned.RowCount() && limited.RowCount() == raw.RowCount(),
+                              "CUDA fused gradient/Barth shape mismatch");
+        if (!selection.RowCount())
+            return;
+        const unsigned blocks = unsigned(std::min<index>(1024, (selection.RowCount() + 255) / 256));
+        const auto stream = R::CUDAStream(context);
+        const auto launch = [&](auto components)
+        {
+            constexpr int C = decltype(components)::value;
+            if (plan.dimension == 3)
+                EvaluateBarthRows<C, 3><<<blocks, 256, 0, stream>>>(plan, geometry, selection, vectors, mean, boundary, raw, limited);
+            else
+                EvaluateBarthRows<C, 2><<<blocks, 256, 0, stream>>>(plan, geometry, selection, vectors, mean, boundary, raw, limited);
+        };
+        switch (mean.owned.Width())
+        {
+        case 4:
+            launch(std::integral_constant<int, 4>{});
+            break;
+        case 5:
+            launch(std::integral_constant<int, 5>{});
+            break;
+        case 6:
+            launch(std::integral_constant<int, 6>{});
+            break;
+        default:
+            DNDS_check_throw_info(false, "unsupported CUDA fused gradient width");
+        }
+        DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA fused gradient/Barth launch failed");
     }
     __global__ void ConvertRows(GradientCellGeometry cells, GradientInput input, GradientOutput output,
                                 index firstCell, int dimension, index modes, bool toCoefficients, index firstComponent, index componentCount)

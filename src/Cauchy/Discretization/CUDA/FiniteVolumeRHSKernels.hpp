@@ -150,6 +150,8 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Policy> high, low;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> wallForce;
         RHSStatus status;
+        /// One count per face for compressible fallback; optional for ACM,
+        /// which publishes zeros if the caller requests this output.
         Runtime::ArrayView<index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> fallbackCounts;
     };
     using RHSFaceOutputs = RHSFaceOutputsT<>;

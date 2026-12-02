@@ -68,11 +68,14 @@ face/cell subsets can be submitted while an interface or mean halo is pending.
 
 ```mermaid
 flowchart TD
-    G["GradientPlan::Evaluate<br/>prepared Green–Gauss, least-squares or GGMP weights"] --> B{"Backend"}
+    G["Prepared Green–Gauss, least-squares or GGMP weights"] --> GB{"CUDA ACM, coupled width 4–6,<br/>prepared P1 with Barth?"}
+    GB -->|yes| FB["GradientPlan::EvaluateBarth<br/>one thread per cell, 256 threads per block"]
+    GB -->|no| B{"GradientPlan::Evaluate backend"}
     B -->|CPU| H["Evaluate gradient rows through the host plan"]
     B -->|CUDA| D["EvaluateRows for widths 4–7; otherwise EvaluateRowsDynamic<br/>compact pitch enables fixed-row addressing"]
     H & D --> R["Raw physical gradient"]
     R --> Aux["Unmodified gradient for requesting auxiliaries or centered source derivative"]
+    FB --> Aux
     R --> L{"Prepared P1 limiter"}
     L -->|none| Pass["Use raw slopes"]
     L -->|Barth| Barth["SubmitGradientLimiter with Barth clipping"]
@@ -86,6 +89,7 @@ flowchart TD
     Post -->|yes| Barth
     Post -->|no| F["Prepared slopes"]
     Pass & Barth --> F
+    FB --> F
     F --> PP["SubmitGradientPositivity if requested"]
     PP & Fused --> Consume["Direct P1 flux / LVR target and sensors / RANS P1 overlay"]
 ```
@@ -104,6 +108,13 @@ matrix-free flow5, SA and two-equation widths 5/6/7; the dense fusion covers
 flow5 + SA. Other shapes use the separate limiter/PP schedule. The generic
 CUDA `LimitRows<C>` route has static widths 1–7 and a dynamic wider route.
 Final positivity/status reductions remain separate from the cell kernel.
+ACM's producer-plus-Barth path is separate from that perfect-gas WBAP fusion.
+It supports 2D/3D combined fields of width 4/5/6 and publishes both unlimited
+and limited gradients. Raw-gradient exchanges required by SST and the limited
+gradient's consumer exchange are unchanged. It uses no thermal PP and adds no
+gradient exchange solely for Barth. CPU and unsupported selectors keep staged
+production evaluation; the shared fused mathematical leaf also has a host
+implementation for direct verification.
 [Shared P1 schedule](../../src/Cauchy/Discretization/FiniteVolume_Evaluation.cpp) · [CUDA gradient kernels](../../src/CFV/Operators/CUDA/GradientKernels_CUDA.cu) · [Characteristics](../../src/Cauchy/Discretization/FiniteVolume_CharacteristicsQueued.cpp).
 
 ## LVR gate and target
@@ -236,6 +247,14 @@ eligible arithmetic experiments and selects the CTA face package when required.
 
 When overlap is enabled, the spatial evaluation submits the core flux and then adds volume sources to those same residual rows while coefficient halos are in flight. After halo completion it repeats the pair for halo-dependent cells. The unsplit evaluation does this once for all owned cells. Frame forces, turbulent and chemical sources, and any paired source derivative follow the selected cell order. Device source status is folded once after both regions have written their slots.
 
+The CUDA ACM SST P2 face route (six components, nine modes, 3D) uses a
+separately compiled register-rich specialization for 128-thread CTAs. It shares
+the same point arithmetic and face integration implementation. Other thread
+counts retain the ordinary catalog, whose register limit supports 512-thread
+CTAs; the new specialization does not silently reduce a requested block size.
+The distinct field-view type prevents device-link coalescing of the two register
+limits and adds no fields, buffers or numerical control.
+
 ## CUDA face mapping selection
 
 ```mermaid
@@ -354,7 +373,10 @@ inversion, factorization and smoother setup.
 flowchart TD
     A["FiniteVolume::PrepareDeviceJacobian"] --> P{"R · equation family"}
     P -->|ACM| K["CUDA::PrepareACMFluxJacobian"]
-    K --> KS["S · AssembleACMFluxJacobianRows〈C=4/5/6〉 → ACM::AssembleRow〈C〉"]
+    K --> Layout{"Compact AoS means and matrix blocks?"}
+    Layout -->|yes| KF["Fixed width and pitch views"]
+    Layout -->|no| KG["Generic padded views"]
+    KF & KG --> KS["S · AssembleACMFluxJacobianRows〈C=4/5/6〉 → ACM::AssembleRow〈C〉"]
     P -->|compressible perfect gas| G["S · Freeze〈N=5/6/7〉"]
     G --> I["InitializePerfectGasFluxJacobianDiagonal"]
     I --> J["Apply paired or centered source derivative when active"]
@@ -366,7 +388,12 @@ flowchart TD
 
 ACM uses assembled full blocks and shares `ACM::AssembleRow<C>` arithmetic
 with the CPU backend. Its centered source contribution enters diagonal
-assembly. `FullBlock` and `Roe` are compile-time booleans for the CUDA
+assembly. CUDA SA reuses the flow continuity flux for passive-scalar columns;
+SST retains its configured scalar-column selector. Only independent unrotated
+interior neighbors use that shortcut; boundary and self-periodic compositions
+retain the full observer. Centered perturbation size and scalar subtraction
+order are unchanged. Moving-grid normal speed is evaluated once per face.
+`FullBlock` and `Roe` are compile-time booleans for the CUDA
 perfect-gas face kernel. See [implicit operator contracts](CauchyImplicit.md)
 for ownership and numeric lifetimes. [CUDA Jacobian orchestration](../../src/Cauchy/Implicit/FiniteVolume_DeviceJacobian.cpp) · [Face-row specialization](../../src/Cauchy/Implicit/CUDA/FiniteVolumeJacobianKernels_Faces.cu).
 

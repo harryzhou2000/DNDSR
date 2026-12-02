@@ -960,7 +960,8 @@ namespace DNDS::Cauchy
         MeanGradients BuildMeanGradientsImpl(EquationDofs &, OptionalRef<Workspace>) const;
         void EnsureMeanGradientWorkspace(EquationDofs &, Workspace &) const;
         void SubmitMeanGradientRows(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
-                                    const EquationDofs &, MeanGradients &, CFV::ReconstructionRegion) const;
+                                    const EquationDofs &, MeanGradients &, CFV::ReconstructionRegion,
+                                    OptionalRef<CFV::FVField> barthOutput = {}) const;
         void CheckMeanGradientBoundary(const MeanGradients &) const;
         void SubmitMeanGradientBoundary(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                         const EquationDofs &, MeanGradients &, real time,
@@ -974,7 +975,8 @@ namespace DNDS::Cauchy
                                                         Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                                         const Runtime::ExecutionStream &, real time,
                                                         std::optional<Physics::Chemistry::ChemicalWorkerPool>,
-                                                        AuxiliaryInputs, bool exchangeMeans) const;
+                                                        AuxiliaryInputs, bool exchangeMeans,
+                                                        OptionalRef<CFV::FVField> barthOutput = {}) const;
         /// Publish the queued gradient/auxiliary generations after completion.
         void FinishMeanGradientAuxValues(const EquationDofs &, AuxiliaryValues &, MeanGradients &,
                                          AuxiliaryPreparation &) const;

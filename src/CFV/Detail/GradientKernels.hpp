@@ -47,6 +47,16 @@ namespace DNDS::CFV::Detail
     void LaunchGradient(Runtime::ExecutionContext context, GradientKernelView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
                         GradientField mean, GradientInput boundary, GradientOutput output);
 
+    struct GradientBarthGeometry
+    {
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> centers, faces;
+        void ValidateDevice(Runtime::Device device) const { Runtime::ValidateViewDevices(device, centers, faces); }
+    };
+    void EvaluateGradientBarth(GradientKernelView, GradientBarthGeometry, Runtime::RowSelection, GradientVectorRanges,
+                               GradientField, GradientInput, GradientOutput raw, GradientOutput limited);
+    void LaunchGradientBarth(Runtime::ExecutionContext, GradientKernelView, GradientBarthGeometry, Runtime::RowSelection,
+                             DevicePeriodicBlocks, GradientField, GradientInput, GradientOutput raw, GradientOutput limited);
+
     /// Linear-mode projection. toCoefficients scales gradients by the isotropic
     /// cell length and clears higher modes; extraction divides only the linear
     /// modes by that scale. firstCell aligns a ghost-only field with geometry.

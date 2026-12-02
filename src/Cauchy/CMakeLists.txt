@@ -215,6 +215,14 @@ if(DNDS_USE_CUDA)
             configure_file(Discretization/CUDA/FiniteVolumeACMFluxKernels.cu.in "${acm_source}" @ONLY)
             list(APPEND CPPS "${acm_source}")
         endforeach()
+        if(DNDS_CAUCHY_ENABLE_3D)
+            # The qualified SST P2 128-thread route can keep more private
+            # state in registers. The ordinary catalog retains its 128-register
+            # cap and remains valid for explicitly selected larger CTAs.
+            list(APPEND CPPS Discretization/CUDA/FiniteVolumeACMFluxKernels_RegisterRich.cu)
+            set_property(SOURCE Discretization/CUDA/FiniteVolumeACMFluxKernels_RegisterRich.cu
+                APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--maxrregcount=255>")
+        endif()
     endif()
     if(DNDS_CAUCHY_ENABLE_COMPRESSIBLE)
         # Keep reduced-precision face kernels in bounded instantiation groups.
