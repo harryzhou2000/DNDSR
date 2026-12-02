@@ -118,7 +118,8 @@ namespace DNDS::Geom::TreeOverset
         static constexpr int64_t BackgroundOnly = -1, MultiplyReserved = -2;
 
         /// Wall-first plurality of same-corner nominal-distance winners.
-        /// Ordered body IDs resolve point ties, vote ties and all-abstain ties.
+        /// Point ties use body ID. Vote ties prefer a finite common-corner mean,
+        /// then body ID; all-abstain ties therefore still use body identity.
         /// Unknown/exterior/solid samples never enter finite score arithmetic.
         static int64_t BaseLabelFromCornerVotes(const std::map<uint32_t, BodyDistanceStack<dim>> &stack)
         {
@@ -153,12 +154,26 @@ namespace DNDS::Geom::TreeOverset
             }
             int64_t chosen = BackgroundOnly;
             unsigned best = 0;
+            real bestMean = std::numeric_limits<real>::infinity();
             for (const auto &[bodyId, count] : votes)
-                if (chosen == BackgroundOnly || count > best)
+            {
+                real mean = 0;
+                const auto &samples = stack.at(bodyId).samples;
+                for (const auto &sample : samples)
+                    if (sample.tag == DistanceTag::Finite)
+                        mean += sample.nominal / real(samples.size());
+                    else
+                    {
+                        mean = std::numeric_limits<real>::infinity();
+                        break;
+                    }
+                if (chosen == BackgroundOnly || count > best || (count == best && mean < bestMean))
                 {
                     chosen = int64_t(bodyId);
                     best = count;
+                    bestMean = mean;
                 }
+            }
             return chosen;
         }
 

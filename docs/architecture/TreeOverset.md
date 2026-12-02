@@ -106,7 +106,9 @@ bound for `s+mu_i`.
    A capped mapped exclusion therefore reserves conservatively. Otherwise select
    available swept FG support by corner plurality. Each corner votes for the
    smallest finite nominal distance at that point; equal scores use body ID.
-   Equal vote counts, including all-abstain cases, also use body ID. A sole
+   Equal vote counts prefer the lower mean at the same complete corner set;
+   a body with missing finite corner data has no finite mean tie score. Equal
+   means and all-abstain cases use body ID. A sole
    candidate therefore keeps its permission at the outer collar. Center
    samples and error-interval endpoints are not priority inputs. Infinities
    are not interpolated; mixed corner votes do not impose unanimity.

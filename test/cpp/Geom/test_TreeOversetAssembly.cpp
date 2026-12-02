@@ -118,6 +118,14 @@ TEST_CASE("Corner plurality separates nominal priority from error and handles ta
     CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 9);
     stack[4].samples[1].nominal = -1;
     CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 4); // point tie, then vote tie
+    for (unsigned corner = 0; corner < 4; ++corner)
+    {
+        stack[4].samples[corner] = {O::DistanceTag::Finite, {-100, 100}, 0, corner < 2 ? -1. : 10.};
+        stack[9].samples[corner] = {O::DistanceTag::Finite, {-1000, 1000}, 1, 0};
+    }
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 9); // tied votes; finite means decide
+    stack[4].samples[2].nominal = stack[4].samples[3].nominal = 1;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 4); // equal means; stable body identity
     for (auto &[body, data] : stack)
         for (auto &sample : data.samples)
             sample.tag = body == 4 ? O::DistanceTag::Exterior : O::DistanceTag::Unresolved;
@@ -163,8 +171,8 @@ TEST_CASE("Physical gap labels and FG masks do not depend on logical tree addres
             for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
             {
                 const unsigned x = tree.OwnedNode(row).anchor[0] >> (height - 3);
-                CHECK(base.View()(size_t(row), 0) == (x <= 4 ? 0 : 1));
-                CHECK(permission.View()(size_t(row), 0) == (x == 4 || x == 5 ? -1 : x <= 4 ? 0
+                CHECK(base.View()(size_t(row), 0) == (x <= 3 ? 0 : 1));
+                CHECK(permission.View()(size_t(row), 0) == (x == 3 || x == 4 ? -1 : x <= 3 ? 0
                                                                                            : 1));
             }
             CHECK(Sum(assembly.Counters().gapCandidatePairs) ==
