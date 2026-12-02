@@ -360,7 +360,7 @@ static bool ContainsTranslated(const O::MaterialCell &cell, G::tPoint point, con
 
 TEST_CASE("Near-contact assembly is partition independent with a simultaneous BG gap and fixed-mask translations")
 {
-    for (auto policy : {O::ForegroundPolicy::Staircase, O::ForegroundPolicy::SharedQ1Nodes})
+    for (auto policy : {O::ForegroundPolicy::Staircase, O::ForegroundPolicy::SharedQ1Nodes, O::ForegroundPolicy::SharedQ1Boundary})
     {
         auto oracle = SquareCollar(0, 2, 10, 4, 12, 4, 8, 6, 10, 16);
         const auto other = SquareCollar(1, 6, 14, 4, 12, 8, 12, 6, 10, 16);
@@ -462,6 +462,11 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     const auto nodeAssembly = O::Assembly<3>::Prepare(nodeOverlay, nodeMargins);
     CHECK(Sum(nodeAssembly.Counters().activeForeground) == 6);
     CHECK(Sum(nodeAssembly.Counters().activeBackground) == 512 - 8);
+    auto boundaryMargins = nodeMargins;
+    boundaryMargins.foregroundPolicy = O::ForegroundPolicy::SharedQ1Boundary;
+    const auto boundaryAssembly = O::Assembly<3>::Prepare(nodeOverlay, boundaryMargins);
+    CHECK(Sum(boundaryAssembly.Counters().activeForeground) == 6);
+    CHECK(Sum(boundaryAssembly.Counters().activeBackground) == 512 - 8);
     // Independent fully finite field fixture for the 3D node/gradient branch.
     // Both guards compete; a constant common gap admits only body zero.
     auto pair = owned;
@@ -491,6 +496,32 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
         CHECK((readSelected.View()(row, 0) != 0) == (pair[row].body == 0));
     CHECK(Sum(counts.acceptedMargin) == 6);
     CHECK(Sum(counts.failedMargin) == 6);
+    const auto commonOwner = R::BuildArrayRows<int64_t>(size_t(tree.OwnedCount()), [](size_t)
+                                                        { return size_t(1); }, [](size_t, auto out)
+                                                        { out[0] = 0; }, 1);
+    O::NodePolicyCounters boxCounts;
+    const auto boxSelected = O::SelectSharedNodes(pairOverlay, field,
+                                                  std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, boxCounts, &commonOwner);
+    const auto readBox = boxSelected.Read();
+    for (size_t row = 0; row < pair.size(); ++row)
+        CHECK(readBox.View()(row, 0) == readSelected.View()(row, 0));
+    CHECK(Sum(boxCounts.finiteBoxReject) == 6);
+    CHECK(Sum(boxCounts.finitePieceTests) > 0);
+    // Boundary components are nonfinite but use one common owner, never a
+    // different self-preference for each of the two overlapping FG guards.
+    auto taggedStack = stack;
+    for (auto &row : taggedStack)
+        for (auto &body : row)
+            for (auto &sample : body.samples)
+                sample = {};
+    const auto taggedField = O::SharedDistanceField<3>::Build(tree, {}, taggedStack, 1, pairOverlay.Revision());
+    O::NodePolicyCounters taggedCounts;
+    const auto taggedSelected = O::SelectSharedNodes(pairOverlay, taggedField,
+                                                     std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, taggedCounts, &commonOwner);
+    const auto readTagged = taggedSelected.Read();
+    for (size_t row = 0; row < pair.size(); ++row)
+        CHECK(readTagged.View()(row, 0) == readSelected.View()(row, 0));
+    CHECK(Sum(taggedCounts.boundaryPermission) == 6);
     C::CartesianRoot<3> rotatedRoot;
     rotatedRoot.side = 4;
     rotatedRoot.origin = {.5, -2, -1};
@@ -504,10 +535,65 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     const auto readRotated = rotatedSelected.Read();
     for (size_t row = 0; row < pair.size(); ++row)
         CHECK(readRotated.View()(row, 0) == readSelected.View()(row, 0));
+    O::NodePolicyCounters rotatedBoxCounts;
+    const auto rotatedBox = O::SelectSharedNodes(rotatedOverlay, rotatedField,
+                                                 std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, rotatedBoxCounts, &commonOwner);
+    const auto readRotatedBox = rotatedBox.Read();
+    for (size_t row = 0; row < pair.size(); ++row)
+        CHECK(readRotatedBox.View()(row, 0) == readSelected.View()(row, 0));
     const auto empty = O::SpatialOverlay<3>::Build(tree, {}, {}, {}, 4);
     const auto bgOnly = O::Assembly<3>::Prepare(empty, {});
     CHECK(Sum(bgOnly.Counters().activeBackground) == 512);
     CHECK(Sum(bgOnly.Counters().activeForeground) == 0);
+}
+
+template <int dim>
+static void CheckRestrictedQ1Gap()
+{
+    O::PiecewiseQ1<dim> own, other;
+    for (unsigned slot = 0; slot < own.NodeCount; ++slot)
+    {
+        const auto digits = own.Digits(slot);
+        const double x = digits[0] * .5, y = digits[1] * .5;
+        double value = x - .5 + x * y / 4;
+        if constexpr (dim == 3)
+            value -= digits[2] * .5 / 8;
+        own.values[slot] = {true, {0, 0}, .125};
+        other.values[slot] = {true, {value, value}, .125};
+    }
+    G::ElementsGeometry::QueryBox guard;
+    guard.lower = G::tPoint{.75, .25, .25};
+    guard.upper = G::tPoint{1, .75, .75};
+    uint64_t pieces = 0;
+    const double exact = dim == 2 ? .296875 : .203125;
+    const auto lower = own.GapLowerOnBox(other, D::DyadicNodeKey<dim>{}, guard, 7, pieces);
+    CHECK(lower <= exact);
+    // A positive coefficient range may terminate before computing the tight
+    // restricted minimum. The contract requires a positive lower enclosure.
+    CHECK(lower > 0);
+    CHECK(pieces > 0);
+    // The entire leaf includes negative gaps; only the restricted guard is
+    // accepted. A whole-leaf range cannot supply this positive certificate.
+    guard.lower[0] = 0;
+    CHECK(own.GapLowerOnBox(other, D::DyadicNodeKey<dim>{}, guard, 7, pieces) < 0);
+    other.values[0].finite = false;
+    CHECK_THROWS(own.GapLowerOnBox(other, D::DyadicNodeKey<dim>{}, guard, 7, pieces));
+}
+
+TEST_CASE("Restricted Q1 guard bounds retain multilinear extrema in two and three dimensions")
+{
+    CheckRestrictedQ1Gap<2>();
+    CheckRestrictedQ1Gap<3>();
+    std::map<uint32_t, O::BodyDistanceStack<2>> stack;
+    stack[0].available = stack[1].available = true;
+    stack[0].selfNomination = .2;
+    stack[1].selfNomination = .1;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack) == 0);
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack, true) == 1);
+    stack[0].reserved = true;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack, true) == 0);
+    stack[1].reserved = true;
+    CHECK(O::Assembly<2>::BaseLabelFromCornerVotes(stack, true) == O::Assembly<2>::MultiplyReserved);
 }
 
 TEST_CASE("Original warped Hex8 collar assembles across curved faces on distributed owners")

@@ -17,7 +17,7 @@ namespace DNDS::Geom::TreeOverset
 
         real SupportRadius(size_t body) const
         {
-            return foregroundPolicy == ForegroundPolicy::SharedQ1Nodes ? std::max(CoverageRadius(body), NodeGuardRadius(displacement.at(body), clearance)) : CoverageRadius(body);
+            return foregroundPolicy != ForegroundPolicy::Staircase ? std::max(CoverageRadius(body), NodeGuardRadius(displacement.at(body), clearance)) : CoverageRadius(body);
         }
 
         real CoverageRadius(size_t body) const
@@ -29,7 +29,7 @@ namespace DNDS::Geom::TreeOverset
             DNDS_check_throw_info(std::isfinite(overlap) && overlap >= 0 && std::isfinite(clearance) && clearance >= 0,
                                   "overset margins must be finite and nonnegative");
             DNDS_check_throw_info(coverPieceLimit > 0, "union-cover resource limit must be positive");
-            DNDS_check_throw_info(foregroundPolicy == ForegroundPolicy::Staircase || foregroundPolicy == ForegroundPolicy::SharedQ1Nodes, "invalid foreground hole policy");
+            DNDS_check_throw_info(foregroundPolicy == ForegroundPolicy::Staircase || foregroundPolicy == ForegroundPolicy::SharedQ1Nodes || foregroundPolicy == ForegroundPolicy::SharedQ1Boundary, "invalid foreground hole policy");
             for (size_t body = 0; body < displacement.size(); ++body)
                 (void)CoverageRadius(body);
         }
@@ -109,7 +109,7 @@ namespace DNDS::Geom::TreeOverset
         /// Point ties use body ID. Vote ties prefer a finite common-corner mean,
         /// then body ID; all-abstain ties therefore still use body identity.
         /// Unknown/exterior/solid samples never enter finite score arithmetic.
-        static int64_t BaseLabelFromCornerVotes(const std::map<uint32_t, BodyDistanceStack<dim>> &stack)
+        static int64_t BaseLabelFromCornerVotes(const std::map<uint32_t, BodyDistanceStack<dim>> &stack, bool selfNomination = false)
         {
             int64_t reservation = BackgroundOnly;
             std::map<uint32_t, unsigned> votes;
@@ -143,6 +143,8 @@ namespace DNDS::Geom::TreeOverset
             int64_t chosen = BackgroundOnly;
             unsigned best = 0;
             real bestMean = std::numeric_limits<real>::infinity();
+            const bool abstained = std::all_of(votes.begin(), votes.end(), [](const auto &vote)
+                                               { return vote.second == 0; });
             for (const auto &[bodyId, count] : votes)
             {
                 real mean = 0;
@@ -155,6 +157,8 @@ namespace DNDS::Geom::TreeOverset
                         mean = std::numeric_limits<real>::infinity();
                         break;
                     }
+                if (selfNomination && abstained)
+                    mean = stack.at(bodyId).selfNomination;
                 if (chosen == BackgroundOnly || count > best || (count == best && mean < bestMean))
                 {
                     chosen = int64_t(bodyId);
@@ -225,7 +229,7 @@ namespace DNDS::Geom::TreeOverset
                         result->counters.boundaryVertices+=supportVolumes.back()->BoundaryVertexCount();
                         result->counters.boundaryTriangles+=supportVolumes.back()->BoundaryTriangleCount();
                     }
-                    const real radius=margins.foregroundPolicy==ForegroundPolicy::SharedQ1Nodes ? NodeGuardRadius(margins.displacement[cell.body],margins.clearance) : margins.displacement[cell.body];
+                    const real radius=margins.foregroundPolicy!=ForegroundPolicy::Staircase ? NodeGuardRadius(margins.displacement[cell.body],margins.clearance) : margins.displacement[cell.body];
                     guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), radius));
                 }
                 result->counters.posedBounds = supportBounds.size();
@@ -279,7 +283,11 @@ namespace DNDS::Geom::TreeOverset
                         else if (cell.role == MaterialRole::Foreground)
                         {
                             ++result->counters.guardTests;
-                            body.available |= RootGeometry<dim>::Intersects(guardBounds[size_t(support.geometryRow)], box);
+                            const bool available=RootGeometry<dim>::Intersects(guardBounds[size_t(support.geometryRow)], box);
+                            body.available |= available;
+                            if(available && margins.foregroundPolicy==ForegroundPolicy::SharedQ1Boundary)
+                                for(int node=0;node<cell.Geometry().Coordinates().cols();++node)
+                                    body.selfNomination=std::min(body.selfNomination,cell.distance[node]);
                         }
                         for (unsigned sample = 0; sample < points.size(); ++sample)
                         {
@@ -322,7 +330,7 @@ namespace DNDS::Geom::TreeOverset
                             }
                         }
                     }
-                    base.View()(size_t(leaf), 0) = BaseLabelFromCornerVotes(stack);
+                    base.View()(size_t(leaf), 0) = BaseLabelFromCornerVotes(stack, margins.foregroundPolicy==ForegroundPolicy::SharedQ1Boundary);
                     for (const auto &[bodyId, body] : stack)
                         result->stack[size_t(leaf)].push_back(body);
                     result->counters.stackEntries += stack.size();
@@ -331,7 +339,7 @@ namespace DNDS::Geom::TreeOverset
 
             check("moderator");
             std::optional<SharedDistanceField<dim>> sharedField;
-            if (margins.foregroundPolicy == ForegroundPolicy::SharedQ1Nodes)
+            if (margins.foregroundPolicy != ForegroundPolicy::Staircase)
             {
                 sharedField = SharedDistanceField<dim>::Build(tree, overlay.Root(), result->stack, 1, overlay.Revision());
                 result->counters.nodes.field = sharedField->counters;
@@ -406,7 +414,8 @@ namespace DNDS::Geom::TreeOverset
             auto voteOperation = voteBinding.Begin();
             voteOperation.Wait();
             if (sharedField)
-                result->foregroundActive = SelectSharedNodes(overlay, *sharedField, margins.displacement, margins.clearance, result->counters.nodes);
+                result->foregroundActive = SelectSharedNodes(overlay, *sharedField, margins.displacement, margins.clearance, result->counters.nodes,
+                                                             margins.foregroundPolicy == ForegroundPolicy::SharedQ1Boundary ? &result->base : nullptr);
             context->LocalStage([&]
                                 {
                 std::tie(result->counters.voteSentBytes, result->counters.voteReceivedBytes) = TransferBytes(voteRoute, 1);

@@ -25,5 +25,8 @@ namespace DNDS::Geom::TreeOverset
         /// Geometric corners in axis-bit order. Priority never samples a center.
         std::array<DistanceSample, 1u << dim> samples;
         bool available = false, reserved = false;
+        /// Optional common boundary-priority nomination from supplied FG
+        /// nodal values. This is not a distance evaluation at a BG point.
+        real selfNomination = std::numeric_limits<real>::infinity();
     };
 }

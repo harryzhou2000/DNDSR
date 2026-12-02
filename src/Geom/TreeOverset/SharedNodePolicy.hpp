@@ -8,7 +8,8 @@ namespace DNDS::Geom::TreeOverset
     enum class ForegroundPolicy : uint8_t
     {
         Staircase,
-        SharedQ1Nodes
+        SharedQ1Nodes,
+        SharedQ1Boundary
     };
 
     inline real NodeGuardRadius(real displacement, real clearance)
@@ -21,6 +22,7 @@ namespace DNDS::Geom::TreeOverset
     {
         uint64_t guardIncidences = 0, fetchedLeaves = 0, nodeEvaluations = 0, finiteComparisons = 0;
         uint64_t soleCandidate = 0, acceptedMargin = 0, foreignWall = 0, nonfiniteGuard = 0, failedMargin = 0;
+        uint64_t boundaryPermission = 0, finiteBoxReject = 0, finitePieceTests = 0;
         uint64_t sentBytes = 0, receivedBytes = 0;
         real maximumSourceError = 0, maximumGapLipschitz = 0;
         SharedFieldCounters field;
@@ -34,7 +36,8 @@ namespace DNDS::Geom::TreeOverset
     template <int dim>
     Runtime::Array<uint8_t> SelectSharedNodes(const SpatialOverlay<dim> &overlay,
                                               const SharedDistanceField<dim> &field, const std::vector<real> &displacement,
-                                              real clearance, NodePolicyCounters &counters)
+                                              real clearance, NodePolicyCounters &counters,
+                                              const Runtime::Array<int64_t> *boundaryBase = nullptr)
     {
         using Field = SharedDistanceField<dim>;
         const auto &tree = overlay.Tree();
@@ -81,6 +84,34 @@ namespace DNDS::Geom::TreeOverset
         const Runtime::RowTransferPlan route(context, tree.OwnedCount(), index(requests.size()), requests);
         const auto halo = Field::Fetch(route, field.owned, context, counters.sentBytes, counters.receivedBytes);
         counters.fetchedLeaves = keys.size();
+        std::vector<int64_t> owners;
+        std::vector<uint8_t> categorical;
+        if (boundaryBase)
+        {
+            context->Preflight(boundaryBase->RowCount() == tree.OwnedCount(), "boundary permission row count differs from BG");
+            const Runtime::PayloadPlan payload(route, boundaryBase->Layout(), Runtime::ElementSchema::Arithmetic<int64_t>());
+            Runtime::Array<int64_t> returned;
+            context->LocalStage([&]
+                                { returned = Runtime::Array<int64_t>(payload.DestinationLayout()); });
+            auto binding = payload.Bind(*boundaryBase, returned);
+            auto operation = binding.Begin();
+            operation.Wait();
+            context->LocalStage([&]
+                                {
+                const auto read=returned.Read();owners.resize(keys.size());categorical.resize(keys.size());
+                for(size_t hit=0;hit<keys.size();++hit)
+                {
+                    owners[hit]=read.View()(hit,0);
+                    for(const auto &[body,data]:halo[hit])
+                        categorical[hit]=categorical[hit] || data.reserved || (data.available && !data.patch.Finite());
+                }
+                const MPIInfo mpi(context->Communicator());
+                for(int peer=0;peer<mpi.size;++peer) if(peer!=mpi.rank)
+                {
+                    counters.sentBytes+=route.SendRows()[peer].size()*sizeof(int64_t);
+                    counters.receivedBytes+=route.ReceiveRows()[peer].size()*sizeof(int64_t);
+                } });
+        }
         Runtime::Array<uint8_t> active;
         context->LocalStage([&]
                             {
@@ -96,6 +127,38 @@ namespace DNDS::Geom::TreeOverset
                     wall=wall||data.reserved;
                 }
                 if(wall){++counters.foreignWall;continue;}
+                if(boundaryBase)
+                {
+                    bool selected=true,boundaryRejected=false;
+                    for(auto hit:hits[row])
+                    {
+                        const auto own=halo[hit].find(cell.body);
+                        DNDS_check_throw_info(own!=halo[hit].end() && own->second.available,
+                            "complete boundary-policy candidate incidence missed its own FG guard");
+                        if(categorical[hit] && owners[hit]!=int64_t(cell.body)) boundaryRejected=true;
+                    }
+                    if(boundaryRejected){++counters.boundaryPermission;continue;}
+                    for(auto hit:hits[row]) if(!categorical[hit])
+                    {
+                        const auto &own=halo[hit].at(cell.body).patch;
+                        for(const auto &[body,data]:halo[hit]) if(body!=cell.body && data.available)
+                        {
+                            ++counters.finiteComparisons;
+                            const real lower=own.GapLowerOnBox(data.patch,keys[hit],guards[row],tree.Topology().Height(),counters.finitePieceTests);
+                            selected=selected && lower>0;
+                            for(const auto &value:own.values) counters.maximumSourceError=std::max(counters.maximumSourceError,value.sourceError);
+                            for(const auto &value:data.patch.values) counters.maximumSourceError=std::max(counters.maximumSourceError,value.sourceError);
+                        }
+                    }
+                    if(!selected) ++counters.finiteBoxReject;
+                    else
+                    {
+                        write.View()(materialRows[row],0)=1;
+                        if(competitors.empty()) ++counters.soleCandidate;
+                        else ++counters.acceptedMargin;
+                    }
+                    continue;
+                }
                 if(competitors.empty())
                 {write.View()(materialRows[row],0)=1;++counters.soleCandidate;continue;}
                 // A convex P1 image is within its nodal AABB. Every material

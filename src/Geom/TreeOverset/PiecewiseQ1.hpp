@@ -147,6 +147,75 @@ namespace DNDS::Geom::TreeOverset
             return result;
         }
         static bool FiniteInterval(real lower, real upper) { return Q1Arithmetic::Finite({lower, upper}); }
+        /// Lower gap on the closed intersection with a normalized guard box.
+        /// Each restricted multilinear piece has its extrema at box corners.
+        /// No FG-interior interpolation, distance extrapolation or Lipschitz
+        /// assumption across a categorical boundary is used here.
+        real GapLowerOnBox(const PiecewiseQ1 &other, Key key,
+                           const ElementsGeometry::QueryBox &guard, unsigned height,
+                           uint64_t &pieceTests) const
+        {
+            DNDS_check_throw_info(Finite() && other.Finite(), "Q1 guard bound requires finite components");
+            using namespace Q1Arithmetic;
+            const real scale = std::ldexp(real(1), -int(height));
+            const real halfSide = std::ldexp(real(1), -int(key.level) - 1);
+            real lower = std::numeric_limits<real>::infinity();
+            for (unsigned piece = 0; piece < (1u << dim); ++piece)
+            {
+                std::array<real, dim> origin, lo, hi;
+                bool hit = true;
+                for (int axis = 0; axis < dim; ++axis)
+                {
+                    origin[axis] = key.anchor[axis] * scale + ((piece >> axis) & 1u) * halfSide;
+                    lo[axis] = std::max(origin[axis], guard.lower[axis]);
+                    hi[axis] = std::min(origin[axis] + halfSide, guard.upper[axis]);
+                    hit = hit && lo[axis] <= hi[axis];
+                }
+                if (!hit)
+                    continue;
+                ++pieceTests;
+                std::array<Interval, 1u << dim> coefficients;
+                real rangeLower = std::numeric_limits<real>::infinity();
+                for (unsigned corner = 0; corner < coefficients.size(); ++corner)
+                {
+                    std::array<unsigned, dim> digits;
+                    for (int axis = 0; axis < dim; ++axis)
+                        digits[axis] = ((piece >> axis) & 1u) + ((corner >> axis) & 1u);
+                    const auto slot = Slot(digits);
+                    coefficients[corner] = Sub(other.values[slot].represented, values[slot].represented);
+                    rangeLower = std::min(rangeLower, coefficients[corner].lower);
+                }
+                if (rangeLower > 0)
+                {
+                    lower = std::min(lower, rangeLower);
+                    continue;
+                }
+                real restricted = std::numeric_limits<real>::infinity();
+                for (unsigned vertex = 0; vertex < (1u << dim); ++vertex)
+                {
+                    std::array<Interval, dim> xi;
+                    for (int axis = 0; axis < dim; ++axis)
+                    {
+                        const real coordinate = (vertex >> axis) & 1u ? hi[axis] : lo[axis];
+                        xi[axis] = Mul(Sub({coordinate, coordinate}, {origin[axis], origin[axis]}), {1 / halfSide, 1 / halfSide});
+                        xi[axis].lower = std::max(real(0), xi[axis].lower);
+                        xi[axis].upper = std::min(real(1), xi[axis].upper);
+                    }
+                    Interval sum{};
+                    for (unsigned corner = 0; corner < coefficients.size(); ++corner)
+                    {
+                        Interval weight{1, 1};
+                        for (int axis = 0; axis < dim; ++axis)
+                            weight = Mul(weight, (corner >> axis) & 1u ? xi[axis] : Sub({1, 1}, xi[axis]));
+                        sum = Add(sum, Mul(weight, coefficients[corner]));
+                    }
+                    restricted = std::min(restricted, sum.lower);
+                }
+                lower = std::min(lower, std::max(rangeLower, restricted));
+            }
+            DNDS_check_throw_info(std::isfinite(lower), "Q1 guard missed every finite piece");
+            return lower;
+        }
         /// Conservative Lipschitz constant for the gap in normalized L-infinity
         /// distance. Sum of component slope bounds avoids a rounded square root.
         real GapLipschitz(const PiecewiseQ1 &other, unsigned level) const

@@ -1,6 +1,39 @@
 # CPU tree overset assembly
 
-## Optional shared BG node policy
+## FG hole policies and shared BG scores
+
+A/B name foreground hole selection. The BG solid-union-selected-FG coverage
+rule is common to all foreground policies.
+
+`SharedQ1Boundary` combines one common whole-leaf permission for tagged or
+reserved BG leaves with strict shared-score bounds on finite leaves. A leaf
+is categorical if any geometrically available component lacks a complete
+finite patch, or any solid reservation is present. All receivers see the same
+mode and base owner. A unique reservation takes precedence; multiple
+reservations reject FG. Otherwise the usual corner plurality chooses the
+owner. An all-abstaining tie may use the minimum supplied FG nodal nomination
+per candidate, then body ID. This is a shared priority heuristic, not a new
+distance value at a BG query point and not requester-specific self preference.
+
+Every selected cell certifies its complete outward AABB guard padded by
+`mu+clearance/2`. Each touched categorical leaf must permit its body. For a
+finite leaf, every locally possible competitor must have a strictly positive
+gap over every guard/subpiece intersection. `GapLowerOnBox` bounds these
+restricted multilinear pieces by outward evaluations of their box corners,
+with the coefficient range as an additional bound. This is local arithmetic
+on fetched BG data; no FG-interior donor search is performed. It avoids
+charging a complete-cell sampling radius and does not continue numerical
+scores through solid or exterior tags. Closed contacts are included.
+
+If two moving FG cells approach within the requested clearance, their guards
+share a midpoint. A common categorical owner or opposite strict finite
+preferences exclude simultaneous acceptance there. Foreign-solid reservation
+and the BG cover certificate remain independent obligations. The selector
+does not assume that a whole boundary-crossing leaf is geometrically solid.
+
+The original `SharedQ1Nodes` remains available for comparisons. It requires
+every competing guard patch to be finite and can remove excessive collar
+area around solid/exterior tags. `Staircase` remains the default FG policy A.
 
 `AssemblyMargins::foregroundPolicy` defaults to `Staircase`. The CPU-only
 `SharedQ1Nodes` alternative compares every relevant body component, including
