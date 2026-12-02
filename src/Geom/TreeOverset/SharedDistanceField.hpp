@@ -135,7 +135,8 @@ namespace DNDS::Geom::TreeOverset
             MPI::AllreduceInPlace<MPI::Reduction::Min>(lower, context->Communicator());
             MPI::AllreduceInPlace<MPI::Reduction::Max>(upper, context->Communicator());
             context->Preflight(lower == upper, "shared BG trace root/error contract differs between ranks");
-            context->Preflight(tree.IsBalanced(dim == 3 ? DyadicTree::BalanceMode::FaceEdge : DyadicTree::BalanceMode::Face),
+            DyadicTree::TreeQueryCounters balanceQueries;
+            context->Preflight(tree.IsBalanced(dim == 3 ? DyadicTree::BalanceMode::FaceEdge : DyadicTree::BalanceMode::Face, &balanceQueries),
                                "shared Q1 traces require face balance in 2D and face-edge balance in 3D");
             SharedDistanceField result;
             std::vector<Key> nodes;
@@ -170,6 +171,10 @@ namespace DNDS::Geom::TreeOverset
             result._root = root;
             result._epoch = epoch;
             result.counters.queries = neighbors.counters;
+            result.counters.queries.routeNodeVisits += balanceQueries.routeNodeVisits;
+            result.counters.queries.localNodeVisits += balanceQueries.localNodeVisits;
+            result.counters.queries.servedQueries += balanceQueries.servedQueries;
+            result.counters.queries.exchange += balanceQueries.exchange;
             std::vector<Runtime::RowRequest> requests;
             std::vector<Key> haloKeys;
             std::map<Key, size_t> haloIndex;

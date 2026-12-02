@@ -491,6 +491,19 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
         CHECK((readSelected.View()(row, 0) != 0) == (pair[row].body == 0));
     CHECK(Sum(counts.acceptedMargin) == 6);
     CHECK(Sum(counts.failedMargin) == 6);
+    C::CartesianRoot<3> rotatedRoot;
+    rotatedRoot.side = 4;
+    rotatedRoot.origin = {.5, -2, -1};
+    rotatedRoot.axes = {{{.6, -.8, 0}, {.8, .6, 0}, {0, 0, 1}}};
+    const auto rotatedOverlay = O::SpatialOverlay<3>::Build(tree, rotatedRoot, pair,
+                                                            {nodeMargins.SupportRadius(0), nodeMargins.SupportRadius(0)}, 7);
+    const auto rotatedField = O::SharedDistanceField<3>::Build(tree, rotatedRoot, stack, 1, rotatedOverlay.Revision());
+    O::NodePolicyCounters rotatedCounts;
+    const auto rotatedSelected = O::SelectSharedNodes(rotatedOverlay, rotatedField,
+                                                      std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, rotatedCounts);
+    const auto readRotated = rotatedSelected.Read();
+    for (size_t row = 0; row < pair.size(); ++row)
+        CHECK(readRotated.View()(row, 0) == readSelected.View()(row, 0));
     const auto empty = O::SpatialOverlay<3>::Build(tree, {}, {}, {}, 4);
     const auto bgOnly = O::Assembly<3>::Prepare(empty, {});
     CHECK(Sum(bgOnly.Counters().activeBackground) == 512);
