@@ -78,6 +78,8 @@ An ordinary reader therefore displays reference coordinates. Use
 requires optional VTK, NumPy and h5py, validates the pose and returns a
 `vtkUnstructuredGrid`. Its conversion to display coordinates uses fp64; it
 does not replace the exact geometry used by overset decisions.
+The DNDS/Geom Python bindings suffice: importing Geom does not load CFV,
+EulerP or Cauchy. Those modules load on explicit use in a full installation.
 
 Both writers retain `Hole` as CellData. Setting `includeHoles=false` adds the
 standard `vtkGhostType` HIDDENCELL bit (32), preserving full topology and field

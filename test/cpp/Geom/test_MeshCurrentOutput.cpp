@@ -688,6 +688,9 @@ TEST_CASE("Posed output shares reference geometry and remaps migrated fields by 
         auto frame = output.Prepare(mesh, pose, holes, {{"identity_step", cells}}, {{"node_identity", nodes}});
         const auto read = frame.CellArrays().at(0).second.Read();
         const auto mask = frame.Holes().Read();
+        const auto pointIds = frame.PointArrays().at(0).second.Read();
+        for (DNDS::index i = 0; i < reference->Entities(EntityKind::Node).NumOwned(); ++i)
+            CHECK(pointIds.View()(i, 0) == reference->OriginalEntityId(EntityKind::Node, i));
         for (DNDS::index i = 0; i < reference->NumCell(); ++i)
         {
             const auto id = reference->OriginalEntityId(EntityKind::Cell, i);
