@@ -512,7 +512,33 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     for (size_t row = 0; row < pair.size(); ++row)
         CHECK(readBox.View()(row, 0) == readSelected.View()(row, 0));
     CHECK(Sum(boxCounts.finiteBoxReject) == 6);
-    CHECK(Sum(boxCounts.finitePieceTests) > 0);
+    CHECK(Sum(boxCounts.uniformGapComparisons) > 0);
+    CHECK(Sum(boxCounts.uniformGapComparisons) == Sum(boxCounts.finiteComparisons));
+    CHECK(Sum(boxCounts.finitePieceTests) == 0);
+
+    // The affine competitor changes sign inside a BG leaf and inside every
+    // tetrahedron's padded guard. Neither body can win its entire guard.
+    auto crossingStack = stack;
+    for (size_t row = 0; row < crossingStack.size(); ++row)
+    {
+        const auto leaf = tree.OwnedNode(DNDS::index(row));
+        for (unsigned corner = 0; corner < 8; ++corner)
+        {
+            const auto latticeX = leaf.anchor[0] + (corner & 1u) * tree.Topology().Side(leaf);
+            const DNDS::real value = DNDS::real(latticeX) / DNDS::real(tree.Topology().LatticeSize()) - 17. / 32;
+            crossingStack[row][1].samples[corner] = {O::DistanceTag::Finite, {value, value}, 0, value};
+        }
+    }
+    const auto crossingField = O::SharedDistanceField<3>::Build(tree, {}, crossingStack, 1, pairOverlay.Revision());
+    O::NodePolicyCounters crossingCounts;
+    const auto crossing = O::SelectSharedNodes(pairOverlay, crossingField, std::vector<DNDS::real>{1. / 256, 1. / 256},
+                                               1. / 128, crossingCounts, &commonOwner);
+    const auto readCrossing = crossing.Read();
+    for (size_t row = 0; row < pair.size(); ++row)
+        CHECK(readCrossing.View()(row, 0) == 0);
+    CHECK(Sum(crossingCounts.finiteBoxReject) == 12);
+    CHECK(Sum(crossingCounts.uniformGapComparisons) > 0);
+    CHECK(Sum(crossingCounts.finitePieceTests) > 0);
     // Boundary components are nonfinite but use one common owner, never a
     // different self-preference for each of the two overlapping FG guards.
     auto taggedStack = stack;
