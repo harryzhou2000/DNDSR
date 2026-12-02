@@ -1,5 +1,6 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
+#include "DNDS/Algebra/AmgXPreconditioner_Inverse.hpp"
 #include "DNDS/Device/CUDADeviceScope.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 #include <cmath>
@@ -167,6 +168,7 @@ namespace DNDS::Algebra
         Runtime::Array<int> offsets, columns;
         std::optional<Runtime::Array<int>::ReadLease> offsetRead, columnRead;
         bool separateDiagonal = false, geometricAggregation = false, measureFirstCorrection = false;
+        bool guardedFlowInverse = false;
         std::optional<Runtime::Array<real>> geometricWeights;
         uint64_t weightEpoch = 0;
         index rows = 0, entries = 0;
@@ -261,9 +263,12 @@ namespace DNDS::Algebra
                               "invalid fixed-cycle AmgX settings");
         DNDS_check_throw_info(settings.blockFormat == AmgXBlockFormat::RowMajor,
                               "the selected AmgX BLOCK_JACOBI hierarchy requires native row-major blocks; transposition is not implemented");
+        DNDS_check_throw_info(!(settings.robustACMInverse && settings.guardedFlowInverse),
+                              "select one AmgX diagonal inverse policy");
         _state->device = device;
         _state->geometricAggregation = settings.geometricAggregation;
         _state->measureFirstCorrection = settings.measureFirstCorrection;
+        _state->guardedFlowInverse = settings.guardedFlowInverse;
 #ifdef DNDS_USE_AMGX
         std::lock_guard<std::mutex> lock(Provider().mutex);
         DeviceScope scope(device.ordinal);
@@ -272,6 +277,12 @@ namespace DNDS::Algebra
         if (settings.robustACMInverse)
         {
             static const AMGX_block_inverse inverse{ComputeAmgXBlockInverse};
+            Check(AMGX_config_set_block_inverse(_state->config, &inverse));
+        }
+        else if (settings.guardedFlowInverse)
+        {
+            static const AMGX_block_inverse inverse{[](int rows, int width, const int *diag, const double *values, double *output)
+                                                    { return ComputeGuardedAmgXBlockInverse(rows, width, diag, values, output); }};
             Check(AMGX_config_set_block_inverse(_state->config, &inverse));
         }
         Check(AMGX_matrix_create(&_state->matrix, _state->provider->handle, AMGX_mode_dDDI));
@@ -290,6 +301,8 @@ namespace DNDS::Algebra
         DNDS_check_throw_info(!_state->nativeValues && !(_state->geometricAggregation && _state->uploaded),
                               "AmgX native attachment freezes the pattern; create another provider for a new pattern");
         DNDS_check_throw_info((blockSize >= 1 && blockSize <= 10) || blockSize == 19, "unsupported AmgX native block width");
+        DNDS_check_throw_info(!_state->guardedFlowInverse || (blockSize >= 5 && blockSize <= 7),
+                              "guarded flow inverse requires 5/6/7 block width");
         auto offsetRead = offsetArray.Read(), columnRead = columnArray.Read();
         const auto offsets = offsetRead.View(), columns = columnRead.View();
         CheckScalarTable(offsets, Runtime::Device::Host());

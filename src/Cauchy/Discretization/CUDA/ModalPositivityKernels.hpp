@@ -34,6 +34,7 @@ namespace DNDS::Cauchy::CUDA
         ModalPositivityPolicy policy;
         ModalInput means, initial;
         ModalOutput coefficients;
+        // Optional per-cell diagnostics. Empty views omit all decision stores.
         ModalScalar beta;
         ModalIndex degree;
         bool refresh = false;

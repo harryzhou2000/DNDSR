@@ -153,6 +153,21 @@ namespace
             }
             Compare(cpuOutput, expected);
             Compare(cpuBeta, expectedBeta);
+            {
+                auto summaryOnly = initial.To(host);
+                {
+                    auto write = summaryOnly.Write();
+                    const auto output = Components(write.View<R::UniformTableRows>());
+                    std::vector<C::CPU::ModalPositivityWorkerScratch> workers;
+                    workers.emplace_back(components, old.modes, 2, meanBase);
+                    const C::CPU::ModalPositivityRequest request{geometry, policy, meanLayout.View(), {}, output.View(), {}, {}, false};
+                    const auto result = C::CPU::LimitPositiveModalCoefficients(request, {workers.data(), I(workers.size())});
+                    REQUIRE(bool(result));
+                    CHECK(result.value.limited == cpuStatistics.limited);
+                    CHECK(result.value.minimum == cpuStatistics.minimum);
+                }
+                Compare(summaryOnly, cpuOutput);
+            }
             for (const auto mapping : {K::ModalPositivityMapping::WarpPerCell, K::ModalPositivityMapping::BlockPerCell})
                 for (const int threads : {128, 256, 512})
                     for (const bool refresh : {false, true})
@@ -175,15 +190,18 @@ namespace
                             auto errors = status.Write(context), finalError = finalStatus.Write(context);
                             const K::ModalPositivitySummary partials{errors.View<R::FixedRows<1>>(), count.View<R::FixedRows<1>>(), minimum.View<R::FixedRows<1>>()};
                             const K::ModalPositivitySummary final{finalError.View<R::FixedRows<1>>(), finalN.View<R::FixedRows<1>>(), finalMin.View<R::FixedRows<1>>()};
+                            const bool diagnostics = threads != 128;
                             K::LimitPositiveModalCoefficients(context,
                                                               {resident, policy, deviceMean.View<R::TableRows>(), refresh ? initialRead.View<R::TableRows>() : K::ModalInput{}, coefficients.View<R::TableRows>(),
-                                                               b.View<R::FixedRows<1>>(), d.View<R::FixedRows<1>>(), refresh},
+                                                               diagnostics ? b.View<R::FixedRows<1>>() : K::ModalScalar{},
+                                                               diagnostics ? d.View<R::FixedRows<1>>() : K::ModalIndex{}, refresh},
                                                               partials, launch);
                             K::FinalizeModalPositivity(context, partials, final);
                             REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
                         }
                         Compare(output, cpuOutput);
-                        Compare(beta, cpuBeta);
+                        if (threads != 128)
+                            Compare(beta, cpuBeta);
                         const auto errors = finalStatus.To(host);
                         const auto count = finalCount.To(host);
                         const auto minimum = finalMinimum.To(host);

@@ -72,6 +72,7 @@ namespace DNDS::Cauchy
         // native DNDS blocks. It copies into its private provider storage; DNDS
         // neither assembles another matrix nor transposes, filters or converts.
         settings.blockFormat = Algebra::AmgXBlockFormat::RowMajor;
+        settings.guardedFlowInverse = !settings.robustACMInverse && n >= 5 && n <= 7;
         const auto &weights = problem.GeometricWeights();
         settings.geometricAggregation = true;
         settings.measureFirstCorrection = data.diagnostics;

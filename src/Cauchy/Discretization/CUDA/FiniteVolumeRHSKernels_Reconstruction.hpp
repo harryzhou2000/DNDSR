@@ -108,11 +108,12 @@ namespace DNDS::Cauchy::CUDA::Detail
                     for (int d = 0; d < dimension; ++d)
                     {
                         const S dx = DNDS::Math::ScalarCast<S>(position[d]) - DNDS::Math::ScalarCast<S>(geometry.cellBary(iCell, d));
-                        values[j] += DNDS::Math::ScalarCast<S>(coefficient(j * dimension + d)) * dx;
+                        const S sharedCoefficient = DNDS::Math::ScalarCast<S>(coefficient(j * dimension + d));
+                        values[j] += sharedCoefficient * dx;
                         if (separateViscousValues)
                             visValues[j] += DNDS::Math::ScalarCast<S>(viscous(j * dimension + d)) * dx;
                         if (controls.viscous && !controls.primitiveGradient)
-                            gradients[j][d] = DNDS::Math::ScalarCast<S>(viscous(j * dimension + d));
+                            gradients[j][d] = controls.distinctViscous ? DNDS::Math::ScalarCast<S>(viscous(j * dimension + d)) : sharedCoefficient;
                     }
             }
             else
@@ -131,11 +132,16 @@ namespace DNDS::Cauchy::CUDA::Detail
                         basis[d] = geometry.basis.Evaluate(iCell, sample.point, other ? 1 - sample.side : sample.side, prepared, d, mode);
                     for (int j = 0; j < Components; ++j)
                     {
-                        values[j] += DNDS::Math::ScalarCast<S>(coefficient(j * modes + mode)) * basis[0];
-                        if (separateViscousValues)
-                            visValues[j] += DNDS::Math::ScalarCast<S>(viscous(j * modes + mode)) * basis[0];
-                        for (int d = 1; d < derivatives; ++d)
-                            gradients[j][d - 1] += DNDS::Math::ScalarCast<S>(viscous(j * modes + mode)) * basis[d];
+                        const S value = DNDS::Math::ScalarCast<S>(coefficient(j * modes + mode));
+                        values[j] += value * basis[0];
+                        if (derivatives > 1)
+                        {
+                            const S viscousValue = controls.distinctViscous ? DNDS::Math::ScalarCast<S>(viscous(j * modes + mode)) : value;
+                            if (separateViscousValues)
+                                visValues[j] += viscousValue * basis[0];
+                            for (int d = 1; d < derivatives; ++d)
+                                gradients[j][d - 1] += viscousValue * basis[d];
+                        }
                     }
                 }
             }

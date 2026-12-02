@@ -1,13 +1,225 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
+#include "DNDS/Algebra/AmgXPreconditioner_Inverse.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
+
+TEST_CASE("Guarded flow Gauss-Jordan replays exceptional original diagonals")
+{
+    const auto device = R::Device::CUDA(0);
+    const auto context = R::ExecutionContext::CUDA(0);
+    for (const int width : {5, 6, 7})
+    {
+        CAPTURE(width);
+        constexpr int rows = 47; // Incomplete final warp/group, noncontiguous diagonals.
+        const int entries = width * width;
+        R::Array<int> diagonal(R::RowLayout::Dense(rows, 1));
+        R::Array<double> input(R::RowLayout::Dense((2 * rows + 1) * entries, 1));
+        std::vector<double> matrices(size_t(rows) * entries);
+        {
+            auto d = diagonal.Write();
+            auto v = input.Write();
+            for (I i = 0; i < input.RowCount(); ++i)
+                v.View()(i, 0) = -123;
+            for (int row = 0; row < rows; ++row)
+            {
+                const int kind = row % 11;
+                d.View()(row, 0) = 2 * (rows - 1 - row) + 1;
+                double *a = matrices.data() + size_t(row) * entries;
+                for (int i = 0; i < width; ++i)
+                    a[i * width + i] = 1;
+                if (kind == 0)
+                    for (int i = 0; i < width; ++i)
+                        for (int j = 0; j < width; ++j)
+                            a[i * width + j] = i == j ? 4 + .1 * i : .01 * (i - 2 * j);
+                if (kind == 1 || kind == 2)
+                {
+                    a[0] = kind == 1 ? 0 : 1e-15;
+                    a[1] = a[width] = 1;
+                    a[width + 1] = kind == 1 ? 0 : 1;
+                }
+                if (kind == 3)
+                    for (int i = 0; i < entries; ++i)
+                        a[i] *= 1e-15;
+                if (kind == 4)
+                    std::fill(a, a + entries, 0);
+                if (kind == 5)
+                    a[entries - 1] = 0;
+                if (kind == 6)
+                {
+                    a[0] = 1;
+                    a[1] = 1e16;
+                    a[width] = 1;
+                }
+                if (kind == 7)
+                {
+                    a[0] = 1e-9;
+                    a[1] = a[width] = 1;
+                }
+                if (kind == 8)
+                    a[1] = a[width] = 1; // Rank deficient after a later pivot.
+                if (kind == 9 || kind == 10)
+                    for (int i = 0; i < entries; ++i)
+                        a[i] *= kind == 9 ? -1.23e-4 : 1e100;
+                for (int i = 0; i < entries; ++i)
+                    v.View()(I(d.View()(row, 0)) * entries + i, 0) = a[i];
+            }
+        }
+        auto d = diagonal.To(device);
+        auto a = input.To(device);
+        R::Array<double> output(R::RowLayout::Dense(rows * entries, 1), device);
+        DNDS::Algebra::GuardedAmgXInverseStatistics statistics;
+        {
+            const auto dr = d.Read(context);
+            const auto ar = a.Read(context);
+            auto xw = output.Write(context);
+            REQUIRE(DNDS::Algebra::ComputeGuardedAmgXBlockInverse(rows, width, dr.View().data, ar.View().data,
+                                                                  xw.View().data, &statistics) == 0);
+        }
+        CHECK(statistics.fallbackBlocks > 0);
+        CHECK(statistics.rejectedPivots > 0);
+        CHECK(statistics.excessiveGrowth > 0);
+        CHECK(statistics.nonfiniteInputs == 0);
+        CHECK(statistics.failedRow == -1);
+        CHECK(statistics.svdBlocks > 0);
+        CHECK(statistics.truncatedModes > 0);
+        const auto host = output.To(R::Device::Host());
+        const auto xr = host.Read();
+        for (int row = 0; row < rows; ++row)
+        {
+            CAPTURE(row);
+            const auto *original = matrices.data() + size_t(row) * entries;
+            const auto *inverse = xr.View().data + size_t(row) * entries;
+            const int kind = row % 11;
+            // Independent algebraic invariant. Singular finite blocks retain
+            // their normalized filtered generalized inverse, not an identity.
+            for (int i = 0; i < entries; ++i)
+                CHECK(std::isfinite(inverse[i]));
+            if (kind == 4)
+            {
+                for (int i = 0; i < entries; ++i)
+                    CHECK(inverse[i] == 0);
+                continue;
+            }
+            if (kind == 6)
+            {
+                // Extreme scale can deliberately trigger normalized SVD
+                // truncation. Verify generalized-inverse identities at that
+                // scale rather than an identity the filtered modes cannot give.
+                double aMax = 0, xMax = 0, axaError = 0, xaxError = 0;
+                for (int q = 0; q < entries; ++q)
+                {
+                    aMax = std::max(aMax, std::abs(original[q]));
+                    xMax = std::max(xMax, std::abs(inverse[q]));
+                }
+                for (int i = 0; i < width; ++i)
+                    for (int j = 0; j < width; ++j)
+                    {
+                        double axa = 0, xax = 0;
+                        for (int k = 0; k < width; ++k)
+                            for (int l = 0; l < width; ++l)
+                            {
+                                axa += original[i * width + k] * inverse[k * width + l] * original[l * width + j];
+                                xax += inverse[i * width + k] * original[k * width + l] * inverse[l * width + j];
+                            }
+                        axaError = std::max(axaError, std::abs(axa - original[i * width + j]));
+                        xaxError = std::max(xaxError, std::abs(xax - inverse[i * width + j]));
+                    }
+                CHECK(xMax > 0);
+                CHECK(axaError < 1e-12 * aMax);
+                CHECK(xaxError < 1e-12 * xMax);
+                continue;
+            }
+            for (int i = 0; i < width; ++i)
+                for (int j = 0; j < width; ++j)
+                {
+                    double ax = 0, xa = 0;
+                    for (int k = 0; k < width; ++k)
+                    {
+                        ax += original[i * width + k] * inverse[k * width + j];
+                        xa += inverse[i * width + k] * original[k * width + j];
+                    }
+                    const double expected = kind == 5                     ? double(i == j && i < width - 1)
+                                            : kind == 8 && i < 2 && j < 2 ? .5
+                                                                          : double(i == j);
+                    CHECK(ax == doctest::Approx(expected).epsilon(2e-10).scale(1));
+                    CHECK(xa == doctest::Approx(expected).epsilon(2e-10).scale(1));
+                }
+        }
+        for (double invalid : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()})
+        {
+            {
+                auto w = input.Write();
+                w.View()((2 * (rows - 1) + 1) * entries, 0) = invalid;
+            }
+            a.CopyFrom(input, context).Wait();
+            const auto dr = d.Read(context);
+            const auto ar = a.Read(context);
+            auto xw = output.Write(context);
+            CHECK(DNDS::Algebra::ComputeGuardedAmgXBlockInverse(rows, width, dr.View().data, ar.View().data,
+                                                                xw.View().data, &statistics) != 0);
+            CHECK(statistics.failedRow == 0);
+            CHECK(statistics.nonfiniteInputs == 1);
+        }
+    }
+}
+
+TEST_CASE("Guarded inverse replays mixed exceptional rows across the grid-stride cap")
+{
+    constexpr int width = 6, entries = width * width, rows = 131103;
+    const std::array<int, 3> exceptional{17, 131080, rows - 1};
+    const auto isExceptional = [&](int row)
+    { return std::find(exceptional.begin(), exceptional.end(), row) != exceptional.end(); };
+    R::Array<int> diagonal(R::RowLayout::Dense(rows, 1));
+    R::Array<double> values(R::RowLayout::Dense(I(rows) * entries, 1));
+    R::Array<double> poison(values.Layout());
+    {
+        auto d = diagonal.Write();
+        auto a = values.Write(), x = poison.Write();
+        for (int row = 0; row < rows; ++row)
+        {
+            d.View()(row, 0) = row;
+            for (int i = 0; i < width; ++i)
+                for (int j = 0; j < width; ++j)
+                {
+                    a.View()(I(row) * entries + i * width + j, 0) =
+                        isExceptional(row) && i < 2 && j < 2 ? double(i != j) : double(i == j);
+                    x.View()(I(row) * entries + i * width + j, 0) = std::numeric_limits<double>::quiet_NaN();
+                }
+        }
+    }
+    const auto context = R::ExecutionContext::CUDA(0);
+    auto d = diagonal.To(R::Device::CUDA(0));
+    auto a = values.To(R::Device::CUDA(0)), x = poison.To(R::Device::CUDA(0));
+    DNDS::Algebra::GuardedAmgXInverseStatistics statistics;
+    {
+        const auto dr = d.Read(context);
+        const auto ar = a.Read(context);
+        auto xw = x.Write(context);
+        REQUIRE(DNDS::Algebra::ComputeGuardedAmgXBlockInverse(rows, width, dr.View().data,
+                                                              ar.View().data, xw.View().data, &statistics) == 0);
+    }
+    CHECK(statistics.fallbackBlocks == 3);
+    CHECK(statistics.svdBlocks == 0);
+    CHECK(statistics.failedRow == -1);
+    const auto host = x.To(R::Device::Host());
+    const auto actual = host.Read(), original = values.Read();
+    // Identity and permutation blocks are their own exact inverse; this
+    // independent oracle also detects any unwritten poisoned entry.
+    bool exact = true;
+    for (I i = 0; i < I(rows) * entries; ++i)
+        exact = exact && actual.View()(i, 0) == original.View()(i, 0);
+    CHECK(exact);
+}
 
 TEST_CASE("Native flow-five AMG preserves an uncoupled zero transverse equation")
 {
@@ -256,7 +468,7 @@ TEST_CASE("Native matrix attachment shares values with fixed-cycle upload equiva
 {
     // One inline/native operator, one provider-private uploaded copy. Exercise
     // ordinary flow and the largest modal width without component padding.
-    for (const I width : {I(5), I(19)})
+    for (const I width : {I(5), I(6), I(7), I(19)})
         for (const bool separate : {false, true})
         {
             CAPTURE(width);
@@ -301,6 +513,7 @@ TEST_CASE("Native matrix attachment shares values with fixed-cycle upload equiva
             R::Array<double> expected(hostRhs.Layout(), device), actual(hostRhs.Layout(), device);
             DNDS::Algebra::AmgXSettings settings;
             settings.geometricAggregation = separate;
+            settings.guardedFlowInverse = width >= 5 && width <= 7;
             settings.aggregateSize = 4;
             settings.minCoarseRows = 3;
             DNDS::Algebra::AmgXPreconditioner upload(device, settings), attached(device, settings);

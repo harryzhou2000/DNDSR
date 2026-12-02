@@ -49,8 +49,10 @@ namespace DNDS::Cauchy::CPU
                             return status.At(iCell);
                     }
                 }
-                request.degree(iCell, 0) = result.degree;
-                request.beta(iCell, 0) = result.beta;
+                if (request.degree.RowCount())
+                    request.degree(iCell, 0) = result.degree;
+                if (request.beta.RowCount())
+                    request.beta(iCell, 0) = result.beta;
                 if (result.beta < 1)
                 {
                     ++statistics.limited;
@@ -63,7 +65,8 @@ namespace DNDS::Cauchy::CPU
     NumericalResult<ModalPositivityStatistics> LimitPositiveModalCoefficients(
         const ModalPositivityRequest &request, SpanView<ModalPositivityWorkerScratch> workers) noexcept
     {
-        if (workers.empty())
+        if (workers.empty() || (request.beta.RowCount() && request.beta.RowCount() != request.means.ownedRows) ||
+            (request.degree.RowCount() && request.degree.RowCount() != request.means.ownedRows))
             return NumericalStatus{NumericalError::InvalidInput};
         OMP::ForRows(0, workers.size(), [&](index iWorker)
                      {

@@ -158,11 +158,18 @@ namespace DNDS::Cauchy::CUDA
             }
             if (request.scratch.RowCount())
             {
-                request.scratch(iAux, 0) = convection + diffusion;
-                request.scratch(iAux, 1) = jump;
-                request.scratch(iAux, 2) = minimum;
-                if (request.scratch.Width() == 4)
-                    request.scratch(iAux, 3) = maximum;
+                // Cell gathers prefer a public face output. Only stage a
+                // requested quantity when that output is absent.
+                if (request.needSpectral && !request.spectral.RowCount())
+                    request.scratch(iAux, 0) = convection + diffusion;
+                if (request.needWave && !request.wave.RowCount())
+                    request.scratch(iAux, 1) = jump;
+                if (request.needPressure && !request.pressure.RowCount())
+                {
+                    request.scratch(iAux, 2) = minimum;
+                    if (request.scratch.Width() == 4)
+                        request.scratch(iAux, 3) = maximum;
+                }
             }
             return {};
         }

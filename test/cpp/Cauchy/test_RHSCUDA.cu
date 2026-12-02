@@ -218,7 +218,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
     constexpr int rotatedCTA = rotatedThread + 1;
     constexpr int rotatedReducedDissipation = rotatedCTA + 1;
     constexpr int rotatedReducedFlux = rotatedCTA + 2;
-    const auto experiments = [&](const std::string &model, int reconstruction)
+    constexpr int sharedViscous = rotatedReducedFlux + 1;
+    const auto experiments = [&](int dimension, const std::string &model, int reconstruction)
     {
         std::vector<int> cases{0};
         if (model == "none" && reconstruction == 3)
@@ -244,12 +245,15 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
             cases.push_back(rotatedReducedDissipation);
             cases.push_back(rotatedReducedFlux);
         }
+        if (dimension == 3 && (model == "SA" || model == "KOmegaSST") &&
+            (reconstruction == 1 || reconstruction == 5))
+            cases.push_back(sharedViscous);
         return cases;
     };
     for (const int dimension : {2, 3})
         for (const std::string model : {"none", "SA", "KOmegaWilcox", "KOmegaSST"})
             for (const int reconstruction : {0, 1, 2, 3, 4, 5})
-                for (int experiment : experiments(model, reconstruction))
+                for (int experiment : experiments(dimension, model, reconstruction))
                 {
                     // Retain the canonical model/reconstruction matrix. Experimental
                     // policies add only one uncached P3 flow5 fixture per selection.
@@ -295,6 +299,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                     controls.firstOrder = reconstruction == 0;
                     controls.viscous = true;
                     controls.distinctViscous = reconstruction != 0;
+                    if (experiment == sharedViscous)
+                        controls.distinctViscous = false;
                     controls.produceLow = width == 5;
                     controls.positivity = true;
                     controls.ransMeanFaceValues = experiment == experimentalVariants || experiment == experimentalVariants + 2;
@@ -345,6 +351,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         controls.mapping = experiment == rotatedCTA ? K::RHSFaceMapping::CTASegments : K::RHSFaceMapping::Thread;
                     }
                     controls.fluxPolicy.noRsOnWall = reconstruction % 2;
+                    if (experiment == sharedViscous)
+                        controls.mapping = reconstruction == 1 ? K::RHSFaceMapping::Thread : K::RHSFaceMapping::CTASegments;
                     controls.fluxPolicy.noGRPOnWall = reconstruction == 2;
                     controls.useStencil = controls.fluxPolicy.transverseSignal = controls.fluxPolicy.pressureStencil = true;
                     controls.Validate();
@@ -363,7 +371,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                             for (int m = 0; m < modes; ++m)
                             {
                                 coef[(iCell * width + j) * modes + m] = .001 * (iCell + 1) * (j + 1) / (m + 1);
-                                viscous[(iCell * width + j) * modes + m] = -.3 * coef[(iCell * width + j) * modes + m];
+                                viscous[(iCell * width + j) * modes + m] =
+                                    (controls.distinctViscous ? -.3 : 1) * coef[(iCell * width + j) * modes + m];
                             }
                         }
                     }

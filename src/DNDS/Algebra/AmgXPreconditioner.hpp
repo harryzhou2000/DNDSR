@@ -26,6 +26,11 @@ namespace DNDS::Algebra
         /// Use DNDSR's row-scaled partial-pivot LU / filtered SVD for every
         /// FP64 ACM block-Jacobi level, including coefficient-only refresh.
         bool robustACMInverse = false;
+        /// FP64 5/6/7 blocks only: native-order Gauss-Jordan for finite blocks
+        /// passing scale/pivot/growth guards; exceptional blocks replay the
+        /// original diagonal through row-max-scaled LU / filtered SVD. Distinct
+        /// from robustACMInverse, which applies the normalized policy to all rows.
+        bool guardedFlowInverse = false;
         /// Freeze aggregation from supplied face conductances and refresh only
         /// numeric coarse operators and smoother data on coefficient changes.
         bool geometricAggregation = false;

@@ -48,8 +48,8 @@ two corrections, irrespective of the tolerance fields:
 
 More iterations repeat the second operation. A supplied nonzero initial guess
 requires the residual before the first correction too. `P_local` is the existing
-fixed, zero-started single-device AmgX V-cycle. The Cauchy AmgX adapter
-requires one MPI rank per domain and a full assembled block matrix.
+fixed, zero-started single-device AmgX V-cycle. Each MPI rank owns one local
+hierarchy; the Cauchy AmgX adapter requires a full assembled block matrix.
 DNDS owns communication and the outer operator application. AmgX uses
 fixed smoother/coarse sweeps and has neither residual stopping nor a hidden
 Krylov solver. `method="gmres", preconditioner="amgx"` remains a distinct,
@@ -94,6 +94,14 @@ The generic >5 Jacobi inverse also uses correctly sized per-thread scratch,
 explicit 16-lane shared-memory ordering and the correct Schur-update sign.
 The build recipe records the patch and installed-library hashes; CMake rejects mismatched or unpatched installs.
 A genuinely scalar DNDS matrix can still use block width one.
+
+Cauchy flow uses the guarded 5/6/7 Gauss–Jordan inverse described in the
+[AmgX guide](../guides/amgx.md). Its accepted fast blocks retain the provider's
+row-major arithmetic order. Failed guards replay immutable diagonal input through
+the robust inverse; the legacy ACM normalization policy remains separate.
+Retained flow RAP refresh similarly preserves contribution order while caching
+the integer contributor lists. Neither optimization introduces an extra halo or
+changes the outer correction schedule.
 
 ## Optional diagonal inverse refinement
 

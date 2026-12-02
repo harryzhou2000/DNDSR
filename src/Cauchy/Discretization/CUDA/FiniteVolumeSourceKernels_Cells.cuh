@@ -116,12 +116,14 @@ namespace DNDS::Cauchy::CUDA::Detail
             if (status && request.preparedDerivative.data)
             {
                 const bool dense = request.preparedDerivative.Width() == Components * Components;
-                for (index j = 0; j < request.preparedDerivative.Width(); ++j)
-                    request.preparedDerivative(iCell, j) = 0;
-                for (int j = 0; j < Components - flow; ++j)
+                for (int row = 0; row < Components; ++row)
                 {
-                    const int row = flow + j;
-                    request.preparedDerivative(iCell, dense ? row * Components + row : row) = destruction[j];
+                    if (dense)
+                        for (int column = 0; column < Components; ++column)
+                            request.preparedDerivative(iCell, row * Components + column) =
+                                row == column && row >= flow ? destruction[row - flow] : real(0);
+                    else
+                        request.preparedDerivative(iCell, row) = row >= flow ? destruction[row - flow] : real(0);
                 }
             }
             if (status)

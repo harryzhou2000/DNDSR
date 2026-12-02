@@ -216,8 +216,10 @@ namespace DNDS::Cauchy::CUDA
                 if (lane == 0)
                 {
                     const auto result = decisions[group].Load();
-                    request.degree(iCell, 0) = result.degree;
-                    request.beta(iCell, 0) = result.beta;
+                    if (request.degree.RowCount())
+                        request.degree(iCell, 0) = result.degree;
+                    if (request.beta.RowCount())
+                        request.beta(iCell, 0) = result.beta;
                     if (!result.status)
                         failure = PositivityReductionDetail::FirstFailure{}(failure, result.status.At(iCell, result.status.point));
                     else if (result.beta < 1)
@@ -340,7 +342,11 @@ namespace DNDS::Cauchy::CUDA
                                         ModalPositivitySummary partials, ModalPositivityLaunch launch)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "modal PP requires a CUDA context");
-        R::ValidateViewDevices(context.device, request.geometry, request.means, request.coefficients, request.beta, request.degree);
+        R::ValidateViewDevices(context.device, request.geometry, request.means, request.coefficients);
+        if (request.beta.RowCount())
+            request.beta.ValidateDevice(context.device);
+        if (request.degree.RowCount())
+            request.degree.ValidateDevice(context.device);
         const auto &p = request.policy;
         DNDS_check_throw_info(p.components >= 5 && p.components <= 7 && p.bounds.components == p.components &&
                                   p.bounds.flowFirst == 0 && p.bounds.independent == 0 && p.bounds.speciesEnergies[0].empty() &&
@@ -354,7 +360,8 @@ namespace DNDS::Cauchy::CUDA
                                   request.geometry.stencil.RowCount() == 1 &&
                                   request.means.Width() == p.components && request.coefficients.Width() == p.components * p.modes &&
                                   request.coefficients.RowCount() == request.means.RowCount() &&
-                                  request.beta.RowCount() == request.means.RowCount() && request.degree.RowCount() == request.means.RowCount() &&
+                                  (!request.beta.RowCount() || request.beta.RowCount() == request.means.RowCount()) &&
+                                  (!request.degree.RowCount() || request.degree.RowCount() == request.means.RowCount()) &&
                                   request.geometry.volumeOffsets.RowCount() == request.means.RowCount() + 1 && request.geometry.maximumCellPoints >= 0,
                               "modal PP perfect-gas shape/physics mismatch");
         if (request.refresh)

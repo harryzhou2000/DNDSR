@@ -19,9 +19,7 @@ namespace DNDS::Cauchy::CUDA
             {
                 FlowState flow{};
                 NumericalStatus checked{};
-                pressure(iCell, 0) = std::numeric_limits<real>::quiet_NaN();
-                for (int j = 0; j < N; ++j)
-                    derivative(iCell, j) = std::numeric_limits<real>::quiet_NaN();
+                bool prepared = false;
                 for (int j = 0; j < N; ++j)
                 {
                     const real value = iCell < owned.RowCount() ? owned(iCell, j) : ghost(iCell - owned.RowCount(), j);
@@ -38,6 +36,7 @@ namespace DNDS::Cauchy::CUDA
                         checked = point.status.At(iCell);
                     else
                     {
+                        prepared = true;
                         pressure(iCell, 0) = point.value.thermo.pressure;
                         const auto dp = gas.PressureDerivative(flow);
                         for (int j = 0; j < N; ++j)
@@ -47,6 +46,14 @@ namespace DNDS::Cauchy::CUDA
                                 checked = NumericalStatus{NumericalError::InvalidState, 2, iCell};
                         }
                     }
+                }
+                // Preserve invalid-input outputs without initializing values
+                // that a successful preparation immediately overwrites.
+                if (!prepared)
+                {
+                    pressure(iCell, 0) = std::numeric_limits<real>::quiet_NaN();
+                    for (int j = 0; j < N; ++j)
+                        derivative(iCell, j) = std::numeric_limits<real>::quiet_NaN();
                 }
                 status(iCell, 0) = checked;
             }

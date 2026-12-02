@@ -11,6 +11,7 @@ namespace DNDS::Cauchy::CPU
         ModalPositivityPolicy policy;
         Algebra::DofComponentView<const real> means, initial;
         Algebra::DofComponentView<real> coefficients;
+        // Optional per-cell diagnostics. Production consumes only the summary.
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> beta;
         Runtime::ArrayView<index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> degree;
         bool refresh = false;

@@ -23,8 +23,9 @@ namespace DNDS::Cauchy
         std::optional<R::Array<index>::ReadLease> volumeOffsets;
         std::optional<R::Array<real>::ReadLease> volumePoints, volumeBasis;
         ModalPositivityGeometry geometry;
-        R::Array<index> degree;
-        R::Array<real> beta;
+        // The CPU summary is published by a queued host callback. Its small
+        // reservation protects LocalStatistics without per-cell decision arrays.
+        R::Array<index> hostCompletion;
         std::vector<CPU::ModalPositivityWorkerScratch> cpuWorkers;
         CUDA::ModalPositivityLaunch launch;
         struct DeviceStorage
@@ -60,9 +61,7 @@ namespace DNDS::Cauchy
               thermal(owner->equation, owner->settings.numerics.densityFloor, owner->settings.numerics.temperatureFloor,
                       owner->settings.numerics.sensibleEnergyFloor, owner->settings.numerics.pressureFloor,
                       workers ? workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}),
-              stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})),
-              degree(R::RowLayout::Dense(owner->metrics.NumCell(), 1), owner->metrics.Device()),
-              beta(degree.Layout(), owner->metrics.Device())
+              stencil(owner->stencil.Read({owner->metrics.Device(), nullptr}))
         {
             DNDS_check_throw_info(owner->quadrature.positivity && owner->reconstruction,
                                   "modal PP requires prepared cell-local geometry and a variational plan");
@@ -110,6 +109,8 @@ namespace DNDS::Cauchy
             const auto deviceLocation = owner->metrics.Device();
             if (deviceLocation == R::Device::Host())
             {
+                hostCompletion = R::Array<index>(R::RowLayout::Dense(1, 1), deviceLocation);
+                hostCompletion.SetName("Cauchy/modalPP/hostCompletion", DNDS_ALLOCATION_SITE());
                 hostBasis.emplace(owner->reconstruction->AcquireBasisRead());
                 const auto &view = hostBasis->EvaluationView();
                 geometry.basis = {view.cached, view.moments, view.geometry.cellCent, view.geometry.cellScale,
@@ -161,8 +162,6 @@ namespace DNDS::Cauchy
 #endif
             }
             geometry.ValidateDevice(deviceLocation);
-            degree.SetName("Cauchy/positivity/degree", DNDS_ALLOCATION_SITE());
-            beta.SetName("Cauchy/positivity/beta", DNDS_ALLOCATION_SITE());
         }
     };
 }
