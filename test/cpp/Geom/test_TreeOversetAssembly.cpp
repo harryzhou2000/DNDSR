@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/TreeOverset/Assembly.hpp"
 #include "Geom/TreeOverset/MotionInterval.hpp"
+#include "Geom/TreeOverset/SharedDistanceField.hpp"
 #include <numeric>
 #include <boost/multiprecision/cpp_int.hpp>
 
@@ -359,67 +360,70 @@ static bool ContainsTranslated(const O::MaterialCell &cell, G::tPoint point, con
 
 TEST_CASE("Near-contact assembly is partition independent with a simultaneous BG gap and fixed-mask translations")
 {
-    auto oracle = SquareCollar(0, 2, 10, 4, 12, 4, 8, 6, 10, 16);
-    const auto other = SquareCollar(1, 6, 14, 4, 12, 8, 12, 6, 10, 16);
-    oracle.insert(oracle.end(), other.begin(), other.end());
-    std::vector<int> referenceFG, referenceBG;
-    const O::AssemblyMargins margins{{1. / 256, 1. / 256}, 1. / 512, 1. / 128, 4096};
-    for (bool scattered : {false, true})
+    for (auto policy : {O::ForegroundPolicy::Staircase, O::ForegroundPolicy::SharedQ1Nodes})
     {
-        auto context = R::CommunicationContext::Duplicate(mpi.comm);
-        const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 5,
-                                                               scattered ? D::SfcOrdering::Hilbert : D::SfcOrdering::Morton);
-        const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, scattered),
-                                                         {margins.CoverageRadius(0), margins.CoverageRadius(1)}, 2);
-        const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
-        const auto fg = GlobalFixtureActivity(assembly, oracle, scattered), bg = GlobalBGActivity(assembly, 5);
-        if (scattered)
+        auto oracle = SquareCollar(0, 2, 10, 4, 12, 4, 8, 6, 10, 16);
+        const auto other = SquareCollar(1, 6, 14, 4, 12, 8, 12, 6, 10, 16);
+        oracle.insert(oracle.end(), other.begin(), other.end());
+        std::vector<int> referenceFG, referenceBG;
+        const O::AssemblyMargins margins{{1. / 256, 1. / 256}, 1. / 512, 1. / 128, 4096, policy};
+        for (bool scattered : {false, true})
         {
-            CHECK(fg == referenceFG);
-            CHECK(bg == referenceBG);
-        }
-        else
-        {
-            referenceFG = fg;
-            referenceBG = bg;
-        }
-        CHECK(Sum(assembly.Counters().activeForeground) > 0);
-        CHECK(Sum(assembly.Counters().activeForeground) < 192);
-        CHECK(Sum(assembly.Counters().gapErasedLeaves) > 0);
-        // All selected boxes, expanded by each forward motion budget, have
-        // strict clearance from the other FG. Also exclude the foreign solid.
-        for (size_t a = 0; a < oracle.size(); ++a)
-            if (fg[a])
-                for (size_t b = 0; b < oracle.size(); ++b)
-                    if (oracle[a].body != oracle[b].body && (fg[b] || oracle[b].role == O::MaterialRole::Solid))
-                    {
-                        const auto aa = O::RootGeometry<2>::Expand(oracle[a].Geometry().Bounds(), margins.displacement[oracle[a].body]);
-                        const auto bb = O::RootGeometry<2>::Expand(oracle[b].Geometry().Bounds(), margins.displacement[oracle[b].body]);
-                        const double gap = std::max({aa.lower[0] - bb.upper[0], bb.lower[0] - aa.upper[0], aa.lower[1] - bb.upper[1], bb.lower[1] - aa.upper[1]});
-                        CHECK(gap > (fg[b] ? margins.clearance : 0));
-                    }
-        // Sample three admitted translations with the exact same masks. Solid
-        // points are excluded by the represented translated solid, not by phi.
-        for (int phase : {-1, 0, 1})
-            for (int y = 1; y < 64; ++y)
-                for (int x = 1; x < 64; ++x)
-                {
-                    const G::tPoint point{double(x) / 64, double(y) / 64, 0};
-                    bool solid = false, foreground = false;
-                    for (size_t row = 0; row < oracle.size(); ++row)
-                    {
-                        if (oracle[row].role != O::MaterialRole::Solid && !fg[row])
-                            continue;
-                        const G::tPoint translation{(oracle[row].body ? -1 : 1) * phase / 256., 0, 0};
-                        if (ContainsTranslated(oracle[row], point, translation))
+            auto context = R::CommunicationContext::Duplicate(mpi.comm);
+            const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 5,
+                                                                   scattered ? D::SfcOrdering::Hilbert : D::SfcOrdering::Morton);
+            const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, scattered),
+                                                             {margins.SupportRadius(0), margins.SupportRadius(1)}, 2);
+            const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+            const auto fg = GlobalFixtureActivity(assembly, oracle, scattered), bg = GlobalBGActivity(assembly, 5);
+            if (scattered)
+            {
+                CHECK(fg == referenceFG);
+                CHECK(bg == referenceBG);
+            }
+            else
+            {
+                referenceFG = fg;
+                referenceBG = bg;
+            }
+            CHECK(Sum(assembly.Counters().activeForeground) > 0);
+            CHECK(Sum(assembly.Counters().activeForeground) < 192);
+            CHECK(Sum(assembly.Counters().gapErasedLeaves) > 0);
+            // All selected boxes, expanded by each forward motion budget, have
+            // strict clearance from the other FG. Also exclude the foreign solid.
+            for (size_t a = 0; a < oracle.size(); ++a)
+                if (fg[a])
+                    for (size_t b = 0; b < oracle.size(); ++b)
+                        if (oracle[a].body != oracle[b].body && (fg[b] || oracle[b].role == O::MaterialRole::Solid))
                         {
-                            solid |= oracle[row].role == O::MaterialRole::Solid;
-                            foreground |= fg[row] != 0;
+                            const auto aa = O::RootGeometry<2>::Expand(oracle[a].Geometry().Bounds(), margins.displacement[oracle[a].body]);
+                            const auto bb = O::RootGeometry<2>::Expand(oracle[b].Geometry().Bounds(), margins.displacement[oracle[b].body]);
+                            const double gap = std::max({aa.lower[0] - bb.upper[0], bb.lower[0] - aa.upper[0], aa.lower[1] - bb.upper[1], bb.lower[1] - aa.upper[1]});
+                            CHECK(gap > (fg[b] ? margins.clearance : 0));
                         }
+            // Sample three admitted translations with the exact same masks. Solid
+            // points are excluded by the represented translated solid, not by phi.
+            for (int phase : {-1, 0, 1})
+                for (int y = 1; y < 64; ++y)
+                    for (int x = 1; x < 64; ++x)
+                    {
+                        const G::tPoint point{double(x) / 64, double(y) / 64, 0};
+                        bool solid = false, foreground = false;
+                        for (size_t row = 0; row < oracle.size(); ++row)
+                        {
+                            if (oracle[row].role != O::MaterialRole::Solid && !fg[row])
+                                continue;
+                            const G::tPoint translation{(oracle[row].body ? -1 : 1) * phase / 256., 0, 0};
+                            if (ContainsTranslated(oracle[row], point, translation))
+                            {
+                                solid |= oracle[row].role == O::MaterialRole::Solid;
+                                foreground |= fg[row] != 0;
+                            }
+                        }
+                        const bool background = bg[size_t(x / 2) + 32 * size_t(y / 2)] != 0;
+                        CHECK((solid || foreground || background));
                     }
-                    const bool background = bg[size_t(x / 2) + 32 * size_t(y / 2)] != 0;
-                    CHECK((solid || foreground || background));
-                }
+        }
     }
 }
 
@@ -452,6 +456,41 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     const auto assembly = O::Assembly<3>::Prepare(overlay, margins);
     CHECK(Sum(assembly.Counters().activeForeground) == 6);
     CHECK(Sum(assembly.Counters().activeBackground) == 512 - 8);
+    auto nodeMargins = margins;
+    nodeMargins.foregroundPolicy = O::ForegroundPolicy::SharedQ1Nodes;
+    const auto nodeOverlay = O::SpatialOverlay<3>::Build(tree, {}, owned, {nodeMargins.SupportRadius(0)}, 5);
+    const auto nodeAssembly = O::Assembly<3>::Prepare(nodeOverlay, nodeMargins);
+    CHECK(Sum(nodeAssembly.Counters().activeForeground) == 6);
+    CHECK(Sum(nodeAssembly.Counters().activeBackground) == 512 - 8);
+    // Independent fully finite field fixture for the 3D node/gradient branch.
+    // Both guards compete; a constant common gap admits only body zero.
+    auto pair = owned;
+    for (auto cell : owned)
+    {
+        cell.body = 1;
+        pair.push_back(cell);
+    }
+    const auto pairOverlay = O::SpatialOverlay<3>::Build(tree, {}, pair,
+                                                         {nodeMargins.SupportRadius(0), nodeMargins.SupportRadius(0)}, 6);
+    std::vector<std::vector<O::BodyDistanceStack<3>>> stack(size_t(tree.OwnedCount()));
+    for (auto &row : stack)
+        for (uint32_t body = 0; body < 2; ++body)
+        {
+            O::BodyDistanceStack<3> data;
+            data.body = body;
+            data.available = true;
+            for (auto &sample : data.samples)
+                sample = {O::DistanceTag::Finite, {DNDS::real(body) - .125, DNDS::real(body) + .125}, 0, DNDS::real(body)};
+            row.push_back(data);
+        }
+    const auto field = O::SharedDistanceField<3>::Build(tree, {}, stack, 1, pairOverlay.Revision());
+    O::NodePolicyCounters counts;
+    const auto selected = O::SelectSharedNodes(pairOverlay, field, std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, counts);
+    const auto readSelected = selected.Read();
+    for (size_t row = 0; row < pair.size(); ++row)
+        CHECK((readSelected.View()(row, 0) != 0) == (pair[row].body == 0));
+    CHECK(Sum(counts.acceptedMargin) == 6);
+    CHECK(Sum(counts.failedMargin) == 6);
     const auto empty = O::SpatialOverlay<3>::Build(tree, {}, {}, {}, 4);
     const auto bgOnly = O::Assembly<3>::Prepare(empty, {});
     CHECK(Sum(bgOnly.Counters().activeBackground) == 512);
@@ -669,6 +708,148 @@ TEST_CASE("Stationary assembly accepts exact current poses and continues motion 
     Q::RigidCayleyPath offPlane;
     offPlane.q1[0] = 1;
     CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 12, {Q::RigidPose::At(offPlane, 1)}));
+}
+
+template <int dim>
+static void CheckSharedTrace(D::SfcOrdering order)
+{
+    using Tree = D::DistributedDyadicTree<dim>;
+    using Field = O::SharedDistanceField<dim>;
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto tree = Tree::Uniform(context, 6, 1, order);
+    std::array<uint32_t, dim> point;
+    point.fill(31);
+    for (unsigned pass = 0; pass < 2; ++pass)
+    {
+        std::vector<uint8_t> flags(size_t(tree.OwnedCount()), 0);
+        const auto code = tree.Codec().Encode(point);
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            flags[size_t(row)] = tree.Codec().Interval(tree.OwnedNode(row)).Contains(code);
+        tree = tree.RefineOwned(flags);
+    }
+    tree = tree.Balance(dim == 3 ? D::BalanceMode::FaceEdge : D::BalanceMode::Face, 6, nullptr, true);
+    C::CartesianRoot<dim> root;
+    root.side = 2;
+    root.origin[0] = .125;
+    const O::RootGeometry<dim> world(root, 6);
+    std::vector<std::vector<O::BodyDistanceStack<dim>>> stack(size_t(tree.OwnedCount()));
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        for (uint32_t body = 0; body < 2; ++body)
+        {
+            O::BodyDistanceStack<dim> data;
+            data.body = body;
+            data.available = true;
+            for (unsigned corner = 0; corner < (1u << dim); ++corner)
+            {
+                const auto x = world.Sample(tree.OwnedNode(row), corner);
+                const double value = x.squaredNorm() + body;
+                data.samples[corner] = {O::DistanceTag::Finite, {value - .125, value + .125}, 1, value};
+            }
+            stack[size_t(row)].push_back(data);
+        }
+    const auto field = Field::Build(tree, root, stack, 10);
+    CHECK_NOTHROW(field.ValidateFor(tree, root));
+    CHECK_THROWS(field.ValidateFor(tree, root, 1));
+    auto wrongRoot = root;
+    wrongRoot.side *= 2;
+    CHECK_THROWS(field.ValidateFor(tree, wrongRoot));
+    const auto otherTree = Tree::Uniform(context, 6, 1, order);
+    CHECK_THROWS(field.ValidateFor(otherTree, root));
+    if (mpi.size > 1)
+        CHECK_THROWS(Field::Build(tree, root, stack, mpi.rank ? 10 : 9));
+    CHECK(field.counters.localLeaves == uint64_t(tree.OwnedCount()));
+    CHECK(field.counters.levelRounds > 1);
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+    {
+        const auto &body = field.owned[size_t(row)].at(0);
+        CHECK(body.patch.Finite());
+        for (unsigned corner = 0; corner < (1u << dim); ++corner)
+        {
+            std::array<unsigned, dim> digits;
+            for (int axis = 0; axis < dim; ++axis)
+                digits[axis] = 2 * ((corner >> axis) & 1u);
+            const auto &v = body.patch.values[Field::Patch::Slot(digits)];
+            CHECK(v.represented.lower == stack[size_t(row)][0].samples[corner].nominal);
+            CHECK(v.represented.upper == v.represented.lower);
+            CHECK(v.sourceError >= .125);
+        }
+        CHECK(body.patch.GapLipschitz(field.owned[size_t(row)].at(1).patch, tree.OwnedNode(row).level) < 1e-10);
+    }
+    std::vector<D::FaceNeighborQuery<dim>> faces;
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        for (unsigned axis = 0; axis < unsigned(dim); ++axis)
+            for (bool upper : {false, true})
+                faces.push_back({tree.OwnedNode(row), axis, upper});
+    const auto neighbors = tree.FaceLeafNeighbors(faces);
+    const auto read = neighbors.leaves.Read();
+    std::vector<R::RowRequest> requests;
+    std::vector<std::pair<size_t, D::DyadicNodeKey<dim>>> pairs;
+    for (size_t query = 0; query < faces.size(); ++query)
+        for (const auto &neighbor : read.View()[DNDS::index(query)])
+        {
+            requests.push_back({neighbor.owner, neighbor.local, DNDS::index(requests.size())});
+            pairs.emplace_back(query, neighbor.key);
+        }
+    const R::RowTransferPlan route(context, tree.OwnedCount(), DNDS::index(requests.size()), requests);
+    uint64_t sent = 0, received = 0;
+    const auto halo = Field::Fetch(route, field.owned, context, sent, received);
+    for (size_t pair = 0; pair < pairs.size(); ++pair)
+    {
+        const auto &[query, other] = pairs[pair];
+        const auto &face = faces[query];
+        const auto a = world.NormalizedCellBounds(face.node), b = world.NormalizedCellBounds(other);
+        // Grid vertices plus quarter points on every shared physical subface.
+        unsigned count = 1;
+        for (int axis = 1; axis < dim; ++axis)
+            count *= 5;
+        for (unsigned sample = 0; sample < count; ++sample)
+        {
+            auto digit = sample;
+            G::ElementsGeometry::QueryBox x;
+            for (unsigned axis = 0; axis < unsigned(dim); ++axis)
+            {
+                const double lo = std::max(a.lower[axis], b.lower[axis]), hi = std::min(a.upper[axis], b.upper[axis]);
+                x.lower[axis] = x.upper[axis] = axis == face.axis ? lo : lo + (hi - lo) * (digit % 5) / 4;
+                if (axis != face.axis)
+                    digit /= 5;
+            }
+            const auto left = field.owned[query / (2 * dim)].at(0).patch.Evaluate(face.node, x, 6);
+            const auto right = halo[pair].at(0).patch.Evaluate(other, x, 6);
+            REQUIRE(left.finite);
+            REQUIRE(right.finite);
+            CHECK(left.represented.lower <= right.represented.upper);
+            CHECK(right.represented.lower <= left.represented.upper);
+        }
+    }
+    // Tags never become a large finite sentinel; a missing actual corner
+    // invalidates the corresponding finite patch, while preserving others.
+    for (auto &row : stack)
+        row[0].samples[0].tag = O::DistanceTag::Unresolved;
+    // Use a separate uniform mesh so this deliberately changed corner pattern
+    // has a consistent shared-node identity on every incident leaf.
+    auto taggedTree = Tree::Uniform(context, 6, 0, order);
+    std::vector<std::vector<O::BodyDistanceStack<dim>>> tagged(size_t(taggedTree.OwnedCount()));
+    if (taggedTree.OwnedCount())
+    {
+        O::BodyDistanceStack<dim> body;
+        body.body = 0;
+        for (auto &sample : body.samples)
+            sample = {O::DistanceTag::Finite, {0, 0}, 0, 0};
+        body.samples[0].tag = O::DistanceTag::Solid;
+        tagged[0].push_back(body);
+    }
+    const auto taggedField = Field::Build(taggedTree, root, tagged);
+    if (taggedTree.OwnedCount())
+        CHECK_FALSE(taggedField.owned[0].at(0).patch.Finite());
+}
+
+TEST_CASE("Shared piecewise Q1 preserves actual corners and encloses adaptive common traces")
+{
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckSharedTrace<2>(order);
+        CheckSharedTrace<3>(order);
+    }
 }
 
 int main(int argc, char **argv)

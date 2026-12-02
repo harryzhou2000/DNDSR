@@ -359,7 +359,7 @@ namespace DNDS::Geom::TreeOverset
                     for (size_t body = 0; body < foreground.size(); ++body)
                     {
                         if (snapshots[body]) material.insert(material.end(), snapshots[body]->cells.begin(), snapshots[body]->cells.end());
-                        padding.push_back(settings.margins.CoverageRadius(body));
+                        padding.push_back(settings.margins.SupportRadius(body));
                     } });
                 ++counters.assemblies;
                 auto overlay = SpatialOverlay<dim>::Build(tree, root, material, padding, id + 1, poses, settings.geometry);

@@ -1,0 +1,158 @@
+#pragma once
+
+#include "SharedDistanceField.hpp"
+#include "SpatialOverlay.hpp"
+
+namespace DNDS::Geom::TreeOverset
+{
+    enum class ForegroundPolicy : uint8_t
+    {
+        Staircase,
+        SharedQ1Nodes
+    };
+
+    inline real NodeGuardRadius(real displacement, real clearance)
+    {
+        const real half = clearance == 0 ? 0 : Q1Arithmetic::Up(clearance / 2);
+        return ElementsGeometry::NonnegativeSumUpper(displacement, half);
+    }
+
+    struct NodePolicyCounters
+    {
+        uint64_t guardIncidences = 0, fetchedLeaves = 0, nodeEvaluations = 0, finiteComparisons = 0;
+        uint64_t soleCandidate = 0, acceptedMargin = 0, foreignWall = 0, nonfiniteGuard = 0, failedMargin = 0;
+        uint64_t sentBytes = 0, receivedBytes = 0;
+        real maximumSourceError = 0, maximumGapLipschitz = 0;
+        SharedFieldCounters field;
+        DyadicTree::TreeQueryCounters queries;
+    };
+
+    /// The optional all-node policy uses the same frozen BG field for own and
+    /// competing scores. It certifies a complete padded AABB of each P1 cell,
+    /// which contains Pad(K,mu+tau/2). Empty/unknown finite patches reject;
+    /// candidate absence is decided only by complete geometric guard incidence.
+    template <int dim>
+    Runtime::Array<uint8_t> SelectSharedNodes(const SpatialOverlay<dim> &overlay,
+                                              const SharedDistanceField<dim> &field, const std::vector<real> &displacement,
+                                              real clearance, NodePolicyCounters &counters)
+    {
+        using Field = SharedDistanceField<dim>;
+        const auto &tree = overlay.Tree();
+        const auto context = tree.Context();
+        const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
+        std::vector<size_t> materialRows;
+        std::vector<DyadicTree::LatticeBox<dim>> boxes;
+        std::vector<ElementsGeometry::QueryBox> cells, guards;
+        context->LocalStage([&]
+                            {
+            field.ValidateFor(tree,overlay.Root(),overlay.Revision());
+            for(size_t row=0;row<overlay.Owned().size();++row)
+            {
+                const auto &cell=overlay.Owned()[row];if(cell.role!=MaterialRole::Foreground) continue;
+                materialRows.push_back(row);
+                const auto bounds=overlay.Geometry(cell).Bounds();
+                const auto guard=world.Expand(bounds,NodeGuardRadius(displacement.at(cell.body),clearance));
+                boxes.push_back(*world.LatticeEnclosure(guard,true));
+                cells.push_back(world.NormalizedBounds(bounds));guards.push_back(world.NormalizedBounds(guard));
+            } });
+        const auto found = tree.IntersectBoxes(boxes);
+        counters.queries = found.counters;
+        std::vector<Runtime::RowRequest> requests;
+        std::vector<typename Field::Key> keys;
+        std::vector<std::vector<size_t>> hits(materialRows.size());
+        context->LocalStage([&]
+                            {
+            std::map<typename Field::Key,size_t> unique;
+            const auto read=found.leaves.Read();
+            for(size_t row=0;row<materialRows.size();++row)
+            {
+                for(const auto &hit:read.View()[index(row)])
+                {
+                    // Lattice outward rounding can add a layer. Pruning in
+                    // normalized coordinates retains all closed guard contacts.
+                    if(!world.Intersects(guards[row],world.NormalizedCellBounds(hit.key))) continue;
+                    auto [it,inserted]=unique.emplace(hit.key,keys.size());
+                    if(inserted){keys.push_back(hit.key);requests.push_back({hit.owner,hit.local,index(it->second)});}
+                    hits[row].push_back(it->second);
+                }
+                DNDS_check_throw_info(!hits[row].empty(),"FG guard has no BG trace support");
+                counters.guardIncidences+=hits[row].size();
+            } });
+        const Runtime::RowTransferPlan route(context, tree.OwnedCount(), index(requests.size()), requests);
+        const auto halo = Field::Fetch(route, field.owned, context, counters.sentBytes, counters.receivedBytes);
+        counters.fetchedLeaves = keys.size();
+        Runtime::Array<uint8_t> active;
+        context->LocalStage([&]
+                            {
+            active=Runtime::BuildArrayRows<uint8_t>(overlay.Owned().size(),[](size_t){return size_t(1);},[](size_t,auto out){out[0]=0;},1);
+            auto write=active.Write();
+            for(size_t row=0;row<materialRows.size();++row)
+            {
+                const auto &cell=overlay.Owned()[materialRows[row]];
+                std::set<uint32_t> competitors;bool wall=false;
+                for(auto hit:hits[row]) for(const auto &[body,data]:halo[hit]) if(body!=cell.body)
+                {
+                    if(data.available) competitors.insert(body);
+                    wall=wall||data.reserved;
+                }
+                if(wall){++counters.foreignWall;continue;}
+                if(competitors.empty())
+                {write.View()(materialRows[row],0)=1;++counters.soleCandidate;continue;}
+                // A convex P1 image is within its nodal AABB. Every material
+                // point is within max(side) in normalized L-infinity distance
+                // of any node; adding the largest one-sided guard padding
+                // bounds its full moving/clearance guard. This simple bound
+                // is intentionally looser than a simplex Voronoi fill radius.
+                real radius=0;
+                for(int axis=0;axis<dim;++axis)
+                {
+                    const real width=Q1Arithmetic::Up(cells[row].upper[axis]-cells[row].lower[axis]);
+                    const real padding=std::max(Q1Arithmetic::Up(cells[row].lower[axis]-guards[row].lower[axis]),
+                        Q1Arithmetic::Up(guards[row].upper[axis]-cells[row].upper[axis]));
+                    radius=std::max(radius,Q1Arithmetic::Up(width+padding));
+                }
+                std::vector<ElementsGeometry::QueryBox> nodes;
+                const auto geometry=cell.Geometry();
+                for(index node=0;node<geometry.Coordinates().cols();++node)
+                    nodes.push_back(world.NormalizedPoint(overlay.Poses().at(cell.body).Apply(
+                        ElementsGeometry::GeometryPoint::FromCoordinates(geometry.Coordinates().col(node)))).Bounds());
+                bool finite=true,selected=true;
+                for(auto competitor:competitors)
+                {
+                    real lipschitz=0;
+                    for(auto hit:hits[row])
+                    {
+                        const auto own=halo[hit].find(cell.body),other=halo[hit].find(competitor);
+                        if(own==halo[hit].end() || other==halo[hit].end() || !own->second.patch.Finite() || !other->second.patch.Finite())
+                        {finite=false;break;}
+                        lipschitz=std::max(lipschitz,own->second.patch.GapLipschitz(other->second.patch,keys[hit].level));
+                        for(const auto &value:own->second.patch.values) counters.maximumSourceError=std::max(counters.maximumSourceError,value.sourceError);
+                        for(const auto &value:other->second.patch.values) counters.maximumSourceError=std::max(counters.maximumSourceError,value.sourceError);
+                    }
+                    if(!finite) break;
+                    ++counters.finiteComparisons;
+                    counters.maximumGapLipschitz=std::max(counters.maximumGapLipschitz,lipschitz);
+                    const real threshold=Q1Arithmetic::Up(lipschitz*radius);
+                    for(const auto &node:nodes)
+                    {
+                        real lower=std::numeric_limits<real>::infinity();bool touched=false;
+                        for(auto hit:hits[row])
+                        {
+                            if(!world.Intersects(node,world.NormalizedCellBounds(keys[hit]))) continue;
+                            const auto own=halo[hit].at(cell.body).patch.Evaluate(keys[hit],node,tree.Topology().Height());
+                            const auto other=halo[hit].at(competitor).patch.Evaluate(keys[hit],node,tree.Topology().Height());
+                            DNDS_check_throw_info(own.finite && other.finite,"finite guard returned an unresolved node enclosure");
+                            lower=std::min(lower,Q1Arithmetic::Sub(other.represented,own.represented).lower);
+                            touched=true;++counters.nodeEvaluations;
+                        }
+                        DNDS_check_throw_info(touched,"complete FG node query missed every guard leaf");
+                        selected=selected && lower>threshold;
+                    }
+                }
+                if(!finite) ++counters.nonfiniteGuard;
+                else if(!selected) ++counters.failedMargin;
+                else {write.View()(materialRows[row],0)=1;++counters.acceptedMargin;}
+            } });
+        return active;
+    }
+}

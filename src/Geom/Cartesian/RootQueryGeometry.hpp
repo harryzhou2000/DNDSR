@@ -58,6 +58,10 @@ namespace DNDS::Geom::Cartesian
                 return world;
             return world.AffinePreimage(_axes, _origin).AffinePreimage(_scale, tPoint::Zero());
         }
+        ElementsGeometry::QueryBox NormalizedBounds(const ElementsGeometry::QueryBox &world) const
+        {
+            return _unitFrame ? world : ElementsGeometry::AffinePreimageBounds(ElementsGeometry::AffinePreimageBounds(world, _axes, _origin), _scale, tPoint::Zero());
+        }
         ElementsGeometry::QueryBox NormalizedCellBounds(const DyadicTree::DyadicNodeKey<dim> &key) const
         {
             _topology.Validate(key);
@@ -94,7 +98,7 @@ namespace DNDS::Geom::Cartesian
             world.Validate();
             if constexpr (dim == 2)
                 DNDS_check_throw_info(world.lower[2] == 0 && world.upper[2] == 0, "2D tree queries require the XY plane");
-            const auto normalized = _unitFrame ? world : ElementsGeometry::AffinePreimageBounds(ElementsGeometry::AffinePreimageBounds(world, _axes, _origin), _scale, tPoint::Zero());
+            const auto normalized = NormalizedBounds(world);
             DyadicTree::LatticeBox<dim> result;
             for (int axis = 0; axis < dim; ++axis)
             {

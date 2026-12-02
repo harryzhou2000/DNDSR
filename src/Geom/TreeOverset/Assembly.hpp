@@ -1,6 +1,8 @@
 #pragma once
 
 #include "SpatialOverlay.hpp"
+#include "DistanceStack.hpp"
+#include "SharedNodePolicy.hpp"
 #include <map>
 #include <chrono>
 
@@ -11,6 +13,12 @@ namespace DNDS::Geom::TreeOverset
         std::vector<real> displacement;
         real overlap = 0, clearance = 0;
         size_t coverPieceLimit = 4096;
+        ForegroundPolicy foregroundPolicy = ForegroundPolicy::Staircase;
+
+        real SupportRadius(size_t body) const
+        {
+            return foregroundPolicy == ForegroundPolicy::SharedQ1Nodes ? std::max(CoverageRadius(body), NodeGuardRadius(displacement.at(body), clearance)) : CoverageRadius(body);
+        }
 
         real CoverageRadius(size_t body) const
         {
@@ -21,33 +29,12 @@ namespace DNDS::Geom::TreeOverset
             DNDS_check_throw_info(std::isfinite(overlap) && overlap >= 0 && std::isfinite(clearance) && clearance >= 0,
                                   "overset margins must be finite and nonnegative");
             DNDS_check_throw_info(coverPieceLimit > 0, "union-cover resource limit must be positive");
+            DNDS_check_throw_info(foregroundPolicy == ForegroundPolicy::Staircase || foregroundPolicy == ForegroundPolicy::SharedQ1Nodes, "invalid foreground hole policy");
             for (size_t body = 0; body < displacement.size(); ++body)
                 (void)CoverageRadius(body);
         }
     };
 
-    enum class DistanceTag : uint8_t
-    {
-        Exterior,
-        Finite,
-        Solid,
-        Unresolved
-    };
-    struct DistanceSample
-    {
-        DistanceTag tag = DistanceTag::Exterior;
-        ElementsGeometry::ScalarInterval value{};
-        index donorId = -1;
-        real nominal = 0;
-    };
-    template <int dim>
-    struct BodyDistanceStack
-    {
-        uint32_t body = 0;
-        /// Geometric corners in axis-bit order. Priority never samples a center.
-        std::array<DistanceSample, 1u << dim> samples;
-        bool available = false, reserved = false;
-    };
     struct AssemblyCounters
     {
         uint64_t pointTests = 0, reservationTests = 0, guardTests = 0;
@@ -70,6 +57,7 @@ namespace DNDS::Geom::TreeOverset
         uint64_t voteSentBytes = 0, voteReceivedBytes = 0;
         uint64_t activeSentBytes = 0, activeReceivedBytes = 0;
         DyadicTree::TreeQueryCounters gapQueries;
+        NodePolicyCounters nodes;
     };
 
     /// Immutable reference-time assembly. Its guarantees during motion are
@@ -186,7 +174,7 @@ namespace DNDS::Geom::TreeOverset
         {
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 5>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim, bool(checkpoint)});
+            Setup::AgreeControl(context, std::array<uint64_t, 6>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim, bool(checkpoint), uint64_t(margins.foregroundPolicy)});
             auto check = [&](const char *phase)
             {
                 if (checkpoint)
@@ -198,7 +186,7 @@ namespace DNDS::Geom::TreeOverset
                 margins.Validate();
                 DNDS_check_throw_info(margins.displacement.size() == overlay.Padding().size(), "body margin/support count mismatch");
                 for (size_t body = 0; body < margins.displacement.size(); ++body)
-                    DNDS_check_throw_info(overlay.Padding()[body] >= margins.CoverageRadius(body), "overlay padding is smaller than motion/overlap contract"); });
+                    DNDS_check_throw_info(overlay.Padding()[body] >= margins.SupportRadius(body), "overlay padding is smaller than motion/overlap/guard contract"); });
             Setup::AgreeControl(context, std::array<uint64_t, 2>{RealBits(margins.overlap), RealBits(margins.clearance)});
             for (real mu : margins.displacement)
                 Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(mu)});
@@ -237,7 +225,8 @@ namespace DNDS::Geom::TreeOverset
                         result->counters.boundaryVertices+=supportVolumes.back()->BoundaryVertexCount();
                         result->counters.boundaryTriangles+=supportVolumes.back()->BoundaryTriangleCount();
                     }
-                    guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), margins.displacement[cell.body]));
+                    const real radius=margins.foregroundPolicy==ForegroundPolicy::SharedQ1Nodes ? NodeGuardRadius(margins.displacement[cell.body],margins.clearance) : margins.displacement[cell.body];
+                    guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), radius));
                 }
                 result->counters.posedBounds = supportBounds.size();
                 gapBoxes.reserve(size_t(tree.OwnedCount()));
@@ -341,6 +330,13 @@ namespace DNDS::Geom::TreeOverset
                 result->counters.localModeratorSeconds=std::chrono::duration<real>(std::chrono::steady_clock::now()-localStart).count(); });
 
             check("moderator");
+            std::optional<SharedDistanceField<dim>> sharedField;
+            if (margins.foregroundPolicy == ForegroundPolicy::SharedQ1Nodes)
+            {
+                sharedField = SharedDistanceField<dim>::Build(tree, overlay.Root(), result->stack, 1, overlay.Revision());
+                result->counters.nodes.field = sharedField->counters;
+                check("shared-trace");
+            }
             // Read the same unmodified base publication for every gap test.
             // No rank-local erosion order can feed back into another decision.
             const auto neighbors = tree.IntersectBoxes(gapBoxes);
@@ -409,6 +405,8 @@ namespace DNDS::Geom::TreeOverset
             auto voteBinding = votePayload.Bind(votes, result->foregroundActive, Runtime::Reducer::Builtin<uint8_t>(Runtime::Reduction::Min));
             auto voteOperation = voteBinding.Begin();
             voteOperation.Wait();
+            if (sharedField)
+                result->foregroundActive = SelectSharedNodes(overlay, *sharedField, margins.displacement, margins.clearance, result->counters.nodes);
             context->LocalStage([&]
                                 {
                 std::tie(result->counters.voteSentBytes, result->counters.voteReceivedBytes) = TransferBytes(voteRoute, 1);

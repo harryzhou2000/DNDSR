@@ -1,5 +1,57 @@
 # CPU tree overset assembly
 
+## Optional shared BG node policy
+
+`AssemblyMargins::foregroundPolicy` defaults to `Staircase`. The CPU-only
+`SharedQ1Nodes` alternative compares every relevant body component, including
+the cell's own body, through one frozen BG distance stack. `SupportRadius`
+includes both the cover padding and the node-policy guard padding. Callers
+constructing a `SpatialOverlay` directly must use that radius; the manager
+does so for initial and subsequent assemblies.
+
+`SharedDistanceField` constructs four bilinear pieces in 2D or eight trilinear
+pieces in 3D. The 9/27 knots preserve actual leaf corners and constrain other
+boundary knots to the coarsest incident trace. 2D requires face 2:1; 3D requires
+face-edge 2:1 or full balance. Incompatible input is rejected. The field binds
+the source tree publication, root and epoch, and collectively checks its root
+and source-error contract. Nonfinite/tagged values are never interpolated.
+
+Actual binary corner values define exact real constraint expressions;
+`PiecewiseQ1` encloses their floating evaluation outward. Source-distance
+errors remain separate, including target variation at synthetic knots. The
+distance target must be 1-Lipschitz on the relevant finite regions for the
+assembly's source-error diagnostics; a standalone field builder accepts an
+explicit alternative bound. These diagnostics are not reset to zero merely
+because coordinates or predicates use exact arithmetic.
+
+`SelectSharedNodes` searches complete padded cell AABBs through the BG tree,
+fetches only requested sparse field components, excludes foreign swept-solid
+reservations, and accepts a sole possible body without a distance test. For
+competition, every guard leaf must have finite own/other patches. Every FG
+node must have a strictly positive lower gap after subtracting a certified
+variation margin. The native bound uses normalized root coordinates, the
+infinity norm, the cell AABB side plus guard padding, and componentwise Q1
+edge-slope bounds. It is conservative and does not promise an optimal collar.
+Guard padding is the predefined displacement plus half the requested FG
+clearance, with outward arithmetic. Budget values do not change with pose.
+
+The selected FG masks feed the existing solid-union-FG BG cover certificates
+and motion interval. A distance test alone never creates a BG hole. Unknown
+finite data reject FG or the operation; no search miss becomes a certificate.
+The A permission/gap calculation currently remains available as a diagnostic
+in B and is included in its work counters.
+
+`AssemblyCounters::nodes` reports acceptance/rejection reasons, guard/point
+queries, sparse halo/field sizes, source-error and gradient maxima, and logical
+remote payload bytes. Field construction performs full local work over
+occupied level rounds; it is not a changed-cell-only algorithm. Under bounded
+local body multiplicity, contact grading and two-sided FG/BG size/AR bounds,
+its storage scales with local and requested/served incidences plus rank
+metadata. No global leaf/FG list or finest logical raster is constructed.
+The maintained tests cover shared traces and finite/unknown behavior in both
+dimensions, partition changes, root/epoch mismatch rejection and fixed-mask
+motion. Research runs, scripts and media live in the independent plan repo.
+
 `Geom/TreeOverset` implements distributed reference-time assembly over a
 `DyadicTree::DistributedDyadicTree<2/3>`. Its current certified geometry adapter
 accepts XY `Tri3`/planar convex `Quad4` in 2D, positive `Tet4` and certified
