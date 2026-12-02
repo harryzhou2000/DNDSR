@@ -98,6 +98,44 @@ TEST_CASE("Restart policies select normalized controls before setup")
     CHECK(moved.Domains()[0].settings.boundaries.count("20") == 0);
     CHECK(moved.Domains()[0].settings.boundaries.count("21") == 1);
 }
+TEST_CASE("Restart selection preserves legacy missing controls without changing new input defaults")
+{
+    const auto current = C::SimulationConfig::Resolve(C::Json::object(), 1);
+    CHECK(current.Domains()[0].settings.numerics.riemann.useStencil);
+    CHECK(current.Domains()[0].settings.numerics.positivityReconstruction == "Euler");
+    auto saved = current.Root();
+    auto &numerics = saved["domains"][0]["settings"]["numerics"];
+    numerics.erase("positivityReconstruction");
+    numerics["riemann"].erase("useStencil");
+    const auto fromConfig = current.WithCheckpointConfiguration(saved, 1);
+    CHECK(fromConfig.Domains()[0].settings.numerics.riemann.useStencil);
+    CHECK(fromConfig.Domains()[0].settings.numerics.positivityReconstruction == "Euler");
+    for (const auto *field : {"riemann/useStencil", "positivityReconstruction"})
+    {
+        C::Json input;
+        const auto pointer = std::string("/domains/0/settings/numerics/") + field;
+        input["restart"]["policies"][pointer] = "checkConsistency";
+        CHECK_THROWS(C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1));
+        input["restart"]["policies"][pointer] = "fromCheckpoint";
+        const auto restored = C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1);
+        const C::Json expected = std::string(field) == "riemann/useStencil" ? C::Json(false) : C::Json("Segment");
+        CHECK(restored.Root()[C::Json::json_pointer(pointer)] == expected);
+        input["restart"]["policies"][pointer] = "checkConsistency";
+        input["defaults"]["numerics"][C::Json::json_pointer(std::string("/") + field)] =
+            restored.Root()[C::Json::json_pointer(pointer)];
+        CHECK_NOTHROW(C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1));
+    }
+    C::Json restoreInput{{"restart", {{"defaultPolicy", "fromCheckpoint"}}}};
+    const auto restore = C::SimulationConfig::Resolve(restoreInput, 1);
+    const auto legacy = restore.WithCheckpointConfiguration(saved, 1);
+    CHECK_FALSE(legacy.Domains()[0].settings.numerics.riemann.useStencil);
+    CHECK(legacy.Domains()[0].settings.numerics.positivityReconstruction == "Segment");
+    // Modern archives are not reinterpreted as legacy merely because the
+    // policy is fromCheckpoint; explicit values survive normalization.
+    const auto modern = restore.WithCheckpointConfiguration(current.Root(), 1);
+    CHECK(modern.Domains()[0].settings.numerics.riemann.useStencil);
+    CHECK(modern.Domains()[0].settings.numerics.positivityReconstruction == "Euler");
+}
 using CUDAProfile = C::CUDAKernelDeviceProfile;
 TEST_CASE("Automatic CUDA policies select measured A100 kernels and preserve explicit overrides")
 {

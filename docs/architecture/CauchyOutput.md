@@ -275,6 +275,15 @@ from the new input. `fromCheckpoint` selects saved controls, while
 aliases are normalized. Missing optional output flags therefore do not make
 an otherwise compatible checkpoint unusable.
 
+Saved configurations are normalized before policy selection. In early archives,
+an absent `numerics.riemann.useStencil` means `false`, and an absent
+`numerics.positivityReconstruction` means `Segment`. These historical meanings
+are restored before filling other defaults; explicit saved values are preserved.
+New input still uses today's defaults (`true` and `Euler`, respectively).
+An explicit `checkConsistency` compares the selected control even if its feature
+is inactive. The default `fromConfig` permits changing these controls when
+importing an accepted state; it does not relax exact internal-stage compatibility.
+
 ```json
 "restart": {
   "defaultPolicy": "fromConfig",

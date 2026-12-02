@@ -944,6 +944,26 @@ TEST_CASE("Configured RANS BDF2 restores all fields across layouts and rejects c
         Remove({path});
     }
 }
+TEST_CASE("Legacy numerical defaults remain mandatory for exact internal restart")
+{
+    const C::Json activePP{{"defaults", {{"numerics", {{"positivity", true}}}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(activePP, mpi.comm);
+    for (const auto *field : {"riemann/useStencil", "positivityReconstruction"})
+    {
+        CAPTURE(field);
+        auto saved = config.Root();
+        auto &numerics = saved["domains"][0]["settings"]["numerics"];
+        if (std::string(field) == "riemann/useStencil")
+            numerics["riemann"].erase("useStencil");
+        else
+            numerics.erase("positivityReconstruction");
+        CHECK(C::CheckpointMetadata::ConfigurationSelected(saved, config.Root(), false));
+        CHECK_FALSE(C::CheckpointMetadata::ConfigurationSelected(saved, config.Root(), true));
+        auto input = C::Json{{"restart", {{"defaultPolicy", "fromCheckpoint"}}}};
+        const auto restored = C::SimulationConfig::ResolveCollective(input, mpi.comm).WithCheckpointConfiguration(saved, mpi.size);
+        CHECK(C::CheckpointMetadata::ConfigurationSelected(saved, restored.Root(), true));
+    }
+}
 TEST_CASE("Older viscous archives retain primitive gradients and reject a silent polynomial method change")
 {
     const auto path = Path("cauchy-viscous-policy-");

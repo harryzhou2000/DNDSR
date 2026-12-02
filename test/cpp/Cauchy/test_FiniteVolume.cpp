@@ -2099,8 +2099,21 @@ TEST_CASE("A checkpoint predating spatial Riemann options retains explicit manua
     input["defaults"]["numerics"]["riemann"]["useStencil"] = true;
     const auto automatic = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     C::Domain different("fluid", mesh, automatic.Domains()[0].settings);
-    CHECK_THROWS(different.ReadCheckpoint(path, automatic.Root()));
-    CHECK(different.Epoch().acceptedStep == 0);
+    CHECK_NOTHROW(different.ReadCheckpoint(path, automatic.Root()));
+    CHECK(different.Epoch().acceptedStep == 1);
+    input["restart"]["policies"]["/domains/0/settings/numerics/riemann/useStencil"] = "checkConsistency";
+    const auto strict = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::Domain rejected("fluid", mesh, strict.Domains()[0].settings);
+    const auto version = rejected.Dofs().CoupledField().Owned().Version();
+    CHECK_THROWS(rejected.ReadCheckpoint(path, strict.Root()));
+    CHECK(rejected.Epoch().acceptedStep == 0);
+    CHECK(rejected.Dofs().CoupledField().Owned().Version() == version);
+    input["restart"]["policies"]["/domains/0/settings/numerics/riemann/useStencil"] = "fromCheckpoint";
+    const auto selected = C::SimulationConfig::ResolveCollective(input, mpi.comm).WithCheckpointConfiguration(oldConfig, mpi.size);
+    CHECK_FALSE(selected.Domains()[0].settings.numerics.riemann.useStencil);
+    C::Domain manual("fluid", mesh, selected.Domains()[0].settings);
+    CHECK_NOTHROW(manual.ReadCheckpoint(path, selected.Root()));
+    CHECK(manual.Epoch().acceptedStep == 1);
     MPI_Barrier(mpi.comm);
     if (mpi.rank == 0)
         CHECK(std::filesystem::remove(path));
@@ -2129,16 +2142,23 @@ TEST_CASE("Checkpoint PP policy preserves pre-Euler archives without silently ch
         input["defaults"]["numerics"]["positivityReconstruction"] = "Euler";
         const auto euler = C::SimulationConfig::ResolveCollective(input, mpi.comm);
         C::Domain changed("fluid", mesh, euler.Domains()[0].settings);
-        if (positivity)
-        {
-            CHECK_THROWS(changed.ReadCheckpoint(path, euler.Root()));
-            CHECK(changed.Epoch().acceptedStep == 0);
-        }
-        else
-        {
-            CHECK_NOTHROW(changed.ReadCheckpoint(path, euler.Root()));
-            CHECK(changed.Epoch().acceptedStep == 1);
-        }
+        CHECK_NOTHROW(changed.ReadCheckpoint(path, euler.Root()));
+        CHECK(changed.Epoch().acceptedStep == 1);
+        // An explicit consistency policy compares the selected control even
+        // when PP is inactive; fromConfig remains tolerant in either case.
+        input["restart"]["policies"]["/domains/0/settings/numerics/positivityReconstruction"] = "checkConsistency";
+        const auto strict = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Domain rejected("fluid", mesh, strict.Domains()[0].settings);
+        const auto version = rejected.Dofs().CoupledField().Owned().Version();
+        CHECK_THROWS(rejected.ReadCheckpoint(path, strict.Root()));
+        CHECK(rejected.Epoch().acceptedStep == 0);
+        CHECK(rejected.Dofs().CoupledField().Owned().Version() == version);
+        input["restart"]["policies"]["/domains/0/settings/numerics/positivityReconstruction"] = "fromCheckpoint";
+        const auto selected = C::SimulationConfig::ResolveCollective(input, mpi.comm).WithCheckpointConfiguration(oldConfig, mpi.size);
+        CHECK(selected.Domains()[0].settings.numerics.positivityReconstruction == "Segment");
+        C::Domain segment("fluid", mesh, selected.Domains()[0].settings);
+        CHECK_NOTHROW(segment.ReadCheckpoint(path, selected.Root()));
+        CHECK(segment.Epoch().acceptedStep == 1);
         auto expected = source.Dofs().CoupledField().Owned().Read(), actual = restored.Dofs().CoupledField().Owned().Read();
         for (DNDS::index iCell = 0; iCell < mesh->NumCell(); ++iCell)
             for (int j = 0; j < 5; ++j)

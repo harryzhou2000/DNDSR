@@ -38,7 +38,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         if (!saved.contains("domains") || !current.contains("domains"))
             return CompatibleConfig(saved) == CompatibleConfig(current);
         const auto selected = SelectRestartConfiguration(current, saved);
-        const auto previous = NormalizeRestartConfiguration(saved);
+        const auto previous = NormalizeCheckpointConfiguration(saved);
         for (size_t d = 0; d < selected.at("domains").size(); ++d)
             DNDS_check_throw_info(selected["domains"][d]["settings"]["equation"]["referenceScales"] ==
                                       previous["domains"][d]["settings"]["equation"]["referenceScales"],
@@ -117,7 +117,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         // Raw non-root caller metadata is still compared exactly.
         if (!config.is_object() || !config.contains("domains") || !config["domains"].is_array())
             return config;
-        config = NormalizeRestartConfiguration(std::move(config));
+        config = NormalizeCheckpointConfiguration(std::move(config));
         config.erase("restart");
         config.erase("time");
         config.erase("output");
@@ -250,8 +250,6 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 // non-PP continuation and need not invalidate old archives.
                 if (numerics.value("positivity", false))
                 {
-                    if (!numerics.contains("positivityReconstruction"))
-                        numerics["positivityReconstruction"] = "Segment";
                     // The old explicit positivityVolumePoints option describes
                     // a retired face-only/maximum-volume-grid policy. Do not
                     // invent that option for new archives or normalize away
@@ -274,8 +272,6 @@ namespace DNDS::Cauchy::CheckpointMetadata
                         numerics.erase(name);
                 if (auto riemann = numerics.find("riemann"); riemann != numerics.end() && riemann->is_object())
                 {
-                    if (!riemann->contains("useStencil"))
-                        (*riemann)["useStencil"] = false;
                     if (!riemann->contains("rotation"))
                         (*riemann)["rotation"] = "none";
                     if (!riemann->contains("secondaryFlux"))
