@@ -1091,9 +1091,9 @@
                     "type": "array",
                     "default": [
                       1.0,
-                      1.0,
-                      1.0,
-                      1.0
+                      0.0,
+                      0.0,
+                      0.0
                     ],
                     "description": "Boundary weights by derivative order; nonzero derivatives impose homogeneous derivative targets"
                   },
@@ -3921,9 +3921,9 @@
                   "type": "array",
                   "default": [
                     1.0,
-                    1.0,
-                    1.0,
-                    1.0
+                    0.0,
+                    0.0,
+                    0.0
                   ],
                   "description": "Boundary weights by derivative order; nonzero derivatives impose homogeneous derivative targets"
                 },
@@ -6776,9 +6776,9 @@
                         "type": "array",
                         "default": [
                           1.0,
-                          1.0,
-                          1.0,
-                          1.0
+                          0.0,
+                          0.0,
+                          0.0
                         ],
                         "description": "Boundary weights by derivative order; nonzero derivatives impose homogeneous derivative targets"
                       },

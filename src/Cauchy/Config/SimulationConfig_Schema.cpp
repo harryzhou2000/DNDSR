@@ -7,7 +7,9 @@ namespace DNDS::Cauchy
         const auto inputDomainSchema = [](const char *description)
         {
             auto schema = DomainSettings::schema(description);
-            auto &fields = schema.at("properties").at("numerics").at("properties").at("riemann").at("properties");
+            auto &numerics = schema.at("properties").at("numerics").at("properties");
+            numerics.at("cfv").at("properties").at("boundaryDerivativeWeights").at("default") = NumericsSettings{}.cfv.boundaryDerivativeWeights;
+            auto &fields = numerics.at("riemann").at("properties");
             for (const auto &[legacy, current] : RiemannSettings::pressureInputAliases)
             {
                 Json alias = std::string_view(legacy) == "pressureLLFBlend"

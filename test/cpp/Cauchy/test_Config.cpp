@@ -925,7 +925,8 @@ TEST_CASE("Cauchy root resolves profiles overrides CLI and condition defaults wi
             {"name": "left", "ranks": [2, 0], "profiles": ["gas"],
              "overrides": {"equation": {"gamma": 1.45}, "boundaries": {"7": {"kind": "farfield"}},
                  "numerics": {"cfv": {"boundaryZoneWeights": [[7, [1, 0.5, 0, 0]]]}}}},
-            {"name": "right", "ranks": [1, 3]}
+            {"name": "right", "ranks": [1, 3],
+             "overrides": {"numerics": {"cfv": {"boundaryDerivativeWeights": [1, 1, 1, 1]}}}}
         ]
     })json");
     const auto resolved = C::SimulationConfig::Resolve(input, 4, {{"/domains/0/settings/equation/gamma", 1.4}});
@@ -935,7 +936,12 @@ TEST_CASE("Cauchy root resolves profiles overrides CLI and condition defaults wi
     CHECK(resolved.Domains()[0].settings.execution.layout == "soa");
     CHECK(resolved.Domains()[1].settings.execution.layout == "aos");
     CHECK(resolved.Domains()[0].settings.boundaries.at("7").primitive[4] == 1);
+    const std::array<DNDS::real, 4> valueOnly{1, 0, 0, 0}, allOrders{1, 1, 1, 1};
+    CHECK(resolved.Domains()[0].settings.numerics.cfv.boundaryDerivativeWeights == valueOnly);
     CHECK(resolved.Domains()[0].settings.numerics.cfv.boundaryZoneWeights.at(7)[1] == 0.5);
+    CHECK(resolved.Domains()[1].settings.numerics.cfv.boundaryDerivativeWeights == allOrders);
+    const auto schema = C::SimulationConfig::InputSchema();
+    CHECK(schema.at("properties").at("defaults").at("properties").at("numerics").at("properties").at("cfv").at("properties").at("boundaryDerivativeWeights").at("default") == C::Json(valueOnly));
     CHECK(resolved.RankGroups()[0].ranks == std::vector<int>{2, 0});
     CHECK(resolved.Provenance().at("/domains/0/settings/equation/gamma") == "CLI /domains/0/settings/equation/gamma");
     CHECK(resolved.Provenance().at("/domains/0/settings/execution/layout") == "profile gas");

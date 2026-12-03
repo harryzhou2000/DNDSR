@@ -112,15 +112,14 @@ physical point and normal. Fill the values before a sweep, refreshing them when
 the BC depends on the current nonlinear/reconstruction stage. The numerical
 operator reads these arrays and invokes no boundary callback.
 
-The default `boundaryDerivativeWeights={1,1,1,1}` matches legacy's all-order
+The standalone CFV default `boundaryDerivativeWeights={1,1,1,1}` matches legacy's all-order
 penalty. Nonzero higher derivative weights impose **homogeneous derivative
 targets**; only order zero has nonhomogeneous target values in this API.
 `boundaryZoneWeights[zone]` replaces the unsquared per-order multipliers for
 one BC zone. `bcWeight` multiplies them before squaring in the functional.
-Choose `{1,0,0,0}` when a manufactured polynomial supplies physical values
-without homogeneous derivative targets. Tests and benchmarks state that choice
-explicitly; the all-order/zone-weight tests compare with the matched legacy
-callback. Separate nonhomogeneous-derivative quadrature controls remain deferred.
+Use `{1,0,0,0}` when a boundary supplies values alone. Cauchy uses this
+setting by default for ACM and compressible VR. The all-order/zone-weight
+tests compare with the matched legacy callback.
 
 ### Characteristic WBAP protocol
 

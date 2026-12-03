@@ -28,6 +28,14 @@ changes kinetic/total energy; the trace is intentionally distinct from the
 reflected exterior pair used for convection. This distinction
 matters on the coarse pMG levels.
 
+Both ACM and compressible VR use `numerics.cfv.boundaryDerivativeWeights=[1,0,0,0]`
+by default. Each physical boundary face contributes a value equation, including
+walls, symmetry, open boundaries and explicitly supplied interface traces.
+An input may set different weights globally or per zone with
+`boundaryZoneWeights`. A nonzero higher-order entry penalizes all Cartesian
+derivatives of that order against zero, including tangential derivatives.
+Interior and mesh-periodic faces use their ordinary two-sided jump equations.
+
 ## Wall states
 
 For interior `rho,u,p`, prescribed wall velocity `uw`, and outward unit normal n:

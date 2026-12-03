@@ -334,7 +334,14 @@ namespace DNDS::Cauchy
         std::string firstLayerWallDistanceMethod = "cellCenter";
         RANSStateSettings ransState;
         int metricOrder = 0;
-        CFV::ReconstructionSettings cfv;
+        /// Physical boundaries supply face values. A zero target for every Cartesian
+        /// derivative would also penalize tangential variations along the boundary.
+        CFV::ReconstructionSettings cfv = []
+        {
+            CFV::ReconstructionSettings settings;
+            settings.boundaryDerivativeWeights = {1, 0, 0, 0};
+            return settings;
+        }();
         CFV::LimitedVRSettings limitedVR;
         RiemannSettings riemann;
         /// Direct linear/constant FV uses center-point flux/source evaluation.
