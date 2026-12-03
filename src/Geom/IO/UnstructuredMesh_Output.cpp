@@ -2,6 +2,7 @@
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/IO/NativeMeshOutput.hpp"
 #include "Geom/IO/VTKHDFOutput.hpp"
+#include "Geom/IO/HyperTreeGridOutput.hpp"
 #include "Geom/IO/ArchiveProtocol.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/IO/CGNS.hpp"
@@ -1382,7 +1383,8 @@ namespace DNDS::Geom
         herr = H5Sclose(fileSpace);
         fileSpace = H5Dget_space(dset_id);
         herr |= H5Sselect_hyperslab(fileSpace, H5S_SELECT_SET, offset.data(), nullptr, siz.data(), nullptr);
-        herr |= H5Dwrite(dset_id, mem_dataType, memSpace, fileSpace, plist_id, buf);
+        if (nGlobal)
+            herr |= H5Dwrite(dset_id, mem_dataType, memSpace, fileSpace, plist_id, buf);
         herr |= H5Dclose(dset_id);
         herr |= H5Sclose(fileSpace);
         herr |= H5Sclose(memSpace);
@@ -1390,6 +1392,114 @@ namespace DNDS::Geom
                          "h5 error " + fmt::format(
                                            "nGlobal {}, nOffset {}, nLocal {}",
                                            nGlobal, nOffset, nLocal));
+    }
+
+    void WriteHyperTreeGridSlab(const HyperTreeGridSlab &slab, const MPIInfo &mpi, std::string filename,
+                                const std::string &series, double time, bool includeHoles, const VTKHDFSettings &settings)
+    {
+        const Serializer::HDF5Access lock(Serializer::HDF5Mutex());
+        const Serializer::HDF5Compression compression{settings.deflateLevel, settings.bitshuffleLZ4,
+                                                      settings.compression, settings.compressionLevel};
+        ArchiveProtocol::Local(mpi, [&]
+                               { DNDS_check_throw_info(!settings.sharedMesh && compression.Valid() &&
+                                                           (!compression.Enabled() || (settings.chunkSize && Serializer::HDF5Compression::CanEncode(compression.filter))),
+                                                       "HyperTreeGrid needs valid compression settings and embeds its tree in each snapshot"); });
+        filename += ".vtkhdf";
+        const std::filesystem::path path(filename);
+        createOutputDir(path, mpi, OutputDirMode::Fast);
+        const auto checkH5 = [](herr_t status)
+        {
+            DNDS_check_throw_info(status >= 0, "HyperTreeGrid HDF5 operation failed");
+        };
+        const auto access = H5Pcreate(H5P_FILE_ACCESS);
+        checkH5(H5Pset_fapl_mpio(access, mpi.comm, MPI_INFO_NULL));
+        checkH5(H5Pset_all_coll_metadata_ops(access, settings.coll_on_meta));
+        checkH5(H5Pset_coll_metadata_write(access, settings.coll_on_meta));
+        const auto file = H5Fcreate(filename.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, access);
+        DNDS_assert(file >= 0);
+        const auto group = H5Gcreate2(file, "/VTKHDF", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        const auto cells = H5Gcreate2(group, "CellData", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        const auto transfer = H5Pcreate(H5P_DATASET_XFER);
+        if (settings.coll_on_data || compression.Enabled())
+            checkH5(H5Pset_dxpl_mpio(transfer, H5FD_MPIO_COLLECTIVE));
+
+        const auto attribute = [&](const char *name, hid_t type, hsize_t count, const void *value)
+        {
+            const auto space = count ? H5Screate_simple(1, &count, nullptr) : H5Screate(H5S_SCALAR);
+            const auto attr = H5Acreate2(group, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
+            checkH5(H5Awrite(attr, type, value));
+            checkH5(H5Aclose(attr));
+            checkH5(H5Sclose(space));
+        };
+        const char typeName[] = "HyperTreeGrid";
+        const auto textType = H5Tcopy(H5T_C_S1);
+        checkH5(H5Tset_size(textType, sizeof(typeName) - 1));
+        attribute("Type", textType, 0, typeName);
+        checkH5(H5Tclose(textType));
+        const int version[]{2, 4}, branchFactor = 2;
+        attribute("Version", H5T_NATIVE_INT, 2, version);
+        attribute("Dimensions", H5T_NATIVE_INT, 3, slab.dimensions.data());
+        attribute("BranchFactor", H5T_NATIVE_INT, 0, &branchFactor);
+
+        const auto write = [&](hid_t target, const char *name, index total, index start, index local,
+                               hid_t type, const void *data, int width = -1)
+        {
+            const auto creation = H5Pcreate(H5P_DATASET_CREATE);
+            if (settings.chunkSize && total)
+            {
+                hsize_t chunks[]{std::min<hsize_t>(settings.chunkSize, total), hsize_t(width)};
+                checkH5(H5Pset_chunk(creation, width > 0 ? 2 : 1, chunks));
+                checkH5(compression.Apply(creation));
+            }
+            H5_WriteDataset(target, name, total, start, local, type, type, transfer, creation, data, width);
+            checkH5(H5Pclose(creation));
+        };
+        const auto scalar = [&](const char *name, index value)
+        {
+            write(group, name, 1, 0, mpi.rank == 0, H5T_NATIVE_INT64, &value);
+        };
+        const index depths = index(slab.levelCounts.size());
+        const index descriptorBits = slab.total - slab.levelCounts.back();
+        scalar("NumberOfTrees", 1);
+        scalar("TreeIds", 0);
+        scalar("NumberOfCells", slab.total);
+        scalar("NumberOfDepths", depths);
+        scalar("DepthPerTree", depths);
+        scalar("DescriptorsSize", descriptorBits);
+        write(group, "NumberOfCellsPerTreeDepth", depths, 0, mpi.rank == 0 ? depths : 0,
+              H5T_NATIVE_INT64, slab.levelCounts.data());
+        const char *coordinates[]{"XCoordinates", "YCoordinates", "ZCoordinates"};
+        for (int axis = 0; axis < 3; ++axis)
+            write(group, coordinates[axis], slab.dimensions[axis], 0, mpi.rank == 0 ? slab.dimensions[axis] : 0,
+                  H5T_NATIVE_DOUBLE, slab.coordinates[axis].data());
+
+        const auto bitmap = [&](const char *name, index bits, const std::vector<uint8_t> &data)
+        {
+            const index bytes = bits / 8 + (bits % 8 != 0);
+            write(group, name, bytes, data.empty() ? 0 : slab.offset / 8, index(data.size()), H5T_NATIVE_UINT8, data.data());
+        };
+        bitmap("Descriptors", descriptorBits, slab.descriptors);
+        if (!includeHoles)
+            bitmap("Mask", slab.total, slab.mask);
+        const auto local = index(slab.holes.size());
+        write(cells, "Hole", slab.total, slab.offset, local, H5T_NATIVE_UINT8, slab.holes.data());
+        write(cells, "OwnerRank", slab.total, slab.offset, local, H5T_NATIVE_INT32, slab.owners.data());
+        for (const auto &[name, values] : slab.fields)
+        {
+            const auto read = values.Read();
+            const int width = int(values.Layout().Width());
+            write(cells, name.c_str(), slab.total, slab.offset, local, H5T_NATIVE_DOUBLE, read.View().data,
+                  width == 1 ? -1 : width);
+        }
+        checkH5(H5Gclose(cells));
+        checkH5(H5Gclose(group));
+        checkH5(H5Pclose(transfer));
+        checkH5(H5Fclose(file));
+        checkH5(H5Pclose(access));
+        ArchiveProtocol::Local(mpi, [&]
+                               {
+            if (mpi.rank == 0 && !series.empty())
+                updateVTKSeries(series + ".vtkhdf.series", getStringForcePath(path.filename()), time); });
     }
 
     void UnstructuredMesh::PrintParallelVTKHDFDataArray(

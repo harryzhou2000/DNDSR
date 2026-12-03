@@ -213,7 +213,7 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
                         solid.coordinates[3 * j + k] = points[j][k];
                 material.push_back(solid);
             }
-        const std::vector<double> padding{margins.CoverageRadius(0), margins.CoverageRadius(1)};
+        const std::vector<double> padding{margins.SupportRadius(0), margins.SupportRadius(1)};
         const auto initial = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(tree, {}, material, padding, 1), margins);
         // Independent small test oracle only. Nearby foreign solid reservation
         // can legitimately remove FG cells; repartition must preserve each ID's

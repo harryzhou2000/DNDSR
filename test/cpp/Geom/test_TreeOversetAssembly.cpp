@@ -167,7 +167,7 @@ TEST_CASE("Physical gap labels and FG masks do not depend on logical tree addres
             auto context = R::CommunicationContext::Duplicate(mpi.comm);
             const auto tree = D::DistributedDyadicTree<2>::Uniform(context, height, 3, order);
             const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, true), {0, 0}, 1);
-            const auto assembly = O::Assembly<2>::Prepare(overlay, {{0, 0}, 0, 1. / 32, 4096});
+            const auto assembly = O::Assembly<2>::Prepare(overlay, {{0, 0}, 0, 1. / 32, 4096, O::ForegroundPolicy::Staircase});
             const auto base = assembly.ReadBasePermission(), permission = assembly.ReadPermission();
             for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
             {
@@ -198,8 +198,8 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
     {
         auto context = R::CommunicationContext::Duplicate(mpi.comm);
         const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, order);
-        const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
-        const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, false), {margins.CoverageRadius(0)}, 1);
+        const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096, O::ForegroundPolicy::Staircase};
+        const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, false), {margins.SupportRadius(0)}, 1);
         std::map<std::pair<int, DNDS::index>, const O::MaterialCell *> uniqueGeometry;
         for (const auto &support : overlay.Support())
         {
@@ -251,6 +251,50 @@ TEST_CASE("BG moderator preserves an isolated FG including its far boundary and 
         CHECK_THROWS(O::Assembly<2>::Prepare(overlay, bad));
         CHECK(Sum(assembly.Counters().activeBackground) == 156);
     }
+}
+
+TEST_CASE("BG minimum active lifetime follows committed geometric leaves and never delays exposure")
+{
+    O::AssemblyMargins margins{{0}, 0, 0, 4096};
+    CHECK(margins.foregroundPolicy == O::ForegroundPolicy::SharedQ1Boundary);
+    CHECK(margins.backgroundMinActiveIntervals == 0);
+    margins.backgroundMinActiveIntervals = 2;
+    auto ctx = R::CommunicationContext::Duplicate(mpi.comm);
+    auto tree = D::DistributedDyadicTree<2>::Uniform(ctx, 5, 2, D::SfcOrdering::Hilbert);
+    const auto material = Owned(SquareCollar(0, 0, 4, 0, 4, 0, 2, 0, 4, 4), true);
+    auto assemble = [&](const auto &bg, bool present, const O::Assembly<2> *previous)
+    {
+        return O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(bg, {},
+                                                                   present ? material : std::vector<O::MaterialCell>{}, {margins.SupportRadius(0)}, 1),
+                                       margins, {}, previous);
+    };
+    const auto initial = assemble(tree, true, nullptr);
+    CHECK(Sum(initial.Counters().activeBackground) == 0);
+    const auto exposed = assemble(tree, false, &initial);
+    CHECK(Sum(exposed.Counters().activeBackground) == 16);
+
+    // Concentrate the previously split SFC range on the last rank.
+    std::vector<uint64_t> cuts(size_t(mpi.size) + 1, 0);
+    cuts.back() = tree.Topology().RootEnd();
+    const auto moved = tree.Repartition(cuts);
+    const auto held = assemble(moved, true, &exposed);
+    CHECK(Sum(held.Counters().heldActiveBackground) == 8);
+    CHECK(Sum(held.Counters().activeBackground) == 8); // left half is certified solid
+    const auto retry = assemble(moved, true, &exposed);
+    CHECK(Sum(retry.Counters().heldActiveBackground) == 8);
+    const auto mature = assemble(moved, true, &held);
+    CHECK(Sum(mature.Counters().activeBackground) == 0);
+    CHECK(Sum(assemble(moved, false, &mature).Counters().activeBackground) == 16);
+
+    std::vector<uint8_t> refine(size_t(moved.OwnedCount()));
+    for (DNDS::index row = 0; row < moved.OwnedCount(); ++row)
+        refine[size_t(row)] = moved.OwnedNode(row).anchor[0] == 24 && moved.OwnedNode(row).anchor[1] == 24;
+    const auto split = moved.RefineOwned(refine);
+    const auto adapted = assemble(split, true, &exposed);
+    CHECK(Sum(adapted.Counters().activeBackground) == 7); // four new child keys start with geometric holes
+    for (DNDS::index row = 0; row < split.OwnedCount(); ++row)
+        if (split.OwnedNode(row).level == 3)
+            CHECK(adapted.ReadBackgroundActive().View()(row, 0) == 0);
 }
 
 TEST_CASE("Distance samples retain exact nonunit BG coordinates through FG interpolation")
@@ -337,7 +381,7 @@ TEST_CASE("Mixed planar Quad4 and Tri3 collars retain exact distributed BG cover
             const auto context = R::CommunicationContext::Duplicate(mpi.comm);
             const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, order);
             const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
-            const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(mixed, scattered), {margins.CoverageRadius(0)}, 1);
+            const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(mixed, scattered), {margins.SupportRadius(0)}, 1);
             const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
             const auto foreground = GlobalFixtureActivity(assembly, mixed, scattered);
             for (size_t row = 0; row < mixed.size(); ++row)
@@ -457,8 +501,8 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
         if (cell.persistentId % mpi.size == mpi.rank)
             owned.push_back(cell);
     } while (std::next_permutation(permutation.begin(), permutation.end()));
-    const O::AssemblyMargins margins{{1. / 256}, 1. / 256, 1. / 128, 4096};
-    const auto overlay = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.CoverageRadius(0)}, 3);
+    const O::AssemblyMargins margins{{1. / 256}, 1. / 256, 1. / 128, 4096, O::ForegroundPolicy::Staircase};
+    const auto overlay = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.SupportRadius(0)}, 3);
     const auto assembly = O::Assembly<3>::Prepare(overlay, margins);
     CHECK(Sum(assembly.Counters().activeForeground) == 6);
     CHECK(Sum(assembly.Counters().activeBackground) == 512 - 8);
@@ -660,7 +704,7 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
             G::ElementsGeometry::P1VolumePreparationSettings geometry;
             geometry.faces.maximumDeviation = 1. / 1024;
             const auto owned = Owned(oracle, scattered);
-            const auto overlay = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.CoverageRadius(0)}, 1, {}, geometry);
+            const auto overlay = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.SupportRadius(0)}, 1, {}, geometry);
             const auto assembly = O::Assembly<3>::Prepare(overlay, margins);
             CHECK(Sum(assembly.Counters().activeForeground) == 56);
             CHECK(Sum(assembly.Counters().activeBackground) == 504);
@@ -716,7 +760,7 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
             }
             auto capped = geometry;
             capped.maximumBoundaryTriangles = 4;
-            const auto incomplete = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.CoverageRadius(0)}, 2, {}, capped);
+            const auto incomplete = O::SpatialOverlay<3>::Build(tree, {}, owned, {margins.SupportRadius(0)}, 2, {}, capped);
             CHECK_THROWS(O::Assembly<3>::Prepare(incomplete, margins));
             CHECK(Sum(assembly.Counters().activeBackground) == 504);
         }
@@ -728,7 +772,7 @@ TEST_CASE("Continuous rotation admission keeps predefined masks and rejects inva
     auto context = R::CommunicationContext::Duplicate(mpi.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 4, D::SfcOrdering::Hilbert);
     const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
-    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, true), {margins.CoverageRadius(0)}, 7);
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(oracle, true), {margins.SupportRadius(0)}, 7);
     const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
     O::BodyMotion body;
     body.referenceRadius = .625;
@@ -805,10 +849,10 @@ TEST_CASE("Stationary assembly accepts exact current poses and continues motion 
             cell.coordinates[size_t(3 * node)] = 1.0625 - y;
             cell.coordinates[size_t(3 * node + 1)] = x;
         }
-    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 10, {pose});
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.SupportRadius(0)}, 10, {pose});
     const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
     const auto oracle = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(
-                                                    tree, {}, Owned(explicitWorld, true), {margins.CoverageRadius(0)}, 10),
+                                                    tree, {}, Owned(explicitWorld, true), {margins.SupportRadius(0)}, 10),
                                                 margins);
     CHECK(GlobalFixtureActivity(assembly, material, true) == GlobalFixtureActivity(oracle, explicitWorld, true));
     CHECK(GlobalBGActivity(assembly, 4) == GlobalBGActivity(oracle, 4));
@@ -820,7 +864,7 @@ TEST_CASE("Stationary assembly accepts exact current poses and continues motion 
     const auto interval = O::MotionInterval<2>::Admit(assembly, {movement}, 10, 11);
     const auto nextPoses = interval.Poses(1);
     const auto next = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(
-                                                  tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 11, nextPoses),
+                                                  tree, {}, Owned(material, true), {margins.SupportRadius(0)}, 11, nextPoses),
                                               margins);
     CHECK(next.Overlay().Poses()[0].CanonicalEncoding() == pose.Then(Q::RigidPose::At(movement.path, 1)).CanonicalEncoding());
     for (size_t row = 0; row < overlay.Owned().size(); ++row)
@@ -834,11 +878,11 @@ TEST_CASE("Stationary assembly accepts exact current poses and continues motion 
     if (mpi.size > 1)
     {
         const auto rankPose = mpi.rank == mpi.size - 1 ? Q::RigidPose() : pose;
-        CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 12, {rankPose}));
+        CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.SupportRadius(0)}, 12, {rankPose}));
     }
     Q::RigidCayleyPath offPlane;
     offPlane.q1[0] = 1;
-    CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.CoverageRadius(0)}, 12, {Q::RigidPose::At(offPlane, 1)}));
+    CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.SupportRadius(0)}, 12, {Q::RigidPose::At(offPlane, 1)}));
 }
 
 template <int dim>

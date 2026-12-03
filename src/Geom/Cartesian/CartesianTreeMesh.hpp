@@ -399,6 +399,11 @@ namespace DNDS::Geom::Cartesian
         void WriteVTKHDF(std::string filename, std::string series, double time,
                          const VTKHDFArrayList &cellArrays, const Runtime::Array<uint8_t> &holes,
                          bool includeHoles = true, const VTKHDFSettings &settings = {}) const;
+        /// Axis-aligned roots (including signed axis permutations). Writes one
+        /// VTKHDF 2.4 tree with leaf Hole and OwnerRank arrays in VTK node order.
+        void WriteHyperTreeGridVTKHDF(std::string filename, std::string series, double time,
+                                      const VTKHDFArrayList &cellArrays, const Runtime::Array<uint8_t> &holes,
+                                      bool includeHoles = true, const VTKHDFSettings &settings = {}) const;
         std::shared_ptr<const void> Publication() const { return _state; }
     };
 }

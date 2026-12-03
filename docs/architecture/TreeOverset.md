@@ -33,9 +33,9 @@ does not assume that a whole boundary-crossing leaf is geometrically solid.
 
 The original `SharedQ1Nodes` remains available for comparisons. It requires
 every competing guard patch to be finite and can remove excessive collar
-area around solid/exterior tags. `Staircase` remains the default FG policy A.
+area around solid/exterior tags. Select `Staircase` explicitly for FG policy A.
 
-`AssemblyMargins::foregroundPolicy` defaults to `Staircase`. The CPU-only
+`AssemblyMargins::foregroundPolicy` defaults to repaired policy B, `SharedQ1Boundary`. The CPU-only
 `SharedQ1Nodes` alternative compares every relevant body component, including
 the cell's own body, through one frozen BG distance stack. `SupportRadius`
 includes both the cover padding and the node-policy guard padding. Callers
@@ -603,3 +603,27 @@ the local preparation stage, before collective error agreement, allowing
 clients to distinguish local work imbalance from time waiting for other ranks.
 They measure wall time, so OS scheduling still contributes. These observations
 never enter geometric decisions or silently replace the configured load model.
+
+
+## Minimum active lifetime for background leaves
+
+`AssemblyMargins::backgroundMinActiveIntervals` is an unsigned count of
+committed motion intervals. Its default of zero applies the geometry decision
+immediately. A newly active leaf has age one in its first interval. With a
+minimum of two, it remains active for the following interval, then may become
+an overlap hole as soon as current geometry certifies coverage. A mature active
+leaf may become a hole on its first successful certificate. Loss of a cover
+certificate activates a leaf on the same stationary update at every setting.
+A solid-only cover of the padded box takes precedence over the hold.
+
+Initialization and new refinement or coarsening keys use the instantaneous
+geometry decision. The update counts consecutive active intervals for each
+surviving (level, anchor) key. Repartition transports the prior committed age
+to the new owner. Both placement passes, retries and independent preparations
+read the same immutable committed source. Only commit advances the timeline.
+Disabled lifetime requires no age storage or history transfers. Enabled
+lifetime uses one saturated uint32 per owned leaf and reuses matching row
+order for an unchanged tree. After a topology or placement change the writer
+matches actual SFC intervals and levels; it routes active records across
+changed rank cuts. The published BG hole set is a subset of the instantaneous
+certified hole set. FG eligibility and motion margins use the same geometry.

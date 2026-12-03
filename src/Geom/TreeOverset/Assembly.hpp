@@ -2,6 +2,7 @@
 
 #include "SpatialOverlay.hpp"
 #include "DistanceStack.hpp"
+#include "BackgroundLifetime.hpp"
 #include "SharedNodePolicy.hpp"
 #include <map>
 #include <chrono>
@@ -13,7 +14,9 @@ namespace DNDS::Geom::TreeOverset
         std::vector<real> displacement;
         real overlap = 0, clearance = 0;
         size_t coverPieceLimit = 4096;
-        ForegroundPolicy foregroundPolicy = ForegroundPolicy::Staircase;
+        ForegroundPolicy foregroundPolicy = ForegroundPolicy::SharedQ1Boundary;
+        /// Minimum number of published active intervals before optional re-holing.
+        uint32_t backgroundMinActiveIntervals = 0;
 
         real SupportRadius(size_t body) const
         {
@@ -54,7 +57,7 @@ namespace DNDS::Geom::TreeOverset
         /// Local phase wall time ends before collective error agreement. It
         /// observes setup work and is never a geometry or policy input.
         real localModeratorSeconds = 0, localCoverSeconds = 0;
-        uint64_t activeForeground = 0, activeBackground = 0;
+        uint64_t activeForeground = 0, activeBackground = 0, heldActiveBackground = 0;
         uint64_t gapSentBytes = 0, gapReceivedBytes = 0;
         uint64_t voteSentBytes = 0, voteReceivedBytes = 0;
         uint64_t activeSentBytes = 0, activeReceivedBytes = 0;
@@ -82,6 +85,7 @@ namespace DNDS::Geom::TreeOverset
             AssemblyMargins margins;
             Runtime::Array<int64_t> base, permission, holeWitness;
             Runtime::Array<uint8_t> foregroundActive, backgroundActive, supportActive;
+            std::optional<Runtime::Array<uint32_t>> backgroundAge;
             std::vector<std::vector<BodyDistanceStack<dim>>> stack;
             std::shared_ptr<const GapNeighborhood> gap;
             AssemblyCounters counters;
@@ -185,15 +189,16 @@ namespace DNDS::Geom::TreeOverset
         /// It may record timings or inject a coherent preparation rejection;
         /// it must not enter collectives or mutate source publications.
         static Assembly Prepare(SpatialOverlay<dim> overlay, AssemblyMargins margins,
-                                const std::function<void(const char *)> &checkpoint = {}, const Assembly *previous = nullptr)
+                                const std::function<void(const char *)> &checkpoint = {}, const Assembly *previous = nullptr,
+                                bool reuseSearchCache = true)
         {
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
-            const bool reuseGap = previous && tree.PublicationIdentity() == previous->Overlay().Tree().PublicationIdentity() &&
+            const bool reuseGap = reuseSearchCache && previous && tree.PublicationIdentity() == previous->Overlay().Tree().PublicationIdentity() &&
                                   overlay.Root().origin == previous->Overlay().Root().origin && overlay.Root().axes == previous->Overlay().Root().axes &&
                                   overlay.Root().side == previous->Overlay().Root().side && margins.clearance == previous->Margins().clearance;
             Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseGap});
-            Setup::AgreeControl(context, std::array<uint64_t, 6>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim, bool(checkpoint), uint64_t(margins.foregroundPolicy)});
+            Setup::AgreeControl(context, std::array<uint64_t, 8>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim, bool(checkpoint), uint64_t(margins.foregroundPolicy), margins.backgroundMinActiveIntervals, bool(previous)});
             auto check = [&](const char *phase)
             {
                 if (checkpoint)
@@ -209,6 +214,28 @@ namespace DNDS::Geom::TreeOverset
             Setup::AgreeControl(context, std::array<uint64_t, 2>{RealBits(margins.overlap), RealBits(margins.clearance)});
             for (real mu : margins.displacement)
                 Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(mu)});
+            const auto lifetime = margins.backgroundMinActiveIntervals;
+            std::optional<Runtime::Array<uint32_t>> priorAges;
+            if (lifetime && previous)
+            {
+                const auto &old = previous->Overlay();
+                context->Preflight(old.Tree().Context()->SharesResource(*context) &&
+                                       old.Tree().Topology().Height() == tree.Topology().Height() && old.Tree().Codec().Ordering() == tree.Codec().Ordering() &&
+                                       old.Root().origin == overlay.Root().origin && old.Root().axes == overlay.Root().axes && old.Root().side == overlay.Root().side,
+                                   "BG lifetime history requires the same tree frame, lattice, curve and communicator");
+                Runtime::Array<uint32_t> prior;
+                context->LocalStage([&]
+                                    {
+                    if (previous->_state->backgroundAge)
+                        prior = *previous->_state->backgroundAge;
+                    else
+                    {
+                        const auto active = previous->ReadBackgroundActive();
+                        prior = Runtime::BuildArrayRows<uint32_t>(size_t(old.Tree().OwnedCount()), [](size_t) { return 1; },
+                            [&](size_t i, auto out) { out[0] = active.View()(i, 0); }, 1);
+                    } });
+                priorAges = MatchBackgroundAges(old.Tree(), prior, tree);
+            }
             std::shared_ptr<State> result;
             std::vector<DyadicTree::LatticeBox<dim>> gapBoxes;
             std::vector<ElementsGeometry::QueryBox> supportBounds, guardBounds;
@@ -515,6 +542,14 @@ namespace DNDS::Geom::TreeOverset
                 result->backgroundActive = Filled<uint8_t>(size_t(tree.OwnedCount()), 1);
                 const auto localStart=std::chrono::steady_clock::now();
                 result->holeWitness = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
+                std::optional<Runtime::Array<uint32_t>::ReadLease> ages;
+                std::optional<Runtime::Array<uint32_t>::WriteLease> nextAges;
+                if (priorAges) ages.emplace(priorAges->Read());
+                if (lifetime)
+                {
+                    result->backgroundAge.emplace(Runtime::RowLayout::Dense(size_t(tree.OwnedCount()), 1));
+                    nextAges.emplace(result->backgroundAge->Write());
+                }
                 const auto membership = overlay.ReadLeafSupport();
                 const auto active = result->supportActive.Read();
                 auto bg = result->backgroundActive.Write();
@@ -522,13 +557,82 @@ namespace DNDS::Geom::TreeOverset
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 std::optional<ElementsGeometry::PlanarCoverIndex> contours;
                 if constexpr (dim == 2) contours.emplace(supportGeometry);
+                struct CoverPatch
+                {
+                    ElementsGeometry::QueryBox box;
+                    std::vector<size_t> rows;
+                };
+                const auto covered = [&](const CoverPatch &patch)
+                {
+                    ++result->counters.coverQueries;
+                    ElementsGeometry::UnionCoverResult certificate;
+                    const bool mapped=std::any_of(patch.rows.begin(),patch.rows.end(),
+                        [&](size_t row) { return !supportGeometry[row]; });
+                    if (mapped && patch.rows.size()>margins.coverPieceLimit)
+                    {
+                        ++result->counters.patchCoverQueries;
+                        certificate.processedCells=patch.rows.size();
+                        // The complete incidence has been read, but no
+                        // capped partial patch may become a hole witness.
+                    }
+                    else if (mapped)
+                    {
+                        std::vector<ElementsGeometry::PreparedP1Volume> cells;
+                        cells.reserve(patch.rows.size());
+                        for (size_t row:patch.rows)
+                        {
+                            if (!supportVolumes[row])
+                            {
+                                supportVolumes[row]=ElementsGeometry::PreparedP1Volume::Prepare(
+                                    overlay.Geometry(overlay.SupportGeometry()[row]),overlay.GeometrySettings());
+                                ++result->counters.preparedVolumes;
+                                result->counters.boundaryVertices+=supportVolumes[row]->BoundaryVertexCount();
+                                result->counters.boundaryTriangles+=supportVolumes[row]->BoundaryTriangleCount();
+                            }
+                            cells.push_back(*supportVolumes[row]);
+                        }
+                        const auto patchCertificate=ElementsGeometry::PreparedP1Volume::CertifyUnionBox(cells,patch.box,margins.coverPieceLimit);
+                        certificate.status=patchCertificate.status;certificate.processedCells=patchCertificate.inputCells;
+                        ++result->counters.patchCoverQueries;
+                        result->counters.patchResidualFaces+=patchCertificate.residualFaces;
+                        result->counters.patchTriangleTests+=patchCertificate.testedTriangles;
+                        result->counters.pointTests+=patchCertificate.pointTests;
+                        result->counters.mappedExclusionBoxes+=patchCertificate.exclusionBoxes;
+                    }
+                    else
+                    {
+                        if (contours)
+                            certificate.status = contours->Classify(patch.rows, patch.box);
+                        if (certificate.status == ElementsGeometry::QueryStatus::Uncertain)
+                        {
+                            std::vector<ElementsGeometry::PreparedSimplex> cells;
+                            cells.reserve(patch.rows.size());
+                            for (size_t row:patch.rows) cells.push_back(*supportGeometry[row]);
+                            certificate=ElementsGeometry::CertifySimplexUnionBox(cells,patch.box,dim,margins.coverPieceLimit);
+                        }
+                        else
+                        {
+                            certificate.processedCells = patch.rows.size();
+                            certificate.partitionCertificate = certificate.status == ElementsGeometry::QueryStatus::Covered;
+                            result->counters.contourCovers += certificate.partitionCertificate;
+                            result->counters.contourExclusions += !certificate.partitionCertificate;
+                        }
+                    }
+                    result->counters.coverProcessedCells += certificate.processedCells;
+                    result->counters.coverBoxPairs += certificate.boxPairTests;
+                    result->counters.coverOverlapTests += certificate.overlapTests;
+                    result->counters.coverSeparationTests += certificate.separationTests;
+                    result->counters.coverPlaneSeparatedPairs += certificate.planeSeparatedPairs;
+                    result->counters.coverMaterialFramePairs += certificate.materialFramePairs;
+                    result->counters.coverBoxPlaneClips += certificate.boxPlaneClips;
+                    result->counters.coverWholeContainedCells += certificate.wholeContainedCells;
+                    result->counters.partitionCovers += certificate.partitionCertificate;
+                    result->counters.peakCoverPieces = std::max(uint64_t(certificate.peakPieces), result->counters.peakCoverPieces);
+                    result->counters.uncertainCovers += certificate.status == ElementsGeometry::QueryStatus::Uncertain;
+                    return certificate.status == ElementsGeometry::QueryStatus::Covered;
+                };
                 for (index leaf = 0; leaf < tree.OwnedCount(); ++leaf)
                 {
-                    struct CoverPatch
-                    {
-                        ElementsGeometry::QueryBox box;
-                        std::vector<size_t> rows;
-                    };
                     const auto &box = leafBounds[size_t(leaf)];
                     std::map<uint32_t, CoverPatch> cover;
                     for (index row : membership.View()[size_t(leaf)])
@@ -552,80 +656,35 @@ namespace DNDS::Geom::TreeOverset
                             patch->second.rows.push_back(size_t(support.geometryRow));
                         }
                     }
-                    for (const auto &[body, patch] : cover)
+                    const uint32_t age = ages ? ages->View()(leaf, 0) : 0;
+                    const bool young = age && age < lifetime;
+                    bool deferred = false;
+                    for (auto &[body, patch] : cover)
                     {
-                        ++result->counters.coverQueries;
-                        ElementsGeometry::UnionCoverResult certificate;
-                        const bool mapped=std::any_of(patch.rows.begin(),patch.rows.end(),
-                            [&](size_t row) { return !supportGeometry[row]; });
-                        if (mapped && patch.rows.size()>margins.coverPieceLimit)
+                        if (!covered(patch)) continue;
+                        if (young)
                         {
-                            ++result->counters.patchCoverQueries;
-                            certificate.processedCells=patch.rows.size();
-                            // The complete incidence has been read, but no
-                            // capped partial patch may become a hole witness.
-                        }
-                        else if (mapped)
-                        {
-                            std::vector<ElementsGeometry::PreparedP1Volume> cells;
-                            cells.reserve(patch.rows.size());
-                            for (size_t row:patch.rows)
+                            // Delay optional overlap holes only. A box certified by
+                            // solid support alone still becomes a hole immediately.
+                            const auto end = std::remove_if(patch.rows.begin(), patch.rows.end(), [&](size_t row)
+                            { return overlay.SupportGeometry()[row].role != MaterialRole::Solid; });
+                            if (end != patch.rows.end())
                             {
-                                if (!supportVolumes[row])
+                                patch.rows.erase(end, patch.rows.end());
+                                if (patch.rows.empty() || !covered(patch))
                                 {
-                                    supportVolumes[row]=ElementsGeometry::PreparedP1Volume::Prepare(
-                                        overlay.Geometry(overlay.SupportGeometry()[row]),overlay.GeometrySettings());
-                                    ++result->counters.preparedVolumes;
-                                    result->counters.boundaryVertices+=supportVolumes[row]->BoundaryVertexCount();
-                                    result->counters.boundaryTriangles+=supportVolumes[row]->BoundaryTriangleCount();
+                                    deferred = true;
+                                    continue;
                                 }
-                                cells.push_back(*supportVolumes[row]);
-                            }
-                            const auto patchCertificate=ElementsGeometry::PreparedP1Volume::CertifyUnionBox(cells,patch.box,margins.coverPieceLimit);
-                            certificate.status=patchCertificate.status;certificate.processedCells=patchCertificate.inputCells;
-                            ++result->counters.patchCoverQueries;
-                            result->counters.patchResidualFaces+=patchCertificate.residualFaces;
-                            result->counters.patchTriangleTests+=patchCertificate.testedTriangles;
-                            result->counters.pointTests+=patchCertificate.pointTests;
-                            result->counters.mappedExclusionBoxes+=patchCertificate.exclusionBoxes;
-                        }
-                        else
-                        {
-                            if (contours)
-                                certificate.status = contours->Classify(patch.rows, patch.box);
-                            if (certificate.status == ElementsGeometry::QueryStatus::Uncertain)
-                            {
-                                std::vector<ElementsGeometry::PreparedSimplex> cells;
-                                cells.reserve(patch.rows.size());
-                                for (size_t row:patch.rows) cells.push_back(*supportGeometry[row]);
-                                certificate=ElementsGeometry::CertifySimplexUnionBox(cells,patch.box,dim,margins.coverPieceLimit);
-                            }
-                            else
-                            {
-                                certificate.processedCells = patch.rows.size();
-                                certificate.partitionCertificate = certificate.status == ElementsGeometry::QueryStatus::Covered;
-                                result->counters.contourCovers += certificate.partitionCertificate;
-                                result->counters.contourExclusions += !certificate.partitionCertificate;
                             }
                         }
-                        result->counters.coverProcessedCells += certificate.processedCells;
-                        result->counters.coverBoxPairs += certificate.boxPairTests;
-                        result->counters.coverOverlapTests += certificate.overlapTests;
-                        result->counters.coverSeparationTests += certificate.separationTests;
-                        result->counters.coverPlaneSeparatedPairs += certificate.planeSeparatedPairs;
-                        result->counters.coverMaterialFramePairs += certificate.materialFramePairs;
-                        result->counters.coverBoxPlaneClips += certificate.boxPlaneClips;
-                        result->counters.coverWholeContainedCells += certificate.wholeContainedCells;
-                        result->counters.partitionCovers += certificate.partitionCertificate;
-                        result->counters.peakCoverPieces = std::max(uint64_t(certificate.peakPieces), result->counters.peakCoverPieces);
-                        result->counters.uncertainCovers += certificate.status == ElementsGeometry::QueryStatus::Uncertain;
-                        if (certificate.status == ElementsGeometry::QueryStatus::Covered)
-                        {
-                            bg.View()(size_t(leaf), 0) = 0;
-                            witness.View()(size_t(leaf), 0) = int64_t(body);
-                            break;
-                        }
+                        bg.View()(leaf, 0) = 0;
+                        witness.View()(leaf, 0) = int64_t(body);
+                        break;
                     }
+                    const bool enabled = bg.View()(leaf, 0) != 0;
+                    if (nextAges) nextAges->View()(leaf, 0) = !enabled ? 0 : age >= lifetime ? lifetime : age + 1;
+                    result->counters.heldActiveBackground += enabled && deferred;
                     result->counters.activeBackground += bg.View()(size_t(leaf), 0) != 0;
                 }
                 result->counters.localCoverSeconds=std::chrono::duration<real>(std::chrono::steady_clock::now()-localStart).count(); });

@@ -355,6 +355,84 @@ TEST_CASE("Cartesian size envelopes drive bounded adaptive initialization and st
     }
 }
 
+template <class T>
+static std::vector<T> ReadHTGArray(hid_t file, const char *path, hid_t type)
+{
+    const auto dataset = H5Dopen2(file, path, H5P_DEFAULT);
+    REQUIRE(dataset >= 0);
+    const auto space = H5Dget_space(dataset);
+    std::vector<T> data(static_cast<size_t>(H5Sget_simple_extent_npoints(space)));
+    if (!data.empty())
+        REQUIRE(H5Dread(dataset, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, data.data()) >= 0);
+    H5Sclose(space);
+    H5Dclose(dataset);
+    return data;
+}
+
+template <int dim>
+static void CheckHTG(const std::string &base, const D::DistributedDyadicTree<dim> &tree, unsigned uniformLevel, bool hide)
+{
+    const auto file = H5Fopen((base + ".vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    REQUIRE(file >= 0);
+    const auto descriptors = ReadHTGArray<uint8_t>(file, "/VTKHDF/Descriptors", H5T_NATIVE_UINT8);
+    const auto holes = ReadHTGArray<uint8_t>(file, "/VTKHDF/CellData/Hole", H5T_NATIVE_UINT8);
+    const auto owners = ReadHTGArray<int>(file, "/VTKHDF/CellData/OwnerRank", H5T_NATIVE_INT);
+    const auto values = ReadHTGArray<double>(file, "/VTKHDF/CellData/level_and_constant", H5T_NATIVE_DOUBLE);
+    const auto counts = ReadHTGArray<int64_t>(file, "/VTKHDF/NumberOfCellsPerTreeDepth", H5T_NATIVE_INT64);
+    CHECK(ReadHTGArray<double>(file, "/VTKHDF/XCoordinates", H5T_NATIVE_DOUBLE) == std::vector<double>{-3, -1});
+    CHECK(ReadHTGArray<double>(file, "/VTKHDF/YCoordinates", H5T_NATIVE_DOUBLE) == std::vector<double>{0, 2});
+    REQUIRE(counts.size() == (uniformLevel ? uniformLevel + 2 : 1));
+    REQUIRE(owners.size() == holes.size());
+    REQUIRE(values.size() == 2 * holes.size());
+    const auto descriptorBits = holes.size() - size_t(counts.back());
+    REQUIRE(descriptors.size() == (descriptorBits + 7) / 8);
+    std::vector<uint8_t> mask;
+    CHECK((H5Lexists(file, "/VTKHDF/Mask", H5P_DEFAULT) > 0) == hide);
+    if (hide)
+        mask = ReadHTGArray<uint8_t>(file, "/VTKHDF/Mask", H5T_NATIVE_UINT8);
+    const auto bit = [](const auto &packed, size_t row)
+    { return (packed.at(row / 8) >> (7 - row % 8)) & 1; };
+    std::vector<D::DyadicNodeKey<dim>> layer{tree.Topology().Root()};
+    size_t row = 0;
+    for (size_t depth = 0; depth < counts.size(); ++depth)
+    {
+        REQUIRE(layer.size() == size_t(counts[depth]));
+        std::vector<D::DyadicNodeKey<dim>> next;
+        for (const auto &node : layer)
+        {
+            const auto code = tree.Codec().Interval(node).begin;
+            const bool refined = depth < uniformLevel || (uniformLevel && depth == uniformLevel && code == 0);
+            REQUIRE(row < holes.size());
+            if (row < descriptorBits)
+                CHECK(bit(descriptors, row) == refined);
+            const auto hole = !refined && node.anchor[0] == 0;
+            CHECK(holes[row] == hole);
+            if (hide)
+                CHECK(bit(mask, row) == hole);
+            CHECK(owners[row] == (refined ? -1 : tree.Directory().Owner(code)));
+            if (refined)
+            {
+                CHECK(std::isnan(values[2 * row]));
+                for (unsigned child = 0; child < (1u << dim); ++child)
+                {
+                    // This fixture rotates the native axes 90 degrees about z.
+                    unsigned native = ((child >> 1) & 1) | (((child ^ 1) & 1) << 1) | (child & 4);
+                    next.push_back(tree.Topology().Child(node, native));
+                }
+            }
+            else
+            {
+                CHECK(values[2 * row] == depth);
+                CHECK(values[2 * row + 1] == 7);
+            }
+            ++row;
+        }
+        layer = std::move(next);
+    }
+    CHECK(row == holes.size());
+    H5Fclose(file);
+}
+
 template <int dim>
 static void CheckArchive(D::SfcOrdering ordering)
 {
@@ -396,6 +474,14 @@ static void CheckArchive(D::SfcOrdering ordering)
         DNDS::Geom::VTKHDFSettings settings;
         settings.chunkSize = 16;
         settings.deflateLevel = 1;
+        const auto htg = base + "-htg";
+        const bool hide = ordering == D::SfcOrdering::Hilbert;
+        mesh.WriteHyperTreeGridVTKHDF(htg, "", 1, {{"level_and_constant", values}}, holes, !hide, settings);
+        if (mpi.rank == 0)
+        {
+            CheckHTG(htg, tree, level, hide);
+            std::filesystem::remove(htg + ".vtkhdf");
+        }
         mesh.WriteVTKHDF(base + "-visible", "", 0, {{"level_and_constant", values}}, holes, true, settings);
         mesh.WriteVTKHDF(base + "-hidden", "", 1, {{"level_and_constant", values}}, holes, false, settings);
         if (mpi.rank == 0)

@@ -171,3 +171,44 @@ the next decision, avoiding root-rank construction of the full final tree.
 These are mesh geometry and setup facilities. They do not implement an
 embedded wall BC, active/hole selection, FG field interpolation or an ALE
 Cauchy update by themselves.
+
+## Tree storage and visualization
+
+The distributed runtime array stores owned **leaves** in increasing order of
+their first finest-lattice Morton or Hilbert code, using the curve selected for
+the tree. Rank intervals concatenate in communicator order. Internal nodes are
+implicit. The native HDF archive writes these same key rows and hole flags through
+Runtime Array I/O. Its metadata identifies the curve, and the arrays retain the
+writer's row counts. Reading the original partition restores those intervals;
+an even-split read of the collective archive takes contiguous ranges of the same
+sequence on the reader communicator.
+
+`WriteVTKHDF` exports explicit Quad4 or Hex8 cells. To retain the hierarchy
+in visualization, call `WriteHyperTreeGridVTKHDF` with the same filename stem,
+series, time, owned cell arrays, hole flags and visibility arguments. It writes
+one VTKHDF 2.4 HyperTreeGrid per snapshot, with a single axis-aligned root.
+Permutations and reversals of world axes are supported. A root at a general angle
+requires the explicit-cell writer. Each HTG snapshot embeds its hierarchy.
+
+VTK indexes nodes breadth first. Each refined parent contributes its four or
+eight children in x-fast geometric order. One packed descriptor bit gives
+the refinement decision for each node before the deepest level. Optional
+packed mask bits hide hole leaves. The root coordinates and level counts suffice
+to reconstruct the geometry. Every node has a cell-data tuple. Leaves carry
+`Hole`, the original `OwnerRank` and the supplied fields. Ancestors have
+`Hole=0`, `OwnerRank=-1` and NaN for user field components. With
+`includeHoles=true` all leaves remain visible and the `Hole` field is retained.
+VTK depth can be obtained from its tree cursor. A separate per-node level
+dataset is unnecessary.
+
+Export creates each implicit ancestor once on the rank owning the leaf at its
+native lower corner. Integer keys order the occupied nodes by depth and child
+path. A reduction computes level counts. Distributed order-statistic searches
+use one count per output cut per round to assign balanced, byte-aligned file
+ranges (at most 64 rounds for 64-bit keys). A sparse exchange moves records
+and fields to their output ranges. Each rank writes contiguous HDF5 hyperslabs.
+The writer visits occupied nodes and keeps the compute partition intact. With
+one VTK piece the reader sees one logical root, while the `OwnerRank` field
+preserves the compute partition for display.
+
+[VTKHDF HyperTreeGrid specification](https://docs.vtk.org/en/v9.6.1/vtk_file_formats/vtkhdf_file_format/vtkhdf_specifications.html#hypertreegrid)
