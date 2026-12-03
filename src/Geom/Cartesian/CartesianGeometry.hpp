@@ -115,6 +115,31 @@ namespace DNDS::Geom::Cartesian
     };
 
     template <int dim>
+    struct ReferencePatch
+    {
+        Point<dim> center{};
+        double half = 0;
+        unsigned normal = 0;
+
+        ReferencePatch(const FaceKey<dim> &key, unsigned height)
+            : half(std::ldexp(.5, -int(key.level))), normal(key.axis)
+        {
+            DNDS_check_throw_info(normal < dim && key.level <= height, "invalid Cartesian reference patch");
+            for (unsigned axis = 0; axis < dim; ++axis)
+                center[axis] = std::ldexp(double(key.anchor[axis]), -int(height)) + (axis == normal ? 0 : half);
+        }
+        Point<dim> Map(const Point<dim - 1> &reference) const
+        {
+            auto result = center;
+            int tangent = 0;
+            for (unsigned axis = 0; axis < dim; ++axis)
+                if (axis != normal)
+                    result[axis] += half * reference[tangent++];
+            return result;
+        }
+    };
+
+    template <int dim>
     struct FaceMetric
     {
         Point<dim> center{}, normal{};

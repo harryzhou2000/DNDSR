@@ -27,6 +27,7 @@ namespace DNDS::Geom::Cartesian
         PeriodicAxes<dim> _periodic;
         std::vector<index> _fromBase, _core, _dependent;
         std::vector<Key> _keys;
+        std::shared_ptr<const void> _activity;
         Runtime::Array<StencilNeighbor<dim>> _neighbors;
         DyadicTree::TreeQueryCounters _queries;
 
@@ -40,12 +41,12 @@ namespace DNDS::Geom::Cartesian
 
     public:
         CartesianClosure(CartesianCellSpace<dim> base, DyadicTree::BalanceMode mode, unsigned depth,
-                         PeriodicAxes<dim> periodic = {})
+                         PeriodicAxes<dim> periodic = {}, const CellActivity *activity = nullptr)
             : _base(std::move(base)), _cells(_base.Cells()), _periodic(periodic)
         {
             const auto &tree = _base.Mesh().Topology();
             const auto context = tree.Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 3>{unsigned(mode), depth, periodic.Mask()});
+            Setup::AgreeControl(context, std::array<uint64_t, 4>{unsigned(mode), depth, periodic.Mask(), bool(activity)});
             context->Preflight(depth > 0 && depth <= unsigned(INT_MAX) && unsigned(mode) >= 1 && unsigned(mode) <= 3,
                                "invalid Cartesian stencil depth or contact mode");
             const auto read = _base.Mesh().AcquireRead();
@@ -129,6 +130,31 @@ namespace DNDS::Geom::Cartesian
             if (MPI::AllreduceValue<MPI::Reduction::Max>(int(index(ghosts.size()) != _cells.NumGhost()), context->Communicator()))
                 _cells = _cells.WithGhosts(ghosts);
 
+            // Fetch activity for the complete geometric candidate set before
+            // finding shortest paths. Filtering the terminal rows alone would
+            // allow a two-hop path to cross an inactive intermediate cell.
+            std::vector<uint8_t> active;
+            if (activity)
+            {
+                Runtime::Array<uint8_t> flags;
+                context->LocalStage([&]
+                                    {
+                    activity->ValidateFor(_base.Cells());
+                    _activity = activity->publication;
+                    active = activity->active;
+                    flags = Runtime::BuildArrayRows<uint8_t>(active.size(), [](size_t) { return 1; },
+                             [&](size_t i, auto row) { row[0] = active[i]; }, 1); });
+                EntityField<uint8_t> field(_cells, flags);
+                const auto halo = field.BuildHaloRoute(_cells);
+                auto binding = halo.Bind(field, _cells);
+                binding.Begin().Wait();
+                context->LocalStage([&]
+                                    {
+                    const auto ghost = binding.GhostValues().Read();
+                    for (index row = 0; row < _cells.NumGhost(); ++row)
+                        active.push_back(ghost.View()(row, 0)); });
+            }
+
             context->LocalStage([&]
                                 {
                 _keys.resize(size_t(_cells.NumLocal()));
@@ -145,6 +171,7 @@ namespace DNDS::Geom::Cartesian
                 std::vector<std::vector<StencilNeighbor<dim>>> rows(size_t(mesh.ownedCells));
                 for (index row = 0; row < mesh.ownedCells; ++row)
                 {
+                    if (activity && !active[row]) continue;
                     std::set<Vertex> layer{{mesh.CellKey(row), Image{}}}, visited = layer;
                     bool remote = false;
                     for (unsigned hop = 1; hop <= depth && !layer.empty(); ++hop)
@@ -153,6 +180,7 @@ namespace DNDS::Geom::Cartesian
                         for (const auto &[key, image] : layer)
                             for (auto target : graph.at(key))
                             {
+                                if (activity && !active[globals.at(target.first)]) continue;
                                 for (int i = 0; i < dim; ++i) target.second[i] += image[i];
                                 if (visited.insert(target).second) next.insert(target);
                             }
@@ -178,6 +206,10 @@ namespace DNDS::Geom::Cartesian
         const auto &Core() const { return _core; }
         const auto &HaloDependent() const { return _dependent; }
         const auto &Queries() const { return _queries; }
+        void ValidateFor(const EntitySpace &base, const std::shared_ptr<const void> &activity = {}) const
+        {
+            DNDS_check_throw_info(_base.Cells().SameOrder(base) && _activity == activity, "stale Cartesian closure");
+        }
         auto ReadNeighbors() const { return _neighbors.Read(); }
     };
 }

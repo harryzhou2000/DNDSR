@@ -115,6 +115,26 @@ namespace DNDS::Geom::Cartesian
             }
             return result;
         }
+        /// The normalized dyadic center and half span are exactly representable.
+        /// Preserve the reference affine image through the exact world transform.
+        ElementsGeometry::GeometryPoint ExactFacePoint(const FaceKey<dim> &face, const tPoint &reference) const
+        {
+            const ReferencePatch<dim> patch(face, _topology.Height());
+            tPoint center = tPoint::Zero();
+            tGPoint transform = tGPoint::Zero();
+            int tangent = 0;
+            for (unsigned axis = 0; axis < 3; ++axis)
+            {
+                DNDS_check_throw_info(axis < dim - 1 ? std::abs(reference[axis]) <= 1 : reference[axis] == 0,
+                                      "point outside Cartesian integration face");
+                if (axis >= dim)
+                    continue;
+                center[axis] = patch.center[axis];
+                if (axis != patch.normal)
+                    transform(axis, tangent++) = patch.half;
+            }
+            return WorldPoint(ElementsGeometry::GeometryPoint::FromCoordinates(reference).AffineImage(transform, center));
+        }
         ElementsGeometry::GeometryPoint ExactSample(const DyadicTree::DyadicNodeKey<dim> &key, unsigned sample) const
         {
             _topology.Validate(key);

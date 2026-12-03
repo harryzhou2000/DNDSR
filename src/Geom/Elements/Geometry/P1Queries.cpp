@@ -1119,6 +1119,14 @@ namespace DNDS::Geom::ElementsGeometry
     {
         return _data->matrix[2][0] == 0 && _data->matrix[2][1] == 0 && _data->offset[2] == 0;
     }
+    tGPoint RigidPose::Rotation() const
+    {
+        tGPoint result;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                result(i, j) = _data->matrix[i][j].convert_to<real>();
+        return result;
+    }
     std::string RigidPose::CanonicalEncoding() const
     {
         std::string result;

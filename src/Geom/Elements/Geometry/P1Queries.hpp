@@ -226,6 +226,9 @@ namespace DNDS::Geom::ElementsGeometry
         /// Result applies this pose, then the supplied world-frame motion.
         RigidPose Then(const RigidPose &after) const;
         bool PreservesXY() const;
+        /// Numerical vector transform. Exact point predicates retain the
+        /// represented pose, including its translation, through Apply().
+        tGPoint Rotation() const;
         /// Canonical exact coefficients for agreement/restart, never a hash.
         std::string CanonicalEncoding() const;
         QueryBox PointBounds(const tPoint &referencePoint) const;

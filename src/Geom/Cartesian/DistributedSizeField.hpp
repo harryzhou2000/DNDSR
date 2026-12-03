@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RootQueryGeometry.hpp"
+#include "AdaptationRequests.hpp"
 #include "SizeField.hpp"
 #include "Geom/Access/EntityField.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
@@ -166,6 +167,8 @@ namespace DNDS::Geom::Cartesian
     {
         SizeUpdateCounters tree;
         DistributedSizeCounters field;
+        uint64_t requestedVetoes = 0;
+        Setup::ExchangeCounters requestExchange;
     };
 
     /// Full distributed field refresh with incremental leaf transitions.
@@ -178,14 +181,16 @@ namespace DNDS::Geom::Cartesian
         DyadicTree::DistributedDyadicTree<dim> tree, const CartesianRoot<dim> &root,
         const std::vector<SizeContribution> &owned, real backgroundCap, uint64_t version,
         const SizeUpdateSettings &settings, DistributedSizeUpdateCounters *counters = nullptr,
-        const std::function<bool(const DyadicTree::DyadicNodeKey<dim> &)> &coarseningAllowed = {})
+        const std::function<bool(const DyadicTree::DyadicNodeKey<dim> &)> &coarseningAllowed = {},
+        const AdaptationRequests *requests = nullptr)
     {
         const auto context = tree.Context();
-        Setup::AgreeControl(context, std::array<uint64_t, 9>{dim, version, tree.Generation(), settings.maximumLevel,
-                                                             settings.allowCoarsening, settings.balanceRoundLimit, settings.redistributeRefinement, SizeDetail::Bits(settings.minimumSide), uint64_t(settings.balanceMode)});
+        Setup::AgreeControl(context, std::array<uint64_t, 10>{dim, version, tree.Generation(), settings.maximumLevel, bool(requests),
+                                                              settings.allowCoarsening, settings.balanceRoundLimit, settings.redistributeRefinement, SizeDetail::Bits(settings.minimumSide), uint64_t(settings.balanceMode)});
         context->LocalStage([&]
                             {
             root.Validate();
+            if (requests) requests->ValidateSource(tree, root, version, settings.maximumLevel);
             DNDS_check_throw_info(unsigned(settings.balanceMode) >= 1 && unsigned(settings.balanceMode) <= 3, "invalid distributed size balance connectivity");
             DNDS_check_throw_info(settings.fullScan, "distributed size updates currently require full local field refresh");
             DNDS_check_throw_info(std::isfinite(settings.minimumSide) && settings.minimumSide > 0 && settings.maximumLevel <= tree.Topology().Height(), "invalid distributed size contract");
@@ -196,12 +201,22 @@ namespace DNDS::Geom::Cartesian
             for (index row = 0; row < tree.OwnedCount(); ++row)
                 DNDS_check_throw_info(tree.OwnedNode(row).level <= settings.maximumLevel, "input BG tree exceeds admitted depth"); });
         DistributedSizeUpdateCounters measured;
+        if (requests)
+            for (const auto &request : requests->Rows())
+                measured.requestedVetoes += request.coarsening == CoarseningVote::Veto;
+        auto evaluate = [&]
+        {
+            auto caps = EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field);
+            if (requests)
+                measured.requestExchange += requests->Apply(tree, caps);
+            return caps;
+        };
         measured.tree.peakLocalLeaves = tree.OwnedCount();
         std::optional<std::vector<real>> finalCoarseningCaps;
         if (settings.allowCoarsening)
             for (unsigned round = 0; round <= tree.Topology().Height(); ++round)
             {
-                auto caps = EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field);
+                auto caps = evaluate();
                 std::vector<uint8_t> eligible;
                 std::vector<DyadicTree::DyadicNodeKey<dim>> parents;
                 std::map<DyadicTree::DyadicNodeKey<dim>, size_t> parentIndices;
@@ -242,7 +257,7 @@ namespace DNDS::Geom::Cartesian
             }
         for (unsigned round = 0; round <= tree.Topology().Height(); ++round)
         {
-            const auto caps = finalCoarseningCaps ? std::move(*finalCoarseningCaps) : EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field);
+            const auto caps = finalCoarseningCaps ? std::move(*finalCoarseningCaps) : evaluate();
             finalCoarseningCaps.reset();
             std::vector<uint8_t> refine;
             context->LocalStage([&]

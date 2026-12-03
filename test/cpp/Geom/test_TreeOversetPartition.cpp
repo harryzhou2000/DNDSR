@@ -4,6 +4,8 @@
 #include "Geom/TreeOverset/NativeMigration.hpp"
 #include "Geom/TreeOverset/TreeOversetManager.hpp"
 #include "Geom/TreeOverset/ActiveAssembly.hpp"
+#include "Geom/TreeOverset/ActiveMeshRead.hpp"
+#include "Geom/TreeOverset/OversetTransition.hpp"
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
@@ -373,6 +375,25 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     {
         const auto active = O::ActiveAssembly<2>::Build(epoch, {{G::BC_ID_DEFAULT_FAR}});
         CHECK_NOTHROW(active.Validate());
+        const O::ActiveMeshRead<2> start(active, 0, 0, 1), end(active, 0, 1, 2), bg(active, 1, .5, 3);
+        CHECK_THROWS(start.ValidateFor(active, 0, 1, 1));
+        const auto a = start.HostView(), b = end.HostView(), background = bg.HostView();
+        for (DNDS::index i = 0; i < a.active.owned.RowCount(); ++i)
+        {
+            const auto row = a.active.owned(i, 0);
+            const G::tPoint xi{.25, .25, 0};
+            const auto before = a.CellMap(row, xi), after = b.CellMap(row, xi);
+            CHECK(after.point[0] - before.point[0] == doctest::Approx(1. / 512));
+            CHECK(before.measure == after.measure);
+        }
+        for (DNDS::index i = 0; i < background.material.NumOwned(); ++i)
+            if (background.active.IsActive(i))
+                for (auto incidence : background.active.CellFaces(i))
+                {
+                    const auto point = background.FaceMap(i, incidence.slot, G::tPoint::Zero());
+                    const auto center = background.CellMap(i, G::tPoint::Zero());
+                    CHECK(point.normal.dot(point.point - center.point) > 0);
+                }
         REQUIRE(active.Foreground()[0]);
         const auto &fg = *active.Foreground()[0];
         const auto count = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(fg.NumActiveOwned()), world.comm);
@@ -473,8 +494,22 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     size.settings.minimumSide = 1. / 128;
     size.settings.balanceRoundLimit = 7;
     size.settings.redistributeRefinement = true;
+    const auto requests = std::vector<G::Cartesian::LeafRequest>(next.BackgroundCells().Cells().NumOwned(), {5});
+    size.requests.emplace(epoch.BackgroundCells(), size.version, requests, epoch.Publication());
+    CHECK_THROWS(manager.PrepareNext({motion}, 3, size));
+    size.requests.emplace(next.BackgroundCells(), size.version, requests, next.Publication());
+    size.backgroundCap = 1;
     auto adapted = manager.PrepareNext({motion}, 3, size);
+    const auto previous = O::ActiveAssembly<2>::Build(next, {{G::BC_ID_DEFAULT_FAR}});
+    const auto candidate = O::ActiveAssembly<2>::Build(adapted.Candidate(), {{G::BC_ID_DEFAULT_FAR}});
+    const O::OversetTransition<2> transition(adapted, previous, candidate);
+    transition.ValidateFor(adapted);
+    CHECK(transition.Foreground()[0].gained.empty());
+    CHECK(transition.Foreground()[0].lost.empty());
+    CHECK(transition.CenterSupport().Queries().size() == transition.Background().Forward().GainedSlots().size());
+    CHECK_FALSE(transition.Background().Forward().Route().HasCollisions());
     const auto final = adapted.Commit(false);
+    CHECK_THROWS(transition.ValidateFor(adapted));
     CHECK(final.Background().BoundaryZones() == epoch.Background().BoundaryZones());
     CHECK(final.Background().BoundaryZones()[3] == 14);
     CHECK(final.Counters().size.tree.refinementRounds > 0);
@@ -484,6 +519,85 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     CHECK_FALSE(final.BackgroundCells().Cells().SameOrder(next.BackgroundCells().Cells()));
     CHECK_NOTHROW(next.BackgroundCells().ValidateFor(next.Background()));
     CheckFields({final.Foreground()[0].mesh, final.Foreground()[0].fields});
+
+    // Coarsening creates previously inactive overlaps on the destination.
+    // Resolve their exact centers through the source, before committing.
+    size.requests.reset();
+    size.backgroundCap = .5;
+    ++size.version;
+    auto policy = settings.partition;
+    policy.loadEnabled = policy.localityEnabled = false;
+    auto coarse = manager.PrepareNext({motion}, 4, size, policy);
+    const auto target = O::ActiveAssembly<2>::Build(coarse.Candidate(), {{G::BC_ID_DEFAULT_FAR}});
+    const O::OversetTransition<2> merge(coarse, candidate, target);
+    const auto &support = merge.CenterSupport();
+    const auto gainCount = uint64_t(merge.Background().Forward().GainedSlots().size());
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(gainCount, world.comm) > 0);
+    CHECK(support.Counters().fluidQueries == gainCount);
+    for (const auto &location : support.Locations())
+        CHECK(location.donorDomain == 0);
+    coarse.Discard();
+    CHECK(manager.Current()->Publication() == final.Publication());
+}
+
+TEST_CASE("Separating foregrounds recover material rows through the old background")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 5, D::SfcOrdering::Morton);
+    G::Cartesian::CartesianRoot<2> root;
+    root.origin.fill(-.5);
+    root.side = 2;
+    auto left = Fixture(world), right = Fixture(world);
+    O::TreeOversetManager<2> manager(context);
+    O::OversetSettings settings;
+    settings.margins = {{.125, .125}, 1. / 128, 1. / 128, 4096};
+    settings.partition.loadEnabled = settings.partition.localityEnabled = false;
+    std::vector<O::BodyMotion> motion(2);
+    std::vector<G::ElementsGeometry::RigidPose> poses;
+    for (int i = 0; i < 2; ++i)
+    {
+        const double sign = i ? 1. : -1.;
+        auto &body = motion[i];
+        body.referenceRadius = .8;
+        body.path.dimension = 2;
+        body.path.translation = {sign * .25, 0, 0};
+        poses.push_back(G::ElementsGeometry::RigidPose::At(body.path, 1));
+        body.path.center = {.5 + sign * .25, .5, 0};
+        body.path.translation = {sign * .109375, 0, 0};
+        body.path.q1[2] = sign / 256;
+    }
+    auto first = manager.PrepareInitial(tree, root, {{left.mesh, left.fields}, {right.mesh, right.fields}}, {},
+                                        settings, motion, 0, 1, poses);
+    const std::vector<std::vector<int32_t>> zones(2, {G::BC_ID_DEFAULT_FAR});
+    const auto source = O::ActiveAssembly<2>::Build(first.Commit(false), zones);
+    auto pending = manager.PrepareNext(motion, 2);
+    const auto destination = O::ActiveAssembly<2>::Build(pending.Candidate(), zones);
+    const O::OversetTransition<2> transition(pending, source, destination);
+    uint64_t gains = 0;
+    for (size_t body = 0; body < 2; ++body)
+    {
+        const auto &change = transition.Foreground()[body];
+        const auto before = source.Foreground()[body]->AcquireRead();
+        const auto after = destination.Foreground()[body]->AcquireRead();
+        const auto &snapshot = *destination.AssemblyEpoch().Snapshots()[body];
+        for (size_t row = 0; row < snapshot.cells.size(); ++row)
+        {
+            const bool oldActive = before.HostView().IsActive(row);
+            const bool newActive = after.HostView().IsActive(row);
+            CHECK(std::binary_search(change.gained.begin(), change.gained.end(), DNDS::index(row)) == (newActive && !oldActive));
+            CHECK(std::binary_search(change.lost.begin(), change.lost.end(), DNDS::index(row)) == (oldActive && !newActive));
+        }
+        gains += change.gained.size();
+        const O::ActiveMeshRead<2> end(source, body, 1, 1), start(destination, body, 0, 2);
+        CHECK(end.HostView().rotation.isApprox(start.HostView().rotation));
+        CHECK_FALSE(end.HostView().rotation.isIdentity());
+    }
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(gains, world.comm) > 0);
+    const auto &locations = transition.CenterSupport().Locations();
+    REQUIRE(locations.size() >= gains);
+    for (size_t row = 0; row < gains; ++row)
+        CHECK(locations[row].donorDomain == 2);
+    pending.Commit(false);
 }
 
 TEST_CASE("Native mapped Hex8 epochs supply exact facial FG BG donors at multiple times")

@@ -143,6 +143,17 @@ namespace DNDS::Geom::TreeOverset
         }
         const Epoch &AssemblyEpoch() const { return _state->epoch; }
         const ActiveCellFaces &Background() const { return _state->background; }
+        Cartesian::CellActivity BackgroundActivity() const
+        {
+            Validate();
+            Cartesian::CellActivity result{Background().Cells(), _state->epoch.Masks().Publication(), {}};
+            const auto read = Background().AcquireRead();
+            const auto view = read.HostView();
+            result.active.reserve(size_t(result.cells.NumOwned()));
+            for (index row = 0; row < result.cells.NumOwned(); ++row)
+                result.active.push_back(view.IsActive(row));
+            return result;
+        }
         const auto &Foreground() const { return _state->foreground; }
         /// Incidence-ordered native donor rows, resolved once per epoch from
         /// authoritative body/persistent IDs. Solid entries are explicitly absent.

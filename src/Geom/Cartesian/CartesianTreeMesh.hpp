@@ -124,17 +124,7 @@ namespace DNDS::Geom::Cartesian
         }
         Point<dim> FacePoint(index face, const Point<dim - 1> &reference) const
         {
-            const auto key = IntegrationFaceKey(face);
-            const double half = std::ldexp(.5, -int(key.level));
-            Point<dim> point;
-            int tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-            {
-                point[axis] = std::ldexp(double(key.anchor[axis]), -int(height));
-                if (axis != key.axis)
-                    point[axis] += half * (1 + reference[tangent++]);
-            }
-            return root.World(point);
+            return root.World(ReferencePatch<dim>(IntegrationFaceKey(face), height).Map(reference));
         }
         Point<dim> FaceReferenceInCell(index cell, index face, const Point<dim - 1> &reference) const
         {

@@ -144,6 +144,34 @@ namespace DNDS::Geom
             return std::visit([&](const auto &view)
                               { return Map(view, face, true, reference); }, _native);
         }
+        /// Differential in the incident cell image, with its outward normal.
+        MeshPointMap IncidenceMap(index cell, rowsize slot, const tPoint &reference) const
+        {
+            const auto face = FaceAt(cell, slot);
+            auto result = FaceMap(face, reference);
+            if (IsBack(cell, slot))
+                return result;
+            result.normal = -result.normal;
+            const auto *u = std::get_if<UnstructuredMeshView>(&_native);
+            const int zone = Zone(face);
+            if (u && u->IsPeriodic() && FaceIDIsPeriodic(zone))
+            {
+                const auto &periodic = u->Periodic();
+                if (FaceIDIsPeriodicMain(zone))
+                {
+                    result.point = periodic.TransCoord(result.point, zone);
+                    result.derivative = periodic.TransVector(result.derivative, zone);
+                    result.normal = periodic.TransVector(result.normal, zone);
+                }
+                else
+                {
+                    result.point = periodic.TransCoordBack(result.point, zone);
+                    result.derivative = periodic.TransVectorBack(result.derivative, zone);
+                    result.normal = periodic.TransVectorBack(result.normal, zone);
+                }
+            }
+            return result;
+        }
     };
 
     class MeshFacade

@@ -100,25 +100,8 @@ namespace DNDS::Geom::TreeOverset
                                 // the physical affine transform is applied only
                                 // after the sample has been formed exactly.
                                 const auto face=bg.IntegrationFaceKey(receiver.incidence.face);
-                                const auto scale=std::ldexp(1.,-int(bg.height));
-                                const auto width=std::ldexp(1.,-int(face.level));
-                                tPoint lower=tPoint::Zero();
-                                tGPoint transform=tGPoint::Zero();
-                                unsigned tangent=0;
-                                for (int axis=0;axis<dim;++axis)
-                                {
-                                    lower[axis]=face.anchor[axis]*scale;
-                                    if (axis!=face.axis)
-                                    {
-                                        lower[axis]+=width*.5;
-                                        transform(axis,tangent++)=width*.5;
-                                    }
-                                }
                                 tPoint reference=point.center ? tPoint::Zero().eval() : point.reference;
-                                for (int axis=0;axis<3;++axis)
-                                    DNDS_check_throw_info(axis<dim-1 ? std::abs(reference[axis])<=1 : reference[axis]==0,
-                                                          "point outside Cartesian integration face");
-                                return root.WorldPoint(ElementsGeometry::GeometryPoint::FromCoordinates(reference).AffineImage(transform,lower));
+                                return root.ExactFacePoint(face,reference);
                             }();
                             result->samples.push_back({uint32_t(domain),receiver,index(sample),position,point.weight});
                         }

@@ -5,6 +5,23 @@
 
 namespace DNDS::Geom::Cartesian
 {
+    /// Owned flags in the retained mesh order. Activity may change even
+    /// when topology, ordering and geometry are reused.
+    struct CellActivity
+    {
+        EntitySpace cells;
+        std::shared_ptr<const void> publication;
+        std::vector<uint8_t> active;
+
+        void ValidateFor(const EntitySpace &space) const
+        {
+            DNDS_check_throw_info(publication && cells.SameOrder(space) && active.size() == size_t(space.NumOwned()),
+                                  "activity belongs to a different cell space");
+            for (auto flag : active)
+                DNDS_check_throw_info(flag <= 1, "invalid Cartesian activity flag");
+        }
+    };
+
     /// Native cell/field association for one immutable Cartesian publication.
     /// Owned rows are curve ordered; ghost rows use ascending owner/local order,
     /// exactly matching the mesh view and ordinary EntitySpace halo routes.

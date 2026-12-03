@@ -146,14 +146,8 @@ namespace DNDS::Geom::Cartesian
             const auto &mesh = _closure.Base().Mesh();
             const int height = int(mesh.Topology().Topology().Height());
             const auto side = opposite ? patch.opposite.boxSide : patch.parent.boxSide;
-            Point<dim> normalized{};
-            int j = 0;
-            for (int i = 0; i < dim; ++i)
-                if (i == patch.key.axis)
-                    normalized[i] = side % 2;
-                else
-                    normalized[i] = std::ldexp(double(patch.key.anchor[i]), -height) +
-                                    std::ldexp(1 + eta[j++], -1 - int(patch.key.level));
+            auto normalized = ReferencePatch<dim>(patch.key, height).Map(eta);
+            normalized[patch.key.axis] = side % 2;
             return mesh.Root().World(normalized);
         }
     };

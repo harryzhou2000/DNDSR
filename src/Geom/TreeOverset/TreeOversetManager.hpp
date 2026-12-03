@@ -36,6 +36,8 @@ namespace DNDS::Geom::TreeOverset
         real backgroundCap = 1;
         uint64_t version = 0;
         Cartesian::SizeUpdateSettings settings;
+        /// Bind to the current epoch's Publication() and BackgroundCells().
+        std::optional<Cartesian::AdaptationRequests> requests;
     };
 
     struct OversetUpdateCounters
@@ -310,6 +312,11 @@ namespace DNDS::Geom::TreeOverset
                 DNDS_check_throw_info(foreground.size() == settings.margins.displacement.size() && settings.ghostLayers > 0,
                                       "overset domain/margin/ghost contract mismatch");
                 if (source) source->Validate();
+                if (size && size->requests)
+                {
+                    DNDS_check_throw_info(source, "owned BG requests require a committed source epoch");
+                    size->requests->ValidateFor(source->backgroundCells, source);
+                }
                 settings.margins.Validate();
                 prepared._sourceGuards = Guards(foreground);
                 for (const auto &cell : solid) DNDS_check_throw_info(cell.role == MaterialRole::Solid, "solid input contains FG records");
@@ -357,7 +364,8 @@ namespace DNDS::Geom::TreeOverset
             OversetUpdateCounters counters;
             if (size)
                 tree = Cartesian::PrepareDistributedSizeUpdate(tree, root, size->owned, size->backgroundCap,
-                                                               size->version, size->settings, &counters.size);
+                                                               size->version, size->settings, &counters.size, {},
+                                                               size->requests ? &*size->requests : nullptr);
             check("sized");
             auto assemble = [&]
             {

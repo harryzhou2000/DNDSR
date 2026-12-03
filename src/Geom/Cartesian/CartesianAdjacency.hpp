@@ -56,6 +56,14 @@ namespace DNDS::Geom::Cartesian
         const auto &Core() const { return _core; }
         const auto &HaloDependent() const { return _dependent; }
         const auto &Boundaries() const { return _boundaries; }
+        size_t NeighborCacheBytes() const
+        {
+            size_t bytes = 0;
+            if (_neighbors)
+                _neighbors->SharedStorage()->VisitAllocations([&](uint64_t, size_t size, Runtime::Device)
+                                                              { bytes += size; });
+            return bytes;
+        }
         std::pair<index, index> WorkRange(bool dependent, int worker, int workers) const
         {
             DNDS_check_throw_info(worker >= 0 && worker < workers, "invalid Cartesian work range");

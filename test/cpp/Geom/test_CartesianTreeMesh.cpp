@@ -3,6 +3,7 @@
 #include "Geom/Cartesian/CartesianTreeMesh.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/CartesianAdjacency.hpp"
+#include "Geom/Cartesian/RootQueryGeometry.hpp"
 #include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
 #include "Geom/TreeOverset/ActiveCellFaces.hpp"
@@ -149,6 +150,7 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
     const auto incidence = view.Incidence();
     const auto access = DNDS::Geom::MeshFacade(cellSpace).AcquireRead();
     const auto common = access.HostView();
+    const C::RootQueryGeometry<dim> exact(root, view.height);
     CHECK(access.Cells().SameOrder(cellSpace.Cells()));
     CHECK(common.Dimension() == dim);
     CHECK_THROWS(common.CellFaces(view.ownedCells));
@@ -181,6 +183,8 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
         DNDS::Geom::tPoint parameter = DNDS::Geom::tPoint::Zero();
         std::copy(eta.begin(), eta.end(), parameter.data());
         const auto sample = common.FaceMap(face, parameter);
+        const auto represented = exact.ExactFacePoint(view.IntegrationFaceKey(face), parameter).Approximate();
+        CHECK((represented.value - sample.point).norm() < 1e-13);
         CHECK(sample.measure == doctest::Approx(view.FaceJacobian(face)));
         for (const auto parent : parents)
         {
@@ -228,6 +232,17 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
         const auto center = view.CellCenter(cell);
         const auto map = common.CellMap(cell, DNDS::Geom::tPoint::Zero());
         CHECK(map.measure == doctest::Approx(view.CellJacobian(cell)));
+        double secondMoment = 0;
+        for (int corner = 0; corner < (1 << dim); ++corner)
+        {
+            C::Point<dim> xi;
+            for (int i = 0; i < dim; ++i)
+                xi[i] = (corner & (1 << i) ? 1. : -1.) / std::sqrt(3.);
+            const auto x = view.CellPoint(cell, xi);
+            secondMoment += x[0] * x[0] * map.measure;
+        }
+        const auto h = view.CellSide(cell);
+        CHECK(secondMoment == doctest::Approx((center[0] * center[0] + h * h / 12.) * view.CellVolume(cell)));
         bool remote = false;
         for (DNDS::rowsize slot = 0; slot < DNDS::rowsize(common.CellFaces(cell).size()); ++slot)
         {
@@ -326,7 +341,14 @@ TEST_CASE("Cartesian publication rejects incompatible root transforms collective
 TEST_CASE("Cartesian displacement and integration stay local at large world offsets")
 {
     const auto context = R::CommunicationContext::Duplicate(mpi.comm);
-    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 21, 1, D::SfcOrdering::Morton);
+    auto tree = D::DistributedDyadicTree<3>::Uniform(context, 21, 1, D::SfcOrdering::Morton);
+    for (int level = 1; level < 21; ++level)
+    {
+        std::vector<uint8_t> refine(size_t(tree.OwnedCount()));
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            refine[row] = tree.Codec().Interval(tree.OwnedNode(row)).begin == 0;
+        tree = tree.RefineOwned(refine);
+    }
     C::CartesianRoot<3> root;
     root.origin.fill(1e18);
     const auto mesh = C::CartesianTreeMesh<3>::Build(tree, root);
@@ -339,8 +361,48 @@ TEST_CASE("Cartesian displacement and integration stay local at large world offs
             if (other == DNDS::UnInitIndex)
                 continue;
             const auto delta = view.CenterDisplacement(cell, other);
-            CHECK(std::inner_product(delta.begin(), delta.end(), delta.begin(), 0.) == .25);
+            const auto normal = view.OutwardNormal(cell, face);
+            const auto distance = view.NormalDistance(cell, face);
+            CHECK(std::inner_product(delta.begin(), delta.end(), normal.begin(), 0.) == distance);
+            CHECK(distance > 0);
+            CHECK(view.CellJacobian(cell) > 0);
+            CHECK(view.FaceJacobian(face) > 0);
         }
+}
+
+TEST_CASE("Repeated Cartesian face traversal agrees with the optional neighbor cache")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 21, 4, D::SfcOrdering::Hilbert);
+    const auto space = C::CartesianCellSpace<3>::Build(C::CartesianTreeMesh<3>::Build(tree, {}));
+    const auto count = tree.OwnedCount();
+    constexpr unsigned repeats = 32;
+    auto measure = [&](bool cache)
+    {
+        const double begin = MPI_Wtime();
+        const C::CartesianAdjacency<3> adjacency(space, cache);
+        const double setup = MPI_Wtime() - begin;
+        const auto read = adjacency.AcquireRead();
+        const auto view = read.Incidence();
+        const auto bytes = adjacency.NeighborCacheBytes();
+        CHECK((bytes > 0) == cache);
+        uint64_t sum = 0;
+        const double start = MPI_Wtime();
+        for (unsigned repeat = 0; repeat < repeats; ++repeat)
+            for (DNDS::index cell = 0; cell < count; ++cell)
+            {
+                const auto faces = view.CellFaces(cell);
+                for (DNDS::rowsize slot = 0; slot < DNDS::rowsize(faces.size()); ++slot)
+                    sum += uint64_t(view.CellFaceOther(cell, faces[slot], slot)) ^ uint64_t(slot + repeat);
+            }
+        const double elapsed = MPI_Wtime() - start;
+        if (mpi.size == 1)
+            MESSAGE("Cartesian cached=" << cache << " extra B/cell=" << double(bytes) / count
+                                        << " setup us=" << setup * 1e6 << " ns/patch=" << elapsed * 1e9 / (count * 6 * repeats));
+        return sum;
+    };
+    const auto direct = measure(false);
+    CHECK(measure(true) == direct);
 }
 
 template <int dim>
