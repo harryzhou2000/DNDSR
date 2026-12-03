@@ -2,8 +2,8 @@
 
 ## FG hole policies and shared BG scores
 
-A/B name foreground hole selection. The BG solid-union-selected-FG coverage
-rule is common to all foreground policies.
+The default FG policy B is `SharedQ1Boundary`. Select `Staircase` for A.
+Both policies feed the same solid-union-selected-FG BG coverage test.
 
 `SharedQ1Boundary` combines one common whole-leaf permission for tagged or
 reserved BG leaves with strict shared-score bounds on finite leaves. A leaf
@@ -31,16 +31,8 @@ preferences exclude simultaneous acceptance there. Foreign-solid reservation
 and the BG cover certificate remain independent obligations. The selector
 does not assume that a whole boundary-crossing leaf is geometrically solid.
 
-The original `SharedQ1Nodes` remains available for comparisons. It requires
-every competing guard patch to be finite and can remove excessive collar
-area around solid/exterior tags. Select `Staircase` explicitly for FG policy A.
-
-`AssemblyMargins::foregroundPolicy` defaults to repaired policy B, `SharedQ1Boundary`. The CPU-only
-`SharedQ1Nodes` alternative compares every relevant body component, including
-the cell's own body, through one frozen BG distance stack. `SupportRadius`
-includes both the cover padding and the node-policy guard padding. Callers
-constructing a `SpatialOverlay` directly must use that radius; the manager
-does so for initial and subsequent assemblies.
+The manager uses `SupportRadius` to include the cover and guard padding.
+Callers constructing a `SpatialOverlay` directly must also use that radius.
 
 `SharedDistanceField` constructs four bilinear pieces in 2D or eight trilinear
 pieces in 3D. The 9/27 knots preserve actual leaf corners and constrain other
@@ -59,14 +51,12 @@ because coordinates or predicates use exact arithmetic.
 
 `SelectSharedNodes` searches complete padded cell AABBs through the BG tree,
 fetches only requested sparse field components, excludes foreign swept-solid
-reservations, and accepts a sole possible body without a distance test. For
-competition, every guard leaf must have finite own/other patches. Every FG
-node must have a strictly positive lower gap after subtracting a certified
-variation margin. The native bound uses normalized root coordinates, the
-infinity norm, the cell AABB side plus guard padding, and componentwise Q1
-edge-slope bounds. It is conservative and does not promise an optimal collar.
-Guard padding is the predefined displacement plus half the requested FG
-clearance, with outward arithmetic. Budget values do not change with pose.
+reservations, and accepts a sole possible body without a distance test. The original
+`SharedQ1Nodes` comparison policy additionally requires each competing patch
+to be finite. It tests every node against a variation margin derived from
+the normalized cell bounds, guard padding and Q1 edge slopes. Repaired B
+uses the restricted subpiece bounds above and avoids constructing these
+per-cell nodal margins.
 
 The selected FG masks feed the existing solid-union-FG BG cover certificates
 and motion interval. A distance test alone never creates a BG hole. Unknown
@@ -131,8 +121,6 @@ Deterministic donor identity resolves shared-cell ties; the producer
 must ensure consistency of the represented field.
 An unresolved mapped inverse supplies no distance value. It cannot be relabeled
 as an exterior certificate; that body cannot cast a finite vote at that corner.
-All-abstain vote ties use body identity. Wall reservation and cover certificates remain independent
-of that heuristic.
 
 Samples are exact dyadic locations mapped by the represented exact root
 transform before FG interpolation. Nonunit roots use `ExactSample`; their
@@ -149,11 +137,16 @@ flowchart TD
     T[Owned BG leaves and SFC directory] --> S
     S --> D[Tagged field samples and solid reservations]
     D --> P[Base permission from reservation or distance priority]
-    P --> G[Fetch base labels and erase conflicts simultaneously]
-    G --> V[Return every swept-cell vote to its FG owner]
+    P --> G[Fetch and erode labels for A and diagnostics]
+    G --> V[A - reduce swept-cell votes at FG owners]
+    D --> Q[Construct shared finite Q1 patches]
+    P --> B[B - check categorical permissions and finite guard bounds]
+    Q --> B
     V --> A[Fetch selected activity through the retained route]
+    B --> A
     A --> H[Certify padded BG box in selected FG union solid]
-    H --> E[Immutable masks, stack, witnesses and counters]
+    H --> L[Apply optional minimum active lifetime]
+    L --> E[Immutable masks, stack, witnesses and counters]
 ```
 
 `SpatialOverlay::Build` locates complete padded cell boxes through the BG tree.
@@ -191,28 +184,28 @@ bound for `s+mu_i`.
    A capped mapped exclusion therefore reserves conservatively. Otherwise select
    available swept FG support by corner plurality. Each corner votes for the
    smallest finite nominal distance at that point; equal scores use body ID.
-   Equal vote counts prefer the lower mean at the same complete corner set;
-   a body with missing finite corner data has no finite mean tie score. Equal
-   means and all-abstain cases use body ID. A sole
-   candidate therefore keeps its permission at the outer collar. Center
-   samples and error-interval endpoints are not priority inputs. Infinities
-   are not interpolated; mixed corner votes do not impose unanimity.
+   Vote ties prefer the lower complete corner mean and then body ID.
+   With all corners abstaining, B uses the supplied nodal nomination before
+   body ID. A uses body ID directly. A sole candidate keeps its permission.
 2. Query candidates for each BG cell's `tau` neighborhood, then test physical
    distance of the represented affine cells before fetching their base labels.
    Outward lattice/world-AABB extras do not define the gap. The distance kernel
    uses an outward numerical filter for the unit frame and exact fixed-dimension
    quadratic minimization otherwise; exact threshold contacts are retained.
    Counters separate candidate pairs, distance rejections and requested labels.
-   Erase any label
-   encountering a different nonnegative base label. Every decision reads the
+   Erase labels meeting a different nonnegative base label. Every decision reads the
    same base publication; erosion results never feed another erosion decision.
-3. An FG cell remains active only if **every** BG leaf touching its complete
-   `mu_i`-expanded enclosure permits body `i`. The reverse route reduces all
-   votes with minimum. Centroid ownership is never a safety test.
+3. **A** reduces votes by minimum. Every BG leaf touching the complete
+   `mu_i`-expanded FG enclosure must permit body `i`. **B** uses the base
+   permission for categorical leaves and the shared finite gap bounds
+   elsewhere. Its guard includes half the clearance. Step 2 supplies
+   diagnostics for B.
 4. A BG cell becomes a hole only if an exact union certificate covers its
    containing world box, padded by `s+mu_i`, inside one body's actual selected
    FG union represented solid. Duplicates cannot fake coverage. A resource
-   cap returns uncertainty and keeps BG active.
+   cap returns uncertainty and keeps BG active. The optional
+   [minimum active lifetime](#minimum-active-lifetime-for-background-leaves)
+   can defer a certified overlap hole.
 
 For planar patches, a local index first cancels opposite selected edges and
 checks the residual contour and probe multiplicity. Its certificate and

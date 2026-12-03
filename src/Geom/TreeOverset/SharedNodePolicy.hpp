@@ -48,7 +48,7 @@ namespace DNDS::Geom::TreeOverset
         std::vector<DyadicTree::LatticeBox<dim>> boxes;
         std::vector<real> guardRadii;
         bool reuseHits = true;
-        std::vector<ElementsGeometry::QueryBox> cells, guards;
+        std::vector<ElementsGeometry::QueryBox> guards;
         context->LocalStage([&]
                             {
             field.ValidateFor(tree,overlay.Root(),overlay.Revision());
@@ -64,7 +64,7 @@ namespace DNDS::Geom::TreeOverset
                 const auto &bounds=overlay.OwnedBounds()[row];
                 const auto guard=world.Expand(bounds,guardRadii[cell.body]);
                 if (!reuseHits) boxes.push_back(*world.LatticeEnclosure(guard,true));
-                cells.push_back(world.NormalizedBounds(bounds));guards.push_back(world.NormalizedBounds(guard));
+                guards.push_back(world.NormalizedBounds(guard));
             } });
         Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseHits});
         std::optional<DyadicTree::LeafQueryResult<dim>> found;
@@ -136,10 +136,12 @@ namespace DNDS::Geom::TreeOverset
             for(size_t row=0;row<materialRows.size();++row)
             {
                 const auto &cell=overlay.Owned()[materialRows[row]];
-                std::set<uint32_t> competitors;bool wall=false;
+                std::set<uint32_t> competitors;
+                bool wall = false, hasCompetitor = false;
                 for(auto hit:hits[row]) for(const auto &[body,data]:halo[hit]) if(body!=cell.body)
                 {
-                    if(data.available) competitors.insert(body);
+                    hasCompetitor |= data.available;
+                    if (!boundaryBase && data.available) competitors.insert(body);
                     wall=wall||data.reserved;
                 }
                 if(wall){++counters.foreignWall;continue;}
@@ -189,7 +191,7 @@ namespace DNDS::Geom::TreeOverset
                     else
                     {
                         write.View()(materialRows[row],0)=1;
-                        if(competitors.empty()) ++counters.soleCandidate;
+                        if(!hasCompetitor) ++counters.soleCandidate;
                         else ++counters.acceptedMargin;
                     }
                     continue;
@@ -201,12 +203,13 @@ namespace DNDS::Geom::TreeOverset
                 // of any node; adding the largest one-sided guard padding
                 // bounds its full moving/clearance guard. This simple bound
                 // is intentionally looser than a simplex Voronoi fill radius.
+                const auto bounds = world.NormalizedBounds(overlay.OwnedBounds()[materialRows[row]]);
                 real radius=0;
                 for(int axis=0;axis<dim;++axis)
                 {
-                    const real width=Q1Arithmetic::Up(cells[row].upper[axis]-cells[row].lower[axis]);
-                    const real padding=std::max(Q1Arithmetic::Up(cells[row].lower[axis]-guards[row].lower[axis]),
-                        Q1Arithmetic::Up(guards[row].upper[axis]-cells[row].upper[axis]));
+                    const real width=Q1Arithmetic::Up(bounds.upper[axis]-bounds.lower[axis]);
+                    const real padding=std::max(Q1Arithmetic::Up(bounds.lower[axis]-guards[row].lower[axis]),
+                        Q1Arithmetic::Up(guards[row].upper[axis]-bounds.upper[axis]));
                     radius=std::max(radius,Q1Arithmetic::Up(width+padding));
                 }
                 std::vector<ElementsGeometry::QueryBox> nodes;

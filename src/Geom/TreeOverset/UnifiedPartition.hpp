@@ -23,15 +23,13 @@ namespace DNDS::Geom::TreeOverset
         struct State
         {
             Assembly<dim> assembly;
-            PartitionWeights weights;
             PlacementMetrics current, candidate;
             MigrationEstimate migration;
             std::vector<uint64_t> anchors, cuts;
             std::vector<int> targets;
             std::vector<real> leafWeights;
             PartitionCounters counters;
-            explicit State(Assembly<dim> source, PartitionWeights settings)
-                : assembly(std::move(source)), weights(settings) {}
+            explicit State(Assembly<dim> source) : assembly(std::move(source)) {}
         };
         std::shared_ptr<const State> _state;
         explicit UnifiedPartition(std::shared_ptr<const State> state) : _state(std::move(state)) {}
@@ -58,50 +56,33 @@ namespace DNDS::Geom::TreeOverset
                                                                  RealBits(weights.foregroundBase), RealBits(weights.foregroundActive), RealBits(weights.solidBase),
                                                                  RealBits(weights.foregroundIncidence), RealBits(weights.solidIncidence)});
             std::shared_ptr<State> result;
-            std::vector<DyadicTree::LatticeBox<dim>> queries;
-            std::vector<real> materialWork, leafWork;
+            std::vector<std::array<uint64_t, 2>> deposits;
+            std::vector<std::vector<index>> peers;
+            Runtime::Array<uint64_t> anchorCodes;
+            real currentWork = 0;
             context->LocalStage([&]
                                 {
-                result = std::make_shared<State>(assembly, weights);
+                result = std::make_shared<State>(assembly);
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 const auto fg = assembly.ReadForegroundActive(), bg = assembly.ReadBackgroundActive();
                 result->anchors.resize(overlay.Owned().size());
                 result->targets.resize(overlay.Owned().size());
-                queries.reserve(overlay.Owned().size());
-                materialWork.reserve(overlay.Owned().size());
+                const auto read = overlay.ReadOwnedHits();
+                peers.resize(size_t(mpi.size));
+                deposits.reserve(overlay.Owned().size());
                 for (size_t row = 0; row < overlay.Owned().size(); ++row)
                 {
                     const auto &cell = overlay.Owned()[row];
-                    queries.push_back(*world.LatticeEnclosure(overlay.Geometry(cell).NodeAverageBounds(), true));
-                    materialWork.push_back(cell.role == MaterialRole::Solid ? weights.solidBase :
-                        weights.foregroundBase + weights.foregroundActive * fg.View()(row, 0));
-                }
-                leafWork.resize(size_t(tree.OwnedCount()));
-                for (index row = 0; row < tree.OwnedCount(); ++row)
-                    leafWork[size_t(row)] = weights.backgroundBase + weights.backgroundActive * bg.View()(size_t(row), 0);
-                for (const auto &support : overlay.Support())
-                    leafWork[size_t(support.leaf)] += support.material.role == MaterialRole::Solid ?
-                        weights.solidIncidence : weights.foregroundIncidence;
-                result->leafWeights = leafWork;
-                result->counters.localMaterialRows = materialWork.size();
-                result->counters.localLeafRows = leafWork.size();
-                result->counters.localIncidenceRows = overlay.Support().size(); });
-            std::vector<std::array<uint64_t, 2>> deposits;
-            std::vector<std::vector<index>> peers;
-            Runtime::Array<uint64_t> anchorCodes;
-            context->LocalStage([&]
-                                {
-                const auto read = overlay.ReadOwnedHits();
-                peers.resize(size_t(mpi.size));
-                deposits.reserve(queries.size());
-                for (size_t row = 0; row < queries.size(); ++row)
-                {
+                    const auto query = *world.LatticeEnclosure(overlay.Geometry(cell).NodeAverageBounds(), true);
+                    const real work = cell.role == MaterialRole::Solid ? weights.solidBase :
+                        weights.foregroundBase + weights.foregroundActive * fg.View()(row, 0);
+                    currentWork += work;
                     const auto hits = read.View()[row];
                     DyadicTree::LeafLocation<dim> anchor;
                     auto code = std::numeric_limits<uint64_t>::max();
                     for (const auto &hit : hits)
                     {
-                        if (!tree.Bounds(hit.key).Intersects(queries[row])) continue;
+                        if (!tree.Bounds(hit.key).Intersects(query)) continue;
                         const auto next = tree.Codec().Interval(hit.key).begin;
                         if (next < code) { code = next; anchor = hit; }
                     }
@@ -110,8 +91,21 @@ namespace DNDS::Geom::TreeOverset
                     // Lowest curve interval is the agreed placement rule.
                     result->anchors[row] = code;
                     peers[size_t(anchor.owner)].push_back(index(deposits.size()));
-                    deposits.push_back({uint64_t(anchor.local), RealBits(materialWork[row])});
+                    deposits.push_back({uint64_t(anchor.local), RealBits(work)});
                 }
+                auto &leafWork = result->leafWeights;
+                leafWork.resize(size_t(tree.OwnedCount()));
+                for (index row = 0; row < tree.OwnedCount(); ++row)
+                    leafWork[size_t(row)] = weights.backgroundBase + weights.backgroundActive * bg.View()(size_t(row), 0);
+                for (const auto &support : overlay.Support())
+                    leafWork[size_t(support.leaf)] += support.material.role == MaterialRole::Solid ?
+                        weights.solidIncidence : weights.foregroundIncidence;
+                // Charge current owners before anchor deposits turn these into candidate bundle weights.
+                for (real work : leafWork) currentWork += work;
+                DNDS_check_throw_info(std::isfinite(currentWork), "local partition weight overflow");
+                result->counters.localMaterialRows = overlay.Owned().size();
+                result->counters.localLeafRows = leafWork.size();
+                result->counters.localIncidenceRows = overlay.Support().size();
                 anchorCodes = Runtime::BuildArrayRows<uint64_t>(result->anchors.size(), [](size_t) { return size_t(1); },
                     [&](size_t row, auto out) { out[0] = result->anchors[row]; }, 1); });
             const auto incoming = Setup::ExchangeRecords(context, deposits, peers);
@@ -135,21 +129,17 @@ namespace DNDS::Geom::TreeOverset
             auto operation = binding.Begin();
             operation.Wait();
             std::array<uint64_t, 10> totals{};
-            real currentWork = 0;
             context->LocalStage([&]
                                 {
                 result->current.rankWork.resize(size_t(mpi.size));
                 result->candidate.rankWork.assign(size_t(mpi.size), 0);
-                for (real work : materialWork) currentWork += work;
-                for (real work : leafWork) currentWork += work;
-                DNDS_check_throw_info(std::isfinite(currentWork), "local partition weight overflow");
                 for (index row = 0; row < tree.OwnedCount(); ++row)
                 {
                     const int owner = candidate.Owner(tree.Codec().Interval(tree.OwnedNode(row)).begin);
                     result->candidate.rankWork[size_t(owner)] += result->leafWeights[size_t(row)];
                     totals[8] += owner != mpi.rank;
                 }
-                for (size_t row = 0; row < materialWork.size(); ++row)
+                for (size_t row = 0; row < overlay.Owned().size(); ++row)
                 {
                     const int owner = candidate.Owner(result->anchors[row]);
                     result->targets[row] = owner;

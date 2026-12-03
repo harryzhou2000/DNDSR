@@ -122,7 +122,7 @@ namespace DNDS::Geom::TreeOverset
 
         /// Wall-first plurality of same-corner nominal-distance winners.
         /// Point ties use body ID. Vote ties prefer a finite common-corner mean,
-        /// then body ID; all-abstain ties therefore still use body identity.
+        /// then body ID. Repaired B uses nodal nominations when all abstain.
         /// Unknown/exterior/solid samples never enter finite score arithmetic.
         static int64_t BaseLabelFromCornerVotes(const std::map<uint32_t, BodyDistanceStack<dim>> &stack, bool selfNomination = false)
         {
@@ -285,7 +285,7 @@ namespace DNDS::Geom::TreeOverset
                         nominations.push_back(*std::min_element(cell.distance.begin(), cell.distance.begin() + ElementsGeometry::Capabilities(cell.type).nodes));
                 }
                 result->counters.posedBounds = supportBounds.size();
-                gapBoxes.reserve(size_t(tree.OwnedCount()));
+                if (!reuseGap) gapBoxes.reserve(size_t(tree.OwnedCount()));
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 using Corner = std::array<uint32_t, dim>;
                 // Geometry rows include the material field and pose for this
