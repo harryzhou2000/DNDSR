@@ -24,6 +24,8 @@ namespace DNDS::Geom::TreeOverset
         PartitionWeights weights;
         int ghostLayers = 1;
         ElementsGeometry::P1VolumePreparationSettings geometry;
+        /// Empty selects unconfigured root sides for geometry-only runs.
+        std::vector<int32_t> backgroundZones;
     };
 
     /// Supplied world-space size support at a stationary update. The caller
@@ -292,6 +294,14 @@ namespace DNDS::Geom::TreeOverset
             const auto context = _slot->context;
             PreparedOversetUpdate prepared(_slot, source, std::move(sourceConsumer));
             const uint64_t id = source ? source->id + 1 : 0;
+            std::array<int32_t, 2 * dim> zones{};
+            context->LocalStage([&]
+                                {
+                if (!settings.backgroundZones.empty())
+                {
+                    DNDS_check_throw_info(settings.backgroundZones.size() == zones.size(), "expected one zone per BG root side");
+                    std::copy(settings.backgroundZones.begin(), settings.backgroundZones.end(), zones.begin());
+                } });
             Setup::AgreeControl(context, std::array<uint64_t, 7>{id, beginTime, endTime, foreground.size(), size.has_value(), uint64_t(settings.ghostLayers), bool(checkpoint)});
             context->LocalStage([&]
                                 {
@@ -413,9 +423,10 @@ namespace DNDS::Geom::TreeOverset
                                           "actual migrated incidence violates hard locality target"); });
             }
             check("migrated");
-            const bool reuseBackground = source && tree.PublicationIdentity() == source->assembly.Overlay().Tree().PublicationIdentity();
+            const bool reuseBackground = source && source->cartesian.BoundaryZones() == zones &&
+                                         tree.PublicationIdentity() == source->assembly.Overlay().Tree().PublicationIdentity();
             Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseBackground});
-            const auto background = reuseBackground ? source->backgroundCells : Cartesian::CartesianCellSpace<dim>::Build(Cartesian::CartesianTreeMesh<dim>::Build(tree, root));
+            const auto background = reuseBackground ? source->backgroundCells : Cartesian::CartesianCellSpace<dim>::Build(Cartesian::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones));
             context->LocalStage([&]
                                 {
                 prepared._candidateGuards = Guards(foreground);

@@ -1,0 +1,85 @@
+#pragma once
+
+#include "CartesianCellSpace.hpp"
+#include <map>
+
+namespace DNDS::Geom::Cartesian
+{
+    struct BoundaryPatch
+    {
+        index face, cell;
+        FaceParentMap map;
+    };
+
+    /// Owned integration faces, in the side/slot order of the base mesh.
+    /// Optional cache entries are local cell numbers or the boundary sentinel.
+    template <int dim>
+    class CartesianAdjacency
+    {
+        CartesianCellSpace<dim> _space;
+        std::vector<index> _core, _dependent;
+        std::map<int32_t, std::vector<BoundaryPatch>> _boundaries;
+        std::optional<Runtime::Array<index>> _neighbors;
+
+    public:
+        explicit CartesianAdjacency(CartesianCellSpace<dim> space, bool cache = false, bool requireZones = false)
+            : _space(std::move(space))
+        {
+            const auto read = _space.Mesh().AcquireRead();
+            const auto mesh = read.HostView();
+            if (requireZones)
+                for (auto zone : _space.Mesh().BoundaryZones())
+                    DNDS_check_throw_info(zone > 0, "unassigned Cartesian root boundary");
+            for (index cell = 0; cell < mesh.ownedCells; ++cell)
+            {
+                bool remote = false;
+                for (auto face : mesh.CellFaces(cell))
+                {
+                    const auto other = mesh.OtherCell(cell, face);
+                    if (other == UnInitIndex)
+                        _boundaries[mesh.faceInfo(face, 0).zone].push_back({face, cell, mesh.FaceInCell(cell, face)});
+                    else
+                        remote |= other >= mesh.ownedCells;
+                }
+                (remote ? _dependent : _core).push_back(cell);
+            }
+            if (cache)
+                _neighbors.emplace(Runtime::BuildArrayRows<index>(mesh.ownedCells, [&](size_t cell)
+                                                                  { return mesh.CellFaces(cell).size(); }, [&](size_t cell, auto out)
+                                                                  {
+                        const auto faces = mesh.CellFaces(cell);
+                        for (size_t i = 0; i < faces.size(); ++i)
+                            out[i] = mesh.OtherCell(cell, faces[i]); }));
+        }
+
+        const auto &Space() const { return _space; }
+        const auto &Core() const { return _core; }
+        const auto &HaloDependent() const { return _dependent; }
+        const auto &Boundaries() const { return _boundaries; }
+        std::pair<index, index> WorkRange(bool dependent, int worker, int workers) const
+        {
+            DNDS_check_throw_info(worker >= 0 && worker < workers, "invalid Cartesian work range");
+            return EvenSplitRange(worker, workers, index(dependent ? _dependent.size() : _core.size()));
+        }
+        class Read
+        {
+            typename CartesianTreeMesh<dim>::Read _mesh;
+            std::optional<Runtime::Array<index>::ReadLease> _neighbors;
+
+        public:
+            explicit Read(const CartesianAdjacency &adjacency) : _mesh(adjacency.Space().Mesh().AcquireRead())
+            {
+                if (adjacency._neighbors)
+                    _neighbors.emplace(adjacency._neighbors->Read());
+            }
+            CellFaceIncidenceView Incidence() const
+            {
+                auto view = _mesh.HostView().Incidence();
+                if (_neighbors)
+                    view.cellFaceNeighbors.owned = _neighbors->View();
+                return view;
+            }
+        };
+        Read AcquireRead() const { return Read(*this); }
+    };
+}

@@ -8,6 +8,7 @@
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Interface/BoundaryCondition.hpp"
+#include "Geom/Access/MeshFacade.hpp"
 
 namespace G = DNDS::Geom;
 namespace O = G::TreeOverset;
@@ -328,8 +329,24 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     const auto context = R::CommunicationContext::Duplicate(world.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 4, D::SfcOrdering::Hilbert);
     auto fixture = Fixture(world);
+    {
+        const auto access = G::MeshFacade(fixture.mesh).AcquireRead();
+        const auto view = access.HostView();
+        CHECK(view.Dimension() == 2);
+        for (DNDS::index row = 0; row < view.NumOwned(); ++row)
+        {
+            CHECK(view.CellType(row) == G::Elem::Tri3);
+            CHECK(view.CellMap(row, {.25, .25, 0}).measure > 0);
+            for (auto face : view.CellFaces(row))
+            {
+                CHECK(view.FaceType(face) == G::Elem::Line2);
+                CHECK(view.FaceMap(face, G::tPoint::Zero()).normal.norm() == doctest::Approx(1.));
+            }
+        }
+    }
     O::TreeOversetManager<2> manager(context);
     O::OversetSettings settings;
+    settings.backgroundZones = {11, 12, 13, 14};
     settings.margins = {{1. / 64}, 1. / 512, 1. / 256, 4096};
     // Small indivisible fixture bundles need a looser load target than the
     // large-demo preset. The policy's exact 10%/20% logic is tested separately.
@@ -458,6 +475,8 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     size.settings.redistributeRefinement = true;
     auto adapted = manager.PrepareNext({motion}, 3, size);
     const auto final = adapted.Commit(false);
+    CHECK(final.Background().BoundaryZones() == epoch.Background().BoundaryZones());
+    CHECK(final.Background().BoundaryZones()[3] == 14);
     CHECK(final.Counters().size.tree.refinementRounds > 0);
     const auto oldCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(next.Background().Topology().OwnedCount()), world.comm);
     const auto newCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(final.Background().Topology().OwnedCount()), world.comm);
@@ -472,6 +491,21 @@ TEST_CASE("Native mapped Hex8 epochs supply exact facial FG BG donors at multipl
     const auto context = R::CommunicationContext::Duplicate(world.comm);
     const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 20, 3, D::SfcOrdering::Hilbert);
     const auto fixture = MappedFixture(world);
+    {
+        const auto read = G::MeshFacade(fixture.mesh).AcquireRead();
+        const auto common = read.HostView();
+        for (DNDS::index cell = 0; cell < common.NumOwned(); ++cell)
+        {
+            bool warped = false;
+            for (auto face : common.CellFaces(cell))
+            {
+                const auto a = common.FaceMap(face, {-.5, -.5, 0});
+                const auto b = common.FaceMap(face, {.5, .5, 0});
+                warped |= (a.normal - b.normal).norm() > 1e-5;
+            }
+            CHECK(warped);
+        }
+    }
     O::TreeOversetManager<3> manager(context);
     O::OversetSettings settings;
     settings.margins = {{1. / 128}, 1. / 256, 1. / 64, 4096};

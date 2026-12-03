@@ -6,6 +6,7 @@
 #include "DNDS/Legacy/Array.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Compat/LegacyFieldBridge.hpp"
+#include "Geom/Access/MeshFacade.hpp"
 #include "MeshViewKernel.hpp"
 #include <memory>
 #include <optional>
@@ -522,6 +523,10 @@ TEST_CASE("Native facade construction rejects mismatched shapes and owned closur
         auto read = mesh->AcquireRead(G::MeshReadRequirements::CellFlux());
         CHECK(read.HostView().CellIsFaceBack(0, 0, 0));
         CHECK_FALSE(read.HostView().CellIsFaceBack(0, 0, 2));
+        const auto common = G::MeshFacadeView(read.HostView());
+        CHECK(common.IsBack(0, 0));
+        CHECK_FALSE(common.IsBack(0, 2));
+        CHECK(common.Neighbor(0, 2) == 0);
     }
     SUBCASE("out of range node references reject publication")
     {
@@ -564,6 +569,7 @@ TEST_CASE("Native snapshot validates reciprocal owned faces and partial outer gh
         CHECK(read.HostView().NumFaceGhost() == 1);
         CHECK(read.HostView().FaceCells(3)[0] == -4);
         CHECK(read.HostView().FaceCells(3)[1] == -5);
+        CHECK_THROWS(G::MeshFacadeView(read.HostView()).FaceCells(3));
         CHECK(read.HostView().NodeCells(0)[0] == -4);
         CHECK(read.HostView().FaceCells(0)[1] == DNDS::UnInitIndex);
     }

@@ -80,6 +80,107 @@ namespace DNDS::Geom::Cartesian
             return key;
         }
         double CellSide(index cell) const { return std::ldexp(root.side, -int(CellKey(cell).level)); }
+        double CellJacobian(index cell) const { return std::ldexp(CellVolume(cell), -dim); }
+        double FaceSide(index face) const { return std::ldexp(root.side, -int(IntegrationFaceKey(face).level)); }
+        double FaceJacobian(index face) const
+        {
+            const double half = .5 * FaceSide(face);
+            return dim == 2 ? half : half * half;
+        }
+        Point<dim> CellPoint(index cell, const Point<dim> &reference) const
+        {
+            const auto key = CellKey(cell);
+            const double half = std::ldexp(.5, -int(key.level));
+            Point<dim> point;
+            for (int axis = 0; axis < dim; ++axis)
+                point[axis] = std::ldexp(double(key.anchor[axis]), -int(height)) + half * (1 + reference[axis]);
+            return root.World(point);
+        }
+        Point<dim> CellReference(index cell, const Point<dim> &world) const
+        {
+            const auto key = CellKey(cell);
+            auto reference = root.Normalized(world);
+            for (int axis = 0; axis < dim; ++axis)
+                reference[axis] = std::ldexp(reference[axis] - std::ldexp(double(key.anchor[axis]), -int(height)), key.level + 1) - 1;
+            return reference;
+        }
+        Box<dim> CellBounds(index cell) const { return root.WorldBounds(CellKey(cell), height); }
+
+        /// Increasing root axes define the patch coordinates, independently
+        /// of the outward normal sign and of the SFC orientation.
+        std::array<Point<dim>, dim - 1> FaceTangents(index face) const
+        {
+            const auto normal = IntegrationFaceKey(face).axis;
+            std::array<Point<dim>, dim - 1> tangents;
+            int tangent = 0;
+            for (int axis = 0; axis < dim; ++axis)
+                if (axis != normal)
+                {
+                    for (int i = 0; i < dim; ++i)
+                        tangents[tangent][i] = root.axes[i][axis];
+                    ++tangent;
+                }
+            return tangents;
+        }
+        Point<dim> FacePoint(index face, const Point<dim - 1> &reference) const
+        {
+            const auto key = IntegrationFaceKey(face);
+            const double half = std::ldexp(.5, -int(key.level));
+            Point<dim> point;
+            int tangent = 0;
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                point[axis] = std::ldexp(double(key.anchor[axis]), -int(height));
+                if (axis != key.axis)
+                    point[axis] += half * (1 + reference[tangent++]);
+            }
+            return root.World(point);
+        }
+        Point<dim> FaceReferenceInCell(index cell, index face, const Point<dim - 1> &reference) const
+        {
+            const auto map = FaceInCell(cell, face);
+            Point<dim> result;
+            int tangent = 0;
+            for (int axis = 0; axis < dim; ++axis)
+                if (axis == map.boxSide / 2)
+                    result[axis] = map.boxSide % 2 ? 1 : -1;
+                else
+                {
+                    double value = reference[tangent];
+                    if (map.subface)
+                        value = .5 * (value + (((map.subface - 1) >> tangent) & 1 ? 1 : -1));
+                    result[axis] = value;
+                    ++tangent;
+                }
+            return result;
+        }
+        Point<dim> OutwardNormal(index cell, index face) const
+        {
+            const auto map = FaceInCell(cell, face);
+            Point<dim> result;
+            for (int i = 0; i < dim; ++i)
+                result[i] = (map.boxSide % 2 ? 1 : -1) * root.axes[i][map.boxSide / 2];
+            return result;
+        }
+        Point<dim> CenterDisplacement(index from, index to) const
+        {
+            const auto a = CellKey(from), b = CellKey(to);
+            const double halfDifference = std::ldexp(.5, -int(b.level)) - std::ldexp(.5, -int(a.level));
+            Point<dim> result{};
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                const int64_t delta = int64_t(b.anchor[axis]) - int64_t(a.anchor[axis]);
+                const double length = root.side * (std::ldexp(double(delta), -int(height)) + halfDifference);
+                for (int i = 0; i < dim; ++i)
+                    result[i] += root.axes[i][axis] * length;
+            }
+            return result;
+        }
+        double NormalDistance(index cell, index face) const
+        {
+            const auto other = OtherCell(cell, face);
+            return .5 * (CellSide(cell) + (other == UnInitIndex ? 0 : CellSide(other)));
+        }
         double CellVolume(index cell) const
         {
             const double side = CellSide(cell);

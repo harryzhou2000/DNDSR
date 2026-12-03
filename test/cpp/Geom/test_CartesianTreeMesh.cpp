@@ -2,6 +2,8 @@
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianTreeMesh.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
+#include "Geom/Cartesian/CartesianAdjacency.hpp"
+#include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
 #include "Geom/TreeOverset/ActiveCellFaces.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
@@ -39,6 +41,9 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
     root.axes[0][1] = -std::sin(angle);
     root.axes[1][0] = std::sin(angle);
     root.axes[1][1] = std::cos(angle);
+    if (order == D::SfcOrdering::Hilbert)
+        for (auto &row : root.axes)
+            row[0] = -row[0];
     std::array<int32_t, 2 * dim> zones;
     for (unsigned side = 0; side < zones.size(); ++side)
         zones[side] = int32_t(10 + side);
@@ -142,6 +147,22 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
     const auto another = C::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones);
     CHECK_THROWS(cellSpace.ValidateFor(another));
     const auto incidence = view.Incidence();
+    const auto access = DNDS::Geom::MeshFacade(cellSpace).AcquireRead();
+    const auto common = access.HostView();
+    CHECK(access.Cells().SameOrder(cellSpace.Cells()));
+    CHECK(common.Dimension() == dim);
+    CHECK_THROWS(common.CellFaces(view.ownedCells));
+    C::CartesianAdjacency<dim> adjacency(cellSpace, true, true);
+    const auto cached = adjacency.AcquireRead();
+    const auto fast = cached.Incidence();
+    CHECK(adjacency.Core().size() + adjacency.HaloDependent().size() == size_t(view.ownedCells));
+    CHECK(adjacency.WorkRange(false, 1, 2).second == DNDS::index(adjacency.Core().size()));
+    for (const auto &[zone, patches] : adjacency.Boundaries())
+        for (const auto &patch : patches)
+        {
+            CHECK(zone == zones[patch.map.boxSide]);
+            CHECK(view.OtherCell(patch.cell, patch.face) == DNDS::UnInitIndex);
+        }
     CHECK_NOTHROW(incidence.ValidateDevice(R::Device::Host()));
     CHECK(incidence.cellFaces.RowCount() == view.ownedCells);
     CHECK(incidence.faceCells.RowCount() == view.localFaces);
@@ -155,6 +176,26 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
     {
         CHECK(identities.insert(view.IntegrationFaceKey(face)).second);
         const auto parents = view.FaceCells(face);
+        C::Point<dim - 1> eta;
+        eta.fill(.375);
+        DNDS::Geom::tPoint parameter = DNDS::Geom::tPoint::Zero();
+        std::copy(eta.begin(), eta.end(), parameter.data());
+        const auto sample = common.FaceMap(face, parameter);
+        CHECK(sample.measure == doctest::Approx(view.FaceJacobian(face)));
+        for (const auto parent : parents)
+        {
+            if (parent == DNDS::UnInitIndex)
+                continue;
+            const auto xi = view.FaceReferenceInCell(parent, face, eta);
+            const auto point = view.CellPoint(parent, xi);
+            const auto recovered = view.CellReference(parent, point);
+            for (int i = 0; i < dim; ++i)
+            {
+                CHECK(std::abs(point[i] - sample.point[i]) < 1e-13);
+                CHECK(recovered[i] == doctest::Approx(xi[i]));
+                CHECK(sample.normal[i] == doctest::Approx(view.FaceGeometry(face).normal[i]));
+            }
+        }
         CHECK(parents[0] >= 0);
         CHECK(parents[0] < view.localCells);
         CHECK((view.faceOwners(face, 0) == mpi.rank) == (face < view.ownedFaces));
@@ -185,6 +226,24 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
         std::array<double, dim> areaNormal{};
         double divergence = 0;
         const auto center = view.CellCenter(cell);
+        const auto map = common.CellMap(cell, DNDS::Geom::tPoint::Zero());
+        CHECK(map.measure == doctest::Approx(view.CellJacobian(cell)));
+        bool remote = false;
+        for (DNDS::rowsize slot = 0; slot < DNDS::rowsize(common.CellFaces(cell).size()); ++slot)
+        {
+            const auto face = common.FaceAt(cell, slot);
+            const auto other = common.Neighbor(cell, slot);
+            CHECK(other == fast.CellFaceOther(cell, face, slot));
+            CHECK(other == view.OtherCell(cell, face));
+            if (other == DNDS::UnInitIndex)
+                continue;
+            remote |= other >= view.ownedCells;
+            const auto dx = view.CenterDisplacement(cell, other);
+            const auto normal = view.OutwardNormal(cell, face);
+            CHECK(std::inner_product(dx.begin(), dx.end(), normal.begin(), 0.) == doctest::Approx(view.NormalDistance(cell, face)));
+        }
+        const auto &work = remote ? adjacency.HaloDependent() : adjacency.Core();
+        CHECK(std::binary_search(work.begin(), work.end(), cell));
         volume += view.CellVolume(cell);
         for (unsigned side = 0; side < 2u * dim; ++side)
         {
@@ -262,6 +321,26 @@ TEST_CASE("Cartesian publication rejects incompatible root transforms collective
         CHECK_THROWS(C::CartesianTreeMesh<2>::Build(tree, different));
     }
     CHECK_NOTHROW(C::CartesianTreeMesh<2>::Build(tree, {}));
+}
+
+TEST_CASE("Cartesian displacement and integration stay local at large world offsets")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 21, 1, D::SfcOrdering::Morton);
+    C::CartesianRoot<3> root;
+    root.origin.fill(1e18);
+    const auto mesh = C::CartesianTreeMesh<3>::Build(tree, root);
+    const auto read = mesh.AcquireRead();
+    const auto view = read.HostView();
+    for (DNDS::index cell = 0; cell < view.ownedCells; ++cell)
+        for (auto face : view.CellFaces(cell))
+        {
+            const auto other = view.OtherCell(cell, face);
+            if (other == DNDS::UnInitIndex)
+                continue;
+            const auto delta = view.CenterDisplacement(cell, other);
+            CHECK(std::inner_product(delta.begin(), delta.end(), delta.begin(), 0.) == .25);
+        }
 }
 
 template <int dim>

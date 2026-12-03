@@ -1,0 +1,202 @@
+#pragma once
+
+#include "Geom/Cartesian/CartesianCellSpace.hpp"
+#include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include <variant>
+
+namespace DNDS::Geom
+{
+    /// Pointwise reference map. Face derivatives use the first d-1 columns.
+    /// The canonical unit normal belongs to the stored face frame.
+    struct MeshPointMap
+    {
+        tPoint point = tPoint::Zero();
+        tJacobi derivative = tJacobi::Zero();
+        tPoint normal = tPoint::Zero();
+        real measure = 0;
+    };
+
+    /// Borrowed CPU view. Only owned rows have guaranteed cell-face closure.
+    class MeshFacadeView
+    {
+        using Native = std::variant<UnstructuredMeshView, Cartesian::CartesianMeshView<2>, Cartesian::CartesianMeshView<3>>;
+        Native _native;
+        CellFaceIncidenceView _incidence;
+        int _dim;
+        index _owned, _local, _faces;
+
+        static MeshPointMap Map(const UnstructuredMeshView &view, index row, bool face, const tPoint &reference)
+        {
+            const auto element = face ? view.GetFaceElement(row) : view.GetCellElement(row);
+            tSmallCoords coordinates;
+            if (face)
+                view.GetCoordsOnFace(row, coordinates);
+            else
+                view.GetCoordsOnCell(row, coordinates);
+            Elem::tD01Nj shape;
+            element.GetD01Nj(reference, shape);
+            MeshPointMap result;
+            result.point = Elem::PPhysicsCoordD01Nj(coordinates, shape);
+            result.derivative = Elem::ShapeJacobianCoordD01Nj(coordinates, shape);
+            if (face)
+            {
+                result.normal = view.Dimension() == 2 ? FacialJacobianToNormVec<2>(result.derivative) : FacialJacobianToNormVec<3>(result.derivative);
+                result.measure = result.normal.norm();
+                DNDS_check_throw_info(result.measure > 0, "degenerate face differential");
+                result.normal /= result.measure;
+            }
+            else
+                result.measure = std::abs(view.Dimension() == 2 ? result.derivative.topLeftCorner<2, 2>().determinant() : result.derivative.determinant());
+            return result;
+        }
+        template <int dim>
+        static MeshPointMap Map(const Cartesian::CartesianMeshView<dim> &view, index row, bool face, const tPoint &reference)
+        {
+            MeshPointMap result;
+            if (face)
+            {
+                Cartesian::Point<dim - 1> eta;
+                std::copy_n(reference.data(), dim - 1, eta.begin());
+                const auto point = view.FacePoint(row, eta);
+                const auto geometry = view.FaceGeometry(row);
+                const auto tangents = view.FaceTangents(row);
+                const double half = .5 * view.FaceSide(row);
+                for (int i = 0; i < dim; ++i)
+                {
+                    result.point[i] = point[i];
+                    result.normal[i] = geometry.normal[i];
+                    for (int j = 0; j < dim - 1; ++j)
+                        result.derivative(i, j) = tangents[j][i] * half;
+                }
+                result.measure = view.FaceJacobian(row);
+            }
+            else
+            {
+                Cartesian::Point<dim> xi;
+                std::copy_n(reference.data(), dim, xi.begin());
+                const auto point = view.CellPoint(row, xi);
+                const double half = .5 * view.CellSide(row);
+                for (int i = 0; i < dim; ++i)
+                {
+                    result.point[i] = point[i];
+                    for (int j = 0; j < dim; ++j)
+                        result.derivative(i, j) = view.root.axes[i][j] * half;
+                }
+                result.measure = view.CellJacobian(row);
+            }
+            return result;
+        }
+
+    public:
+        explicit MeshFacadeView(UnstructuredMeshView view)
+            : _native(view), _incidence(view.CellFaceIncidences()), _dim(view.Dimension()),
+              _owned(view.NumCell()), _local(view.NumCellProc()), _faces(view.NumFaceProc())
+        {
+            DNDS_check_throw_info(_dim == 2 || _dim == 3, "mesh facade requires 2D or 3D");
+        }
+        template <int dim>
+        explicit MeshFacadeView(Cartesian::CartesianMeshView<dim> view)
+            : _native(view), _incidence(view.Incidence()), _dim(dim), _owned(view.ownedCells),
+              _local(view.localCells), _faces(view.localFaces) {}
+
+        int Dimension() const { return _dim; }
+        index NumOwned() const { return _owned; }
+        index NumLocal() const { return _local; }
+        index NumFaces() const { return _faces; }
+        auto CellFaces(index cell) const
+        {
+            DNDS_check_throw_info(cell >= 0 && cell < _owned, "cell incidence requires an owned row");
+            return _incidence.CellFaces(cell);
+        }
+        auto FaceCells(index face) const
+        {
+            DNDS_check_throw_info(face >= 0 && face < _faces, "face outside mesh");
+            const auto parents = _incidence.FaceCells(face);
+            DNDS_check_throw_info(parents[0] >= 0 && (parents[1] >= 0 || parents[1] == UnInitIndex),
+                                  "face parent outside requested closure");
+            return parents;
+        }
+        index FaceAt(index cell, rowsize slot) const
+        {
+            const auto faces = CellFaces(cell);
+            DNDS_check_throw_info(slot >= 0 && size_t(slot) < faces.size(), "invalid cell-face slot");
+            return faces[slot];
+        }
+        bool IsBack(index cell, rowsize slot) const { return _incidence.CellIsFaceBack(cell, FaceAt(cell, slot), slot); }
+        index Neighbor(index cell, rowsize slot) const { return _incidence.CellFaceOther(cell, FaceAt(cell, slot), slot); }
+        int Zone(index face) const { return _incidence.GetFaceZone(face); }
+        Elem::ElemType CellType(index cell) const
+        {
+            if (const auto *u = std::get_if<UnstructuredMeshView>(&_native))
+                return u->GetCellElement(cell).type;
+            return _dim == 2 ? Elem::Quad4 : Elem::Hex8;
+        }
+        Elem::ElemType FaceType(index face) const { return _incidence.faceInfo(face, 0).getElemType(); }
+        MeshPointMap CellMap(index cell, const tPoint &reference) const
+        {
+            DNDS_check_throw_info(cell >= 0 && cell < _local, "cell outside mesh");
+            return std::visit([&](const auto &view)
+                              { return Map(view, cell, false, reference); }, _native);
+        }
+        MeshPointMap FaceMap(index face, const tPoint &reference) const
+        {
+            FaceCells(face);
+            return std::visit([&](const auto &view)
+                              { return Map(view, face, true, reference); }, _native);
+        }
+    };
+
+    class MeshFacade
+    {
+        using Source = std::variant<std::shared_ptr<UnstructuredMesh>, Cartesian::CartesianCellSpace<2>, Cartesian::CartesianCellSpace<3>>;
+        Source _source;
+
+    public:
+        explicit MeshFacade(std::shared_ptr<UnstructuredMesh> mesh) : _source(mesh)
+        {
+            DNDS_check_throw_info(mesh, "missing mesh facade source");
+        }
+        template <int dim>
+        explicit MeshFacade(Cartesian::CartesianCellSpace<dim> space) : _source(std::move(space)) {}
+
+        class Read
+        {
+            using Lease = std::variant<MeshReadAccess, Cartesian::CartesianTreeMesh<2>::Read, Cartesian::CartesianTreeMesh<3>::Read>;
+            Lease _lease;
+            EntitySpace _cells;
+            EntitySpace::NumberingRead _numbering;
+
+        public:
+            Read(const std::shared_ptr<UnstructuredMesh> &mesh, const MeshReadRequirements &requirements)
+                : _lease(mesh->AcquireRead(requirements)), _cells(mesh->Entities(EntityKind::Cell)),
+                  _numbering(_cells.ReadNumbering()) {}
+            template <int dim>
+            Read(const Cartesian::CartesianCellSpace<dim> &space, const MeshReadRequirements &requirements)
+                : _lease(space.Mesh().AcquireRead()), _cells(space.Cells()),
+                  _numbering(_cells.ReadNumbering())
+            {
+                DNDS_check_throw_info(!requirements.edges && !requirements.inverse && !requirements.wallDistance &&
+                                          !requirements.cellFaceNeighbors,
+                                      "Cartesian facade cannot provide requested unstructured groups");
+            }
+            const EntitySpace &Cells() const { return _cells; }
+            template <class F>
+            decltype(auto) VisitTyped(F &&fn) const
+            {
+                return std::visit([&](const auto &lease) -> decltype(auto)
+                                  { return fn(lease.HostView()); }, _lease);
+            }
+            MeshFacadeView HostView() const
+            {
+                return VisitTyped([](const auto &view)
+                                  { return MeshFacadeView(view); });
+            }
+        };
+        Read AcquireRead(MeshReadRequirements requirements = MeshReadRequirements::CellFlux()) const
+        {
+            requirements.faces = true;
+            return std::visit([&](const auto &source)
+                              { return Read(source, requirements); }, _source);
+        }
+    };
+}
