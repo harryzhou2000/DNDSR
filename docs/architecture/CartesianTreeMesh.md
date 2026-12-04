@@ -14,6 +14,13 @@ contains views and root parameters, with no per-face ownership/controller.
 Mesh copies share the same publication; preparing a different mesh leaves old
 read scopes valid. A borrowed descriptor alone does not extend lifetime.
 
+`MeshFacade::AcquireRead` always requests face data, even for a primary-only
+request. Direct `MeshFacadeView` construction requires a face-enabled host
+read with complete owned incidence. Generic access checks cell, face and slot
+ranges before indexing. Cell geometry accepts local rows, while cell-to-face
+queries require owned cells. `VisitTyped` exposes the original borrowed view
+for specialized operators.
+
 The view separates an unsplit **box side**, numbered `2*axis + upper`, from a
 **conforming integration face**. A coarse box side has two subfaces in 2D or
 four in 3D when its opposite leaves are finer. With face 2:1, a cell has at most
@@ -36,6 +43,14 @@ retained coupling context. It uses O(P) offsets and requested ghost IDs. Its
 stride when requested; the existing field halo route supplies ghost values
 without another storage or MPI abstraction. The descriptor validates against
 the exact Cartesian publication, including its root geometry.
+
+`CellActivity(space.Cells(), flags)` copies one binary flag per owned cell
+into an immutable publication. A set bit denotes an active cell. Copies of
+that handle retain the same flags, numbering and identity. Construct a new
+handle to change the mask. Pass the handles used at construction to
+`CartesianClosure::ValidateFor` and `CartesianTransition::ValidateFor`.
+An omitted mask means all active. A retained closure or overlap map stays
+valid for its original handles after a mask-only update.
 
 `OwnedRouteCellId` uses a leaf's SFC interval begin, unique within that tree
 publication. It is stable for an unchanged leaf across redistribution, but a
@@ -61,6 +76,9 @@ for an overset solver remain separate integration responsibilities.
 `Build` requests actual face neighbors and validates complete 2:1 side
 partitions and reciprocal parents before constructing Arrays. It rejects
 unbalanced inputs, inconsistent roots or boundary-zone settings collectively.
+Mesh construction and both sizing paths use the same numeric agreement
+for the root. The published mesh normalizes signed zeros to positive zero
+so its archived frame is identical on all ranks.
 Temporary cell/face maps and final compaction scale with locally owned/requested
 entities. Local maps currently use sorted associative containers; their
 O(N_local log N_local) preparation cost is distinct from constant-time FV loops.
@@ -98,9 +116,19 @@ construction, coarsening admission, and final repair. In 2D the latter two
 select the same face/vertex relation. This check avoids repeatedly
 coarsening and recreating balance-required leaves on an unchanged field.
 
-Full mode evaluates every local leaf. Incremental mode evaluates only boxes
-intersecting declared changed regions, including candidate parent boxes. The
-caller must include every changed provider support in those regions. This
+Both providers require `maximumLevel` within the tree height and
+`root.side * 2^(-maximumLevel) >= minimumSide > 0`. The analytic path
+accepts a finer starting tree when coarsening brings every leaf within
+the new limit. If any leaf remains too fine after balance, the update
+fails collectively. This includes cases where coarsening is disabled,
+vetoed or skipped by dirty-region selection.
+
+Full mode evaluates every local leaf. With `fullScan=false` and retained
+placement, each owner supplies dirty regions covering every affected leaf
+and candidate parent query on that rank. Include the old and new supports
+of a moving primitive. With `redistributeRefinement=true`, the analytic
+path always evaluates the full local field. Children can move to ranks that
+received no dirty boxes, so the provider must serve every new owner. This
 implementation still scans local leaves and runs complete balance queries;
 the counters charge those scans explicitly. Refinement/coarsening returns a
 new tree, followed by the configured 2:1 repair. It does not transfer solver fields or
@@ -146,14 +174,24 @@ no global size-field object or global FG list is needed. Outside-root support
 is clipped from the routing region, and duplicate contributions simply take
 the same minimum again.
 
-`PrepareDistributedSizeUpdate` repeats this matching collective after leaf
-transitions. It supports refinement, complete-sibling coarsening, parent-contact
+`PrepareDistributedSizeUpdate` requires all source leaves to satisfy the
+depth limit on entry and checks it again after balance. It repeats the size
+collective after leaf transitions. It supports refinement, complete-sibling coarsening, parent-contact
 balance admission and optional per-round redistribution. Every sibling must
 allow the proposed parent side according to its whole-child cap; the union of
 child domains covers the parent. Supplied local BC/stencil eligibility may
 veto coarsening and must not perform MPI. Background and contribution caps,
 maximum level and the prescribed side floor must be compatible. Coarsening
 and refinement prepare detached geometry; final solver-field remap is separate.
+
+`AdaptationRequests::Bind` collectively verifies the source tree publication,
+root, epoch, version, owned row count, votes and level limits. Use the
+source epoch supplied when constructing the request, or omit it for a
+standalone request. The binding retains the original tree and lower level
+targets, including vetoes. Its `Apply` checks current cap extents and lattice
+compatibility before routing targets through each intermediate partition.
+`PrepareDistributedSizeUpdate` creates the binding once per operation.
+All ranks participate, including owners with zero rows.
 
 The current collective path requires `fullScan=true`: it refreshes local size
 support and scans local leaves each round. This is incremental **tree
@@ -174,6 +212,9 @@ embedded wall BC, active/hole selection, FG field interpolation or an ALE
 Cauchy update by themselves.
 
 ## Tree storage and visualization
+
+Include `CartesianTreeMesh.hpp` and link the Geom library. The library
+provides the 2D and 3D archive and visualization implementations.
 
 The distributed runtime array stores owned **leaves** in increasing order of
 their first finest-lattice Morton or Hilbert code, using the curve selected for

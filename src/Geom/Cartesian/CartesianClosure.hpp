@@ -140,8 +140,8 @@ namespace DNDS::Geom::Cartesian
                 context->LocalStage([&]
                                     {
                     activity->ValidateFor(_base.Cells());
-                    _activity = activity->publication;
-                    active = activity->active;
+                    _activity = activity->Publication();
+                    active = activity->Flags();
                     flags = Runtime::BuildArrayRows<uint8_t>(active.size(), [](size_t) { return 1; },
                              [&](size_t i, auto row) { row[0] = active[i]; }, 1); });
                 EntityField<uint8_t> field(_cells, flags);
@@ -206,9 +206,10 @@ namespace DNDS::Geom::Cartesian
         const auto &Core() const { return _core; }
         const auto &HaloDependent() const { return _dependent; }
         const auto &Queries() const { return _queries; }
-        void ValidateFor(const EntitySpace &base, const std::shared_ptr<const void> &activity = {}) const
+        void ValidateFor(const EntitySpace &base, const CellActivity *activity = nullptr) const
         {
-            DNDS_check_throw_info(_base.Cells().SameOrder(base) && _activity == activity, "stale Cartesian closure");
+            DNDS_check_throw_info(_base.Cells().SameOrder(base) && _activity == (activity ? activity->Publication() : nullptr),
+                                  "stale Cartesian closure");
         }
         auto ReadNeighbors() const { return _neighbors.Read(); }
     };

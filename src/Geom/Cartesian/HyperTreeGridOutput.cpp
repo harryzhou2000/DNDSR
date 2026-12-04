@@ -1,4 +1,6 @@
 #include "CartesianTreeMesh.hpp"
+#include "DNDS/Runtime/Array/ArrayIO.hpp"
+#include <nlohmann/json.hpp>
 #include "Geom/IO/HyperTreeGridOutput.hpp"
 #include <numeric>
 #include <set>

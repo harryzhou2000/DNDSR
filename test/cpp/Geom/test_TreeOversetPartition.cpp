@@ -13,6 +13,8 @@
 #include "Geom/Access/MeshFacade.hpp"
 #include <cmath>
 #include <numeric>
+#include <optional>
+#include <stdexcept>
 
 namespace G = DNDS::Geom;
 namespace O = G::TreeOverset;
@@ -455,6 +457,9 @@ TEST_CASE("Native FG migration handles reversed subcommunicators and coherent re
             CHECK(fixture.mesh->CurrentNativeState() == source);
             CheckFields(fixture);
         }
+        const auto retry = O::PrepareNativeMigration(coupling, 7, fixture.mesh, fixture.fields, targets);
+        if (member)
+            CheckFields({retry.mesh, retry.fields});
         if (world.size > 1)
         {
             for (auto &rank : targets)
@@ -464,6 +469,132 @@ TEST_CASE("Native FG migration handles reversed subcommunicators and coherent re
     }
     if (domain != MPI_COMM_NULL)
         MPI_Comm_free(&domain);
+}
+
+TEST_CASE("Singleton FG failure reaches absent coupling ranks for any exception type")
+{
+    MPI_Comm domain = MPI_COMM_NULL;
+    MPI_Comm_split(world.comm, world.rank == 0 ? 0 : MPI_UNDEFINED, world.rank, &domain);
+    {
+        const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+        NativeFixture fixture;
+        std::vector<int> targets;
+        if (world.rank == 0)
+        {
+            fixture = Fixture(DNDS::MPIInfo(domain));
+            targets.assign(size_t(fixture.mesh->NumCell()), 0);
+        }
+        const auto source = fixture.mesh ? fixture.mesh->CurrentNativeState() : nullptr;
+        for (bool standard : {true, false})
+        {
+            bool injected = false;
+            const auto checkpoint = [&](const char *phase)
+            {
+                if (std::string(phase) == "reordered")
+                {
+                    injected = true;
+                    if (standard)
+                        throw std::runtime_error("");
+                    struct NonstandardFailure
+                    {
+                    };
+                    throw NonstandardFailure{};
+                }
+            };
+            CHECK_THROWS(O::PrepareNativeMigration(coupling, 7, fixture.mesh, fixture.fields, targets, checkpoint));
+            CHECK(injected == (world.rank == 0));
+            const auto retry = O::PrepareNativeMigration(coupling, 7, fixture.mesh, fixture.fields, targets);
+            if (fixture.mesh)
+            {
+                CHECK(fixture.mesh->CurrentNativeState() == source);
+                CheckFields(fixture);
+                CheckFields({retry.mesh, retry.fields});
+            }
+            else
+                CHECK_FALSE(retry.mesh);
+        }
+    }
+    if (domain != MPI_COMM_NULL)
+        MPI_Comm_free(&domain);
+}
+
+TEST_CASE("Pending publication agrees on manager, preparation, operation and consumer mode")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 3, 1, D::SfcOrdering::Morton);
+    O::TreeOversetManager<2> manager(context), other(context);
+    O::OversetSettings settings;
+    settings.partition.loadEnabled = settings.partition.localityEnabled = false;
+    const auto source = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1).Commit(false);
+    const auto otherSource = other.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1).Commit(false);
+    auto first = manager.PrepareNext({}, 2);
+    auto second = manager.PrepareNext({}, 2);
+    auto later = manager.PrepareNext({}, 3);
+    auto independent = other.PrepareNext({}, 2);
+    const auto token = std::make_shared<const int>(42);
+    int reads = 0;
+    const auto validate = [&]
+    {
+        const auto current = manager.Current();
+        DNDS_check_throw_info(current && current->Publication() == source.Publication(), "invalid source during consumer validation");
+        ++reads;
+    };
+    if (world.size > 1)
+    {
+        CHECK_THROWS((world.rank ? later : first).Commit(false));
+        CHECK_THROWS((world.rank ? second : first).Commit(false));
+        CHECK_THROWS((world.rank ? independent : first).Commit(false));
+        CHECK_THROWS(O::ActiveAssembly<2>::Build((world.rank ? second : first).Candidate(), {}));
+        CHECK_THROWS(O::ActiveAssembly<2>::Build((world.rank ? independent : first).Candidate(), {}));
+        if (world.rank)
+            CHECK_THROWS(first.Commit(false));
+        else
+            CHECK_THROWS(O::ActiveAssembly<2>::Build(first.Candidate(), {}));
+        CHECK_THROWS((world.rank ? second : first).AttachConsumer(token, validate));
+        CHECK_THROWS((world.rank ? second : first).Discard());
+        if (world.rank)
+            CHECK_THROWS(first.Discard());
+        else
+            CHECK_THROWS(first.AttachConsumer(token, validate));
+        if (world.rank)
+            CHECK_THROWS(first.Commit(false));
+        else
+            CHECK_THROWS(first.Discard());
+        CHECK(reads == 0);
+    }
+    CHECK(manager.Current()->Publication() == source.Publication());
+    CHECK(other.Current()->Publication() == otherSource.Publication());
+    CHECK_NOTHROW(O::ActiveAssembly<2>::Build(first.Candidate(), {}));
+    first.AttachConsumer(token, validate);
+    if (world.size > 1)
+        CHECK_THROWS(first.Commit(world.rank == 0));
+    CHECK(reads == 1);
+    const auto committed = first.Commit();
+    CHECK(reads == 2);
+    CHECK(committed.Motion().EndTimeId() == 2);
+    CHECK(committed.Consumer() == token);
+    CHECK_THROWS(second.Commit(false));
+    second.Discard();
+    later.Discard();
+    CHECK(independent.Commit(false).Id() == 1);
+}
+
+TEST_CASE("Epoch publication always votes even with optional transport preflight disabled")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm, false);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 3, 1, D::SfcOrdering::Morton);
+    O::TreeOversetManager<2> manager(context);
+    O::OversetSettings settings;
+    settings.partition.loadEnabled = settings.partition.localityEnabled = false;
+    auto pending = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1);
+    bool ready = true;
+    pending.AttachConsumer(std::make_shared<const int>(1), [&]
+                           { DNDS_check_throw_info(ready, "consumer rejected publication"); });
+    ready = world.rank != 0;
+    CHECK_THROWS(pending.Commit());
+    CHECK_FALSE(manager.Current());
+    ready = true;
+    CHECK(pending.Commit().Id() == 0);
 }
 
 TEST_CASE("Overset manager commits one complete epoch and rejects stale or failed prepared state")
@@ -620,6 +751,40 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
         auto write = state->Write(cells);
         write.View()(0, 0) -= 1;
     }
+    // A same-layout replacement can leave the registered slot and all of
+    // its versions intact. The live field wrapper must still be checked.
+    const auto original = *state;
+    for (bool moveOut : {false, true})
+    {
+        auto rebound = manager.PrepareNext({motion}, 3);
+        if (world.rank == 0)
+        {
+            if (moveOut)
+            {
+                auto detached = std::move(*state);
+                detached.Validate(cells);
+            }
+            else
+                *state = G::EntityField<double>(cells, R::Array<double>(R::RowLayout::Dense(size_t(cells.NumOwned()), 3, 7)));
+        }
+        CHECK_THROWS(rebound.Commit(false));
+        CHECK(manager.Current()->Publication() == next.Publication());
+        if (world.rank == 0)
+            *state = original;
+        rebound.Discard();
+    }
+    auto mutated = manager.PrepareNext({motion}, 3);
+    bool alter = false;
+    mutated.AttachConsumer(token, [&]
+                           {
+        if (alter && world.rank == 0)
+            *state = state->ForkHostSlot(cells); });
+    alter = true;
+    CHECK_THROWS(mutated.Commit());
+    CHECK(manager.Current()->Publication() == next.Publication());
+    if (world.rank == 0)
+        *state = original;
+    mutated.Discard();
     auto badConsumer = manager.PrepareNext({motion}, 3);
     bool allowed = true;
     badConsumer.AttachConsumer(token, [&]
@@ -876,14 +1041,16 @@ TEST_CASE("Overset manager checks domain membership before domain capture and pi
             incomplete = {fixture.mesh, fixture.fields};
         CHECK_THROWS(manager.PrepareInitial(tree, {}, {incomplete}, {}, settings, {motion}, 0, 1));
     }
-    auto pending = [&]
-    {
-        O::TreeOversetManager<2> temporary(context);
-        return temporary.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1);
-    }();
+    std::optional<O::TreeOversetManager<2>> temporary(std::in_place, context);
+    auto pending = temporary->PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1);
+    if (!world.rank)
+        temporary.reset();
     CHECK_THROWS(pending.Commit(false));
+    if (temporary)
+        CHECK_FALSE(temporary->Current());
     pending.Discard();
     CHECK_FALSE(manager.Current());
+    CHECK(manager.PrepareInitial(tree, {}, {{fixture.mesh, fixture.fields}}, {}, settings, {motion}, 0, 1).Commit(false).Id() == 0);
 }
 
 TEST_CASE("Published consumers may retain active geometry without ownership cycles")

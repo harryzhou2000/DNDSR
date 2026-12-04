@@ -1909,7 +1909,7 @@ namespace DNDS::Geom::ElementsGeometry
     {
         bool MappedVolumeType(Elem::ElemType type)
         {
-            return type == Elem::Hex8 || type == Elem::Prism6 || type == Elem::Pyramid5;
+            return Capabilities(type).preparation == P1Backend::Mapped;
         }
         std::array<Rational, 8> MappedWeights(Elem::ElemType type, ExactPoint p, bool collapsedPyramid)
         {
@@ -2446,6 +2446,58 @@ namespace DNDS::Geom::ElementsGeometry
             return best;
         }
     }
+    PreparedP1Point PreparedP1Point::Prepare(P1GeometryView cell, const P1VolumePreparationSettings &settings)
+    {
+        const auto backend = cell.GetCapabilities().preparation;
+        DNDS_check_throw_info(backend != P1Backend::Unsupported, "unsupported P1 point geometry");
+        if (backend == P1Backend::Mapped)
+            return PreparedP1Point(MappedP1Geometry::Prepare(cell, settings.maximumRelativeJacobianDeviation), settings.exclusion);
+        return PreparedP1Point(PreparedSimplex::Prepare(cell));
+    }
+
+    QueryStatus PreparedP1Point::ValidateGeometry() const
+    {
+        if (const auto *direct = std::get_if<PreparedSimplex>(&_geometry))
+            return direct->ValidateGeometry();
+        return std::get<MappedP1Geometry>(_geometry).Certificate().status;
+    }
+
+    PointCellResult PreparedP1Point::PointCell(const GeometryPoint &point) const
+    {
+        if (const auto *direct = std::get_if<PreparedSimplex>(&_geometry))
+            return direct->PointCell(point);
+        return std::get<MappedP1Geometry>(_geometry).PointCell(point, _exclusion);
+    }
+
+    PointCellResult PreparedP1Point::ClassifyPoint(const GeometryPoint &point) const
+    {
+        if (const auto *direct = std::get_if<PreparedSimplex>(&_geometry))
+        {
+            PointCellResult result;
+            result.status = direct->ClassifyPoint(point);
+            return result;
+        }
+        return PointCell(point);
+    }
+
+    QueryStatus ValidateP1Geometry(P1GeometryView cell, const P1VolumePreparationSettings &settings)
+    {
+        if (cell.GetCapabilities().preparation == P1Backend::Mapped)
+            return PreparedP1Point::Prepare(cell, settings).ValidateGeometry();
+        return cell.ValidateGeometry();
+    }
+
+    std::variant<PreparedSimplex, PreparedP1Volume> PrepareP1Cover(const PosedGeometryView &cell,
+                                                                   PreparedSimplex::VertexCache &cache,
+                                                                   const P1VolumePreparationSettings &settings)
+    {
+        const auto backend = cell.Reference().GetCapabilities().preparation;
+        DNDS_check_throw_info(backend != P1Backend::Unsupported, "unsupported P1 cover geometry");
+        if (backend == P1Backend::Mapped)
+            return PreparedP1Volume::Prepare(cell, settings);
+        return PreparedSimplex::Prepare(cell, cache);
+    }
+
     struct PreparedP1Volume::Data
     {
         struct Face

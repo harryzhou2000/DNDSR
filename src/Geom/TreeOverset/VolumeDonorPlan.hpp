@@ -160,8 +160,7 @@ namespace DNDS::Geom::TreeOverset
                 auto locations=replyPoints.Write();
                 MaterialBounds vertices(poses);
                 std::vector<std::optional<ElementsGeometry::QueryBox>> posedBounds(overlay.SupportGeometry().size());
-                std::vector<std::optional<ElementsGeometry::PreparedSimplex>> pointGeometry(overlay.SupportGeometry().size());
-                std::vector<std::optional<ElementsGeometry::MappedP1Geometry>> mappedGeometry(overlay.SupportGeometry().size());
+                std::vector<std::optional<ElementsGeometry::PreparedP1Point>> pointGeometry(overlay.SupportGeometry().size());
                 for (int origin=0;origin<tree.Size();++origin)
                     for (index row=requestRoute.ReceiveOffsets()[size_t(origin)];row<requestRoute.ReceiveOffsets()[size_t(origin)+1];++row)
                     {
@@ -194,23 +193,14 @@ namespace DNDS::Geom::TreeOverset
                             if (!RootGeometry<dim>::Intersects(pointBounds,*bounds)) { ++result->counters.boxRejects; continue; }
                             ++result->counters.pointTests;
                             const auto materialPoint = poses[cell.body].Inverse(point);
-                            ElementsGeometry::PointCellResult contained;
-                            if (cell.Geometry().GetCapabilities().pointCell)
+                            auto &prepared = pointGeometry[size_t(support.geometryRow)];
+                            if (!prepared)
                             {
-                                auto &prepared=pointGeometry[size_t(support.geometryRow)];
-                                if (!prepared)
-                                { prepared=ElementsGeometry::PreparedSimplex::Prepare(cell.Geometry());++result->counters.preparedPointGeometries; }
-                                contained.status=prepared->ClassifyPoint(materialPoint);
+                                prepared = ElementsGeometry::PreparedP1Point::Prepare(cell.Geometry(), overlay.GeometrySettings());
+                                ++result->counters.preparedPointGeometries;
                             }
-                            else
-                            {
-                                auto &prepared=mappedGeometry[size_t(support.geometryRow)];
-                                const auto &settings=overlay.GeometrySettings();
-                                if (!prepared)
-                                { prepared=ElementsGeometry::MappedP1Geometry::Prepare(cell.Geometry(),settings.maximumRelativeJacobianDeviation);++result->counters.preparedPointGeometries; }
-                                contained=prepared->PointCell(materialPoint,settings.exclusion);
-                                result->counters.mappedExclusionBoxes+=contained.exclusionBoxes;
-                            }
+                            const auto contained = prepared->ClassifyPoint(materialPoint);
+                            result->counters.mappedExclusionBoxes += contained.exclusionBoxes;
                             DNDS_check_throw_info(contained.status==ElementsGeometry::QueryStatus::Inside ||
                                 contained.status==ElementsGeometry::QueryStatus::Boundary || contained.status==ElementsGeometry::QueryStatus::Outside,
                                 "volume donor point is unresolved or its geometry is unsupported, inverted or degenerate");

@@ -74,33 +74,67 @@ namespace DNDS::Geom::Cartesian
             const auto *base = std::get_if<CartesianCellSpace<dim>>(&_base);
             DNDS_check_throw_info(base && base->Cells().SameOrder(space.Cells()) && _epoch == epoch, "stale adaptation request order or epoch");
         }
+        /// A validated request publication may follow intermediate partitions
+        /// and refinements of the same lattice throughout this update.
         template <int dim>
-        void ValidateSource(const DyadicTree::DistributedDyadicTree<dim> &source, const CartesianRoot<dim> &root,
-                            uint64_t version, unsigned maximumLevel) const
+        class Binding
         {
-            const auto *base = std::get_if<CartesianCellSpace<dim>>(&_base);
-            DNDS_check_throw_info(base && base->Mesh().Topology().PublicationIdentity() == source.PublicationIdentity() &&
-                                      base->Mesh().Root().origin == root.origin && base->Mesh().Root().axes == root.axes &&
-                                      base->Mesh().Root().side == root.side && _version == version && _rows.size() == size_t(source.OwnedCount()),
-                                  "stale adaptation request tree, root, version or row count");
-            for (const auto &request : _rows)
-                DNDS_check_throw_info(request.minimumLevel <= maximumLevel && unsigned(request.coarsening) <= unsigned(CoarseningVote::Veto),
-                                      "inadmissible external adaptation request");
-        }
+            friend class AdaptationRequests;
+            using Tree = DyadicTree::DistributedDyadicTree<dim>;
+            Tree _source;
+            real _side;
+            std::vector<unsigned> _levels;
+
+            Binding(Tree source, real side) : _source(std::move(source)), _side(side) {}
+
+        public:
+            /// Collective on the original context, including empty owners.
+            Setup::ExchangeCounters Apply(const Tree &current, std::vector<real> &caps) const
+            {
+                _source.Context()->Preflight(caps.size() == size_t(current.OwnedCount()),
+                                             "adaptation cap count differs from current partition");
+                auto payload = [&](index row)
+                { return _levels[size_t(row)]; };
+                auto apply = [&](index row, const auto &, uint64_t level)
+                {
+                    if (level)
+                        caps[size_t(row)] = std::min(caps[size_t(row)], std::ldexp(_side, -int(level)));
+                };
+                return VisitOverlaps(_source, current, payload, apply);
+            }
+        };
+
+        /// Collective on source. Validate against the current publication once
+        /// before any overlap exchange and retain the original spatial targets.
         template <int dim>
-        Setup::ExchangeCounters Apply(const DyadicTree::DistributedDyadicTree<dim> &current,
-                                      std::vector<real> &caps) const
+        Binding<dim> Bind(const DyadicTree::DistributedDyadicTree<dim> &source, const CartesianRoot<dim> &root,
+                          uint64_t version, unsigned maximumLevel, const std::shared_ptr<const void> &epoch = {}) const
         {
-            const auto &mesh = std::get<CartesianCellSpace<dim>>(_base).Mesh();
-            const auto &source = mesh.Topology();
-            return VisitOverlaps(source, current, [&](index row)
-                                 {
-                    const auto &request = _rows[row];
-                    const bool veto = request.coarsening == CoarseningVote::Veto;
-                    const auto level = veto ? std::max(request.minimumLevel, unsigned(source.OwnedNode(row).level)) : request.minimumLevel;
-                    return level; }, [&](index row, const auto &, uint64_t level)
-                                 {
-                    if (level) caps[row] = std::min(caps[row], std::ldexp(mesh.Root().side, -int(level))); });
+            const auto context = source.Context();
+            Setup::AgreeControl(context, std::array<uint64_t, 4>{dim, version, maximumLevel, bool(epoch)});
+            Binding<dim> result(source, root.side);
+            context->LocalStage([&]
+                                {
+                const auto *base = std::get_if<CartesianCellSpace<dim>>(&_base);
+                DNDS_check_throw_info(base && base->Mesh().Topology().PublicationIdentity() == source.PublicationIdentity() &&
+                                          base->Mesh().Root().origin == root.origin && base->Mesh().Root().axes == root.axes &&
+                                          base->Mesh().Root().side == root.side && _epoch == epoch && _version == version &&
+                                          maximumLevel <= source.Topology().Height() && _rows.size() == size_t(source.OwnedCount()),
+                                      "stale adaptation request tree, root, epoch, version or row count");
+                result._levels.reserve(_rows.size());
+                for (index row = 0; row < source.OwnedCount(); ++row)
+                {
+                    const auto &request = _rows[size_t(row)];
+                    DNDS_check_throw_info(request.minimumLevel <= maximumLevel &&
+                                              unsigned(request.coarsening) <= unsigned(CoarseningVote::Veto),
+                                          "inadmissible external adaptation request");
+                    unsigned level = request.minimumLevel;
+                    if (request.coarsening == CoarseningVote::Veto)
+                        level = std::max(level, unsigned(source.OwnedNode(row).level));
+                    DNDS_check_throw_info(level <= maximumLevel, "coarsening veto exceeds admitted depth");
+                    result._levels.push_back(level);
+                } });
+            return result;
         }
     };
 }

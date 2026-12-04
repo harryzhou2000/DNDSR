@@ -54,14 +54,14 @@ namespace DNDS::Geom::Cartesian
                 _offsets.resize(size_t(destination.OwnedCount()) + 1); });
             std::vector<Runtime::RowRequest> requests;
             _exchange = VisitOverlaps(source, destination, [&](index row)
-                                      { return oldMask ? oldMask->active[row] : 1; }, [&](index row, const auto &leaf, uint64_t active)
+                                      { return oldMask ? oldMask->Flags()[row] : 1; }, [&](index row, const auto &leaf, uint64_t active)
                                       {
                     const auto target = destination.OwnedNode(row);
                     const auto slot = index(_pairs.size());
                     requests.push_back({leaf.owner, leaf.local, slot});
                     ++_offsets[size_t(row) + 1];
                     _pairs.push_back({leaf, row, int(target.level) - int(leaf.key.level), leaf.owner != destination.Rank(),
-                                      bool(active), !newMask || bool(newMask->active[row])});
+                                      bool(active), !newMask || bool(newMask->Flags()[row])});
                     if (_pairs.back().Gained()) _gained.push_back(slot);
                     if (_pairs.back().Lost()) _lost.push_back(slot); });
             std::partial_sum(_offsets.begin(), _offsets.end(), _offsets.begin());
@@ -109,17 +109,18 @@ namespace DNDS::Geom::Cartesian
         CartesianTransition(CartesianCellSpace<dim> source, CartesianCellSpace<dim> destination,
                             const CellActivity *oldMask = nullptr, const CellActivity *newMask = nullptr)
             : _source(std::move(source)), _destination(std::move(destination)),
-              _oldMask(oldMask ? oldMask->publication : nullptr), _newMask(newMask ? newMask->publication : nullptr),
+              _oldMask(oldMask ? oldMask->Publication() : nullptr), _newMask(newMask ? newMask->Publication() : nullptr),
               _forward(_source, _destination, oldMask, newMask), _inverse(_destination, _source, newMask, oldMask) {}
         const auto &Source() const { return _source; }
         const auto &Destination() const { return _destination; }
         const auto &Forward() const { return _forward; }
         const auto &Inverse() const { return _inverse; }
         void ValidateFor(const CartesianCellSpace<dim> &source, const CartesianCellSpace<dim> &destination,
-                         const std::shared_ptr<const void> &oldMask = {}, const std::shared_ptr<const void> &newMask = {}) const
+                         const CellActivity *oldMask = nullptr, const CellActivity *newMask = nullptr) const
         {
             DNDS_check_throw_info(_source.Cells().SameOrder(source.Cells()) && _destination.Cells().SameOrder(destination.Cells()) &&
-                                      _oldMask == oldMask && _newMask == newMask,
+                                      _oldMask == (oldMask ? oldMask->Publication() : nullptr) &&
+                                      _newMask == (newMask ? newMask->Publication() : nullptr),
                                   "stale Cartesian transition");
         }
     };

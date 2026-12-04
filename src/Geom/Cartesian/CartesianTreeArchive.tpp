@@ -32,7 +32,8 @@ namespace DNDS::Geom::Cartesian
         Runtime::Detail::SerializerPath path(serializer);
         ArchiveProtocol::IO(mpi, serializer, [&]
         {
-            serializer->CreatePath(name); serializer->GoToPath(name);
+            serializer->CreatePath(name);
+            serializer->GoToPath(name);
             serializer->WriteString("metadata_json", encoded);
             if (serializer->IsPerRank()) serializer->WriteInt("writer_rank", mpi.rank);
             Runtime::WriteArray(tree.OwnedKeys(), serializer, "leaf_keys", mpi);
@@ -52,15 +53,18 @@ namespace DNDS::Geom::Cartesian
         std::string encoded;
         ArchiveProtocol::IO(mpi, serializer, [&]
         {
-            serializer->GoToPath(name); serializer->ReadString("metadata_json", encoded);
+            serializer->GoToPath(name);
+            serializer->ReadString("metadata_json", encoded);
             if (serializer->IsPerRank())
             {
-                int rank = -1; serializer->ReadInt("writer_rank", rank);
+                int rank = -1;
+                serializer->ReadInt("writer_rank", rank);
                 DNDS_check_throw_info(rank == mpi.rank, "tree archive rank file differs");
             }
         });
         Runtime::Detail::IOAgree(encoded, mpi, false);
-        unsigned height = 0; uint64_t generation = 0;
+        unsigned height = 0;
+        uint64_t generation = 0;
         DyadicTree::SfcOrdering order{};
         DyadicTree::BalanceMode mode{};
         CartesianRoot<dim> root;
@@ -79,7 +83,8 @@ namespace DNDS::Geom::Cartesian
             mode = DyadicTree::BalanceMode(value);
             root.origin = m.at("origin").template get<Point<dim>>();
             root.axes = m.at("axes").template get<std::array<Point<dim>, dim>>();
-            root.side = m.at("side").template get<double>(); root.Validate();
+            root.side = m.at("side").template get<double>();
+            root.Validate();
             DNDS_check_throw_info(m.at("boundary_zones").is_array() && m.at("boundary_zones").size() == 2 * dim,
                                   "invalid Cartesian boundary-zone array");
             for (size_t i = 0; i < zones.size(); ++i)

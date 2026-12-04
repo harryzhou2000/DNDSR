@@ -111,25 +111,18 @@ namespace DNDS::Geom::TreeOverset
                     cell.Validate(dim);
                     DNDS_check_throw_info(cell.body < padding.size(), "material body has no agreed support contract");
                     DNDS_check_throw_info(unique.emplace(cell.body, cell.role, cell.persistentId).second, "duplicate owned material identity");
-                    auto status=cell.Geometry().ValidateGeometry();
-                    if constexpr(dim==3)
-                        if (!cell.Geometry().GetCapabilities().pointCell)
-                            status=ElementsGeometry::MappedP1Geometry::Prepare(cell.Geometry(),
-                                geometrySettings.maximumRelativeJacobianDeviation).Certificate().status;
+                    const auto status = ElementsGeometry::ValidateP1Geometry(cell.Geometry(), geometrySettings);
                     DNDS_check_throw_info(status == ElementsGeometry::QueryStatus::Inside,
                                           "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
                     result->ownedBounds.push_back(posedBounds.Bounds(cell));
                     boxes.push_back(*world.LatticeEnclosure(world.Expand(result->ownedBounds.back(), padding[cell.body]), true));
                 }
-                geometry = Runtime::BuildArrayRows<real>(result->owned->size(), [](size_t) { return size_t(41); },
+                geometry = Runtime::BuildArrayRows<real>(result->owned->size(), [](size_t) { return MaterialPayload::Width; },
                     [&](size_t row, auto out)
                     {
-                        const auto &cell = (*result->owned)[row];
-                        std::copy(cell.coordinates.begin(), cell.coordinates.end(), out.begin());
-                        std::copy(cell.distance.begin(), cell.distance.end(), out.begin() + 24);
-                        std::copy(cell.nodalError.begin(), cell.nodalError.end(), out.begin() + 32);
-                        out[40] = cell.interpolationError;
-                    }, 41);
+                        const auto values = MaterialPayload::Encode((*result->owned)[row]);
+                        std::copy(values.begin(), values.end(), out.begin());
+                    }, MaterialPayload::Width);
                 result->counters.ownedPrimitives = result->owned->size(); });
             for (real radius : padding)
                 Setup::AgreeControl(context, std::array<uint64_t, 1>{RealBits(radius)});
@@ -229,11 +222,7 @@ namespace DNDS::Geom::TreeOverset
                 {
                     auto &material = result->supportGeometry[row];
                     const auto fields = values.View()[row];
-                    DNDS_check_throw_info(fields.size() == 41, "incomplete material geometry payload");
-                    std::copy_n(fields.begin(), 24, material.coordinates.begin());
-                    std::copy_n(fields.begin() + 24, 8, material.distance.begin());
-                    std::copy_n(fields.begin() + 32, 8, material.nodalError.begin());
-                    material.interpolationError = fields[40];
+                    MaterialPayload::Decode(fields, material);
                     material.Validate(dim);
                 }
                 // No geometry-table growth after these references are formed.
@@ -253,8 +242,8 @@ namespace DNDS::Geom::TreeOverset
                         result->counters.remoteGeometrySentRows += geometryRoute.SendRows()[size_t(rank)].size();
                         result->counters.remoteGeometryReceivedRows += geometryRoute.ReceiveRows()[size_t(rank)].size();
                     }
-                result->counters.geometrySentBytes = result->counters.remoteGeometrySentRows * 41 * sizeof(real);
-                result->counters.geometryReceivedBytes = result->counters.remoteGeometryReceivedRows * 41 * sizeof(real); });
+                result->counters.geometrySentBytes = result->counters.remoteGeometrySentRows * MaterialPayload::Width * sizeof(real);
+                result->counters.geometryReceivedBytes = result->counters.remoteGeometryReceivedRows * MaterialPayload::Width * sizeof(real); });
             return SpatialOverlay(std::move(result));
         }
 

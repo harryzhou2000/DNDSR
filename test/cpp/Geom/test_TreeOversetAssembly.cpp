@@ -36,6 +36,45 @@ static O::MaterialCell Triangle(uint32_t body, DNDS::index id, O::MaterialRole r
     return result;
 }
 
+TEST_CASE("Material wire layout preserves inactive slots and field error bits")
+{
+    using Payload = O::MaterialPayload;
+    static_assert(Payload::Width == 41);
+    static_assert(Payload::SolidWords == 44);
+    for (auto role : {O::MaterialRole::Solid, O::MaterialRole::Foreground})
+    {
+        auto cell = Triangle(3, INT64_MAX, role, {0, 0, 0}, {1, 0, 0}, {0, 1, 0});
+        cell.coordinates[23] = -0.;
+        cell.distance[7] = 83;
+        cell.nodalError[7] = .375;
+        const auto packed = Payload::Encode(cell);
+        CHECK(std::signbit(packed[23]));
+        CHECK(packed[31] == 83);
+        CHECK(packed[39] == .375);
+        CHECK(packed[40] == .015625);
+        O::MaterialCell restored;
+        Payload::Decode(packed, restored);
+        const auto roundTrip = Payload::Encode(restored);
+        CHECK(std::memcmp(packed.data(), roundTrip.data(), sizeof(packed)) == 0);
+        CHECK_THROWS(Payload::Decode(std::vector<double>{}, restored));
+        CHECK_THROWS(Payload::Decode(std::vector<double>(42), restored));
+        if (role == O::MaterialRole::Solid)
+        {
+            const auto record = Payload::EncodeSolid(cell);
+            const auto decoded = Payload::DecodeSolid(record, 4);
+            CHECK(decoded.persistentId == cell.persistentId);
+            CHECK(decoded.type == cell.type);
+            CHECK(decoded.body == cell.body);
+            CHECK(decoded.role == role);
+            CHECK(Payload::EncodeSolid(decoded) == record);
+            CHECK_THROWS(Payload::DecodeSolid(record, 3));
+            CHECK_THROWS(Payload::DecodeSolid(std::vector<uint64_t>{}, 4));
+        }
+        else
+            CHECK_THROWS(Payload::EncodeSolid(cell));
+    }
+}
+
 /// Small independent fixture/oracle, regenerated analytically on test ranks.
 /// This intentionally global test vector is never used by the production
 /// assembly. Only locally assigned records are submitted to SpatialOverlay.
@@ -568,6 +607,19 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
                 sample = {O::DistanceTag::Finite, {DNDS::real(body) - .125, DNDS::real(body) + .125}, 0, DNDS::real(body)};
             row.push_back(data);
         }
+    for (bool reverse : {false, true})
+    {
+        auto duplicate = stack;
+        if (mpi.rank == 0 && !duplicate.empty())
+        {
+            auto &row = duplicate.front();
+            row.front().reserved = true;
+            row.emplace_back();
+            if (reverse)
+                std::reverse(row.begin(), row.end());
+        }
+        CHECK_THROWS(O::SharedDistanceField<3>::Build(tree, {}, duplicate, 1, pairOverlay.Revision()));
+    }
     const auto field = O::SharedDistanceField<3>::Build(tree, {}, stack, 1, pairOverlay.Revision());
     O::NodePolicyCounters counts;
     const auto selected = O::SelectSharedNodes(pairOverlay, field, std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, counts);
@@ -576,12 +628,13 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
         CHECK((readSelected.View()(row, 0) != 0) == (pair[row].body == 0));
     CHECK(Sum(counts.acceptedMargin) == 6);
     CHECK(Sum(counts.failedMargin) == 6);
-    const auto commonOwner = R::BuildArrayRows<int64_t>(size_t(tree.OwnedCount()), [](size_t)
-                                                        { return size_t(1); }, [](size_t, auto out)
-                                                        { out[0] = 0; }, 1);
+    const auto foreign = O::SharedDistanceField<3>::Build(tree, {}, stack, 1, pairOverlay.Revision(), field.SearchLayout());
+    CHECK_THROWS(field.ValidateOwners(foreign.Owners()));
+    CHECK_NOTHROW(field.ValidateOwners(field.Owners()));
+    CHECK_THROWS(field.ValidateFor(tree, {}, pairOverlay.Revision() + 1));
     O::NodePolicyCounters boxCounts;
     const auto boxSelected = O::SelectSharedNodes(pairOverlay, field,
-                                                  std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, boxCounts, &commonOwner);
+                                                  std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, boxCounts, O::ForegroundPolicy::SharedQ1Boundary);
     const auto readBox = boxSelected.Read();
     for (size_t row = 0; row < pair.size(); ++row)
         CHECK(readBox.View()(row, 0) == readSelected.View()(row, 0));
@@ -606,7 +659,7 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     const auto crossingField = O::SharedDistanceField<3>::Build(tree, {}, crossingStack, 1, pairOverlay.Revision());
     O::NodePolicyCounters crossingCounts;
     const auto crossing = O::SelectSharedNodes(pairOverlay, crossingField, std::vector<DNDS::real>{1. / 256, 1. / 256},
-                                               1. / 128, crossingCounts, &commonOwner);
+                                               1. / 128, crossingCounts, O::ForegroundPolicy::SharedQ1Boundary);
     const auto readCrossing = crossing.Read();
     for (size_t row = 0; row < pair.size(); ++row)
         CHECK(readCrossing.View()(row, 0) == 0);
@@ -623,7 +676,7 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
     const auto taggedField = O::SharedDistanceField<3>::Build(tree, {}, taggedStack, 1, pairOverlay.Revision());
     O::NodePolicyCounters taggedCounts;
     const auto taggedSelected = O::SelectSharedNodes(pairOverlay, taggedField,
-                                                     std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, taggedCounts, &commonOwner);
+                                                     std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, taggedCounts, O::ForegroundPolicy::SharedQ1Boundary);
     const auto readTagged = taggedSelected.Read();
     for (size_t row = 0; row < pair.size(); ++row)
         CHECK(readTagged.View()(row, 0) == readSelected.View()(row, 0));
@@ -643,7 +696,7 @@ TEST_CASE("Three-dimensional volume support and empty domains use the same compl
         CHECK(readRotated.View()(row, 0) == readSelected.View()(row, 0));
     O::NodePolicyCounters rotatedBoxCounts;
     const auto rotatedBox = O::SelectSharedNodes(rotatedOverlay, rotatedField,
-                                                 std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, rotatedBoxCounts, &commonOwner);
+                                                 std::vector<DNDS::real>{1. / 256, 1. / 256}, 1. / 128, rotatedBoxCounts, O::ForegroundPolicy::SharedQ1Boundary);
     const auto readRotatedBox = rotatedBox.Read();
     for (size_t row = 0; row < pair.size(); ++row)
         CHECK(readRotatedBox.View()(row, 0) == readSelected.View()(row, 0));
@@ -1013,6 +1066,35 @@ TEST_CASE("Batched categorical owners select the same FG and BG as separate eage
     CHECK(compact.Counters().nodes.exchange.transfers == 1);
     CHECK(eager.Counters().nodes.exchange.transfers == 2);
     CHECK(compact.Counters().nodes.sentBytes == eager.Counters().nodes.sentBytes);
+    margins.buildErodedPermission = false;
+    margins.backgroundMinActiveIntervals = 4;
+    const auto withoutGap = O::Assembly<2>::Prepare(overlay, margins);
+    margins.buildErodedPermission = true;
+    margins.eagerTraceExchange = false;
+    const auto withGap = O::Assembly<2>::Prepare(overlay, margins);
+    CHECK_FALSE(withoutGap.HasPermission());
+    CHECK(withGap.HasPermission());
+    CHECK(GlobalFixtureActivity(withGap, material, true) == GlobalFixtureActivity(withoutGap, material, true));
+    CHECK(withoutGap.Counters().nodes.guardIncidences == withGap.Counters().nodes.guardIncidences);
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+    {
+        CHECK(withGap.DecisionMode(row) == withoutGap.DecisionMode(row));
+        CHECK(withGap.ReadBasePermission().View()(row, 0) == withoutGap.ReadBasePermission().View()(row, 0));
+        CHECK(withGap.ReadGeometricWitness().View()(row, 0) == withoutGap.ReadGeometricWitness().View()(row, 0));
+        CHECK(withGap.ReadHoleWitness().View()(row, 0) == withoutGap.ReadHoleWitness().View()(row, 0));
+        CHECK(withGap.ReadBackgroundAge().View()(row, 0) == withoutGap.ReadBackgroundAge().View()(row, 0));
+    }
+}
+
+TEST_CASE("Foreground guard diagnostics retain competitors in the half-clearance band")
+{
+    O::AssemblyMargins margins{{1. / 256}, 0, 1. / 256};
+    const G::ElementsGeometry::QueryBox bounds{{.25, .25, 0}, {.5, .5, 0}};
+    const G::ElementsGeometry::QueryBox other{{.505, .25, 0}, {.625, .5, 0}};
+    CHECK(margins.GuardRadius(0) >= 3. / 512);
+    CHECK(O::RootGeometry<2>::Intersects(O::RootGeometry<2>::Expand(bounds, margins.GuardRadius(0)), other));
+    margins.foregroundPolicy = O::ForegroundPolicy::Staircase;
+    CHECK_FALSE(O::RootGeometry<2>::Intersects(O::RootGeometry<2>::Expand(bounds, margins.GuardRadius(0)), other));
 }
 
 TEST_CASE("Actual hanging corners retain explicit and absent tags on the coarse and fine traces")
@@ -1054,7 +1136,7 @@ TEST_CASE("Actual hanging corners retain explicit and absent tags on the coarse 
             {
                 ++count;
                 for (uint32_t body = 0; body < 2; ++body)
-                    CHECK_FALSE(field.owned[size_t(row)].at(body).patch.values[slot].finite);
+                    CHECK_FALSE(field.Owned()[size_t(row)].at(body).patch.values[slot].finite);
             }
     CHECK(Sum(count) == 3);
 }
@@ -1098,15 +1180,15 @@ static void CheckSharedTrace(D::SfcOrdering order)
         }
     const auto field = Field::Build(tree, root, stack, 10);
     const auto eager = Field::Build(tree, root, stack, 10, 0, field.SearchLayout(), true);
-    CHECK(field.counters.exchange.transfers <= eager.counters.exchange.transfers);
-    CHECK(Sum(field.counters.exchange.localBytes) < Sum(eager.counters.exchange.localBytes));
+    CHECK(field.Counters().exchange.transfers <= eager.Counters().exchange.transfers);
+    CHECK(Sum(field.Counters().exchange.localBytes) < Sum(eager.Counters().exchange.localBytes));
     if (mpi.size > 1)
-        CHECK(Sum(field.counters.sentBytes) < Sum(eager.counters.sentBytes));
-    CHECK(Sum(field.counters.sentBytes) == Sum(field.counters.receivedBytes));
+        CHECK(Sum(field.Counters().sentBytes) < Sum(eager.Counters().sentBytes));
+    CHECK(Sum(field.Counters().sentBytes) == Sum(field.Counters().receivedBytes));
     for (size_t row = 0; row < stack.size(); ++row)
-        for (const auto &[body, data] : field.owned[row])
+        for (const auto &[body, data] : field.Owned()[row])
         {
-            const auto &reference = eager.owned[row].at(body).patch;
+            const auto &reference = eager.Owned()[row].at(body).patch;
             CHECK(data.patch.variationPerUnit >= 20);
             for (unsigned slot = 0; slot < Field::Patch::NodeCount; ++slot)
             {
@@ -1136,17 +1218,17 @@ static void CheckSharedTrace(D::SfcOrdering order)
             }
     const auto reused = Field::Build(tree, root, changed, 10, 1, field.SearchLayout());
     CHECK(reused.SearchLayout() == field.SearchLayout());
-    CHECK(reused.counters.queries.routeNodeVisits == 0);
+    CHECK(reused.Counters().queries.routeNodeVisits == 0);
     CHECK_NOTHROW(reused.ValidateFor(tree, root, 1));
     for (size_t row = 0; row < changed.size(); ++row)
-        CHECK(reused.owned[row].at(0).patch.values[0].represented.lower == changed[row][0].samples[0].nominal);
+        CHECK(reused.Owned()[row].at(0).patch.values[0].represented.lower == changed[row][0].samples[0].nominal);
     if (mpi.size > 1)
         CHECK_THROWS(Field::Build(tree, root, stack, mpi.rank ? 10 : 9));
-    CHECK(field.counters.localLeaves == uint64_t(tree.OwnedCount()));
-    CHECK(field.counters.levelRounds > 1);
+    CHECK(field.Counters().localLeaves == uint64_t(tree.OwnedCount()));
+    CHECK(field.Counters().levelRounds > 1);
     for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
     {
-        const auto &body = field.owned[size_t(row)].at(0);
+        const auto &body = field.Owned()[size_t(row)].at(0);
         CHECK(body.patch.Finite());
         for (unsigned corner = 0; corner < (1u << dim); ++corner)
         {
@@ -1158,7 +1240,7 @@ static void CheckSharedTrace(D::SfcOrdering order)
             CHECK(v.represented.upper == v.represented.lower);
             CHECK(v.sourceError >= .125);
         }
-        CHECK(body.patch.GapLipschitz(field.owned[size_t(row)].at(1).patch, tree.OwnedNode(row).level) < 1e-10);
+        CHECK(body.patch.GapLipschitz(field.Owned()[size_t(row)].at(1).patch, tree.OwnedNode(row).level) < 1e-10);
     }
     std::vector<D::DyadicNodeKey<dim>> keys;
     for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
@@ -1175,7 +1257,7 @@ static void CheckSharedTrace(D::SfcOrdering order)
         }
     const R::RowTransferPlan route(context, tree.OwnedCount(), DNDS::index(requests.size()), requests);
     uint64_t sent = 0, received = 0;
-    const auto halo = Field::Fetch(route, field.owned, context, sent, received);
+    const auto halo = field.FetchRows(route, sent, received);
     uint64_t edgeTransitions = 0, faceTransitions = 0;
     for (size_t pair = 0; pair < pairs.size(); ++pair)
     {
@@ -1206,7 +1288,7 @@ static void CheckSharedTrace(D::SfcOrdering order)
                 if (lo != hi)
                     digit /= 5;
             }
-            const auto left = field.owned[query].at(0).patch.Evaluate(key, x, 6);
+            const auto left = field.Owned()[query].at(0).patch.Evaluate(key, x, 6);
             const auto right = halo[pair].at(0).patch.Evaluate(other, x, 6);
             REQUIRE(left.finite);
             REQUIRE(right.finite);
@@ -1236,7 +1318,7 @@ static void CheckSharedTrace(D::SfcOrdering order)
     }
     const auto taggedField = Field::Build(taggedTree, root, tagged);
     if (taggedTree.OwnedCount())
-        CHECK_FALSE(taggedField.owned[0].at(0).patch.Finite());
+        CHECK_FALSE(taggedField.Owned()[0].at(0).patch.Finite());
 }
 
 TEST_CASE("Shared piecewise Q1 preserves actual corners and encloses adaptive common traces")

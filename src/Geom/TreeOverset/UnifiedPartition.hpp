@@ -300,7 +300,7 @@ namespace DNDS::Geom::TreeOverset
             const auto &overlay = Source().Overlay();
             const auto context = overlay.Tree().Context();
             const MPIInfo mpi(context->Communicator());
-            std::vector<std::array<uint64_t, 44>> records;
+            std::vector<MaterialPayload::SolidRecord> records;
             std::vector<std::vector<index>> peers;
             context->LocalStage([&]
                                 {
@@ -309,13 +309,8 @@ namespace DNDS::Geom::TreeOverset
                 {
                     const auto &cell = overlay.Owned()[row];
                     if (cell.role != MaterialRole::Solid) continue;
-                    std::array<uint64_t, 44> record{};
-                    record[0] = cell.body; record[1] = uint64_t(cell.type); record[2] = uint64_t(cell.persistentId);
-                    for (size_t j = 0; j < 24; ++j) record[3+j] = RealBits(cell.coordinates[j]);
-                    for (size_t j = 0; j < 8; ++j) { record[27+j] = RealBits(cell.distance[j]); record[35+j] = RealBits(cell.nodalError[j]); }
-                    record[43] = RealBits(cell.interpolationError);
                     peers[size_t(_state->targets[row])].push_back(index(records.size()));
-                    records.push_back(record);
+                    records.push_back(MaterialPayload::EncodeSolid(cell));
                 } });
             const auto incoming = Setup::ExchangeRecords(context, records, peers);
             std::vector<MaterialCell> result;
@@ -325,12 +320,8 @@ namespace DNDS::Geom::TreeOverset
                 result.resize(size_t(incoming.rows.RowCount()));
                 for (size_t row = 0; row < result.size(); ++row)
                 {
-                    const auto in = read.View()[row]; auto &cell = result[row];
-                    DNDS_check_throw_info(in[0] < overlay.Poses().size() && in[1] < Elem::ElemType_NUM && in[2] <= INT64_MAX, "invalid migrated solid identity");
-                    cell.body = uint32_t(in[0]); cell.type = Elem::ElemType(in[1]); cell.persistentId = index(in[2]); cell.role = MaterialRole::Solid;
-                    for (size_t j = 0; j < 24; ++j) cell.coordinates[j] = Value(in[3+j]);
-                    for (size_t j = 0; j < 8; ++j) { cell.distance[j] = Value(in[27+j]); cell.nodalError[j] = Value(in[35+j]); }
-                    cell.interpolationError = Value(in[43]); cell.Validate(dim);
+                    result[row] = MaterialPayload::DecodeSolid(read.View()[row], overlay.Poses().size());
+                    result[row].Validate(dim);
                 } });
             if (counters)
                 *counters += incoming.counters;

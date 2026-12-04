@@ -10,6 +10,17 @@ coordinates; retain their owning mesh/read scope through use. It rejects every
 P2 type, unknown types, incorrect arity and nonfinite coordinates. It never
 converts a higher-order element into a first-order one.
 
+For repeated point queries use `PreparedP1Point` in `P1VolumeCoverage.hpp`.
+The registry's `preparation` field selects direct simplex, planar Quad4 or
+mapped P1 predicates. `ValidateP1Geometry` checks the same admissibility
+contract. `ClassifyPoint` supplies status and work counts, while `PointCell`
+also supplies interpolation data for a contained point. Both take material
+coordinates. The caller applies the inverse pose once. A failed mapped
+certificate stays uncertain. Point preparation allocates no boundary mesh.
+`PrepareP1Cover` prepares posed direct cells with a shared vertex cache or
+a mapped volume with the declared boundary budget. Mixed patches can build
+the additional Tet4 boundary data lazily.
+
 All P1 registry types expose nodal convex bounds, shape-function reference
 evaluation and Jacobian evaluation. Certified point/cell, cell/box and clipping
 operations support `Line2`, `Tri3`, `Tet4` and planar strictly convex `Quad4`.

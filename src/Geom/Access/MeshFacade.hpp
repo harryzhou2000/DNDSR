@@ -2,6 +2,8 @@
 
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include "DNDS/Runtime/Array/ArrayView.hpp"
+#include <algorithm>
 #include <variant>
 
 namespace DNDS::Geom
@@ -24,6 +26,23 @@ namespace DNDS::Geom
         CellFaceIncidenceView _incidence;
         int _dim;
         index _owned, _local, _faces;
+
+        void CheckIncidence() const
+        {
+            _incidence.ValidateDevice(Runtime::Device::Host());
+            DNDS_check_throw_info(_owned >= 0 && _local >= _owned && _faces >= 0 &&
+                                      _incidence.cellFaces.owned.RowCount() == _owned &&
+                                      _incidence.faceCells.RowCount() == _faces && _incidence.faceInfo.RowCount() == _faces,
+                                  "mesh facade requires complete owned incidence");
+        }
+        void CheckCell(index cell) const
+        {
+            DNDS_check_throw_info(cell >= 0 && cell < _local, "cell outside mesh");
+        }
+        void CheckFace(index face) const
+        {
+            DNDS_check_throw_info(face >= 0 && face < _faces, "face outside mesh");
+        }
 
         static MeshPointMap Map(const UnstructuredMeshView &view, index row, bool face, const tPoint &reference)
         {
@@ -93,11 +112,25 @@ namespace DNDS::Geom
               _owned(view.NumCell()), _local(view.NumCellProc()), _faces(view.NumFaceProc())
         {
             DNDS_check_throw_info(_dim == 2 || _dim == 3, "mesh facade requires 2D or 3D");
+            DNDS_check_throw_info(view.HasRelation(MeshRelation::CellFaces) && view.HasRelation(MeshRelation::FaceCells) &&
+                                      view.HasRelation(MeshRelation::FaceNodes),
+                                  "mesh facade requires a face-enabled native read");
+            CheckIncidence();
         }
         template <int dim>
         explicit MeshFacadeView(Cartesian::CartesianMeshView<dim> view)
-            : _native(view), _incidence(view.Incidence()), _dim(dim), _owned(view.ownedCells),
-              _local(view.localCells), _faces(view.localFaces) {}
+            : _native(view), _dim(dim), _owned(view.ownedCells),
+              _local(view.localCells), _faces(view.localFaces)
+        {
+            Runtime::ValidateViewDevices(Runtime::Device::Host(), view.cellKeys, view.faceKeys, view.normalSigns);
+            DNDS_check_throw_info(view.publicationIdentity && view.ownedFaces >= 0 && view.ownedFaces <= _faces &&
+                                      view.cellKeys.RowCount() == _local && view.normalSigns.RowCount() == _faces &&
+                                      view.faceKeys.RowCount() == _faces && view.faceCells.RowCount() == _faces &&
+                                      view.faceInfo.RowCount() == _faces,
+                                  "mesh facade requires a complete Cartesian read");
+            _incidence = view.Incidence();
+            CheckIncidence();
+        }
 
         int Dimension() const { return _dim; }
         index NumOwned() const { return _owned; }
@@ -110,9 +143,10 @@ namespace DNDS::Geom
         }
         auto FaceCells(index face) const
         {
-            DNDS_check_throw_info(face >= 0 && face < _faces, "face outside mesh");
+            CheckFace(face);
             const auto parents = _incidence.FaceCells(face);
-            DNDS_check_throw_info(parents[0] >= 0 && (parents[1] >= 0 || parents[1] == UnInitIndex),
+            DNDS_check_throw_info(parents[0] >= 0 && parents[0] < _local &&
+                                      ((parents[1] >= 0 && parents[1] < _local) || parents[1] == UnInitIndex),
                                   "face parent outside requested closure");
             return parents;
         }
@@ -120,21 +154,31 @@ namespace DNDS::Geom
         {
             const auto faces = CellFaces(cell);
             DNDS_check_throw_info(slot >= 0 && size_t(slot) < faces.size(), "invalid cell-face slot");
+            CheckFace(faces[slot]);
             return faces[slot];
         }
         bool IsBack(index cell, rowsize slot) const { return _incidence.CellIsFaceBack(cell, FaceAt(cell, slot), slot); }
         index Neighbor(index cell, rowsize slot) const { return _incidence.CellFaceOther(cell, FaceAt(cell, slot), slot); }
-        int Zone(index face) const { return _incidence.GetFaceZone(face); }
+        int Zone(index face) const
+        {
+            CheckFace(face);
+            return _incidence.GetFaceZone(face);
+        }
         Elem::ElemType CellType(index cell) const
         {
+            CheckCell(cell);
             if (const auto *u = std::get_if<UnstructuredMeshView>(&_native))
                 return u->GetCellElement(cell).type;
             return _dim == 2 ? Elem::Quad4 : Elem::Hex8;
         }
-        Elem::ElemType FaceType(index face) const { return _incidence.faceInfo(face, 0).getElemType(); }
+        Elem::ElemType FaceType(index face) const
+        {
+            CheckFace(face);
+            return _incidence.faceInfo(face, 0).getElemType();
+        }
         MeshPointMap CellMap(index cell, const tPoint &reference) const
         {
-            DNDS_check_throw_info(cell >= 0 && cell < _local, "cell outside mesh");
+            CheckCell(cell);
             return std::visit([&](const auto &view)
                               { return Map(view, cell, false, reference); }, _native);
         }
@@ -189,12 +233,12 @@ namespace DNDS::Geom
 
         class Read
         {
+            friend class MeshFacade;
             using Lease = std::variant<MeshReadAccess, Cartesian::CartesianTreeMesh<2>::Read, Cartesian::CartesianTreeMesh<3>::Read>;
             Lease _lease;
             EntitySpace _cells;
             EntitySpace::NumberingRead _numbering;
 
-        public:
             Read(const std::shared_ptr<UnstructuredMesh> &mesh, const MeshReadRequirements &requirements)
                 : _lease(mesh->AcquireRead(requirements)), _cells(mesh->Entities(EntityKind::Cell)),
                   _numbering(_cells.ReadNumbering()) {}
@@ -207,6 +251,8 @@ namespace DNDS::Geom
                                           !requirements.cellFaceNeighbors,
                                       "Cartesian facade cannot provide requested unstructured groups");
             }
+
+        public:
             const EntitySpace &Cells() const { return _cells; }
             template <class F>
             decltype(auto) VisitTyped(F &&fn) const

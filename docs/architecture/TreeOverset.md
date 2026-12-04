@@ -49,6 +49,22 @@ octree on initial admission and after adaptation. A standalone field also
 checks actual balance. Face 2:1 suffices in 2D. A reusable layout pins the
 tree publication and ownership, while each field binds the root and epoch.
 
+Each source leaf has at most one record per body. Construction rejects
+duplicates before evaluating the corner patches. The field owns the immutable
+trace rows and one categorical label per owned leaf. Reusing a search layout
+creates a fresh label identity. A foreign label handle fails validation even
+when the two fields share their tree, revision and row count. Only the
+internal trace construction route exchanges partial corner records.
+
+`Assembly::ForegroundGuard` returns the physical box used by the FG selector
+for an owned material row. `AssemblyMargins::GuardRadius` uses displacement
+for A and outward displacement plus half-clearance for either shared policy.
+`DecisionMode` distinguishes the staircase, all-node control, categorical
+owner and finite-gap cases. Read the eroded permission for the staircase
+and the base permission for a categorical decision. A finite-gap decision
+uses the intersection of the individual guard and leaf. Its outcome depends
+on that guard, so a single leaf owner cannot describe it.
+
 `PiecewiseQ1::Evaluate` encloses the exact represented score in
 `Q1Value::represented`. The FG interpolation adapter supplies each actual
 corner's inverse-map, nodal and interpolation error. A synthetic knot or
@@ -180,6 +196,11 @@ flowchart TD
 `SpatialOverlay::Build` locates complete padded cell boxes through the BG tree.
 It sends arithmetic headers to touched BG owners, then sends geometry/error
 payload once per unique `(source rank, source row)` requested on each BG rank.
+`MaterialPayload` encodes 24 coordinate slots, eight distances, eight nodal
+errors and one cell interpolation error. All 41 real slots survive a round
+trip, including unused P1 slots. Solid migration prefixes body, element type
+and persistent ID as three 64-bit words and copies each real's bit pattern.
+This gives 328 bytes per routed geometry row and 352 per migrated solid.
 All leaf incidences remain present and borrow the corresponding immutable
 geometry row; retain the overlay when copying an incidence descriptor. Cached
 posed bounds likewise use unique geometry rows. The separate full incidence
@@ -401,12 +422,28 @@ updates. Adaptation or redistribution creates a new association; old epochs
 keep their old fields and halos valid. A new active mask still has a new
 assembly identity even when the underlying BG field order is retained.
 
+Construct managers collectively in the same order on one coupling context.
+A retained Runtime tag identifies the manager and a serial identifies each
+preparation from the current epoch. Building active views, attaching a
+consumer, committing and discarding agree on the action and preparation
+before starting their respective collectives. Several pending preparations
+can share epoch and time IDs. Use each pending handle on the same ranks and
+only destroy a moved-from handle.
+
 Consumers attach an owning state token and a local validation callback after
 completing their field transfers and plan construction. `Commit()` checks the
 unchanged destination epoch, source/candidate mesh publications, field value and
 layout versions, and consumer readiness collectively before one nonthrowing
 epoch-pointer assignment. Consumers obtain the complete bundle through that
 epoch; separately held external solver handles are not automatically published.
+The callback runs outside the publication lock and may read `Current()`.
+It must be read-only and local. After validation the manager locks the
+destination, checks live wrapper bindings and registered slots, and votes
+on readiness even when optional Runtime preflight is disabled. Finish
+stationary field writes before preparing an update. Wrapper replacement,
+movement or mutation during preparation invalidates the pending publication.
+FG members complete their subgroup work before the coupling vote.
+An exception pointer carries failure independently of its text or type.
 The publication bundle owns geometry and consumers separately. A consumer that
 depends on an epoch retains `GeometryOnly()`; `ActiveAssembly::Build` takes this
 dependency view automatically. Geometry does not own its consumers, preventing

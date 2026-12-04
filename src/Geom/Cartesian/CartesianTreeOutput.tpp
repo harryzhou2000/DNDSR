@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Geom/IO/ArchiveProtocol.hpp"
 #include "Geom/IO/VTKHDFOutput.hpp"
 
 namespace DNDS::Geom::Cartesian
@@ -9,7 +10,8 @@ namespace DNDS::Geom::Cartesian
         const VTKHDFArrayList &cellArrays, const Runtime::Array<uint8_t> &holes,
         bool includeHoles, const VTKHDFSettings &settings) const
     {
-        const auto &tree = Topology(); const MPIInfo mpi(tree.Context()->Communicator());
+        const auto &tree = Topology();
+        const MPIInfo mpi(tree.Context()->Communicator());
         constexpr index corners = 1 << dim;
         NativeMeshOutput output;
         const index cells = tree.OwnedCount(), points = CheckedSize::Multiply(cells, corners);
@@ -24,7 +26,8 @@ namespace DNDS::Geom::Cartesian
                 global = CheckedSize::Add(global, index(offsets[size_t(rank)][0]));
             }
         });
-        output.cellOffset = offset; output.nodeOffset = CheckedSize::Multiply(offset, corners);
+        output.cellOffset = offset;
+        output.nodeOffset = CheckedSize::Multiply(offset, corners);
         output.globalCells = global;
         output.globalNodes = output.globalConnectivity = CheckedSize::Multiply(global, corners);
         std::vector<uint8_t> flags, hidden;
@@ -32,10 +35,14 @@ namespace DNDS::Geom::Cartesian
         {
             DNDS_check_throw_info(holes.GetDevice() == Runtime::Device::Host() && holes.RowCount() == cells &&
                 !holes.Layout().IsVariable() && holes.Layout().Width() == 1, "Cartesian output needs owned scalar holes");
-            const auto read = holes.Read(); flags.resize(size_t(cells)); hidden.resize(size_t(cells));
+            const auto read = holes.Read();
+            flags.resize(size_t(cells));
+            hidden.resize(size_t(cells));
             output.coordinates = Runtime::Array<real>(Runtime::RowLayout::Dense(size_t(points), 3));
-            output.pointSourceRows.resize(size_t(points)); output.connectivity.resize(size_t(points));
-            output.offsets.resize(size_t(cells + 1)); output.types.assign(size_t(cells), dim == 2 ? 9 : 12);
+            output.pointSourceRows.resize(size_t(points));
+            output.connectivity.resize(size_t(points));
+            output.offsets.resize(size_t(cells + 1));
+            output.types.assign(size_t(cells), dim == 2 ? 9 : 12);
             auto coordinates = output.coordinates.Write();
             constexpr unsigned permutation[]{0, 1, 3, 2, 4, 5, 7, 6};
             Eigen::Matrix<real, dim, dim> axes;
@@ -50,13 +57,15 @@ namespace DNDS::Geom::Cartesian
                 flags[size_t(row)] = read.View()(row, 0);
                 DNDS_check_throw_info(flags[size_t(row)] <= 1, "Cartesian output holes must be binary");
                 hidden[size_t(row)] = flags[size_t(row)] ? 32 : 0; // vtkDataSetAttributes::HIDDENCELL
-                const auto key = tree.OwnedNode(row); const auto side = tree.Topology().Side(key);
+                const auto key = tree.OwnedNode(row);
+                const auto side = tree.Topology().Side(key);
                 for (index corner = 0; corner < corners; ++corner)
                 {
                     Point<dim> normalized{};
                     for (int axis = 0; axis < dim; ++axis)
                         normalized[axis] = (key.anchor[axis] + (((permutation[corner] ^ flip) >> axis) & 1u) * double(side)) * scale;
-                    const auto world = Root().World(normalized); const auto point = row * corners + corner;
+                    const auto world = Root().World(normalized);
+                    const auto point = row * corners + corner;
                     for (int axis = 0; axis < 3; ++axis) coordinates.View()(point, axis) = axis < dim ? world[axis] : 0;
                     output.pointSourceRows[size_t(point)] = point;
                     output.connectivity[size_t(point)] = output.nodeOffset + point;
@@ -66,7 +75,8 @@ namespace DNDS::Geom::Cartesian
             output.offsets.back() = output.nodeOffset + points;
         });
         Runtime::Detail::IOAgree(includeHoles ? "include" : "hide", mpi, false);
-        VTKHDFExtraFields extra; extra.cellArrays = cellArrays;
+        VTKHDFExtraFields extra;
+        extra.cellArrays = cellArrays;
         extra.cellBytes.emplace_back("Hole", SpanView<const uint8_t>(flags.data(), flags.size()));
         if (!includeHoles) extra.cellBytes.emplace_back("vtkGhostType", SpanView<const uint8_t>(hidden.data(), hidden.size()));
         Geom::WriteVTKHDF(output, mpi, 0, std::move(filename), std::move(series), time, settings, extra);

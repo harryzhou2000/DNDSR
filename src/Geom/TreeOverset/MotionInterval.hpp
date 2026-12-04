@@ -109,11 +109,9 @@ namespace DNDS::Geom::TreeOverset
         {
             const auto &cell = _state->assembly.Overlay().Owned().at(ownedRow);
             const auto pose = Poses(lambda)[cell.body];
-            if (cell.Geometry().GetCapabilities().pointCell)
-                return ElementsGeometry::PosedGeometryView(cell.Geometry(), pose).PointCell(worldPoint);
             const auto &settings = _state->assembly.Overlay().GeometrySettings();
-            return ElementsGeometry::MappedP1Geometry::Prepare(cell.Geometry(), settings.maximumRelativeJacobianDeviation)
-                .PointCell(pose.Inverse(ElementsGeometry::GeometryPoint::FromCoordinates(worldPoint)), settings.exclusion);
+            const auto geometry = ElementsGeometry::PreparedP1Point::Prepare(cell.Geometry(), settings);
+            return geometry.PointCell(pose.Inverse(ElementsGeometry::GeometryPoint::FromCoordinates(worldPoint)));
         }
     };
 }

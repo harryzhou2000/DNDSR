@@ -294,6 +294,13 @@ namespace DNDS::Geom
             return EntityField(current->space, current->values, current->schema, current->HostContext());
         }
 
+        /// A registration retains its original slot even if this field wrapper
+        /// is moved or rebound. Check the live wrapper separately at publication.
+        bool OwnsRegistration(const CompanionAttachment &attachment) const
+        {
+            return _slot && _slot.get() == attachment.destination;
+        }
+
         /// Register this association for detached migration. The default
         /// preserves the source storage family and stride/capacity; compaction
         /// or a different table/padded shape must be requested explicitly.

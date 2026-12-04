@@ -6,6 +6,7 @@
 #include "Geom/Cartesian/RootQueryGeometry.hpp"
 #include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
+#include "Geom/Cartesian/DistributedSizeField.hpp"
 #include "Geom/TreeOverset/ActiveCellFaces.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
@@ -155,6 +156,23 @@ static void CheckMesh(D::SfcOrdering order, bool adaptive)
     CHECK(access.Cells().SameOrder(cellSpace.Cells()));
     CHECK(common.Dimension() == dim);
     CHECK_THROWS(common.CellFaces(view.ownedCells));
+    CHECK_THROWS(common.Zone(-1));
+    CHECK_THROWS(common.Zone(common.NumFaces()));
+    CHECK_THROWS(common.CellType(-1));
+    CHECK_THROWS(common.CellType(common.NumLocal()));
+    CHECK_THROWS(common.FaceType(-1));
+    CHECK_THROWS(common.FaceType(common.NumFaces()));
+    CHECK_THROWS(common.FaceAt(0, -1));
+    CHECK_THROWS(common.Neighbor(0, 24));
+    auto truncated = view;
+    truncated.cellFaces.rows = view.ownedCells + 1;
+    CHECK_THROWS(DNDS::Geom::MeshFacadeView{truncated});
+    auto misplaced = view;
+    misplaced.faceCells.device = R::Device::CUDA(0);
+    CHECK_THROWS(DNDS::Geom::MeshFacadeView{misplaced});
+    misplaced = view;
+    misplaced.cellKeys.device = R::Device::CUDA(0);
+    CHECK_THROWS(DNDS::Geom::MeshFacadeView{misplaced});
     C::CartesianAdjacency<dim> adjacency(cellSpace, true, true);
     const auto cached = adjacency.AcquireRead();
     const auto fast = cached.Incidence();
@@ -486,6 +504,112 @@ static void CheckSizeUpdate(D::SfcOrdering order)
     CHECK_NOTHROW(C::CartesianTreeMesh<dim>::Build(moved, root));
     CHECK_THROWS(C::PrepareSizeUpdate<dim>(initial, root, C::ConstantSize<dim>(.01), 1, settings));
     CHECK_THROWS(C::PrepareSizeUpdate<dim>(initial, root, field, 999, settings));
+}
+
+TEST_CASE("Analytic sizing can coarsen an initial tree to a tighter depth limit")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    C::SizeUpdateSettings settings;
+    settings.minimumSide = .25;
+    settings.maximumLevel = 2;
+    settings.balanceRoundLimit = 4;
+    const auto field = C::ConstantSize<2>(.25);
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        const auto fine = D::DistributedDyadicTree<2>::Uniform(context, 4, 3, order);
+        const auto coarse = C::PrepareSizeUpdate<2>(fine, {}, field, 1, settings);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(coarse.OwnedCount(), mpi.comm) == 16);
+        for (DNDS::index row = 0; row < coarse.OwnedCount(); ++row)
+            CHECK(coarse.OwnedNode(row).level == settings.maximumLevel);
+
+        auto retained = settings;
+        retained.allowCoarsening = false;
+        CHECK_THROWS(C::PrepareSizeUpdate<2>(fine, {}, field, 1, retained));
+        CHECK_THROWS(C::PrepareDistributedSizeUpdate<2>(fine, {}, {}, .25, 1, settings));
+    }
+}
+
+TEST_CASE("Rank-local dirty support remains complete across refinement redistribution")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        const auto initial = D::DistributedDyadicTree<2>::Uniform(context, 4, 0, order);
+        C::SizeUpdateSettings settings;
+        settings.minimumSide = 1. / 16;
+        settings.maximumLevel = 4;
+        settings.balanceRoundLimit = 8;
+        settings.redistributeRefinement = true;
+        settings.allowCoarsening = false;
+        const auto field = C::ConstantSize<2>(.125);
+        C::SizeUpdateCounters reference, measured;
+        const auto full = C::PrepareSizeUpdate<2>(initial, {}, field, 1, settings, {}, &reference);
+        std::vector<C::Box<2>> dirty;
+        if (initial.OwnedCount())
+            dirty.push_back({{0, 0}, {1, 1}});
+        settings.fullScan = false;
+        const auto updated = C::PrepareSizeUpdate<2>(initial, {}, field, 1, settings, dirty, &measured);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(updated.OwnedCount(), mpi.comm) == 64);
+        CHECK(updated.IsBalanced(settings.balanceMode));
+        CHECK(updated.Directory().Cuts() == full.Directory().Cuts());
+        CHECK(measured.localProviderCalls == reference.localProviderCalls);
+        CHECK(measured.migration.sentBytes == reference.migration.sentBytes);
+        for (DNDS::index row = 0; row < updated.OwnedCount(); ++row)
+            CHECK(updated.OwnedNode(row).level == 3);
+    }
+}
+
+TEST_CASE("Rotated dirty refinement and split sibling coarsening match the full scan")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    C::CartesianRoot<2> root;
+    root.origin = {.3, -.2};
+    root.axes = {{{.8, -.6}, {.6, .8}}};
+    const auto center = root.World({.1, .1});
+    const C::Box<2> patch{{center[0] - .02, center[1] - .02}, {center[0] + .02, center[1] + .02}};
+    const auto field = C::BoxSize<2>(patch, .0625, 1.);
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        const auto initial = D::DistributedDyadicTree<2>::Uniform(context, 4, 1, order);
+        C::SizeUpdateSettings settings;
+        settings.minimumSide = 1. / 16;
+        settings.maximumLevel = 4;
+        settings.balanceRoundLimit = 8;
+        settings.redistributeRefinement = true;
+        C::SizeUpdateCounters reference, measured;
+        const auto coarse = C::PrepareSizeUpdate<2>(initial, root, C::ConstantSize<2>(1.), 1, settings, {}, &reference);
+        std::vector<C::Box<2>> dirty;
+        if (initial.OwnedCount())
+            dirty.push_back({{-1., -1.}, {2., 2.}});
+        settings.fullScan = false;
+        const auto merged = C::PrepareSizeUpdate<2>(initial, root, C::ConstantSize<2>(1.), 1, settings, dirty, &measured);
+        CHECK(measured.coarseningRounds == 1);
+        CHECK(merged.Directory().Cuts() == coarse.Directory().Cuts());
+        CHECK(measured.localProviderCalls == reference.localProviderCalls);
+        CHECK(measured.coarseningExchange.sentRows == reference.coarseningExchange.sentRows);
+
+        settings.fullScan = true;
+        const auto full = C::PrepareSizeUpdate<2>(coarse, root, field, 1, settings, {}, &reference);
+        settings.fullScan = false;
+        dirty.clear();
+        if (merged.OwnedCount())
+            dirty.push_back(patch);
+        const auto changed = C::PrepareSizeUpdate<2>(merged, root, field, 1, settings, dirty, &measured);
+        CHECK(changed.IsBalanced(settings.balanceMode));
+        CHECK(changed.Directory().Cuts() == full.Directory().Cuts());
+        CHECK(measured.refinementRounds == 4);
+        CHECK(measured.localProviderCalls == reference.localProviderCalls);
+        CHECK(measured.migration.sentRows == reference.migration.sentRows);
+        CHECK(measured.migration.receivedRows == reference.migration.receivedRows);
+        CHECK(changed.OwnedCount() == full.OwnedCount());
+        for (DNDS::index row = 0; row < std::min(changed.OwnedCount(), full.OwnedCount()); ++row)
+        {
+            const auto key = changed.OwnedNode(row);
+            CHECK(key == full.OwnedNode(row));
+            CHECK(key.level <= settings.maximumLevel);
+            CHECK(std::ldexp(root.side, -int(key.level)) >= settings.minimumSide);
+        }
+    }
 }
 
 TEST_CASE("Cartesian size envelopes drive bounded adaptive initialization and stable incremental updates")

@@ -1,8 +1,10 @@
 #pragma once
 
 #include "RootQueryGeometry.hpp"
+#include "RootAgreement.hpp"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include <functional>
+#include <map>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -74,6 +76,8 @@ namespace DNDS::Geom::Cartesian
         double minimumSide = 0;
         unsigned maximumLevel = 0;
         bool allowCoarsening = true;
+        /// With redistribution the provider must be available on every new
+        /// owner and a full scan overrides this flag.
         bool fullScan = true;
         unsigned balanceRoundLimit = 0;
         bool redistributeRefinement = false;
@@ -90,10 +94,110 @@ namespace DNDS::Geom::Cartesian
         uint64_t peakLocalLeaves = 0;
     };
 
-    /// Prepare size changes on the supplied tree. Incremental mode evaluates
-    /// the field only on changed regions (including candidate parent regions),
-    /// but still charges a full local scan and complete balance scans. Caller
-    /// certifies that the union of dirty boxes encloses every provider change.
+    namespace SizeDetail
+    {
+        inline void Accumulate(DyadicTree::TreeQueryCounters &to, const DyadicTree::TreeQueryCounters &from)
+        {
+            to.routeNodeVisits += from.routeNodeVisits;
+            to.localNodeVisits += from.localNodeVisits;
+            to.servedQueries += from.servedQueries;
+            to.exchange += from.exchange;
+        }
+
+        /// Validate the requested depth and floor independently of the current
+        /// leaves. The analytic provider may coarsen a finer source tree.
+        template <int dim>
+        void ValidateLimits(const DyadicTree::DistributedDyadicTree<dim> &tree, const CartesianRoot<dim> &root,
+                            const SizeUpdateSettings &settings)
+        {
+            DNDS_check_throw_info(unsigned(settings.balanceMode) >= 1 && unsigned(settings.balanceMode) <= 3,
+                                  "invalid size update balance connectivity");
+            DNDS_check_throw_info(std::isfinite(settings.minimumSide) && settings.minimumSide > 0 &&
+                                      settings.maximumLevel <= tree.Topology().Height(),
+                                  "invalid size update limits");
+            DNDS_check_throw_info(std::ldexp(root.side, -int(settings.maximumLevel)) >= settings.minimumSide,
+                                  "maximum level violates BG side floor");
+        }
+
+        template <int dim>
+        void ValidateLeafLevels(const DyadicTree::DistributedDyadicTree<dim> &tree, unsigned maximumLevel)
+        {
+            for (index row = 0; row < tree.OwnedCount(); ++row)
+                DNDS_check_throw_info(tree.OwnedNode(row).level <= maximumLevel,
+                                      "BG tree exceeds admitted depth");
+        }
+
+        /// Collective. Reject parents that balance would immediately split.
+        template <int dim>
+        DyadicTree::DistributedDyadicTree<dim> Coarsen(const DyadicTree::DistributedDyadicTree<dim> &tree,
+                                                       std::vector<uint8_t> &eligible, const SizeUpdateSettings &settings,
+                                                       SizeUpdateCounters &measured)
+        {
+            std::vector<DyadicTree::DyadicNodeKey<dim>> parents;
+            std::map<DyadicTree::DyadicNodeKey<dim>, size_t> parentIndices;
+            const auto context = tree.Context();
+            context->LocalStage([&]
+                                {
+                for (index row = 0; row < tree.OwnedCount(); ++row)
+                    if (eligible[size_t(row)])
+                    {
+                        const auto parent = *tree.Topology().Parent(tree.OwnedNode(row));
+                        if (parentIndices.emplace(parent, parents.size()).second)
+                            parents.push_back(parent);
+                    } });
+            const auto neighbors = tree.BoundaryLeafNeighbors(parents, settings.balanceMode);
+            Accumulate(measured.balance.queries, neighbors.counters);
+            context->LocalStage([&]
+                                {
+                const auto read = neighbors.leaves.Read();
+                std::vector<uint8_t> compatible(parents.size(), 1);
+                for (size_t query = 0; query < parents.size(); ++query)
+                    for (const auto &neighbor : read.View()[index(query)])
+                        if (neighbor.key.level > parents[query].level + 1)
+                            compatible[query] = 0;
+                for (index row = 0; row < tree.OwnedCount(); ++row)
+                    if (eligible[size_t(row)])
+                    {
+                        const auto parent = *tree.Topology().Parent(tree.OwnedNode(row));
+                        eligible[size_t(row)] = compatible[parentIndices.at(parent)];
+                    } });
+            return tree.CoarsenOwned(eligible, nullptr, &measured.coarseningExchange);
+        }
+
+        /// Collective if redistribution is enabled. Count both peak populations.
+        template <int dim>
+        void AfterRefinement(DyadicTree::DistributedDyadicTree<dim> &tree, const SizeUpdateSettings &settings,
+                             SizeUpdateCounters &measured)
+        {
+            measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(tree.OwnedCount()));
+            if (!settings.redistributeRefinement)
+                return;
+            std::vector<double> weights;
+            tree.Context()->LocalStage([&]
+                                       { weights.assign(size_t(tree.OwnedCount()), 1.); });
+            tree = tree.Repartition(tree.WeightedCuts(weights), nullptr, &measured.migration);
+            measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(tree.OwnedCount()));
+        }
+
+        /// Collective. Preserve the coarsening admission queries in the totals.
+        template <int dim>
+        void FinishBalance(DyadicTree::DistributedDyadicTree<dim> &tree, const SizeUpdateSettings &settings,
+                           SizeUpdateCounters &measured)
+        {
+            const auto admission = measured.balance.queries;
+            tree = tree.Balance(settings.balanceMode, settings.balanceRoundLimit, &measured.balance, settings.redistributeRefinement);
+            Accumulate(measured.balance.queries, admission);
+            measured.migration += measured.balance.migration;
+            measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, measured.balance.peakLocalLeaves);
+            tree.Context()->LocalStage([&]
+                                       { ValidateLeafLevels(tree, settings.maximumLevel); });
+        }
+    }
+
+    /// Matching collective. With retained placement each owner must supply
+    /// dirty support for every changed leaf and candidate parent it evaluates.
+    /// Redistribution uses a full scan because children can acquire new owners.
+    /// All modes scan local rows and perform complete balance scans.
     template <int dim>
     DyadicTree::DistributedDyadicTree<dim> PrepareSizeUpdate(
         DyadicTree::DistributedDyadicTree<dim> tree, const CartesianRoot<dim> &root,
@@ -109,27 +213,12 @@ namespace DNDS::Geom::Cartesian
         const auto maxFloor = MPI::AllreduceValue<MPI::Reduction::Max>(floor, context->Communicator());
         context->LocalStage([&]
                             {
-            root.Validate();
-            DNDS_check_throw_info(unsigned(settings.balanceMode) >= 1 && unsigned(settings.balanceMode) <= 3, "invalid size update balance connectivity");
-            DNDS_check_throw_info(field && floor > 0 && std::isfinite(floor) && minFloor == maxFloor &&
-                settings.maximumLevel <= tree.Topology().Height(), "invalid size update contract");
-            DNDS_check_throw_info(std::ldexp(root.side, -int(settings.maximumLevel)) >= floor,
-                "maximum level would violate the prescribed BG side floor");
+            SizeDetail::ValidateLimits(tree, root, settings);
+            DNDS_check_throw_info(field && minFloor == maxFloor, "invalid size provider or inconsistent floor");
             for (const auto &box : dirty)
                 for (int axis = 0; axis < dim; ++axis)
                     DNDS_check_throw_info(std::isfinite(box.lower[axis]) && std::isfinite(box.upper[axis]) && box.lower[axis] <= box.upper[axis], "invalid dirty size region"); });
-        std::array<double, dim * dim + dim + 1> rootData{};
-        size_t rootSlot = 0;
-        for (auto value : root.origin)
-            rootData[rootSlot++] = value;
-        for (const auto &row : root.axes)
-            for (auto value : row)
-                rootData[rootSlot++] = value;
-        rootData[rootSlot] = root.side;
-        auto rootLower = rootData, rootUpper = rootData;
-        MPI::AllreduceInPlace<MPI::Reduction::Min>(rootLower, context->Communicator());
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(rootUpper, context->Communicator());
-        context->Preflight(rootLower == rootUpper, "size update root differs between ranks");
+        AgreeRoot(context, root);
         const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
         const auto worldBounds = [&](const DyadicTree::DyadicNodeKey<dim> &key)
         {
@@ -143,7 +232,7 @@ namespace DNDS::Geom::Cartesian
         measured.peakLocalLeaves = uint64_t(tree.OwnedCount());
         auto affected = [&](const Box<dim> &box)
         {
-            if (settings.fullScan)
+            if (settings.fullScan || settings.redistributeRefinement)
                 return true;
             return std::any_of(dirty.begin(), dirty.end(), [&](const auto &region)
                                { return region.Intersects(box); });
@@ -175,36 +264,7 @@ namespace DNDS::Geom::Cartesian
                         if (!affected(box) || (coarseningAllowed && !coarseningAllowed(*parent))) continue;
                         eligible[size_t(row)] = std::ldexp(root.side, -int(parent->level)) <= evaluate(box).lower;
                     } });
-                // Keep refinement required by existing fine neighbors. Without
-                // this admission, each unchanged update could coarsen graded
-                // cells only to recreate them immediately during balance.
-                std::vector<DyadicTree::DyadicNodeKey<dim>> parents;
-                std::map<DyadicTree::DyadicNodeKey<dim>, size_t> parentIndices;
-                context->LocalStage([&]
-                                    {
-                    for (index row = 0; row < tree.OwnedCount(); ++row)
-                        if (eligible[size_t(row)])
-                        {
-                            const auto parent = *tree.Topology().Parent(tree.OwnedNode(row));
-                            const auto inserted = parentIndices.emplace(parent, parents.size());
-                            if (inserted.second)
-                                parents.push_back(parent);
-                        } });
-                const auto parentNeighbors = tree.BoundaryLeafNeighbors(parents, settings.balanceMode);
-                measured.balance.queries.routeNodeVisits += parentNeighbors.counters.routeNodeVisits;
-                measured.balance.queries.localNodeVisits += parentNeighbors.counters.localNodeVisits;
-                measured.balance.queries.servedQueries += parentNeighbors.counters.servedQueries;
-                measured.balance.queries.exchange += parentNeighbors.counters.exchange;
-                context->LocalStage([&]
-                                    {
-                    const auto read = parentNeighbors.leaves.Read();
-                    std::vector<uint8_t> compatible(parentIndices.size(), 1);
-                    for (size_t query = 0; query < parents.size(); ++query)
-                        for (const auto &neighbor : read.View()[index(query)])
-                            if (neighbor.key.level > parents[query].level + 1) compatible[query] = 0;
-                    for (index row = 0; row < tree.OwnedCount(); ++row)
-                        if (eligible[size_t(row)]) eligible[size_t(row)] = compatible[parentIndices.at(*tree.Topology().Parent(tree.OwnedNode(row)))]; });
-                auto next = tree.CoarsenOwned(eligible, nullptr, &measured.coarseningExchange);
+                auto next = SizeDetail::Coarsen(tree, eligible, settings, measured);
                 if (next.Generation() == tree.Generation())
                     break;
                 ++measured.coarseningRounds;
@@ -233,34 +293,9 @@ namespace DNDS::Geom::Cartesian
                 break;
             ++measured.refinementRounds;
             tree = std::move(next);
-            measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(tree.OwnedCount()));
-            if (settings.redistributeRefinement)
-            {
-                std::vector<double> weights;
-                context->LocalStage([&]
-                                    { weights.assign(size_t(tree.OwnedCount()), 1.); });
-                tree = tree.Repartition(tree.WeightedCuts(weights), nullptr, &measured.migration);
-                measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(tree.OwnedCount()));
-            }
+            SizeDetail::AfterRefinement(tree, settings, measured);
         }
-        DyadicTree::BalanceCounters balance;
-        tree = tree.Balance(settings.balanceMode, settings.balanceRoundLimit, &balance, settings.redistributeRefinement);
-        measured.balance.mode = balance.mode;
-        measured.balance.rounds = balance.rounds;
-        measured.balance.localRefinements = balance.localRefinements;
-        measured.balance.peakLocalLeaves = balance.peakLocalLeaves;
-        measured.balance.queries.routeNodeVisits += balance.queries.routeNodeVisits;
-        measured.balance.queries.localNodeVisits += balance.queries.localNodeVisits;
-        measured.balance.queries.servedQueries += balance.queries.servedQueries;
-        measured.balance.queries.exchange += balance.queries.exchange;
-        measured.balance.migration = balance.migration;
-        measured.migration += balance.migration;
-        measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, balance.peakLocalLeaves);
-        context->LocalStage([&]
-                            {
-            for (index row = 0; row < tree.OwnedCount(); ++row)
-                DNDS_check_throw_info(tree.OwnedNode(row).level <= settings.maximumLevel &&
-                    std::ldexp(root.side, -int(tree.OwnedNode(row).level)) >= floor, "accepted size update violates BG depth/floor"); });
+        SizeDetail::FinishBalance(tree, settings, measured);
         if (counters)
             *counters = measured;
         return tree;

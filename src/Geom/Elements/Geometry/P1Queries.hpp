@@ -86,16 +86,25 @@ namespace DNDS::Geom::ElementsGeometry
         Inverted
     };
 
+    enum class P1Backend : uint8_t
+    {
+        Unsupported,
+        Direct,
+        Planar,
+        Mapped
+    };
+
     struct GeometryCapabilities
     {
         bool firstOrder = false;
         bool bounds = false, pointCell = false, cellBox = false, clipCellBox = false;
         int dimension = 0, nodes = 0;
+        P1Backend preparation = P1Backend::Unsupported;
     };
 
     /// Capabilities extend the existing Elements registry. Quad4 predicates
     /// require a planar strictly convex geometry; warped quads and other
-    /// mapped P1 volumes retain bounds/reference evaluation only.
+    /// mapped P1 volumes have a separate certified preparation path.
     template <Elem::ElemType type>
     struct GeometryQueryTraits
     {
@@ -103,9 +112,13 @@ namespace DNDS::Geom::ElementsGeometry
         static constexpr bool firstOrder = Element::order == 1;
         static constexpr bool simplex = type == Elem::Line2 || type == Elem::Tri3 || type == Elem::Tet4;
         static constexpr bool predicates = simplex || type == Elem::Quad4;
+        static constexpr bool mapped = type == Elem::Hex8 || type == Elem::Prism6 || type == Elem::Pyramid5;
+        static constexpr P1Backend preparation = simplex ? P1Backend::Direct : type == Elem::Quad4 ? P1Backend::Planar
+                                                                           : mapped                ? P1Backend::Mapped
+                                                                                                   : P1Backend::Unsupported;
         static constexpr GeometryCapabilities Capabilities()
         {
-            return {firstOrder, firstOrder, predicates, predicates, predicates, Element::dim, Element::numNodes};
+            return {firstOrder, firstOrder, predicates, predicates, predicates, Element::dim, Element::numNodes, preparation};
         }
     };
 

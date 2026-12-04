@@ -2,6 +2,7 @@
 
 #include "MappedP1Geometry.hpp"
 #include "QuadFaceApproximation.hpp"
+#include <variant>
 
 namespace DNDS::Geom::ElementsGeometry
 {
@@ -13,6 +14,26 @@ namespace DNDS::Geom::ElementsGeometry
         MappedExclusionSettings exclusion;
         void Validate() const;
     };
+
+    /// Material-frame point queries retain no triangulation or surface budget.
+    class PreparedP1Point
+    {
+        std::variant<PreparedSimplex, MappedP1Geometry> _geometry;
+        MappedExclusionSettings _exclusion;
+
+        explicit PreparedP1Point(PreparedSimplex direct) : _geometry(std::move(direct)) {}
+        PreparedP1Point(MappedP1Geometry mapped, MappedExclusionSettings exclusion)
+            : _geometry(std::move(mapped)), _exclusion(exclusion) {}
+
+    public:
+        static PreparedP1Point Prepare(P1GeometryView cell, const P1VolumePreparationSettings &settings = {});
+        QueryStatus ValidateGeometry() const;
+        PointCellResult PointCell(const GeometryPoint &point) const;
+        /// Omits weights for direct predicates. Only status and work counts are guaranteed.
+        PointCellResult ClassifyPoint(const GeometryPoint &point) const;
+    };
+
+    QueryStatus ValidateP1Geometry(P1GeometryView cell, const P1VolumePreparationSettings &settings = {});
 
     struct P1VolumeCoverResult
     {
@@ -64,4 +85,9 @@ namespace DNDS::Geom::ElementsGeometry
                                                    const QueryBox &box, size_t maximumCells = 4096,
                                                    unsigned maximumProbes = 9);
     };
+    /// Direct/planar cells share a vertex cache. Mapped volumes require
+    /// boundary certificates only when preparing containment queries.
+    std::variant<PreparedSimplex, PreparedP1Volume> PrepareP1Cover(const PosedGeometryView &cell,
+                                                                   PreparedSimplex::VertexCache &cache,
+                                                                   const P1VolumePreparationSettings &settings);
 }

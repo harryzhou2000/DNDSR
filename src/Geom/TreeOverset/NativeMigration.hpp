@@ -3,11 +3,35 @@
 #include "PartitionPolicy.hpp"
 #include "ForegroundSnapshot.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
+#include <exception>
 #include <map>
 #include <type_traits>
 
 namespace DNDS::Geom::TreeOverset
 {
+    /// All coupling ranks enter. Members run their domain collectives first.
+    /// Only local exception propagation belongs inside the final coupling vote.
+    template <class F>
+    void RunForegroundDomain(const std::shared_ptr<Runtime::CommunicationContext> &coupling,
+                             bool member, F &&action, const char *message)
+    {
+        std::exception_ptr failure;
+        try
+        {
+            if (member)
+                action();
+        }
+        catch (...)
+        {
+            failure = std::current_exception();
+        }
+        coupling->LocalStage([&]
+                             {
+                                 if (failure)
+                                     std::rethrow_exception(failure); },
+                             message);
+    }
+
     /// CPU fields attached to one native FG. This is a typed registration
     /// catalog over EntityField, not a replacement Array/storage facility.
     /// Forked slots are private to a prepared mesh transition; source slots
@@ -39,7 +63,17 @@ namespace DNDS::Geom::TreeOverset
                 Validate(mesh);
                 return std::make_shared<Typed<T>>(this->kind, std::make_shared<EntityField<T>>(field->ForkHostSlot(mesh.Entities(this->kind))));
             }
-            CompanionEntry Register(const std::string &name) override { return field->Register(name); }
+            CompanionEntry Register(const std::string &name) override
+            {
+                auto entry = field->Register(name);
+                entry.attachment = [wrapper = field, attachment = std::move(entry.attachment)]
+                {
+                    const auto stamp = attachment();
+                    DNDS_check_throw_info(wrapper->OwnsRegistration(stamp), "native field wrapper was moved or rebound");
+                    return stamp;
+                };
+                return entry;
+            }
         };
         std::map<std::string, std::shared_ptr<Entry>> _entries;
 

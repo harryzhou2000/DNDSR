@@ -5,10 +5,14 @@
 #include "MotionInterval.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/DistributedSizeField.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
 #include <mutex>
 
 namespace DNDS::Geom::TreeOverset
 {
+    template <int dim>
+    class ActiveAssembly;
+
     struct NativeForeground
     {
         std::shared_ptr<UnstructuredMesh> mesh;
@@ -62,8 +66,35 @@ namespace DNDS::Geom::TreeOverset
     {
         using Tree = DyadicTree::DistributedDyadicTree<dim>;
         using Root = Cartesian::CartesianRoot<dim>;
+        enum class Action : uint64_t
+        {
+            PrepareInitial,
+            PrepareNext,
+            BuildActive,
+            AttachConsumer,
+            Commit,
+            Discard
+        };
+
+        struct PreparationIdentity
+        {
+            // Keep the agreed manager tag live after the destination expires.
+            // Several preparations may share both source and target epoch IDs.
+            std::shared_ptr<const int> managerTag;
+            uint64_t serial;
+            uint64_t sourceId;
+
+            void Agree(const std::shared_ptr<Runtime::CommunicationContext> &context,
+                       Action action, uint64_t argument = 0) const
+            {
+                Setup::AgreeControl(context, std::array<uint64_t, 6>{
+                                                 dim, uint64_t(*managerTag), serial, sourceId, uint64_t(action), argument});
+            }
+        };
+
         struct EpochState
         {
+            PreparationIdentity preparation;
             uint64_t id;
             OversetSettings settings;
             std::vector<NativeForeground> foreground;
@@ -79,11 +110,12 @@ namespace DNDS::Geom::TreeOverset
             std::optional<Runtime::RowTransferPlan> backgroundMigration;
             std::optional<Tree> repartitionSource;
             OversetUpdateCounters counters;
-            EpochState(uint64_t identity, OversetSettings config, std::vector<NativeForeground> fg,
+            EpochState(PreparationIdentity identity, uint64_t epochId, OversetSettings config, std::vector<NativeForeground> fg,
                        std::vector<std::optional<ForegroundSnapshot>> capture, Assembly<dim> masks,
                        MotionInterval<dim> motion, Cartesian::CartesianCellSpace<dim> mesh)
-                : id(identity), settings(std::move(config)), foreground(std::move(fg)), snapshots(std::move(capture)),
-                  assembly(std::move(masks)), interval(std::move(motion)), cartesian(mesh.Mesh()), backgroundCells(std::move(mesh)) {}
+                : preparation(std::move(identity)), id(epochId), settings(std::move(config)), foreground(std::move(fg)),
+                  snapshots(std::move(capture)), assembly(std::move(masks)), interval(std::move(motion)),
+                  cartesian(mesh.Mesh()), backgroundCells(std::move(mesh)) {}
             void Validate() const
             {
                 interval.ValidateFor(assembly);
@@ -104,6 +136,8 @@ namespace DNDS::Geom::TreeOverset
         struct Slot
         {
             std::shared_ptr<Runtime::CommunicationContext> context;
+            std::shared_ptr<const int> managerTag;
+            uint64_t nextPreparation = 0;
             std::shared_ptr<const PublishedEpoch> current;
             mutable std::mutex mutex;
             explicit Slot(std::shared_ptr<Runtime::CommunicationContext> communication) : context(std::move(communication)) {}
@@ -116,10 +150,15 @@ namespace DNDS::Geom::TreeOverset
         {
             friend class TreeOversetManager;
             friend class PreparedOversetUpdate;
+            friend class ActiveAssembly<dim>;
             std::shared_ptr<const EpochState> _state;
             std::shared_ptr<const void> _consumer;
             explicit AssemblyEpoch(std::shared_ptr<const EpochState> state, std::shared_ptr<const void> consumer = {})
                 : _state(std::move(state)), _consumer(std::move(consumer)) {}
+            void AgreeActiveBuild(size_t bodies) const
+            {
+                _state->preparation.Agree(_state->assembly.Overlay().Tree().Context(), Action::BuildActive, bodies);
+            }
 
         public:
             uint64_t Id() const { return _state->id; }
@@ -151,19 +190,22 @@ namespace DNDS::Geom::TreeOverset
             friend class TreeOversetManager;
             std::weak_ptr<Slot> _destination;
             std::shared_ptr<Runtime::CommunicationContext> _context;
+            PreparationIdentity _identity;
             std::shared_ptr<const EpochState> _source;
             std::shared_ptr<const void> _sourceConsumer, _consumer;
             std::shared_ptr<EpochState> _candidate;
             std::vector<std::function<void()>> _sourceGuards, _candidateGuards;
             std::function<void()> _consumerValidation;
             bool _terminal = false;
-            explicit PreparedOversetUpdate(const std::shared_ptr<Slot> &slot, std::shared_ptr<const EpochState> source,
-                                           std::shared_ptr<const void> sourceConsumer)
-                : _destination(slot), _context(slot->context), _source(std::move(source)), _sourceConsumer(std::move(sourceConsumer)) {}
+            PreparedOversetUpdate(const std::shared_ptr<Slot> &slot, PreparationIdentity identity,
+                                  const std::optional<AssemblyEpoch> &source)
+                : _destination(slot), _context(slot->context), _identity(std::move(identity)),
+                  _source(source ? source->_state : nullptr), _sourceConsumer(source ? source->_consumer : nullptr) {}
 
         public:
             PreparedOversetUpdate(const PreparedOversetUpdate &) = delete;
             PreparedOversetUpdate &operator=(const PreparedOversetUpdate &) = delete;
+            /// Only destruction is supported on the moved-from handle.
             PreparedOversetUpdate(PreparedOversetUpdate &&) noexcept = default;
             PreparedOversetUpdate &operator=(PreparedOversetUpdate &&) = delete;
             AssemblyEpoch Candidate() const
@@ -178,13 +220,15 @@ namespace DNDS::Geom::TreeOverset
                 return AssemblyEpoch(_source, _sourceConsumer);
             }
             /// The token owns every prepared consumer Array/plan. Validation is
-            /// local only; do consumer communication before attaching this token.
+            /// local, read-only and may call Current(). Complete all consumer
+            /// communication before attaching this token. Serialize writers.
             /// No throwing publication callback runs after the collective vote.
             void AttachConsumer(std::shared_ptr<const void> state, std::function<void()> validate)
             {
+                _identity.Agree(_context, Action::AttachConsumer);
                 _context->LocalStage([&]
                                      {
-                    DNDS_check_throw_info(!_terminal && _candidate && state && validate && !_consumer,
+                    DNDS_check_throw_info(!_terminal && _candidate && !_destination.expired() && state && validate && !_consumer,
                                           "invalid or duplicate prepared overset consumer");
                     validate(); });
                 _consumer = std::move(state);
@@ -194,22 +238,30 @@ namespace DNDS::Geom::TreeOverset
             /// PDE applications use requireConsumer=true (the default).
             AssemblyEpoch Commit(bool requireConsumer = true)
             {
-                Setup::AgreeControl(_context, std::array<uint64_t, 1>{requireConsumer});
+                _identity.Agree(_context, Action::Commit, requireConsumer);
                 const auto destination = _destination.lock();
                 std::unique_lock<std::mutex> lock;
                 std::shared_ptr<const PublishedEpoch> publication;
-                _context->LocalStage([&]
-                                     {
+                // Publication readiness is a protocol vote even when the
+                // optional transport preflight is disabled.
+                MPI::LocalStage(MPIInfo(_context->Communicator()), [&]
+                                {
                     DNDS_check_throw_info(!_terminal && _candidate && destination, "overset destination expired or update is terminal");
+                    DNDS_check_throw_info(!requireConsumer || _consumer, "consumer state is required before overset publication");
+                    // User code may read the current epoch. Guard its inputs
+                    // after the callback and hold the lock through publication.
+                    if (_consumerValidation)
+                        _consumerValidation();
                     lock = std::unique_lock<std::mutex>(destination->mutex);
                     DNDS_check_throw_info((destination->current ? destination->current->geometry : nullptr) == _source, "overset update predates the current epoch");
-                    if (_source) _source->Validate();
+                    if (_source)
+                        _source->Validate();
                     _candidate->Validate();
-                    for (const auto &guard : _sourceGuards) guard();
-                    for (const auto &guard : _candidateGuards) guard();
-                    DNDS_check_throw_info(!requireConsumer || _consumer, "consumer state is required before overset publication");
-                    if (_consumerValidation) _consumerValidation();
-                    publication=std::make_shared<const PublishedEpoch>(PublishedEpoch{_candidate,_consumer}); });
+                    for (const auto &guard : _sourceGuards)
+                        guard();
+                    for (const auto &guard : _candidateGuards)
+                        guard();
+                    publication = std::make_shared<const PublishedEpoch>(PublishedEpoch{_candidate, _consumer}); });
                 // Shared-pointer assignment cannot throw. All preparation,
                 // schema/field checks and cross-rank readiness precede it.
                 destination->current = std::move(publication);
@@ -218,6 +270,7 @@ namespace DNDS::Geom::TreeOverset
             }
             void Discard()
             {
+                _identity.Agree(_context, Action::Discard);
                 _context->LocalStage([&]
                                      { DNDS_check_throw_info(!_terminal, "overset update is already terminal"); });
                 _terminal = true;
@@ -229,10 +282,14 @@ namespace DNDS::Geom::TreeOverset
             }
         };
 
+        /// Collective construction reserves one identity on the coupling
+        /// context. All ranks construct managers in the same order.
         explicit TreeOversetManager(std::shared_ptr<Runtime::CommunicationContext> context)
         {
             DNDS_check_throw_info(context, "overset manager needs a coupling context");
-            _slot = std::make_shared<Slot>(std::move(context));
+            context->LocalStage([&]
+                                { _slot = std::make_shared<Slot>(context); });
+            _slot->managerTag = context->ReserveAgreed();
         }
         TreeOversetManager(const TreeOversetManager &) = delete;
         TreeOversetManager &operator=(const TreeOversetManager &) = delete;
@@ -250,17 +307,15 @@ namespace DNDS::Geom::TreeOverset
                                              uint64_t beginTime, uint64_t endTime, std::vector<ElementsGeometry::RigidPose> poses = {},
                                              const std::optional<BackgroundSizeUpdate> &size = {}, const std::function<void(const char *)> &checkpoint = {})
         {
-            _slot->context->Preflight(!Current(), "overset manager already has an initial epoch");
-            return Prepare({}, std::move(tree), root, std::move(foreground), std::move(solid), std::move(settings),
+            return Prepare(Begin(Action::PrepareInitial), std::move(tree), root, std::move(foreground), std::move(solid), std::move(settings),
                            std::move(motion), beginTime, endTime, std::move(poses), size, checkpoint);
         }
         PreparedOversetUpdate PrepareNext(std::vector<BodyMotion> motion, uint64_t endTime,
                                           const std::optional<BackgroundSizeUpdate> &size = {}, const std::optional<PartitionPolicy> &policy = {},
                                           const std::function<void(const char *)> &checkpoint = {})
         {
-            const auto current = Current();
-            _slot->context->Preflight(current.has_value(), "overset manager has no source interval");
-            const auto source = current->_state;
+            auto prepared = Begin(Action::PrepareNext);
+            const auto source = prepared._source;
             auto settings = source->settings;
             if (policy)
                 settings.partition = *policy;
@@ -268,12 +323,26 @@ namespace DNDS::Geom::TreeOverset
             for (const auto &cell : source->assembly.Overlay().Owned())
                 if (cell.role == MaterialRole::Solid)
                     solid.push_back(cell);
-            return Prepare(source, source->assembly.Overlay().Tree(), source->assembly.Overlay().Root(), source->foreground,
+            return Prepare(std::move(prepared), source->assembly.Overlay().Tree(), source->assembly.Overlay().Root(), source->foreground,
                            std::move(solid), std::move(settings), std::move(motion), source->interval.EndTimeId(), endTime,
-                           source->interval.Poses(1), size, checkpoint, current->_consumer);
+                           source->interval.Poses(1), size, checkpoint);
         }
 
     private:
+        PreparedOversetUpdate Begin(Action action)
+        {
+            const auto current = Current();
+            PreparationIdentity identity{_slot->managerTag, _slot->nextPreparation, current ? current->Id() : UINT64_MAX};
+            identity.Agree(_slot->context, action);
+            DNDS_check_throw_info(identity.serial != UINT64_MAX, "overset preparation serial exhausted");
+            if (action == Action::PrepareInitial)
+                DNDS_check_throw_info(!current, "overset manager already has an initial epoch");
+            else
+                DNDS_check_throw_info(current, "overset manager has no source interval");
+            ++_slot->nextPreparation;
+            return PreparedOversetUpdate(_slot, std::move(identity), current);
+        }
+
         static std::vector<std::function<void()>> Guards(const std::vector<NativeForeground> &foreground)
         {
             std::vector<std::function<void()>> result;
@@ -290,14 +359,14 @@ namespace DNDS::Geom::TreeOverset
                 }
             return result;
         }
-        PreparedOversetUpdate Prepare(std::shared_ptr<const EpochState> source, Tree tree, Root root,
+        PreparedOversetUpdate Prepare(PreparedOversetUpdate prepared, Tree tree, Root root,
                                       std::vector<NativeForeground> foreground, std::vector<MaterialCell> solid, OversetSettings settings,
                                       std::vector<BodyMotion> motion, uint64_t beginTime, uint64_t endTime,
                                       std::vector<ElementsGeometry::RigidPose> poses, const std::optional<BackgroundSizeUpdate> &size,
-                                      const std::function<void(const char *)> &checkpoint, std::shared_ptr<const void> sourceConsumer = {})
+                                      const std::function<void(const char *)> &checkpoint)
         {
             const auto context = _slot->context;
-            PreparedOversetUpdate prepared(_slot, source, std::move(sourceConsumer));
+            const auto &source = prepared._source;
             const uint64_t id = source ? source->id + 1 : 0;
             std::array<int32_t, 2 * dim> zones{};
             context->LocalStage([&]
@@ -350,17 +419,8 @@ namespace DNDS::Geom::TreeOverset
                             error = fg.fields.Get<real>(*fg.mesh, fg.interpolationErrorField);
                         }
                         else DNDS_check_throw_info(fg.fields.Size() == 0, "absent FG domain supplied fields"); });
-                    std::string failure;
-                    try
-                    {
-                        if (fg.mesh)
-                            result[body] = ForegroundSnapshot::Capture(*fg.mesh, uint32_t(body), *distance, *error, fg.fieldVersion);
-                    }
-                    catch (const std::exception &error)
-                    {
-                        failure = error.what();
-                    }
-                    context->Preflight(failure.empty(), failure.empty() ? "another FG domain failed capture" : failure.c_str());
+                    RunForegroundDomain(context, bool(fg.mesh), [&]
+                                        { result[body] = ForegroundSnapshot::Capture(*fg.mesh, uint32_t(body), *distance, *error, fg.fieldVersion); }, "another FG domain failed capture");
                 }
                 return result;
             };
@@ -375,7 +435,7 @@ namespace DNDS::Geom::TreeOverset
                     sizing.balanceMode = DyadicTree::BalanceMode::FaceEdge;
                 tree = Cartesian::PrepareDistributedSizeUpdate(tree, root, size->owned, size->backgroundCap,
                                                                size->version, sizing, &counters.size, {},
-                                                               size->requests ? &*size->requests : nullptr);
+                                                               size->requests ? &*size->requests : nullptr, source);
             }
             // A retained publication already passed admission. Check initial
             // and adapted octrees before building material support or traces.
@@ -463,8 +523,8 @@ namespace DNDS::Geom::TreeOverset
             context->LocalStage([&]
                                 {
                 prepared._candidateGuards = Guards(foreground);
-                prepared._candidate = std::make_shared<EpochState>(id, std::move(settings), std::move(foreground), std::move(snapshots),
-                                                                 std::move(assembly), std::move(interval), background);
+                prepared._candidate = std::make_shared<EpochState>(prepared._identity, id, std::move(settings), std::move(foreground),
+                                                                 std::move(snapshots), std::move(assembly), std::move(interval), background);
                 auto &next = *prepared._candidate;
                 next.before = proposal.Current(); next.accepted = std::move(metrics); next.decision = decision;
                 next.migration = decision.action == PartitionAction::Repartition ? proposal.Migration() : MigrationEstimate{};

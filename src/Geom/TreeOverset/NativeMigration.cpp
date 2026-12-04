@@ -89,23 +89,11 @@ namespace DNDS::Geom::TreeOverset
             registrations = result.fields.Register();
             input.explicitMaps.push_back({EntityKind::Cell, std::move(targetDomain)});
             handle.emplace(source); });
-        // Domain-local collectives run outside LocalStage. Every coupling rank
-        // then agrees their terminal result before returning a candidate.
-        std::string error;
-        try
-        {
-            if (source)
-            {
-                auto prepared = PreparedMeshTransition::Prepare(*handle, input, registrations, checkpoint, ghostLayers);
-                prepared.Publish(); // private handle + forked field slots only
-                result.mesh = handle->Get();
-            }
-        }
-        catch (const std::exception &failure)
-        {
-            error = failure.what();
-        }
-        coupling->Preflight(error.empty(), error.empty() ? "native FG preparation failed on another domain member" : error.c_str());
+        RunForegroundDomain(coupling, bool(source), [&]
+                            {
+                                auto prepared = PreparedMeshTransition::Prepare(*handle, input, registrations, checkpoint, ghostLayers);
+                                prepared.Publish(); // private handle + forked field slots only
+                                result.mesh = handle->Get(); }, "native FG preparation failed on another domain member");
         result.movedCells = MPI::AllreduceValue<MPI::Reduction::Sum>(moved, mpi.comm);
         return result;
     }

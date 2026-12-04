@@ -580,6 +580,26 @@ TEST_CASE("Native snapshot validates reciprocal owned faces and partial outer gh
     CHECK_THROWS(G::NativeMeshSnapshot::FromNative(outer, AllFacadeRequirements()));
 }
 
+TEST_CASE("Common mesh access requires face incidence and checks physical row ranges")
+{
+    auto mesh = NativeFacadeFixture::Make(FacadeMPI()).Publish(FacadeMPI());
+    const auto primary = mesh->AcquireRead(G::MeshReadRequirements::Primary());
+    CHECK_THROWS(G::MeshFacadeView{primary.HostView()});
+    const auto read = G::MeshFacade(mesh).AcquireRead(G::MeshReadRequirements::Primary());
+    const auto view = read.HostView();
+    REQUIRE(view.NumOwned() > 0);
+    REQUIRE_FALSE(view.CellFaces(0).empty());
+    CHECK_THROWS(view.CellFaces(-1));
+    CHECK_THROWS(view.Zone(-1));
+    CHECK_THROWS(view.Zone(view.NumFaces()));
+    CHECK_THROWS(view.CellType(-1));
+    CHECK_THROWS(view.CellType(view.NumLocal()));
+    CHECK_THROWS(view.FaceType(-1));
+    CHECK_THROWS(view.FaceType(view.NumFaces()));
+    CHECK_THROWS(view.FaceAt(0, -1));
+    CHECK_THROWS(view.Neighbor(0, DNDS::rowsize(view.CellFaces(0).size())));
+}
+
 TEST_CASE("Native publication retains aliased storage and releases it with the final scope")
 {
     auto input = NativeFacadeFixture::Make(FacadeMPI());

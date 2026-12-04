@@ -362,6 +362,10 @@ TEST_CASE("Original mapped P1 volumes have whole-domain injectivity and exact en
         CHECK(mapped.Certificate().inverseLipschitzUpper > 0);
         CHECK(mapped.Certificate().jacobianVertices == unsigned(type == E::Pyramid5 ? 4 : coordinates.cols()));
         CHECK(Q::MappedP1Geometry::Prepare(cell, 0).Certificate().status == Q::QueryStatus::Uncertain);
+        Q::P1VolumePreparationSettings strict;
+        strict.maximumRelativeJacobianDeviation = 0;
+        CHECK(Q::PreparedP1Point::Prepare(cell, strict).ValidateGeometry() == Q::QueryStatus::Uncertain);
+        CHECK(Q::ValidateP1Geometry(cell, strict) == Q::QueryStatus::Uncertain);
         // A regularity certificate alone must not quietly enable a volume
         // containment/inner-cover adapter that has not been implemented.
         CHECK(cell.ValidateGeometry() == Q::QueryStatus::Unsupported);
@@ -924,6 +928,20 @@ TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order 
         const Q::P1GeometryView shape(type, coordinates.data(), coordinates.cols());
         CHECK(shape.GetCapabilities().firstOrder);
         CHECK(shape.GetCapabilities().nodes == E::Element{type}.GetNumNodes());
+        const auto backend = shape.GetCapabilities().preparation;
+        const bool mapped = type == E::Hex8 || type == E::Prism6 || type == E::Pyramid5;
+        CHECK(backend == (mapped ? Q::P1Backend::Mapped : type == E::Quad4 ? Q::P1Backend::Planar
+                                                                           : Q::P1Backend::Direct));
+        Q::P1VolumePreparationSettings pointSettings;
+        pointSettings.maximumBoundaryTriangles = 0;
+        const auto pointOnly = Q::PreparedP1Point::Prepare(shape, pointSettings);
+        CHECK(pointOnly.ValidateGeometry() == Q::QueryStatus::Inside);
+        const auto center = Q::GeometryPoint::FromCoordinates(coordinates.rowwise().mean());
+        CHECK(pointOnly.PointCell(center).Contained());
+        CHECK(pointOnly.ClassifyPoint(center).Contained());
+        Q::PreparedSimplex::VertexCache cache;
+        const auto cover = Q::PrepareP1Cover(Q::PosedGeometryView(shape, Q::RigidPose{}), cache, {});
+        CHECK(std::holds_alternative<Q::PreparedP1Volume>(cover) == mapped);
         const auto bounds = shape.Bounds();
         for (DNDS::index node = 0; node < coordinates.cols(); ++node)
             for (int axis = 0; axis < 3; ++axis)
@@ -944,6 +962,7 @@ TEST_CASE("P1 capabilities extend the Elements registry and refuse higher-order 
     {
         const auto coordinates = E::GetStandardCoord(type);
         CHECK_FALSE(Q::Capabilities(type).firstOrder);
+        CHECK(Q::Capabilities(type).preparation == Q::P1Backend::Unsupported);
         CHECK_THROWS(Q::P1GeometryView(type, coordinates.data(), coordinates.cols()));
     }
     CHECK_THROWS(Q::Capabilities(E::UnknownElem));

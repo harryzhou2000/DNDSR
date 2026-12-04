@@ -66,13 +66,15 @@ static void CheckTransition(D::SfcOrdering order)
     const auto coarse = Tree::Uniform(context, height, 0, order);
     const auto fine = Tree::Uniform(context, height, 2, order);
     const auto a = Space(coarse), b = Space(fine);
-    C::CellActivity previous{b.Cells(), std::make_shared<int>(1), {}};
+    std::vector<uint8_t> mask;
     for (Row row = 0; row < fine.OwnedCount(); ++row)
-        previous.active.push_back(fine.OwnedNode(row).anchor[0] != 0);
+        mask.push_back(fine.OwnedNode(row).anchor[0] != 0);
+    const C::CellActivity previous(b.Cells(), mask);
+    const auto retained = previous;
     const C::CartesianTransition<dim> map(b, a, &previous);
     CheckRoute(map.Forward(), fine, coarse);
     CheckRoute(map.Inverse(), coarse, fine);
-    map.ValidateFor(b, a, previous.publication);
+    map.ValidateFor(b, a, &retained);
     CHECK_THROWS(map.ValidateFor(b, a));
     if (coarse.OwnedCount())
     {
@@ -81,10 +83,11 @@ static void CheckTransition(D::SfcOrdering order)
         CHECK(map.Forward().GainedSlots().size() == (1u << (2 * dim - 2)));
         CHECK(map.Forward().LostSlots().empty());
     }
-    auto flipped = previous;
-    flipped.publication = std::make_shared<int>(2);
-    for (auto &flag : flipped.active)
+    for (auto &flag : mask)
         flag = !flag;
+    const C::CellActivity flipped(b.Cells(), mask);
+    CHECK_THROWS(map.ValidateFor(b, a, &flipped));
+    CHECK_NOTHROW(map.ValidateFor(b, a, &retained));
     const C::CartesianTransition<dim> changed(b, b, &previous, &flipped);
     CHECK(changed.Forward().Pairs().size() == size_t(fine.OwnedCount()));
     CHECK(changed.Forward().GainedSlots().size() + changed.Forward().LostSlots().size() == size_t(fine.OwnedCount()));
@@ -102,14 +105,16 @@ static void CheckTransition(D::SfcOrdering order)
 
     // A full inactive strip cuts otherwise reachable two-hop paths.
     for (Row row = 0; row < fine.OwnedCount(); ++row)
-        previous.active[row] = fine.OwnedNode(row).anchor[0] != (1u << (height - 2));
-    const C::CartesianClosure<dim> active(b, D::BalanceMode::Face, 2, {}, &previous);
-    active.ValidateFor(b.Cells(), previous.publication);
-    CHECK_THROWS(active.ValidateFor(b.Cells(), flipped.publication));
+        mask[row] = fine.OwnedNode(row).anchor[0] != (1u << (height - 2));
+    const C::CellActivity strip(b.Cells(), mask);
+    CHECK_THROWS(map.ValidateFor(b, a, &strip));
+    const C::CartesianClosure<dim> active(b, D::BalanceMode::Face, 2, {}, &strip);
+    active.ValidateFor(b.Cells(), &strip);
+    CHECK_THROWS(active.ValidateFor(b.Cells(), &flipped));
     const auto neighbors = active.ReadNeighbors();
     for (Row row = 0; row < fine.OwnedCount(); ++row)
     {
-        if (!previous.active[row])
+        if (!strip.Flags()[row])
             CHECK(neighbors.View()[row].empty());
         for (auto neighbor : neighbors.View()[row])
         {
@@ -127,6 +132,73 @@ TEST_CASE("Distributed overlap maps transport both directions and preserve activ
         CheckTransition<2>(order);
         CheckTransition<3>(order);
     }
+}
+
+TEST_CASE("Retained cell activity never aliases a caller's mutable mask")
+{
+    const auto context = R::CommunicationContext::Duplicate(MPI_COMM_WORLD);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 4, 0, D::SfcOrdering::Morton);
+    const auto space = Space(tree);
+    std::vector<uint8_t> flags(size_t(tree.OwnedCount()), 1);
+    const C::CellActivity previous(space.Cells(), flags);
+    const C::CartesianTransition<2> original(space, space, &previous, &previous);
+    const auto retained = previous;
+    std::fill(flags.begin(), flags.end(), 0);
+    const C::CellActivity replacement(space.Cells(), flags);
+    const C::CartesianTransition<2> updated(space, space, &retained, &replacement);
+    CHECK(retained.Publication() == previous.Publication());
+    CHECK(replacement.Publication() != previous.Publication());
+    CHECK_NOTHROW(original.ValidateFor(space, space, &retained, &retained));
+    CHECK_THROWS(original.ValidateFor(space, space, &retained, &replacement));
+    CHECK(original.Forward().LostSlots().empty());
+    CHECK(updated.Forward().LostSlots().size() == flags.size());
+    CHECK(updated.Inverse().GainedSlots().size() == flags.size());
+    if (!flags.empty())
+    {
+        CHECK(retained.Flags()[0] == 1);
+        flags[0] = 2;
+        CHECK_THROWS(C::CellActivity(space.Cells(), flags));
+    }
+    flags.push_back(1);
+    CHECK_THROWS(C::CellActivity(space.Cells(), flags));
+}
+
+TEST_CASE("Adaptation bindings validate source and destination extents before overlap exchange")
+{
+    const auto context = R::CommunicationContext::Duplicate(MPI_COMM_WORLD);
+    const auto order = D::SfcOrdering::Morton;
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 4, 0, order);
+    const auto space = Space(tree);
+    const C::CartesianRoot<2> root;
+    const auto epoch = std::make_shared<int>(1);
+    const auto stale = tree.Rank() == 0 ? std::make_shared<int>(1) : epoch;
+    const std::vector<C::LeafRequest> targets(size_t(tree.OwnedCount()), {2, C::CoarseningVote::Permit});
+    const C::AdaptationRequests requests(space, 3, targets, epoch);
+    CHECK_THROWS(requests.Bind(tree, root, 3, 4, stale));
+    CHECK_THROWS(requests.Bind(tree, root, 3, 4));
+    CHECK_THROWS(requests.Bind(tree, root, 4, 4, epoch));
+    CHECK_THROWS(requests.Bind(tree, root, 3, 1, epoch));
+    auto shifted = root;
+    if (!tree.Rank())
+        shifted.origin[0] = 1.;
+    CHECK_THROWS(requests.Bind(tree, shifted, 3, 4, epoch));
+    const C::AdaptationRequests missing(space, 3, {}, epoch);
+    CHECK_THROWS(missing.Bind(tree, root, 3, 4, epoch));
+    const auto other = D::DistributedDyadicTree<3>::Uniform(context, 4, 0, order);
+    CHECK_THROWS(requests.Bind(other, C::CartesianRoot<3>{}, 3, 4, epoch));
+
+    const auto binding = requests.Bind(tree, root, 3, 4, epoch);
+    std::vector<DNDS::real> caps;
+    CHECK_THROWS(binding.Apply(tree, caps));
+    const auto foreign = D::DistributedDyadicTree<2>::Uniform(R::CommunicationContext::Duplicate(MPI_COMM_WORLD), 4, 0, order);
+    caps.assign(size_t(foreign.OwnedCount()), 1.);
+    CHECK_THROWS(binding.Apply(foreign, caps));
+    const auto next = tree.RefineOwned(std::vector<uint8_t>(targets.size(), 1));
+    CHECK_THROWS(requests.Bind(next, root, 3, 4, epoch));
+    caps.assign(size_t(next.OwnedCount()), 1.);
+    CHECK_NOTHROW(binding.Apply(next, caps));
+    for (auto cap : caps)
+        CHECK(cap == .25);
 }
 
 TEST_CASE("Frozen refinement targets move and coarsening vetoes cross ownership cuts")

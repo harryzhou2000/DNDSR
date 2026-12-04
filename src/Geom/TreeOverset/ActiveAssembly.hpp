@@ -18,9 +18,11 @@ namespace DNDS::Geom::TreeOverset
         {
             Epoch epoch;
             ActiveCellFaces background;
+            Cartesian::CellActivity backgroundActivity;
             std::vector<std::optional<ActiveCellFaces>> foreground;
             Runtime::Array<index> supportNativeRows;
-            State(Epoch source, ActiveCellFaces bg) : epoch(std::move(source)), background(std::move(bg)) {}
+            State(Epoch source, ActiveCellFaces bg, Cartesian::CellActivity activity)
+                : epoch(std::move(source)), background(std::move(bg)), backgroundActivity(std::move(activity)) {}
         };
         std::shared_ptr<const State> _state;
         explicit ActiveAssembly(std::shared_ptr<const State> state) : _state(std::move(state)) {}
@@ -33,9 +35,10 @@ namespace DNDS::Geom::TreeOverset
         {
             epoch = epoch.GeometryOnly();
             const auto context = epoch.Masks().Overlay().Tree().Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 2>{epoch.Id(), farZones.size()});
+            epoch.AgreeActiveBuild(farZones.size());
             std::vector<std::unordered_map<index, uint8_t>> activity;
             std::vector<uint8_t> bgActive;
+            std::optional<Cartesian::CellActivity> backgroundActivity;
             context->LocalStage([&]
                                 {
                 epoch.Validate();
@@ -52,7 +55,9 @@ namespace DNDS::Geom::TreeOverset
                     }
                 const auto bg = epoch.Masks().ReadBackgroundActive();
                 bgActive.resize(size_t(epoch.BackgroundCells().Cells().NumOwned()));
-                for (size_t row=0; row<bgActive.size(); ++row) bgActive[row]=bg.View()(row,0);
+                for (size_t row = 0; row < bgActive.size(); ++row)
+                    bgActive[row] = bg.View()(row, 0);
+                backgroundActivity.emplace(epoch.BackgroundCells().Cells(), bgActive);
                 for (auto &zones : farZones)
                 {
                     std::sort(zones.begin(), zones.end());
@@ -72,7 +77,7 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<State> result;
             context->LocalStage([&]
                                 {
-                result=std::make_shared<State>(epoch,std::move(background));
+                result = std::make_shared<State>(epoch, std::move(background), std::move(*backgroundActivity));
                 result->foreground.resize(farZones.size()); });
             for (size_t body = 0; body < farZones.size(); ++body)
             {
@@ -101,24 +106,14 @@ namespace DNDS::Geom::TreeOverset
                         domain=capture->source->PreparationCommunication();
                     }
                     else DNDS_check_throw_info(activity[body].empty(), "absent native domain owns FG overlay cells"); });
-                std::string failure;
-                try
-                {
-                    if (fg.mesh)
-                    {
-                        if (!domain)
-                            domain = Runtime::CommunicationContext::Duplicate(fg.mesh->mpi.comm);
-                        result->foreground[body] = ActiveCellFaces::Prepare(domain, epoch.Snapshots()[body]->cellSpace,
-                                                                            meshRead->HostView().CellFaceIncidences(), std::move(mask), farZones[body],
-                                                                            epoch.Snapshots()[body]->source, epoch.Masks().Publication(), [epoch]
-                                                                            { epoch.Validate(); });
-                    }
-                }
-                catch (const std::exception &error)
-                {
-                    failure = error.what();
-                }
-                context->Preflight(failure.empty(), failure.empty() ? "another FG domain failed active-face preparation" : failure.c_str());
+                RunForegroundDomain(context, bool(fg.mesh), [&]
+                                    {
+                                        if (!domain)
+                                            domain = Runtime::CommunicationContext::Duplicate(fg.mesh->mpi.comm);
+                                        result->foreground[body] = ActiveCellFaces::Prepare(domain, epoch.Snapshots()[body]->cellSpace,
+                                                                                            meshRead->HostView().CellFaceIncidences(), std::move(mask), farZones[body],
+                                                                                            epoch.Snapshots()[body]->source, epoch.Masks().Publication(), [epoch]
+                                                                                            { epoch.Validate(); }); }, "another FG domain failed active-face preparation");
             }
             Runtime::Array<index> nativeRows;
             context->LocalStage([&]
@@ -146,13 +141,7 @@ namespace DNDS::Geom::TreeOverset
         Cartesian::CellActivity BackgroundActivity() const
         {
             Validate();
-            Cartesian::CellActivity result{Background().Cells(), _state->epoch.Masks().Publication(), {}};
-            const auto read = Background().AcquireRead();
-            const auto view = read.HostView();
-            result.active.reserve(size_t(result.cells.NumOwned()));
-            for (index row = 0; row < result.cells.NumOwned(); ++row)
-                result.active.push_back(view.IsActive(row));
-            return result;
+            return _state->backgroundActivity;
         }
         const auto &Foreground() const { return _state->foreground; }
         /// Incidence-ordered native donor rows, resolved once per epoch from

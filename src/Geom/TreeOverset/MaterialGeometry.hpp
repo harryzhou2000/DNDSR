@@ -1,7 +1,10 @@
 #pragma once
 
 #include "Geom/Elements/Geometry/P1Queries.hpp"
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <map>
 
 namespace DNDS::Geom::TreeOverset
@@ -32,6 +35,66 @@ namespace DNDS::Geom::TreeOverset
             return {type, coordinates.data(), ElementsGeometry::Capabilities(type).nodes};
         }
         void Validate(int dimension) const;
+    };
+
+    /// Geometry and distance payload shared by overlay and solid migration.
+    /// The overlay routes identity separately. Solid records prefix three words.
+    struct MaterialPayload
+    {
+        static constexpr size_t Coordinates = std::tuple_size_v<decltype(MaterialCell::coordinates)>;
+        static constexpr size_t Nodes = std::tuple_size_v<decltype(MaterialCell::distance)>;
+        static constexpr size_t Width = Coordinates + 2 * Nodes + 1;
+        static constexpr size_t IdentityWords = 3;
+        static constexpr size_t SolidWords = IdentityWords + Width;
+        static_assert(sizeof(real) == sizeof(uint64_t));
+        using Values = std::array<real, Width>;
+        using SolidRecord = std::array<uint64_t, SolidWords>;
+
+        static Values Encode(const MaterialCell &cell)
+        {
+            Values values;
+            auto next = std::copy(cell.coordinates.begin(), cell.coordinates.end(), values.begin());
+            next = std::copy(cell.distance.begin(), cell.distance.end(), next);
+            next = std::copy(cell.nodalError.begin(), cell.nodalError.end(), next);
+            *next = cell.interpolationError;
+            return values;
+        }
+
+        template <class Row>
+        static void Decode(const Row &values, MaterialCell &cell)
+        {
+            DNDS_check_throw_info(values.size() == Width, "incomplete material geometry payload");
+            std::copy_n(values.begin(), Coordinates, cell.coordinates.begin());
+            std::copy_n(values.begin() + Coordinates, Nodes, cell.distance.begin());
+            std::copy_n(values.begin() + Coordinates + Nodes, Nodes, cell.nodalError.begin());
+            cell.interpolationError = values[Width - 1];
+        }
+
+        static SolidRecord EncodeSolid(const MaterialCell &cell)
+        {
+            DNDS_check_throw_info(cell.role == MaterialRole::Solid && cell.persistentId >= 0, "expected a solid cell identity");
+            SolidRecord record{cell.body, uint64_t(cell.type), uint64_t(cell.persistentId)};
+            const auto values = Encode(cell);
+            std::memcpy(record.data() + IdentityWords, values.data(), Width * sizeof(real));
+            return record;
+        }
+
+        template <class Row>
+        static MaterialCell DecodeSolid(const Row &record, size_t bodies)
+        {
+            DNDS_check_throw_info(record.size() == SolidWords && record[0] < bodies && record[0] <= UINT32_MAX &&
+                                      record[1] > Elem::UnknownElem && record[1] < Elem::ElemType_NUM && record[2] <= INT64_MAX,
+                                  "invalid migrated solid record");
+            MaterialCell cell;
+            cell.body = uint32_t(record[0]);
+            cell.type = Elem::ElemType(record[1]);
+            cell.persistentId = index(record[2]);
+            cell.role = MaterialRole::Solid;
+            Values values;
+            std::memcpy(values.data(), &record[IdentityWords], Width * sizeof(real));
+            Decode(values, cell);
+            return cell;
+        }
     };
 
     /// Scratch for a single set of body poses. Incident material cells share

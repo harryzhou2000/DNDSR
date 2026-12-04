@@ -31,6 +31,21 @@ static void Compare(const D::DistributedDyadicTree<dim> &a, const D::Distributed
         CHECK(ra.View()(row, 0).key == rb.View()(row, 0).key);
 }
 
+TEST_CASE("Cartesian mesh and size providers agree on signed zero in root coordinates")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 4, 0, D::SfcOrdering::Morton);
+    C::CartesianRoot<2> root;
+    if (mpi.rank)
+        root.origin[0] = root.axes[0][1] = -0.;
+    C::SizeUpdateSettings settings;
+    settings.minimumSide = 1. / 16;
+    settings.maximumLevel = 4;
+    CHECK_NOTHROW(C::CartesianTreeMesh<2>::Build(tree, root));
+    CHECK_NOTHROW(C::PrepareSizeUpdate<2>(tree, root, C::ConstantSize<2>(1.), 1, settings));
+    CHECK_NOTHROW(C::PrepareDistributedSizeUpdate(tree, root, {}, 1., 1, settings));
+}
+
 template <int dim>
 static void CheckDistributedSizes(D::SfcOrdering order, D::BalanceMode mode)
 {

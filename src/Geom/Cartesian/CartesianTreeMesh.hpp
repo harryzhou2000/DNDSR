@@ -1,6 +1,6 @@
 #pragma once
 
-#include "CartesianGeometry.hpp"
+#include "RootAgreement.hpp"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include "Geom/Access/MeshView.hpp"
 #include "DNDS/Serializer/SerializerBase.hpp"
@@ -288,18 +288,11 @@ namespace DNDS::Geom::Cartesian
                                        std::array<int32_t, 2 * dim> boundaryZones = {})
         {
             const auto context = tree.Context();
-            std::array<double, dim * dim + dim + 1> rootData{};
+            root = AgreeRoot(context, root);
             context->LocalStage([&]
                                 {
-                root.Validate(); size_t slot = 0;
-                for (auto coordinate : root.origin) rootData[slot++] = coordinate;
-                for (const auto &row : root.axes) for (auto value : row) rootData[slot++] = value;
-                rootData[slot] = root.side;
-                for (auto zone : boundaryZones) DNDS_check_throw_info(zone >= 0, "Cartesian root boundary zones must be nonnegative"); });
-            auto lower = rootData, upper = rootData;
-            MPI::AllreduceInPlace<MPI::Reduction::Min>(lower, context->Communicator());
-            MPI::AllreduceInPlace<MPI::Reduction::Max>(upper, context->Communicator());
-            context->Preflight(lower == upper, "Cartesian root differs between ranks");
+                for (auto zone : boundaryZones)
+                    DNDS_check_throw_info(zone >= 0, "Cartesian root boundary zones must be nonnegative"); });
             auto zoneLower = boundaryZones, zoneUpper = boundaryZones;
             MPI::AllreduceInPlace<MPI::Reduction::Min>(zoneLower, context->Communicator());
             MPI::AllreduceInPlace<MPI::Reduction::Max>(zoneUpper, context->Communicator());
@@ -498,6 +491,3 @@ namespace DNDS::Geom::Cartesian
         std::shared_ptr<const void> Publication() const { return _state; }
     };
 }
-
-#include "CartesianTreeArchive.tpp"
-#include "CartesianTreeOutput.tpp"

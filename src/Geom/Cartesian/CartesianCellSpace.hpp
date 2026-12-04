@@ -5,20 +5,36 @@
 
 namespace DNDS::Geom::Cartesian
 {
-    /// Owned flags in the retained mesh order. Activity may change even
-    /// when topology, ordering and geometry are reused.
-    struct CellActivity
+    /// Immutable owned flags in one retained cell order. Copies share the
+    /// same publication. Constructing a new mask always creates a new identity.
+    class CellActivity
     {
-        EntitySpace cells;
-        std::shared_ptr<const void> publication;
-        std::vector<uint8_t> active;
+        struct State
+        {
+            EntitySpace cells;
+            std::vector<uint8_t> flags;
 
+            State(EntitySpace order, const std::vector<uint8_t> &values)
+                : cells(std::move(order)), flags(values) {}
+        };
+        std::shared_ptr<const State> _state;
+
+    public:
+        CellActivity(EntitySpace cells, const std::vector<uint8_t> &flags)
+        {
+            cells.Validate();
+            DNDS_check_throw_info(cells.Kind() == EntityKind::Cell && flags.size() == size_t(cells.NumOwned()),
+                                  "activity requires one flag per owned cell");
+            for (auto flag : flags)
+                DNDS_check_throw_info(flag <= 1, "invalid Cartesian activity flag");
+            _state = std::make_shared<State>(std::move(cells), flags);
+        }
+        const EntitySpace &Cells() const { return _state->cells; }
+        const std::vector<uint8_t> &Flags() const { return _state->flags; }
+        std::shared_ptr<const void> Publication() const { return _state; }
         void ValidateFor(const EntitySpace &space) const
         {
-            DNDS_check_throw_info(publication && cells.SameOrder(space) && active.size() == size_t(space.NumOwned()),
-                                  "activity belongs to a different cell space");
-            for (auto flag : active)
-                DNDS_check_throw_info(flag <= 1, "invalid Cartesian activity flag");
+            DNDS_check_throw_info(_state && Cells().SameOrder(space), "activity belongs to a different cell space");
         }
     };
 

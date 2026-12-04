@@ -7,6 +7,9 @@
 
 namespace DNDS::Geom::TreeOverset
 {
+    template <int dim>
+    class Assembly;
+
     struct TraceExchangeCounters
     {
         uint64_t localBytes = 0, transfers = 0;
@@ -89,10 +92,43 @@ namespace DNDS::Geom::TreeOverset
             Patch patch;
         };
         using Row = std::map<uint32_t, Body>;
+        /// One label per owned leaf, built from this publication's source rows.
+        class OwnerRows
+        {
+            friend class SharedDistanceField;
+            Runtime::Array<int64_t> labels;
+
+        public:
+            auto Read() const { return labels.Read(); }
+        };
+
+    private:
+        friend class Assembly<dim>;
         static constexpr unsigned Width = 4 + 4 * Patch::NodeCount;
-        std::vector<Row> owned;
-        SharedFieldCounters counters;
-        bool eagerExchange = false;
+        std::vector<Row> _owned;
+        SharedFieldCounters _counters;
+        bool _eagerExchange = false;
+        std::shared_ptr<const OwnerRows> _owners;
+        SharedDistanceField() = default;
+
+    public:
+        const auto &Owned() const { return _owned; }
+        const auto &Counters() const { return _counters; }
+        bool EagerExchange() const { return _eagerExchange; }
+        const OwnerRows &Owners() const { return *_owners; }
+
+        void ValidateOwners(const OwnerRows &labels) const
+        {
+            DNDS_check_throw_info(_owners && _owners.get() == &labels, "categorical labels belong to another field publication");
+        }
+
+        static bool Categorical(const Row &row)
+        {
+            return std::any_of(row.begin(), row.end(), [](const auto &entry)
+                               {
+                                   const auto &data = entry.second;
+                                   return data.reserved || (data.available && !data.patch.Finite()); });
+        }
 
         void ValidateFor(const DyadicTree::DistributedDyadicTree<dim> &tree,
                          const Cartesian::CartesianRoot<dim> &root, uint64_t epoch = 0) const
@@ -168,7 +204,6 @@ namespace DNDS::Geom::TreeOverset
                 } });
         }
 
-    public:
         static Runtime::Array<real> Pack(const std::vector<Row> &rows, const Runtime::Array<int64_t> *owners = nullptr,
                                          bool cornersOnly = false)
         {
@@ -254,7 +289,7 @@ namespace DNDS::Geom::TreeOverset
             TraceExchangeCounters unused;
             Exchange(route, sent, received, counters ? *counters : unused, [&]
                      {
-                         DNDS_check_throw_info(context->SharesResource(*route.Context()) && bool(owners) == bool(labels), "invalid BG trace transfer");
+                         DNDS_check_throw_info(context->SharesResource(*route.Context()) && size_t(route.SourceRows()) == source.size() && bool(owners) == bool(labels), "invalid BG trace transfer");
                          return Pack(source, owners, cornersOnly); }, [&](const auto &read)
                      {
                          result.reserve(size_t(route.DestinationRows()));
@@ -382,13 +417,13 @@ namespace DNDS::Geom::TreeOverset
                     size += 4;
                 return size;
             };
-            Exchange(*round.route, counters.sentBytes, counters.receivedBytes, counters.exchange, [&]
+            Exchange(*round.route, _counters.sentBytes, _counters.receivedBytes, _counters.exchange, [&]
                      { return Runtime::BuildArrayRows<real>(round.send.size(), [&](size_t i)
-                                                            { return owned[round.send[i].row].size() * width(round.send[i].mask); }, [&](size_t i, auto output)
+                                                            { return _owned[round.send[i].row].size() * width(round.send[i].mask); }, [&](size_t i, auto output)
                                                             {
                              const auto [row, mask] = round.send[i];
                              size_t slot = 0;
-                             for (const auto &[body, data] : owned[row])
+                             for (const auto &[body, data] : _owned[row])
                              {
                                  output[slot++] = body;
                                  for (unsigned j = 0; j < Patch::NodeCount; ++j)
@@ -475,6 +510,67 @@ namespace DNDS::Geom::TreeOverset
                                          real sourceLipschitz = 1, uint64_t epoch = 0,
                                          std::shared_ptr<const Layout> layout = {}, bool eagerTraceExchange = false)
         {
+            return BuildImpl(tree, root, stack, sourceLipschitz, epoch, std::move(layout), eagerTraceExchange, nullptr);
+        }
+
+        /// Collective full-row fetch. The compact corner wire format stays internal.
+        auto FetchRows(const Runtime::RowTransferPlan &route, uint64_t &sent, uint64_t &received,
+                       TraceExchangeCounters *exchange = nullptr) const
+        {
+            return Fetch(route, _owned, _layout->route->Context(), sent, received, exchange);
+        }
+
+        auto FetchBoundary(const Runtime::RowTransferPlan &route, const OwnerRows &labels,
+                           uint64_t &sent, uint64_t &received, TraceExchangeCounters &exchange,
+                           std::vector<int64_t> &owners) const
+        {
+            const auto context = _layout->route->Context();
+            context->LocalStage([&]
+                                { ValidateOwners(labels); });
+            auto halo = Fetch(route, _owned, context, sent, received, &exchange,
+                              _eagerExchange ? nullptr : &_owners->labels, _eagerExchange ? nullptr : &owners);
+            if (_eagerExchange)
+            {
+                const Runtime::PayloadPlan payload(route, _owners->labels.Layout(), Runtime::ElementSchema::Arithmetic<int64_t>());
+                Runtime::Array<int64_t> returned;
+                context->LocalStage([&]
+                                    { returned = Runtime::Array<int64_t>(payload.DestinationLayout()); });
+                auto binding = payload.Bind(_owners->labels, returned);
+                auto operation = binding.Begin();
+                const auto start = Clock::now();
+                operation.Wait();
+                exchange.waitSeconds += std::chrono::duration<real>(Clock::now() - start).count();
+                ++exchange.transfers;
+                context->LocalStage([&]
+                                    {
+                    const auto unpack = Clock::now();
+                    const auto read = returned.Read();
+                    owners.resize(halo.size());
+                    for (size_t hit = 0; hit < halo.size(); ++hit)
+                        owners[hit] = read.View()(hit, 0);
+                    exchange.unpackSeconds += std::chrono::duration<real>(Clock::now() - unpack).count();
+                    const MPIInfo mpi(context->Communicator());
+                    exchange.localBytes += route.SendRows()[mpi.rank].size() * sizeof(int64_t);
+                    for (int peer = 0; peer < mpi.size; ++peer)
+                    {
+                        if (peer == mpi.rank)
+                            continue;
+                        sent += route.SendRows()[peer].size() * sizeof(int64_t);
+                        received += route.ReceiveRows()[peer].size() * sizeof(int64_t);
+                    } });
+            }
+            return halo;
+        }
+
+    private:
+        /// Assembly has already computed the votes while sampling the very
+        /// same stack. Standalone construction derives them from the rows.
+        static SharedDistanceField BuildImpl(const DyadicTree::DistributedDyadicTree<dim> &tree,
+                                             const Cartesian::CartesianRoot<dim> &root,
+                                             const std::vector<std::vector<BodyDistanceStack<dim>>> &stack,
+                                             real sourceLipschitz, uint64_t epoch, std::shared_ptr<const Layout> layout,
+                                             bool eagerTraceExchange, const Runtime::Array<int64_t> *base)
+        {
             const auto context = tree.Context();
             Setup::AgreeControl(context, std::array<uint64_t, 3>{epoch, bool(layout), eagerTraceExchange});
             std::array<real, dim * dim + dim + 2> controls{};
@@ -492,26 +588,55 @@ namespace DNDS::Geom::TreeOverset
             SharedDistanceField result;
             result._root = root;
             result._epoch = epoch;
-            result.eagerExchange = eagerTraceExchange;
+            result._eagerExchange = eagerTraceExchange;
             const real variation = Patch::VariationPerUnit(root, sourceLipschitz);
             if (layout)
                 context->LocalStage([&]
                                     { tree.ValidateFor(layout->source); });
             else
-                layout = BuildLayout(tree, result.counters.queries);
+                layout = BuildLayout(tree, result._counters.queries);
             result._layout = std::move(layout);
             const auto &nodes = result._layout->nodes;
             std::vector<Row> corners;
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(std::isfinite(sourceLipschitz) && sourceLipschitz>=0 && stack.size()==size_t(tree.OwnedCount()),"invalid shared BG source contract");
-                corners.resize(stack.size());result.owned.resize(stack.size());
-                for(size_t row=0;row<stack.size();++row)
+                corners.resize(stack.size());
+                result._owned.resize(stack.size());
+                auto owners = std::make_shared<OwnerRows>();
+                if (base)
                 {
-                    for(const auto &entry:stack[row])
+                    DNDS_check_throw_info(base->RowCount() == tree.OwnedCount(), "categorical row count differs from BG");
+                    owners->labels = *base;
+                }
+                else
+                    owners->labels = Runtime::Array<int64_t>(Runtime::RowLayout::Dense(stack.size(), 1));
+                std::optional<Runtime::Array<int64_t>::WriteLease> votes;
+                if (!base)
+                    votes.emplace(owners->labels.Write());
+                for (size_t row = 0; row < stack.size(); ++row)
+                {
+                    DNDS_check_throw_info(owners->labels.RowSize(row) == 1, "expected one owner per BG leaf");
+                    std::map<uint32_t, BodyDistanceStack<dim>> nominations;
+                    for (const auto &entry : stack[row])
                     {
-                        auto &data=corners[row][entry.body];data.available=entry.available;data.reserved=entry.reserved;
-                        for(unsigned corner=0;corner<(1u<<dim);++corner)
+                        const auto [it, inserted] = corners[row].try_emplace(entry.body);
+                        DNDS_check_throw_info(inserted, "duplicate source body in a BG trace row");
+                        if (votes)
+                            nominations.emplace(entry.body, entry);
+                        auto &data = it->second;
+                        data.available = entry.available;
+                        data.reserved = entry.reserved;
+                    }
+                    if (votes)
+                        votes->View()(row, 0) = CornerOwner(nominations, true);
+                }
+                result._owners = std::move(owners);
+                for (size_t row = 0; row < stack.size(); ++row)
+                    for (const auto &entry : stack[row])
+                    {
+                        auto &data = corners[row].at(entry.body);
+                        for (unsigned corner = 0; corner < Corners; ++corner)
                         {
                             const auto &sample=entry.samples[corner];
                             if(sample.tag==DistanceTag::Finite)
@@ -521,14 +646,13 @@ namespace DNDS::Geom::TreeOverset
                                 data.patch.values[CornerSlot(corner)]={true,{sample.nominal,sample.nominal},error};
                             }
                         }
-                    }
-                } });
+                    } });
             const auto &haloKeys = result._layout->haloKeys;
             const auto &incidence = result._layout->incidence;
             const auto &levels = result._layout->levels;
             const auto &route = *result._layout->route;
-            const auto haloCorners = Fetch(route, corners, context, result.counters.sentBytes, result.counters.receivedBytes,
-                                           &result.counters.exchange, nullptr, nullptr, !eagerTraceExchange);
+            const auto haloCorners = Fetch(route, corners, context, result._counters.sentBytes, result._counters.receivedBytes,
+                                           &result._counters.exchange, nullptr, nullptr, !eagerTraceExchange);
             std::vector<Row> completedHalo;
             context->LocalStage([&]
                                 { completedHalo.resize(haloKeys.size()); });
@@ -536,7 +660,7 @@ namespace DNDS::Geom::TreeOverset
             {
                 if (!levels[level])
                     continue;
-                ++result.counters.levelRounds;
+                ++result._counters.levelRounds;
                 context->LocalStage([&]
                                     {
                     for(size_t row=0;row<nodes.size();++row) if(nodes[row].level==level)
@@ -545,7 +669,7 @@ namespace DNDS::Geom::TreeOverset
                         for(auto adjacent:incidence[row]) for(const auto &[body,data]:haloCorners[adjacent]) bodies.insert(body);
                         for(auto body:bodies)
                         {
-                            auto &data=result.owned[row][body];
+                            auto &data=result._owned[row][body];
                             data.patch.variationPerUnit = variation;
                             if(auto it=corners[row].find(body);it!=corners[row].end())
                             {data.available=it->second.available;data.reserved=it->second.reserved;}
@@ -572,7 +696,7 @@ namespace DNDS::Geom::TreeOverset
                                     // this body stays unresolved on every incident leaf.
                                     if (auto found = actual.find(node); found != actual.end())
                                         data.patch.values[slot] = found->second;
-                                    ++result.counters.actualNodes;
+                                    ++result._counters.actualNodes;
                                     continue;
                                 }
                                 Q1Value value;
@@ -581,7 +705,7 @@ namespace DNDS::Geom::TreeOverset
                                     const auto coarse = size_t(source);
                                     const index local = result._layout->localRows[coarse];
                                     const auto &resolved = (!eagerTraceExchange && local >= 0) ?
-                                        result.owned[size_t(local)] : completedHalo[coarse];
+                                        result._owned[size_t(local)] : completedHalo[coarse];
                                     const auto found = resolved.find(body);
                                     if (found != resolved.end())
                                     {
@@ -589,7 +713,7 @@ namespace DNDS::Geom::TreeOverset
                                         for(int axis=0;axis<dim;++axis) point.lower[axis]=point.upper[axis]=std::ldexp(real(node[axis]),-int(tree.Topology().Height())-1);
                                         value=found->second.patch.Evaluate(haloKeys[coarse],point,tree.Topology().Height());
                                     }
-                                    ++result.counters.constrainedNodes;
+                                    ++result._counters.constrainedNodes;
                                 }
                                 else
                                 {
@@ -628,16 +752,16 @@ namespace DNDS::Geom::TreeOverset
                 if (eagerTraceExchange)
                 {
                     if (std::find(levels.begin() + level + 1, levels.end(), 1) != levels.end())
-                        completedHalo = Fetch(route, result.owned, context, result.counters.sentBytes, result.counters.receivedBytes,
-                                              &result.counters.exchange);
+                        completedHalo = Fetch(route, result._owned, context, result._counters.sentBytes, result._counters.receivedBytes,
+                                              &result._counters.exchange);
                 }
                 else if (round.route)
                     result.SendTraces(round, completedHalo, variation);
             }
-            result.counters.localLeaves = nodes.size();
-            result.counters.haloLeaves = haloKeys.size();
-            for (const auto &row : result.owned)
-                result.counters.nodalSlots += row.size() * Patch::NodeCount;
+            result._counters.localLeaves = nodes.size();
+            result._counters.haloLeaves = haloKeys.size();
+            for (const auto &row : result._owned)
+                result._counters.nodalSlots += row.size() * Patch::NodeCount;
             return result;
         }
     };
