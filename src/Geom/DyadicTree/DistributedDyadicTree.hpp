@@ -7,6 +7,12 @@
 
 namespace DNDS::Geom::DyadicTree
 {
+    enum class CutRule : uint8_t
+    {
+        FirstCrossing,
+        NearestPrefix
+    };
+
     /// Maximum contact codimension constrained to one level of difference.
     /// In 2D FaceEdge and Full both include vertices; Face remains face-only.
     enum class BalanceMode : uint8_t
@@ -644,12 +650,13 @@ namespace DNDS::Geom::DyadicTree
         /// Positive indivisible leaf weights. Every cut is an actual leaf edge;
         /// one heavy leaf can make a requested load target infeasible. The
         /// returned cuts do not claim that an arbitrary target was achieved.
-        std::vector<uint64_t> WeightedCuts(const std::vector<double> &weights) const
+        std::vector<uint64_t> WeightedCuts(const std::vector<double> &weights, CutRule rule = CutRule::FirstCrossing) const
         {
-            Setup::AgreeControl(Context(), std::array<uint64_t, 3>{dim, Generation(), 5});
+            Setup::AgreeControl(Context(), std::array<uint64_t, 4>{dim, Generation(), 5, uint64_t(rule)});
             std::vector<double> prefix, rankWeights, rankPrefix;
             Context()->LocalStage([&]
                                   {
+                DNDS_check_throw_info(rule == CutRule::FirstCrossing || rule == CutRule::NearestPrefix, "unknown weighted cut rule");
                 DNDS_check_throw_info(weights.size() == size_t(OwnedCount()), "weight extent differs from owned tree");
                 prefix.assign(weights.size() + 1, 0);
                 rankWeights.resize(size_t(Size())); rankPrefix.assign(size_t(Size()) + 1, 0);
@@ -675,11 +682,16 @@ namespace DNDS::Geom::DyadicTree
                 cuts.assign(size_t(Size()) + 1, Topology().RootEnd()); cuts.front() = 0;
                 for (int cut = 1; cut < Size(); ++cut)
                 {
-                    const double target = rankPrefix.back() * (double(cut) / Size());
+                    const long double target = static_cast<long double>(rankPrefix.back()) * cut / Size();
                     if (target >= rankPrefix[size_t(Rank())] && target < rankPrefix[size_t(Rank()) + 1])
                     {
-                        const auto found = std::lower_bound(prefix.begin(), prefix.end(), target - rankPrefix[size_t(Rank())]);
-                        const auto row = size_t(found - prefix.begin());
+                        // The unique nonempty rank straddling the target owns both
+                        // candidate edges, including its two rank boundaries.
+                        const auto local = target - rankPrefix[size_t(Rank())];
+                        const auto found = std::lower_bound(prefix.begin(), prefix.end(), local);
+                        auto row = std::min(weights.size(), size_t(found - prefix.begin()));
+                        if (rule == CutRule::NearestPrefix && row && local - prefix[row - 1] <= prefix[row] - local)
+                            --row; // midpoint ties go to the earlier prefix
                         cuts[size_t(cut)] = row < _state->starts.size() ? _state->starts[row] : Directory().RankInterval(Rank()).end;
                     }
                 } });

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "CartesianGeometry.hpp"
+#include "RootQueryGeometry.hpp"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include <functional>
 
@@ -130,6 +130,15 @@ namespace DNDS::Geom::Cartesian
         MPI::AllreduceInPlace<MPI::Reduction::Min>(rootLower, context->Communicator());
         MPI::AllreduceInPlace<MPI::Reduction::Max>(rootUpper, context->Communicator());
         context->Preflight(rootLower == rootUpper, "size update root differs between ranks");
+        const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
+        const auto worldBounds = [&](const DyadicTree::DyadicNodeKey<dim> &key)
+        {
+            const auto enclosure = geometry.CellBounds(key);
+            Box<dim> box;
+            std::copy_n(enclosure.lower.data(), dim, box.lower.begin());
+            std::copy_n(enclosure.upper.data(), dim, box.upper.begin());
+            return box;
+        };
         SizeUpdateCounters measured;
         measured.peakLocalLeaves = uint64_t(tree.OwnedCount());
         auto affected = [&](const Box<dim> &box)
@@ -162,7 +171,7 @@ namespace DNDS::Geom::Cartesian
                         ++measured.localScannedLeaves;
                         const auto parent = tree.Topology().Parent(tree.OwnedNode(row));
                         if (!parent) continue;
-                        const auto box = root.WorldBounds(*parent, tree.Topology().Height());
+                        const auto box = worldBounds(*parent);
                         if (!affected(box) || (coarseningAllowed && !coarseningAllowed(*parent))) continue;
                         eligible[size_t(row)] = std::ldexp(root.side, -int(parent->level)) <= evaluate(box).lower;
                     } });
@@ -211,7 +220,7 @@ namespace DNDS::Geom::Cartesian
                 {
                     ++measured.localScannedLeaves;
                     const auto node = tree.OwnedNode(row);
-                    const auto box = root.WorldBounds(node, tree.Topology().Height());
+                    const auto box = worldBounds(node);
                     if (!affected(box)) continue;
                     if (std::ldexp(root.side, -int(node.level)) > evaluate(box).lower)
                     {

@@ -26,6 +26,9 @@ namespace DNDS::Geom::TreeOverset
         ElementsGeometry::P1VolumePreparationSettings geometry;
         /// Empty selects unconfigured root sides for geometry-only runs.
         std::vector<int32_t> backgroundZones;
+        DyadicTree::CutRule cutRule = DyadicTree::CutRule::NearestPrefix;
+        /// Reference path for comparing candidate costs on retained updates.
+        bool eagerPartition = false;
     };
 
     /// Supplied world-space size support at a stationary update. The caller
@@ -304,7 +307,9 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(settings.backgroundZones.size() == zones.size(), "expected one zone per BG root side");
                     std::copy(settings.backgroundZones.begin(), settings.backgroundZones.end(), zones.begin());
                 } });
-            Setup::AgreeControl(context, std::array<uint64_t, 7>{id, beginTime, endTime, foreground.size(), size.has_value(), uint64_t(settings.ghostLayers), bool(checkpoint)});
+            Setup::AgreeControl(context, std::array<uint64_t, 9>{id, beginTime, endTime, foreground.size(), size.has_value(),
+                                                                 uint64_t(settings.ghostLayers), bool(checkpoint), uint64_t(settings.margins.foregroundPolicy),
+                                                                 size ? uint64_t(size->settings.balanceMode) : 0});
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(!source || source->id < UINT64_MAX - 1, "overset epoch overflow");
@@ -362,10 +367,21 @@ namespace DNDS::Geom::TreeOverset
             auto snapshots = capture();
             check("captured");
             OversetUpdateCounters counters;
+            const bool needsEdgeBalance = dim == 3 && settings.margins.foregroundPolicy != ForegroundPolicy::Staircase;
             if (size)
+            {
+                auto sizing = size->settings;
+                if (needsEdgeBalance && sizing.balanceMode == DyadicTree::BalanceMode::Face)
+                    sizing.balanceMode = DyadicTree::BalanceMode::FaceEdge;
                 tree = Cartesian::PrepareDistributedSizeUpdate(tree, root, size->owned, size->backgroundCap,
-                                                               size->version, size->settings, &counters.size, {},
+                                                               size->version, sizing, &counters.size, {},
                                                                size->requests ? &*size->requests : nullptr);
+            }
+            // A retained publication already passed admission. Check initial
+            // and adapted octrees before building material support or traces.
+            if (needsEdgeBalance && (!source || size))
+                context->Preflight(tree.IsBalanced(DyadicTree::BalanceMode::FaceEdge),
+                                   "shared Q1 overset requires actual face-edge 2:1 balance in 3D");
             check("sized");
             auto assemble = [&]
             {
@@ -390,12 +406,19 @@ namespace DNDS::Geom::TreeOverset
             auto assembly = assemble();
             auto interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
             check("motion-admitted");
-            const auto proposal = UnifiedPartition<dim>::Prepare(assembly, settings.weights);
-            counters.partitionPasses.push_back(proposal.Counters());
             const auto last = source ? source->lastMigration : std::optional<uint64_t>{};
+            settings.partition.Agree(context);
+            Setup::AgreeControl(context, std::array<uint64_t, 2>{uint64_t(settings.cutRule), settings.eagerPartition});
+            const auto proposal = UnifiedPartition<dim>::Prepare(assembly, settings.weights, true, settings.cutRule,
+                                                                 [&](const PlacementMetrics &current)
+                                                                 {
+                                                                     return settings.eagerPartition ||
+                                                                            settings.partition.AssessCurrent(current, id, last).reason == PartitionReason::Requested;
+                                                                 });
+            counters.partitionPasses.push_back(proposal.Counters());
             const auto decision = proposal.Decide(settings.partition, id, last);
             check("placement-evaluated");
-            context->Preflight(decision.action != PartitionAction::Reject, "overset placement cannot satisfy the configured hard policy");
+            context->Preflight(decision.action != PartitionAction::Reject, "overset proposal rejected by the configured placement policy");
             check("selected");
             auto metrics = proposal.Current();
             std::optional<Runtime::RowTransferPlan> backgroundRoute;
@@ -419,7 +442,9 @@ namespace DNDS::Geom::TreeOverset
                 assembly = assemble();
                 interval = MotionInterval<dim>::Admit(assembly, motion, beginTime, endTime);
                 check("motion-admitted");
-                const auto measured = UnifiedPartition<dim>::Prepare(assembly, settings.weights, false);
+                const auto measured = UnifiedPartition<dim>::Prepare(assembly, settings.weights, false, settings.cutRule,
+                                                                     [](const PlacementMetrics &)
+                                                                     { return false; });
                 check("placement-evaluated");
                 metrics = measured.Current();
                 counters.partitionPasses.push_back(measured.Counters());

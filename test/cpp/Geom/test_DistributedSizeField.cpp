@@ -103,6 +103,39 @@ static void CheckDistributedSizes(D::SfcOrdering order, D::BalanceMode mode)
     Compare(moved, rebuilt);
 }
 
+TEST_CASE("Analytic and distributed sizing retain a rotated root sliver through dirty updates")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    C::CartesianRoot<2> root;
+    root.origin = {-1.3, 0};
+    root.axes = {{{5. / 13, 12. / 13}, {-12. / 13, 5. / 13}}};
+    const C::Box<2> region{{.0076923076923077, -1}, {1, 1}};
+    C::SizeContribution source;
+    source.support.lower = {region.lower[0], -1, 0};
+    source.support.upper = {1, 1, 0};
+    source.cap = .5;
+    std::vector<C::SizeContribution> owned;
+    if (mpi.rank == mpi.size - 1)
+        owned.push_back(source);
+    C::SizeUpdateSettings settings;
+    settings.maximumLevel = 1;
+    settings.minimumSide = .5;
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 0, D::SfcOrdering::Morton);
+    const auto field = C::BoxSize<2>(region, .5, 1);
+    const auto distributed = C::PrepareDistributedSizeUpdate(tree, root, owned, 1., 1, settings);
+    for (bool full : {true, false})
+    {
+        settings.fullScan = full;
+        auto refined = C::PrepareSizeUpdate<2>(tree, root, field, 1, settings, {region});
+        Compare(distributed, refined);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(refined.OwnedCount(), mpi.comm) == 4);
+        C::SizeUpdateCounters counters;
+        auto retained = C::PrepareSizeUpdate<2>(refined, root, field, 1, settings, {region}, &counters);
+        CHECK(counters.coarseningRounds == 0);
+        CHECK(retained.Generation() == refined.Generation());
+    }
+}
+
 TEST_CASE("Distributed box size fields follow moving support with bounded local growth")
 {
     for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})

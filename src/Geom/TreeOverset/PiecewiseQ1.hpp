@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DistanceStack.hpp"
+#include "Geom/Cartesian/CartesianGeometry.hpp"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 
 namespace DNDS::Geom::TreeOverset
@@ -22,16 +23,24 @@ namespace DNDS::Geom::TreeOverset
         }
         inline bool Finite(Interval a) { return std::isfinite(a.lower) && std::isfinite(a.upper) && a.lower <= a.upper; }
         inline real AbsUpper(Interval a) { return std::max(std::abs(a.lower), std::abs(a.upper)); }
+        inline real AddUpper(real a, real b) { return a == 0 ? b : b == 0 ? a
+                                                                          : Up(a + b); }
+        inline real MultiplyUpper(real a, real b) { return a == 0 || b == 0 ? 0 : Up(a * b); }
     }
 
     struct Q1Value
     {
         bool finite = false;
         ElementsGeometry::ScalarInterval represented{};
-        /// Error against the supplied true-distance target. It is separate
-        /// from represented-field evaluation error and never omitted or used
-        /// as an unproved zero. Synthetic constraints add spatial variation.
+        /// Error between the exact represented score and the supplied
+        /// distance target at this knot or at any point in the query box.
         real sourceError = 0;
+        ElementsGeometry::ScalarInterval TargetBounds() const
+        {
+            DNDS_check_throw_info(finite && Q1Arithmetic::Finite(represented) && std::isfinite(sourceError) && sourceError >= 0,
+                                  "target bounds require a finite Q1 value");
+            return Q1Arithmetic::Add(represented, {-sourceError, sourceError});
+        }
     };
 
     /// 2x2 bilinear / 2x2x2 trilinear pieces, with x as the fastest index.
@@ -42,6 +51,29 @@ namespace DNDS::Geom::TreeOverset
         using Key = DyadicTree::DyadicNodeKey<dim>;
         using Node = std::array<uint64_t, dim>;
         std::array<Q1Value, NodeCount> values{};
+        /// Physical target variation per normalized L1 distance. A manually
+        /// constructed patch defaults to a unit root and 1-Lipschitz distance.
+        real variationPerUnit = 1;
+
+        static real VariationPerUnit(const Cartesian::CartesianRoot<dim> &root, real lipschitz)
+        {
+            using namespace Q1Arithmetic;
+            root.Validate();
+            DNDS_check_throw_info(std::isfinite(lipschitz) && lipschitz >= 0, "invalid target Lipschitz bound");
+            // Bound the affine map by its largest absolute column sum, also
+            // accounting for axes that are only approximately orthonormal.
+            real norm = 0;
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                real column = 0;
+                for (int row = 0; row < dim; ++row)
+                    column = AddUpper(column, std::abs(root.axes[row][axis]));
+                norm = std::max(norm, column);
+            }
+            const real result = MultiplyUpper(MultiplyUpper(lipschitz, root.side), norm);
+            DNDS_check_throw_info(std::isfinite(result), "target variation coefficient overflow");
+            return result;
+        }
 
         static std::array<unsigned, dim> Digits(unsigned slot)
         {
@@ -84,13 +116,16 @@ namespace DNDS::Geom::TreeOverset
         bool Finite() const
         {
             return std::all_of(values.begin(), values.end(), [](const auto &v)
-                               { return v.finite && Q1Arithmetic::Finite(v.represented) && std::isfinite(v.sourceError); });
+                               { return v.finite && Q1Arithmetic::Finite(v.represented) && std::isfinite(v.sourceError) && v.sourceError >= 0; });
         }
         /// Query box in normalized root coordinates; intersect all subpieces
         /// touched by the enclosure, including exact shared-knot locations.
         Q1Value Evaluate(Key key, const ElementsGeometry::QueryBox &point, unsigned height) const
         {
             using namespace Q1Arithmetic;
+            point.Validate();
+            DyadicTree::DyadicTopology<dim>(height).Validate(key);
+            DNDS_check_throw_info(std::isfinite(variationPerUnit) && variationPerUnit >= 0, "invalid Q1 target variation coefficient");
             Q1Value result;
             real lower = std::numeric_limits<real>::infinity(), upper = -lower, error = 0;
             bool touched = false;
@@ -99,6 +134,7 @@ namespace DNDS::Geom::TreeOverset
             for (unsigned piece = 0; piece < (1u << dim); ++piece)
             {
                 std::array<Interval, dim> xi;
+                std::array<std::array<real, 2>, dim> extent;
                 bool intersects = true;
                 for (int axis = 0; axis < dim; ++axis)
                 {
@@ -109,6 +145,10 @@ namespace DNDS::Geom::TreeOverset
                         intersects = false;
                         break;
                     }
+                    // An exact zero radius identifies the opposite basis
+                    // factor as structurally zero before outward arithmetic.
+                    extent[axis][0] = b == lo ? 0 : Up(b - lo);
+                    extent[axis][1] = a == lo + halfSide ? 0 : Up((lo + halfSide) - a);
                     xi[axis] = Mul(Sub({a, b}, {lo, lo}), {1 / halfSide, 1 / halfSide});
                     xi[axis].lower = std::max(real(0), xi[axis].lower);
                     xi[axis].upper = std::min(real(1), xi[axis].upper);
@@ -121,28 +161,36 @@ namespace DNDS::Geom::TreeOverset
                 {
                     Interval weight{1, 1};
                     std::array<unsigned, dim> digits;
-                    for (int axis = 0; axis < dim; ++axis)
-                    {
-                        digits[axis] = ((piece >> axis) & 1u) + ((corner >> axis) & 1u);
-                        weight = Mul(weight, (corner >> axis) & 1u ? xi[axis] : Sub({1, 1}, xi[axis]));
-                    }
-                    // A structurally zero coefficient cannot require a value
-                    // on the other side of a finite/tagged trace boundary.
+                    real radius = 0;
                     bool zero = false;
                     for (int axis = 0; axis < dim; ++axis)
-                        zero = zero || (((corner >> axis) & 1u) ? xi[axis].upper == 0 : xi[axis].lower == 1);
+                    {
+                        const unsigned bit = (corner >> axis) & 1u;
+                        if (extent[axis][1 - bit] == 0)
+                        {
+                            zero = true;
+                            break;
+                        }
+                        digits[axis] = ((piece >> axis) & 1u) + bit;
+                        weight = Mul(weight, bit ? xi[axis] : Sub({1, 1}, xi[axis]));
+                        radius = AddUpper(radius, extent[axis][bit]);
+                    }
                     if (zero)
                         continue;
                     const auto &value = values[Slot(digits)];
-                    if (!value.finite)
+                    if (!value.finite || !Q1Arithmetic::Finite(value.represented) ||
+                        !std::isfinite(value.sourceError) || value.sourceError < 0)
                         return {};
                     sum = Add(sum, Mul(weight, value.represented));
-                    error = std::max(error, value.sourceError);
+                    // The exact weights are convex. The largest participating
+                    // knot error plus its variation bounds the weighted sum
+                    // simultaneously for all q in this clipped piece.
+                    error = std::max(error, AddUpper(value.sourceError, MultiplyUpper(variationPerUnit, radius)));
                 }
                 lower = std::min(lower, sum.lower);
                 upper = std::max(upper, sum.upper);
             }
-            if (touched && FiniteInterval(lower, upper))
+            if (touched && FiniteInterval(lower, upper) && std::isfinite(error))
                 result = {true, {lower, upper}, error};
             return result;
         }

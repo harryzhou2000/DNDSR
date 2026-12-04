@@ -130,7 +130,16 @@ queries. Incremental/solver callers retain placement by default and decide
 their final weighted distribution through the higher update policy.
 
 `WeightedCuts` takes positive finite indivisible leaf weights, gathers rank
-totals and resolves cuts at actual leaf edges through reductions. `Repartition`
+totals and resolves cuts at actual leaf edges through reductions. The default
+`CutRule::FirstCrossing` chooses the first prefix at or above each target.
+`CutRule::NearestPrefix` chooses the closer of the two surrounding prefixes,
+breaking midpoint ties toward the earlier edge. The nonempty rank owning
+the target in its half-open weight interval resolves both edges locally.
+Repeated cuts represent empty ranks. With exact prefix sums, each nearest
+cut misses its target by at most half the largest weight. Consequently a
+rank's work differs from the mean by at most one largest weight. Floating
+accumulation and quantization require checking the actual placement.
+`Repartition`
 rejects cuts that split a leaf, migrates keys through Runtime and optionally
 returns the exact old-to-new `RowTransferPlan`. Companion Arrays can reuse that
 route and retain their physical layouts. A heavy indivisible leaf can prevent

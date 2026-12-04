@@ -391,6 +391,48 @@ static void CheckBalance(D::SfcOrdering ordering)
     CHECK(unchanged.OwnedKeys().Identity() == balanced.OwnedKeys().Identity());
 }
 
+TEST_CASE("Nearest weighted cuts bound prefix discrepancies and take the earlier midpoint")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 1, 1, order);
+        for (auto weights : {std::array<double, 4>{49, 15, 18, 18}, {40, 20, 20, 20}, {97, 1, 1, 1}})
+        {
+            std::vector<double> local;
+            for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+                local.push_back(weights.at(tree.Codec().Interval(tree.OwnedNode(row)).begin));
+            const auto cuts = tree.WeightedCuts(local, D::CutRule::NearestPrefix);
+            const auto first = tree.WeightedCuts(local, D::CutRule::FirstCrossing);
+            CHECK(std::is_sorted(cuts.begin(), cuts.end()));
+            for (int rank = 1; rank < mpi.size; ++rank)
+            {
+                const auto target = 100. * rank / mpi.size;
+                double best = target, prefix = 0;
+                size_t edge = 0;
+                for (size_t i = 0; i < weights.size(); ++i)
+                {
+                    prefix += weights[i];
+                    if (std::abs(prefix - target) < best)
+                    {
+                        best = std::abs(prefix - target);
+                        edge = i + 1;
+                    }
+                }
+                CHECK(cuts[rank] == edge);
+                CHECK(best <= *std::max_element(weights.begin(), weights.end()) / 2);
+            }
+            if (mpi.size == 2 && weights[0] != 97)
+            {
+                CHECK(first[1] == 2);
+                CHECK(cuts[1] == 1);
+            }
+            const auto migrated = tree.Repartition(cuts);
+            CHECK(uint64_t(migrated.OwnedCount()) == cuts[mpi.rank + 1] - cuts[mpi.rank]);
+        }
+    }
+}
+
 TEST_CASE("Distributed face balance repairs cross-rank level jumps without truncating neighbors")
 {
     for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})

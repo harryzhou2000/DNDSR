@@ -280,10 +280,40 @@ TEST_CASE("BG minimum active lifetime follows committed geometric leaves and nev
     const auto held = assemble(moved, true, &exposed);
     CHECK(Sum(held.Counters().heldActiveBackground) == 8);
     CHECK(Sum(held.Counters().activeBackground) == 8); // left half is certified solid
+    for (DNDS::index i = 0; i < moved.OwnedCount(); ++i)
+    {
+        CHECK(held.ReadGeometricWitness().View()(i, 0) == 0);
+        const auto active = moved.OwnedNode(i).anchor[0] >= 16;
+        CHECK(held.ReadHoleWitness().View()(i, 0) == (active ? -1 : 0));
+        CHECK(held.ReadBackgroundAge().View()(i, 0) == (active ? 2 : 0));
+    }
     const auto retry = assemble(moved, true, &exposed);
     CHECK(Sum(retry.Counters().heldActiveBackground) == 8);
     const auto mature = assemble(moved, true, &held);
     CHECK(Sum(mature.Counters().activeBackground) == 0);
+    margins.backgroundMinActiveIntervals = 4;
+    margins.buildErodedPermission = false;
+    auto prior = exposed;
+    for (uint32_t step = 1; step <= 4; ++step)
+    {
+        auto next = assemble(moved, true, &prior);
+        CHECK_FALSE(next.HasPermission());
+        CHECK_THROWS(next.ReadPermission());
+        CHECK(next.Counters().gapPairs == 0);
+        CHECK(next.Counters().gapSentBytes == 0);
+        CHECK(Sum(next.Counters().heldActiveBackground) == (step < 4 ? 8 : 0));
+        prior = next;
+    }
+    const auto lost = assemble(moved, false, &prior);
+    for (DNDS::index row = 0; row < moved.OwnedCount(); ++row)
+        CHECK(lost.ReadBackgroundAge().View()(row, 0) == 1);
+    margins.backgroundMinActiveIntervals = 0;
+    const auto immediate = assemble(moved, true, &lost);
+    CHECK(Sum(immediate.Counters().activeBackground) == 0);
+    CHECK_THROWS(immediate.ReadBackgroundAge());
+    margins.backgroundMinActiveIntervals = 2;
+    margins.buildErodedPermission = true;
+    CHECK(assemble(moved, true, &immediate).HasPermission());
     CHECK(Sum(assemble(moved, false, &mature).Counters().activeBackground) == 16);
 
     std::vector<uint8_t> refine(size_t(moved.OwnedCount()));
@@ -913,6 +943,122 @@ TEST_CASE("Stationary assembly accepts exact current poses and continues motion 
     CHECK_THROWS(O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {margins.SupportRadius(0)}, 12, {Q::RigidPose::At(offPlane, 1)}));
 }
 
+TEST_CASE("Q1 point and box errors include physical variation and preserve structural endpoint zeros")
+{
+    using Patch = O::PiecewiseQ1<2>;
+    const Patch::Key key{};
+    for (double side : {1., 8.})
+    {
+        Patch patch;
+        C::CartesianRoot<2> root;
+        root.side = side;
+        patch.variationPerUnit = Patch::VariationPerUnit(root, 1);
+        for (unsigned slot = 0; slot < Patch::NodeCount; ++slot)
+        {
+            const double value = side * std::abs(.5 * Patch::Digits(slot)[0] - .25);
+            patch.values[slot] = {true, {value, value}, 0};
+        }
+        G::ElementsGeometry::QueryBox line;
+        line.lower = line.upper = G::tPoint{.25, 0, 0};
+        const auto mid = patch.Evaluate(key, line, 6);
+        REQUIRE(mid.finite);
+        CHECK(mid.represented.Contains(side / 4));
+        CHECK(mid.sourceError >= side / 4);
+        CHECK(mid.TargetBounds().Contains(0));
+        line.upper[0] = .75;
+        const auto interval = patch.Evaluate(key, line, 6).TargetBounds();
+        CHECK(interval.Contains(0));
+        CHECK(interval.Contains(side / 2));
+        line.lower = line.upper = G::tPoint{.5, .5, 0};
+        CHECK(patch.Evaluate(key, line, 6).sourceError == 0);
+    }
+    for (double x : {0., .5, 1.})
+    {
+        Patch patch;
+        for (auto &value : patch.values)
+            value = {true, {1, 1}, .125};
+        // At x=.5 the left piece abuts a finite right piece. Moving the
+        // query by just one ULP toward any tagged knot must require it.
+        const unsigned tagged = x == .5 ? 0 : 1;
+        patch.values[Patch::Slot({tagged, 0})] = {};
+        G::ElementsGeometry::QueryBox line;
+        line.lower = line.upper = G::tPoint{x, .25, 0};
+        const auto value = patch.Evaluate(key, line, 6);
+        REQUIRE(value.finite);
+        CHECK(value.represented.Contains(1));
+        if (x == 0)
+            line.upper[0] = std::nextafter(x, 1.);
+        else
+            line.lower[0] = std::nextafter(x, 0.);
+        const auto mixed = patch.Evaluate(key, line, 6);
+        CHECK_FALSE(mixed.finite);
+        CHECK_THROWS(mixed.TargetBounds());
+    }
+}
+
+TEST_CASE("Batched categorical owners select the same FG and BG as separate eager transfers")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 3, D::SfcOrdering::Hilbert);
+    auto material = SquareCollar(0, 1, 5, 1, 7, 2, 3, 3, 5, 8);
+    const auto other = SquareCollar(1, 3, 7, 1, 7, 5, 6, 3, 5, 8);
+    material.insert(material.end(), other.begin(), other.end());
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned(material, true), {0, 0}, 1);
+    O::AssemblyMargins margins{{0, 0}};
+    const auto compact = O::Assembly<2>::Prepare(overlay, margins);
+    margins.eagerTraceExchange = true;
+    const auto eager = O::Assembly<2>::Prepare(overlay, margins);
+    CHECK(GlobalFixtureActivity(compact, material, true) == GlobalFixtureActivity(eager, material, true));
+    CHECK(GlobalBGActivity(compact, 3) == GlobalBGActivity(eager, 3));
+    CHECK(compact.Counters().nodes.exchange.transfers == 1);
+    CHECK(eager.Counters().nodes.exchange.transfers == 2);
+    CHECK(compact.Counters().nodes.sentBytes == eager.Counters().nodes.sentBytes);
+}
+
+TEST_CASE("Actual hanging corners retain explicit and absent tags on the coarse and fine traces")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 1, D::SfcOrdering::Hilbert);
+    std::vector<uint8_t> refine(size_t(tree.OwnedCount()));
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        refine[size_t(row)] = tree.OwnedNode(row).anchor == std::array<uint32_t, 2>{32, 0};
+    tree = tree.RefineOwned(refine);
+    std::vector<std::vector<O::BodyDistanceStack<2>>> stack(size_t(tree.OwnedCount()));
+    const O::RootGeometry<2> world({}, 6);
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+    {
+        const auto key = tree.OwnedNode(row);
+        for (uint32_t body = 0; body < 2; ++body)
+        {
+            if (body == 1 && key.level == 2)
+                continue;
+            O::BodyDistanceStack<2> data;
+            data.body = body;
+            data.available = true;
+            for (unsigned corner = 0; corner < 4; ++corner)
+            {
+                const auto point = world.Sample(key, corner);
+                data.samples[corner] = {O::DistanceTag::Finite, {1, 1}, 1, 1};
+                if (point[0] == .5 && point[1] == .25)
+                    data.samples[corner] = {};
+            }
+            stack[size_t(row)].push_back(data);
+        }
+    }
+    using Field = O::SharedDistanceField<2>;
+    const auto field = Field::Build(tree, {}, stack);
+    uint64_t count = 0;
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        for (unsigned slot = 0; slot < Field::Patch::NodeCount; ++slot)
+            if (Field::Patch::Position(tree.OwnedNode(row), 6, slot) == Field::Node{64, 32})
+            {
+                ++count;
+                for (uint32_t body = 0; body < 2; ++body)
+                    CHECK_FALSE(field.owned[size_t(row)].at(body).patch.values[slot].finite);
+            }
+    CHECK(Sum(count) == 3);
+}
+
 template <int dim>
 static void CheckSharedTrace(D::SfcOrdering order)
 {
@@ -951,6 +1097,26 @@ static void CheckSharedTrace(D::SfcOrdering order)
             stack[size_t(row)].push_back(data);
         }
     const auto field = Field::Build(tree, root, stack, 10);
+    const auto eager = Field::Build(tree, root, stack, 10, 0, field.SearchLayout(), true);
+    CHECK(field.counters.exchange.transfers <= eager.counters.exchange.transfers);
+    CHECK(Sum(field.counters.exchange.localBytes) < Sum(eager.counters.exchange.localBytes));
+    if (mpi.size > 1)
+        CHECK(Sum(field.counters.sentBytes) < Sum(eager.counters.sentBytes));
+    CHECK(Sum(field.counters.sentBytes) == Sum(field.counters.receivedBytes));
+    for (size_t row = 0; row < stack.size(); ++row)
+        for (const auto &[body, data] : field.owned[row])
+        {
+            const auto &reference = eager.owned[row].at(body).patch;
+            CHECK(data.patch.variationPerUnit >= 20);
+            for (unsigned slot = 0; slot < Field::Patch::NodeCount; ++slot)
+            {
+                const auto &a = data.patch.values[slot], &b = reference.values[slot];
+                CHECK(a.finite == b.finite);
+                CHECK(a.represented.lower == b.represented.lower);
+                CHECK(a.represented.upper == b.represented.upper);
+                CHECK(a.sourceError == b.sourceError);
+            }
+        }
     CHECK_NOTHROW(field.ValidateFor(tree, root));
     CHECK_THROWS(field.ValidateFor(tree, root, 1));
     auto wrongRoot = root;
@@ -994,16 +1160,14 @@ static void CheckSharedTrace(D::SfcOrdering order)
         }
         CHECK(body.patch.GapLipschitz(field.owned[size_t(row)].at(1).patch, tree.OwnedNode(row).level) < 1e-10);
     }
-    std::vector<D::FaceNeighborQuery<dim>> faces;
+    std::vector<D::DyadicNodeKey<dim>> keys;
     for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
-        for (unsigned axis = 0; axis < unsigned(dim); ++axis)
-            for (bool upper : {false, true})
-                faces.push_back({tree.OwnedNode(row), axis, upper});
-    const auto neighbors = tree.FaceLeafNeighbors(faces);
+        keys.push_back(tree.OwnedNode(row));
+    const auto neighbors = tree.BoundaryLeafNeighbors(keys, dim == 3 ? D::BalanceMode::FaceEdge : D::BalanceMode::Face);
     const auto read = neighbors.leaves.Read();
     std::vector<R::RowRequest> requests;
     std::vector<std::pair<size_t, D::DyadicNodeKey<dim>>> pairs;
-    for (size_t query = 0; query < faces.size(); ++query)
+    for (size_t query = 0; query < keys.size(); ++query)
         for (const auto &neighbor : read.View()[DNDS::index(query)])
         {
             requests.push_back({neighbor.owner, neighbor.local, DNDS::index(requests.size())});
@@ -1012,15 +1176,25 @@ static void CheckSharedTrace(D::SfcOrdering order)
     const R::RowTransferPlan route(context, tree.OwnedCount(), DNDS::index(requests.size()), requests);
     uint64_t sent = 0, received = 0;
     const auto halo = Field::Fetch(route, field.owned, context, sent, received);
+    uint64_t edgeTransitions = 0, faceTransitions = 0;
     for (size_t pair = 0; pair < pairs.size(); ++pair)
     {
         const auto &[query, other] = pairs[pair];
-        const auto &face = faces[query];
-        const auto a = world.NormalizedCellBounds(face.node), b = world.NormalizedCellBounds(other);
-        // Grid vertices plus quarter points on every shared physical subface.
+        const auto &key = keys[query];
+        const auto a = world.NormalizedCellBounds(key), b = world.NormalizedCellBounds(other);
+        // Grid vertices plus quarter points on split faces and edge-only contacts.
         unsigned count = 1;
-        for (int axis = 1; axis < dim; ++axis)
-            count *= 5;
+        for (int axis = 0; axis < dim; ++axis)
+            if (std::max(a.lower[axis], b.lower[axis]) < std::min(a.upper[axis], b.upper[axis]))
+                count *= 5;
+        if (key.level != other.level)
+        {
+            if (dim == 3 && count == 5)
+                ++edgeTransitions;
+            else
+                ++faceTransitions;
+        }
+        CHECK(halo[pair].at(0).patch.variationPerUnit >= 20);
         for (unsigned sample = 0; sample < count; ++sample)
         {
             auto digit = sample;
@@ -1028,11 +1202,11 @@ static void CheckSharedTrace(D::SfcOrdering order)
             for (unsigned axis = 0; axis < unsigned(dim); ++axis)
             {
                 const double lo = std::max(a.lower[axis], b.lower[axis]), hi = std::min(a.upper[axis], b.upper[axis]);
-                x.lower[axis] = x.upper[axis] = axis == face.axis ? lo : lo + (hi - lo) * (digit % 5) / 4;
-                if (axis != face.axis)
+                x.lower[axis] = x.upper[axis] = lo + (hi - lo) * (digit % 5) / 4;
+                if (lo != hi)
                     digit /= 5;
             }
-            const auto left = field.owned[query / (2 * dim)].at(0).patch.Evaluate(face.node, x, 6);
+            const auto left = field.owned[query].at(0).patch.Evaluate(key, x, 6);
             const auto right = halo[pair].at(0).patch.Evaluate(other, x, 6);
             REQUIRE(left.finite);
             REQUIRE(right.finite);
@@ -1040,6 +1214,9 @@ static void CheckSharedTrace(D::SfcOrdering order)
             CHECK(right.represented.lower <= left.represented.upper);
         }
     }
+    CHECK(Sum(faceTransitions) > 0);
+    if constexpr (dim == 3)
+        CHECK(Sum(edgeTransitions) > 0);
     // Tags never become a large finite sentinel; a missing actual corner
     // invalidates the corresponding finite patch, while preserving others.
     for (auto &row : stack)

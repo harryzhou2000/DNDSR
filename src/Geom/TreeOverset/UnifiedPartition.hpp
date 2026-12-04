@@ -2,12 +2,15 @@
 
 #include "Assembly.hpp"
 #include "PartitionPolicy.hpp"
+#include <functional>
 
 namespace DNDS::Geom::TreeOverset
 {
     struct PartitionCounters
     {
         DyadicTree::TreeQueryCounters anchors;
+        bool candidateBuilt = false;
+        real candidateSeconds = 0, measurementSeconds = 0;
         Setup::ExchangeCounters anchorWeights;
         uint64_t anchorCodeSentBytes = 0, anchorCodeReceivedBytes = 0;
         uint64_t localMaterialRows = 0, localLeafRows = 0, localIncidenceRows = 0;
@@ -33,6 +36,11 @@ namespace DNDS::Geom::TreeOverset
         };
         std::shared_ptr<const State> _state;
         explicit UnifiedPartition(std::shared_ptr<const State> state) : _state(std::move(state)) {}
+        const State &ProposalState() const
+        {
+            DNDS_check_throw_info(HasCandidate(), "no partition candidate was requested");
+            return *_state;
+        }
         static real Value(uint64_t bits)
         {
             real result;
@@ -43,21 +51,35 @@ namespace DNDS::Geom::TreeOverset
     public:
         /// balancedCuts=false evaluates reassociation to current BG cuts, useful
         /// for a locality-only repair. No entity-sized vector is replicated.
-        static UnifiedPartition Prepare(Assembly<dim> assembly, PartitionWeights weights = {}, bool balancedCuts = true)
+        /// A collective request may decline the candidate after measuring actual
+        /// load and locality. The default always constructs a complete proposal.
+        static UnifiedPartition Prepare(Assembly<dim> assembly, PartitionWeights weights = {}, bool balancedCuts = true,
+                                        DyadicTree::CutRule rule = DyadicTree::CutRule::NearestPrefix,
+                                        const std::function<bool(const PlacementMetrics &)> &request = {})
         {
+            using Clock = std::chrono::steady_clock;
+            const auto start = Clock::now();
             const auto &overlay = assembly.Overlay();
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
             const MPIInfo mpi(context->Communicator());
-            Setup::AgreeControl(context, std::array<uint64_t, 3>{dim, overlay.Revision(), balancedCuts});
+            Setup::AgreeControl(context, std::array<uint64_t, 5>{dim, overlay.Revision(), balancedCuts, uint64_t(rule), bool(request)});
             context->LocalStage([&]
-                                { weights.Validate(); });
+                                {
+                weights.Validate();
+                DNDS_check_throw_info(rule == DyadicTree::CutRule::NearestPrefix || rule == DyadicTree::CutRule::FirstCrossing,
+                                      "invalid overset cut rule"); });
             Setup::AgreeControl(context, std::array<uint64_t, 7>{RealBits(weights.backgroundBase), RealBits(weights.backgroundActive),
                                                                  RealBits(weights.foregroundBase), RealBits(weights.foregroundActive), RealBits(weights.solidBase),
                                                                  RealBits(weights.foregroundIncidence), RealBits(weights.solidIncidence)});
             std::shared_ptr<State> result;
-            std::vector<std::array<uint64_t, 2>> deposits;
-            std::vector<std::vector<index>> peers;
+            struct Deposit
+            {
+                int owner;
+                index local;
+                real work;
+            };
+            std::vector<Deposit> locations;
             Runtime::Array<uint64_t> anchorCodes;
             real currentWork = 0;
             context->LocalStage([&]
@@ -66,10 +88,8 @@ namespace DNDS::Geom::TreeOverset
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 const auto fg = assembly.ReadForegroundActive(), bg = assembly.ReadBackgroundActive();
                 result->anchors.resize(overlay.Owned().size());
-                result->targets.resize(overlay.Owned().size());
+                locations.reserve(overlay.Owned().size());
                 const auto read = overlay.ReadOwnedHits();
-                peers.resize(size_t(mpi.size));
-                deposits.reserve(overlay.Owned().size());
                 for (size_t row = 0; row < overlay.Owned().size(); ++row)
                 {
                     const auto &cell = overlay.Owned()[row];
@@ -96,8 +116,7 @@ namespace DNDS::Geom::TreeOverset
                     }
                     DNDS_check_throw_info(anchor.owner >= 0, "placement anchor has no BG leaf");
                     result->anchors[row] = code;
-                    peers[size_t(anchor.owner)].push_back(index(deposits.size()));
-                    deposits.push_back({uint64_t(anchor.local), RealBits(work)});
+                    locations.push_back({anchor.owner, anchor.local, work});
                 }
                 auto &leafWork = result->leafWeights;
                 leafWork.resize(size_t(tree.OwnedCount()));
@@ -114,6 +133,77 @@ namespace DNDS::Geom::TreeOverset
                 result->counters.localIncidenceRows = overlay.Support().size();
                 anchorCodes = Runtime::BuildArrayRows<uint64_t>(result->anchors.size(), [](size_t) { return size_t(1); },
                     [&](size_t row, auto out) { out[0] = result->anchors[row]; }, 1); });
+            const Runtime::PayloadPlan anchorPayload(overlay.SourceToGeometry(), anchorCodes.Layout(), Runtime::ElementSchema::Arithmetic<uint64_t>());
+            Runtime::Array<uint64_t> supportAnchors;
+            context->LocalStage([&]
+                                { supportAnchors = Runtime::Array<uint64_t>(anchorPayload.DestinationLayout()); });
+            auto binding = anchorPayload.Bind(anchorCodes, supportAnchors);
+            auto operation = binding.Begin();
+            operation.Wait();
+            std::array<uint64_t, 5> actual{};
+            context->LocalStage([&]
+                                {
+                result->current.rankWork.resize(size_t(mpi.size));
+                const auto read = supportAnchors.Read();
+                std::vector<int> owners(overlay.SupportGeometry().size());
+                for (size_t row = 0; row < owners.size(); ++row)
+                    owners[row] = tree.Directory().Owner(read.View()(row, 0));
+                for (const auto &support : overlay.Support())
+                {
+                    const bool remote = support.sourceRank != mpi.rank;
+                    if (support.material.role == MaterialRole::Foreground)
+                    {
+                        ++actual[0];
+                        actual[1] += remote;
+                        actual[2] += owners[size_t(support.geometryRow)] != mpi.rank;
+                    }
+                    else { ++actual[3]; actual[4] += remote; }
+                }
+                const auto &route = overlay.SourceToGeometry();
+                for (int rank = 0; rank < mpi.size; ++rank)
+                    if (rank != mpi.rank)
+                    {
+                        result->counters.anchorCodeSentBytes += route.SendRows()[size_t(rank)].size() * sizeof(uint64_t);
+                        result->counters.anchorCodeReceivedBytes += route.ReceiveRows()[size_t(rank)].size() * sizeof(uint64_t);
+                    } });
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(actual, mpi.comm);
+            auto &current = result->current;
+            DNDS_check_throw_info(MPI::Allgather(&currentWork, 1, MPI_DOUBLE, current.rankWork.data(), 1, MPI_DOUBLE, mpi.comm) == MPI_SUCCESS,
+                                  "rank work exchange failed");
+            bool propose = true;
+            context->LocalStage([&]
+                                {
+                current.imbalance = WorkImbalance(current.rankWork);
+                current.foregroundIncidences = actual[0];
+                current.remoteForegroundIncidences = actual[1];
+                current.anchorRemoteForegroundIncidences = actual[2];
+                current.solidIncidences = actual[3];
+                current.remoteSolidIncidences = actual[4];
+                if (actual[0])
+                {
+                    current.rho = real(actual[1]) / actual[0];
+                    current.rhoAnchor = real(actual[2]) / actual[0];
+                }
+                if (request) propose = request(current); });
+            if (request)
+                Setup::AgreeControl(context, std::array<uint64_t, 1>{propose});
+            const auto measured = Clock::now();
+            result->counters.measurementSeconds = std::chrono::duration<real>(measured - start).count();
+            if (!propose)
+                return UnifiedPartition(std::move(result));
+
+            std::vector<std::array<uint64_t, 2>> deposits;
+            std::vector<std::vector<index>> peers;
+            context->LocalStage([&]
+                                {
+                peers.resize(size_t(mpi.size));
+                deposits.reserve(locations.size());
+                result->targets.resize(locations.size());
+                for (const auto &entry : locations)
+                {
+                    peers[size_t(entry.owner)].push_back(index(deposits.size()));
+                    deposits.push_back({uint64_t(entry.local), RealBits(entry.work)});
+                } });
             const auto incoming = Setup::ExchangeRecords(context, deposits, peers);
             context->LocalStage([&]
                                 {
@@ -125,19 +215,11 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(record[0] < uint64_t(tree.OwnedCount()), "anchor weight targets absent BG row");
                     result->leafWeights[size_t(record[0])] += Value(record[1]);
                 } });
-            result->cuts = balancedCuts ? tree.WeightedCuts(result->leafWeights) : tree.Directory().Cuts();
+            result->cuts = balancedCuts ? tree.WeightedCuts(result->leafWeights, rule) : tree.Directory().Cuts();
             const DyadicTree::SfcPartition candidate(result->cuts, tree.Topology().RootEnd());
-            const Runtime::PayloadPlan anchorPayload(overlay.SourceToGeometry(), anchorCodes.Layout(), Runtime::ElementSchema::Arithmetic<uint64_t>());
-            Runtime::Array<uint64_t> supportAnchors;
-            context->LocalStage([&]
-                                { supportAnchors = Runtime::Array<uint64_t>(anchorPayload.DestinationLayout()); });
-            auto binding = anchorPayload.Bind(anchorCodes, supportAnchors);
-            auto operation = binding.Begin();
-            operation.Wait();
-            std::array<uint64_t, 10> totals{};
+            std::array<uint64_t, 5> predicted{};
             context->LocalStage([&]
                                 {
-                result->current.rankWork.resize(size_t(mpi.size));
                 result->candidate.rankWork.assign(size_t(mpi.size), 0);
                 std::vector<int> futureLeafOwners(result->leafWeights.size());
                 for (index row = 0; row < tree.OwnedCount(); ++row)
@@ -145,62 +227,37 @@ namespace DNDS::Geom::TreeOverset
                     const int owner = candidate.Owner(tree.Codec().Interval(tree.OwnedNode(row)).begin);
                     futureLeafOwners[size_t(row)] = owner;
                     result->candidate.rankWork[size_t(owner)] += result->leafWeights[size_t(row)];
-                    totals[8] += owner != mpi.rank;
+                    predicted[3] += owner != mpi.rank;
                 }
                 for (size_t row = 0; row < overlay.Owned().size(); ++row)
                 {
                     const int owner = candidate.Owner(result->anchors[row]);
                     result->targets[row] = owner;
-                    totals[overlay.Owned()[row].role == MaterialRole::Foreground ? 7 : 9] += owner != mpi.rank;
+                    predicted[overlay.Owned()[row].role == MaterialRole::Foreground ? 2 : 4] += owner != mpi.rank;
                 }
                 const auto read = supportAnchors.Read();
-                // A support geometry row can serve many leaves. Resolve its
-                // anchor once in each directory before counting incidences.
-                std::vector<std::pair<int, int>> anchorOwners(overlay.SupportGeometry().size());
-                for (size_t row = 0; row < anchorOwners.size(); ++row)
-                {
-                    const auto anchor = read.View()(row, 0);
-                    anchorOwners[row] = {tree.Directory().Owner(anchor), candidate.Owner(anchor)};
-                }
+                std::vector<int> owners(overlay.SupportGeometry().size());
+                for (size_t row = 0; row < owners.size(); ++row)
+                    owners[row] = candidate.Owner(read.View()(row, 0));
                 for (const auto &support : overlay.Support())
                 {
-                    const auto [currentAnchor, futureAnchor] = anchorOwners[size_t(support.geometryRow)];
-                    const bool remote = support.sourceRank != mpi.rank;
-                    const bool futureRemote = futureAnchor != futureLeafOwners[size_t(support.leaf)];
-                    if (support.material.role == MaterialRole::Foreground)
-                    {
-                        ++totals[0]; totals[1] += remote;
-                        totals[2] += currentAnchor != mpi.rank;
-                        totals[5] += futureRemote;
-                    }
-                    else { ++totals[3]; totals[4] += remote; totals[6] += futureRemote; }
-                }
-                const auto &route = overlay.SourceToGeometry();
-                for (int rank = 0; rank < mpi.size; ++rank)
-                    if (rank != mpi.rank)
-                    {
-                        result->counters.anchorCodeSentBytes += route.SendRows()[size_t(rank)].size() * sizeof(uint64_t);
-                        result->counters.anchorCodeReceivedBytes += route.ReceiveRows()[size_t(rank)].size() * sizeof(uint64_t);
-                    } });
-            MPI::AllreduceInPlace<MPI::Reduction::Sum>(totals, mpi.comm);
-            DNDS_check_throw_info(MPI::Allgather(&currentWork, 1, MPI_DOUBLE, result->current.rankWork.data(), 1, MPI_DOUBLE, mpi.comm) == MPI_SUCCESS,
-                                  "rank work exchange failed");
-            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<real>{result->candidate.rankWork.data(), result->candidate.rankWork.size()}, mpi.comm);
+                    const bool remote = owners[size_t(support.geometryRow)] != futureLeafOwners[size_t(support.leaf)];
+                    predicted[support.material.role == MaterialRole::Foreground ? 0 : 1] += remote;
+                } });
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(predicted, mpi.comm);
+            auto &next = result->candidate;
+            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<real>{next.rankWork.data(), next.rankWork.size()}, mpi.comm);
             context->LocalStage([&]
                                 {
-                auto &current = result->current; auto &next = result->candidate;
-                current.imbalance = WorkImbalance(current.rankWork); next.imbalance = WorkImbalance(next.rankWork);
-                current.foregroundIncidences = next.foregroundIncidences = totals[0];
-                current.remoteForegroundIncidences = totals[1]; current.anchorRemoteForegroundIncidences = totals[2];
-                next.remoteForegroundIncidences = next.anchorRemoteForegroundIncidences = totals[5];
-                current.solidIncidences = next.solidIncidences = totals[3];
-                current.remoteSolidIncidences = totals[4]; next.remoteSolidIncidences = totals[6];
-                if (totals[0])
-                {
-                    current.rho = real(totals[1]) / totals[0]; current.rhoAnchor = real(totals[2]) / totals[0];
-                    next.rho = next.rhoAnchor = real(totals[5]) / totals[0];
-                }
-                result->migration = {totals[7], totals[8], totals[9]}; });
+                next.imbalance = WorkImbalance(next.rankWork);
+                next.foregroundIncidences = actual[0];
+                next.remoteForegroundIncidences = next.anchorRemoteForegroundIncidences = predicted[0];
+                next.solidIncidences = actual[3];
+                next.remoteSolidIncidences = predicted[1];
+                if (actual[0]) next.rho = next.rhoAnchor = real(predicted[0]) / actual[0];
+                result->migration = {predicted[2], predicted[3], predicted[4]}; });
+            result->counters.candidateBuilt = true;
+            result->counters.candidateSeconds = std::chrono::duration<real>(Clock::now() - measured).count();
             return UnifiedPartition(std::move(result));
         }
         void ValidateFor(const Assembly<dim> &assembly) const
@@ -209,12 +266,14 @@ namespace DNDS::Geom::TreeOverset
         }
         const Assembly<dim> &Source() const { return _state->assembly; }
         const PlacementMetrics &Current() const { return _state->current; }
-        const PlacementMetrics &Candidate() const { return _state->candidate; }
-        const MigrationEstimate &Migration() const { return _state->migration; }
+        bool HasCandidate() const { return _state->counters.candidateBuilt; }
+        const PlacementMetrics &Candidate() const { return ProposalState().candidate; }
+        const MigrationEstimate &Migration() const { return ProposalState().migration; }
+        /// Empty on a metrics-only result. Anchor codes are available in both modes.
         const auto &Cuts() const { return _state->cuts; }
         const auto &OwnedAnchorCodes() const { return _state->anchors; }
-        const auto &OwnedTargetRanks() const { return _state->targets; }
-        const auto &LeafWeights() const { return _state->leafWeights; }
+        const auto &OwnedTargetRanks() const { return ProposalState().targets; }
+        const auto &LeafWeights() const { return ProposalState().leafWeights; }
         const PartitionCounters &Counters() const { return _state->counters; }
         PartitionDecision Decide(const PartitionPolicy &policy, uint64_t epoch,
                                  std::optional<uint64_t> lastMigration = {}, bool force = false) const
@@ -224,7 +283,10 @@ namespace DNDS::Geom::TreeOverset
             Setup::AgreeControl(context, std::array<uint64_t, 4>{epoch, lastMigration.has_value(), lastMigration.value_or(0), force});
             PartitionDecision decision;
             context->LocalStage([&]
-                                { decision = policy.Decide(Current(), Candidate(), Migration(), epoch, lastMigration, force); });
+                                {
+                decision = policy.AssessCurrent(Current(), epoch, lastMigration, force);
+                if (decision.reason == PartitionReason::Requested)
+                    decision = policy.Decide(Current(), Candidate(), Migration(), epoch, lastMigration, force); });
             Setup::AgreeControl(context, std::array<uint64_t, 6>{uint64_t(decision.action), uint64_t(decision.reason),
                                                                  decision.loadTriggered, decision.localityTriggered, decision.forced, decision.degraded});
             return decision;
@@ -234,6 +296,7 @@ namespace DNDS::Geom::TreeOverset
         /// Authoritative FG cells must use native mesh/field migration instead.
         std::vector<MaterialCell> MigrateSolid(Setup::ExchangeCounters *counters = nullptr) const
         {
+            DNDS_check_throw_info(HasCandidate(), "solid migration requires a partition proposal");
             const auto &overlay = Source().Overlay();
             const auto context = overlay.Tree().Context();
             const MPIInfo mpi(context->Communicator());

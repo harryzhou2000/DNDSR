@@ -137,10 +137,11 @@ lie in the XY plane. Domain nonmembers omit native capture and submit an empty
 contribution list on the coupling communicator.
 
 `EvaluateDistributedSize` routes every complete contribution box to affected
-BG owners through the tree. Arithmetic records carry the target leaf, cap and
-box endpoints; receivers prune against the containing world box before taking
-the minimum cap. `RootQueryGeometry` supplies exact affine/lattice enclosures
-and is also used by TreeOverset. Rank placement may change between evaluations;
+BG owners through the tree. The source prunes candidates against certified
+world boxes and sends one target leaf and minimum cap per source and target.
+The owner takes the minimum over sources. Analytic sizing, dirty-region tests
+and prospective parent checks use the same `RootQueryGeometry` affine
+enclosures as distributed sizing. Rank placement may change between evaluations;
 no global size-field object or global FG list is needed. Outside-root support
 is clipped from the routing region, and duplicate contributions simply take
 the same minimum again.
@@ -183,7 +184,10 @@ writer's row counts. Reading the original partition restores those intervals;
 an even-split read of the collective archive takes contiguous ranges of the same
 sequence on the reader communicator.
 
-`WriteVTKHDF` exports explicit Quad4 or Hex8 cells. To retain the hierarchy
+Archive heights extend through 31 in 2D and 21 in 3D, even for a shallow tree.
+`WriteVTKHDF` exports explicit Quad4 or Hex8 cells. A reflected root reverses
+the first logical corner direction to keep a positive signed Jacobian while
+preserving cell order and scalar associations. To retain the hierarchy
 in visualization, call `WriteHyperTreeGridVTKHDF` with the same filename stem,
 series, time, owned cell arrays, hole flags and visibility arguments. It writes
 one VTKHDF 2.4 HyperTreeGrid per snapshot, with a single axis-aligned root.

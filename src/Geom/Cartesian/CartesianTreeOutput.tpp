@@ -38,6 +38,12 @@ namespace DNDS::Geom::Cartesian
             output.offsets.resize(size_t(cells + 1)); output.types.assign(size_t(cells), dim == 2 ? 9 : 12);
             auto coordinates = output.coordinates.Write();
             constexpr unsigned permutation[]{0, 1, 3, 2, 4, 5, 7, 6};
+            Eigen::Matrix<real, dim, dim> axes;
+            for (int row = 0; row < dim; ++row)
+                for (int axis = 0; axis < dim; ++axis)
+                    axes(row, axis) = Root().axes[row][axis];
+            // Reverse one logical direction to preserve VTK orientation under a reflection.
+            const unsigned flip = axes.determinant() < 0 ? 1u : 0u;
             const auto scale = std::ldexp(1., -int(tree.Topology().Height()));
             for (index row = 0; row < cells; ++row)
             {
@@ -49,7 +55,7 @@ namespace DNDS::Geom::Cartesian
                 {
                     Point<dim> normalized{};
                     for (int axis = 0; axis < dim; ++axis)
-                        normalized[axis] = (key.anchor[axis] + ((permutation[corner] >> axis) & 1u) * double(side)) * scale;
+                        normalized[axis] = (key.anchor[axis] + (((permutation[corner] ^ flip) >> axis) & 1u) * double(side)) * scale;
                     const auto world = Root().World(normalized); const auto point = row * corners + corner;
                     for (int axis = 0; axis < 3; ++axis) coordinates.View()(point, axis) = axis < dim ? world[axis] : 0;
                     output.pointSourceRows[size_t(point)] = point;

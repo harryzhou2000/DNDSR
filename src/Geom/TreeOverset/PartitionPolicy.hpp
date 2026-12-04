@@ -44,7 +44,8 @@ namespace DNDS::Geom::TreeOverset
         WithinTargets,
         Requested,
         DeferredSoftTarget,
-        UnattainableHardTarget,
+        CandidateMissesHardTarget,
+        UnattainableHardTarget = CandidateMissesHardTarget, // historical spelling
         MigrationBudget,
         InsufficientBenefit
     };
@@ -72,6 +73,9 @@ namespace DNDS::Geom::TreeOverset
         uint64_t maximumMovedEntities = std::numeric_limits<uint64_t>::max();
 
         void Validate() const;
+        /// Requested means a proposal is needed. Only Decide authorizes migration.
+        PartitionDecision AssessCurrent(const PlacementMetrics &current, uint64_t epoch,
+                                        std::optional<uint64_t> lastMigration = {}, bool force = false) const;
         PartitionDecision Decide(const PlacementMetrics &current, const PlacementMetrics &candidate,
                                  const MigrationEstimate &migration, uint64_t epoch,
                                  std::optional<uint64_t> lastMigration = {}, bool force = false) const;

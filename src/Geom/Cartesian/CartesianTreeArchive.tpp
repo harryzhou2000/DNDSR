@@ -71,7 +71,7 @@ namespace DNDS::Geom::Cartesian
             DNDS_check_throw_info(m.at("schema") == "DNDS.CartesianTreeMesh" && m.at("version") == 1 &&
                 m.at("dimension") == dim && m.at("key_layout") == "uint32 anchors[dimension],level" &&
                 m.at("hole_convention") == "0=active,1=hole", "unsupported Cartesian tree archive schema");
-            height = unsigned(ArchiveProtocol::Integer(m.at("height"), 30));
+            height = unsigned(ArchiveProtocol::Integer(m.at("height"), DyadicTree::DyadicTopology<dim>::MaxHeight));
             generation = ArchiveProtocol::Integer(m.at("generation"), UINT64_MAX);
             order = DyadicTree::SfcOrdering(ArchiveProtocol::Integer(m.at("ordering"), 1));
             const auto value = ArchiveProtocol::Integer(m.at("balance"), 3);

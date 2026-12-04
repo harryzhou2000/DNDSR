@@ -187,7 +187,7 @@ TEST_CASE("Partition policy never hides a hard violation behind cadence or a mig
     CHECK(soft.reason == O::PartitionReason::DeferredSoftTarget);
     policy = {};
     candidate.imbalance = .2;
-    CHECK(policy.Decide(current, candidate, {}, 1).reason == O::PartitionReason::UnattainableHardTarget);
+    CHECK(policy.Decide(current, candidate, {}, 1).reason == O::PartitionReason::CandidateMissesHardTarget);
     CHECK_THROWS(policy.Decide(current, candidate, {}, 1, 2));
     policy.cadence = 0;
     CHECK_THROWS(policy.Validate());
@@ -347,6 +347,20 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(DNDS::MPI::ContiguousView<int>{&nActiveBG, 1}, world.comm);
         const auto nActiveFG = std::accumulate(initialActivity.begin(), initialActivity.end(), 0);
         const auto &placement = proposal.Current();
+        const auto measuredOnly = O::UnifiedPartition<2>::Prepare(proposal.Source(), weights, true, D::CutRule::NearestPrefix,
+                                                                  [](const auto &)
+                                                                  { return false; });
+        CHECK_FALSE(measuredOnly.HasCandidate());
+        CHECK_THROWS(measuredOnly.Candidate());
+        CHECK_THROWS(measuredOnly.Migration());
+        CHECK_THROWS(measuredOnly.LeafWeights());
+        CHECK_THROWS(O::NativeForegroundTargets(measuredOnly, snapshot));
+        CHECK(measuredOnly.Current().rankWork == placement.rankWork);
+        CHECK(measuredOnly.Current().rho == placement.rho);
+        CHECK(measuredOnly.Current().rhoAnchor == placement.rhoAnchor);
+        CHECK(measuredOnly.Counters().anchorWeights.issuedRows == 0);
+        CHECK(measuredOnly.Counters().candidateSeconds == 0);
+        CHECK(measuredOnly.Cuts().empty());
         const auto expected = nActiveFG * activeFG + (32 - nActiveFG) * weights.foregroundBase +
                               nActiveBG * activeBG + (256 - nActiveBG) * weights.backgroundBase +
                               2 * weights.solidBase + placement.foregroundIncidences * weights.foregroundIncidence +
@@ -497,6 +511,8 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     CheckFields({epoch.Foreground()[0].mesh, epoch.Foreground()[0].fields});
     CheckFields(fixture);
     CHECK(epoch.Placement().imbalance <= .5);
+    CHECK_FALSE(epoch.Counters().partitionPasses.back().candidateBuilt);
+    CHECK(epoch.Counters().partitionPasses.back().anchorWeights.issuedRows == 0);
     CHECK(epoch.Masks().Margins().displacement[0] == 1. / 64);
     {
         const auto active = O::ActiveAssembly<2>::Build(epoch, {{G::BC_ID_DEFAULT_FAR}});
@@ -724,6 +740,46 @@ TEST_CASE("Separating foregrounds recover material rows through the old backgrou
     for (size_t row = 0; row < gains; ++row)
         CHECK(locations[row].donorDomain == 2);
     pending.Commit(false);
+}
+
+TEST_CASE("Shared 3D overset checks edge balance and promotes face-only adaptation before assembly")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    auto tree = D::DistributedDyadicTree<3>::Uniform(context, 4, 1, D::SfcOrdering::Morton);
+    // Keep the low octant coarse. A refined descendant in the diagonally
+    // opposite XY quadrant meets it along an edge, with a level jump of two.
+    for (unsigned step = 0; step < 2; ++step)
+    {
+        std::vector<uint8_t> flags(size_t(tree.OwnedCount()));
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        {
+            const auto key = tree.OwnedNode(row);
+            const auto &[x, y, z] = key.anchor;
+            flags[size_t(row)] = step ? key.level == 2 && x == 8 && y == 8 && z == 0 : (x || y) && z == 0;
+        }
+        tree = tree.RefineOwned(flags);
+    }
+    CHECK(tree.IsBalanced(D::BalanceMode::Face));
+    CHECK_FALSE(tree.IsBalanced(D::BalanceMode::FaceEdge));
+    O::OversetSettings settings;
+    settings.partition.loadEnabled = settings.partition.localityEnabled = false;
+    O::TreeOversetManager<3> manager(context);
+    CHECK_THROWS(manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1));
+    CHECK_FALSE(manager.Current().has_value());
+    O::BackgroundSizeUpdate sizing;
+    sizing.settings.minimumSide = 1. / 8;
+    sizing.settings.maximumLevel = 3;
+    sizing.settings.allowCoarsening = false;
+    sizing.settings.balanceRoundLimit = 4;
+    auto first = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1, {}, sizing);
+    const auto epoch = first.Commit(false);
+    CHECK(epoch.Counters().size.tree.balance.mode == D::BalanceMode::FaceEdge);
+    CHECK(epoch.Masks().Overlay().Tree().IsBalanced(D::BalanceMode::FaceEdge));
+    sizing.settings.balanceMode = D::BalanceMode::Full;
+    sizing.version = 1;
+    const auto next = manager.PrepareNext({}, 2, sizing).Commit(false);
+    CHECK(next.Counters().size.tree.balance.mode == D::BalanceMode::Full);
+    CHECK(next.Masks().Overlay().Tree().IsBalanced(D::BalanceMode::Full));
 }
 
 TEST_CASE("Native mapped Hex8 epochs supply exact facial FG BG donors at multiple times")

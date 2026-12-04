@@ -35,19 +35,34 @@ The manager uses `SupportRadius` to include the cover and guard padding.
 Callers constructing a `SpatialOverlay` directly must also use that radius.
 
 `SharedDistanceField` constructs four bilinear pieces in 2D or eight trilinear
-pieces in 3D. The 9/27 knots preserve actual leaf corners and constrain other
-boundary knots to the coarsest incident trace. 2D requires face 2:1; 3D requires
-face-edge 2:1 or full balance. Incompatible input is rejected. The field binds
-the source tree publication, root and epoch, and collectively checks its root
-and source-error contract. Nonfinite/tagged values are never interpolated.
+pieces in 3D. Its 9/27 knots preserve the nominal value and error of each
+actual leaf corner. A tagged corner, including one with no sample for the
+body, stays unresolved on every incident leaf. Other boundary knots restrict
+the coarsest incident trace. The remaining synthetic knots average the
+appropriate geometric corners. A nonzero basis weight needs a finite input.
+The exact clipped dyadic endpoints identify zero weights before interval
+arithmetic. A query extending even one ULP off a trace includes that side.
 
-Actual binary corner values define exact real constraint expressions;
-`PiecewiseQ1` encloses their floating evaluation outward. Source-distance
-errors remain separate, including target variation at synthetic knots. The
-distance target must be 1-Lipschitz on the relevant finite regions for the
-assembly's source-error diagnostics; a standalone field builder accepts an
-explicit alternative bound. These diagnostics are not reset to zero merely
-because coordinates or predicates use exact arithmetic.
+The manager promotes face-only sizing to face-edge 2:1 for either shared
+policy in 3D. It preserves full balance requests and checks the actual
+octree on initial admission and after adaptation. A standalone field also
+checks actual balance. Face 2:1 suffices in 2D. A reusable layout pins the
+tree publication and ownership, while each field binds the root and epoch.
+
+`PiecewiseQ1::Evaluate` encloses the exact represented score in
+`Q1Value::represented`. The FG interpolation adapter supplies each actual
+corner's inverse-map, nodal and interpolation error. A synthetic knot or
+query at q inherits the participating knot errors and adds physical target
+variation. For each clipped piece the largest
+`knotError(v) + variationPerUnit * max_q ||q - v||₁` bounds the convex
+blend over the entire query box. Coordinates in this expression are
+normalized. The outward coefficient includes the physical Lipschitz bound
+L, root side and maximum absolute column sum of the root axes. Assembly
+uses L=1 on finite support. A standalone field accepts an explicit L.
+Manually created patches default to a unit root and L=1. Set
+`variationPerUnit` with `PiecewiseQ1::VariationPerUnit` for other frames.
+`Q1Value::TargetBounds()` expands the represented interval by this
+`sourceError`. Strict gap tests compare the common represented scores.
 
 `SelectSharedNodes` searches complete padded cell AABBs through the BG tree,
 fetches only requested sparse field components, excludes foreign swept-solid
@@ -61,16 +76,29 @@ per-cell nodal margins.
 The selected FG masks feed the existing solid-union-FG BG cover certificates
 and motion interval. A distance test alone never creates a BG hole. Unknown
 finite data reject FG or the operation; no search miss becomes a certificate.
-The A permission/gap calculation currently remains available as a diagnostic
-in B and is included in its work counters.
+The A permission/gap calculation is enabled for diagnostics by default.
+Set `AssemblyMargins::buildErodedPermission=false` to skip the gap query and
+label exchange in B. Wall reservation and the common base owner remain
+mandatory. Check `HasPermission()` before `ReadPermission()`, which rejects
+a missing diagnostic. Staircase A always builds the eroded permission.
 
-`AssemblyCounters::nodes` reports acceptance/rejection reasons, guard/point
-queries, sparse halo/field sizes, source-error and gradient maxima, and logical
-remote payload bytes. Field construction performs full local work over
-occupied level rounds; it is not a changed-cell-only algorithm. Under bounded
-local body multiplicity, contact grading and two-sided FG/BG size/AR bounds,
-its storage scales with local and requested/served incidences plus rank
-metadata. No global leaf/FG list or finest logical raster is constructed.
+`AssemblyCounters::nodes` reports guard/point queries, selection time,
+acceptance/rejection reasons and maxima for compared knot errors
+(`maximumSourceError`) and gradients. The field and selection each report
+logical remote payload bytes and separate `exchange` counters for local
+bytes, payload transfers, packing, waiting and unpacking. Wait measures
+the payload operation's `Wait()` call. Route setup is separate.
+
+The default compact exchange sends actual corner data once. A topology
+handshake unions the nonzero coarse basis slots needed by each peer per
+remote leaf. Only those slots travel as occupied levels complete. Local
+constraints read resolved patches directly. The final guard fetch includes
+the categorical owner on the field route. `AssemblyMargins::eagerTraceExchange`
+selects full halo refreshes and a separate owner transfer for comparison.
+Both paths scan local leaves across occupied levels. Storage scales with
+local and requested/served incidences under bounded body multiplicity,
+contact grading and two-sided FG/BG size and aspect-ratio bounds. Each
+active routing level also uses O(P) rank metadata.
 The maintained tests cover shared traces and finite/unknown behavior in both
 dimensions, partition changes, root/epoch mismatch rejection and fixed-mask
 motion. Research runs, scripts and media live in the independent plan repo.
@@ -452,7 +480,18 @@ codes use the tree and retained Runtime routes, with O(P) rank/cut metadata.
 acceptance, early trigger fraction, cadence, cooldown, minimum benefit and a
 migration-count budget. The defaults are 10% load excess and 20% FG incidence
 locality. Hard violations are checked on every update, including between
-scheduled soft checks. One proposal produces Retain, Repartition or Reject;
+scheduled soft checks. `AssessCurrent` first measures the need for a proposal.
+On a retained epoch the manager still computes current work and both locality
+measures, and skips material deposits, cut construction and target prediction.
+The same measurement runs after a migration and full reassembly. The
+`OversetSettings::eagerPartition` control requests proposals on retained
+epochs for comparison. Direct `UnifiedPartition::Prepare` callers can supply
+a collective predicate and check `HasCandidate()` before reading a proposal.
+
+Unified placement defaults to `CutRule::NearestPrefix` with earlier midpoint
+ties. Set `OversetSettings::cutRule` to `FirstCrossing` to reproduce the old
+cut selection. `CandidateMissesHardTarget` describes the evaluated placement.
+Other legal cut vectors can satisfy the limits. One proposal produces Retain, Repartition or Reject;
 an infeasible hard target does not silently widen a tolerance or start a retry
 loop. Decisions and policy controls are agreed on the coupling communicator.
 
@@ -647,3 +686,9 @@ order for an unchanged tree. After a topology or placement change the writer
 matches actual SFC intervals and levels; it routes active records across
 changed rank cuts. The published BG hole set is a subset of the instantaneous
 certified hole set. FG eligibility and motion margins use the same geometry.
+`ReadGeometricWitness()` returns the first successful body's ID before the
+hold and `ReadHoleWitness()` returns the final witness. With history enabled
+the former requires a separate int64 per leaf and `ReadBackgroundAge()`
+returns the saturated age. With history disabled the witness reads alias
+the same array and age access rejects. Each stationary assembly rebuilds
+the current support and tests coverage afresh, including after migration.

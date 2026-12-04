@@ -55,13 +55,11 @@ namespace DNDS::Geom::TreeOverset
                                   std::isfinite(minimumRelativeBenefit) && minimumRelativeBenefit >= 0 && minimumRelativeBenefit < 1 && cadence > 0,
                               "invalid partition policy");
     }
-    PartitionDecision PartitionPolicy::Decide(const PlacementMetrics &current, const PlacementMetrics &candidate,
-                                              const MigrationEstimate &migration, uint64_t epoch,
-                                              std::optional<uint64_t> lastMigration, bool force) const
+    PartitionDecision PartitionPolicy::AssessCurrent(const PlacementMetrics &current, uint64_t epoch,
+                                                     std::optional<uint64_t> lastMigration, bool force) const
     {
         Validate();
         ValidateMetrics(current);
-        ValidateMetrics(candidate);
         DNDS_check_throw_info(!lastMigration || *lastMigration <= epoch, "partition history is from a future epoch");
         PartitionDecision result;
         result.loadTriggered = loadEnabled && current.imbalance > loadTolerance * triggerFraction;
@@ -79,19 +77,31 @@ namespace DNDS::Geom::TreeOverset
             result.degraded = unmet;
             return result;
         }
+        result.reason = PartitionReason::Requested;
+        result.degraded = unmet;
+        return result;
+    }
+    PartitionDecision PartitionPolicy::Decide(const PlacementMetrics &current, const PlacementMetrics &candidate,
+                                              const MigrationEstimate &migration, uint64_t epoch,
+                                              std::optional<uint64_t> lastMigration, bool force) const
+    {
+        auto result = AssessCurrent(current, epoch, lastMigration, force);
+        ValidateMetrics(candidate);
+        if (result.reason != PartitionReason::Requested)
+            return result;
+        const bool hardViolation = (loadEnabled && hardLoad && current.imbalance > loadTolerance) ||
+                                   (localityEnabled && hardLocality && current.rho > localityTolerance);
         if ((loadEnabled && hardLoad && candidate.imbalance > loadTolerance) ||
             (localityEnabled && hardLocality && candidate.rho > localityTolerance))
         {
             result.action = hardViolation || force ? PartitionAction::Reject : PartitionAction::Retain;
-            result.reason = PartitionReason::UnattainableHardTarget;
-            result.degraded = unmet;
+            result.reason = PartitionReason::CandidateMissesHardTarget;
             return result;
         }
         if (migration.Total() > maximumMovedEntities)
         {
             result.action = hardViolation || force ? PartitionAction::Reject : PartitionAction::Retain;
             result.reason = PartitionReason::MigrationBudget;
-            result.degraded = unmet;
             return result;
         }
         const auto merit = [&](const PlacementMetrics &metrics)
@@ -104,7 +114,6 @@ namespace DNDS::Geom::TreeOverset
         {
             result.action = hardViolation ? PartitionAction::Reject : PartitionAction::Retain;
             result.reason = PartitionReason::InsufficientBenefit;
-            result.degraded = unmet;
             return result;
         }
         result.action = PartitionAction::Repartition;

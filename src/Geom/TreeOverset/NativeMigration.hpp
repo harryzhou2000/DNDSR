@@ -135,6 +135,8 @@ namespace DNDS::Geom::TreeOverset
     std::vector<int> NativeForegroundTargets(const Proposal &proposal, const ForegroundSnapshot &snapshot)
     {
         const auto &owned = proposal.Source().Overlay().Owned();
+        const auto &targets = proposal.OwnedTargetRanks();
+        DNDS_check_throw_info(targets.size() == owned.size(), "partition target count differs from material rows");
         std::map<index, size_t> rows;
         for (size_t row = 0; row < owned.size(); ++row)
             if (owned[row].body == snapshot.body && owned[row].role == MaterialRole::Foreground)
@@ -150,7 +152,7 @@ namespace DNDS::Geom::TreeOverset
             const auto &material = owned[found->second];
             DNDS_check_throw_info(material.type == cell.type && material.coordinates == cell.coordinates,
                                   "native geometry differs from partition material");
-            result.push_back(proposal.OwnedTargetRanks()[found->second]);
+            result.push_back(targets[found->second]);
         }
         return result;
     }

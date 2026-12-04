@@ -17,6 +17,9 @@ namespace DNDS::Geom::TreeOverset
         ForegroundPolicy foregroundPolicy = ForegroundPolicy::SharedQ1Boundary;
         /// Minimum number of published active intervals before optional re-holing.
         uint32_t backgroundMinActiveIntervals = 0;
+        /// Shared-Q1 selection consumes the base labels. Build A erosion only when requested.
+        bool buildErodedPermission = true;
+        bool eagerTraceExchange = false;
 
         real SupportRadius(size_t body) const
         {
@@ -86,6 +89,7 @@ namespace DNDS::Geom::TreeOverset
             Runtime::Array<int64_t> base, permission, holeWitness;
             Runtime::Array<uint8_t> foregroundActive, backgroundActive, supportActive;
             std::optional<Runtime::Array<uint32_t>> backgroundAge;
+            std::optional<Runtime::Array<int64_t>> geometricWitness;
             std::vector<std::vector<BodyDistanceStack<dim>>> stack;
             std::shared_ptr<const GapNeighborhood> gap;
             std::shared_ptr<const typename SharedDistanceField<dim>::Layout> traceLayout;
@@ -196,10 +200,11 @@ namespace DNDS::Geom::TreeOverset
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
             const bool sameTree = reuseSearchCache && previous && tree.PublicationIdentity() == previous->Overlay().Tree().PublicationIdentity();
-            const bool reuseGap = sameTree &&
+            const bool buildGap = margins.foregroundPolicy == ForegroundPolicy::Staircase || margins.buildErodedPermission;
+            const bool reuseGap = buildGap && sameTree && previous->_state->gap &&
                                   overlay.Root().origin == previous->Overlay().Root().origin && overlay.Root().axes == previous->Overlay().Root().axes &&
                                   overlay.Root().side == previous->Overlay().Root().side && margins.clearance == previous->Margins().clearance;
-            Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseGap});
+            Setup::AgreeControl(context, std::array<uint64_t, 3>{reuseGap, buildGap, margins.eagerTraceExchange});
             Setup::AgreeControl(context, std::array<uint64_t, 8>{overlay.Revision(), margins.displacement.size(), margins.coverPieceLimit, dim, bool(checkpoint), uint64_t(margins.foregroundPolicy), margins.backgroundMinActiveIntervals, bool(previous)});
             auto check = [&](const char *phase)
             {
@@ -250,7 +255,7 @@ namespace DNDS::Geom::TreeOverset
                 result = std::make_shared<State>(overlay, margins);
                 const auto localStart=std::chrono::steady_clock::now();
                 result->base = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
-                result->permission = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
+                if (buildGap) result->permission = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
                 result->stack.resize(size_t(tree.OwnedCount()));
                 std::vector<real> guardRadii, nominations;
                 for (size_t body = 0; body < margins.displacement.size(); ++body)
@@ -290,7 +295,7 @@ namespace DNDS::Geom::TreeOverset
                     }
                 }
                 result->counters.posedBounds = supportBounds.size();
-                if (!reuseGap) gapBoxes.reserve(size_t(tree.OwnedCount()));
+                if (buildGap && !reuseGap) gapBoxes.reserve(size_t(tree.OwnedCount()));
                 const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
                 using Corner = std::array<uint32_t, dim>;
                 // Geometry rows include the material field and pose for this
@@ -304,7 +309,7 @@ namespace DNDS::Geom::TreeOverset
                     const auto key = tree.OwnedNode(leaf);
                     const auto box = world.CellBounds(key);
                     leafBounds.push_back(box);
-                    if (!reuseGap) gapBoxes.push_back(*world.LatticeEnclosure(world.Expand(box, margins.clearance)));
+                    if (buildGap && !reuseGap) gapBoxes.push_back(*world.LatticeEnclosure(world.Expand(box, margins.clearance)));
                     std::map<uint32_t, BodyDistanceStack<dim>> stack;
                     std::map<uint32_t, ElementsGeometry::QueryBox> reservationBoxes;
                     std::array<tPoint, 1u << dim> points;
@@ -427,22 +432,25 @@ namespace DNDS::Geom::TreeOverset
             if (margins.foregroundPolicy != ForegroundPolicy::Staircase)
             {
                 sharedField = SharedDistanceField<dim>::Build(tree, overlay.Root(), result->stack, 1, overlay.Revision(),
-                                                              sameTree ? previous->_state->traceLayout : nullptr);
+                                                              sameTree ? previous->_state->traceLayout : nullptr, margins.eagerTraceExchange);
                 result->traceLayout = sharedField->SearchLayout();
                 result->counters.nodes.field = sharedField->counters;
                 check("shared-trace");
             }
-            // Read the same unmodified base publication for every gap test.
-            // No rank-local erosion order can feed back into another decision.
-            if (reuseGap)
-                result->gap = previous->_state->gap;
-            else
+            Runtime::Array<uint8_t> votes;
+            if (buildGap)
             {
-                const auto neighbors = tree.IntersectBoxes(gapBoxes);
-                std::vector<Runtime::RowRequest> requests;
-                std::shared_ptr<GapNeighborhood> gap;
-                context->LocalStage([&]
-                                    {
+                // Read the same unmodified base publication for every gap test.
+                // No rank-local erosion order can feed back into another decision.
+                if (reuseGap)
+                    result->gap = previous->_state->gap;
+                else
+                {
+                    const auto neighbors = tree.IntersectBoxes(gapBoxes);
+                    std::vector<Runtime::RowRequest> requests;
+                    std::shared_ptr<GapNeighborhood> gap;
+                    context->LocalStage([&]
+                                        {
                     gap = std::make_shared<GapNeighborhood>();
                     result->counters.gapQueries = neighbors.counters;
                     const auto read = neighbors.leaves.Read();
@@ -469,25 +477,24 @@ namespace DNDS::Geom::TreeOverset
                         }
                         gap->offsets.push_back(gap->rows.size());
                     } });
-                gap->route.emplace(context, tree.OwnedCount(), index(requests.size()), requests);
-                result->gap = std::move(gap);
-            }
-            const auto &gap = *result->gap;
-            result->counters.gapLayoutReused = reuseGap;
-            result->counters.gapPairs = gap.rows.size();
-            result->counters.gapCandidatePairs = gap.candidates;
-            result->counters.gapDistanceRejects = gap.rejects;
-            const auto &gapRoute = *gap.route;
-            const Runtime::PayloadPlan gapPayload(gapRoute, result->base.Layout(), Runtime::ElementSchema::Arithmetic<int64_t>());
-            Runtime::Array<int64_t> gapValues;
-            context->LocalStage([&]
-                                { gapValues = Runtime::Array<int64_t>(gapPayload.DestinationLayout()); });
-            auto gapBinding = gapPayload.Bind(result->base, gapValues);
-            auto gapOperation = gapBinding.Begin();
-            gapOperation.Wait();
-            Runtime::Array<uint8_t> votes;
-            context->LocalStage([&]
-                                {
+                    gap->route.emplace(context, tree.OwnedCount(), index(requests.size()), requests);
+                    result->gap = std::move(gap);
+                }
+                const auto &gap = *result->gap;
+                result->counters.gapLayoutReused = reuseGap;
+                result->counters.gapPairs = gap.rows.size();
+                result->counters.gapCandidatePairs = gap.candidates;
+                result->counters.gapDistanceRejects = gap.rejects;
+                const auto &gapRoute = *gap.route;
+                const Runtime::PayloadPlan gapPayload(gapRoute, result->base.Layout(), Runtime::ElementSchema::Arithmetic<int64_t>());
+                Runtime::Array<int64_t> gapValues;
+                context->LocalStage([&]
+                                    { gapValues = Runtime::Array<int64_t>(gapPayload.DestinationLayout()); });
+                auto gapBinding = gapPayload.Bind(result->base, gapValues);
+                auto gapOperation = gapBinding.Begin();
+                gapOperation.Wait();
+                context->LocalStage([&]
+                                    {
                 std::tie(result->counters.gapSentBytes, result->counters.gapReceivedBytes) = TransferBytes(gapRoute, sizeof(int64_t));
                 const auto base = result->base.Read(), neighbor = gapValues.Read();
                 auto permission = result->permission.Write();
@@ -519,6 +526,7 @@ namespace DNDS::Geom::TreeOverset
                     }
                     result->foregroundActive = Filled<uint8_t>(overlay.Owned().size(), 1);
                 } });
+            }
             check("permission-gap");
             if (sharedField)
                 result->foregroundActive = SelectSharedNodes(overlay, *sharedField, margins.displacement, margins.clearance, result->counters.nodes,
@@ -560,11 +568,14 @@ namespace DNDS::Geom::TreeOverset
                 result->holeWitness = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
                 std::optional<Runtime::Array<uint32_t>::ReadLease> ages;
                 std::optional<Runtime::Array<uint32_t>::WriteLease> nextAges;
+                std::optional<Runtime::Array<int64_t>::WriteLease> geometric;
                 if (priorAges) ages.emplace(priorAges->Read());
                 if (lifetime)
                 {
                     result->backgroundAge.emplace(Runtime::RowLayout::Dense(size_t(tree.OwnedCount()), 1));
                     nextAges.emplace(result->backgroundAge->Write());
+                    result->geometricWitness = Filled<int64_t>(size_t(tree.OwnedCount()), BackgroundOnly);
+                    geometric.emplace(result->geometricWitness->Write());
                 }
                 const auto membership = overlay.ReadLeafSupport();
                 const auto active = result->supportActive.Read();
@@ -678,6 +689,7 @@ namespace DNDS::Geom::TreeOverset
                     for (auto &[body, patch] : cover)
                     {
                         if (!covered(patch)) continue;
+                        if (geometric && !deferred) geometric->View()(leaf, 0) = int64_t(body);
                         if (young)
                         {
                             // Delay optional overlap holes only. A box certified by
@@ -711,7 +723,23 @@ namespace DNDS::Geom::TreeOverset
         const SpatialOverlay<dim> &Overlay() const { return _state->overlay; }
         const AssemblyMargins &Margins() const { return _state->margins; }
         auto ReadBasePermission() const { return _state->base.Read(); }
-        auto ReadPermission() const { return _state->permission.Read(); }
+        bool HasPermission() const { return bool(_state->gap); }
+        auto ReadPermission() const
+        {
+            DNDS_check_throw_info(HasPermission(), "eroded permission diagnostics were disabled");
+            return _state->permission.Read();
+        }
+        /// First certified body before the optional active-lifetime hold.
+        auto ReadGeometricWitness() const
+        {
+            return _state->geometricWitness ? _state->geometricWitness->Read() : ReadHoleWitness();
+        }
+        /// Saturated committed age. With the delay disabled the mesh carries no age history.
+        auto ReadBackgroundAge() const
+        {
+            DNDS_check_throw_info(_state->backgroundAge, "BG lifetime history is disabled");
+            return _state->backgroundAge->Read();
+        }
         auto ReadForegroundActive() const { return _state->foregroundActive.Read(); }
         auto ReadBackgroundActive() const { return _state->backgroundActive.Read(); }
         auto ReadSupportActive() const { return _state->supportActive.Read(); }

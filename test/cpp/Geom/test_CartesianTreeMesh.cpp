@@ -10,6 +10,7 @@
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "DNDS/Serializer/SerializerJSON.hpp"
 #include <filesystem>
+#include <fstream>
 #include <unistd.h>
 #include <set>
 
@@ -581,7 +582,8 @@ static void CheckArchive(D::SfcOrdering ordering)
     // A root leaf includes empty ranks; the finer case exercises split faces.
     for (unsigned level : {0u, 2u})
     {
-        auto tree = D::DistributedDyadicTree<dim>::Uniform(context, 4, level, ordering);
+        constexpr unsigned height = D::DyadicTopology<dim>::MaxHeight;
+        auto tree = D::DistributedDyadicTree<dim>::Uniform(context, height, level, ordering);
         if (level)
         {
             std::vector<uint8_t> refine(size_t(tree.OwnedCount()));
@@ -623,7 +625,16 @@ static void CheckArchive(D::SfcOrdering ordering)
             CheckHTG(htg, tree, level, hide);
             std::filesystem::remove(htg + ".vtkhdf");
         }
-        mesh.WriteVTKHDF(base + "-visible", "", 0, {{"level_and_constant", values}}, holes, true, settings);
+        auto reflected = root;
+        reflected.axes[1][0] = -1;
+        const auto reversed = C::CartesianTreeMesh<dim>::Build(tree, reflected, nullptr, zones);
+        reversed.WriteVTKHDF(base + "-visible", "", 0, {{"level_and_constant", values}}, holes, true, settings);
+        auto angled = root;
+        angled.axes[0][0] = angled.axes[1][1] = .6;
+        angled.axes[1][0] = .8;
+        angled.axes[0][1] = -.8;
+        const auto oblique = C::CartesianTreeMesh<dim>::Build(tree, angled, nullptr, zones);
+        CHECK_THROWS(oblique.WriteHyperTreeGridVTKHDF(htg, "", 1, {}, holes, true, settings));
         mesh.WriteVTKHDF(base + "-hidden", "", 1, {{"level_and_constant", values}}, holes, false, settings);
         if (mpi.rank == 0)
         {
@@ -631,6 +642,20 @@ static void CheckArchive(D::SfcOrdering ordering)
             const hid_t hidden = H5Fopen((base + "-hidden.vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
             REQUIRE(visible >= 0);
             REQUIRE(hidden >= 0);
+            const auto points = ReadHTGArray<double>(visible, "/VTKHDF/Points", H5T_NATIVE_DOUBLE);
+            const auto labels = ReadHTGArray<double>(visible, "/VTKHDF/CellData/level_and_constant", H5T_NATIVE_DOUBLE);
+            REQUIRE(points.size() == (labels.size() / 2) * (1u << dim) * 3);
+            for (size_t i = 0; i < labels.size() / 2; ++i)
+            {
+                const double *p = points.data() + i * (1u << dim) * 3;
+                const auto edge = [&](int corner) -> Eigen::Vector3d
+                { return Eigen::Vector3d(p + 3 * corner) - Eigen::Vector3d(p); };
+                const auto normal = edge(1).cross(edge(3));
+                const double side = std::ldexp(root.side, -int(labels[2 * i]));
+                CHECK(normal.z() == doctest::Approx(side * side));
+                if constexpr (dim == 3)
+                    CHECK(normal.dot(edge(4)) == doctest::Approx(side * side * side));
+            }
             CHECK(H5Lexists(visible, "/VTKHDF/CellData/vtkGhostType", H5P_DEFAULT) == 0);
             CHECK(H5Lexists(hidden, "/VTKHDF/CellData/vtkGhostType", H5P_DEFAULT) > 0);
             const hid_t data = H5Dopen(hidden, "/VTKHDF/CellData/level_and_constant", H5P_DEFAULT);
@@ -663,6 +688,7 @@ static void CheckArchive(D::SfcOrdering ordering)
             CHECK(restored.Root().side == root.side);
             CHECK(restored.BoundaryZones() == zones);
             CHECK(restored.Topology().Generation() == tree.Generation());
+            CHECK(restored.Topology().Topology().Height() == height);
             CHECK(restored.Topology().Codec().Ordering() == ordering);
             const auto mask = restoredHoles.Read();
             for (DNDS::index row = 0; row < restored.Topology().OwnedCount(); ++row)
@@ -692,6 +718,23 @@ static void CheckArchive(D::SfcOrdering ordering)
         R::Array<uint8_t> decoded;
         auto restored = C::CartesianTreeMesh<dim>::ReadArchive(context, json, "tree", decoded);
         CHECK(restored.Topology().OwnedCount() == tree.OwnedCount());
+        CHECK(restored.Topology().Topology().Height() == height);
+        CHECK(restored.BoundaryZones() == zones);
+        const auto flags = decoded.Read();
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+        {
+            CHECK(restored.Topology().OwnedNode(row) == tree.OwnedNode(row));
+            CHECK(flags.View()(row, 0) == (tree.OwnedNode(row).anchor[0] == 0));
+        }
+        json->CloseFile();
+        auto malformed = nlohmann::json::parse(std::ifstream(local));
+        auto metadata = nlohmann::json::parse(malformed.at("tree").at("metadata_json").get<std::string>());
+        metadata["height"] = height + 1;
+        malformed["tree"]["metadata_json"] = metadata.dump();
+        std::ofstream(local) << malformed;
+        json->OpenFile(local, true);
+        R::Array<uint8_t> invalid;
+        CHECK_THROWS(C::CartesianTreeMesh<dim>::ReadArchive(context, json, "tree", invalid));
         json->CloseFile();
         std::filesystem::remove(local);
         if (holes.RowCount())

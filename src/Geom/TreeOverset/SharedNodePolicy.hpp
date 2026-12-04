@@ -25,7 +25,11 @@ namespace DNDS::Geom::TreeOverset
         uint64_t boundaryPermission = 0, finiteBoxReject = 0, finitePieceTests = 0;
         uint64_t uniformGapComparisons = 0;
         uint64_t sentBytes = 0, receivedBytes = 0;
+        /// Maximum knot-to-target error on compared patches. Arbitrary query
+        /// bounds include an additional variation term in PiecewiseQ1.
         real maximumSourceError = 0, maximumGapLipschitz = 0;
+        real localSelectionSeconds = 0;
+        TraceExchangeCounters exchange;
         SharedFieldCounters field;
         DyadicTree::TreeQueryCounters queries;
     };
@@ -41,6 +45,7 @@ namespace DNDS::Geom::TreeOverset
                                               const Runtime::Array<int64_t> *boundaryBase = nullptr)
     {
         using Field = SharedDistanceField<dim>;
+        using Clock = std::chrono::steady_clock;
         const auto &tree = overlay.Tree();
         const auto context = tree.Context();
         const RootGeometry<dim> world(overlay.Root(), tree.Topology().Height());
@@ -66,7 +71,7 @@ namespace DNDS::Geom::TreeOverset
                 if (!reuseHits) boxes.push_back(*world.LatticeEnclosure(guard,true));
                 guards.push_back(world.NormalizedBounds(guard));
             } });
-        Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseHits});
+        Setup::AgreeControl(context, std::array<uint64_t, 3>{reuseHits, bool(boundaryBase), field.eagerExchange});
         std::optional<DyadicTree::LeafQueryResult<dim>> found;
         if (!reuseHits)
         {
@@ -95,30 +100,35 @@ namespace DNDS::Geom::TreeOverset
                 counters.guardIncidences+=hits[row].size();
             } });
         const Runtime::RowTransferPlan route(context, tree.OwnedCount(), index(requests.size()), requests);
-        const auto halo = Field::Fetch(route, field.owned, context, counters.sentBytes, counters.receivedBytes);
         counters.fetchedLeaves = keys.size();
         std::vector<int64_t> owners;
         std::vector<uint8_t> categorical;
         if (boundaryBase)
-        {
             context->Preflight(boundaryBase->RowCount() == tree.OwnedCount(), "boundary permission row count differs from BG");
+        const bool batchOwner = boundaryBase && !field.eagerExchange;
+        const auto halo = Field::Fetch(route, field.owned, context, counters.sentBytes, counters.receivedBytes,
+                                       &counters.exchange, batchOwner ? boundaryBase : nullptr, batchOwner ? &owners : nullptr);
+        if (boundaryBase && !batchOwner)
+        {
             const Runtime::PayloadPlan payload(route, boundaryBase->Layout(), Runtime::ElementSchema::Arithmetic<int64_t>());
             Runtime::Array<int64_t> returned;
             context->LocalStage([&]
                                 { returned = Runtime::Array<int64_t>(payload.DestinationLayout()); });
             auto binding = payload.Bind(*boundaryBase, returned);
             auto operation = binding.Begin();
+            const auto start = Clock::now();
             operation.Wait();
+            counters.exchange.waitSeconds += std::chrono::duration<real>(Clock::now() - start).count();
+            ++counters.exchange.transfers;
             context->LocalStage([&]
                                 {
-                const auto read=returned.Read();owners.resize(keys.size());categorical.resize(keys.size());
+                const auto unpack = Clock::now();
+                const auto read=returned.Read();owners.resize(keys.size());
                 for(size_t hit=0;hit<keys.size();++hit)
-                {
                     owners[hit]=read.View()(hit,0);
-                    for(const auto &[body,data]:halo[hit])
-                        categorical[hit]=categorical[hit] || data.reserved || (data.available && !data.patch.Finite());
-                }
+                counters.exchange.unpackSeconds += std::chrono::duration<real>(Clock::now() - unpack).count();
                 const MPIInfo mpi(context->Communicator());
+                counters.exchange.localBytes += route.SendRows()[mpi.rank].size()*sizeof(int64_t);
                 for(int peer=0;peer<mpi.size;++peer) if(peer!=mpi.rank)
                 {
                     counters.sentBytes+=route.SendRows()[peer].size()*sizeof(int64_t);
@@ -128,6 +138,14 @@ namespace DNDS::Geom::TreeOverset
         Runtime::Array<uint8_t> active;
         context->LocalStage([&]
                             {
+            const auto start = Clock::now();
+            if (boundaryBase)
+            {
+                categorical.resize(keys.size());
+                for (size_t hit = 0; hit < keys.size(); ++hit)
+                    for (const auto &[body, data] : halo[hit])
+                        categorical[hit] = categorical[hit] || data.reserved || (data.available && !data.patch.Finite());
+            }
             active=Runtime::BuildArrayRows<uint8_t>(overlay.Owned().size(),[](size_t){return size_t(1);},[](size_t,auto out){out[0]=0;},1);
             auto write=active.Write();
             // Sign of the complete Q1 gap for a queried ordered pair on one
@@ -253,7 +271,8 @@ namespace DNDS::Geom::TreeOverset
                 if(!finite) ++counters.nonfiniteGuard;
                 else if(!selected) ++counters.failedMargin;
                 else {write.View()(materialRows[row],0)=1;++counters.acceptedMargin;}
-            } });
+            }
+            counters.localSelectionSeconds += std::chrono::duration<real>(Clock::now() - start).count(); });
         return active;
     }
 }
