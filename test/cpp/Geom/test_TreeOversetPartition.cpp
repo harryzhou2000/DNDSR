@@ -11,6 +11,7 @@
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Interface/BoundaryCondition.hpp"
 #include "Geom/Access/MeshFacade.hpp"
+#include <cmath>
 #include <numeric>
 
 namespace G = DNDS::Geom;
@@ -190,6 +191,108 @@ TEST_CASE("Partition policy never hides a hard violation behind cadence or a mig
     CHECK_THROWS(policy.Decide(current, candidate, {}, 1, 2));
     policy.cadence = 0;
     CHECK_THROWS(policy.Validate());
+}
+
+static O::MaterialCell AnchorQuad(DNDS::index id, double x, double y)
+{
+    constexpr double r = 1. / 16;
+    O::MaterialCell cell;
+    cell.persistentId = id;
+    cell.type = G::Elem::Quad4;
+    cell.coordinates = {x - r, y - r, 0, x + r, y - r, 0, x + r, y + r, 0, x - r, y + r, 0};
+    return cell;
+}
+
+TEST_CASE("Unified partition anchors use continuous node means and only true SFC ties")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    auto corner = AnchorQuad(1, .5, .75), solid = AnchorQuad(4, .875, .875);
+    corner.role = solid.role = O::MaterialRole::Solid;
+    auto nearFace = AnchorQuad(2, .5, .125);
+    // The exact mean lies 1/4 ulp above .5 even though rounding it to double gives .5.
+    nearFace.coordinates[3] = std::nextafter(nearFace.coordinates[3], 1.);
+    std::vector<O::MaterialCell> cells;
+    for (const auto &cell : {AnchorQuad(0, .375, .375), corner, nearFace, AnchorQuad(3, .75, .375), solid})
+        if (cell.persistentId % world.size == world.rank)
+            cells.push_back(cell);
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (unsigned height : {2u, 8u})
+        {
+            const auto tree = D::DistributedDyadicTree<2>::Uniform(context, height, 2, order);
+            const auto assembly = O::Assembly<2>::Prepare(O::SpatialOverlay<2>::Build(tree, {}, cells, {0}, 1), {{0}});
+            const auto proposal = O::UnifiedPartition<2>::Prepare(assembly);
+            const D::SfcPartition directory(proposal.Cuts(), tree.Topology().RootEnd());
+            // Enumerate the geometrically incident level-two leaves independently of overlay hits.
+            const auto code = [&](unsigned x, unsigned y)
+            {
+                const unsigned side = 1u << (height - 2);
+                return tree.Codec().Interval({{x * side, y * side}, 2}).begin;
+            };
+            const std::array<uint64_t, 5> expected{code(1, 1), std::min({code(1, 2), code(2, 2), code(1, 3), code(2, 3)}),
+                                                   code(2, 0), std::min(code(2, 1), code(3, 1)), code(3, 3)};
+            for (size_t row = 0; row < cells.size(); ++row)
+            {
+                const auto anchor = expected.at(size_t(cells[row].persistentId));
+                CHECK(proposal.OwnedAnchorCodes().at(row) == anchor);
+                CHECK(proposal.OwnedTargetRanks().at(row) == directory.Owner(anchor));
+            }
+        }
+}
+
+TEST_CASE("Unified partition resolves a posed hanging-node tie in a rotated Cartesian root")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    G::Cartesian::CartesianRoot<2> root;
+    root.origin = {2, 0};
+    root.axes = {{{0, -1}, {1, 0}}};
+    root.side = 2;
+    G::ElementsGeometry::RigidCayleyPath path;
+    path.dimension = 2;
+    path.translation[1] = -.5;
+    const auto pose = G::ElementsGeometry::RigidPose::At(path, 1);
+    std::vector<O::MaterialCell> cells;
+    if (world.rank == world.size - 1)
+        cells.push_back(AnchorQuad(0, 1.5, 1.5));
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 1, order);
+        const auto lowerLeft = tree.Topology().Child(tree.Topology().Root(), 0);
+        std::vector<uint8_t> refine(size_t(tree.OwnedCount()));
+        for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+            refine[size_t(row)] = tree.OwnedNode(row) == lowerLeft;
+        tree = tree.RefineOwned(refine);
+        const auto overlay = O::SpatialOverlay<2>::Build(tree, root, cells, {0}, 1, {pose});
+        const auto proposal = O::UnifiedPartition<2>::Prepare(O::Assembly<2>::Prepare(overlay, {{0}}));
+        // Posed world mean (1.5, 1) maps to (.5, .25), touching two fine leaves and one coarse leaf.
+        const auto &topology = tree.Topology();
+        const auto code = [&](const auto &key)
+        { return tree.Codec().Interval(key).begin; };
+        const auto expected = std::min({code(topology.Child(lowerLeft, 1)), code(topology.Child(lowerLeft, 3)),
+                                        code(topology.Child(topology.Root(), 1))});
+        if (!cells.empty())
+            CHECK(proposal.OwnedAnchorCodes().at(0) == expected);
+    }
+}
+
+TEST_CASE("Unified partition anchors a tetrahedron by node mean across an octree corner")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 2, 2, D::SfcOrdering::Hilbert);
+    std::vector<O::MaterialCell> cells;
+    if (world.rank == 0)
+    {
+        // Each component of the mean is 31/64, while the AABB center is at 34/64.
+        constexpr double lo = 7. / 16, hi = 10. / 16;
+        O::MaterialCell tet;
+        tet.type = G::Elem::Tet4;
+        tet.persistentId = 0;
+        tet.coordinates = {lo, lo, lo, hi, lo, lo, lo, hi, lo, lo, lo, hi};
+        cells.push_back(tet);
+    }
+    const auto assembly = O::Assembly<3>::Prepare(O::SpatialOverlay<3>::Build(tree, {}, cells, {0}, 1), {{0}});
+    const auto proposal = O::UnifiedPartition<3>::Prepare(assembly);
+    if (!cells.empty())
+        CHECK(proposal.OwnedAnchorCodes().at(0) == tree.Codec().Interval({{1, 1, 1}, 2}).begin);
 }
 
 TEST_CASE("Unified curve proposal predicts actual native mesh and field redistribution")

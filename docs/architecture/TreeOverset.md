@@ -405,11 +405,18 @@ BG refinement and missing communicator members at np1/2/4/8.
 ## Work and communication contract
 
 `UnifiedPartition::Prepare` evaluates positive weighted bundles on the current
-BG curve. Each owned FG/solid record contributes maintenance and activity work
-to its exact posed node-average anchor; each BG leaf contributes maintenance,
-activity and serviced-incidence work. Anchor ties use the lowest closed-contact
-SFC interval. The anchor affects placement only. All safety tests continue to
-use complete material support. Setting `balancedCuts=false` evaluates migration
+BG curve. Each owned FG/solid record deposits its weight at the BG leaf
+containing the arithmetic mean of its material nodes after posing. Each BG
+leaf also contributes maintenance, activity and serviced-incidence work.
+
+The placement query maps the exact posed mean into the normalized root frame.
+It reuses the overlay hits locally. A leaf disjoint from the outward FP64
+point enclosure is rejected. A leaf containing that entire enclosure qualifies.
+Partial intersections require exact point containment in the closed dyadic
+box. On a shared boundary the lowest containing SFC interval wins, including
+at a coarse/fine junction. This takes one pass over existing hits and adds
+no communication. Interaction and safety queries use the complete material
+support. Setting `balancedCuts=false` evaluates migration
 to the current cuts without changing BG placement.
 
 `OversetSettings::weights` uses additive costs. The defaults model one

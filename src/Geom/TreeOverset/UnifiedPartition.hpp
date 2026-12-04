@@ -14,7 +14,7 @@ namespace DNDS::Geom::TreeOverset
     };
 
     /// Unified positive BG/FG/solid bundles along the existing BG curve.
-    /// Centroid anchors control ownership only; all geometry uses the complete
+    /// Node-average anchors control ownership only; all geometry uses the complete
     /// overlay. Rho counts FG incidences, including inactive FG, while solid
     /// maintenance/service work has separate counters and weights.
     template <int dim>
@@ -73,7 +73,8 @@ namespace DNDS::Geom::TreeOverset
                 for (size_t row = 0; row < overlay.Owned().size(); ++row)
                 {
                     const auto &cell = overlay.Owned()[row];
-                    const auto query = *world.LatticeEnclosure(overlay.Geometry(cell).NodeAverageBounds(), true);
+                    const auto point = world.NormalizedPoint(overlay.Geometry(cell).NodeAverage());
+                    const auto bounds = point.Bounds();
                     const real work = cell.role == MaterialRole::Solid ? weights.solidBase :
                         weights.foregroundBase + weights.foregroundActive * fg.View()(row, 0);
                     currentWork += work;
@@ -82,13 +83,18 @@ namespace DNDS::Geom::TreeOverset
                     auto code = std::numeric_limits<uint64_t>::max();
                     for (const auto &hit : hits)
                     {
-                        if (!tree.Bounds(hit.key).Intersects(query)) continue;
+                        const auto leaf = world.NormalizedCellBounds(hit.key);
+                        if (!world.Intersects(bounds, leaf)) continue;
+                        // The closed leaf contains the entire enclosure, or an
+                        // exact comparison must resolve a rounded face contact.
+                        const bool contained = (leaf.lower.array() <= bounds.lower.array()).all() &&
+                                               (bounds.upper.array() <= leaf.upper.array()).all();
+                        if (!contained && !point.InBox(leaf)) continue;
+                        // Only genuine shared-boundary contacts can tie.
                         const auto next = tree.Codec().Interval(hit.key).begin;
                         if (next < code) { code = next; anchor = hit; }
                     }
                     DNDS_check_throw_info(anchor.owner >= 0, "placement anchor has no BG leaf");
-                    // Closed contacts and outward rounding may yield ties.
-                    // Lowest curve interval is the agreed placement rule.
                     result->anchors[row] = code;
                     peers[size_t(anchor.owner)].push_back(index(deposits.size()));
                     deposits.push_back({uint64_t(anchor.local), RealBits(work)});
