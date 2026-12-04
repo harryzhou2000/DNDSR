@@ -423,7 +423,8 @@ keep their old fields and halos valid. A new active mask still has a new
 assembly identity even when the underlying BG field order is retained.
 
 Construct managers collectively in the same order on one coupling context.
-A retained Runtime tag identifies the manager and a serial identifies each
+The coupling root allocates and broadcasts a unique manager number, leaving
+MPI tags available for mesh migration. A separate serial identifies each
 preparation from the current epoch. Building active views, attaching a
 consumer, committing and discarding agree on the action and preparation
 before starting their respective collectives. Several pending preparations

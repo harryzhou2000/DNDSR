@@ -78,9 +78,8 @@ namespace DNDS::Geom::TreeOverset
 
         struct PreparationIdentity
         {
-            // Keep the agreed manager tag live after the destination expires.
             // Several preparations may share both source and target epoch IDs.
-            std::shared_ptr<const int> managerTag;
+            uint64_t managerId = 0;
             uint64_t serial;
             uint64_t sourceId;
 
@@ -88,7 +87,7 @@ namespace DNDS::Geom::TreeOverset
                        Action action, uint64_t argument = 0) const
             {
                 Setup::AgreeControl(context, std::array<uint64_t, 6>{
-                                                 dim, uint64_t(*managerTag), serial, sourceId, uint64_t(action), argument});
+                                                 dim, managerId, serial, sourceId, uint64_t(action), argument});
             }
         };
 
@@ -136,7 +135,7 @@ namespace DNDS::Geom::TreeOverset
         struct Slot
         {
             std::shared_ptr<Runtime::CommunicationContext> context;
-            std::shared_ptr<const int> managerTag;
+            uint64_t managerId = 0;
             uint64_t nextPreparation = 0;
             std::shared_ptr<const PublishedEpoch> current;
             mutable std::mutex mutex;
@@ -287,9 +286,22 @@ namespace DNDS::Geom::TreeOverset
         explicit TreeOversetManager(std::shared_ptr<Runtime::CommunicationContext> context)
         {
             DNDS_check_throw_info(context, "overset manager needs a coupling context");
+            const MPIInfo mpi(context->Communicator());
             context->LocalStage([&]
-                                { _slot = std::make_shared<Slot>(context); });
-            _slot->managerTag = context->ReserveAgreed();
+                                {
+                _slot = std::make_shared<Slot>(context);
+                if (mpi.rank == 0)
+                {
+                    // Only the coupling root allocates identities. Other ranks
+                    // may have participated in different subgroups. Transport
+                    // tags remain available to concurrent mesh transition rows.
+                    static std::mutex allocation;
+                    static uint64_t serial = 0;
+                    std::lock_guard<std::mutex> lock(allocation);
+                    DNDS_check_throw_info(serial < UINT64_MAX, "overset manager identity exhausted");
+                    _slot->managerId = ++serial;
+                } });
+            MPI::Bcast(&_slot->managerId, 1, MPI_UINT64_T, 0, mpi.comm);
         }
         TreeOversetManager(const TreeOversetManager &) = delete;
         TreeOversetManager &operator=(const TreeOversetManager &) = delete;
@@ -332,7 +344,7 @@ namespace DNDS::Geom::TreeOverset
         PreparedOversetUpdate Begin(Action action)
         {
             const auto current = Current();
-            PreparationIdentity identity{_slot->managerTag, _slot->nextPreparation, current ? current->Id() : UINT64_MAX};
+            PreparationIdentity identity{_slot->managerId, _slot->nextPreparation, current ? current->Id() : UINT64_MAX};
             identity.Agree(_slot->context, action);
             DNDS_check_throw_info(identity.serial != UINT64_MAX, "overset preparation serial exhausted");
             if (action == Action::PrepareInitial)

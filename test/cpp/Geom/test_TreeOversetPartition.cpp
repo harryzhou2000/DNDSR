@@ -47,8 +47,9 @@ static NativeFixture WithFields(DNDS::ssp<G::UnstructuredMesh> mesh)
         {
             const auto id = result.mesh->OriginalEntityId(G::EntityKind::Cell, row);
             e.View()(size_t(row), 0) = .25;
-            for (size_t j = 0; j < 3; ++j)
-                v.View()(size_t(row), j) = double(id * id + 7 * DNDS::index(j)) / 16;
+            v.View()(size_t(row), 0) = double(uint64_t(id) >> 32);
+            v.View()(size_t(row), 1) = 0x1p32 + double(uint32_t(id));
+            v.View()(size_t(row), 2) = 0x1p33;
         }
     }
     result.fields.Add(*result.mesh, "distance", G::EntityKind::Node, std::make_shared<G::EntityField<double>>(ns, nodal));
@@ -57,7 +58,7 @@ static NativeFixture WithFields(DNDS::ssp<G::UnstructuredMesh> mesh)
     return result;
 }
 
-static NativeFixture Fixture(const DNDS::MPIInfo &mpi)
+static NativeFixture Fixture(const DNDS::MPIInfo &mpi, const std::shared_ptr<R::CommunicationContext> &context = {})
 {
     // Nodes and exterior faces are independently block distributed. Initial
     // cells all reside on domain rank zero, including with reversed rank order.
@@ -99,7 +100,9 @@ static NativeFixture Fixture(const DNDS::MPIInfo &mpi)
         input.ids.emplace(space.Kind(), R::BuildArrayRows<DNDS::index>(size_t(space.NumOwned()), [](size_t)
                                                                        { return size_t(1); }, [&](size_t row, auto out)
                                                                        { out[0] = 100 + space.LocalToGlobal(DNDS::index(row)); }, 1));
-    auto state = G::ConstructNativeMesh(std::move(input));
+    G::NativeMeshBuildOptions options;
+    options.communication = context;
+    auto state = G::ConstructNativeMesh(std::move(input), options);
     state = G::PrepareNativeMeshTopology(*state, mpi, true, false);
     return WithFields(G::UnstructuredMesh::FromNative(mpi, std::move(state)));
 }
@@ -159,8 +162,9 @@ static void CheckFields(const NativeFixture &fixture)
     for (DNDS::index row = 0; row < cells.NumOwned(); ++row)
     {
         const auto id = fixture.mesh->OriginalEntityId(G::EntityKind::Cell, row);
-        for (size_t j = 0; j < 3; ++j)
-            CHECK(values.View()(size_t(row), j) == double(id * id + 7 * DNDS::index(j)) / 16);
+        CHECK(values.View()(size_t(row), 0) == double(id / 4294967296LL));
+        CHECK(values.View()(size_t(row), 1) == 4294967296. + double(id % 4294967296LL));
+        CHECK(values.View()(size_t(row), 2) == 8589934592.);
     }
     for (DNDS::index row = 0; row < nodes.NumOwned(); ++row)
     {
@@ -523,6 +527,10 @@ TEST_CASE("Pending publication agrees on manager, preparation, operation and con
     const auto context = R::CommunicationContext::Duplicate(world.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 3, 1, D::SfcOrdering::Morton);
     O::TreeOversetManager<2> manager(context), other(context);
+    // NativeMeshTransition starts concurrent payloads at tag one. A
+    // coupling context may also own the foreground mesh's row transfers.
+    CHECK_NOTHROW(context->Reserve(1));
+    CHECK_NOTHROW(context->Reserve(2));
     O::OversetSettings settings;
     settings.partition.loadEnabled = settings.partition.localityEnabled = false;
     const auto source = manager.PrepareInitial(tree, {}, {}, {}, settings, {}, 0, 1).Commit(false);
@@ -601,7 +609,7 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
 {
     const auto context = R::CommunicationContext::Duplicate(world.comm);
     const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 4, D::SfcOrdering::Hilbert);
-    auto fixture = Fixture(world);
+    auto fixture = Fixture(world, context);
     {
         const auto access = G::MeshFacade(fixture.mesh).AcquireRead();
         const auto view = access.HostView();
