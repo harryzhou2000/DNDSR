@@ -23,7 +23,7 @@ run-D<domain>-S<step>.vtkhdf
 run-D<domain>-T<round-trip-time>.vtkhdf
 run-D<domain>-S<step>_bnd.vtkhdf
 run-D<domain>-S<step>_<stage>_<iteration>.vtkhdf
-run-D0-S<step>_<stage>_<iteration>.h5  # exact internal, single domain
+run-D0-S<step>_<stage>_<iteration>.h5  # latest iterate by default, single domain
 run-S<step>.h5                 # multi-domain simulation archive
 run-D0-S<step>.h5              # single-domain archive
 run-S<step>-manifest.json
@@ -204,7 +204,7 @@ both `stage` and `iteration` to `-1` to select an accepted
 step. Locations that the solve never reaches produce no files. Coincident
 requests and periodic triggers at the same boundary use the same output
 bundle. Internal requests use the existing quiescent writers and require an
-implicit solve. Exact internal checkpoints require a single domain. The
+implicit solve. Internal checkpoints require a single domain. The
 configured locations are used on restart with the restored step and
 nonlinear counters.
 
@@ -235,27 +235,37 @@ the file writer. Each per-domain product has an
 `internal-snapshot.v1` manifest whose `restartScope` is `visualization_only`
 when no checkpoint is written at that boundary.
 
-A positive `output.implicit.checkpointInterval` enables exact internal
-checkpoints for a single implicit domain. The archive stores the accepted state
-and history, active ODE method payloads and cursor, current nonlinear controller
-JSON, trial state, endpoint reconstruction publications and limited-VR history.
-DITR additionally stores its midpoint state/rates and independent midpoint
-reconstruction publications. BDF2, serialized ESDIRK and DITR restore the
-active solve at that boundary rather than restarting its stage; continuation
-tests compare the following nonlinear result and accepted step with an
-uninterrupted run.
+A positive `output.implicit.checkpointInterval` schedules nonlinear checkpoints.
+The default applies to scheduled, explicitly selected, live and graceful-stop
+iteration dumps. A `latest_iterate` archive saves the current cell averages and
+persistent cell IDs. A steady solve writes the latest correction at its steady
+clock. A transient solve writes the current iterate at the stage time, including
+the endpoint after a coupled DITR iteration. On restart this field becomes a new
+initial condition at that time. The completed physical-step count is preserved.
+The next step starts with fresh time integration, reconstruction, nonlinear
+history and output cursors. The ordinary accepted-step checkpoint policy applies
+at completed physical steps.
 
-The active time payload uses schema 2 and includes DITR's variant, stage
-fraction and transformed-equation weight. Exact internal restore rejects a
-different mathematical signature before replacing live stage state; it never
-reuses saved stages/rates with new coefficients. Older active payloads without
-this signature are rejected. Accepted-step restart remains separately flexible
-because it starts a new step rather than resuming an existing stage equation.
+Set `output.implicit.exactCheckpoint` to `true` to resume the interrupted
+stage and nonlinear iteration. An `exact_internal` archive stores the accepted
+rollback state, trial, active controller and method history. It also retains
+the modal and limited-VR publications required by the configured reconstruction.
+Warm and final modal coefficients sharing one buffer are stored once.
+
+Active time payload schema 3 reuses the accepted field as the method initial
+state unless a Strang source half-step changed it. BDF2 reuses the saved
+accepted history. BDF and DIRK rebuild their equation sources from the method
+coefficients and saved fields. DIRK saves earlier stage rates and the current
+rate when the terminal observation has published it. DITR retains its midpoint,
+three rates and method parameters. Its next iteration rebuilds the residual
+scratch. The reader also accepts schema 2 archives with their full payload.
+Exact resume requires matching mathematical method parameters.
 
 `--restart <checkpoint.h5> --restart-mode meansOnly` starts a fresh solve
 directly from stored cell means. Internal steady checkpoints supply the active
-trial means. Accepted-step and internal transient checkpoints supply the last
-accepted means. The accepted clock and step are preserved. Reconstruction,
+trial means. A transient `latest_iterate` supplies its stage field and clock.
+Accepted-step and exact internal transient checkpoints supply the last
+accepted means and clock. The completed step count is preserved. Reconstruction,
 time history, nonlinear progress, and output cursors start fresh. Numerical
 settings may change, including the VR boundary target and the SA DES branch.
 Equation-component meanings, reference units, frame and the persistent-ID mesh
@@ -354,7 +364,7 @@ The POSIX CLI blocks SIGUSR1 before MPI starts worker threads and polls for
 the signal on the solver thread. Any rank can receive it. A collective vote
 turns the request into a checkpoint and clean exit. A transient run writes
 an accepted-step checkpoint. A steady run with one domain spanning the
-simulation communicator writes an exact internal checkpoint at the next
+simulation communicator writes an internal checkpoint using the selected scope at the next
 coordinated nonlinear boundary. Steady runs with other placements use the
 accepted-step boundary. A request already pending between steps checkpoints
 the accepted state immediately. The forced checkpoint is independent of

@@ -85,7 +85,7 @@ namespace DNDS::Cauchy
         auto metadata = data.metadata;
         metadata["mesh_hashes"] = CheckpointMetadata::GlobalMeshHashes(data.mesh, mpi);
         serializer->WriteString("metadata_json", metadata.dump());
-        if (!outputController.is_null())
+        if (!outputController.is_null() && metadata.at("restart_scope") != "latest_iterate")
             serializer->WriteString("output_controller_json", outputController.dump());
         serializer->WriteString("domain_name", data.name);
         serializer->WriteReal("accepted_time", data.time);

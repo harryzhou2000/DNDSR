@@ -887,6 +887,7 @@ namespace DNDS::Cauchy
     };
     struct ImplicitOutputSettings
     {
+        bool exactCheckpoint = false;
         index consoleInterval = 1;
         index historyInterval = 1;
         index checkpointInterval = 0;
@@ -896,6 +897,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(consoleInterval, "Nonlinear iteration console cadence; zero suppresses ordinary iteration lines");
             DNDS_FIELD(historyInterval, "Nonlinear iteration CSV cadence; stage/step end rows are unconditional");
             DNDS_FIELD(checkpointInterval, "Restartable nonlinear-iteration checkpoint cadence; zero disables it");
+            DNDS_FIELD(exactCheckpoint, "Save the active nonlinear solve for exact continuation. By default save only the current iterate as fresh initial data at its stage time.");
             DNDS_FIELD(visualizationInterval, "Nonlinear-iteration visualization cadence; -1 inherits checkpointInterval and zero disables it");
         }
     };

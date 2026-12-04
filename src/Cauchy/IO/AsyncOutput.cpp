@@ -134,7 +134,7 @@ namespace DNDS::Cauchy
             if (checkpoint)
             {
                 files.checkpointPath = plan.InternalCheckpointPath(iDomain, token);
-                files.checkpoint.emplace(domain.CaptureInternalCheckpoint(files.communication, state, true, _data->staging));
+                files.checkpoint.emplace(domain.CaptureInternalCheckpoint(files.communication, state, true, config.Output().implicit.exactCheckpoint, _data->staging));
             }
             batch->domains.push_back(std::move(files));
             return [batch] { batch->Write(); }; });

@@ -58,7 +58,7 @@ namespace DNDS::Cauchy
     };
 
     DomainStateSnapshot::DomainStateSnapshot(const Domain &domain,
-                                             bool includeReconstruction)
+                                             bool includeReconstruction, bool latestIterate)
     {
         domain._execution.Synchronize();
         std::optional<EquationDofs> reconstruction, previous;
@@ -82,7 +82,7 @@ namespace DNDS::Cauchy
                                                   *domain._state.reconstruction))
                 limitedVR.emplace(*history);
         }
-        const bool hasHistory = domain._state.timeStepper &&
+        const bool hasHistory = !latestIterate && domain._state.timeStepper &&
                                 domain._state.timeStepper->Method() == "bdf2" &&
                                 domain._state.timeStepper->HasHistory();
         if (hasHistory)
@@ -97,10 +97,10 @@ namespace DNDS::Cauchy
                                           ? domain._execution.implicit->StateJson()
                                           : NonlinearSolveState{}.ToJson());
         _data = std::make_shared<Data>(
-            domain._problem.name, domain._state.accepted.NumericAlias(),
+            domain._problem.name, (latestIterate ? domain._state.trial : domain._state.accepted).NumericAlias(),
             std::move(reconstruction), std::move(limitedVR),
-            std::move(previous), domain._state.time,
-            domain._state.lastAcceptedDt,
+            std::move(previous), latestIterate ? domain.InternalObservationTime() : domain._state.time,
+            latestIterate ? 0 : domain._state.lastAcceptedDt,
             hasHistory ? domain._state.timeStepper->PreviousDt() : 0,
             domain._state.epoch, method, nonlinear,
             domain.UpdatePolicyMetadata(), domain._sourceStrang,

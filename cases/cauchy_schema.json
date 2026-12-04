@@ -8997,6 +8997,11 @@
               "default": 0,
               "description": "Restartable nonlinear-iteration checkpoint cadence; zero disables it"
             },
+            "exactCheckpoint": {
+              "type": "boolean",
+              "default": false,
+              "description": "Save the active nonlinear solve for exact continuation. By default save only the current iterate as fresh initial data at its stage time."
+            },
             "visualizationInterval": {
               "type": "integer",
               "default": -1,

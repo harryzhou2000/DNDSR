@@ -24,9 +24,10 @@ namespace DNDS::Cauchy
         friend class DomainStateSnapshot;
         friend class AsyncOutput;
         friend class ConnectedPressureGauge;
-        PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation, OutputStaging &staging) const;
+        PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation,
+                                             OutputStaging &staging, bool latestIterate = false) const;
         PreparedCheckpoint CaptureInternalCheckpoint(std::shared_ptr<Runtime::CommunicationContext>,
-                                                     const NonlinearSolveState &, bool detach, OutputStaging &staging) const;
+                                                     const NonlinearSolveState &, bool detach, bool exact, OutputStaging &staging) const;
         PreparedVisualization CaptureInternalVisualization(int hdfDeflateLevel, OutputStaging &);
         PreparedVisualization CaptureVisualization(int hdfDeflateLevel, OutputStaging &);
         DomainProblem _problem;
@@ -351,7 +352,7 @@ namespace DNDS::Cauchy
                                              CheckpointPreparation options = {}) const;
         /// Detached output values from the canonical observation pipeline.
         PreparedVisualization PrepareVisualization(int hdfDeflateLevel);
-        /// Exact nonlinear-iteration snapshot. The caller invokes this only at
+        /// Nonlinear-iteration snapshot using output.implicit.exactCheckpoint. Call only at
         /// the quiescent callback published by the nonlinear controller.
         void WriteInternalCheckpoint(const std::string &path, const Json &resolved,
                                      const NonlinearSolveState &state,

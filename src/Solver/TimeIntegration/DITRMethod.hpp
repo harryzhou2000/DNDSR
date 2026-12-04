@@ -210,7 +210,7 @@ namespace DNDS::ODE
         void RestoreActive(State &endpoint, ActiveControl control,
                            const State &initial, const State &middle,
                            const State &initialRate, const State &middleRate,
-                           const State &endRate, const State &resOther)
+                           const State &endRate)
         {
             Discard();
             Local([&]
@@ -226,7 +226,6 @@ namespace DNDS::ODE
                 _operations.Copy(_initialRate, initialRate);
                 _operations.Copy(_middleRate, middleRate);
                 _operations.Copy(_endRate, endRate);
-                _operations.Copy(_resOther, resOther);
                 _endpointBinding.emplace(endpoint); });
             _time = control.time;
             _dt = control.dt;

@@ -157,7 +157,8 @@ namespace DNDS::Cauchy
         const bool initialMeansOnly = step == 0 && time == 0 && lastDt == 0 &&
                                       !entries.count("cauchy_internal_format") && !history && !historyArchive &&
                                       !reconstruction && !reconstructionArchive && !limitedVRHistory;
-        const bool freshMeans = meansOnly || initialMeansOnly;
+        const bool latestIterate = metadata.is_object() && metadata.value("restart_scope", std::string{}) == "latest_iterate";
+        const bool freshMeans = meansOnly || initialMeansOnly || latestIterate;
         const bool exactInternal = !meansOnly && entries.count("cauchy_internal_format");
         bool configured = false;
         MPI::LocalStage(mpi, [&]

@@ -582,7 +582,7 @@ TEST_CASE("Asynchronous CUDA output freezes the accepted epoch before a new devi
     const auto prefix = (std::filesystem::temp_directory_path() / ("cauchy-device-writer-" + std::to_string(pid))).string();
     const C::Json input{{"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "slipWall"}}}}}, {"execution", {{"device", "cuda"}}}, {"implicit", {{"iterations", 4}, {"minIterations", 2}, {"linear", {{"method", "jacobi"}}}}}}},
                         {"time", {{"method", "bdf1"}}},
-                        {"output", {{"prefix", prefix}, {"asynchronous", true}}}};
+                        {"output", {{"prefix", prefix}, {"asynchronous", true}, {"implicit", {{"exactCheckpoint", true}}}}}};
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     const auto factory = [](I, const auto &, const auto &domainMPI)
     { return CFVTest::CartesianHexes(domainMPI, 2); };
