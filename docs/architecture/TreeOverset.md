@@ -412,6 +412,26 @@ SFC interval. The anchor affects placement only. All safety tests continue to
 use complete material support. Setting `balancedCuts=false` evaluates migration
 to the current cuts without changing BG placement.
 
+`OversetSettings::weights` uses additive costs. The defaults model one
+geometry update followed by repeated implicit iterations. In FG-cell units,
+the numerical proxy is `activeFG + 0.75 * activeBG`. The ratio is a configurable
+estimate. An active record pays its base plus its active increment.
+
+| Record | Base | Active increment | Active total |
+|---|---:|---:|---:|
+| FG cell | 64 | 960 | 1024 |
+| BG leaf | 48 | 720 | 768 |
+| Solid support cell | 32 | 0 | — |
+
+Each serviced FG or solid incidence adds one unit to its BG leaf, including
+support for inactive material. A hole retains 1/16 of the corresponding
+active cell cost before incidence charges. Scaling the two active increments
+together changes the assumed number of sweeps per update. Set the two
+increments independently when measured BG and FG operator costs differ.
+Use the same weights on every rank. The 10% policy limit applies to the
+combined model. Inspect active-only work and phase time separately when
+calibrating it.
+
 `Current()` measures actual rank work and FG-only `rho`, the fraction of FG-BG
 incidences crossing ranks. `rhoAnchor` predicts that fraction if FG records
 follow their anchors under the current cuts. `Candidate()` predicts both work

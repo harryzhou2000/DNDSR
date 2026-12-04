@@ -11,6 +11,7 @@
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Interface/BoundaryCondition.hpp"
 #include "Geom/Access/MeshFacade.hpp"
+#include <numeric>
 
 namespace G = DNDS::Geom;
 namespace O = G::TreeOverset;
@@ -229,6 +230,28 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         }
         DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(initialActivity, world.comm);
         const auto proposal = O::UnifiedPartition<2>::Prepare(initial);
+        const O::PartitionWeights weights;
+        const auto activeFG = weights.foregroundBase + weights.foregroundActive;
+        const auto activeBG = weights.backgroundBase + weights.backgroundActive;
+        CHECK(activeBG == .75 * activeFG);
+        CHECK(weights.backgroundBase / activeBG == weights.foregroundBase / activeFG);
+        int nActiveBG = 0;
+        {
+            const auto bg = initial.ReadBackgroundActive();
+            for (size_t row = 0; row < size_t(tree.OwnedCount()); ++row)
+                nActiveBG += bg.View()(row, 0);
+        }
+        DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(DNDS::MPI::ContiguousView<int>{&nActiveBG, 1}, world.comm);
+        const auto nActiveFG = std::accumulate(initialActivity.begin(), initialActivity.end(), 0);
+        const auto &placement = proposal.Current();
+        const auto expected = nActiveFG * activeFG + (32 - nActiveFG) * weights.foregroundBase +
+                              nActiveBG * activeBG + (256 - nActiveBG) * weights.backgroundBase +
+                              2 * weights.solidBase + placement.foregroundIncidences * weights.foregroundIncidence +
+                              placement.solidIncidences * weights.solidIncidence;
+        CHECK(std::accumulate(placement.rankWork.begin(), placement.rankWork.end(), 0.) == expected);
+        const auto uniform = O::UnifiedPartition<2>::Prepare(initial, {1, 0, 1, 0, 1, 0, 0}, false);
+        const auto &counts = uniform.Current().rankWork;
+        CHECK(std::accumulate(counts.begin(), counts.end(), 0.) == 256 + 32 + 2);
         O::PartitionPolicy policy;
         policy.hardLoad = policy.hardLocality = false;
         CHECK(proposal.Decide(policy, 0, {}, true).action == O::PartitionAction::Repartition);

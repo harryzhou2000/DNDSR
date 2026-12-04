@@ -1353,11 +1353,20 @@ namespace DNDS::Geom::ElementsGeometry
         bool materialXY = true, worldXY = true;
         std::vector<ExactPoint> reference, posed;
         std::vector<Plane> referencePlanes;
-        Polyhedron shape;
         QueryBox bounds;
-        Rational measure = 0;
         std::shared_ptr<const RigidPose::Data> pose;
         const auto &WorldNodes() const { return posed.empty() ? reference : posed; }
+        Rational WholeMeasure() const
+        {
+            if (type == Elem::Tet4)
+                return Determinant(reference[0], reference[1], reference[2], reference[3]) / 6;
+            const auto &nodes = materialXY ? reference : WorldNodes();
+            Rational area = OrientXY(nodes[0], nodes[1], nodes[2]);
+            if (nodes.size() == 4)
+                area += OrientXY(nodes[0], nodes[2], nodes[3]);
+            area /= 2;
+            return area < 0 ? -area : area;
+        }
         QueryStatus ClassifyXY(const ExactPoint &world) const
         {
             const auto point = pose ? pose->Inverse(world) : world;
@@ -1375,7 +1384,21 @@ namespace DNDS::Geom::ElementsGeometry
             return side;
         }
     };
-    PreparedSimplex::PreparedSimplex(P1GeometryView reference, const RigidPose *pose)
+    struct PreparedSimplex::VertexCache::Data
+    {
+        struct Vertex
+        {
+            ExactPoint point;
+            QueryBox enclosure;
+        };
+        using Vertices = std::map<std::array<real, 3>, Vertex>;
+        // Pin each pose while its vertex table is in use.
+        std::map<std::shared_ptr<const void>, Vertices> byPose;
+    };
+    PreparedSimplex::VertexCache::VertexCache() : _data(std::make_unique<Data>()) {}
+    PreparedSimplex::VertexCache::~VertexCache() = default;
+
+    PreparedSimplex::PreparedSimplex(P1GeometryView reference, const RigidPose *pose, VertexCache *cache)
     {
         auto data = std::make_shared<Data>();
         data->type = reference.Type();
@@ -1394,11 +1417,30 @@ namespace DNDS::Geom::ElementsGeometry
             data->posed.reserve(data->reference.size());
             data->bounds.lower.setConstant(std::numeric_limits<real>::infinity());
             data->bounds.upper.setConstant(-std::numeric_limits<real>::infinity());
-            for (const auto &node : data->reference)
+            auto *vertices = cache ? &cache->_data->byPose[data->pose] : nullptr;
+            const auto coordinates = reference.Coordinates();
+            for (size_t i = 0; i < data->reference.size(); ++i)
             {
-                const auto &point = data->posed.emplace_back(data->pose->Apply(node));
-                data->worldXY &= point[2] == 0;
-                const auto enclosure = EnclosePoint(point);
+                QueryBox enclosure;
+                if (vertices)
+                {
+                    const std::array<real, 3> key{coordinates(0, i), coordinates(1, i), coordinates(2, i)};
+                    auto it = vertices->lower_bound(key);
+                    if (it == vertices->end() || it->first != key)
+                    {
+                        auto point = data->pose->Apply(data->reference[i]);
+                        const auto bounds = EnclosePoint(point);
+                        it = vertices->emplace_hint(it, key, VertexCache::Data::Vertex{std::move(point), bounds});
+                    }
+                    data->posed.push_back(it->second.point);
+                    enclosure = it->second.enclosure;
+                }
+                else
+                {
+                    data->posed.push_back(data->pose->Apply(data->reference[i]));
+                    enclosure = EnclosePoint(data->posed.back());
+                }
+                data->worldXY &= data->posed.back()[2] == 0;
                 data->bounds.lower = data->bounds.lower.cwiseMin(enclosure.lower);
                 data->bounds.upper = data->bounds.upper.cwiseMax(enclosure.upper);
             }
@@ -1409,18 +1451,6 @@ namespace DNDS::Geom::ElementsGeometry
             const int dimension = data->type == Elem::Tet4 ? 3 : 2;
             if (dimension == 3 || data->materialXY)
                 data->referencePlanes = SimplexPlanes(data->reference, dimension);
-            data->shape = dimension == 2 ? Polyhedron{{data->WorldNodes()}} : Tetrahedron(data->WorldNodes());
-            if (dimension == 3)
-                data->measure = Determinant(data->reference[0], data->reference[1], data->reference[2], data->reference[3]) / 6;
-            else if (data->worldXY)
-            {
-                const auto &nodes = data->materialXY ? data->reference : data->WorldNodes();
-                Rational area = OrientXY(nodes[0], nodes[1], nodes[2]);
-                if (nodes.size() == 4)
-                    area += OrientXY(nodes[0], nodes[2], nodes[3]);
-                area /= 2;
-                data->measure = area < 0 ? -area : area;
-            }
         }
         _data = std::move(data);
     }
@@ -1562,6 +1592,26 @@ namespace DNDS::Geom::ElementsGeometry
     }
     PlanarCoverIndex::~PlanarCoverIndex() = default;
 
+    namespace
+    {
+        // The two box axes and the segment normal are a complete separating
+        // set. Equality counts as contact, including a single box corner.
+        bool SegmentMeetsBoxXY(const ExactPoint &a, const ExactPoint &b, const QueryBox &box)
+        {
+            const auto lower = Exact(box.lower), upper = Exact(box.upper);
+            for (int axis = 0; axis < 2; ++axis)
+                if (std::max(a[axis], b[axis]) < lower[axis] || std::min(a[axis], b[axis]) > upper[axis])
+                    return false;
+            const auto dx = b[0] - a[0], dy = b[1] - a[1];
+            const auto &loX = dy > 0 ? upper[0] : lower[0];
+            const auto &loY = dx < 0 ? upper[1] : lower[1];
+            const auto &hiX = dy > 0 ? lower[0] : upper[0];
+            const auto &hiY = dx < 0 ? lower[1] : upper[1];
+            return dx * (loY - a[1]) - dy * (loX - a[0]) <= 0 &&
+                   dx * (hiY - a[1]) - dy * (hiX - a[0]) >= 0;
+        }
+    }
+
     QueryStatus PlanarCoverIndex::Classify(const std::vector<size_t> &rows, const QueryBox &box)
     {
         box.Validate();
@@ -1589,8 +1639,10 @@ namespace DNDS::Geom::ElementsGeometry
                 const auto &edge = cell.edges[i];
                 if (edge.opposite != Data::absent && _data->cells[edge.opposite].stamp == _data->stamp)
                     continue;
+                const auto &nodes = cell.geometry->WorldNodes();
                 if ((edge.bounds.lower.array() <= box.upper.array()).all() &&
-                    (box.lower.array() <= edge.bounds.upper.array()).all())
+                    (box.lower.array() <= edge.bounds.upper.array()).all() &&
+                    SegmentMeetsBoxXY(nodes[i], nodes[(i + 1) % nodes.size()], box))
                     return QueryStatus::Uncertain;
             }
         }
@@ -1645,12 +1697,7 @@ namespace DNDS::Geom::ElementsGeometry
             }
             const auto &SeparationPlanes() const { return material ? geometry->referencePlanes : ClipPlanes(); }
         };
-        std::vector<PreparedCell> prepared;
-        prepared.reserve(cells.size());
-        Rational total = 0, target = 1;
-        for (int axis = 0; axis < dimension; ++axis)
-            target *= Rational(box.upper[axis]) - Rational(box.lower[axis]);
-        const auto boxPlanes = BoxPlanes(box, dimension);
+        bool planar = dimension == 2, needsClipping = false;
         for (const auto &cell : cells)
         {
             ++result.processedCells;
@@ -1671,7 +1718,39 @@ namespace DNDS::Geom::ElementsGeometry
                 result.status = status;
                 return result;
             }
-            auto clipped = geometry.shape;
+            planar &= geometry.materialXY;
+            if (planar)
+                needsClipping |= (geometry.bounds.lower.array() < box.lower.array()).any() ||
+                                 (geometry.bounds.upper.array() > box.upper.array()).any();
+        }
+        // At a moving outer contour, a single uncovered corner can disprove
+        // coverage before constructing any rational clipping vertices. Four
+        // covered corners alone say nothing about gaps in the interior.
+        if (planar && needsClipping)
+            for (unsigned code = 0; code < 4; ++code)
+            {
+                const tPoint corner{code & 1 ? box.upper[0] : box.lower[0], code & 2 ? box.upper[1] : box.lower[1], 0};
+                const auto exact = Exact(corner);
+                const auto contains = [&](const PreparedSimplex &cell)
+                {
+                    const auto &g = *cell._data;
+                    return (g.bounds.lower.array() <= corner.array()).all() && (corner.array() <= g.bounds.upper.array()).all() &&
+                           g.ClassifyXY(exact) != QueryStatus::Outside;
+                };
+                if (std::none_of(cells.begin(), cells.end(), contains))
+                    return result;
+            }
+        std::vector<PreparedCell> prepared;
+        prepared.reserve(cells.size());
+        Rational total = 0, target = 1;
+        for (int axis = 0; axis < dimension; ++axis)
+            target *= Rational(box.upper[axis]) - Rational(box.lower[axis]);
+        const auto boxPlanes = BoxPlanes(box, dimension);
+        for (const auto &cell : cells)
+        {
+            const auto &geometry = *cell._data;
+            // Only full union queries need a mutable polyhedron.
+            auto clipped = dimension == 2 ? Polyhedron{{geometry.WorldNodes()}} : Tetrahedron(geometry.WorldNodes());
             bool complete = true;
             for (int axis = 0; axis < dimension; ++axis)
             {
@@ -1689,7 +1768,7 @@ namespace DNDS::Geom::ElementsGeometry
                 }
             }
             result.wholeContainedCells += complete;
-            const auto measure = complete ? geometry.measure : Measure(clipped, dimension);
+            const auto measure = complete ? geometry.WholeMeasure() : Measure(clipped, dimension);
             if (measure == 0)
                 continue;
             total += measure;

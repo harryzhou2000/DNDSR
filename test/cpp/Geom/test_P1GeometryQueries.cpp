@@ -145,6 +145,26 @@ TEST_CASE("Planar cover index cancels only paired selected edges and preserves e
     CHECK(Q::CertifySimplexUnionBox(std::vector<Q::PreparedSimplex>{a, slit}, patch, 2).status == Q::QueryStatus::Outside);
 }
 
+TEST_CASE("Planar coverage resolves diagonal edge boxes and keeps exact contacts")
+{
+    const auto diamond = Coordinates({{0, -2, 0}, {2, 0, 0}, {0, 2, 0}, {-2, 0, 0}});
+    const auto cell = Q::PreparedSimplex::Prepare(Q::P1GeometryView(E::Quad4, diamond.data(), 4));
+    Q::PlanarCoverIndex contour({cell});
+    // Each box overlaps the edge AABB [0,2]^2. The segment itself lies on x+y=2.
+    CHECK(contour.Classify({0}, {{.25, .25, 0}, {.5, .5, 0}}) == Q::QueryStatus::Covered);
+    CHECK(contour.Classify({0}, {{1.25, 1.25, 0}, {1.5, 1.5, 0}}) == Q::QueryStatus::Outside);
+    const Q::QueryBox tangent{{.5, .5, 0}, {1, 1, 0}};
+    CHECK(contour.Classify({0}, tangent) == Q::QueryStatus::Uncertain);
+    const std::vector<Q::PreparedSimplex> patch{cell};
+    CHECK(Q::CertifySimplexUnionBox(patch, tangent, 2).status == Q::QueryStatus::Covered);
+    auto crossing = tangent;
+    crossing.upper[0] = std::nextafter(1., 2.);
+    CHECK(contour.Classify({0}, crossing) == Q::QueryStatus::Uncertain);
+    const auto result = Q::CertifySimplexUnionBox(patch, crossing, 2);
+    CHECK(result.status == Q::QueryStatus::Outside);
+    CHECK(result.boxPlaneClips == 0);
+}
+
 TEST_CASE("Planar convex Quad4 has exact inclusion and enclosed bilinear inverse weights")
 {
     // F(u,v)=(u+u*v/4,v+u*v/4,0) is a strictly convex planar map.

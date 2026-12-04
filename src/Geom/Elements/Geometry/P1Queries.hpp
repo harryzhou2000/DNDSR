@@ -272,16 +272,35 @@ namespace DNDS::Geom::ElementsGeometry
     /// survives construction. Query-specific clipped pieces remain temporary.
     class PreparedSimplex
     {
+    public:
+        /// Single-threaded batch scratch. A pose and a represented material
+        /// vertex uniquely determine the exact world point and its enclosure.
+        class VertexCache
+        {
+            friend class PreparedSimplex;
+            struct Data;
+            std::unique_ptr<Data> _data;
+
+        public:
+            VertexCache();
+            ~VertexCache();
+        };
+
+    private:
         friend class PlanarCoverIndex;
         struct Data;
         std::shared_ptr<const Data> _data;
-        PreparedSimplex(P1GeometryView reference, const RigidPose *pose);
+        PreparedSimplex(P1GeometryView reference, const RigidPose *pose, VertexCache *cache = nullptr);
         friend UnionCoverResult CertifySimplexUnionBox(const std::vector<PreparedSimplex> &,
                                                        const QueryBox &, int, size_t);
 
     public:
         static PreparedSimplex Prepare(P1GeometryView reference) { return PreparedSimplex(reference, nullptr); }
         static PreparedSimplex Prepare(const PosedGeometryView &geometry) { return PreparedSimplex(geometry.Reference(), &geometry.Pose()); }
+        static PreparedSimplex Prepare(const PosedGeometryView &geometry, VertexCache &cache)
+        {
+            return PreparedSimplex(geometry.Reference(), &geometry.Pose(), &cache);
+        }
         QueryStatus ValidateGeometry() const;
         QueryBox Bounds() const;
         /// Same status as PointCell, without requiring interpolation weights.

@@ -263,28 +263,31 @@ namespace DNDS::Geom::TreeOverset
                 guardBounds.reserve(overlay.SupportGeometry().size());
                 supportGeometry.reserve(overlay.SupportGeometry().size());
                 supportVolumes.reserve(overlay.SupportGeometry().size());
-                for (const auto &cell : overlay.SupportGeometry())
                 {
-                    supportGeometry.emplace_back();supportVolumes.emplace_back();
-                    if (cell.Geometry().GetCapabilities().pointCell)
+                    ElementsGeometry::PreparedSimplex::VertexCache vertices;
+                    for (const auto &cell : overlay.SupportGeometry())
                     {
-                        supportGeometry.back()=ElementsGeometry::PreparedSimplex::Prepare(overlay.Geometry(cell));
-                        supportBounds.push_back(supportGeometry.back()->Bounds());
-                        ++result->counters.preparedSimplexes;
+                        supportGeometry.emplace_back();supportVolumes.emplace_back();
+                        if (cell.Geometry().GetCapabilities().pointCell)
+                        {
+                            supportGeometry.back()=ElementsGeometry::PreparedSimplex::Prepare(overlay.Geometry(cell),vertices);
+                            supportBounds.push_back(supportGeometry.back()->Bounds());
+                            ++result->counters.preparedSimplexes;
+                        }
+                        else
+                        {
+                            supportVolumes.back()=ElementsGeometry::PreparedP1Volume::Prepare(overlay.Geometry(cell),overlay.GeometrySettings());
+                            DNDS_check_throw_info(supportVolumes.back()->ValidateGeometry()==ElementsGeometry::QueryStatus::Inside,
+                                "mapped overset boundary preparation did not certify the declared geometry budget");
+                            supportBounds.push_back(supportVolumes.back()->Bounds());
+                            ++result->counters.preparedVolumes;
+                            result->counters.boundaryVertices+=supportVolumes.back()->BoundaryVertexCount();
+                            result->counters.boundaryTriangles+=supportVolumes.back()->BoundaryTriangleCount();
+                        }
+                        guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), guardRadii[cell.body]));
+                        if (margins.foregroundPolicy == ForegroundPolicy::SharedQ1Boundary)
+                            nominations.push_back(*std::min_element(cell.distance.begin(), cell.distance.begin() + ElementsGeometry::Capabilities(cell.type).nodes));
                     }
-                    else
-                    {
-                        supportVolumes.back()=ElementsGeometry::PreparedP1Volume::Prepare(overlay.Geometry(cell),overlay.GeometrySettings());
-                        DNDS_check_throw_info(supportVolumes.back()->ValidateGeometry()==ElementsGeometry::QueryStatus::Inside,
-                            "mapped overset boundary preparation did not certify the declared geometry budget");
-                        supportBounds.push_back(supportVolumes.back()->Bounds());
-                        ++result->counters.preparedVolumes;
-                        result->counters.boundaryVertices+=supportVolumes.back()->BoundaryVertexCount();
-                        result->counters.boundaryTriangles+=supportVolumes.back()->BoundaryTriangleCount();
-                    }
-                    guardBounds.push_back(RootGeometry<dim>::Expand(supportBounds.back(), guardRadii[cell.body]));
-                    if (margins.foregroundPolicy == ForegroundPolicy::SharedQ1Boundary)
-                        nominations.push_back(*std::min_element(cell.distance.begin(), cell.distance.begin() + ElementsGeometry::Capabilities(cell.type).nodes));
                 }
                 result->counters.posedBounds = supportBounds.size();
                 if (!reuseGap) gapBoxes.reserve(size_t(tree.OwnedCount()));
@@ -377,9 +380,18 @@ namespace DNDS::Geom::TreeOverset
                             if (inserted)
                             {
                                 ++result->counters.pointTests;
-                                const auto located = !world.IsUnitFrame() ?
-                                    (geometry ? geometry->PointCell(exactPoints[sample]) : volume->PointCell(exactPoints[sample])) :
-                                    (geometry ? geometry->PointCell(points[sample]) : volume->PointCell(ElementsGeometry::GeometryPoint::FromCoordinates(points[sample])));
+                                // Only FG interpolation consumes reference coordinates and weights.
+                                ElementsGeometry::PointCellResult located;
+                                if (geometry && cell.role == MaterialRole::Foreground)
+                                    located = world.IsUnitFrame() ? geometry->PointCell(points[sample]) : geometry->PointCell(exactPoints[sample]);
+                                else
+                                {
+                                    const auto &point = world.IsUnitFrame() ? ElementsGeometry::GeometryPoint::FromCoordinates(points[sample]) : exactPoints[sample];
+                                    if (geometry)
+                                        located.status = geometry->ClassifyPoint(point);
+                                    else
+                                        located = volume->PointCell(point);
+                                }
                                 result->counters.mappedExclusionBoxes += located.exclusionBoxes;
                                 if (located.status == ElementsGeometry::QueryStatus::Uncertain)
                                 {

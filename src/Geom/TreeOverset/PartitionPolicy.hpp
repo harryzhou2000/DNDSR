@@ -9,9 +9,12 @@ namespace DNDS::Geom::TreeOverset
 {
     struct PartitionWeights
     {
-        real backgroundBase = 1, backgroundActive = 2;
-        real foregroundBase = 2, foregroundActive = 6;
-        real solidBase = 1, foregroundIncidence = 1, solidIncidence = 1;
+        /// Base work pays for storage and maintenance even in a hole. The
+        /// active increment models repeated numerical sweeps between updates.
+        /// One active FG cell costs 1024 units and a BG leaf costs 3/4 as much.
+        real backgroundBase = 48, backgroundActive = 720;
+        real foregroundBase = 64, foregroundActive = 960;
+        real solidBase = 32, foregroundIncidence = 1, solidIncidence = 1;
         void Validate() const;
     };
 

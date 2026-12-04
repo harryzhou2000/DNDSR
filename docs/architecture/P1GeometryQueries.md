@@ -121,14 +121,24 @@ must remain separate in TreeOverset.
 prepared Tri3/convex Quad4 table. It pairs full material edges within the
 same rigid pose, normalizing each polygon's winding. An opposite edge cancels
 only when its partner occurs in the current subset. Duplicate, unmatched and
-partially shared edges stay in the contour. Conservative world edge bounds
-exclude contact with the entire closed query box. Away from these residual
+partially shared edges stay in the contour. Conservative world bounds reject
+distant edges. For the remaining edges, exact projection onto both box axes
+and the segment normal tests closed contact, including tangency. Away from these residual
 edges the sum of the polygon indicators is constant almost everywhere, since
 each crossing of a cancelled edge contributes opposite jumps. An exact
 off-edge probe of multiplicity one therefore proves a single cover. Closure
 includes every box boundary point. Multiplicity zero proves absence of cover.
 A probe on an edge, multiple coverage, invalid input geometry or a possible
 residual crossing delegates the query to the full union kernel.
+
+The full kernel validates the support first. For a planar patch requiring
+clipping, any box corner outside all closed cells disproves coverage. Four
+covered corners still require the union proof. Only that proof constructs
+mutable clipping polyhedra and evaluates whole-cell measures. During batch
+preparation a caller can share a `PreparedSimplex::VertexCache` across cells
+to reuse exact rigid transforms and enclosing bounds. Entries hold the pose
+alive and use the full reference coordinates as the vertex key. Prepared
+cells own their geometry after the batch scratch is released.
 
 For a contained planar Quad4 point the implementation reconstructs the exact
 quadratic of each oriented parameter line. A floating estimate and a rational

@@ -805,15 +805,21 @@ TEST_CASE("Continuous rotation admission keeps predefined masks and rejects inva
     CHECK(interval.ReferenceAssembly().Publication() == assembly.Publication());
     const auto oldFG = GlobalFixtureActivity(assembly, oracle, true);
     const auto oldBG = GlobalBGActivity(assembly, 4);
+    G::ElementsGeometry::PreparedSimplex::VertexCache preparedVertices;
     for (double lambda : {0., .25, .5, .75, 1.})
     {
-        O::MaterialBounds vertices(interval.Poses(lambda));
+        const auto poses = interval.Poses(lambda);
+        O::MaterialBounds vertices(poses);
         for (size_t row = 0; row < overlay.Owned().size(); ++row)
         {
             const auto enclosure = interval.CellBounds(row, lambda);
             const auto cached = vertices.Bounds(overlay.Owned()[row]);
             CHECK((cached.lower.array() == enclosure.lower.array()).all());
             CHECK((cached.upper.array() == enclosure.upper.array()).all());
+            const auto &cell = overlay.Owned()[row];
+            const auto prepared = G::ElementsGeometry::PreparedSimplex::Prepare({cell.Geometry(), poses.at(cell.body)}, preparedVertices);
+            CHECK(prepared.Bounds().lower == enclosure.lower);
+            CHECK(prepared.Bounds().upper == enclosure.upper);
             const auto guard = O::RootGeometry<2>::Expand(overlay.Owned()[row].Geometry().Bounds(), margins.displacement[0]);
             CHECK((guard.lower.array() <= enclosure.lower.array()).all());
             CHECK((guard.upper.array() >= enclosure.upper.array()).all());
