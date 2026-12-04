@@ -46,12 +46,17 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(motion.path.DisplacementUpper(motion.referenceRadius) <= assembly.Margins().displacement[body],
                                           "continuous rigid motion exceeds the predefined displacement budget");
                 }
-                for (const auto &cell : assembly.Overlay().Owned())
+                const auto &overlay = assembly.Overlay();
+                for (size_t row = 0; row < overlay.Owned().size(); ++row)
                 {
+                    const auto &cell = overlay.Owned()[row];
                     const auto &motion = bodies.at(cell.body);
+                    // A protruding box can still enclose an admissible cell.
+                    if (overlay.OwnedBounds()[row].CertifiedInsideBall(motion.path.center, motion.referenceRadius))
+                        continue;
                     const auto coordinates = cell.Geometry().Coordinates();
                     for (index node = 0; node < coordinates.cols(); ++node)
-                        DNDS_check_throw_info(assembly.Overlay().Poses()[cell.body].PointInBall(
+                        DNDS_check_throw_info(overlay.Poses()[cell.body].PointInBall(
                                                   coordinates.col(node), motion.path.center, motion.referenceRadius),
                                               "represented FG/solid support exceeds the admitted reference ball");
                 } });

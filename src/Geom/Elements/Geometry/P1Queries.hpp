@@ -22,6 +22,8 @@ namespace DNDS::Geom::ElementsGeometry
         tPoint lower = tPoint::Zero(), upper = tPoint::Zero();
         void Validate() const;
         QueryBox Expanded(real radius) const;
+        /// Sufficient test only. Fall back to exact support tests on false.
+        bool CertifiedInsideBall(const tPoint &center, real radius) const;
     };
 
     struct PointApproximation
@@ -225,6 +227,7 @@ namespace DNDS::Geom::ElementsGeometry
         static RigidPose At(const RigidCayleyPath &path, real lambda);
         /// Result applies this pose, then the supplied world-frame motion.
         RigidPose Then(const RigidPose &after) const;
+        bool IsIdentity() const;
         bool PreservesXY() const;
         /// Numerical vector transform. Exact point predicates retain the
         /// represented pose, including its translation, through Apply().
@@ -281,6 +284,10 @@ namespace DNDS::Geom::ElementsGeometry
         static PreparedSimplex Prepare(const PosedGeometryView &geometry) { return PreparedSimplex(geometry.Reference(), &geometry.Pose()); }
         QueryStatus ValidateGeometry() const;
         QueryBox Bounds() const;
+        /// Same status as PointCell, without requiring interpolation weights.
+        QueryStatus ClassifyPoint(const GeometryPoint &point) const;
+        /// Closed contact as in ClipCellBox(box).HasContact(), without the measure.
+        bool HasBoxContact(const QueryBox &box) const;
         PointCellResult PointCell(const tPoint &point) const;
         PointCellResult PointCell(const GeometryPoint &point) const;
         ClipResult ClipCellBox(const QueryBox &box) const;

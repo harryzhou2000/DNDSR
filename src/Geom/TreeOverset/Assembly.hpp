@@ -88,6 +88,7 @@ namespace DNDS::Geom::TreeOverset
             std::optional<Runtime::Array<uint32_t>> backgroundAge;
             std::vector<std::vector<BodyDistanceStack<dim>>> stack;
             std::shared_ptr<const GapNeighborhood> gap;
+            std::shared_ptr<const typename SharedDistanceField<dim>::Layout> traceLayout;
             AssemblyCounters counters;
             State(SpatialOverlay<dim> source, AssemblyMargins settings)
                 : overlay(std::move(source)), margins(std::move(settings)) {}
@@ -194,7 +195,8 @@ namespace DNDS::Geom::TreeOverset
         {
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
-            const bool reuseGap = reuseSearchCache && previous && tree.PublicationIdentity() == previous->Overlay().Tree().PublicationIdentity() &&
+            const bool sameTree = reuseSearchCache && previous && tree.PublicationIdentity() == previous->Overlay().Tree().PublicationIdentity();
+            const bool reuseGap = sameTree &&
                                   overlay.Root().origin == previous->Overlay().Root().origin && overlay.Root().axes == previous->Overlay().Root().axes &&
                                   overlay.Root().side == previous->Overlay().Root().side && margins.clearance == previous->Margins().clearance;
             Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseGap});
@@ -336,7 +338,7 @@ namespace DNDS::Geom::TreeOverset
                             if (RootGeometry<dim>::Intersects(supportBounds[size_t(support.geometryRow)], reservedBox))
                             {
                                 ++result->counters.reservationTests;
-                                if (geometry) body.reserved=geometry->ClipCellBox(reservedBox).HasContact();
+                                if (geometry) body.reserved=geometry->HasBoxContact(reservedBox);
                                 else
                                 {
                                     const auto excluded=volume->ExcludeBox(reservedBox);
@@ -412,7 +414,9 @@ namespace DNDS::Geom::TreeOverset
             std::optional<SharedDistanceField<dim>> sharedField;
             if (margins.foregroundPolicy != ForegroundPolicy::Staircase)
             {
-                sharedField = SharedDistanceField<dim>::Build(tree, overlay.Root(), result->stack, 1, overlay.Revision());
+                sharedField = SharedDistanceField<dim>::Build(tree, overlay.Root(), result->stack, 1, overlay.Revision(),
+                                                              sameTree ? previous->_state->traceLayout : nullptr);
+                result->traceLayout = sharedField->SearchLayout();
                 result->counters.nodes.field = sharedField->counters;
                 check("shared-trace");
             }

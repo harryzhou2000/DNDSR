@@ -23,7 +23,6 @@ namespace DNDS::Geom::TreeOverset
     template <int dim>
     class SharedDistanceField
     {
-        DyadicTree::LeafQueryResult<dim> _source;
         Cartesian::CartesianRoot<dim> _root;
         uint64_t _epoch = 0;
 
@@ -31,6 +30,23 @@ namespace DNDS::Geom::TreeOverset
         using Patch = PiecewiseQ1<dim>;
         using Key = typename Patch::Key;
         using Node = typename Patch::Node;
+        /// Only topology and routing survive between epochs. The source
+        /// publication pins the exact tree numbering, including its partition.
+        class Layout
+        {
+            friend class SharedDistanceField;
+            DyadicTree::LeafQueryResult<dim> source;
+            std::vector<Key> nodes, haloKeys;
+            std::vector<std::vector<size_t>> incidence;
+            std::optional<Runtime::RowTransferPlan> route;
+            std::array<int, 32> levels{};
+        };
+
+    private:
+        std::shared_ptr<const Layout> _layout;
+
+    public:
+        const auto &SearchLayout() const { return _layout; }
         struct Body
         {
             bool available = false, reserved = false;
@@ -44,7 +60,8 @@ namespace DNDS::Geom::TreeOverset
         void ValidateFor(const DyadicTree::DistributedDyadicTree<dim> &tree,
                          const Cartesian::CartesianRoot<dim> &root, uint64_t epoch = 0) const
         {
-            tree.ValidateFor(_source);
+            DNDS_check_throw_info(_layout, "missing shared trace layout");
+            tree.ValidateFor(_layout->source);
             DNDS_check_throw_info(_root.origin == root.origin && _root.axes == root.axes && _root.side == root.side && _epoch == epoch,
                                   "shared BG trace belongs to a different root or epoch");
         }
@@ -117,12 +134,70 @@ namespace DNDS::Geom::TreeOverset
             return result;
         }
 
-        static SharedDistanceField Build(const DyadicTree::DistributedDyadicTree<dim> &tree,
-                                         const Cartesian::CartesianRoot<dim> &root, const std::vector<std::vector<BodyDistanceStack<dim>>> &stack,
-                                         real sourceLipschitz = 1, uint64_t epoch = 0)
+    private:
+        static std::shared_ptr<const Layout> BuildLayout(const DyadicTree::DistributedDyadicTree<dim> &tree,
+                                                         DyadicTree::TreeQueryCounters &queries)
         {
             const auto context = tree.Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 1>{epoch});
+            DyadicTree::TreeQueryCounters balanceQueries;
+            context->Preflight(tree.IsBalanced(dim == 3 ? DyadicTree::BalanceMode::FaceEdge : DyadicTree::BalanceMode::Face, &balanceQueries),
+                               "shared Q1 traces require face balance in 2D and face-edge balance in 3D");
+            std::shared_ptr<Layout> layout;
+            context->LocalStage([&]
+                                {
+                layout = std::make_shared<Layout>();
+                layout->nodes.reserve(size_t(tree.OwnedCount()));
+                for (index row = 0; row < tree.OwnedCount(); ++row)
+                {
+                    const auto key = tree.OwnedNode(row);
+                    layout->nodes.push_back(key);
+                    layout->levels.at(key.level) = 1;
+                } });
+            const auto neighbors = tree.BoundaryLeafNeighbors(layout->nodes, DyadicTree::BalanceMode::Full);
+            layout->source.sourcePublication = neighbors.sourcePublication;
+            layout->source.generation = neighbors.generation;
+            queries = neighbors.counters;
+            queries.routeNodeVisits += balanceQueries.routeNodeVisits;
+            queries.localNodeVisits += balanceQueries.localNodeVisits;
+            queries.servedQueries += balanceQueries.servedQueries;
+            queries.exchange += balanceQueries.exchange;
+            std::vector<Runtime::RowRequest> requests;
+            context->LocalStage([&]
+                                {
+                const MPIInfo mpi(context->Communicator());
+                const auto read = neighbors.leaves.Read();
+                std::map<Key, size_t> haloIndex;
+                auto insert = [&](Key key, int owner, index local)
+                {
+                    auto [it, created] = haloIndex.try_emplace(key, layout->haloKeys.size());
+                    if (created)
+                    {
+                        layout->haloKeys.push_back(key);
+                        requests.push_back({owner, local, index(it->second)});
+                    }
+                    return it->second;
+                };
+                layout->incidence.resize(layout->nodes.size());
+                for (size_t row = 0; row < layout->nodes.size(); ++row)
+                {
+                    auto &adjacent = layout->incidence[row];
+                    adjacent.push_back(insert(layout->nodes[row], mpi.rank, index(row)));
+                    for (const auto &neighbor : read.View()[index(row)])
+                        adjacent.push_back(insert(neighbor.key, neighbor.owner, neighbor.local));
+                } });
+            layout->route.emplace(context, tree.OwnedCount(), index(requests.size()), requests);
+            MPI::AllreduceInPlace<MPI::Reduction::Max>(layout->levels, context->Communicator());
+            return layout;
+        }
+
+    public:
+        static SharedDistanceField Build(const DyadicTree::DistributedDyadicTree<dim> &tree,
+                                         const Cartesian::CartesianRoot<dim> &root, const std::vector<std::vector<BodyDistanceStack<dim>>> &stack,
+                                         real sourceLipschitz = 1, uint64_t epoch = 0,
+                                         std::shared_ptr<const Layout> layout = {})
+        {
+            const auto context = tree.Context();
+            Setup::AgreeControl(context, std::array<uint64_t, 2>{epoch, bool(layout)});
             std::array<real, dim * dim + dim + 2> controls{};
             context->LocalStage([&]
                                 {
@@ -135,19 +210,23 @@ namespace DNDS::Geom::TreeOverset
             MPI::AllreduceInPlace<MPI::Reduction::Min>(lower, context->Communicator());
             MPI::AllreduceInPlace<MPI::Reduction::Max>(upper, context->Communicator());
             context->Preflight(lower == upper, "shared BG trace root/error contract differs between ranks");
-            DyadicTree::TreeQueryCounters balanceQueries;
-            context->Preflight(tree.IsBalanced(dim == 3 ? DyadicTree::BalanceMode::FaceEdge : DyadicTree::BalanceMode::Face, &balanceQueries),
-                               "shared Q1 traces require face balance in 2D and face-edge balance in 3D");
             SharedDistanceField result;
-            std::vector<Key> nodes;
+            result._root = root;
+            result._epoch = epoch;
+            if (layout)
+                context->LocalStage([&]
+                                    { tree.ValidateFor(layout->source); });
+            else
+                layout = BuildLayout(tree, result.counters.queries);
+            result._layout = std::move(layout);
+            const auto &nodes = result._layout->nodes;
             std::vector<Row> corners;
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(std::isfinite(sourceLipschitz) && sourceLipschitz>=0 && stack.size()==size_t(tree.OwnedCount()),"invalid shared BG source contract");
-                nodes.reserve(stack.size());corners.resize(stack.size());result.owned.resize(stack.size());
+                corners.resize(stack.size());result.owned.resize(stack.size());
                 for(size_t row=0;row<stack.size();++row)
                 {
-                    nodes.push_back(tree.OwnedNode(index(row)));
                     for(const auto &entry:stack[row])
                     {
                         auto &data=corners[row][entry.body];data.available=entry.available;data.reserved=entry.reserved;
@@ -165,45 +244,12 @@ namespace DNDS::Geom::TreeOverset
                         }
                     }
                 } });
-            const auto neighbors = tree.BoundaryLeafNeighbors(nodes, DyadicTree::BalanceMode::Full);
-            result._source.sourcePublication = neighbors.sourcePublication;
-            result._source.generation = neighbors.generation;
-            result._root = root;
-            result._epoch = epoch;
-            result.counters.queries = neighbors.counters;
-            result.counters.queries.routeNodeVisits += balanceQueries.routeNodeVisits;
-            result.counters.queries.localNodeVisits += balanceQueries.localNodeVisits;
-            result.counters.queries.servedQueries += balanceQueries.servedQueries;
-            result.counters.queries.exchange += balanceQueries.exchange;
-            std::vector<Runtime::RowRequest> requests;
-            std::vector<Key> haloKeys;
-            std::map<Key, size_t> haloIndex;
-            std::vector<std::vector<size_t>> incidence(nodes.size());
-            context->LocalStage([&]
-                                {
-                const MPIInfo mpi(context->Communicator());const auto read=neighbors.leaves.Read();
-                auto insert=[&](Key key,int owner,index local)
-                {
-                    auto [it,created]=haloIndex.emplace(key,haloKeys.size());
-                    if(created){haloKeys.push_back(key);requests.push_back({owner,local,index(it->second)});}
-                    return it->second;
-                };
-                for(size_t row=0;row<nodes.size();++row)
-                {
-                    incidence[row].push_back(insert(nodes[row],mpi.rank,index(row)));
-                    for(const auto &neighbor:read.View()[index(row)]) incidence[row].push_back(insert(neighbor.key,neighbor.owner,neighbor.local));
-                } });
-            const Runtime::RowTransferPlan route(context, tree.OwnedCount(), index(requests.size()), requests);
+            const auto &haloKeys = result._layout->haloKeys;
+            const auto &incidence = result._layout->incidence;
+            const auto &levels = result._layout->levels;
+            const auto &route = *result._layout->route;
             const auto haloCorners = Fetch(route, corners, context, result.counters.sentBytes, result.counters.receivedBytes);
             std::vector<Row> completedHalo;
-            uint64_t levelMask = 0;
-            for (auto key : nodes)
-                levelMask |= uint64_t(1) << key.level;
-            // A short fixed control vector avoids relying on bitwise reductions.
-            std::array<int, 32> levels{};
-            for (unsigned level = 0; level < 32; ++level)
-                levels[level] = bool(levelMask & (uint64_t(1) << level));
-            MPI::AllreduceInPlace<MPI::Reduction::Max>(levels, context->Communicator());
             const RootGeometry<dim> world(root, tree.Topology().Height());
             for (unsigned level = 0; level < 32; ++level)
             {

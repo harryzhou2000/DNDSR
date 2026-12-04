@@ -133,9 +133,11 @@ namespace DNDS::Geom::TreeOverset
                                 {
                 result->current.rankWork.resize(size_t(mpi.size));
                 result->candidate.rankWork.assign(size_t(mpi.size), 0);
+                std::vector<int> futureLeafOwners(result->leafWeights.size());
                 for (index row = 0; row < tree.OwnedCount(); ++row)
                 {
                     const int owner = candidate.Owner(tree.Codec().Interval(tree.OwnedNode(row)).begin);
+                    futureLeafOwners[size_t(row)] = owner;
                     result->candidate.rankWork[size_t(owner)] += result->leafWeights[size_t(row)];
                     totals[8] += owner != mpi.rank;
                 }
@@ -146,17 +148,23 @@ namespace DNDS::Geom::TreeOverset
                     totals[overlay.Owned()[row].role == MaterialRole::Foreground ? 7 : 9] += owner != mpi.rank;
                 }
                 const auto read = supportAnchors.Read();
-                for (size_t row = 0; row < overlay.Support().size(); ++row)
+                // A support geometry row can serve many leaves. Resolve its
+                // anchor once in each directory before counting incidences.
+                std::vector<std::pair<int, int>> anchorOwners(overlay.SupportGeometry().size());
+                for (size_t row = 0; row < anchorOwners.size(); ++row)
                 {
-                    const auto &support = overlay.Support()[row];
-                    const auto anchor = read.View()(size_t(support.geometryRow), 0);
-                    const int futureBG = candidate.Owner(tree.Codec().Interval(tree.OwnedNode(support.leaf)).begin);
+                    const auto anchor = read.View()(row, 0);
+                    anchorOwners[row] = {tree.Directory().Owner(anchor), candidate.Owner(anchor)};
+                }
+                for (const auto &support : overlay.Support())
+                {
+                    const auto [currentAnchor, futureAnchor] = anchorOwners[size_t(support.geometryRow)];
                     const bool remote = support.sourceRank != mpi.rank;
-                    const bool futureRemote = candidate.Owner(anchor) != futureBG;
+                    const bool futureRemote = futureAnchor != futureLeafOwners[size_t(support.leaf)];
                     if (support.material.role == MaterialRole::Foreground)
                     {
                         ++totals[0]; totals[1] += remote;
-                        totals[2] += tree.Directory().Owner(anchor) != mpi.rank;
+                        totals[2] += currentAnchor != mpi.rank;
                         totals[5] += futureRemote;
                     }
                     else { ++totals[3]; totals[4] += remote; totals[6] += futureRemote; }

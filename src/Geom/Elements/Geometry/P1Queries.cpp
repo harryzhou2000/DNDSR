@@ -8,6 +8,7 @@
 #endif
 #include <algorithm>
 #include <cmath>
+#include <cfenv>
 #include <limits>
 #include <optional>
 #include <map>
@@ -61,6 +62,8 @@ namespace DNDS::Geom::ElementsGeometry
 
         ScalarInterval Enclose(const Rational &value)
         {
+            if (value == 0)
+                return {};
             const real infinity = std::numeric_limits<real>::infinity();
             const real approximate = value.convert_to<real>();
             if (std::isinf(approximate))
@@ -72,6 +75,29 @@ namespace DNDS::Geom::ElementsGeometry
             while (std::isfinite(upper) && Rational(upper) < value)
                 upper = std::nextafter(upper, infinity);
             return {lower, upper};
+        }
+        bool GradualUnderflow()
+        {
+            // A caller can change the floating-point environment per thread.
+            // Force both a subnormal result and an arithmetic read of it.
+            volatile real minimum = std::numeric_limits<real>::min();
+            volatile real half = minimum * .5;
+            return half > 0;
+        }
+        ScalarInterval EncloseSum(real a, real b)
+        {
+            // Knuth TwoSum: sum + residual is exact in round-to-nearest.
+            // Only move the endpoint on the side of the rounding error.
+            const real sum = a + b;
+            if (std::fegetround() != FE_TONEAREST || !std::isfinite(sum))
+                return Enclose(Rational(a) + Rational(b));
+            const real part = sum - a;
+            if (!std::isfinite(part))
+                return Enclose(Rational(a) + Rational(b));
+            const real residual = (a - (sum - part)) + (b - part);
+            const auto inf = std::numeric_limits<real>::infinity();
+            return {residual < 0 ? std::nextafter(sum, -inf) : sum,
+                    residual > 0 ? std::nextafter(sum, inf) : sum};
         }
         ScalarInterval SquareRoot(const Rational &value)
         {
@@ -288,15 +314,32 @@ namespace DNDS::Geom::ElementsGeometry
     QueryBox QueryBox::Expanded(real radius) const
     {
         Validate();
+        DNDS_check_throw_info(GradualUnderflow(), "certified box expansion requires gradual underflow");
         DNDS_check_throw_info(radius >= 0 && std::isfinite(radius), "invalid geometric sweep/padding radius");
         QueryBox result;
         for (int axis = 0; axis < 3; ++axis)
         {
-            result.lower[axis] = Enclose(Rational(lower[axis]) - Rational(radius)).lower;
-            result.upper[axis] = Enclose(Rational(upper[axis]) + Rational(radius)).upper;
+            result.lower[axis] = EncloseSum(lower[axis], -radius).lower;
+            result.upper[axis] = EncloseSum(upper[axis], radius).upper;
         }
         result.Validate();
         return result;
+    }
+    bool QueryBox::CertifiedInsideBall(const tPoint &center, real radius) const
+    {
+        Validate();
+        DNDS_check_throw_info(center.allFinite() && std::isfinite(radius) && radius >= 0, "invalid support ball");
+        if (!GradualUnderflow())
+            return false;
+        const real inf = std::numeric_limits<real>::infinity();
+        real upperSquared = 0;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const real farthest = std::max(std::abs(lower[axis] - center[axis]), std::abs(upper[axis] - center[axis]));
+            const real distance = std::nextafter(farthest, inf);
+            upperSquared = std::nextafter(upperSquared + std::nextafter(distance * distance, inf), inf);
+        }
+        return upperSquared <= std::nextafter(radius * radius, -inf);
     }
     GeometryCapabilities Capabilities(Elem::ElemType type)
     {
@@ -347,8 +390,9 @@ namespace DNDS::Geom::ElementsGeometry
 
     real NonnegativeSumUpper(real a, real b)
     {
+        DNDS_check_throw_info(GradualUnderflow(), "certified margin arithmetic requires gradual underflow");
         DNDS_check_throw_info(std::isfinite(a) && std::isfinite(b) && a >= 0 && b >= 0, "invalid nonnegative margin");
-        const real result = Enclose(Rational(a) + Rational(b)).upper;
+        const real result = EncloseSum(a, b).upper;
         DNDS_check_throw_info(std::isfinite(result), "margin addition overflow");
         return result;
     }
@@ -502,24 +546,32 @@ namespace DNDS::Geom::ElementsGeometry
     }
     namespace
     {
-        struct BilinearCoefficients
+        Rational OrientXY(const ExactPoint &a, const ExactPoint &b, const ExactPoint &c)
         {
-            ExactPoint a{}, b{}, c{}, d{};
-            explicit BilinearCoefficients(const std::vector<ExactPoint> &nodes)
-            {
-                const auto standard = Elem::GetStandardCoord(Elem::Quad4);
-                for (size_t node = 0; node < 4; ++node)
-                    for (int axis = 0; axis < 3; ++axis)
-                    {
-                        a[axis] += nodes[node][axis] / 4;
-                        b[axis] += Rational(standard(0, node)) * nodes[node][axis] / 4;
-                        c[axis] += Rational(standard(1, node)) * nodes[node][axis] / 4;
-                        d[axis] += Rational(standard(0, node)) * Rational(standard(1, node)) * nodes[node][axis] / 4;
-                    }
-            }
-        };
+            return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        }
+        bool InXY(const std::vector<ExactPoint> &nodes)
+        {
+            return std::all_of(nodes.begin(), nodes.end(), [](const ExactPoint &node)
+                               { return node[2] == 0; });
+        }
         QueryStatus ValidatePlanarQuad(const std::vector<ExactPoint> &nodes)
         {
+            if (InXY(nodes))
+            {
+                const auto orientation = OrientXY(nodes[0], nodes[1], nodes[3]);
+                if (orientation == 0)
+                    return QueryStatus::Degenerate;
+                for (size_t i = 1; i < 4; ++i)
+                {
+                    const auto turn = OrientXY(nodes[i], nodes[(i + 1) % 4], nodes[i - 1]);
+                    if (turn == 0)
+                        return QueryStatus::Degenerate;
+                    if ((turn > 0) != (orientation > 0))
+                        return QueryStatus::Inverted;
+                }
+                return QueryStatus::Inside;
+            }
             const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[3], nodes[0]));
             if (Dot(normal, normal) == 0)
                 return QueryStatus::Degenerate;
@@ -611,43 +663,45 @@ namespace DNDS::Geom::ElementsGeometry
         PointCellResult PointPlanarQuad(const std::vector<ExactPoint> &nodes, const ExactPoint &query)
         {
             PointCellResult result;
-            const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[3], nodes[0]));
-            if (Dot(normal, Subtract(query, nodes[0])) != 0)
+            const bool xy = InXY(nodes);
+            ExactPoint normal{};
+            if (xy)
+                normal[2] = OrientXY(nodes[0], nodes[1], nodes[3]);
+            else
+                normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[3], nodes[0]));
+            if (xy ? query[2] != 0 : Dot(normal, Subtract(query, nodes[0])) != 0)
             {
                 result.status = QueryStatus::Outside;
                 return result;
             }
-            result.status = QueryStatus::Inside;
-            for (size_t edge = 0; edge < 4; ++edge)
+            const auto side = [&](size_t i, size_t j)
             {
-                const auto value = Dot(normal, Cross(Subtract(nodes[(edge + 1) % 4], nodes[edge]), Subtract(query, nodes[edge])));
-                if (value < 0)
+                if (xy)
+                    return normal[2] * OrientXY(query, nodes[i], nodes[j]);
+                return Dot(normal, Cross(Subtract(nodes[i], query), Subtract(nodes[j], query)));
+            };
+            result.status = QueryStatus::Inside;
+            std::array<Rational, 4> edge;
+            for (size_t i = 0; i < 4; ++i)
+            {
+                edge[i] = side(i, (i + 1) % 4);
+                if (edge[i] < 0)
                 {
                     result.status = QueryStatus::Outside;
                     return result;
                 }
-                if (value == 0)
+                if (edge[i] == 0)
                     result.status = QueryStatus::Boundary;
             }
-            const BilinearCoefficients coefficients(nodes);
-            const auto q = Subtract(query, coefficients.a);
+            // Constant-u and constant-v lines at +/-1 are the four edges.
+            // At zero they join opposite edge midpoints. Expand those two
+            // determinants by bilinearity, reusing the four containment signs.
+            const auto d02 = side(0, 2), d13 = side(1, 3);
             std::array<std::array<Rational, 2>, 2> bounds;
+            bounds[0] = QuadRootBracket(edge[3] / 2, (edge[3] - edge[1] - d02 - d13) / 8, -edge[1] / 2, result.inverseIterations);
+            bounds[1] = QuadRootBracket(edge[0] / 2, (edge[0] - edge[2] + d02 - d13) / 8, -edge[2] / 2, result.inverseIterations);
             for (int axis = 0; axis < 2; ++axis)
             {
-                // Constant-u and constant-v images are straight segments in a
-                // convex quadrilateral. Their oriented side signs bracket the
-                // unique inverse coordinate, including exact boundary roots.
-                const auto evaluate = [&](const Rational &parameter)
-                {
-                    auto first = q, second = axis == 0 ? coefficients.c : coefficients.b;
-                    for (int component = 0; component < 3; ++component)
-                    {
-                        first[component] -= parameter * (axis == 0 ? coefficients.b[component] : coefficients.c[component]);
-                        second[component] += parameter * coefficients.d[component];
-                    }
-                    return Dot(normal, axis == 0 ? Cross(first, second) : Cross(second, first));
-                };
-                bounds[axis] = QuadRootBracket(evaluate(-1), evaluate(0), evaluate(1), result.inverseIterations);
                 const auto &[lower, upper] = bounds[axis];
                 result.referenceBounds[axis] = {Enclose(lower).lower, Enclose(upper).upper};
                 result.reference[axis] = ((lower + upper) / 2).convert_to<real>();
@@ -675,6 +729,8 @@ namespace DNDS::Geom::ElementsGeometry
                 return nodes[0] == nodes[1] ? QueryStatus::Degenerate : QueryStatus::Inside;
             if (type == Elem::Tri3)
             {
+                if (InXY(nodes))
+                    return OrientXY(nodes[0], nodes[1], nodes[2]) == 0 ? QueryStatus::Degenerate : QueryStatus::Inside;
                 const auto normal = Cross(Subtract(nodes[1], nodes[0]), Subtract(nodes[2], nodes[0]));
                 return Dot(normal, normal) == 0 ? QueryStatus::Degenerate : QueryStatus::Inside;
             }
@@ -1115,6 +1171,7 @@ namespace DNDS::Geom::ElementsGeometry
         data->identity = data->IsIdentity();
         return RigidPose(std::move(data));
     }
+    bool RigidPose::IsIdentity() const { return _data->identity; }
     bool RigidPose::PreservesXY() const
     {
         return _data->matrix[2][0] == 0 && _data->matrix[2][1] == 0 && _data->offset[2] == 0;
@@ -1300,7 +1357,23 @@ namespace DNDS::Geom::ElementsGeometry
         QueryBox bounds;
         Rational measure = 0;
         std::shared_ptr<const RigidPose::Data> pose;
-        const auto &WorldNodes() const { return pose ? posed : reference; }
+        const auto &WorldNodes() const { return posed.empty() ? reference : posed; }
+        QueryStatus ClassifyXY(const ExactPoint &world) const
+        {
+            const auto point = pose ? pose->Inverse(world) : world;
+            if (point[2] != 0)
+                return QueryStatus::Outside;
+            auto side = QueryStatus::Inside;
+            for (const auto &plane : referencePlanes)
+            {
+                const auto sign = Evaluate(plane, point);
+                if (sign < 0)
+                    return QueryStatus::Outside;
+                if (sign == 0)
+                    side = QueryStatus::Boundary;
+            }
+            return side;
+        }
     };
     PreparedSimplex::PreparedSimplex(P1GeometryView reference, const RigidPose *pose)
     {
@@ -1309,24 +1382,28 @@ namespace DNDS::Geom::ElementsGeometry
         data->reference = Nodes(reference);
         data->status = ValidateNodes(data->type, data->reference);
         if (pose)
-        {
             data->pose = pose->_data;
-            data->posed.reserve(data->reference.size());
-            for (const auto &point : data->reference)
-                data->posed.push_back(data->pose->Apply(point));
-        }
-        for (const auto &point : data->reference)
-            data->materialXY &= point[2] == 0;
-        data->bounds.lower.setConstant(std::numeric_limits<real>::infinity());
-        data->bounds.upper.setConstant(-std::numeric_limits<real>::infinity());
-        for (const auto &point : data->WorldNodes())
+        data->materialXY = InXY(data->reference);
+        if (!data->pose || data->pose->identity)
         {
-            data->worldXY &= point[2] == 0;
-            const auto enclosure = EnclosePoint(point);
-            data->bounds.lower = data->bounds.lower.cwiseMin(enclosure.lower);
-            data->bounds.upper = data->bounds.upper.cwiseMax(enclosure.upper);
+            data->worldXY = data->materialXY;
+            data->bounds = reference.Bounds();
         }
-        data->bounds.Validate();
+        else
+        {
+            data->posed.reserve(data->reference.size());
+            data->bounds.lower.setConstant(std::numeric_limits<real>::infinity());
+            data->bounds.upper.setConstant(-std::numeric_limits<real>::infinity());
+            for (const auto &node : data->reference)
+            {
+                const auto &point = data->posed.emplace_back(data->pose->Apply(node));
+                data->worldXY &= point[2] == 0;
+                const auto enclosure = EnclosePoint(point);
+                data->bounds.lower = data->bounds.lower.cwiseMin(enclosure.lower);
+                data->bounds.upper = data->bounds.upper.cwiseMax(enclosure.upper);
+            }
+            data->bounds.Validate();
+        }
         if (data->status == QueryStatus::Inside && (data->type == Elem::Tri3 || data->type == Elem::Quad4 || data->type == Elem::Tet4))
         {
             const int dimension = data->type == Elem::Tet4 ? 3 : 2;
@@ -1338,7 +1415,10 @@ namespace DNDS::Geom::ElementsGeometry
             else if (data->worldXY)
             {
                 const auto &nodes = data->materialXY ? data->reference : data->WorldNodes();
-                const auto area = AreaVector(nodes)[2];
+                Rational area = OrientXY(nodes[0], nodes[1], nodes[2]);
+                if (nodes.size() == 4)
+                    area += OrientXY(nodes[0], nodes[2], nodes[3]);
+                area /= 2;
                 data->measure = area < 0 ? -area : area;
             }
         }
@@ -1346,6 +1426,13 @@ namespace DNDS::Geom::ElementsGeometry
     }
     QueryStatus PreparedSimplex::ValidateGeometry() const { return _data->status; }
     QueryBox PreparedSimplex::Bounds() const { return _data->bounds; }
+    QueryStatus PreparedSimplex::ClassifyPoint(const GeometryPoint &point) const
+    {
+        if (_data->status == QueryStatus::Inside && _data->materialXY &&
+            (_data->type == Elem::Tri3 || _data->type == Elem::Quad4))
+            return _data->ClassifyXY(point._data->coordinates);
+        return PointCell(point).status;
+    }
     PointCellResult PreparedSimplex::PointCell(const tPoint &point) const
     {
         DNDS_check_throw_info(point.allFinite(), "nonfinite prepared simplex query point");
@@ -1356,6 +1443,41 @@ namespace DNDS::Geom::ElementsGeometry
     {
         const auto &exact = point._data->coordinates;
         return PointCellNodes(_data->type, _data->reference, _data->pose ? _data->pose->Inverse(exact) : exact, _data->status);
+    }
+    bool PreparedSimplex::HasBoxContact(const QueryBox &box) const
+    {
+        if (_data->status != QueryStatus::Inside || !_data->worldXY ||
+            (_data->type != Elem::Tri3 && _data->type != Elem::Quad4))
+            return ClipCellBox(box).HasContact();
+        box.Validate();
+        if (box.lower[2] > 0 || box.upper[2] < 0)
+            return false;
+        // Separating axes of a convex polygon and an axis-aligned box.
+        // The rounded bounds alone cannot certify contact on a box axis.
+        const auto &nodes = _data->WorldNodes();
+        const auto lower = Exact(box.lower), upper = Exact(box.upper);
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            bool below = true, above = true;
+            for (const auto &node : nodes)
+            {
+                below &= node[axis] < lower[axis];
+                above &= node[axis] > upper[axis];
+            }
+            if (above || below)
+                return false;
+        }
+        const bool ccw = OrientXY(nodes[0], nodes[1], nodes[2]) > 0;
+        for (size_t edge = 0; edge < nodes.size(); ++edge)
+        {
+            const auto &a = nodes[edge], &b = nodes[(edge + 1) % nodes.size()];
+            const auto &x = ((b[1] < a[1]) == ccw) ? upper[0] : lower[0];
+            const auto &y = ((b[0] > a[0]) == ccw) ? upper[1] : lower[1];
+            const auto side = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+            if (ccw ? side < 0 : side > 0)
+                return false;
+        }
+        return true;
     }
     ClipResult PreparedSimplex::ClipCellBox(const QueryBox &box) const
     {
@@ -1417,8 +1539,7 @@ namespace DNDS::Geom::ElementsGeometry
                 if (inserted)
                     vertexBounds.push_back(EnclosePoint(geometry.WorldNodes()[i]));
             }
-            const bool ccw = Cross(Subtract(geometry.reference[1], geometry.reference[0]),
-                                   Subtract(geometry.reference[2], geometry.reference[0]))[2] > 0;
+            const bool ccw = OrientXY(geometry.reference[0], geometry.reference[1], geometry.reference[2]) > 0;
             for (size_t i = 0; i < count; ++i)
             {
                 const size_t a = ids[i], b = ids[(i + 1) % count];
@@ -1484,21 +1605,10 @@ namespace DNDS::Geom::ElementsGeometry
             const auto &g = *_data->cells[row].geometry;
             if ((probe.array() < g.bounds.lower.array()).any() || (probe.array() > g.bounds.upper.array()).any())
                 continue;
-            const auto point = g.pose ? g.pose->Inverse(exact) : exact;
-            bool outside = false, boundary = false;
-            for (const auto &plane : g.referencePlanes)
-            {
-                const auto sign = Evaluate(plane, point);
-                if (sign < 0)
-                {
-                    outside = true;
-                    break;
-                }
-                boundary |= sign == 0;
-            }
-            if (outside)
+            const auto status = g.ClassifyXY(exact);
+            if (status == QueryStatus::Outside)
                 continue;
-            if (boundary || ++count > 1)
+            if (status == QueryStatus::Boundary || ++count > 1)
                 return QueryStatus::Uncertain;
         }
         return count == 1 ? QueryStatus::Covered : QueryStatus::Outside;

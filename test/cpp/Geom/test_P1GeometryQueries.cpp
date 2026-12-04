@@ -226,6 +226,94 @@ TEST_CASE("Planar convex Quad4 has exact inclusion and enclosed bilinear inverse
     CHECK(Q::P1GeometryView(E::Quad4, concave.data(), 4).ValidateGeometry() == Q::QueryStatus::Inverted);
 }
 
+TEST_CASE("Clockwise tilted Quad4 recovers asymmetric bilinear parameters including edges")
+{
+    const auto map = [](double u, double v)
+    {
+        const double x = 2 - u + u * v / 8, y = v + u * v / 4;
+        return G::tPoint{x, y, 2 * x - y};
+    };
+    const auto nodes = Coordinates({map(-1, -1), map(1, -1), map(1, 1), map(-1, 1)});
+    const auto quad = Q::PreparedSimplex::Prepare(Q::P1GeometryView(E::Quad4, nodes.data(), 4));
+    for (double u : {-1., -.625, .25, 1.})
+        for (double v : {-1., -.375, .75, 1.})
+        {
+            const auto point = Q::GeometryPoint::FromCoordinates(map(u, v));
+            const auto inverse = quad.PointCell(point);
+            REQUIRE(inverse.Contained());
+            CHECK(quad.ClassifyPoint(point) == inverse.status);
+            CHECK(inverse.referenceBounds[0].Contains(u));
+            CHECK(inverse.referenceBounds[1].Contains(v));
+        }
+}
+
+TEST_CASE("Prepared planar point classification agrees with full inversion after rigid motion")
+{
+    Q::RigidCayleyPath path;
+    path.dimension = 2;
+    path.q1[2] = .375;
+    const auto pose = Q::RigidPose::At(path, 1);
+    const auto nodes = Coordinates({{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}});
+    for (auto type : {E::Tri3, E::Quad4})
+    {
+        const Q::P1GeometryView cell(type, nodes.data(), type == E::Tri3 ? 3 : 4);
+        const auto prepared = Q::PreparedSimplex::Prepare(Q::PosedGeometryView(cell, pose));
+        for (const auto &p : {G::tPoint{.75, .25, 0}, G::tPoint{1, .5, 0}, G::tPoint{0, 0, 0},
+                              G::tPoint{std::nextafter(1., 2.), .5, 0}, G::tPoint{.75, .25, 1e-300}})
+        {
+            const auto point = pose.Apply(Q::GeometryPoint::FromCoordinates(p));
+            CHECK(prepared.ClassifyPoint(point) == prepared.PointCell(point).status);
+        }
+    }
+}
+
+TEST_CASE("Closed planar contact agrees with clipping for both orientations and degenerate boxes")
+{
+    Q::RigidCayleyPath path;
+    path.dimension = 2;
+    path.q1[2] = .5;
+    for (double sign : {-1., 1.})
+    {
+        const auto nodes = Coordinates({{0, 0, 0}, {sign, 0, 0}, {sign, 1, 0}, {0, 1, 0}});
+        for (auto type : {E::Tri3, E::Quad4})
+            for (double time : {0., 1.})
+            {
+                const Q::P1GeometryView cell(type, nodes.data(), type == E::Tri3 ? 3 : 4);
+                const auto prepared = Q::PreparedSimplex::Prepare(Q::PosedGeometryView(cell, Q::RigidPose::At(path, time)));
+                for (double x : {-1., -.5, 0., .5, 1.})
+                    for (double y : {-.25, 0., .5, 1.})
+                        for (double side : {0., .25})
+                        {
+                            const Q::QueryBox box{{x, y, 0}, {x + side, y + side, 0}};
+                            CHECK(prepared.HasBoxContact(box) == prepared.ClipCellBox(box).HasContact());
+                        }
+            }
+    }
+}
+
+TEST_CASE("Box expansion rounds tightly outward and ball admission rejects ambiguous corners")
+{
+    using Exact = boost::multiprecision::cpp_rational;
+    const Q::QueryBox box{{-1., 0., .5}, {-.5, 0., 1.}};
+    for (double radius : {0., std::numeric_limits<double>::denorm_min(), std::ldexp(1., -53), .1, .5, 2.})
+    {
+        const auto padded = box.Expanded(radius);
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const Exact lo = Exact(box.lower[axis]) - Exact(radius), hi = Exact(box.upper[axis]) + Exact(radius);
+            CHECK(bool(Exact(padded.lower[axis]) <= lo));
+            CHECK(bool(Exact(std::nextafter(padded.lower[axis], 10.)) > lo));
+            CHECK(bool(Exact(padded.upper[axis]) >= hi));
+            CHECK(bool(Exact(std::nextafter(padded.upper[axis], -10.)) < hi));
+        }
+    }
+    const Q::QueryBox interior{{-2, 0, 1}, {1, 1, 2}};
+    CHECK(interior.CertifiedInsideBall({0, 0, 1}, 3));
+    CHECK_FALSE(interior.CertifiedInsideBall({0, 0, 1}, 2.25));
+    const Q::QueryBox outside{{0, 0, 0}, {1, 1e-200, 0}};
+    CHECK_FALSE(outside.CertifiedInsideBall(G::tPoint::Zero(), 1));
+}
+
 TEST_CASE("Original mapped P1 volumes have whole-domain injectivity and exact enclosure certificates")
 {
     using Exact = boost::multiprecision::cpp_rational;

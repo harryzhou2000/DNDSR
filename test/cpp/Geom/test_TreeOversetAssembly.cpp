@@ -766,6 +766,24 @@ TEST_CASE("Original warped Hex8 collar assembles across curved faces on distribu
         }
 }
 
+TEST_CASE("Motion admission falls back to exact vertices when a box protrudes beyond the ball")
+{
+    const auto cell = Triangle(0, 0, O::MaterialRole::Foreground, {.25, .5, 0}, {.75, .5, 0}, {.5, .75, 0});
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 8, 3, D::SfcOrdering::Morton);
+    const O::AssemblyMargins margins{{1. / 128}, 1. / 256, 1. / 64, 4096};
+    const auto overlay = O::SpatialOverlay<2>::Build(tree, {}, Owned({cell}, true), {margins.SupportRadius(0)}, 1);
+    const auto assembly = O::Assembly<2>::Prepare(overlay, margins);
+    O::BodyMotion body;
+    body.path.dimension = 2;
+    body.path.center = {.5, .5, 0};
+    body.referenceRadius = .25;
+    CHECK_FALSE(cell.Geometry().Bounds().CertifiedInsideBall(body.path.center, body.referenceRadius));
+    CHECK_NOTHROW(O::MotionInterval<2>::Admit(assembly, {body}, 0, 1));
+    body.referenceRadius = std::nextafter(.25, 0.);
+    CHECK_THROWS(O::MotionInterval<2>::Admit(assembly, {body}, 0, 1));
+}
+
 TEST_CASE("Continuous rotation admission keeps predefined masks and rejects invalid budgets or publication reuse")
 {
     const auto oracle = SquareCollar(0, 1, 7, 1, 7, 3, 5, 3, 5, 8);
@@ -789,9 +807,13 @@ TEST_CASE("Continuous rotation admission keeps predefined masks and rejects inva
     const auto oldBG = GlobalBGActivity(assembly, 4);
     for (double lambda : {0., .25, .5, .75, 1.})
     {
+        O::MaterialBounds vertices(interval.Poses(lambda));
         for (size_t row = 0; row < overlay.Owned().size(); ++row)
         {
             const auto enclosure = interval.CellBounds(row, lambda);
+            const auto cached = vertices.Bounds(overlay.Owned()[row]);
+            CHECK((cached.lower.array() == enclosure.lower.array()).all());
+            CHECK((cached.upper.array() == enclosure.upper.array()).all());
             const auto guard = O::RootGeometry<2>::Expand(overlay.Owned()[row].Geometry().Bounds(), margins.displacement[0]);
             CHECK((guard.lower.array() <= enclosure.lower.array()).all());
             CHECK((guard.upper.array() >= enclosure.upper.array()).all());
@@ -930,6 +952,22 @@ static void CheckSharedTrace(D::SfcOrdering order)
     CHECK_THROWS(field.ValidateFor(tree, wrongRoot));
     const auto otherTree = Tree::Uniform(context, 6, 1, order);
     CHECK_THROWS(field.ValidateFor(otherTree, root));
+    CHECK_THROWS(Field::Build(otherTree, root, stack, 10, 1, field.SearchLayout()));
+    auto changed = stack;
+    for (auto &row : changed)
+        for (auto &body : row)
+            for (auto &sample : body.samples)
+            {
+                sample.nominal += 1;
+                sample.value.lower += 1;
+                sample.value.upper += 1;
+            }
+    const auto reused = Field::Build(tree, root, changed, 10, 1, field.SearchLayout());
+    CHECK(reused.SearchLayout() == field.SearchLayout());
+    CHECK(reused.counters.queries.routeNodeVisits == 0);
+    CHECK_NOTHROW(reused.ValidateFor(tree, root, 1));
+    for (size_t row = 0; row < changed.size(); ++row)
+        CHECK(reused.owned[row].at(0).patch.values[0].represented.lower == changed[row][0].samples[0].nominal);
     if (mpi.size > 1)
         CHECK_THROWS(Field::Build(tree, root, stack, mpi.rank ? 10 : 9));
     CHECK(field.counters.localLeaves == uint64_t(tree.OwnedCount()));

@@ -104,6 +104,7 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(std::isfinite(radius) && radius >= 0, "invalid body support padding");
                 std::set<std::tuple<uint32_t, MaterialRole, index>> unique;
                 boxes.reserve(result->owned->size());
+                MaterialBounds posedBounds(result->poses);
                 result->ownedBounds.reserve(result->owned->size());
                 for (const auto &cell : *result->owned)
                 {
@@ -117,8 +118,7 @@ namespace DNDS::Geom::TreeOverset
                                 geometrySettings.maximumRelativeJacobianDeviation).Certificate().status;
                     DNDS_check_throw_info(status == ElementsGeometry::QueryStatus::Inside,
                                           "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
-                    const ElementsGeometry::PosedGeometryView posed(cell.Geometry(), result->poses[cell.body]);
-                    result->ownedBounds.push_back(posed.Bounds());
+                    result->ownedBounds.push_back(posedBounds.Bounds(cell));
                     boxes.push_back(*world.LatticeEnclosure(world.Expand(result->ownedBounds.back(), padding[cell.body]), true));
                 }
                 geometry = Runtime::BuildArrayRows<real>(result->owned->size(), [](size_t) { return size_t(41); },
@@ -154,6 +154,7 @@ namespace DNDS::Geom::TreeOverset
                                 {
                 result->counters.treeQueries = touched.counters;
                 result->ownedHits = touched.leaves;
+                headers.reserve(touched.leaves.Layout().Elements());
                 peers.resize(size_t(mpi.size));
                 const auto read = touched.leaves.Read();
                 for (size_t row = 0; row < result->owned->size(); ++row)
@@ -186,9 +187,14 @@ namespace DNDS::Geom::TreeOverset
                         const auto fields = read.View()[size_t(row)];
                         DNDS_check_throw_info(fields[0] < uint64_t(tree.OwnedCount()) && fields[1] <= uint64_t(INT64_MAX), "invalid overlay incidence row");
                         DNDS_check_throw_info(fields[2] < padding.size() && fields[3] <= 1 && fields[4] < Elem::ElemType_NUM && fields[5] <= uint64_t(INT64_MAX), "invalid overlay material header");
-                        const auto [found, inserted] = geometryRows.emplace(std::make_pair(rank,index(fields[1])), index(result->supportGeometry.size()));
-                        const index geometryRow = found->second;
-                        if (inserted)
+                        // Each source usually emits all hits of a row together.
+                        // Keep the directory fallback for interleaved headers.
+                        const auto key = std::make_pair(rank, index(fields[1]));
+                        const bool repeated = !supportMetadata.empty() && supportMetadata.back()[2] == rank &&
+                                              supportMetadata.back()[1] == key.second;
+                        const index geometryRow = repeated ? supportMetadata.back()[3] :
+                            geometryRows.try_emplace(key, index(result->supportGeometry.size())).first->second;
+                        if (geometryRow == index(result->supportGeometry.size()))
                         {
                             MaterialCell material;
                             material.body=uint32_t(fields[2]); material.role=MaterialRole(fields[3]);

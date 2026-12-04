@@ -158,6 +158,7 @@ namespace DNDS::Geom::TreeOverset
                 replyPoints=Runtime::Array<real>(Runtime::RowLayout::Dense(metadata.RowCount(),4));
                 auto ids=replyIds.Write();
                 auto locations=replyPoints.Write();
+                MaterialBounds vertices(poses);
                 std::vector<std::optional<ElementsGeometry::QueryBox>> posedBounds(overlay.SupportGeometry().size());
                 std::vector<std::optional<ElementsGeometry::PreparedSimplex>> pointGeometry(overlay.SupportGeometry().size());
                 std::vector<std::optional<ElementsGeometry::MappedP1Geometry>> mappedGeometry(overlay.SupportGeometry().size());
@@ -189,17 +190,17 @@ namespace DNDS::Geom::TreeOverset
                             const bool solid=cell.role==MaterialRole::Solid;
                             if (!solid && (uint64_t(receiver)!=bodies || !selected.View()(incidence,0))) continue;
                             auto &bounds=posedBounds[size_t(support.geometryRow)];
-                            const ElementsGeometry::PosedGeometryView geometry(cell.Geometry(),poses[cell.body]);
-                            if (!bounds) bounds=geometry.Bounds();
+                            if (!bounds) bounds=vertices.Bounds(cell);
                             if (!RootGeometry<dim>::Intersects(pointBounds,*bounds)) { ++result->counters.boxRejects; continue; }
                             ++result->counters.pointTests;
+                            const auto materialPoint = poses[cell.body].Inverse(point);
                             ElementsGeometry::PointCellResult contained;
                             if (cell.Geometry().GetCapabilities().pointCell)
                             {
                                 auto &prepared=pointGeometry[size_t(support.geometryRow)];
                                 if (!prepared)
-                                { prepared=ElementsGeometry::PreparedSimplex::Prepare(geometry);++result->counters.preparedPointGeometries; }
-                                contained=prepared->PointCell(point);
+                                { prepared=ElementsGeometry::PreparedSimplex::Prepare(cell.Geometry());++result->counters.preparedPointGeometries; }
+                                contained.status=prepared->ClassifyPoint(materialPoint);
                             }
                             else
                             {
@@ -207,7 +208,7 @@ namespace DNDS::Geom::TreeOverset
                                 const auto &settings=overlay.GeometrySettings();
                                 if (!prepared)
                                 { prepared=ElementsGeometry::MappedP1Geometry::Prepare(cell.Geometry(),settings.maximumRelativeJacobianDeviation);++result->counters.preparedPointGeometries; }
-                                contained=prepared->PointCell(poses[cell.body].Inverse(point),settings.exclusion);
+                                contained=prepared->PointCell(materialPoint,settings.exclusion);
                                 result->counters.mappedExclusionBoxes+=contained.exclusionBoxes;
                             }
                             DNDS_check_throw_info(contained.status==ElementsGeometry::QueryStatus::Inside ||
@@ -221,7 +222,7 @@ namespace DNDS::Geom::TreeOverset
                             if (!best || candidate<*best)
                             {
                                 best=candidate;
-                                approximation=poses[cell.body].Inverse(point).Approximate();
+                                approximation=materialPoint.Approximate();
                             }
                         }
                         if (!answer[1] && uint64_t(receiver)<bodies && bgActive.View()(leaf,0))
