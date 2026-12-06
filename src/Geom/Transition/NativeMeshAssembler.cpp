@@ -1,3 +1,4 @@
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
@@ -25,7 +26,7 @@ namespace DNDS::Geom
         }
         void Agree(const MPIInfo &mpi, const NativeOwnedMeshData &owned, const std::string &signature)
         {
-            int length = int(signature.size());
+            int length = mpi.rank == 0 ? IndexBounds::Cast<int>(signature.size(), "Geom MPI schedule length", mpi.rank) : 0;
             MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
             std::string expected;
             owned.LocalStage(mpi, [&]

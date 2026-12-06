@@ -1,3 +1,4 @@
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "Geom/Connectivity/NativePeriodicMatch.hpp"
@@ -943,7 +944,7 @@ namespace DNDS::Geom
             const auto descriptor = kind.Signature();
             schedule += std::to_string(descriptor.size()) + ":" + descriptor;
         }
-        int canonicalSize = _mpi.rank == 0 ? int(schedule.size()) : 0;
+        int canonicalSize = _mpi.rank == 0 ? IndexBounds::Cast<int>(schedule.size(), "Geom MPI ghost schedule length", _mpi.rank) : 0;
         MPI_Bcast(&canonicalSize, 1, MPI_INT, 0, _mpi.comm);
         std::string canonical(size_t(canonicalSize), ' ');
         if (_mpi.rank == 0)

@@ -1,3 +1,4 @@
+#include "DNDS/Core/IndexBounds.hpp"
 #include "Geom/Unstructured/NativeMeshPreparation.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
@@ -336,7 +337,7 @@ namespace DNDS::Geom
                 nParts = METIS::indexToIdx(std::min<index>(mpi.size, global));
                 offsets.push_back(0);
                 for (auto count : counts)
-                    if (count) offsets.push_back(offsets.back() + METIS::indexToIdx(count));
+                    if (count) offsets.push_back(IndexBounds::Add<idx_t>(offsets.back(), count, "Geom ParMETIS partition offsets", mpi.rank));
                 DNDS_check_throw_info(offsets.back() == global, "native partition cell ownership is inconsistent");
                 part.resize(std::max<size_t>(size_t(owned), 1)); });
             xadj = std::move(graph.offsets);

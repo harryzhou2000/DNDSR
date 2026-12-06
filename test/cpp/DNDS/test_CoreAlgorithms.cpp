@@ -3,6 +3,7 @@
 
 #include "DNDS/Core/Algorithm.hpp"
 #include "DNDS/Core/FormatSpec.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Core/Offsets.hpp"
 #include "DNDS/Core/Permutation.hpp"
@@ -12,6 +13,11 @@
 
 #include <limits>
 #include <vector>
+#if defined(__unix__)
+#    include <csignal>
+#    include <sys/wait.h>
+#    include <unistd.h>
+#endif
 
 TEST_CASE("SortUnique and SortUniqueRemove handle empty, duplicate, reverse, and sentinel rows")
 {
@@ -170,4 +176,42 @@ TEST_CASE("OMP::ExclusivePrefixRowsWithThreads handles requested threads exceedi
         expected += counts[size_t(i)];
     }
     CHECK(total == expected);
+}
+
+TEST_CASE("Index storage validates narrowing, prefix totals and byte displacements at their limits")
+{
+    namespace B = DNDS::IndexBounds;
+    constexpr auto max32 = std::numeric_limits<std::int32_t>::max();
+    constexpr auto max64 = std::numeric_limits<std::int64_t>::max();
+    static_assert(B::Cast<std::int64_t>(std::int32_t(-1), "wide") == -1);
+    static_assert(B::Cast<std::int32_t>(std::int64_t(-7), "signed") == -7);
+    static_assert(B::Multiply<std::int64_t>(std::uint32_t(0), std::uint64_t(-1), "empty") == 0);
+    CHECK(B::Add<std::int32_t>(max32 - 7, 7u, "offsets") == max32);
+    CHECK(B::Multiply<std::int64_t>(max64 / 8, 8, "MPI byte displacement") == max64 - 7);
+#if defined(__unix__)
+    const auto aborts = [](auto operation)
+    {
+        const auto pid = fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0)
+        {
+            std::signal(SIGABRT, SIG_DFL);
+            operation();
+            _exit(0);
+        }
+        int status = 0;
+        REQUIRE(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFSIGNALED(status));
+        if (WIFSIGNALED(status))
+            CHECK(WTERMSIG(status) == SIGABRT);
+    };
+    aborts([&]
+           { B::Cast<std::int32_t>(std::uint64_t(max32) + 1, "test column", 3); });
+    aborts([&]
+           { B::Cast<std::uint32_t>(-1, "test unsigned extent"); });
+    aborts([&]
+           { B::Add<std::int32_t>(max32 - 1, 2, "test CSR terminal offset"); });
+    aborts([&]
+           { B::Multiply<std::int64_t>(max64 / 8 + 1, 8, "test MPI byte displacement"); });
+#endif
 }
