@@ -33,7 +33,7 @@ namespace
                 compact(face, j) = 0;
             status(face, 0) = {};
             fallback(face, 0) = 0;
-            if (stencil.routing(face, 0).auxiliaryFace == DNDS::UnInitIndex)
+            if (stencil.routing(face, 0).auxiliaryFace == C::FaceRouting::Absent)
                 continue;
             const auto result = C::PrepareCompactGradientFace(stencil, means, 0, face, gas, checkInverse);
             status(face, 0) = result.status.At(-1, face);
@@ -77,7 +77,8 @@ TEST_CASE("CUDA analytic mean characteristics match CPU inverse and canonical pe
     auto routing = Table<C::FaceRouting>(5, 1, [](I iFace, I)
                                          {
         C::FaceRouting result;
-        result.auxiliaryFace = iFace == 4 ? DNDS::UnInitIndex : iFace;
+        if (iFace < 4)
+            result.auxiliaryFace = static_cast<C::LocalIndex>(iFace);
         return result; });
     auto codes = Table<uint8_t>(5, 1, [](I iFace, I)
                                 { return uint8_t(iFace == 1 ? 1 : 0); });
