@@ -167,7 +167,7 @@ namespace DNDS::Cauchy
                     if (retainFirstLayer)
                     {
                         DNDS_check_throw_info(firstDistance > 0, "resolved cell omega requires positive first-layer wall distance");
-                        marked.push_back({IndexBounds::Cast<LocalIndex>(iCell, "Cauchy first wall-layer cell", mesh->mpi.rank), firstDistance});
+                        marked.push_back({IndexBounds::Cast<LocalIndex>(iCell, "Cauchy first wall-layer cell", data->mesh->mpi.rank), firstDistance});
                     }
                 }
             }
