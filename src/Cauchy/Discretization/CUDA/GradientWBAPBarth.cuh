@@ -61,8 +61,12 @@ __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimite
             data.face = faces[s];
             data.neighbor = stencil.topology.CellFaceOther(cell, data.face, s);
             data.side = stencil.topology.CellIsFaceBack(cell, data.face, s) ? 0 : 1;
-            data.rotates = stencil.metric.periodic.Rotates(data.face);
-            const auto rotation = data.rotates ? stencil.metric.periodic.OtherRotation(data.face, data.side) : Eigen::Matrix3d::Identity().eval();
+            const bool mirror = data.neighbor == UnInitIndex && stencil.MirrorsBoundary(data.face);
+            if (mirror)
+                data.neighbor = cell;
+            data.rotates = mirror || stencil.metric.periodic.Rotates(data.face);
+            const auto rotation = mirror ? stencil.metric.boundaryFlags.Reflection(data.face) : data.rotates ? stencil.metric.periodic.OtherRotation(data.face, data.side)
+                                                                                                             : Eigen::Matrix3d::Identity().eval();
             for (int d = 0; d < 3; ++d)
                 for (int k = 0; k < 3; ++k)
                     data.rotation[d * 3 + k] = rotation(d, k);
