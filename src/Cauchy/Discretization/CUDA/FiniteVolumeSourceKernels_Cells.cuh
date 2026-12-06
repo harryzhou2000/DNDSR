@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeSourceKernels_Launch.hpp"
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
 
@@ -13,7 +14,7 @@ namespace DNDS::Cauchy::CUDA::Detail
     /// Each cell thread integrates its own volume quadrature in stored order.
     /// TODO: compare CTA quadrature-point lanes and shared-memory reduction.
     template <VolumeSourceModel Model, int Components, int D, int Modes>
-    __global__ void EvaluateVolumeSourceCells(SourceRequest request, Runtime::RowSelection selected)
+    __global__ void EvaluateVolumeSourceCells(SourceRequest request, LocalRowSelection selected)
     {
         constexpr bool Mechanical = Model == VolumeSourceModel::ACM;
         constexpr int flow = Mechanical ? 4 : 5;
@@ -141,7 +142,7 @@ namespace DNDS::Cauchy::CUDA::Detail
     }
 
     template <VolumeSourceModel Model, int C, int D, int M>
-    void LaunchVolumeSourceCells(cudaStream_t stream, SourceRequest request, Runtime::RowSelection rows, unsigned blocks)
+    void LaunchVolumeSourceCells(cudaStream_t stream, SourceRequest request, LocalRowSelection rows, unsigned blocks)
     {
         EvaluateVolumeSourceCells<Model, C, D, M><<<blocks, 128, 0, stream>>>(request, rows);
     }

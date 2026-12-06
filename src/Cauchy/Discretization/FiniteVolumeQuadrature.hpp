@@ -12,7 +12,7 @@ namespace DNDS::Cauchy::Detail
      */
     struct ModalPositivityQuadrature
     {
-        Runtime::Array<index> volumeOffsets{Runtime::RowLayout::Dense(0, 1)};
+        Runtime::Array<LocalIndex> volumeOffsets{Runtime::RowLayout::Dense(0, 1)};
         Runtime::Array<real> volumePoints{Runtime::RowLayout::Dense(0, 3)},
             volumeBasis{Runtime::RowLayout::Dense(0, 0)};
         int cachedDerivatives = 0;
@@ -32,7 +32,7 @@ namespace DNDS::Cauchy::Detail
     /// PP has no independent rule. Center Jacobian queries remain distinct.
     struct SourceQuadrature
     {
-        Runtime::Array<index> offsets{Runtime::RowLayout::Dense(0, 1)};
+        Runtime::Array<LocalIndex> offsets{Runtime::RowLayout::Dense(0, 1)};
         Runtime::Array<real> weights{Runtime::RowLayout::Dense(0, 1)};
         std::optional<CFV::PolynomialSamplingPlan> sampling;
     };

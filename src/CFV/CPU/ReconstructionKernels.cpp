@@ -30,7 +30,9 @@ namespace DNDS::CFV::CPU
         const auto current = view.current, ghost = view.ghost, targetValues = view.target, penalty = view.penalty;
         const auto u = view.means;
         const auto bValues = view.boundary;
-        const auto offsets = view.offsets, neighbors = view.neighbors, bOffsets = view.boundaryOffsets;
+        const auto offsets = view.offsets;
+        const auto neighbors = view.neighbors;
+        const auto bOffsets = view.boundaryOffsets;
         const auto matrixRows = Algebra::MakeEigenRowMatrices(matrices, n, n);
         const auto vectorRows = Algebra::MakeEigenRowMatrices(vectors, n, 1);
         const auto injectionRows = Algebra::MakeEigenRowMatrices(injection, n, 1);
@@ -225,7 +227,9 @@ namespace DNDS::CFV::CPU
         const auto scratch = view.scratch;
         const auto output = view.output;
         const auto rec = view.coefficients;
-        const auto offsets = view.offsets, neighbors = view.neighbors, faces = view.faces;
+        const auto offsets = view.offsets;
+        const auto neighbors = view.neighbors;
+        const auto faces = view.faces;
         const auto secondary = view.secondary, forwardView = view.forward, inverseView = view.inverse;
         const auto rotations = view.rotations;
         const auto rotationActive = view.rotationActive;
@@ -243,20 +247,23 @@ namespace DNDS::CFV::CPU
             if (view.hasIndicator && activation(iCell, 0) < threshold)
                 return;
             up.setConstant(view.centralWeight), down.setConstant(view.centralWeight), valid.setOnes();
+            index boundaryOrdinal = 0;
             for (index iEntry = offsets(iCell, 0); iEntry < offsets(iCell + 1, 0); ++iEntry)
             {
-                const index neighbor = neighbors(iEntry, 0);
-                if (neighbor == UnInitIndex)
+                const index opposite = neighbors(iEntry, 0);
+                const bool mirror = opposite == UnInitIndex;
+                if (mirror && !view.boundaryFlags.MirrorsNext(iCell, boundaryOrdinal))
                     continue;
+                const index neighbor = mirror ? iCell : opposite;
                 center = out.middleRows(begin, modes);
                 other.noalias() = ConstMap(secondary[iEntry].data(), n, n).middleRows(begin, modes) * recMatrices[neighbor];
                 const auto iFace = faces(iEntry, 0);
-                if (view.rotated && rotationActive(iEntry, 0))
+                if (mirror || (view.rotated && rotationActive(iEntry, 0)))
+                {
+                    const Geom::tGPoint rotation = mirror ? view.boundaryFlags.Reflection(iFace) : Geom::tGPoint(Eigen::Map<const Geom::tGPoint>(rotations[iEntry].data()));
                     for (auto first : work.vectorStarts)
-                    {
-                        const Eigen::Map<const Geom::tGPoint> rotation(rotations[iEntry].data());
                         other.middleCols(first, 3) = (other.middleCols(first, 3) * rotation.transpose()).eval();
-                    }
+                }
                 if (view.characteristicCount)
                 {
                     const index start = view.characteristicFirst, count = view.characteristicCount;

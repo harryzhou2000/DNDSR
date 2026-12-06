@@ -339,12 +339,12 @@ namespace DNDS::Cauchy
                     const auto points = pointRead.View<R::FixedRows<1>>();
                     for (index iPoint = 0; iPoint < points.RowCount(); ++iPoint)
                         if (points(iPoint, 0).interface && points(iPoint, 0).zone == settings.receiverZone)
-                            selectedRows.push_back({iPoint, false});
+                            selectedRows.push_back({static_cast<LocalIndex>(iPoint), false});
                     const auto faceRead = fv->ReadBoundaryFaces();
                     const auto faces = faceRead.View<R::FixedRows<1>>();
                     for (index iFace = 0; iFace < faces.RowCount(); ++iFace)
                         if (faces(iFace, 0).interface && faces(iFace, 0).zone == settings.receiverZone)
-                            selectedRows.push_back({iFace, true});
+                            selectedRows.push_back({static_cast<LocalIndex>(iFace), true});
                     connection.receiverRows = R::Array<InterfacePacketRow>(
                         R::RowLayout::Dense(selectedRows.size(), 1));
                     connection.receiverReferencePoints = R::Array<real>(

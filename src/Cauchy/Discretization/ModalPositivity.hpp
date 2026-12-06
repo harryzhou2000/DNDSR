@@ -15,7 +15,7 @@ namespace DNDS::Cauchy
     struct ModalPositivityGeometry
     {
         Runtime::ArrayView<const FiniteVolumeStencilView, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> volumeOffsets;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> volumeOffsets;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> volumePoints;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows> volumeBasis;
         CFV::ReconstructionPointBasisView basis;

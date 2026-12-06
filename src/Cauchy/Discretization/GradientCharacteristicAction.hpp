@@ -74,9 +74,10 @@ namespace DNDS::Cauchy
             left[j] = means(parents[0], first + j);
             right[j] = parents[1] == UnInitIndex ? left[j] : means(parents[1], first + j);
         }
-        if (parents[1] != UnInitIndex && stencil.metric.periodic.Rotates(face))
+        const bool mirror = parents[1] == UnInitIndex && stencil.MirrorsBoundary(face);
+        if (mirror || (parents[1] != UnInitIndex && stencil.metric.periodic.Rotates(face)))
         {
-            const auto rotation = stencil.metric.periodic.OtherRotation(face, 0);
+            const auto rotation = mirror ? stencil.metric.boundaryFlags.Reflection(face) : stencil.metric.periodic.OtherRotation(face, 0);
             const auto original = right;
             for (int i = 0; i < 3; ++i)
             {

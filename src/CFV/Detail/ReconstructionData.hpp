@@ -50,9 +50,33 @@ namespace DNDS::CFV::Detail
         Runtime::Array<real> faceCent;
         Runtime::Array<real> faceMeanNorm;
         Runtime::Array<real> faceArea;
-        Runtime::Array<index> faceOffsets;
+        Runtime::Array<LocalIndex> faceOffsets;
         Runtime::Array<uint8_t> facePeriodicCodes;
         Runtime::Array<FacePeriodicParameters> periodicParameters;
+        struct BoundaryFlags
+        {
+            std::vector<int> zones;
+            Runtime::Array<std::uint8_t> flags;
+            Runtime::Array<LocalIndex> cellStarts;
+            Runtime::Array<std::uint8_t>::ReadLease flagsRead;
+            Runtime::Array<LocalIndex>::ReadLease startsRead;
+            Runtime::Array<real>::ReadLease normalsRead;
+
+            BoundaryFlags(std::vector<int> selectedZones, Runtime::Array<std::uint8_t> values, Runtime::Array<LocalIndex> starts,
+                          const Runtime::Array<real> &normals, Runtime::ExecutionContext context)
+                : zones(std::move(selectedZones)), flags(std::move(values)), cellStarts(std::move(starts)), flagsRead(flags.Read(context)),
+                  startsRead(cellStarts.Read(context)), normalsRead(normals.Read(context))
+            {
+                flags.SetName("CFV/boundary/flags", DNDS_ALLOCATION_SITE());
+                cellStarts.SetName("CFV/boundary/cellStarts", DNDS_ALLOCATION_SITE());
+            }
+            BoundaryFaceFlagsView View() const
+            {
+                return {flagsRead.View<Runtime::FixedRows<1>>().data, startsRead.View<Runtime::FixedRows<1>>().data,
+                        normalsRead.View<Runtime::FixedRows<3>>().data};
+            }
+        };
+        std::shared_ptr<const BoundaryFlags> boundaryFlags;
         /// Canonical incidence-only placement. It shares host native arrays
         /// and copies only the requested topology when placed on a device.
         /// Operator read scopes pin the source generation through queued use.
@@ -86,6 +110,9 @@ namespace DNDS::CFV::Detail
               periodicParameters(source.periodicParameters.To(device, context)),
               topology(source.topology->Placed(device, context))
         {
+            if (source.boundaryFlags)
+                boundaryFlags = std::make_shared<BoundaryFlags>(source.boundaryFlags->zones, source.boundaryFlags->flags.To(device, context),
+                                                                source.boundaryFlags->cellStarts.To(device, context), faceMeanNorm, context);
             cellVolume.SetName("CFV/metrics/cellVolume", DNDS_ALLOCATION_SITE());
             cellCent.SetName("CFV/metrics/cellCent", DNDS_ALLOCATION_SITE());
             cellBary.SetName("CFV/metrics/cellBary", DNDS_ALLOCATION_SITE());
@@ -114,7 +141,7 @@ namespace DNDS::CFV::Detail
         std::optional<Geom::EntityWorkPartition> workPartition;
         Runtime::RowSelectionShape coreRows, dependentRows;
         // Inverse logical order for split SOR. Independent of physical row order.
-        std::vector<index> coreFirstPosition;
+        std::vector<LocalIndex> coreFirstPosition;
         /// Immutable host subpartition ranges copied from the prepared mesh.
         /// Block SOR reads changing output only within its own range; neighbors
         /// in other ranges always use the frozen input, independent of timing.
@@ -124,7 +151,8 @@ namespace DNDS::CFV::Detail
         Runtime::Array<real> moments;
         Runtime::Array<real> faceBasis;
         // One row per owned cell-face incidence, preallocated from cell2face.
-        Runtime::Array<index> offsets, neighbors, faces, boundaryOffsets;
+        Runtime::Array<LocalIndex> offsets, faces, boundaryOffsets;
+        Runtime::Array<index> neighbors; // Uses the mesh incidence index representation.
         std::optional<Runtime::Array<real>> matrixAInvB, vectorAInvB, secondary;
         std::optional<Runtime::Array<real>> localMatrix, localInverse;
         // Unscaled blocks retain the original assembled operator even when
@@ -145,7 +173,7 @@ namespace DNDS::CFV::Detail
         bool hasRotatedPeriodicity = false;
         // Dirichlet injection already multiplied by A^{-1} and quadrature weight.
         std::optional<Runtime::Array<real>> boundaryInjection;
-        Runtime::Array<index> boundaryPoints;
+        Runtime::Array<LocalIndex> boundaryPoints;
         ReconstructionData(FiniteVolumePlan m, ReconstructionSettings s, ReconstructionCapabilities c)
             : identity(std::make_shared<const ReconstructionIdentity>()), metrics(std::move(m)), settings(s), capabilities(c), n(Math::PolynomialSize(metrics.Dimension(), s.maxOrder) - 1),
               cachedDerivatives(s.cacheDiffBase ? Math::TaylorBasis(metrics.Dimension(), s.maxOrder).DerivativeNumber(s.cacheDiffBaseOrder) : 0)

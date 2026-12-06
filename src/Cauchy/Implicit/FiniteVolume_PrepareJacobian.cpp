@@ -77,10 +77,10 @@ namespace DNDS::Cauchy
         std::vector<std::vector<index>> Columns() const override { return geometryOwner->storage->CopyColumns(); }
         index RowNumber() const override { return geometry.columns.RowCount(); }
         index BlockNumber(index iRow) const override { return geometry.columns.RowSize(iRow); }
-        SpanView<const index> ColumnRow(index iRow) const override
+        LinearColumnsView::Row ColumnRow(index iRow) const override
         {
             const auto row = geometry.columns[iRow];
-            return {row.data(), row.size()};
+            return LinearColumnsView::Row::Borrow(row.data(), row.size());
         }
         void EvaluateBlock(index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output) const override
         {

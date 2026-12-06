@@ -359,7 +359,7 @@ namespace DNDS::Geom
                 active[relationSlot] = requested[relationSlot].empty() ? 0 : 1;
             }
             if (!active.empty())
-                MPI_Allreduce(MPI_IN_PLACE, active.data(), int(active.size()), MPI_INT, MPI_MAX, _mpi.comm);
+                MPI_Allreduce(MPI_IN_PLACE, active.data(), IndexBounds::Cast<int>(active.size(), "Geom MPI relation activity count", _mpi.rank), MPI_INT, MPI_MAX, _mpi.comm);
             std::vector<std::vector<size_t>> parentIds(relations.size());
             for (const auto &hop : pending)
                 parentIds[hop.relation].push_back(hops[hop.entry].parentId);

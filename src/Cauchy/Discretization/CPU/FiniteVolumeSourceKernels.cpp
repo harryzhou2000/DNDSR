@@ -404,7 +404,7 @@ namespace DNDS::Cauchy::CPU
     }
     void AddEquationRotationSource(CFV::FiniteVolumeHostView metric, const RigidFrame &frame,
                                    EquationBlockReadView flow, EquationBlockArrayView<real> output,
-                                   std::optional<EquationBlockArrayView<real>> lowOutput, int firstMomentum, Runtime::RowSelection rows)
+                                   std::optional<EquationBlockArrayView<real>> lowOutput, int firstMomentum, LocalRowSelection rows)
     {
         const auto motion = frame.KernelParameters();
         OMP::ForRows(0, rows.RowCount(), [&](index row)

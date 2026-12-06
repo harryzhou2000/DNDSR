@@ -235,7 +235,7 @@ namespace DNDS::Cauchy
                                   (linear.matrixStorage.amgxStorage != "native" || (usesAMG &&
                                                                                     linear.matrixStorage.diagonal.rowStridePaddingMultiple == 1 && linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 1)),
                               "native AmgX storage requires the AmgX backend with compact block rows");
-        DNDS_check_throw_info(!usesAMG || (linear.matrixStorage.indices != "int64" && linear.matrixStorage.diagonal.layout == "aos" &&
+        DNDS_check_throw_info(!usesAMG || (ResolveLinearIndices(linear.matrixStorage.indices) == LinearIndexStorage::Int32 && linear.matrixStorage.diagonal.layout == "aos" &&
                                            linear.matrixStorage.offDiagonal.layout == "aos" &&
                                            (!components || ((width * width) % linear.matrixStorage.diagonal.rowStridePaddingMultiple == 0 &&
                                                             (width * width) % linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 0))),
@@ -636,8 +636,19 @@ namespace DNDS::Cauchy
         require(coarseLimiter.empty() || NumericsSettings::IsP1Limiter(coarseLimiter), "coarse P1 limiter");
         require(!acm || coarseLimiter.empty() || coarseLimiter == "none" || coarseLimiter == "Barth",
                 "ACM coarse P1 limiter supports Barth or none");
+        const auto &mirror = s.numerics.wbapMirrorBoundaries;
+        for (const auto &kind : mirror.kinds)
+            require(kind == "slipWall", "WBAP mirror kind must be slipWall");
+        for (const auto &[zone, selected] : mirror.zones)
+            require(s.boundaries.count(zone) != 0, "WBAP mirror selector references unknown boundary zone " + zone);
         for (const auto &[zone, condition] : s.boundaries)
         {
+            if (mirror.Selected(zone, condition.kind))
+            {
+                require(condition.kind == "slipWall", "WBAP mirror requires a uniform slip wall in zone " + zone);
+                require(condition.velocity == Vector3{} && s.motion.translationVelocity == Vector3{} && s.motion.angularVelocity == Vector3{},
+                        "WBAP mirror supports stationary walls in a stationary frame in zone " + zone);
+            }
             const bool common = condition.kind == "extrapolate" || condition.kind == "farfield" ||
                                 condition.kind == "slipWall" || condition.kind == "noSlipWall" || condition.kind == "interface";
             const bool familyBC = acm ? condition.kind == "velocityInlet" || condition.kind == "pressureOutlet" : condition.kind == "totalConditionInlet" || condition.kind == "analytic" || condition.kind == "doubleMachBottom";

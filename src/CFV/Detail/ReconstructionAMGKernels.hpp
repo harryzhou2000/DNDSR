@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Config/IndexWidths.hpp"
 
 #include "DNDS/Runtime/Array/ArrayView.hpp"
 #include "DNDS/Runtime/Storage/Buffer.hpp"
@@ -8,7 +9,9 @@ namespace DNDS::CFV::Detail
     namespace R = Runtime;
     struct ReconstructionAMGGeometry
     {
-        R::ArrayView<const index> offsets, neighbors, boundaryOffsets;
+        R::ArrayView<const LocalIndex> offsets;
+        R::ArrayView<const index> neighbors;
+        R::ArrayView<const LocalIndex> boundaryOffsets;
         R::ArrayView<const real> vectors, injection;
         R::ArrayView<const int> matrixOffsets, matrixColumns;
         R::ArrayView<const real> matrixValues;

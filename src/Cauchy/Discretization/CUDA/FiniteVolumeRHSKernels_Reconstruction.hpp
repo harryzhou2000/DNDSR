@@ -229,7 +229,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                                         const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                                         const FlowState &inside, bool exterior) noexcept
     {
-        const auto &condition = geometry.conditions(sample.condition, 0);
+        const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         if (condition.kind == BoundaryKind::Interface)
         {
             if (!fields.hasIncoming || sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())
@@ -248,7 +248,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                              const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                              std::array<real, Components> &values, bool exterior) noexcept
     {
-        const auto &condition = geometry.conditions(sample.condition, 0);
+        const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         if (condition.kind == BoundaryKind::Interface)
         {
             if (!fields.hasIncoming || sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())

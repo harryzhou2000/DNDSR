@@ -89,15 +89,22 @@ namespace DNDS::CFV::Math
         }
         const real epsilon = std::pow(verySmallReal, .25);
         const auto faces = plan.topology.CellFaces(iCell);
+        index boundaryOrdinal = 0;
         for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
         {
             const index iFace = faces[slot];
-            const index neighbor = plan.topology.CellFaceOther(iCell, iFace, slot);
-            if (neighbor == UnInitIndex)
-                continue;
-            const bool rotated = plan.periodic.Rotates(iFace);
+            index neighbor = plan.topology.CellFaceOther(iCell, iFace, slot);
+            const bool mirror = neighbor == UnInitIndex;
+            if (mirror)
+            {
+                if (!plan.boundaryFlags.MirrorsNext(iCell, boundaryOrdinal))
+                    continue;
+                neighbor = iCell;
+            }
+            const bool rotated = mirror || plan.periodic.Rotates(iFace);
             const int side = rotated && !plan.topology.CellIsFaceBack(iCell, iFace, slot) ? 1 : 0;
-            const auto rotation = rotated ? plan.periodic.OtherRotation(iFace, side) : Geom::tGPoint::Identity().eval();
+            const auto rotation = mirror ? plan.boundaryFlags.Reflection(iFace) : rotated ? plan.periodic.OtherRotation(iFace, side)
+                                                                                          : Geom::tGPoint::Identity().eval();
             if (!rotated)
                 for (index j = 0; j < width; ++j)
                     other[j] = values.input(neighbor, j);

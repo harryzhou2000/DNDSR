@@ -163,7 +163,7 @@ namespace DNDS::Cauchy
                 inputs.emplace_back(ghost ? gradients->fields.front().Ghost() : gradients->fields.front().Owned());
         }
         void Submit(R::EagerEngine &engine, const R::ExecutionStream &stream,
-                    bool ghost, bool means, AuxiliaryRegion region, const R::Array<index> &faces, const R::Array<index> &cells)
+                    bool ghost, bool means, AuxiliaryRegion region, const R::Array<LocalIndex> &faces, const R::Array<LocalIndex> &cells)
         {
             DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == owner.Device(), "auxiliary stream belongs to another backend/runtime");
             const auto &field = source.CoupledField();

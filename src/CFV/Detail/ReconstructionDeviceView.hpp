@@ -1,6 +1,7 @@
 #pragma once
 
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "CFV/Detail/LocalRows.hpp"
+#include "CFV/Math/BoundaryFaceFlags.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 
 namespace DNDS::CFV::Detail
@@ -9,7 +10,10 @@ namespace DNDS::CFV::Detail
     /// resident plan. No host owner, Eigen object, map or functor reaches kernels.
     struct ReconstructionDeviceView
     {
-        Runtime::ArrayView<const index> offsets, neighbors, faces, boundaryOffsets;
+        BoundaryFaceFlagsView boundaryFlags;
+        Runtime::ArrayView<const LocalIndex> offsets;
+        Runtime::ArrayView<const index> neighbors;
+        Runtime::ArrayView<const LocalIndex> faces, boundaryOffsets;
         Runtime::ArrayView<const uint8_t> rotationActive, faceSide;
         Runtime::ArrayView<const real> matrixAInvB, vectorAInvB, secondary, boundaryInjection, rotation, localInverse;
         Runtime::ArrayView<const float> matrixAInvB32, vectorAInvB32, boundaryInjection32, rawMatrixB32, localInverse32;
@@ -42,7 +46,9 @@ namespace DNDS::CFV::Detail
     /// Sweep-only projection, excluding WBAP/sampling data from kernel arguments.
     struct RawReconstructionSweepView
     {
-        Runtime::ArrayView<const index> offsets, neighbors, faces, boundaryOffsets;
+        Runtime::ArrayView<const LocalIndex> offsets;
+        Runtime::ArrayView<const index> neighbors;
+        Runtime::ArrayView<const LocalIndex> faces, boundaryOffsets;
         Runtime::ArrayView<const uint8_t> rotationActive, faceSide;
         ReconstructionMatrixRows matrices, inverse;
         Runtime::ArrayView<const real> vectors, injection, rotation;

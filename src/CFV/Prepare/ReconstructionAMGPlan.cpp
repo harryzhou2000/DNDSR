@@ -19,10 +19,12 @@ namespace DNDS::CFV
         index rows = 0, entries = 0, boundaryPoints = 0;
         int modes = 0;
         R::Array<int> offsets, columns, deviceOffsets, deviceColumns;
-        R::Array<index> incidenceOffsets, neighbors, boundaryOffsets;
+        R::Array<LocalIndex> incidenceOffsets, boundaryOffsets;
+        R::Array<index> neighbors;
         R::Array<real> values, vectors, injection;
         std::vector<R::Array<int>::ReadLease> intReads;
-        std::vector<R::Array<index>::ReadLease> indexReads;
+        std::vector<R::Array<LocalIndex>::ReadLease> indexReads;
+        std::optional<R::Array<index>::ReadLease> neighborRead;
         std::vector<R::Array<real>::ReadLease> realReads;
         Detail::ReconstructionAMGGeometry geometry;
         // Destroy the provider before any borrowed fine storage/read scope.
@@ -49,9 +51,11 @@ namespace DNDS::CFV
                               "VR AMG currently supports one rank/device; no hidden principal extraction");
         const index rows = host.metrics.NumCell(), n = host.n;
         DNDS_check_throw_info(rows > 0 && n > 0 && n <= 19 && rows <= INT_MAX / n, "VR AMG rows/modes exceed provider extent");
-        const auto offsetRead = host.offsets.Read(), neighborRead = host.neighbors.Read(), faceRead = host.faces.Read();
+        const auto offsetRead = host.offsets.Read(), faceRead = host.faces.Read();
+        const auto neighborRead = host.neighbors.Read();
         const auto boundaryRead = host.boundaryOffsets.Read();
-        const auto offsets = offsetRead.View(), neighbors = neighborRead.View(), faces = faceRead.View(), boundary = boundaryRead.View();
+        const auto offsets = offsetRead.View(), faces = faceRead.View(), boundary = boundaryRead.View();
+        const auto neighbors = neighborRead.View();
         const auto matrixRead = host.SweepMatrices().Read(), vectorRead = host.SweepVectors().Read(), injectionRead = host.SweepInjection().Read();
         const auto matrices = matrixRead.View(), vector = vectorRead.View(), injection = injectionRead.View();
         std::optional<R::Array<real>::ReadLease> inverseRead;
@@ -67,7 +71,7 @@ namespace DNDS::CFV
         for (index iCell = 0; iCell < rows; ++iCell)
         {
             auto &row = columns[size_t(iCell)];
-            row.reserve(size_t(offsets(iCell + 1, 0) - offsets(iCell, 0) + 1));
+            row.reserve(size_t(offsets(iCell + 1, 0) - offsets(iCell, 0)) + 1);
             row.push_back(int(iCell));
             for (index entry = offsets(iCell, 0); entry < offsets(iCell + 1, 0); ++entry)
                 if (const index other = neighbors(entry, 0); other != UnInitIndex)
@@ -147,11 +151,12 @@ namespace DNDS::CFV
         const R::ExecutionContext retainedContext{context.device, nullptr};
         for (const auto *array : {&data.deviceOffsets, &data.deviceColumns})
             data.intReads.push_back(array->Read(retainedContext));
-        for (const auto *array : {&data.incidenceOffsets, &data.neighbors, &data.boundaryOffsets})
+        data.neighborRead.emplace(data.neighbors.Read(retainedContext));
+        for (const auto *array : {&data.incidenceOffsets, &data.boundaryOffsets})
             data.indexReads.push_back(array->Read(retainedContext));
         for (const auto *array : {&data.values, &data.vectors, &data.injection})
             data.realReads.push_back(array->Read(retainedContext));
-        data.geometry = {data.indexReads[0].View(), data.indexReads[1].View(), data.indexReads[2].View(),
+        data.geometry = {data.indexReads[0].View(), data.neighborRead->View(), data.indexReads[1].View(),
                          data.realReads[1].View(), data.realReads[2].View(), data.intReads[0].View(), data.intReads[1].View(), data.realReads[0].View(), int(n)};
         return result;
     }

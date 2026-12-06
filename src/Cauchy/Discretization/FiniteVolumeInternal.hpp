@@ -122,8 +122,8 @@ namespace DNDS::Cauchy
         mutable std::shared_ptr<const BoundaryOutputGeometry> boundaryOutputGeometry;
         std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryOutput() const;
         bool hasPressureBoundary = false;
-        std::vector<int> forceZones;
-        std::map<int, index> forceSlots;
+        std::vector<int> zoneIds;
+        std::map<int, std::int32_t> zoneSlots;
         std::shared_ptr<Detail::BoundaryPointLayout> boundaryLayout;
         /// Mesh-sized inputs declared by the boundary operator; independent of
         /// the host setup vectors used by the still-pending RHS extraction.
@@ -205,6 +205,9 @@ namespace DNDS::Cauchy
             options.geometryOrder = settings.numerics.metricOrder;
             options.collectivePreflight = settings.implicit.collectiveChecks;
             options.nIterCellSmoothScale = settings.implicit.nIterCellSmoothScale;
+            for (const auto &[zone, condition] : settings.boundaries)
+                if (settings.numerics.wbapMirrorBoundaries.Selected(zone, condition.kind))
+                    options.wbapMirrorZones.push_back(std::stoi(zone));
             options.progress = std::move(progress);
             return options;
         }

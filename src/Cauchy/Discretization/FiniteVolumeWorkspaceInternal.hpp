@@ -287,7 +287,7 @@ namespace DNDS::Cauchy
         R::MetadataBuffer<index> logicalFirst, vectorStarts;
         R::MetadataBuffer<index> logicalField, logicalComponent;
         index flowFirst = -1, speciesFirst = -1, ransFirst = -1;
-        R::Array<index> sourceOffsets{R::RowLayout::Dense(0, 1)};
+        R::Array<LocalIndex> sourceOffsets{R::RowLayout::Dense(0, 1)};
         R::Array<real> sourceWeights;
         std::optional<CFV::PolynomialSamplingPlan> sourceSampling;
         /// Per-area viscous traction on a no-slip wall from the last full RHS.

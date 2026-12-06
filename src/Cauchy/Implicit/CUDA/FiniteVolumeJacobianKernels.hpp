@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Implicit/CUDA/LinearBlockKernels.hpp"
 #include "Cauchy/Motion/RigidFrameParameters.hpp"
@@ -41,7 +42,7 @@ namespace DNDS::Cauchy::CUDA
      */
     void InitializePerfectGasFluxJacobianDiagonal(Runtime::ExecutionContext context, JacobianCellMetrics cells,
                                                   LinearReadRows inverseTau, MatrixWriteRows diagonal, JacobianStatus status,
-                                                  Runtime::RowSelection selected, const RigidFrameParameters &frame,
+                                                  LocalRowSelection selected, const RigidFrameParameters &frame,
                                                   real physicalMass, real scale, int components, bool fullBlock, bool rowMajorBlocks = false);
 
     /** @brief Frozen centered face inputs of the approximate diagonal.
@@ -77,6 +78,6 @@ namespace DNDS::Cauchy::CUDA
      * Final component projection acts on the complete accumulated diagonal.
      */
     void AssemblePerfectGasFluxJacobian(Runtime::ExecutionContext context, const JacobianFaceInput &input,
-                                        Runtime::RowSelection selected, MatrixWriteRows diagonal, bool fullBlock,
+                                        LocalRowSelection selected, MatrixWriteRows diagonal, bool fullBlock,
                                         LinearWriteRows magnitudes, JacobianStatus status);
 }

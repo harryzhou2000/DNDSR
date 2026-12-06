@@ -1,4 +1,5 @@
 #pragma once
+#include "CFV/Detail/LocalRows.hpp"
 #include "CFV/Detail/ReconstructionSweepArguments.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Runtime/Execution/KernelViews.hpp"
@@ -30,7 +31,7 @@ namespace DNDS::CFV::Detail::V2
         Rows<const real, C * M> target;
         Rows<const real, 1> alpha;
         Rows<const int, 1> status;
-        R::RowSelection selection;
+        LocalRowSelection selection;
         real relax;
         bool rotated, faceCoupling;
 

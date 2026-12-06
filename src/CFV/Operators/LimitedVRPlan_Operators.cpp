@@ -39,13 +39,17 @@ namespace DNDS::CFV
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> scalar{scalarRead.View<R::UniformTableRows>(), scalarGhost ? scalarGhost->View<R::UniformTableRows>() : R::ArrayView<const real, R::AccessBoundsChecks, R::UniformTableRows>{}};
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> gate{gateRead.View<R::UniformTableRows>(), gateGhost ? gateGhost->View<R::UniformTableRows>() : R::ArrayView<const real, R::AccessBoundsChecks, R::UniformTableRows>{}};
         const auto prior = history.View<R::UniformTableRows>();
-        auto offsets = _offsets.Read(), neighbors = _neighbors.Read(), boundary = _boundary.Read();
-        const auto o = offsets.View<R::FixedRows<1>>(), n = neighbors.View<R::FixedRows<1>>(), b = boundary.View<R::FixedRows<1>>();
+        auto offsets = _offsets.Read();
+        auto neighbors = _neighbors.Read();
+        auto boundary = _boundary.Read();
+        const auto o = offsets.View<R::FixedRows<1>>();
+        const auto n = neighbors.View<R::FixedRows<1>>();
+        const auto b = boundary.View<R::FixedRows<1>>();
         auto write = output.Owned().Write();
         const auto result = write.View<R::UniformTableRows>();
         const auto &selected = _regionRows.Get(region);
         const auto rows = selected.indices.Read();
-        const Runtime::RowSelection selection{selected.shape, rows.View<Runtime::FixedRows<1>>()};
+        const LocalRowSelection selection{selected.shape, rows.View<Runtime::FixedRows<1>>()};
         Detail::BuildLimitedVRSeeds({o, n, b}, selection, scalar, gate, prior, result, parameters);
     }
     void LimitedVRPlan::ValidateMaximumInput(const FVField &input, std::array<real, 4> caps, ReconstructionRegion region) const
@@ -74,13 +78,17 @@ namespace DNDS::CFV
         if (region != ReconstructionRegion::Core)
             ghost.emplace(input.Ghost().Read());
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> source{owned.View<R::UniformTableRows>(), ghost ? ghost->View<R::UniformTableRows>() : R::ArrayView<const real, R::AccessBoundsChecks, R::UniformTableRows>{}};
-        auto offsets = _offsets.Read(), neighbors = _neighbors.Read(), boundary = _boundary.Read();
-        const auto o = offsets.View<R::FixedRows<1>>(), n = neighbors.View<R::FixedRows<1>>(), b = boundary.View<R::FixedRows<1>>();
+        auto offsets = _offsets.Read();
+        auto neighbors = _neighbors.Read();
+        auto boundary = _boundary.Read();
+        const auto o = offsets.View<R::FixedRows<1>>();
+        const auto n = neighbors.View<R::FixedRows<1>>();
+        const auto b = boundary.View<R::FixedRows<1>>();
         auto write = output.Owned().Write();
         const auto result = write.View<R::UniformTableRows>();
         const auto &selected = _regionRows.Get(region);
         const auto rows = selected.indices.Read();
-        const Runtime::RowSelection selection{selected.shape, rows.View<Runtime::FixedRows<1>>()};
+        const LocalRowSelection selection{selected.shape, rows.View<Runtime::FixedRows<1>>()};
         Detail::LimitedVRMaximum({o, n, b}, selection, source, result, active, excludeBoundary, saturatedOnly, caps, {}, 0);
     }
 }

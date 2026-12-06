@@ -78,7 +78,7 @@ namespace DNDS::CFV
                 std::make_shared<const Detail::GradientIdentity>();
             FiniteVolumePlan metrics;
             Geom::EntityWorkPartition partition;
-            Runtime::Array<index> offsets, boundaryIds;
+            Runtime::Array<LocalIndex> offsets, boundaryIds;
             Detail::ReconstructionRegionRows regionRows;
             Runtime::Array<real> weights;
             std::vector<BoundaryQuadraturePoint> boundary;

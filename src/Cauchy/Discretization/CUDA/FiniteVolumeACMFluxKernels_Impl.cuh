@@ -44,7 +44,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         else
         {
             right = left;
-            const auto &bc = geometry.acmBC(sample.condition, 0);
+            const auto &bc = geometry.acmBC(sample.zoneSlot, 0);
             kind = bc.kind;
             real omega = 0;
             if constexpr (C == 6)

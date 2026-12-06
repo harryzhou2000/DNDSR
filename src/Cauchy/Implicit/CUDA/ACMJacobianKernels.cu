@@ -39,7 +39,7 @@ namespace DNDS::Cauchy::CUDA
                   offDiagonal{TightRows<C * C>(source.offDiagonal.values), source.offDiagonal.offsets, source.offDiagonal.rowMajorBlocks} {}
         };
         template <int C, bool ScalarColumns = false>
-        __global__ void AssembleACMFluxJacobianRows(ACMJacobianInput request, R::RowSelection rows, ACMJacobianStatusRows status, bool tight)
+        __global__ void AssembleACMFluxJacobianRows(ACMJacobianInput request, LocalRowSelection rows, ACMJacobianStatusRows status, bool tight)
         {
             for (index slot = index(blockIdx.x) * blockDim.x + threadIdx.x; slot < rows.RowCount(); slot += index(blockDim.x) * gridDim.x)
             {
@@ -51,7 +51,7 @@ namespace DNDS::Cauchy::CUDA
             }
         }
     }
-    void PrepareACMFluxJacobian(R::ExecutionContext context, const ACMJacobianInput &q, R::RowSelection rows, ACMJacobianStatusRows status)
+    void PrepareACMFluxJacobian(R::ExecutionContext context, const ACMJacobianInput &q, LocalRowSelection rows, ACMJacobianStatusRows status)
     {
         const index cells = q.diagonal.RowCount(), width = q.input.owned.Width();
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && width >= 4 && width <= 6 &&
@@ -70,7 +70,7 @@ namespace DNDS::Cauchy::CUDA
         if (width > 4)
             R::ValidateViewDevices(context.device, q.wallMean);
         rows.ValidateDevice(context.device);
-        R::CheckKernelArgumentBudget<ACMJacobianInput, R::RowSelection, ACMJacobianStatusRows, bool>();
+        R::CheckKernelArgumentBudget<ACMJacobianInput, LocalRowSelection, ACMJacobianStatusRows, bool>();
         if (!rows.RowCount())
             return;
         // Compact AoS uses compile-time row width and pitch; padded tables keep

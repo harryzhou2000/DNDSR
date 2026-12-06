@@ -9,19 +9,19 @@ namespace DNDS::CFV::Detail
     namespace R = Runtime;
     namespace
     {
-        __global__ void BuildLimitedVRSeedsKernel(LimitedVRStencilView stencil, Runtime::RowSelection selection, LVRField scalars, LVRField gates,
+        __global__ void BuildLimitedVRSeedsKernel(LimitedVRStencilView stencil, LocalRowSelection selection, LVRField scalars, LVRField gates,
                                                   LVRInput previous, LVROutput output, LimitedVRKernelParameters settings)
         {
             for (index iWork = index(blockIdx.x) * blockDim.x + threadIdx.x; iWork < selection.RowCount(); iWork += index(gridDim.x) * blockDim.x)
                 Math::BuildLimitedVRSeedCell(stencil, scalars, gates, previous, output, settings, selection.RowAt(iWork));
         }
-        __global__ void LimitedVRMaximumKernel(LimitedVRStencilView stencil, Runtime::RowSelection selection, LVRField input, LVROutput output,
+        __global__ void LimitedVRMaximumKernel(LimitedVRStencilView stencil, LocalRowSelection selection, LVRField input, LVROutput output,
                                                std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps, LVRInput base, unsigned mergeMask)
         {
             for (index iWork = index(blockIdx.x) * blockDim.x + threadIdx.x; iWork < selection.RowCount(); iWork += index(gridDim.x) * blockDim.x)
                 Math::LimitedVRMaximumCell(stencil, input, output, selection.RowAt(iWork), active, excludeBoundary, saturatedOnly, caps, base, mergeMask);
         }
-        __global__ void PublishLimitedVRMaximumKernel(LimitedVRStencilView stencil, Runtime::RowSelection selection,
+        __global__ void PublishLimitedVRMaximumKernel(LimitedVRStencilView stencil, LocalRowSelection selection,
                                                       LVRField input, LVRHistory history,
                                                       LVRPenalty penalty, std::array<bool, 4> active,
                                                       bool excludeBoundary, bool saturatedOnly,
@@ -47,7 +47,7 @@ namespace DNDS::CFV::Detail
         }
         unsigned Blocks(index rows) { return unsigned(std::min<index>((rows + 127) / 128, 1024)); }
     }
-    void LaunchLimitedVRSeeds(R::ExecutionContext context, LimitedVRStencilView stencil, Runtime::RowSelection selection,
+    void LaunchLimitedVRSeeds(R::ExecutionContext context, LimitedVRStencilView stencil, LocalRowSelection selection,
                               LVRField scalars, LVRField gates, LVRInput previous, LVROutput output, LimitedVRKernelParameters settings)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA LVR seeds require a CUDA context");
@@ -56,13 +56,13 @@ namespace DNDS::CFV::Detail
         ValidateInput(scalars, output.RowCount(), 2);
         ValidateInput(gates, output.RowCount(), output.Width());
         DNDS_check_throw_info(previous.RowCount() == output.RowCount() && previous.Width() + 1 == output.Width(), "LVR previous seed shape differs");
-        R::CheckKernelArgumentBudget<LimitedVRStencilView, Runtime::RowSelection, LVRField, LVRField, LVRInput, LVROutput, LimitedVRKernelParameters>();
+        R::CheckKernelArgumentBudget<LimitedVRStencilView, LocalRowSelection, LVRField, LVRField, LVRInput, LVROutput, LimitedVRKernelParameters>();
         if (!selection.RowCount())
             return;
         BuildLimitedVRSeedsKernel<<<Blocks(selection.RowCount()), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(stencil, selection, scalars, gates, previous, output, settings);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA LVR seed launch failed");
     }
-    void LaunchLimitedVRMaximum(R::ExecutionContext context, LimitedVRStencilView stencil, Runtime::RowSelection selection,
+    void LaunchLimitedVRMaximum(R::ExecutionContext context, LimitedVRStencilView stencil, LocalRowSelection selection,
                                 LVRField input, LVROutput output, std::array<bool, 4> active, bool excludeBoundary,
                                 bool saturatedOnly, std::array<real, 4> caps, LVRInput base, unsigned mergeMask)
     {
@@ -70,14 +70,14 @@ namespace DNDS::CFV::Detail
         R::ValidateViewDevices(context.device, stencil, selection, input, output, base);
         ValidateOutput(stencil, output);
         ValidateInput(input, output.RowCount(), output.Width());
-        R::CheckKernelArgumentBudget<LimitedVRStencilView, Runtime::RowSelection, LVRField, LVROutput, std::array<bool, 4>, bool, bool, std::array<real, 4>, LVRInput, unsigned>();
+        R::CheckKernelArgumentBudget<LimitedVRStencilView, LocalRowSelection, LVRField, LVROutput, std::array<bool, 4>, bool, bool, std::array<real, 4>, LVRInput, unsigned>();
         if (!selection.RowCount())
             return;
         LimitedVRMaximumKernel<<<Blocks(selection.RowCount()), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(stencil, selection, input, output, active, excludeBoundary, saturatedOnly, caps, base, mergeMask);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA LVR maximum launch failed");
     }
     void LaunchPublishLimitedVRMaximum(R::ExecutionContext context, LimitedVRStencilView stencil,
-                                       Runtime::RowSelection selection, LVRField input,
+                                       LocalRowSelection selection, LVRField input,
                                        std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
                                        std::array<real, 4> caps, LVRInput base, unsigned mergeMask,
                                        LVRHistory history, LVRPenalty penalty, LimitedVRTemporalUpdate update)
@@ -90,7 +90,7 @@ namespace DNDS::CFV::Detail
         DNDS_check_throw_info((width == 3 || width == 4) && stencil.offsets.RowCount() == cells + 1 &&
                                   stencil.boundary.RowCount() == cells && history.RowCount() == cells && history.Width() + 1 == width,
                               "CUDA terminal LVR publication shape differs");
-        R::CheckKernelArgumentBudget<LimitedVRStencilView, Runtime::RowSelection, LVRField, LVRHistory,
+        R::CheckKernelArgumentBudget<LimitedVRStencilView, LocalRowSelection, LVRField, LVRHistory,
                                      LVRPenalty, std::array<bool, 4>, bool, bool, std::array<real, 4>, LVRInput,
                                      unsigned, LimitedVRTemporalUpdate>();
         if (!selection.RowCount())

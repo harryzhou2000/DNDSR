@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DNDS/Core/OptionalRef.hpp"
+#include "DNDS/Config/IndexWidths.hpp"
 #include "Geom/Access/MeshAccess.hpp"
 
 namespace DNDS::Runtime
@@ -47,7 +48,7 @@ namespace DNDS::Cauchy
 
     struct WallCellDistance
     {
-        index cell;
+        LocalIndex cell;
         real distance;
     };
     using WallCellRows = Runtime::ArrayView<const WallCellDistance, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;

@@ -295,6 +295,9 @@ Key options (set via `-D<OPTION>=<VALUE>` or in a preset):
 | `DNDS_USE_CUDA`             | OFF     | Enable CUDA GPU support                |
 | `DNDS_USE_NCCL`             | CUDA setting | Enable NCCL payload provider; explicit OFF supported |
 | `DNDS_USE_OMP`              | ON      | Enable OpenMP                          |
+| `DNDS_CAUCHY_LOCAL_IDX_WIDTH` | 64 | Width in bits of Cauchy-owned rank-local routing, traversal and point indices |
+| `DNDS_CFV_LOCAL_IDX_WIDTH` | 64 | Width in bits of CFV-owned rank-local incidence, quadrature and sampling indices |
+| `DNDS_CAUCHY_LINEAR_IDX_WIDTH` | 32 | Default width in bits of the Cauchy sparse matrix's column IDs and CSR offsets |
 | `DNDS_DIST_MT_USE_OMP`      | OFF     | Enable native distributed row teams; see [CPU threading](../architecture/CPUThreading.md) |
 | `DNDS_FAST_BUILD_FAST`      | ON      | Use -O3 -g0 on core library modules   |
 | `DNDS_LTO`                  | OFF     | Link-time optimization                 |
@@ -310,6 +313,18 @@ Key options (set via `-D<OPTION>=<VALUE>` or in a preset):
 | `DNDS_USE_PRECOMPILED_HEADER` | OFF  | Use precompiled headers                |
 | `DNDS_EIGEN_USE_BLAS`      | OFF     | Use external BLAS in Eigen             |
 | `DNDS_EIGEN_USE_LAPACK`    | OFF     | Use external LAPACK in Eigen           |
+
+Each index-width setting accepts 32 or 64 independently. Rebuild all consumers
+of the generated `DNDS/Config/IndexWidths.hpp` when changing these values.
+At 32 bits, the largest terminal offset for one rank-local table is
+2,147,483,647. Count the entries in each incidence, quadrature or sparse table,
+including its ghost entries where applicable. Mesh adjacency retains its Geom
+index type when shared by Cauchy and CFV. Checkpoints retain their portable
+entity identifiers.
+
+`implicit.linear.matrixStorage.indices` accepts `auto`, `int32` and `int64`.
+`auto` resolves to the configured linear width. AmgX requires `int32`, which
+can be selected explicitly even in a build with a 64-bit linear default.
 
 ### Cauchy equation families and dimensions
 

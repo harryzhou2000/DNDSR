@@ -159,7 +159,7 @@ namespace DNDS::Cauchy
             R::SubmitArrays(engine, stream, [stencil, dimension, first = flow.firstComponent, gas, bounds, parameters, selection, all, core](R::ExecutionContext context, auto own, auto ghost, auto gradOwn, auto gradGhost, auto rawOwn, auto rawGhost, auto output, auto status)
                             {
                                 const auto view = stencil->View();
-                                const R::RowSelection rows{selection, all ? decltype(view.auxiliaryCoreFaces){} : (core ? view.auxiliaryCoreFaces : view.auxiliaryDependentFaces)};
+                                const LocalRowSelection rows{selection, all ? decltype(view.auxiliaryCoreFaces){} : (core ? view.auxiliaryCoreFaces : view.auxiliaryDependentFaces)};
                                 if (context.device == R::Device::Host())
                                     RequireNumericalSuccess(CPU::BuildLVRFaceSensors(view, {own, ghost}, {gradOwn, gradGhost}, {rawOwn, rawGhost},
                                                                                      dimension, first, gas, bounds, parameters, output, rows),

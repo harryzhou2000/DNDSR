@@ -13,8 +13,15 @@ namespace DNDS::CFV
                                                    const R::Array<index> &cells, const R::Array<real> &points, bool cacheDerivatives,
                                                    R::ExecutionContext sourceContext)
         : PolynomialSamplingPlan(metrics, reconstruction, cells, points, cacheDerivatives, sourceContext, std::nullopt) {}
+#if DNDS_CFV_LOCAL_IDX_WIDTH == 32
     PolynomialSamplingPlan::PolynomialSamplingPlan(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
-                                                   const R::Array<index> &cells, const R::Array<real> &points, bool cacheDerivatives,
+                                                   const R::Array<LocalIndex> &cells, const R::Array<real> &points, bool cacheDerivatives,
+                                                   R::ExecutionContext sourceContext)
+        : PolynomialSamplingPlan(metrics, reconstruction, cells, points, cacheDerivatives, sourceContext, std::nullopt) {}
+#endif
+    template <class CellIndex>
+    PolynomialSamplingPlan::PolynomialSamplingPlan(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
+                                                   const R::Array<CellIndex> &cells, const R::Array<real> &points, bool cacheDerivatives,
                                                    R::ExecutionContext sourceContext, std::optional<SharedBasisInput> sharedBasis)
         : _mesh(metrics._data->mesh), _stamp(metrics._data->stamp),
           _cellSpace(metrics.Cells()), _space(metrics.Space()),
@@ -53,7 +60,8 @@ namespace DNDS::CFV
             hostCent.emplace(metrics.Device() == R::Device::Host() ? metrics._data->cellCent : metrics._data->cellCent.To(R::Device::Host(), sourceContext));
             hostScale.emplace(metrics.Device() == R::Device::Host() ? metrics._data->cellScale : metrics._data->cellScale.To(R::Device::Host(), sourceContext));
         }
-        _cells = R::Array<index>(R::RowLayout::Dense(cells.RowCount(), 1));
+        IndexBounds::Add<LocalIndex>(_cellSpace.NumOwned(), _cellSpace.NumGhost(), "CFV sampling cells");
+        _cells = R::Array<LocalIndex>(R::RowLayout::Dense(cells.RowCount(), 1));
         if (sharedBasis)
         {
             const auto &source = sharedBasis->basis;
@@ -65,6 +73,7 @@ namespace DNDS::CFV
                                   "shared sampling basis/map shape or placement mismatch");
             if (_cachedDerivatives)
             {
+                IndexBounds::Cast<LocalIndex>(source.RowCount(), "CFV sampling basis rows");
                 _basis = source;
                 const auto read = rows.Read();
                 const auto map = read.View<R::FixedRows<1>>();
@@ -74,7 +83,7 @@ namespace DNDS::CFV
                     DNDS_check_throw_info(row >= 0 && row < source.RowCount(), "shared sampling basis row outside cache"); });
                 if (rows.RowCount())
                 {
-                    _basisRows = R::Array<index>(R::RowLayout::Dense(rows.RowCount(), 1));
+                    _basisRows = R::Array<LocalIndex>(R::RowLayout::Dense(rows.RowCount(), 1));
                     auto write = _basisRows.Write();
                     const auto snapshot = write.View<R::FixedRows<1>>();
                     OMP::ForRows(0, rows.RowCount(), [&](index iPoint)
@@ -93,7 +102,7 @@ namespace DNDS::CFV
         }
         const auto cellRead = cells.Read();
         const auto pointRead = points.Read();
-        const auto ids = cellRead.View<R::FixedRows<1>>();
+        const auto ids = cellRead.template View<R::FixedRows<1>>();
         const auto inputPoints = pointRead.View<R::FixedRows<3>>();
         // The boolean publication is controller work; all validation and
         // polynomial fill runs in independent rows below. No shared OR race.
@@ -141,6 +150,16 @@ namespace DNDS::CFV
         NameOwnedBuffers();
         FreezeBasis();
     }
+    PolynomialSamplingPlan PolynomialSamplingPlan::FromSharedBasis(
+        FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
+        const R::Array<index> &cells, const R::Array<real> &points,
+        const R::Array<real> &basis, const R::Array<index> &rows,
+        int derivatives, bool cacheDerivatives, R::ExecutionContext sourceContext)
+    {
+        return PolynomialSamplingPlan(metrics, reconstruction, cells, points, cacheDerivatives,
+                                      sourceContext, SharedBasisInput{basis, rows, derivatives});
+    }
+
     void PolynomialSamplingPlan::Validate() const
     {
         DNDS_check_throw_info(_mesh && _stamp.Valid(), "polynomial sampling geometry or numbering changed");

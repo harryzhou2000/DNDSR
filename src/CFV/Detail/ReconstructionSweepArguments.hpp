@@ -1,4 +1,5 @@
 #pragma once
+#include "CFV/Detail/LocalRows.hpp"
 
 #include "CFV/Detail/ReconstructionDeviceKernels.hpp"
 
@@ -10,7 +11,7 @@ namespace DNDS::CFV::Detail
     {
         R::ExecutionContext context;
         ReconstructionDeviceView plan;
-        Runtime::RowSelection selection;
+        LocalRowSelection selection;
         DevicePeriodicBlocks vectors;
         R::PairReadView<real> mean, input;
         R::ArrayView<const real> boundary;
@@ -23,7 +24,7 @@ namespace DNDS::CFV::Detail
     {
         R::ExecutionContext context;
         ReconstructionDeviceView plan;
-        Runtime::RowSelection selection;
+        LocalRowSelection selection;
         DevicePeriodicBlocks vectors;
         R::PairReadView<real> mean, input;
         R::ArrayView<const real> boundary;

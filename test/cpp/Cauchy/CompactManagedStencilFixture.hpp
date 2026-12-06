@@ -37,10 +37,10 @@ namespace CauchyTest
             std::sort(active.begin(), active.end());
             active.erase(std::unique(active.begin(), active.end()), active.end());
             stencil.routing = R::Array<DNDS::Cauchy::FaceRouting>(R::RowLayout::Dense(faces, 1));
-            stencil.columns = R::Array<I>(R::RowLayout::Dense(faces, 2));
+            stencil.columns = R::Array<DNDS::Cauchy::LocalIndex>(R::RowLayout::Dense(faces, 2));
             stencil.viscousDistance = R::Array<DNDS::real>(R::RowLayout::Dense(metrics.FaceQuadrature().RowCount(), 1));
-            stencil.stencilFaces = R::Array<I>(R::RowLayout::Dense(active.size(), 1));
-            stencil.jacobianOffsets = R::Array<I>(R::RowLayout::Dense(metrics.NumCell() + 1, 1));
+            stencil.stencilFaces = R::Array<DNDS::Cauchy::LocalIndex>(R::RowLayout::Dense(active.size(), 1));
+            stencil.jacobianOffsets = R::Array<DNDS::Cauchy::LocalIndex>(R::RowLayout::Dense(metrics.NumCell() + 1, 1));
             stencil.quadratureBoundaryValues = !centers;
             std::vector<DNDS::Cauchy::BoundaryFaceRange> ranges;
             {
@@ -49,7 +49,7 @@ namespace CauchyTest
                 for (I iFace = 0; iFace < faces; ++iFace)
                 {
                     routing.View()(iFace, 0) = {};
-                    columns.View()(iFace, 0) = columns.View()(iFace, 1) = DNDS::UnInitIndex;
+                    columns.View()(iFace, 0) = columns.View()(iFace, 1) = DNDS::Cauchy::FaceRouting::Absent;
                 }
                 for (I iAux = 0; iAux < I(active.size()); ++iAux)
                 {

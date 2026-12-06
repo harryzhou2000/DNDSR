@@ -825,7 +825,7 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
             starts[size_t(iCell + 1)] = starts[size_t(iCell)] + DNDS::Geom::Elem::Quadrature(
                                                                     view.GetCellElement(iCell), DNDS::Geom::Elem::INT_ORDER_MAX)
                                                                     .GetNumPoints();
-        R::Array<I> offsets(R::RowLayout::Dense(rows + 1, 1));
+        R::Array<C::LocalIndex> offsets(R::RowLayout::Dense(rows + 1, 1));
         R::Array<real> points(R::RowLayout::Dense(starts.back(), 4)), cells(R::RowLayout::Dense(rows, 1));
         {
             auto o = offsets.Write();
@@ -935,7 +935,8 @@ TEST_CASE("P1 WBAP and WBAP_Barth preserve staged slopes and diagnostics across 
                 CAPTURE(int(characteristicMode));
                 const bool withSA = components > 5;
                 const auto mpi = CauchyTest::WorldMPI();
-                const auto mesh = periodic2D ? CauchyTest::PeriodicQuads(mpi, 8) : CFVTest::CartesianHexes(mpi, 6);
+                const bool mirroredWall = !periodic2D && components == 6;
+                const auto mesh = periodic2D ? CauchyTest::PeriodicQuads(mpi, 8) : CFVTest::CartesianHexes(mpi, 6, mirroredWall);
                 if (withSA)
                     mesh->BuildNodeWallDist([](auto zone)
                                             { return zone == 7; });
@@ -952,6 +953,11 @@ TEST_CASE("P1 WBAP and WBAP_Barth preserve staged slopes and diagnostics across 
                 }
                 if (!periodic2D)
                     settings.boundaries["7"].kind = "extrapolate";
+                if (mirroredWall)
+                {
+                    settings.boundaries["8"].kind = "slipWall";
+                    settings.numerics.wbapMirrorBoundaries.zones["8"] = true;
+                }
                 settings.numerics.cfv.maxOrder = 1;
                 settings.numerics.p1Limiter = "WBAP";
                 settings.numerics.positivity = false;
@@ -985,18 +991,18 @@ TEST_CASE("P1 WBAP and WBAP_Barth preserve staged slopes and diagnostics across 
                 hostEngine.Synchronize();
                 const auto &wbapSlopes = wbapWork->directGradients.front().Owned();
                 settings.numerics.positivity = true;
-                settings.numerics.p1Limiter = "Barth";
-                const C::FiniteVolume barth(mesh, settings, equation);
-                auto referenceState = C::EquationDofs::Coupled(equation.Schema(), barth.Metrics().BuildField(components));
-                referenceState.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned()).Wait();
-                barth.BindHalo(referenceState.CoupledField()).Begin().Wait();
-                auto referenceWork = barth.BuildWorkspace(referenceState);
                 const auto &unlimited = wbapWork->fields.front().gradient->Owned();
                 for (const std::string limiter : {"Barth", "WBAP", "WBAP_Barth"})
                 {
                     CAPTURE(limiter);
                     const bool useWBAP = limiter != "Barth";
                     const bool useBarth = limiter != "WBAP";
+                    settings.numerics.p1Limiter = limiter;
+                    const C::FiniteVolume staged(mesh, settings, equation);
+                    auto referenceState = C::EquationDofs::Coupled(equation.Schema(), staged.Metrics().BuildField(components));
+                    referenceState.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned()).Wait();
+                    staged.BindHalo(referenceState.CoupledField()).Begin().Wait();
+                    auto referenceWork = staged.BuildWorkspace(referenceState);
                     const auto &incomingSlope = useWBAP ? wbapSlopes : unlimited;
                     referenceWork->fields.front().gradient->Owned().CopyFrom(incomingSlope).Wait();
                     referenceWork->PrepareDirectGradientLimiter(referenceState, useBarth);
@@ -1010,7 +1016,6 @@ TEST_CASE("P1 WBAP and WBAP_Barth preserve staged slopes and diagnostics across 
                     MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_SUM, mpi.comm);
                     if (useBarth)
                         CHECK(changed > 0);
-                    settings.numerics.p1Limiter = limiter;
                     for (const bool overlap : {false, true})
                     {
                         settings.execution.overlap = overlap;

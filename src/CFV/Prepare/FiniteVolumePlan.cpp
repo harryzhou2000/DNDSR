@@ -4,6 +4,7 @@
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Math/HardEigen.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "DNDS/Core/Algorithm.hpp"
 
 namespace DNDS::CFV
 {
@@ -133,6 +134,8 @@ namespace DNDS::CFV
             DNDS_check_throw_info(options.nIterCellSmoothScale >= 0, "negative FV cell smooth scale iteration count");
             auto read = mesh->AcquireRead(MeshReadRequirements::CellFlux());
             const auto view = read.HostView();
+            IndexBounds::Cast<LocalIndex>(view.NumCellProc(), "CFV owned and ghost cell slots", mpi.rank);
+            IndexBounds::Cast<LocalIndex>(view.NumFaceProc(), "CFV owned and ghost face slots", mpi.rank);
             DNDS_check_throw_info(view.Dimension() == 2 || view.Dimension() == 3, "FV requires 2D/3D geometry");
             DNDS_check_throw_info(!axisymmetric || view.Dimension() == 2, "axisymmetric metrics require planar 2D geometry, radius=y");
             if (axisymmetric && view.IsPeriodic())
@@ -164,16 +167,16 @@ namespace DNDS::CFV
             data->radialMoment.SetName("CFV/metrics/radialMoment", DNDS_ALLOCATION_SITE());
             auto radialWrite = data->radialMoment.Write();
             const auto radial = radialWrite.View<R::FixedRows<3>>();
-            data->faceOffsets = R::Array<index>(R::RowLayout::Dense(view.NumFaceProc() + 1, 1));
+            data->faceOffsets = R::Array<LocalIndex>(R::RowLayout::Dense(view.NumFaceProc() + 1, 1));
             data->faceOffsets.SetName("CFV/metrics/faceOffsets", DNDS_ALLOCATION_SITE());
             auto offsets = data->faceOffsets.Write();
             auto offset = offsets.View<R::FixedRows<1>>();
             std::vector<index> facePointCounts(static_cast<size_t>(view.NumFaceProc()));
             OMP::ForSetupRows(0, view.NumFaceProc(), [&](index iFace)
                               { facePointCounts[size_t(iFace)] = Quadrature(view.GetFaceElement(iFace), faceIntOrder).GetNumPoints(); });
-            const index count = OMP::ExclusivePrefixRows(
+            const index count = OMP::ExclusivePrefixRows<LocalIndex>(
                 view.NumFaceProc(), [&](index iFace) noexcept { return facePointCounts[size_t(iFace)]; },
-                [&](index iFace, index value) noexcept { offset(iFace, 0) = value; });
+                [&](index iFace, index value) noexcept { offset(iFace, 0) = value; }, "CFV face quadrature offsets");
             data->faceQuadrature = R::Array<real>(R::RowLayout::Dense(count, 7));
             data->faceQuadrature.SetName("CFV/metrics/faceQuadrature", DNDS_ALLOCATION_SITE());
             auto volWrite = data->cellVolume.Write();
@@ -346,6 +349,44 @@ namespace DNDS::CFV
                     point(iPoint, 6) = integratedArea;
                 }
             }); });
+        if (!options.wbapMirrorZones.empty())
+        {
+            // Every physical face counts toward the canonical boundary row, including excluded zones.
+            const auto read = mesh->AcquireRead(MeshReadRequirements::CellFlux());
+            const auto view = read.HostView();
+            DNDS::SortUnique(options.wbapMirrorZones);
+            std::vector<std::uint8_t> flags;
+            std::vector<LocalIndex> starts(data->cells.NumOwned());
+            bool selected = false;
+            for (index cell = 0; cell < data->cells.NumOwned(); ++cell)
+            {
+                starts[cell] = IndexBounds::Cast<LocalIndex>(flags.size(), "CFV boundary flag rows", mpi.rank);
+                const auto faces = view.CellFaces(cell);
+                for (rowsize slot = 0; slot < faces.size(); ++slot)
+                {
+                    const auto face = faces[slot];
+                    if (view.CellFaceOther(cell, face, slot) != UnInitIndex)
+                        continue;
+                    const bool mirror = std::binary_search(options.wbapMirrorZones.begin(), options.wbapMirrorZones.end(), view.GetFaceZone(face));
+                    selected |= mirror;
+                    flags.push_back(WithBoundaryFlag(0, BoundaryFaceFlag::WBAPMirror, mirror));
+                }
+            }
+            if (selected)
+            {
+                const auto rows = IndexBounds::Cast<LocalIndex>(flags.size(), "CFV boundary flag rows", mpi.rank);
+                R::Array<std::uint8_t> values(R::RowLayout::Dense(rows, 1));
+                R::Array<LocalIndex> first(R::RowLayout::Dense(starts.size(), 1));
+                {
+                    auto v = values.Write();
+                    auto f = first.Write();
+                    std::copy(flags.begin(), flags.end(), v.View().data);
+                    std::copy(starts.begin(), starts.end(), f.View().data);
+                }
+                data->boundaryFlags = std::make_shared<Detail::FiniteVolumeData::BoundaryFlags>(
+                    std::move(options.wbapMirrorZones), std::move(values), std::move(first), data->faceMeanNorm, R::ExecutionContext::Host());
+            }
+        }
         // Smoothing determines how many halo exchanges will be posted.
         if (options.collectivePreflight)
         {
@@ -385,7 +426,7 @@ namespace DNDS::CFV
     }
     FiniteVolumeHostView FiniteVolumeRead::View() const
     {
-        return {_cellVolume.View<R::FixedRows<1>>(), _cellCent.View<R::FixedRows<3>>(), _cellBary.View<R::FixedRows<3>>(), _cellScale.View<R::FixedRows<1>>(), _cellMaxLenScale.View<R::FixedRows<1>>(), _offsets.View<R::FixedRows<1>>(), _quadrature.View<R::FixedRows<7>>(), _radialMoment.View<R::FixedRows<3>>(), _faceCent.View<R::FixedRows<3>>(), _faceMeanNorm.View<R::FixedRows<3>>(), _faceArea.View<R::FixedRows<1>>(), {_periodicCodes.View<R::FixedRows<1>, false>(), _periodicParameters.View<R::FixedRows<1>, false>()}};
+        return {_cellVolume.View<R::FixedRows<1>>(), _cellCent.View<R::FixedRows<3>>(), _cellBary.View<R::FixedRows<3>>(), _cellScale.View<R::FixedRows<1>>(), _cellMaxLenScale.View<R::FixedRows<1>>(), _offsets.View<R::FixedRows<1>>(), _quadrature.View<R::FixedRows<7>>(), _radialMoment.View<R::FixedRows<3>>(), _faceCent.View<R::FixedRows<3>>(), _faceMeanNorm.View<R::FixedRows<3>>(), _faceArea.View<R::FixedRows<1>>(), {_periodicCodes.View<R::FixedRows<1>, false>(), _periodicParameters.View<R::FixedRows<1>, false>()}, _data->boundaryFlags ? _data->boundaryFlags->View() : BoundaryFaceFlagsView{}};
     }
     FiniteVolumeRead FiniteVolumePlan::AcquireRead(R::ExecutionContext context) const
     {
@@ -402,14 +443,29 @@ namespace DNDS::CFV
     const R::Array<real> &FiniteVolumePlan::FaceQuadrature() const { return _data->faceQuadrature; }
     const R::Array<real> &FiniteVolumePlan::FaceCenters() const { return _data->faceCent; }
     const R::Array<real> &FiniteVolumePlan::FaceMeanNormals() const { return _data->faceMeanNorm; }
+    BoundaryFaceFlagsView FiniteVolumePlan::BoundaryFlags() const
+    {
+        return _data->boundaryFlags ? _data->boundaryFlags->View() : BoundaryFaceFlagsView{};
+    }
+    bool FiniteVolumePlan::SameBoundaryFlags(const FiniteVolumePlan &other) const
+    {
+        const auto &a = _data->boundaryFlags;
+        const auto &b = other._data->boundaryFlags;
+        return a == b || (a && b && a->zones == b->zones);
+    }
     const R::Array<real> &FiniteVolumePlan::FaceAreas() const { return _data->faceArea; }
     const R::Array<real> &FiniteVolumePlan::RadialMoments() const { return _data->radialMoment; }
-    const R::Array<index> &FiniteVolumePlan::FaceOffsets() const { return _data->faceOffsets; }
+    const R::Array<LocalIndex> &FiniteVolumePlan::FaceOffsets() const { return _data->faceOffsets; }
     const R::Array<uint8_t> &FiniteVolumePlan::FacePeriodicCodes() const { return _data->facePeriodicCodes; }
     std::optional<R::Array<index>> FiniteVolumePlan::SharedFaceNeighbors() const
     {
         Validate();
         return _data->topology->SharedOwnedNeighbors();
+    }
+    R::Array<index> FiniteVolumePlan::PackedFaceNeighbors(index incidences) const
+    {
+        Validate();
+        return _data->topology->PackedOwnedNeighbors(incidences);
     }
     const R::Array<FacePeriodicParameters> &FiniteVolumePlan::PeriodicParameters() const { return _data->periodicParameters; }
     FiniteVolumeTopologyRead::FiniteVolumeTopologyRead(std::shared_ptr<const Detail::FiniteVolumeData> data)

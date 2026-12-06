@@ -46,8 +46,8 @@ namespace
         CauchyTest::CompactStencilFixture::Input geometry;
         R::Array<I> offsets = Rows<I>({0, 6, 10}), entries = Rows<I>({0, 2, 4, 8});
         R::Array<I> faceOffsets = Rows<I>({0, 2, 4, 6, 8});
-        R::Array<I> coreFaces = Rows<I>({3, 1, 0}), dependentFaces = Rows<I>({2});
-        R::Array<I> coreCells = Rows<I>({1}), dependentCells = Rows<I>({0});
+        R::Array<C::LocalIndex> coreFaces = Rows<C::LocalIndex>({3, 1, 0}), dependentFaces = Rows<C::LocalIndex>({2});
+        R::Array<C::LocalIndex> coreCells = Rows<C::LocalIndex>({1}), dependentCells = Rows<C::LocalIndex>({0});
         R::Array<real> cells, quadrature, wallMean = Rows<real>({.1, .2, .3});
         R::Array<real> wallFaces{R::RowLayout::Ragged({2, 2, 2, 2})};
         R::Array<C::PerfectGasBoundaryParameters> boundary;
@@ -84,11 +84,11 @@ namespace
                     s.face = s.auxiliaryFace = face;
                     s.point = face * 2 + iQ;
                     s.side = incidence == 3 ? 1 : 0;
-                    s.condition = incidence == 0 ? 1 : incidence == 4 ? 2
-                                                                      : 0;
+                    s.zoneSlot = incidence == 0 ? 1 : incidence == 4 ? 2
+                                                                     : 0;
                     s.boundaryPoint = incidence == 0 ? iQ : incidence == 4 ? 2 + iQ
                                                                            : DNDS::UnInitIndex;
-                    s.forceSlot = s.jacobianColumn = DNDS::UnInitIndex;
+                    s.jacobianColumn = DNDS::UnInitIndex;
                     s.rotation = periodic && face == 1 ? (s.side ? inverse : rotate) : identity;
                     s.changesFrame = periodic && face == 1;
                     s.normal = face == 0 ? C::Vector3{-1, 0, 0} : face == 1 ? C::Vector3{1, 0, 0}
@@ -726,7 +726,7 @@ TEST_CASE("CUDA canonical ghost-left and self-periodic faces preserve owned sign
             for (size_t i = 0; i < moments.size(); i += modes + 1)
                 moments[i] = 1;
             auto cellMoments = Rows<real>(moments, modes + 1).To(context.device);
-            auto selected = Rows<I>({0}).To(context.device), noRows = Rows<I>({}).To(context.device);
+            auto selected = Rows<C::LocalIndex>({0}).To(context.device), noRows = Rows<C::LocalIndex>({}).To(context.device);
             C::PerfectGasBoundaryParameters interior;
             interior.kind = C::BoundaryKind::Interior;
             auto conditions = Rows<C::PerfectGasBoundaryParameters>({interior}).To(context.device);

@@ -1,4 +1,5 @@
 #pragma once
+#include "CFV/Detail/LocalRows.hpp"
 
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 
@@ -266,7 +267,7 @@ namespace DNDS::CFV::Detail
          */
         template <int N, int Components, bool Raw, bool Triangle, bool LVR, class Storage, class Scalar,
                   bool Tensor, bool TF32, bool Pipeline, class Product = Scalar>
-        __global__ void StagedJacobi(Sweep<N, Storage, Triangle> plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+        __global__ void StagedJacobi(Sweep<N, Storage, Triangle> plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                                      Fields<Components, N> fields, R::ArrayView<const int> status, int teamWords)
         {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -456,7 +457,7 @@ namespace DNDS::CFV::Detail
         }
         template <int N, int Components, bool Raw, bool Triangle, bool LVR, class Storage, class Scalar,
                   bool Tensor, bool TF32, bool Pipeline, class Product = Scalar>
-        ReconstructionSweepResources Launch(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection,
+        ReconstructionSweepResources Launch(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection,
                                             DevicePeriodicBlocks vectors, R::PairReadView<real> mean, R::PairReadView<real> input,
                                             R::ArrayView<const real> boundary, R::ArrayView<real> output, R::ArrayView<const int> status,
                                             const ReconstructionSweepLaunch &options, bool execute,
@@ -464,7 +465,7 @@ namespace DNDS::CFV::Detail
         {
             const int threads = options.threads ? options.threads : Pipeline ? (Tensor ? 128 : 32)
                                                                              : (Tensor ? 128 : 96);
-            R::CheckKernelArgumentBudget<Sweep<N, Storage, Triangle>, Runtime::RowSelection, DevicePeriodicBlocks,
+            R::CheckKernelArgumentBudget<Sweep<N, Storage, Triangle>, LocalRowSelection, DevicePeriodicBlocks,
                                          Fields<Components, N>, R::ArrayView<const int>, int>();
             const int teams = Tensor ? threads / 32 : 1;
             const index components = output.width / N;

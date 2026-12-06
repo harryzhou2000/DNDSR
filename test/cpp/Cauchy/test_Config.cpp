@@ -65,6 +65,26 @@ TEST_CASE("Gradient characteristics default to automatic with inverse fallback o
         CHECK(resolved.Root()["domains"][0]["settings"]["numerics"]["gradientCharacteristics"] == mode);
     }
 }
+TEST_CASE("The WBAP boundary selector resolves kinds and sparse zone overrides")
+{
+    C::Json config{{"defaults", {{"boundaries", {{"20", {{"kind", "slipWall"}}}, {"91", {{"kind", "slipWall"}}}, {"7", {{"kind", "extrapolate"}}}}}}}};
+    auto &selector = config["defaults"]["numerics"]["wbapMirrorBoundaries"];
+    selector = {{"kinds", {"slipWall"}}, {"zones", {{"91", false}}}};
+    const auto resolved = C::SimulationConfig::Resolve(config, 1);
+    const auto &policy = resolved.Domains()[0].settings.numerics.wbapMirrorBoundaries;
+    CHECK(policy.Selected("20", "slipWall"));
+    CHECK_FALSE(policy.Selected("91", "slipWall"));
+    CHECK_FALSE(policy.Selected("7", "extrapolate"));
+    selector["zones"]["7"] = true;
+    CHECK_THROWS_WITH(C::SimulationConfig::Resolve(config, 1), doctest::Contains("uniform slip wall"));
+    selector["zones"].erase("7");
+    selector["zones"]["42"] = true;
+    CHECK_THROWS_WITH(C::SimulationConfig::Resolve(config, 1), doctest::Contains("unknown boundary zone"));
+    selector["zones"].erase("42");
+    config["defaults"]["boundaries"]["20"]["velocity"] = {1, 0, 0};
+    CHECK_THROWS_WITH(C::SimulationConfig::Resolve(config, 1), doctest::Contains("stationary walls"));
+}
+
 TEST_CASE("Restart policies select normalized controls before setup")
 {
     C::Json input{{"defaults", {{"boundaries", {{"20", {{"kind", "slipWall"}}}}}}}};

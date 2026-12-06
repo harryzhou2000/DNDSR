@@ -36,7 +36,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                                        const FlowState &convectiveRight) noexcept
     {
         const bool internal = sample.other != UnInitIndex;
-        const auto &condition = geometry.conditions(sample.condition, 0);
+        const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         const auto &gas = parameters.physics.gas;
         auto primitive = gas.Primitive(left.Flow());
         PerfectGasKernelPoint<Components> mean;
@@ -56,7 +56,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             if (!boundary)
                 return boundary.status;
             otherFlow = boundary.value;
-            if (geometry.conditions(sample.condition, 0).kind == BoundaryKind::Interface)
+            if (geometry.conditions(sample.zoneSlot, 0).kind == BoundaryKind::Interface)
                 for (int j = 0; j < 5; ++j)
                     otherFlow[j] = .5 * (otherFlow[j] + mean.values[j]);
         }
@@ -124,7 +124,7 @@ namespace DNDS::Cauchy::CUDA::Detail
     {
         const auto &gas = parameters.physics.gas;
         const auto &sample = geometry.FaceSample(iFace, iPoint);
-        const auto &condition = geometry.conditions(sample.condition, 0);
+        const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         const bool internal = sample.other != UnInitIndex;
         const bool wall = !internal && condition.kind == BoundaryKind::NoSlipWall;
         const bool interfaceFace = !internal && condition.kind == BoundaryKind::Interface;

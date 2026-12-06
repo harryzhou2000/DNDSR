@@ -61,7 +61,7 @@ namespace DNDS::Cauchy
     struct LinearMatrixOptions
     {
         Algebra::MatrixTableOptions diagonal, inverse, offDiagonal;
-        LinearIndexStorage indices = LinearIndexStorage::Int64;
+        LinearIndexStorage indices = DefaultLinearStorage;
         /// Dense component order, independent of physical table layout. The
         /// default remains column-major; AmgX chooses primary row-major blocks
         /// for diagonal, inverse and off-diagonal together, without shadows.

@@ -19,6 +19,24 @@ using Field = A::DofField<DNDS::real>;
 using Matrix = Eigen::Matrix<double, 5, 5>;
 using Vector = Eigen::Matrix<double, 5, 1>;
 
+TEST_CASE("Linear CSR width and rank-local traversal width are independent")
+{
+    CHECK(C::ResolveLinearIndices("auto") == C::DefaultLinearStorage);
+    CHECK(C::ResolveLinearIndices("int32") == C::LinearIndexStorage::Int32);
+    CHECK(C::ResolveLinearIndices("int64") == C::LinearIndexStorage::Int64);
+    const std::vector<DNDS::index> row{0}, empty;
+    const C::LinearPatternStorage normal({{1}}, row, row, row, empty);
+    CHECK(normal.UsesInt32() == (DNDS_CAUCHY_LINEAR_IDX_WIDTH == 32));
+    const DNDS::index big = DNDS::index(std::numeric_limits<std::int32_t>::max()) + 1;
+    const C::LinearPatternStorage wide({{big}}, row, row, row, empty, C::LinearIndexStorage::Int64);
+    const auto access = wide.Read();
+    CHECK(access.View().columns[0][0] == big);
+    CHECK(access.View().order(0, 0) == 0);
+    static_assert(sizeof(C::LocalIndex) * CHAR_BIT == DNDS_CAUCHY_LOCAL_IDX_WIDTH);
+    static_assert(sizeof(DNDS::CFV::LocalIndex) * CHAR_BIT == DNDS_CFV_LOCAL_IDX_WIDTH);
+    static_assert(sizeof(C::DefaultLinearIndex) * CHAR_BIT == DNDS_CAUCHY_LINEAR_IDX_WIDTH);
+}
+
 TEST_CASE("Optional inverse refinement repairs the SST action and preserves truncated subspaces")
 {
     const auto a = CauchyTest::InverseRefinementBlock();

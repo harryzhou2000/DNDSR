@@ -25,6 +25,7 @@ namespace DNDS::CFV
         Runtime::ExecutionContext _context;
         std::vector<Entry<real>> _real;
         std::vector<Entry<index>> _indices;
+        std::vector<Entry<std::int32_t>> _indices32;
         template <class T>
         Runtime::Array<T> PlaceImpl(const Runtime::Array<T> &source, std::vector<Entry<T>> &entries)
         {
@@ -63,9 +64,11 @@ namespace DNDS::CFV
         Runtime::Device Device() const { return _device; }
         Runtime::Array<real> Place(const Runtime::Array<real> &source) { return PlaceImpl(source, _real); }
         Runtime::Array<index> Place(const Runtime::Array<index> &source) { return PlaceImpl(source, _indices); }
+        Runtime::Array<std::int32_t> Place(const Runtime::Array<std::int32_t> &source) { return PlaceImpl(source, _indices32); }
         /// Seed a previously placed owner buffer (e.g. face RHS basis). The
         /// caller guarantees that placed is the unchanged copy of source.
         void Seed(const Runtime::Array<real> &source, const Runtime::Array<real> &placed) { SeedImpl(source, placed, _real); }
+        void Seed(const Runtime::Array<std::int32_t> &source, const Runtime::Array<std::int32_t> &placed) { SeedImpl(source, placed, _indices32); }
         void Seed(const Runtime::Array<index> &source, const Runtime::Array<index> &placed) { SeedImpl(source, placed, _indices); }
     };
 
@@ -92,7 +95,7 @@ namespace DNDS::CFV
         Runtime::VersionStamp _stamp;
         Geom::EntitySpace _cellSpace;
         Algebra::DofSpace _space;
-        Runtime::Array<index> _cells, _basisRows, _outputRows;
+        Runtime::Array<LocalIndex> _cells, _basisRows, _outputRows;
         Runtime::Array<real> _points, _basis, _moments, _cellCent, _cellScale, _empty;
         int _dimension = 0, _degree = 0, _modes = 0, _cachedDerivatives = 0;
         bool _needsGhost = false;
@@ -121,8 +124,9 @@ namespace DNDS::CFV
             Runtime::Array<index> rows;
             int derivatives;
         };
+        template <class CellIndex>
         PolynomialSamplingPlan(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
-                               const Runtime::Array<index> &cells, const Runtime::Array<real> &points, bool cacheDerivatives,
+                               const Runtime::Array<CellIndex> &cells, const Runtime::Array<real> &points, bool cacheDerivatives,
                                Runtime::ExecutionContext sourceContext, std::optional<SharedBasisInput> sharedBasis);
         void NameOwnedBuffers() const;
         void FreezeBasis();
@@ -144,6 +148,11 @@ namespace DNDS::CFV
         PolynomialSamplingPlan(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
                                const Runtime::Array<index> &cells, const Runtime::Array<real> &points, bool cacheDerivatives,
                                Runtime::ExecutionContext sourceContext);
+#if DNDS_CFV_LOCAL_IDX_WIDTH == 32
+        PolynomialSamplingPlan(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
+                               const Runtime::Array<LocalIndex> &cells, const Runtime::Array<real> &points, bool cacheDerivatives,
+                               Runtime::ExecutionContext sourceContext);
+#endif
         /// Construction remains CPU setup. With a resident reconstruction,
         /// sourceContext explicitly orders the temporary moments/metric download;
         /// it never downloads matrices or solution fields. Placed() publishes

@@ -45,7 +45,7 @@ namespace DNDS::CFV::Detail
             Math::LimitGradientCell<Components, Dimension>(plan, vectors, values, output, cell, scratch);
     }
     template <int Components>
-    __global__ void EvaluateRows(GradientKernelView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+    __global__ void EvaluateRows(GradientKernelView plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                                  GradientField mean, GradientInput boundary, GradientOutput output)
     {
         for (index iWork = index(blockIdx.x) * blockDim.x + threadIdx.x; iWork < selection.RowCount(); iWork += index(gridDim.x) * blockDim.x)
@@ -62,14 +62,14 @@ namespace DNDS::CFV::Detail
                 Math::EvaluateGradientCell(plan, vectors, mean, boundary, output, selection.RowAt(iWork), Components);
         }
     }
-    __global__ void EvaluateRowsDynamic(GradientKernelView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+    __global__ void EvaluateRowsDynamic(GradientKernelView plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                                         GradientField mean, GradientInput boundary, GradientOutput output, index components)
     {
         for (index iWork = index(blockIdx.x) * blockDim.x + threadIdx.x; iWork < selection.RowCount(); iWork += index(gridDim.x) * blockDim.x)
             Math::EvaluateGradientCell(plan, vectors, mean, boundary, output, selection.RowAt(iWork), components);
     }
     template <int Components, int Dimension>
-    __global__ void EvaluateBarthRows(GradientKernelView plan, GradientBarthGeometry geometry, Runtime::RowSelection selection,
+    __global__ void EvaluateBarthRows(GradientKernelView plan, GradientBarthGeometry geometry, LocalRowSelection selection,
                                       DevicePeriodicBlocks vectors, GradientField mean, GradientInput boundary,
                                       GradientOutput raw, GradientOutput limited)
     {
@@ -83,7 +83,7 @@ namespace DNDS::CFV::Detail
                 Math::EvaluateGradientBarthCell<Components, Dimension>(plan, geometry, vectors, mean, boundary, raw, limited, selection.RowAt(row));
     }
     void LaunchGradientBarth(R::ExecutionContext context, GradientKernelView plan, GradientBarthGeometry geometry,
-                             Runtime::RowSelection selection, DevicePeriodicBlocks vectors, GradientField mean,
+                             LocalRowSelection selection, DevicePeriodicBlocks vectors, GradientField mean,
                              GradientInput boundary, GradientOutput raw, GradientOutput limited)
     {
         R::ValidateViewDevices(context.device, plan, geometry, selection, vectors, mean, boundary, raw, limited);
@@ -126,7 +126,7 @@ namespace DNDS::CFV::Detail
         for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < output.RowCount(); iRow += index(gridDim.x) * blockDim.x)
             Math::ConvertGradientRow(cells, input, output, iRow, firstCell, dimension, modes, toCoefficients, firstComponent, componentCount);
     }
-    void LaunchGradient(R::ExecutionContext context, GradientKernelView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+    void LaunchGradient(R::ExecutionContext context, GradientKernelView plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                         GradientField mean, GradientInput boundary, GradientOutput output)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA gradient needs a CUDA stream");
@@ -183,7 +183,7 @@ namespace DNDS::CFV::Detail
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA gradient conversion launch failed");
     }
     template <int Components>
-    __global__ void LimitRows(GradientLimiterView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+    __global__ void LimitRows(GradientLimiterView plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                               GradientLimiterValues values, GradientOutput output, R::ArrayView<int> status)
     {
         if (status(0, 0))
@@ -195,7 +195,7 @@ namespace DNDS::CFV::Detail
             else
                 LimitKnownRow<Components, 2>(plan, vectors, values, output, selection.RowAt(iWork), {scratch, 6 * Components * 3});
     }
-    __global__ void LimitRowsDynamic(GradientLimiterView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+    __global__ void LimitRowsDynamic(GradientLimiterView plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                                      GradientLimiterValues values, GradientOutput output, R::ArrayView<int> status,
                                      real *scratchPool, index scratchStride)
     {
@@ -212,7 +212,7 @@ namespace DNDS::CFV::Detail
             if (!isfinite(indicator(iCell, 0)))
                 atomicExch(&status(0, 0), 1);
     }
-    void LaunchGradientLimiter(R::ExecutionContext context, GradientLimiterView plan, Runtime::RowSelection selection,
+    void LaunchGradientLimiter(R::ExecutionContext context, GradientLimiterView plan, LocalRowSelection selection,
                                DevicePeriodicBlocks vectors, GradientLimiterValues values, GradientOutput output, R::ArrayView<int> status)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA gradient limiter needs a CUDA stream");

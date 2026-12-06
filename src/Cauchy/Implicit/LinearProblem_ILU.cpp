@@ -1,5 +1,6 @@
 #include "Cauchy/Implicit/LinearProblem.hpp"
 #include "DNDS/Core/Algorithm.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Implicit/CPU/LinearBlockKernels.hpp"
@@ -21,9 +22,10 @@ namespace DNDS::Cauchy
     {
         std::shared_ptr<Direct::SerialSymLUStructure> symbolic;
         std::unique_ptr<Direct::NativeBlockLU> factors;
-        LinearPatternStorage factorMapping;
+        R::Array<LocalIndex> factorMapping;
+        std::vector<LocalIndex> forwardCore, backwardCore;
         // Per physical row, lower then upper factor slots map to immutable
-        // operator-column slots. UnInitIndex denotes structural fill-in.
+        // operator-column slots. A negative slot denotes structural fill-in.
         uint64_t diagonalVersion = 0, offDiagonalVersion = 0;
         bool current = false;
         // Opt-in local attribution only: no additional collective or change
@@ -121,28 +123,38 @@ namespace DNDS::Cauchy
         if (coreFirst)
             prepared->symbolic->SetCoreFirstOrdering(Core(), parts);
         prepared->symbolic->ObtainSymmetricSymbolicFactorization(adjacency, parts, fill, false);
-        std::vector<std::vector<index>> sourceBlocks(rows);
-        std::vector<index> forwardCore, backwardCore;
+        std::vector<size_t> rowLengths(rows);
         for (index iCell = 0; iCell < rows; ++iCell)
+            rowLengths[iCell] = IndexBounds::Add<size_t>(prepared->symbolic->lowerTriStructure[iCell].size(),
+                                                         prepared->symbolic->upperTriStructure[iCell].size(), "Cauchy ILU factor row");
+        prepared->factorMapping = R::Array<LocalIndex>(R::RowLayout::Ragged(rowLengths));
+        prepared->factorMapping.SetName("Cauchy/linear/ILU/sourceSlots", DNDS_ALLOCATION_SITE());
         {
-            auto &slots = sourceBlocks[iCell];
-            const auto &source = pattern.columns[iCell];
-            const auto &lower = prepared->symbolic->lowerTriStructure[iCell];
-            const auto &upper = prepared->symbolic->upperTriStructure[iCell];
-            slots.reserve(lower.size() + upper.size());
-            for (const auto *columns : {&lower, &upper})
-                for (const auto column : *columns)
-                {
-                    const auto found = std::lower_bound(source.begin(), source.end(), column);
-                    slots.push_back((found != source.end() && *found == column) ? index(found - source.begin()) : UnInitIndex);
-                }
+            auto write = prepared->factorMapping.Write();
+            const auto slots = write.View<R::CSRRows>();
+            for (index iCell = 0; iCell < rows; ++iCell)
+            {
+                const auto source = pattern.columns[iCell];
+                const auto &lower = prepared->symbolic->lowerTriStructure[iCell];
+                const auto &upper = prepared->symbolic->upperTriStructure[iCell];
+                index j = 0;
+                for (const auto *columns : {&lower, &upper})
+                    for (const auto column : *columns)
+                    {
+                        const auto found = std::lower_bound(source.begin(), source.end(), column);
+                        slots(iCell, j++) = found != source.end() && *found == column ? IndexBounds::Cast<LocalIndex>(found - source.begin(), "Cauchy ILU source slot") : LocalIndex(-1);
+                    }
+            }
         }
         if (fill >= 0)
         {
-            forwardCore = prepared->symbolic->ReadySolveRows(Core(), true);
-            backwardCore = prepared->symbolic->ReadySolveRows(forwardCore, false);
+            // The factor's row space also bounds both traversal lists.
+            IndexBounds::Cast<LocalIndex>(rows, "Cauchy ILU traversal rows");
+            const auto forward = prepared->symbolic->ReadySolveRows(Core(), true);
+            const auto backward = prepared->symbolic->ReadySolveRows(forward, false);
+            prepared->forwardCore.assign(forward.begin(), forward.end());
+            prepared->backwardCore.assign(backward.begin(), backward.end());
         }
-        prepared->factorMapping = LinearPatternStorage(sourceBlocks, {}, {}, forwardCore, backwardCore);
         prepared->factors = std::make_unique<Direct::NativeBlockLU>(prepared->symbolic, _components);
         _ilu = std::move(prepared);
     }
@@ -165,10 +177,10 @@ namespace DNDS::Cauchy
         // Only the fully decoupled approximate operator closes exactly under
         // that representation; other projections need an explicit policy.
         const auto mappingRead = _ilu->factorMapping.Read();
-        const auto mapping = mappingRead.View();
+        const auto mapping = mappingRead.View<R::CSRRows>();
         _ilu->factors->FillAndFactorize([&](const auto &matrix)
                                         {
-            CPU::FillLinearFactor(d, offDiagonal.View(), matrix, mapping.columns, _components,
+            CPU::FillLinearFactor(d, offDiagonal.View(), matrix, mapping, _components,
                                   _diagonalStorage == DiagonalStorage::Block, _rowMajorBlocks);
             gathered = profile ? Clock::now() : Clock::time_point{}; });
         _ilu->diagonalVersion = _diagonal.Version();
@@ -207,12 +219,12 @@ namespace DNDS::Cauchy
     std::vector<index> LinearProblemContext::ILUForwardCore() const
     {
         DNDS_check_throw_info(_ilu, "ILU structure is not prepared");
-        return _ilu->factorMapping.CopyCore();
+        return {_ilu->forwardCore.begin(), _ilu->forwardCore.end()};
     }
     std::vector<index> LinearProblemContext::ILUBackwardCore() const
     {
         DNDS_check_throw_info(_ilu, "ILU structure is not prepared");
-        return _ilu->factorMapping.CopyDependent();
+        return {_ilu->backwardCore.begin(), _ilu->backwardCore.end()};
     }
     void LinearProblemContext::ApplyILU(const Field &rhs, Field &forward, Field &output) const
     {

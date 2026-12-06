@@ -31,14 +31,15 @@ namespace DNDS::Cauchy::CUDA
                         forward(iFace, j) = inverse(iFace, j) = (j % 6 == 0);
                 status(iFace, 0) = {};
                 fallback(iFace, 0) = 0;
-                if (stencil.routing(iFace, 0).auxiliaryFace == UnInitIndex)
+                if (stencil.routing(iFace, 0).auxiliaryFace == FaceRouting::Absent)
                     continue;
                 const auto parents = stencil.topology.FaceCells(iFace);
                 const auto left = Load(mean, parents[0]);
                 auto right = parents[1] == UnInitIndex ? left : Load(mean, parents[1]);
-                if (parents[1] != UnInitIndex && stencil.metric.periodic.Rotates(iFace))
+                const bool mirror = parents[1] == UnInitIndex && stencil.MirrorsBoundary(iFace);
+                if (mirror || (parents[1] != UnInitIndex && stencil.metric.periodic.Rotates(iFace)))
                 {
-                    const auto rotation = stencil.metric.periodic.OtherRotation(iFace, 0);
+                    const auto rotation = mirror ? stencil.metric.boundaryFlags.Reflection(iFace) : stencil.metric.periodic.OtherRotation(iFace, 0);
                     const auto original = right;
                     for (int i = 0; i < 3; ++i)
                     {

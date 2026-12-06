@@ -232,10 +232,10 @@ namespace DNDS::CFV
                                   "gradient limiter scratch aliases an operand");
         auto geometry = std::make_shared<FiniteVolumeTopologyRead>(_data->metrics.AcquireTopologyRead());
         const auto &selected = _data->regionRows.Get(region);
-        R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, dimension, first, count, threshold, centerWeight, activated = bool(indicator)](R::ExecutionContext context, auto offsets, auto codes, auto parameters, auto rows, auto starts, auto owned, auto ghost, auto forward, auto inverse, auto activation, auto output, auto scratch, auto status)
+        R::SubmitArrays(engine, stream, [geometry, flags = _data->metrics.BoundaryFlags(), shape = selected.shape, dimension, first, count, threshold, centerWeight, activated = bool(indicator)](R::ExecutionContext context, auto offsets, auto codes, auto parameters, auto rows, auto starts, auto owned, auto ghost, auto forward, auto inverse, auto activation, auto output, auto scratch, auto status)
                         {
-                            const Detail::GradientLimiterView plan{offsets, geometry->View(), {codes, parameters}, int(dimension)};
-                            const Runtime::RowSelection selection{shape, rows};
+                            const Detail::GradientLimiterView plan{offsets, geometry->View(), {codes, parameters}, int(dimension), flags};
+                            const LocalRowSelection selection{shape, rows};
                             const Detail::GradientLimiterValues values{{owned, ghost}, forward, inverse, activation, first, count, threshold, centerWeight, activated};
                             if (context.device == R::Device::Host())
                                 Detail::LimitGradient(plan, selection, {{starts.data, starts.RowCount()}}, values, output, scratch);

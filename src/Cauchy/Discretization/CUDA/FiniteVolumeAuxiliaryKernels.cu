@@ -61,7 +61,7 @@ namespace DNDS::Cauchy::CUDA
         {
             const auto &stencil = request.stencil(0, 0);
             const auto &metric = stencil.metric;
-            const auto iFace = stencil.stencilFaces(iAux, 0), first = metric.FaceQuadratureBegin(iFace);
+            const index iFace = stencil.stencilFaces(iAux, 0), first = metric.FaceQuadratureBegin(iFace);
             const auto anchor = stencil.RHSFaceSample(iFace, 0, first);
             const auto left = Load<Components, Mechanical>(request.state, anchor.cell);
             const auto leftResult = Prepared<Components, Mechanical>(request, left, anchor.cell);
@@ -82,7 +82,7 @@ namespace DNDS::Cauchy::CUDA
                 {
                     // Match CPU EvaluateDt semantics: physical BCs use the
                     // owned mean; only an interface uses supplied remote data.
-                    interface = request.conditions(sample.condition, 0) == BoundaryKind::Interface;
+                    interface = request.conditions(sample.zoneSlot, 0) == BoundaryKind::Interface;
                     if (interface)
                     {
                         if (sample.boundaryPoint < 0 || sample.boundaryPoint >= request.incoming.RowCount())

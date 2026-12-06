@@ -29,7 +29,7 @@ TEST_CASE("Complete-face packages preserve mixed rules tails and bounded point t
     std::vector<I> counts;
     for (I iFace = 0; iFace < 43; ++iFace)
         counts.push_back(std::array<I, 5>{9, 4, 1, 81, 300}[iFace % 5]);
-    R::Array<I> host(R::RowLayout::Dense(counts.size(), 1));
+    R::Array<DNDS::Cauchy::LocalIndex> host(R::RowLayout::Dense(counts.size(), 1));
     {
         auto write = host.Write();
         for (I iFace = 0; iFace < I(counts.size()); ++iFace)
@@ -85,7 +85,7 @@ TEST_CASE("Nine-point packages pack tightly across warps within the CTA budget")
     CauchyTest::NonDefaultCUDAStream nonDefaultStream;
     const auto context = nonDefaultStream.Context();
     std::vector<I> counts(40, 9);
-    R::Array<I> empty(R::RowLayout::Dense(0, 1), device);
+    R::Array<DNDS::Cauchy::LocalIndex> empty(R::RowLayout::Dense(0, 1), device);
     const auto all = R::RowSelectionShape::AllRows(I(counts.size()));
     {
         K::RHSKernelControls controls;

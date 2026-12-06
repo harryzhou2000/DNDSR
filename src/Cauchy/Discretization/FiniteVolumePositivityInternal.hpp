@@ -20,7 +20,7 @@ namespace DNDS::Cauchy
         FiniteVolumeStencilStorage::ReadAccess stencil;
         std::optional<CFV::ReconstructionBasisRead> hostBasis;
         std::optional<CFV::ReconstructionResidentRead> residentBasis;
-        std::optional<R::Array<index>::ReadLease> volumeOffsets;
+        std::optional<R::Array<LocalIndex>::ReadLease> volumeOffsets;
         std::optional<R::Array<real>::ReadLease> volumePoints, volumeBasis;
         ModalPositivityGeometry geometry;
         // The CPU summary is published by a queued host callback. Its small

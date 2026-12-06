@@ -81,7 +81,7 @@ namespace DNDS::Cauchy::CUDA
     /// of the lower order optionally chosen for spatial residual integration.
     struct FlowProfileQuadrature
     {
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<4>> points;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cells;
         void ValidateDevice(Runtime::Device device) const

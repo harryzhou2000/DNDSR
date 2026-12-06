@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSFacePackages.hpp"
 
@@ -18,7 +19,7 @@ namespace DNDS::Cauchy::CUDA
     using RHSInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using RHSOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using RHSField = Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
-    using RHSIndices = Runtime::RowSelection;
+    using RHSIndices = LocalRowSelection;
     using RHSStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
     /// Immutable borrowed numerical geometry; no field values, physics workers
@@ -28,7 +29,7 @@ namespace DNDS::Cauchy::CUDA
     struct RHSGeometry
     {
         FiniteVolumeStencilView stencil;
-        Runtime::ArrayView<const index, false, Runtime::FixedRows<1>> faceOffsets;
+        Runtime::ArrayView<const CFV::LocalIndex, false, Runtime::FixedRows<1>> faceOffsets;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellCent;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellBary;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<7>> quadrature;

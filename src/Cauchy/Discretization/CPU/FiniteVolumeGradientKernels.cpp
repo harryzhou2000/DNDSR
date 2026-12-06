@@ -6,7 +6,7 @@ namespace DNDS::Cauchy::CPU
 {
     void LimitMatrixFreePhysicalGradients(FiniteVolumeStencilView stencil, CFV::Detail::GradientField raw,
                                           GradientReadView compact, GradientWriteView destination,
-                                          Runtime::RowSelection selected, int dimension, index first,
+                                          LocalRowSelection selected, int dimension, index first,
                                           real centerWeight, GradientWriteView scratch)
     {
         Runtime::ValidateViewDevices(Runtime::Device::Host(), raw, compact, destination, selected, scratch);
@@ -14,7 +14,7 @@ namespace DNDS::Cauchy::CPU
                                   compact.Width() == CompactGradientCharacteristics::Width &&
                                   dimension >= 2 && dimension <= 3 && first >= 0 && (first + 5) * dimension <= raw.owned.Width(),
                               "CPU matrix-free WBAP shape differs");
-        const CFV::Detail::GradientLimiterView plan{{}, stencil.topology, stencil.metric.periodic, dimension};
+        const CFV::Detail::GradientLimiterView plan{{}, stencil.topology, stencil.metric.periodic, dimension, stencil.metric.boundaryFlags};
         const CFV::Detail::GradientLimiterValues values{raw, {}, {}, {}, first, 5, 0, centerWeight, false};
         const index vectorStart = first + 1;
         const CFV::Detail::GradientVectorRanges vectors{{&vectorStart, 1}};
@@ -52,17 +52,20 @@ namespace DNDS::Cauchy::CPU
                 for (rowsize slot = 0; slot < rowsize(request.stencil.topology.CellFaces(iCell).size()); ++slot)
                 {
                     const auto sample = request.stencil.GradientSample(iCell, slot);
-                    if (sample.other != UnInitIndex)
+                    const bool mirror = sample.other == UnInitIndex && request.stencil.mirrorBarthBounds && request.stencil.MirrorsBoundary(sample.face);
+                    if (mirror || sample.other != UnInitIndex)
                     {
+                        const index other = mirror ? iCell : sample.other;
                         for (index j = 0; j < components; ++j)
-                            neighbor[j] = request.means(sample.other, j);
-                        if (sample.changesFrame)
+                            neighbor[j] = request.means(other, j);
+                        if (mirror || sample.changesFrame)
                             for (const index first : request.vectorStarts)
                             {
                                 const Geom::tPoint value{
                                     neighbor[first], neighbor[first + 1],
                                     neighbor[first + 2]};
-                                const Geom::tPoint rotated = Eigen::Map<const Geom::tGPoint>(sample.rotation.data()) * value;
+                                const Geom::tGPoint rotation = mirror ? request.stencil.metric.boundaryFlags.Reflection(sample.face) : Eigen::Map<const Geom::tGPoint>(sample.rotation.data()).eval();
+                                const Geom::tPoint rotated = rotation * value;
                                 for (int d = 0; d < 3; ++d)
                                     neighbor[first + d] = rotated[d];
                             }

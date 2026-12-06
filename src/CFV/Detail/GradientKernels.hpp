@@ -1,13 +1,16 @@
 #pragma once
+#include "CFV/Detail/LocalRows.hpp"
 
 #include "CFV/Detail/ReconstructionDeviceView.hpp"
 #include "CFV/Math/FaceGeometry.hpp"
 #include "DNDS/Runtime/Storage/Buffer.hpp"
 #include "DNDS/Core/Span.hpp"
 
+#include "CFV/Math/BoundaryFaceFlags.hpp"
+
 namespace DNDS::CFV::Detail
 {
-    using GradientIndices = Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+    using GradientIndices = Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using GradientField = Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     using GradientInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     using GradientOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
@@ -42,9 +45,9 @@ namespace DNDS::CFV::Detail
         }
     };
 
-    void EvaluateGradient(GradientKernelView plan, Runtime::RowSelection selection, GradientVectorRanges vectors,
+    void EvaluateGradient(GradientKernelView plan, LocalRowSelection selection, GradientVectorRanges vectors,
                           GradientField mean, GradientInput boundary, GradientOutput output);
-    void LaunchGradient(Runtime::ExecutionContext context, GradientKernelView plan, Runtime::RowSelection selection, DevicePeriodicBlocks vectors,
+    void LaunchGradient(Runtime::ExecutionContext context, GradientKernelView plan, LocalRowSelection selection, DevicePeriodicBlocks vectors,
                         GradientField mean, GradientInput boundary, GradientOutput output);
 
     struct GradientBarthGeometry
@@ -52,9 +55,9 @@ namespace DNDS::CFV::Detail
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> centers, faces;
         void ValidateDevice(Runtime::Device device) const { Runtime::ValidateViewDevices(device, centers, faces); }
     };
-    void EvaluateGradientBarth(GradientKernelView, GradientBarthGeometry, Runtime::RowSelection, GradientVectorRanges,
+    void EvaluateGradientBarth(GradientKernelView, GradientBarthGeometry, LocalRowSelection, GradientVectorRanges,
                                GradientField, GradientInput, GradientOutput raw, GradientOutput limited);
-    void LaunchGradientBarth(Runtime::ExecutionContext, GradientKernelView, GradientBarthGeometry, Runtime::RowSelection,
+    void LaunchGradientBarth(Runtime::ExecutionContext, GradientKernelView, GradientBarthGeometry, LocalRowSelection,
                              DevicePeriodicBlocks, GradientField, GradientInput, GradientOutput raw, GradientOutput limited);
 
     /// Linear-mode projection. toCoefficients scales gradients by the isotropic
@@ -73,6 +76,7 @@ namespace DNDS::CFV::Detail
         Geom::CellFaceIncidenceView topology;
         FacePeriodicView periodic;
         int dimension = 0;
+        BoundaryFaceFlagsView boundaryFlags;
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, offsets, topology, periodic);
@@ -96,8 +100,8 @@ namespace DNDS::CFV::Detail
     };
     /// scratch is a reserved CPU-worker table with six gradient-width segments
     /// per row. CUDA uses bounded thread-local scratch for 4 to 7 components.
-    void LimitGradient(GradientLimiterView plan, Runtime::RowSelection selection, GradientVectorRanges vectors,
+    void LimitGradient(GradientLimiterView plan, LocalRowSelection selection, GradientVectorRanges vectors,
                        GradientLimiterValues values, GradientOutput output, GradientOutput scratch);
-    void LaunchGradientLimiter(Runtime::ExecutionContext context, GradientLimiterView plan, Runtime::RowSelection selection,
+    void LaunchGradientLimiter(Runtime::ExecutionContext context, GradientLimiterView plan, LocalRowSelection selection,
                                DevicePeriodicBlocks vectors, GradientLimiterValues values, GradientOutput output, Runtime::ArrayView<int> status);
 }

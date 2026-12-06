@@ -24,6 +24,34 @@ mean + independent center traces -> selected gradient -> Barth or gradient WBAP 
                                 existing final high-order positivity limiting
 ```
 
+## Optional reflected WBAP boundary candidates
+
+`numerics.wbapMirrorBoundaries` selects stationary slip or symmetry zones for
+both physical-gradient WBAP and modal WBAP. A zone override takes precedence
+over the boundary kind. The default selection is empty. For example, this selects
+zone 22 alone.
+
+```json
+{"wbapMirrorBoundaries": {"zones": {"22": true}}}
+```
+
+Let $x_f$ be the face center and $n$ the unit face-averaged normal. The reflection
+matrix is $H=I-2nn^T$ and the reflected point is $M(x)=x_f+H(x-x_f)$.
+A scalar candidate has value $q(M(x))$. A vector candidate has value
+$H u(M(x))$. For a gradient with vector components in its rows, the vector
+gradient therefore transforms as $H(\nabla u)H^T$. The modal candidate uses
+the same reflection of the entire polynomial, including translation between
+the cell center and its image. Conservative momentum or ACM velocity uses
+vector parity. Density, total energy and passive turbulence variables use
+scalar parity.
+
+Both limiters read the owner's frozen values on a selected face. Modal WBAP
+uses the existing secondary change-of-basis matrix for that incidence.
+When the P1 limiter is `WBAP_Barth`, the Barth bounds include the reflected
+neighbor mean as well. This selection affects limiter candidates. Physical
+boundary fluxes and the shock/contact sensor still use their own operators.
+The implementation supports a stationary wall in a stationary frame.
+
 ## Responsibility and indexing
 
 CFV owns generic scalar sensor mathematics, immutable neighbor stencils and

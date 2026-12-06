@@ -31,6 +31,8 @@ TEST_CASE("Canonical incidence projection shares host rows and guards source num
         REQUIRE(flat);
         const auto flatRead = flat->Read();
         CHECK(flatRead.View().data == projected.cellFaceNeighbors.owned.data);
+        const auto packed = projection.PackedOwnedNeighbors(flat->RowCount());
+        CHECK(packed.Read().View().data == flatRead.View().data);
         DNDS::index entry = 0;
         for (DNDS::index cell = 0; cell < canonical.cellFaces.owned.RowCount(); ++cell)
             for (DNDS::rowsize slot = 0; slot < canonical.CellFaces(cell).size(); ++slot)

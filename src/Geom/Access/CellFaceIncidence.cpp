@@ -1,6 +1,7 @@
 #include "Geom/Access/CellFaceIncidence.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Unstructured/UnstructuredMeshSnapshot.hpp"
+#include <mutex>
 
 namespace DNDS::Geom
 {
@@ -38,6 +39,9 @@ namespace DNDS::Geom
         FrozenPair<ElemInfo> faceInfo;
         std::optional<FrozenPair<NodePeriodicBits>> bits;
         std::optional<FrozenPair<index>> neighbors;
+        std::shared_ptr<const Data> hostForPacking;
+        mutable std::mutex packedMutex;
+        mutable std::optional<Runtime::Array<index>> packedNeighbors;
         CellFaceIncidenceView view;
 
         Data(std::shared_ptr<UnstructuredMesh> mesh, Runtime::VersionStamp generation, Runtime::Device where,
@@ -97,6 +101,8 @@ namespace DNDS::Geom
         auto data = std::make_shared<CellFaceIncidenceRead::Data>(_data->source, _data->stamp, device,
                                                                   _data->cellFaces.Placed(device, context, "cellFaces"), _data->faceCells.Placed(device, context, "faceCells"),
                                                                   _data->faceInfo.Placed(device, context, "faceInfo"), std::move(images), std::move(neighbors));
+        if (device != Runtime::Device::Host() && !SharedOwnedNeighbors())
+            data->hostForPacking = _data->device == Runtime::Device::Host() ? _data : _data->hostForPacking;
         return CellFaceIncidenceStorage(std::move(data));
     }
 
@@ -157,6 +163,43 @@ namespace DNDS::Geom
         return Runtime::Array<index>::FromStorage(Runtime::RowLayout::Dense(layout.Elements(), 1),
                                                   array.SharedStorage()->Values());
     }
+    Runtime::Array<index> CellFaceIncidenceStorage::PackedOwnedNeighbors(index incidences) const
+    {
+        if (auto flat = SharedOwnedNeighbors())
+        {
+            DNDS_check_throw_info(flat->RowCount() == incidences, "flat Geom neighbor incidence count differs");
+            return *flat;
+        }
+        std::lock_guard<std::mutex> lock(_data->packedMutex);
+        if (!_data->packedNeighbors)
+        {
+            if (_data->device == Runtime::Device::Host())
+            {
+                Runtime::Array<index> packed(Runtime::RowLayout::Dense(incidences, 1));
+                auto write = packed.Write();
+                const auto result = write.View<Runtime::FixedRows<1>>();
+                index position = 0;
+                for (index cell = 0; cell < _data->cellFaces.values.owned.RowCount(); ++cell)
+                {
+                    const auto faces = _data->view.CellFaces(cell);
+                    DNDS_check_throw_info(index(faces.size()) <= incidences - position, "undersized Geom neighbor incidence table");
+                    for (rowsize slot = 0; slot < faces.size(); ++slot)
+                        result(position++, 0) = _data->view.CellFaceOther(cell, faces[slot], slot);
+                }
+                DNDS_check_throw_info(position == incidences, "oversized Geom neighbor incidence table");
+                _data->packedNeighbors.emplace(std::move(packed));
+            }
+            else
+            {
+                DNDS_check_throw_info(_data->hostForPacking, "missing host geometry for flat neighbor projection");
+                const auto host = CellFaceIncidenceStorage(_data->hostForPacking).PackedOwnedNeighbors(incidences);
+                _data->packedNeighbors = host.To(_data->device, {_data->device, nullptr});
+            }
+            _data->packedNeighbors->SetName("Geom/cellFaceIncidences/flatNeighbors", DNDS_ALLOCATION_SITE());
+        }
+        DNDS_check_throw_info(_data->packedNeighbors->RowCount() == incidences, "shared Geom neighbor incidence count differs");
+        return *_data->packedNeighbors;
+    }
     void CellFaceIncidenceStorage::VisitAllocations(const std::function<void(uint64_t, size_t, Runtime::Device)> &visitor) const
     {
         DNDS_check_throw_info(_data, "cell-face incidence publication is empty");
@@ -167,5 +210,12 @@ namespace DNDS::Geom
             _data->bits->Visit(visitor);
         if (_data->neighbors)
             _data->neighbors->Visit(visitor);
+        std::optional<Runtime::Array<index>> packed;
+        {
+            std::lock_guard<std::mutex> lock(_data->packedMutex);
+            packed = _data->packedNeighbors;
+        }
+        if (packed)
+            packed->SharedStorage()->VisitAllocations(visitor);
     }
 }

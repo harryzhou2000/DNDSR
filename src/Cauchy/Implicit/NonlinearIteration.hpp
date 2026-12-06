@@ -46,9 +46,7 @@ namespace DNDS::Cauchy::NonlinearDetail
         result.diagonal = table(settings.matrixStorage.diagonal);
         result.inverse = table(settings.matrixStorage.inverse);
         result.offDiagonal = table(settings.matrixStorage.offDiagonal);
-        result.indices = settings.matrixStorage.indices == "int32" || (settings.matrixStorage.indices == "auto" && amg)
-                             ? LinearIndexStorage::Int32
-                             : LinearIndexStorage::Int64;
+        result.indices = ResolveLinearIndices(settings.matrixStorage.indices);
         result.rowMajorBlocks = amg;
         result.cpuAMG = EffectiveLinearProvider(settings) == "amg";
         DNDS_check_throw_info(settings.matrixStorage.amgxStorage == "upload" ||

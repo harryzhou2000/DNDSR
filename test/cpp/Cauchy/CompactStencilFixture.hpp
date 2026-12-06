@@ -8,6 +8,8 @@ namespace CauchyTest
 {
     namespace CompactR = DNDS::Runtime;
     using CompactIndex = DNDS::index;
+    using CauchySlot = DNDS::Cauchy::LocalIndex;
+    using CFVSlot = DNDS::CFV::LocalIndex;
 
     /** Numerical-leaf fixture with the production compact topology/metric
      * representation. It does not pretend to validate mesh construction.
@@ -25,7 +27,7 @@ namespace CauchyTest
             std::vector<std::array<CompactIndex, 2>> faceCells;
             std::vector<int> zones;
             std::vector<DNDS::real> cells, faceMetrics, quadrature, distances;
-            std::vector<CompactIndex> faceOffsets;
+            std::vector<CFVSlot> faceOffsets;
             std::vector<uint8_t> codes;
             DNDS::CFV::FacePeriodicParameters parameters;
             std::vector<DNDS::Cauchy::FaceRouting> routing;
@@ -34,7 +36,9 @@ namespace CauchyTest
         };
 
     private:
-        CompactR::Array<CompactIndex> _cellFaces, _faceCells, _faceOffsets, _incidenceOffsets,
+        CompactR::Array<CompactIndex> _cellFaces, _faceCells;
+        CompactR::Array<CFVSlot> _faceOffsets;
+        CompactR::Array<CauchySlot> _incidenceOffsets,
             _columns, _active, _auxiliaryCellFaces, _coreCells, _dependentCells, _coreFaces, _dependentFaces;
         CompactR::Array<DNDS::Geom::NodePeriodicBits> _bits;
         CompactR::Array<DNDS::Geom::ElemInfo> _faceInfo;
@@ -43,7 +47,7 @@ namespace CauchyTest
         CompactR::Array<uint8_t> _codes;
         CompactR::Array<DNDS::CFV::FacePeriodicParameters> _parameters;
         CompactR::Array<DNDS::Cauchy::FaceRouting> _routing;
-        CompactR::Array<CompactIndex> _empty{CompactR::RowLayout::Dense(0, 1)};
+        CompactR::Array<CauchySlot> _empty{CompactR::RowLayout::Dense(0, 1)};
         std::vector<std::shared_ptr<void>> _readOwners;
         DNDS::Cauchy::FiniteVolumeStencilView _view;
         CompactR::MetadataBuffer<DNDS::Cauchy::FiniteVolumeStencilView> _descriptor;
@@ -78,7 +82,8 @@ namespace CauchyTest
             DNDS_assert(input.cells.size() % 8 == 0 && input.faceMetrics.size() == faces * 7 &&
                         input.faceOffsets.size() == faces + 1 && input.quadrature.size() == input.faceOffsets.back() * 7);
             std::vector<size_t> lengths;
-            std::vector<CompactIndex> offsets{0}, columns(faces * 2, DNDS::UnInitIndex), parents, active;
+            std::vector<CauchySlot> offsets{0}, columns(faces * 2, DNDS::Cauchy::FaceRouting::Absent), active;
+            std::vector<CompactIndex> parents;
             std::vector<DNDS::Geom::ElemInfo> info;
             for (const auto &row : input.cellFaces)
             {
@@ -127,27 +132,27 @@ namespace CauchyTest
             }
             if (input.routing.empty())
                 for (CompactIndex iFace = 0; iFace < faces; ++iFace)
-                    input.routing.push_back({iFace, 0, DNDS::UnInitIndex, DNDS::UnInitIndex, DNDS::UnInitIndex});
+                    input.routing.push_back({DNDS::Cauchy::LocalIndex(iFace), 0});
             if (input.codes.empty())
                 input.codes.assign(faces, 0);
             if (input.distances.empty())
                 input.distances.assign(input.faceOffsets.back(), 1);
-            std::vector<CompactIndex> auxiliaryCellFaces;
+            std::vector<CauchySlot> auxiliaryCellFaces;
             for (const auto &row : input.cellFaces)
             {
-                std::vector<CompactIndex> auxiliary;
+                std::vector<CauchySlot> auxiliary;
                 for (const auto iFace : row)
                     auxiliary.push_back(input.routing[iFace].auxiliaryFace);
                 std::sort(auxiliary.begin(), auxiliary.end());
                 auxiliaryCellFaces.insert(auxiliaryCellFaces.end(), auxiliary.begin(), auxiliary.end());
             }
-            _auxiliaryCellFaces = Dense<CompactIndex>(1, auxiliaryCellFaces);
+            _auxiliaryCellFaces = Dense<CauchySlot>(1, auxiliaryCellFaces);
             _faceCells = Dense<CompactIndex>(2, parents);
             _faceInfo = Dense<DNDS::Geom::ElemInfo>(1, info);
-            _faceOffsets = Dense<CompactIndex>(1, input.faceOffsets);
-            _incidenceOffsets = Dense<CompactIndex>(1, offsets);
-            _columns = Dense<CompactIndex>(2, columns);
-            _active = Dense<CompactIndex>(1, active);
+            _faceOffsets = Dense<CFVSlot>(1, input.faceOffsets);
+            _incidenceOffsets = Dense<CauchySlot>(1, offsets);
+            _columns = Dense<CauchySlot>(2, columns);
+            _active = Dense<CauchySlot>(1, active);
             const size_t nCells = input.cells.size() / 8;
             const size_t nFaces = static_cast<size_t>(faces);
             std::vector<DNDS::real> cellVol(nCells, 0.0), cellCent(nCells * 3, 0.0),
@@ -186,10 +191,10 @@ namespace CauchyTest
             _codes = Dense<uint8_t>(1, input.codes);
             _parameters = Dense<DNDS::CFV::FacePeriodicParameters>(1, {input.parameters});
             _routing = Dense<DNDS::Cauchy::FaceRouting>(1, input.routing);
-            _coreCells = Dense<CompactIndex>(1, input.coreCells);
-            _dependentCells = Dense<CompactIndex>(1, input.dependentCells);
-            _coreFaces = Dense<CompactIndex>(1, input.coreFaces);
-            _dependentFaces = Dense<CompactIndex>(1, input.dependentFaces);
+            _coreCells = Dense<CauchySlot>(1, {input.coreCells.begin(), input.coreCells.end()});
+            _dependentCells = Dense<CauchySlot>(1, {input.dependentCells.begin(), input.dependentCells.end()});
+            _coreFaces = Dense<CauchySlot>(1, {input.coreFaces.begin(), input.coreFaces.end()});
+            _dependentFaces = Dense<CauchySlot>(1, {input.dependentFaces.begin(), input.dependentFaces.end()});
             _radial = CompactR::Array<DNDS::real>(CompactR::RowLayout::Dense(0, 3));
             const auto place = [&](auto &array)
             {
@@ -234,7 +239,7 @@ namespace CauchyTest
             _view.metric.cellBary = Capture<DNDS::real, CompactR::FixedRows<3>>(_cellBary);
             _view.metric.cellScale = Capture<DNDS::real, CompactR::FixedRows<1>>(_cellScale);
             _view.metric.cellMaxLenScale = Capture<DNDS::real, CompactR::FixedRows<1>>(_cellMaxLenScale);
-            _view.metric.faceOffsets = Capture<CompactIndex, CompactR::FixedRows<1>>(_faceOffsets);
+            _view.metric.faceOffsets = Capture<CFVSlot, CompactR::FixedRows<1>>(_faceOffsets);
             _view.metric.quadrature = Capture<DNDS::real, CompactR::FixedRows<7>>(_quadrature);
             _view.metric.radialMoment = Capture<DNDS::real, CompactR::FixedRows<3>>(_radial);
             _view.metric.faceCent = Capture<DNDS::real, CompactR::FixedRows<3>>(_faceCent);
@@ -242,17 +247,17 @@ namespace CauchyTest
             _view.metric.faceArea = Capture<DNDS::real, CompactR::FixedRows<1>>(_faceArea);
             _view.metric.periodic = {Capture<uint8_t, CompactR::FixedRows<1>>(_codes), Capture<DNDS::CFV::FacePeriodicParameters, CompactR::FixedRows<1>>(_parameters)};
             _view.routing = Capture<DNDS::Cauchy::FaceRouting, CompactR::FixedRows<1>>(_routing);
-            _view.columns = Capture<CompactIndex, CompactR::FixedRows<2>>(_columns);
+            _view.columns = Capture<CauchySlot, CompactR::FixedRows<2>>(_columns);
             _view.viscousDistance = Capture<DNDS::real, CompactR::FixedRows<1>>(_distances);
-            _view.jacobianOffsets = Capture<CompactIndex, CompactR::FixedRows<1>>(_incidenceOffsets);
-            _view.stencilFaces = Capture<CompactIndex, CompactR::FixedRows<1>>(_active);
-            _view.coreCells = Capture<CompactIndex, CompactR::FixedRows<1>>(_coreCells);
-            _view.dependentCells = Capture<CompactIndex, CompactR::FixedRows<1>>(_dependentCells);
-            _view.rhsCoreFaces = _view.auxiliaryCoreFaces = Capture<CompactIndex, CompactR::FixedRows<1>>(_coreFaces);
-            _view.rhsDependentFaces = _view.auxiliaryDependentFaces = Capture<CompactIndex, CompactR::FixedRows<1>>(_dependentFaces);
-            const auto empty = Capture<CompactIndex, CompactR::FixedRows<1>>(_empty);
+            _view.jacobianOffsets = Capture<CauchySlot, CompactR::FixedRows<1>>(_incidenceOffsets);
+            _view.stencilFaces = Capture<CauchySlot, CompactR::FixedRows<1>>(_active);
+            _view.coreCells = Capture<CauchySlot, CompactR::FixedRows<1>>(_coreCells);
+            _view.dependentCells = Capture<CauchySlot, CompactR::FixedRows<1>>(_dependentCells);
+            _view.rhsCoreFaces = _view.auxiliaryCoreFaces = Capture<CauchySlot, CompactR::FixedRows<1>>(_coreFaces);
+            _view.rhsDependentFaces = _view.auxiliaryDependentFaces = Capture<CauchySlot, CompactR::FixedRows<1>>(_dependentFaces);
+            const auto empty = Capture<CauchySlot, CompactR::FixedRows<1>>(_empty);
             _view.auxiliaryCellOffsets = _view.jacobianOffsets;
-            _view.auxiliaryCellFaces = Capture<CompactIndex, CompactR::FixedRows<1>>(_auxiliaryCellFaces);
+            _view.auxiliaryCellFaces = Capture<CauchySlot, CompactR::FixedRows<1>>(_auxiliaryCellFaces);
             _view.auxiliaryInterfaceIndependentFaces = _view.auxiliaryInterfaceFaces = empty;
             _view.interfaceIndependentCells = _view.interfaceCoreCells = empty;
             _view.quadratureBoundaryValues = input.quadratureBoundaryValues;

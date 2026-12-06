@@ -6,14 +6,14 @@
 
 namespace DNDS::CFV::Detail
 {
-    void EvaluateGradient(GradientKernelView plan, Runtime::RowSelection selection, GradientVectorRanges vectors,
+    void EvaluateGradient(GradientKernelView plan, LocalRowSelection selection, GradientVectorRanges vectors,
                           GradientField mean, GradientInput boundary, GradientOutput output)
     {
         Runtime::ValidateViewDevices(Runtime::Device::Host(), plan, selection, mean, boundary, output);
         OMP::ForRows(0, selection.RowCount(), [&](index iWork) noexcept
                      { Math::EvaluateGradientCell(plan, vectors, mean, boundary, output, selection.RowAt(iWork), mean.owned.Width()); });
     }
-    void EvaluateGradientBarth(GradientKernelView plan, GradientBarthGeometry geometry, Runtime::RowSelection selection,
+    void EvaluateGradientBarth(GradientKernelView plan, GradientBarthGeometry geometry, LocalRowSelection selection,
                                GradientVectorRanges vectors, GradientField mean, GradientInput boundary,
                                GradientOutput raw, GradientOutput limited)
     {
@@ -53,7 +53,7 @@ namespace DNDS::CFV::Detail
         OMP::ForRows(0, output.RowCount(), [&](index iRow) noexcept
                      { Math::ConvertGradientRow(cells, input, output, iRow, firstCell, dimension, modes, toCoefficients, firstComponent, componentCount); });
     }
-    void LimitGradient(GradientLimiterView plan, Runtime::RowSelection selection, GradientVectorRanges vectors,
+    void LimitGradient(GradientLimiterView plan, LocalRowSelection selection, GradientVectorRanges vectors,
                        GradientLimiterValues values, GradientOutput output, GradientOutput scratch)
     {
         Runtime::ValidateViewDevices(Runtime::Device::Host(), plan, selection, values, output, scratch);

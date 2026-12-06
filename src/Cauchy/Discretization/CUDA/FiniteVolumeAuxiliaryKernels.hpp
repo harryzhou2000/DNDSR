@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Discretization/PerfectGasKernelPoint.hpp"
 #include "Cauchy/Discretization/ACMKernelPoint.hpp"
@@ -8,7 +9,7 @@
 
 namespace DNDS::Cauchy::CUDA
 {
-    using AuxiliaryIndices = Runtime::RowSelection;
+    using AuxiliaryIndices = LocalRowSelection;
     using AuxiliaryInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using AuxiliaryOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using AuxiliaryStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;

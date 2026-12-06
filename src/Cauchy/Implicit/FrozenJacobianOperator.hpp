@@ -66,7 +66,7 @@ namespace DNDS::Cauchy
         std::vector<std::vector<index>> Columns() const override { return _geometry->_columns->CopyColumns(); }
         index RowNumber() const override { return _geometry->_columnRead.View().ownedRows; }
         index BlockNumber(index iRow) const override { return _geometry->_columnRead.View().columns.RowSize(iRow); }
-        SpanView<const index> ColumnRow(index iRow) const override;
+        LinearColumnsView::Row ColumnRow(index iRow) const override;
         void EvaluateBlock(index, index, Eigen::Ref<Eigen::MatrixXd>) const override;
         void ApplyBlock(index, index, InputVector, Eigen::Ref<Eigen::VectorXd>) const override;
         void SubmitRows(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EvaluatedLinearAction) const override;

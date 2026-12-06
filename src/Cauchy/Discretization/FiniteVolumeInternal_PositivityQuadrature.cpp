@@ -26,8 +26,8 @@ namespace DNDS::Cauchy
         {
             index points = volumeOffsets[size_t(iCell) + 1] - volumeOffsets[size_t(iCell)];
             for (const auto iFace : topology.CellFaces(iCell))
-                points += metric.FaceQuadratureEnd(iFace) - metric.FaceQuadratureBegin(iFace);
-            prepared.rows += points;
+                points = IndexBounds::Add<index>(points, metric.FaceQuadratureEnd(iFace) - metric.FaceQuadratureBegin(iFace), "Cauchy positivity queries per cell");
+            prepared.rows = IndexBounds::Add<index>(prepared.rows, points, "Cauchy logical positivity queries");
             prepared.maximumCellPoints = std::max(prepared.maximumCellPoints, points);
         }
         maximumPositivityPoints = prepared.maximumCellPoints;
@@ -52,7 +52,7 @@ namespace DNDS::Cauchy
             const index points = volumeOffsets.back();
             const int modes = reconstruction->NRecDOF();
             prepared.cachedDerivatives = settings.numerics.cfv.cacheDiffBase ? 1 : 0;
-            prepared.volumeOffsets = R::Array<index>(R::RowLayout::Dense(owned + 1, 1));
+            prepared.volumeOffsets = R::Array<LocalIndex>(R::RowLayout::Dense(owned + 1, 1));
             if (prepared.cachedDerivatives)
                 prepared.volumeBasis = R::Array<real>(R::RowLayout::Dense(points, modes));
             else

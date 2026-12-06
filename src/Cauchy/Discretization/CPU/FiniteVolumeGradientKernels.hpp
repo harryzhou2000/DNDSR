@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 #include "DNDS/Core/NumericalStatus.hpp"
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
@@ -17,7 +18,7 @@ namespace DNDS::Cauchy::CPU
     /// the existing field layout and dimension; extra components remain scalars.
     void LimitMatrixFreePhysicalGradients(FiniteVolumeStencilView, CFV::Detail::GradientField raw,
                                           GradientReadView compact, GradientWriteView destination,
-                                          Runtime::RowSelection, int dimension, index first,
+                                          LocalRowSelection, int dimension, index first,
                                           real centerWeight, GradientWriteView scratch);
     struct GradientLimiterRequest
     {

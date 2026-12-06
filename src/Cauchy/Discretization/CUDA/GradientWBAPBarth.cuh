@@ -17,7 +17,7 @@ struct SharedFaceData
 // Independent subwarp masks permit different face counts in neighboring groups.
 template <int Group, int Threads>
 __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimiterGeometry geometry,
-                                                                  GradientMeans means, GradientMeans gradients, GradientOutput accepted, R::RowSelection selected,
+                                                                  GradientMeans means, GradientMeans gradients, GradientOutput accepted, LocalRowSelection selected,
                                                                   GradientPositivityParameters p, ModalPositivitySummary partials, GradientCharacteristicInputs producer)
 {
     constexpr int Groups = Threads / Group;

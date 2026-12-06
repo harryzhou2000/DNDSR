@@ -1227,7 +1227,7 @@ namespace DNDS::Geom
                 DNDS_check_throw_info(read->State() == Adj_PointToGlobal, "owned transition requires global adjacency rows"); });
             auto publish = [&](RArray moved)
             {
-                movedPayloads.emplace(identity, int(movedByOrdinal.size()));
+                movedPayloads.emplace(identity, IndexBounds::Cast<int>(movedByOrdinal.size(), "Geom transition payload ordinal", mpi.rank));
                 movedByOrdinal.push_back(moved);
                 // Retain handles while receives are active. Reading/sorting
                 // occurs only after the explicit join below.

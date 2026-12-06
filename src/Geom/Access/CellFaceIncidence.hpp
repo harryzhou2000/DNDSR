@@ -62,6 +62,9 @@ namespace DNDS::Geom
         /// Flat owned incidence values alias the cached neighbor allocation.
         /// No copy is made. Absent/non-packed layouts return no flat view.
         std::optional<Runtime::Array<index>> SharedOwnedNeighbors() const;
+        /// Packed face-slot adjacency for operators requiring linear incidence order.
+        /// An absent or strided native neighbor table is materialized once per placement.
+        Runtime::Array<index> PackedOwnedNeighbors(index incidences) const;
         /// Allocation identities include shared row metadata. Deduplicate IDs
         /// when combining this view's attribution with another mesh owner.
         void VisitAllocations(const std::function<void(uint64_t, size_t, Runtime::Device)> &visitor) const;

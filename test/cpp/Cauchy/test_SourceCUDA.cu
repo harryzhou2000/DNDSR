@@ -50,11 +50,11 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
             auto parametersArray = Table<C::PerfectGasSpatialParameters>(1, 1, [&](I, I)
                                                                          { return parameters; })
                                        .To(device);
-            auto offsets = Table<I>(3, 1, [](I i, I)
-                                    { return i == 0 ? 0 : i == 1 ? 2
-                                                                 : 5; });
-            auto selected = Table<I>(2, 1, [](I i, I)
-                                     { return 1 - i; })
+            auto offsets = Table<C::LocalIndex>(3, 1, [](I i, I)
+                                                { return i == 0 ? 0 : i == 1 ? 2
+                                                                             : 5; });
+            auto selected = Table<C::LocalIndex>(2, 1, [](I i, I)
+                                                 { return 1 - i; })
                                 .To(device);
             // Geometry includes a ghost row, as the production mesh caches do.
             // Source operands/outputs still have only two owned cell rows.
@@ -244,8 +244,8 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
                     request.basis.cached = modalBasisRead->View<R::UniformTableRows>();
                     request.basis.cachedDerivatives = 3;
                 }
-                const R::RowSelection selection = mean ? R::RowSelection{R::RowSelectionShape::AllRows(request.means.RowCount())}
-                                                       : R::RowSelection{rows.View<R::FixedRows<1>>()};
+                const C::LocalRowSelection selection = mean ? C::LocalRowSelection{R::RowSelectionShape::AllRows(request.means.RowCount())}
+                                                            : C::LocalRowSelection{rows.View<R::FixedRows<1>>()};
                 K::AddRANSSources(context, request, selection);
                 REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
             }
@@ -279,8 +279,8 @@ TEST_CASE("CUDA moving-axis source preserves scalar components")
                             { return 1 + .2 * i + .1 * j; });
     auto geometry = Table<real>(2, 1, [](I i, I)
                                 { return real(2 + i); });
-    auto selected = Table<I>(2, 1, [](I i, I)
-                             { return 1 - i; })
+    auto selected = Table<C::LocalIndex>(2, 1, [](I i, I)
+                                         { return 1 - i; })
                         .To(device);
     auto dm = mean.To(device), dg = geometry.To(device);
     auto output = Table<real>(2, 7, [](I, I)

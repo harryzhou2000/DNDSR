@@ -10,7 +10,10 @@ namespace DNDS::CFV::CPU
     void AssembleReconstructionAMG(const ReconstructionAMGSetup &request)
     {
         const auto ptr = request.rowOffsets, col = request.columns;
-        const auto offsets = request.offsets, neighbors = request.neighbors, faces = request.faces, boundary = request.boundaryOffsets;
+        const auto offsets = request.offsets;
+        const auto neighbors = request.neighbors;
+        const auto faces = request.faces;
+        const auto boundary = request.boundaryOffsets;
         const auto matrices = request.matrices, vector = request.vectors, injection = request.injection, inverse = request.inverse;
         const auto sides = request.faceSides;
         const auto a = request.output, v = request.normalizedVectors, b = request.normalizedInjection;

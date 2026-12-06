@@ -56,14 +56,14 @@ namespace DNDS::CFV
         {
             std::optional<FiniteVolumePlan> metrics;
             Geom::DistributedInterfacePointMap map;
-            Runtime::Array<index> cells;
+            Runtime::Array<LocalIndex> cells;
             Runtime::Array<real> points;
             Runtime::RowTransferPlan returnRoute;
             std::optional<PolynomialSamplingPlan> sampling;
             Data(std::optional<FiniteVolumePlan> finiteVolume,
                  std::optional<VariationalReconstructionPlan> rec,
                  Geom::DistributedInterfacePointMap correspondence,
-                 Runtime::Array<index> rows, Runtime::Array<real> locations, Runtime::RowTransferPlan route,
+                 Runtime::Array<LocalIndex> rows, Runtime::Array<real> locations, Runtime::RowTransferPlan route,
                  Runtime::ExecutionContext execution)
                 : metrics(std::move(finiteVolume)),
                   map(std::move(correspondence)), cells(std::move(rows)),
@@ -115,7 +115,7 @@ namespace DNDS::CFV
             if (!metrics && reconstruction)
                 metrics.emplace(reconstruction->Metrics());
             std::vector<std::vector<index>> destinations;
-            Runtime::Array<index> cells;
+            Runtime::Array<LocalIndex> cells;
             Runtime::Array<real> points;
             std::optional<FiniteVolumeRead> geometryPin;
             context->LocalStage([&]
@@ -139,7 +139,7 @@ namespace DNDS::CFV
                     }
                 }
                 destinations.resize(size_t(mpi.size));
-                cells = Runtime::Array<index>(Runtime::RowLayout::Dense(map.Size(), 1));
+                cells = Runtime::Array<LocalIndex>(Runtime::RowLayout::Dense(map.Size(), 1));
                 points = Runtime::Array<real>(Runtime::RowLayout::Dense(map.Size(), 3));
                 auto c = cells.Write();
                 auto p = points.Write();
@@ -148,7 +148,7 @@ namespace DNDS::CFV
                     const auto match = map.Get(iQuery);
                     DNDS_check_throw_info(match.donorRank >= 0 && match.donorRank < mpi.size, "invalid donor rank");
                     destinations[match.donorRank].push_back(iQuery);
-                    c.View()(iQuery, 0) = match.donorOwnedCell;
+                    c.View()(iQuery, 0) = IndexBounds::Cast<LocalIndex>(match.donorOwnedCell, "CFV interface donor cell", mpi.rank);
                     for (int d = 0; d < 3; ++d)
                         p.View()(iQuery, d) = match.geometry.donorPoint[d];
                 } });

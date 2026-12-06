@@ -18,7 +18,7 @@ namespace DNDS::Cauchy
         FiniteVolume plan;
         R::ExecutionContext context;
         std::vector<NumericalResult<CPU::FlowErrorStatistics>> workers;
-        R::Array<index> offsets;
+        R::Array<LocalIndex> offsets;
         R::Array<real> points;
 #ifdef DNDS_USE_CUDA
         R::Array<CUDA::FlowErrorReduction> partial, result;
@@ -39,7 +39,7 @@ namespace DNDS::Cauchy
             constexpr int order = Geom::Elem::INT_ORDER_MAX;
             const auto layout = Detail::BuildCellQuadratureOffsets(rows, mesh, order);
             const auto &starts = layout.offsets;
-            R::Array<index> hostOffsets(R::RowLayout::Dense(rows + 1, 1));
+            R::Array<LocalIndex> hostOffsets(R::RowLayout::Dense(rows + 1, 1));
             R::Array<real> hostPoints(R::RowLayout::Dense(starts.back(), 4));
             {
                 auto offsetWrite = hostOffsets.Write();
@@ -57,8 +57,8 @@ namespace DNDS::Cauchy
                     {
                         const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, order, iQ);
                         const Geom::tPoint point = Geom::Elem::PPhysicsCoordD01Nj(coords, shape);
-                        for (int d = 0; d < 3; ++d) output(starts[iCell] + iQ, d) = point[d];
-                        output(starts[iCell] + iQ, 3) = Geom::Elem::CellJacobianDet(mesh.Dimension(), coords, shape) * quadrature.GetWeight(iQ);
+                        for (int d = 0; d < 3; ++d) output(index(starts[iCell]) + iQ, d) = point[d];
+                        output(index(starts[iCell]) + iQ, 3) = Geom::Elem::CellJacobianDet(mesh.Dimension(), coords, shape) * quadrature.GetWeight(iQ);
                     } });
             }
             offsets = hostOffsets.To(context.device, context);

@@ -426,6 +426,7 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
     auto &domain = simulation.GetDomain(0);
     domain.Residual();
     const auto diag = domain.Diagnostics(config.Domains()[0].settings, {7});
+    const auto slipDiag = domain.Diagnostics(config.Domains()[0].settings, {8});
     const auto integrals = domain.MeasureBoundaryFluxes({7, 8});
     REQUIRE(integrals.size() == 2);
     // Unit cube: zone 7 has 5 faces (area 5.0), zone 8 has 1 face (area 1.0), total 6.0
@@ -433,7 +434,10 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
     CHECK(integrals[1].area == doctest::Approx(1.0).epsilon(1e-12));
     // Euler sign convention: faceFlux is negative outward RHS flux = -LastBoundaryForce
     for (int d = 0; d < 3; ++d)
+    {
         CHECK(integrals[0].flux[size_t(1 + d)] == doctest::Approx(-diag[size_t(5 + d)]).epsilon(1e-12).scale(1.0));
+        CHECK(integrals[1].flux[size_t(1 + d)] == doctest::Approx(-slipDiag[size_t(5 + d)]).epsilon(1e-12).scale(1.0));
+    }
     // Slip wall has zero tangential shear; no-slip wall has nonzero shear
     CHECK(std::abs(integrals[1].tangentialForce[0]) < 1e-11);
     CHECK(std::abs(integrals[1].tangentialForce[1]) < 1e-11);

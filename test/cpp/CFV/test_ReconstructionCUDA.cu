@@ -16,6 +16,7 @@
 #include <optional>
 #include "RotatedSectorFixture.hpp"
 #include "ReconstructionFixture.hpp"
+#include "MirroredWBAPFixture.hpp"
 
 namespace C = DNDS::CFV;
 namespace R = DNDS::Runtime;
@@ -23,6 +24,18 @@ namespace G = DNDS::Geom;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
 static std::shared_ptr<R::NCCLTransferProvider> nccl;
+TEST_CASE("CUDA mirrored gradient and modal WBAP agree with a real CPU donor" * doctest::test_suite("halo"))
+{
+    for (const int dim : {2, 3})
+    {
+        const int first = dim == 3 ? 1 : 0;
+        const auto reference = MirroredWBAPTest::Evaluate(mpi, dim, true, false, R::Device::Host(), first);
+        const auto actual = MirroredWBAPTest::Evaluate(mpi, dim, false, true, R::Device::CUDA(0), first);
+        REQUIRE(actual.size() == reference.size());
+        for (size_t i = 0; i < reference.size(); ++i)
+            CHECK(actual[i] == doctest::Approx(reference[i]).epsilon(1e-9).scale(1));
+    }
+}
 static R::TransferBinding Halo(const C::VariationalReconstructionPlan &plan, C::FVField &field, R::TransferTransport transport = R::TransferTransport::Direct)
 {
     R::TransferOptions options;

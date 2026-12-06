@@ -49,7 +49,7 @@ namespace DNDS::Cauchy
         }
         if (settings.numerics.reconstruction == "variational")
             result->sampling = CFV::PolynomialSamplingPlan(*reconstruction, cells, points, equation.HasRANS()).WithDerivativeOrder(equation.HasRANS() ? 1 : 0).Named("Cauchy/quadrature/volume");
-        result->offsets = R::Array<index>(R::RowLayout::Dense(index(offsets.size()), 1));
+        result->offsets = R::Array<LocalIndex>(R::RowLayout::Dense(index(offsets.size()), 1));
         {
             auto write = result->offsets.Write();
             const auto rows = write.View<R::FixedRows<1>>();

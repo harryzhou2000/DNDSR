@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/LimitedVREvaluation.hpp"
 #include "Cauchy/Physics/PerfectGas.hpp"
 #include "Cauchy/Physics/ReconstructionPositivity.hpp"
@@ -20,7 +21,7 @@ namespace DNDS::Cauchy::CUDA
     void BuildLVRFaceSensors(Runtime::ExecutionContext, LVRStencil, LVRMeans means, LVRMeans gradients, LVRMeans raw,
                              int dimension, index flowFirst, PerfectGas, ThermalBounds,
                              CFV::LimitedVRKernelParameters, LVROutput sensors, LVRStatus,
-                             Runtime::RowSelection);
+                             LocalRowSelection);
     /// Deterministic cell gather using the shared face routing and incidences.
     void GatherLVRBranches(Runtime::ExecutionContext, LVRStencil, LVRInput sensors,
                            Runtime::ArrayView<const NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faceStatus,

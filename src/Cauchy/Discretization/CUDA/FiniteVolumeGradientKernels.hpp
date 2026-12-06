@@ -1,5 +1,5 @@
 #pragma once
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
@@ -24,7 +24,7 @@ namespace DNDS::Cauchy::CUDA
     /// Barth extrema, matching the current generic CPU operator.
     void LimitPhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
                                 GradientMeans, GradientInput source, GradientOutput destination,
-                                Runtime::RowSelection selected, int dimension, int vectorStart, bool barth, bool requireGhost = true);
+                                LocalRowSelection selected, int dimension, int vectorStart, bool barth, bool requireGhost = true);
 
     struct GradientPositivityParameters
     {
@@ -48,7 +48,7 @@ namespace DNDS::Cauchy::CUDA
     };
     void LimitMatrixFreePhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
                                           GradientMeans raw, GradientOutput destination,
-                                          Runtime::RowSelection, int dimension, real centerWeight,
+                                          LocalRowSelection, int dimension, real centerWeight,
                                           GradientMeans means, GradientCharacteristicInputs preparation);
     /// Eight threads share one 3-D flow5/SA/2EQ cell with at most eight faces.
     /// WBAP, Barth and endpoint PP
@@ -56,7 +56,7 @@ namespace DNDS::Cauchy::CUDA
     /// and dependent selections write disjoint compact diagnostic windows.
     void LimitWBAPBarthPositivePhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
                                                  GradientMeans means, GradientMeans raw, GradientOutput accepted,
-                                                 Runtime::RowSelection, GradientPositivityParameters,
+                                                 LocalRowSelection, GradientPositivityParameters,
                                                  ModalPositivitySummary, GradientCharacteristicInputs);
     /** Cauchy physical-admissibility correction of already limited gradients.
      * PP POLICY -- common flow5 beta, independent RANS scalar correction, then
@@ -67,7 +67,7 @@ namespace DNDS::Cauchy::CUDA
      * finalizer merges summaries without rescanning cell fields.
      */
     void LimitPositivePhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
-                                        GradientInput means, GradientOutput gradients, Runtime::RowSelection selected,
+                                        GradientInput means, GradientOutput gradients, LocalRowSelection selected,
                                         GradientPositivityParameters,
                                         ModalPositivitySummary partials);
     index GradientPositivitySummaryRows(index selectedCells);

@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
@@ -166,7 +167,7 @@ namespace DNDS::Cauchy
                     if (retainFirstLayer)
                     {
                         DNDS_check_throw_info(firstDistance > 0, "resolved cell omega requires positive first-layer wall distance");
-                        marked.push_back({iCell, firstDistance});
+                        marked.push_back({IndexBounds::Cast<LocalIndex>(iCell, "Cauchy first wall-layer cell", mesh->mpi.rank), firstDistance});
                     }
                 }
             }

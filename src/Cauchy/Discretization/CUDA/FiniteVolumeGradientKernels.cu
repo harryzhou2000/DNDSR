@@ -61,12 +61,12 @@ namespace DNDS::Cauchy::CUDA
         }
         template <int Components, int Dimension, bool CheckInverse>
         __global__ void MatrixFreeGradient(GradientLimiterGeometry geometry, GradientMeans raw,
-                                           GradientOutput output, R::RowSelection selected, real centerWeight,
+                                           GradientOutput output, LocalRowSelection selected, real centerWeight,
                                            GradientMeans means, GradientCharacteristicInputs preparation)
         {
             __shared__ InlineCharacteristicScratch<128> diagnostics;
             const auto &stencil = geometry.stencil(0, 0);
-            const CFV::Detail::GradientLimiterView plan{{}, stencil.topology, stencil.metric.periodic, Dimension};
+            const CFV::Detail::GradientLimiterView plan{{}, stencil.topology, stencil.metric.periodic, Dimension, stencil.metric.boundaryFlags};
             struct Values
             {
                 GradientMeans input;
@@ -91,7 +91,7 @@ namespace DNDS::Cauchy::CUDA
         }
         template <int Components>
         __global__ void Barth(GradientLimiterGeometry geometry, GradientMeans means, GradientInput source,
-                              GradientOutput destination, Runtime::RowSelection selected, int dimension, int vectorStart, bool barth)
+                              GradientOutput destination, LocalRowSelection selected, int dimension, int vectorStart, bool barth)
         {
             const auto &stencil = geometry.stencil(0, 0);
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < selected.RowCount(); iRow += index(gridDim.x) * blockDim.x)
@@ -104,19 +104,22 @@ namespace DNDS::Cauchy::CUDA
                     for (rowsize slot = 0; slot < rowsize(stencil.topology.CellFaces(iCell).size()); ++slot)
                     {
                         const auto sample = stencil.GradientSample(iCell, slot);
-                        if (sample.other != UnInitIndex)
+                        const bool mirror = sample.other == UnInitIndex && stencil.mirrorBarthBounds && stencil.MirrorsBoundary(sample.face);
+                        if (mirror || sample.other != UnInitIndex)
                         {
+                            const index other = mirror ? iCell : sample.other;
                             std::array<real, Components> neighbor;
                             for (int j = 0; j < Components; ++j)
-                                neighbor[j] = means(sample.other, j);
-                            if (sample.changesFrame)
+                                neighbor[j] = means(other, j);
+                            if (mirror || sample.changesFrame)
                             {
+                                const auto rotation = mirror ? stencil.metric.boundaryFlags.Reflection(sample.face) : Eigen::Map<const Geom::tGPoint>(sample.rotation.data()).eval();
                                 const auto old = neighbor;
                                 for (int d = 0; d < 3; ++d)
                                 {
                                     neighbor[vectorStart + d] = 0;
                                     for (int k = 0; k < 3; ++k)
-                                        neighbor[vectorStart + d] += sample.rotation[d + 3 * k] * old[vectorStart + k];
+                                        neighbor[vectorStart + d] += rotation(d, k) * old[vectorStart + k];
                                 }
                             }
                             for (int j = 0; j < Components; ++j)
@@ -254,7 +257,7 @@ namespace DNDS::Cauchy::CUDA
 
         template <int Components>
         __global__ void Positive(GradientLimiterGeometry geometry, GradientInput means, GradientOutput gradients,
-                                 Runtime::RowSelection selected, GradientPositivityParameters p, ModalPositivitySummary partials)
+                                 LocalRowSelection selected, GradientPositivityParameters p, ModalPositivitySummary partials)
         {
             NumericalStatus failure;
             index limited = 0;
@@ -300,7 +303,7 @@ namespace DNDS::Cauchy::CUDA
         }
     }
     void LimitPhysicalGradients(R::ExecutionContext context, GradientLimiterGeometry geometry, GradientMeans means,
-                                GradientInput source, GradientOutput destination, Runtime::RowSelection selected, int dimension, int vectorStart, bool barth, bool requireGhost)
+                                GradientInput source, GradientOutput destination, LocalRowSelection selected, int dimension, int vectorStart, bool barth, bool requireGhost)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && (dimension == 2 || dimension == 3), "CUDA gradient context/dimension differs");
         R::ValidateViewDevices(context.device, means, source, destination, selected);
@@ -317,7 +320,7 @@ namespace DNDS::Cauchy::CUDA
             if (requireGhost || means.ghost.RowCount())
                 CheckTable(means.ghost, geometry.allCells - owned, components);
         }
-        R::CheckKernelArgumentBudget<GradientLimiterGeometry, GradientMeans, GradientInput, GradientOutput, Runtime::RowSelection, int, int, bool>();
+        R::CheckKernelArgumentBudget<GradientLimiterGeometry, GradientMeans, GradientInput, GradientOutput, LocalRowSelection, int, int, bool>();
         if (!selected.RowCount())
             return;
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
@@ -339,7 +342,7 @@ namespace DNDS::Cauchy::CUDA
         CheckLaunch();
     }
     void LimitPositivePhysicalGradients(R::ExecutionContext context, GradientLimiterGeometry geometry, GradientInput means,
-                                        GradientOutput gradients, Runtime::RowSelection selected, GradientPositivityParameters p,
+                                        GradientOutput gradients, LocalRowSelection selected, GradientPositivityParameters p,
                                         ModalPositivitySummary partials)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && (p.dimension == 2 || p.dimension == 3), "CUDA gradient PP context/dimension differs");
@@ -355,7 +358,7 @@ namespace DNDS::Cauchy::CUDA
                               "unsupported CUDA gradient PP profile/shape");
         CheckTable(means, owned, components);
         CheckTable(gradients, owned, components * p.dimension);
-        R::CheckKernelArgumentBudget<GradientLimiterGeometry, GradientInput, GradientOutput, Runtime::RowSelection, GradientPositivityParameters, ModalPositivitySummary>();
+        R::CheckKernelArgumentBudget<GradientLimiterGeometry, GradientInput, GradientOutput, LocalRowSelection, GradientPositivityParameters, ModalPositivitySummary>();
         if (!selected.RowCount())
             return;
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
@@ -380,7 +383,7 @@ namespace DNDS::Cauchy::CUDA
     }
     void LimitMatrixFreePhysicalGradients(R::ExecutionContext context, GradientLimiterGeometry geometry,
                                           GradientMeans raw, GradientOutput output,
-                                          R::RowSelection selected, int dimension, real centerWeight,
+                                          LocalRowSelection selected, int dimension, real centerWeight,
                                           GradientMeans means, GradientCharacteristicInputs preparation)
     {
         R::ValidateViewDevices(context.device, geometry.stencil, raw, means, output, selected,
@@ -424,7 +427,7 @@ namespace DNDS::Cauchy::CUDA
     }
     void LimitWBAPBarthPositivePhysicalGradients(R::ExecutionContext context, GradientLimiterGeometry geometry,
                                                  GradientMeans means, GradientMeans raw, GradientOutput accepted,
-                                                 R::RowSelection selected, GradientPositivityParameters p,
+                                                 LocalRowSelection selected, GradientPositivityParameters p,
                                                  ModalPositivitySummary partials, GradientCharacteristicInputs characteristic)
     {
         R::ValidateViewDevices(context.device, means, raw, accepted, selected, partials, geometry.stencil,
@@ -456,7 +459,7 @@ namespace DNDS::Cauchy::CUDA
         }
         CheckTable(accepted, owned, 3 * components);
         R::CheckKernelArgumentBudget<GradientLimiterGeometry, GradientMeans, GradientMeans, GradientOutput,
-                                     R::RowSelection, GradientPositivityParameters, ModalPositivitySummary, GradientCharacteristicInputs>();
+                                     LocalRowSelection, GradientPositivityParameters, ModalPositivitySummary, GradientCharacteristicInputs>();
         if (!selected.RowCount())
             return;
         if (compact)

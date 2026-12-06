@@ -20,7 +20,7 @@ namespace DNDS::Cauchy::CPU
                                         RHSFieldView gradients, RHSFieldView raw, int dimension, index flowFirst,
                                         const PerfectGas &gas, const ThermalBounds &bounds,
                                         const CFV::LimitedVRKernelParameters &settings,
-                                        RHSOutputView sensors, Runtime::RowSelection selection) noexcept
+                                        RHSOutputView sensors, LocalRowSelection selection) noexcept
     {
         return OMP::ForRowsStatus(0, selection.RowCount(), [&](index row) -> NumericalStatus
                                   { return EvaluateLVRFaceSignals(stencil, means, gradients, raw, sensors, selection.RowAt(row),

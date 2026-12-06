@@ -134,7 +134,7 @@ namespace DNDS::CFV
         const auto &selected = _data->regionRows.Get(region);
         auto selectionRead = selected.indices.Read();
         const auto selectionRows = selectionRead.View<R::FixedRows<1>>();
-        const Runtime::RowSelection selection{selected.shape, selectionRows};
+        const LocalRowSelection selection{selected.shape, selectionRows};
         const Detail::GradientKernelView plan{offset, bnd, w, topology.View(), {codes.View<R::FixedRows<1>, false>(), parameters.View<R::FixedRows<1>, false>()}, _data->metrics.Dimension()};
         Detail::EvaluateGradient(plan, selection, {{periodicVectorStarts.data(), index(periodicVectorStarts.size())}}, u, boundary.View<R::UniformTableRows>(), output);
     }

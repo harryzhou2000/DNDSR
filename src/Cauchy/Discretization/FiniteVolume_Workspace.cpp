@@ -106,7 +106,7 @@ namespace DNDS::Cauchy
           thermal(owner->equation, owner->settings.numerics.densityFloor, owner->settings.numerics.temperatureFloor,
                   owner->settings.numerics.sensibleEnergyFloor, owner->settings.numerics.pressureFloor,
                   pool ? pool->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}),
-          diagnostics(owner->forceZones),
+          diagnostics(owner->zoneIds),
           workers(std::move(pool)),
           boundaryMomentumFlux(R::RowLayout::Dense(owner->BoundaryValueRows(), 3), owner->metrics.Device()),
           faceFlux(R::RowLayout::Dense(owner->stencil.stencilFaces.RowCount(), state.ComponentNumber()), owner->metrics.Device()),

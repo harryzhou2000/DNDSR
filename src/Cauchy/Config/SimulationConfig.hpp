@@ -292,10 +292,29 @@ namespace DNDS::Cauchy
                                   {GradientCharacteristics::MatrixFree, "matrixFree"},
                                   {GradientCharacteristics::Auto, "auto"}})
 
+    struct WBAPMirrorBoundaries
+    {
+        std::vector<std::string> kinds;
+        std::map<std::string, bool> zones;
+        bool Selected(const std::string &zone, const std::string &kind) const
+        {
+            const auto override = zones.find(zone);
+            return override == zones.end() ? std::find(kinds.begin(), kinds.end(), kind) != kinds.end() : override->second;
+        }
+        DNDS_DECLARE_CONFIG(WBAPMirrorBoundaries)
+        {
+            DNDS_FIELD(kinds, "Uniform boundary kinds whose reflected neighbor enters WBAP. Supported kind: slipWall.");
+            config.field_schema(&T::zones, "zones", "Mesh zone IDs overriding the kind selection. True includes a slip wall and false excludes a zone.",
+                                []() -> Json
+                                { return {{"type", "object"}, {"additionalProperties", {{"type", "boolean"}}}}; });
+        }
+    };
+
     struct NumericsSettings
     {
         std::string reconstruction = "gradient", gradient = "greenGauss", flux = "rusanov", limiter = "none";
         std::string p1Limiter = "Barth";
+        WBAPMirrorBoundaries wbapMirrorBoundaries;
         CFV::LeastSquaresWeights leastSquares;
         int reconstructionIterations = 1;
         int reconstructionResidualCheckInterval = 4;
@@ -367,6 +386,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(gradient, "leastSquares, greenGauss, or ggmp");
             DNDS_FIELD(p1Limiter, "Shared physical P1 slope limiter for direct reconstruction, the RANS overlay and LVR: Barth, WBAP, WBAP_Barth (WBAP then Barth), or none; LVR requires a limiter");
             config.field_section(&T::leastSquares, "leastSquares", "Weights for the P1 weighted least-squares objective");
+            config.field_section(&T::wbapMirrorBoundaries, "wbapMirrorBoundaries", "Reflected WBAP candidates at selected stationary inviscid walls. Empty selects no walls.");
             DNDS_FIELD(flux, "Numerical inviscid flux family");
             DNDS_FIELD(limiter, "VR limiter: none, modal WBAP, or LVR. Legacy P1 selector: Barth or WBAP_Barth for direct gradients or the RANS P1 overlay, and WBAP for direct gradients");
             config.field_section(&T::reconstructionSolver, "reconstructionSolver", "Relaxation or explicit single-device AMG reconstruction solve");
@@ -484,7 +504,7 @@ namespace DNDS::Cauchy
             config.field_section(&T::inverse, "inverse", "Prepared local diagonal inverses");
             config.field_section(&T::offDiagonal, "offDiagonal", "Assembled off-diagonal blocks");
             DNDS_FIELD(amgxStorage, "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies");
-            DNDS_FIELD(indices, "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking.");
+            DNDS_FIELD(indices, "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks.");
         }
     };
     struct ImplicitLinearSettings

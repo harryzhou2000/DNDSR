@@ -124,7 +124,7 @@ namespace DNDS::CFV
             for (int part = 0; part < parts; ++part)
                 workers.push_back(geometry->mesh->LocalPartRanges(part));
             data->hostWorkers = R::MetadataBuffer<WorkerRowRanges>(std::move(workers));
-            data->coreFirstPosition = DNDS::BuildPermutationFromRanges(
+            data->coreFirstPosition = DNDS::BuildPermutationFromRanges<LocalIndex>(
                                           nCell, data->workPartition->Core(), data->workPartition->HaloDependent(),
                                           "reconstruction work partition does not cover owned cells")
                                           .second;
@@ -166,16 +166,16 @@ namespace DNDS::CFV
                 {
                     const index iFace = faces[slot];
                     if (mesh.CellFaceOther(iCell, iFace, rowsize(slot)) == UnInitIndex)
-                        boundaries += faceOffset(iFace + 1, 0) - faceOffset(iFace, 0);
+                        boundaries = IndexBounds::Add<LocalIndex>(boundaries, faceOffset(iFace + 1, 0) - faceOffset(iFace, 0), "CFV boundary points per cell");
                 }
                 boundaryCounts[size_t(iCell)] = boundaries;
             });
-            incidences = OMP::ExclusivePrefixRows(
+            incidences = OMP::ExclusivePrefixRows<LocalIndex>(
                 nCell, [&](index row) noexcept { return incidenceCounts[size_t(row)]; },
-                [&](index row, index value) noexcept { cellOffsets[size_t(row)] = value; });
-            boundaryCount = OMP::ExclusivePrefixRows(
+                [&](index row, index value) noexcept { cellOffsets[size_t(row)] = value; }, "CFV reconstruction incidence offsets");
+            boundaryCount = OMP::ExclusivePrefixRows<LocalIndex>(
                 nCell, [&](index row) noexcept { return boundaryCounts[size_t(row)]; },
-                [](index, index) noexcept {});
+                [](index, index) noexcept {}, "CFV reconstruction boundary point offsets");
             OMP::ForSetupRows(0, nFace, [&](index iFace)
             {
                 const auto parents = mesh.FaceCells(iFace);
@@ -185,15 +185,12 @@ namespace DNDS::CFV
             }
             data->moments = R::Array<real>(R::RowLayout::Dense(mesh.NumCellProc(), n + 1));
             data->moments.SetName("CFV/quadrature/cellMoments", DNDS_ALLOCATION_SITE());
-            data->offsets = R::Array<index>(R::RowLayout::Dense(nCell + 1, 1));
-            data->faces = R::Array<index>(R::RowLayout::Dense(incidences, 1));
-            const auto sharedNeighbors = metrics.SharedFaceNeighbors();
-            data->neighbors = sharedNeighbors ? *sharedNeighbors : R::Array<index>(R::RowLayout::Dense(incidences, 1));
-            DNDS_check_throw_info(data->neighbors.RowCount() == incidences, "FV/VR neighbor incidence count differs");
-            data->boundaryOffsets = R::Array<index>(R::RowLayout::Dense(incidences + 1, 1));
+            data->offsets = R::Array<LocalIndex>(R::RowLayout::Dense(nCell + 1, 1));
+            data->faces = R::Array<LocalIndex>(R::RowLayout::Dense(incidences, 1));
+            data->neighbors = metrics.PackedFaceNeighbors(incidences);
+            data->boundaryOffsets = R::Array<LocalIndex>(R::RowLayout::Dense(incidences + 1, 1));
             data->offsets.SetName("CFV/offsets", DNDS_ALLOCATION_SITE());
             data->faces.SetName("CFV/faces", DNDS_ALLOCATION_SITE());
-            if (!sharedNeighbors) data->neighbors.SetName("CFV/neighbors", DNDS_ALLOCATION_SITE());
             data->boundaryOffsets.SetName("CFV/boundaryOffsets", DNDS_ALLOCATION_SITE());
             // Central operation-to-storage dependency table. Do not construct
             // full tables and discard them after setup: that retains peak cost.
@@ -286,7 +283,7 @@ namespace DNDS::CFV
             // throw out of an OpenMP numerical row or silently symmetrize it.
             std::vector<uint8_t> inverseSymmetry(size_t(rawSweep && storage.inverseTriangle ? nCell : 0), 1);
             data->preparationRuntimeScratchBytes += inverseSymmetry.size();
-            data->boundaryPoints = R::Array<index>(R::RowLayout::Dense(boundaryCount, 4));
+            data->boundaryPoints = R::Array<LocalIndex>(R::RowLayout::Dense(boundaryCount, 4));
             data->boundaryPoints.SetName("CFV/boundaryPoints", DNDS_ALLOCATION_SITE());
             // Only requested face-system blocks exist. This is preparation
             // scratch, released before returning the immutable plan.
@@ -337,6 +334,16 @@ namespace DNDS::CFV
             auto basis = [&](index iCell, const tPoint &p, SmallMatrix &out)
             {
                 polynomial.Reconstruction(out, p, {cellCent(iCell, 0), cellCent(iCell, 1), cellCent(iCell, 2)}, cellScale(iCell, 0), moment[iCell], degree);
+            };
+            // Receiver Taylor coefficients from physical derivatives: s^|alpha| D^alpha / alpha!.
+            auto scaleSecondary = [&](index cell, auto &matrix)
+            {
+                for (int mode = 1; mode <= n; ++mode)
+                {
+                    const auto &alpha = polynomial.MultiIndex(mode);
+                    const real factorial = Geom::Base::factorials[alpha[0]] * Geom::Base::factorials[alpha[1]] * Geom::Base::factorials[alpha[2]];
+                    matrix.row(mode - 1) *= std::pow(cellScale(cell, 0), polynomial.Degree(mode)) / factorial;
+                }
             };
             {
             auto setupStage = progress.Stage("VR/face-systems");
@@ -461,28 +468,17 @@ namespace DNDS::CFV
                     basis(iL, Detail::OtherPointInCell(mesh, iFace, 0, centerR), left);
                     if (rotated) polynomial.Pullback(left, rightToLeft);
                     secondaryL = right.bottomRows(n), secondaryR = left.bottomRows(n);
-                    // Exact Taylor change of center/scale/frame, not a local
-                    // numerical inversion: c_alpha=s^|alpha|*D^alpha/alpha!.
-                    // No spectral cutoff belongs to this coordinate map.
-                    for (int mode = 1; mode <= n; ++mode)
-                    {
-                        const auto &alpha = polynomial.MultiIndex(mode);
-                        const real factorial = Geom::Base::factorials[alpha[0]] * Geom::Base::factorials[alpha[1]] * Geom::Base::factorials[alpha[2]];
-                        secondaryL.row(mode - 1) *= std::pow(cellScale(iL, 0), polynomial.Degree(mode)) / factorial;
-                        secondaryR.row(mode - 1) *= std::pow(cellScale(iR, 0), polynomial.Degree(mode)) / factorial;
-                    }
+                    scaleSecondary(iL, secondaryL);
+                    scaleSecondary(iR, secondaryR);
                     Eigen::Map<Matrix>(system[iFace].data() + faceSystem.secondary, n, n) = secondaryL;
                     Eigen::Map<Matrix>(system[iFace].data() + faceSystem.secondary + n * n, n, n) = secondaryR;
                 }
             });
             }
             auto offsetsWrite = data->offsets.Write(), facesWrite = data->faces.Write();
-            std::optional<R::Array<index>::WriteLease> neighborsWrite;
-            if (!sharedNeighbors) neighborsWrite.emplace(data->neighbors.Write());
             auto bOffsetsWrite = data->boundaryOffsets.Write(), bPointsWrite = data->boundaryPoints.Write();
             OptionalTableWriter matrixWrite(data->matrixAInvB), vectorWrite(data->vectorAInvB), secondaryWrite(data->secondary), injectionWrite(data->boundaryInjection);
             const auto offsets = offsetsWrite.View<R::FixedRows<1>>(), faces = facesWrite.View<R::FixedRows<1>>();
-            const auto neighbors = neighborsWrite ? neighborsWrite->View<R::FixedRows<1>>() : R::ArrayView<index, R::AccessBoundsChecks, R::FixedRows<1>>{};
             const auto bOffsets = bOffsetsWrite.View<R::FixedRows<1>>();
             const auto bPoints = bPointsWrite.View<R::FixedRows<4>>();
             const auto matrices = matrixWrite.values, vectors = vectorWrite.values, secondaries = secondaryWrite.values, injections = injectionWrite.values;
@@ -514,6 +510,7 @@ namespace DNDS::CFV
             data->inverseDiagnostics.cells = nCell;
             {
             auto setupStage = progress.Stage("VR/SVD-matrices");
+            const auto boundaryFlags = metrics.BoundaryFlags();
             OMP::ForSetupRows(0, nCell, [&](index iCell)
             {
                 // Setup scratch and Eigen decompositions belong to this cell.
@@ -562,12 +559,12 @@ namespace DNDS::CFV
                     conditions(iCell, 2) = spectrum.retainedCondition;
                     conditions(iCell, 3) = spectrum.relativeCutoff;
                 }
+                index boundaryOrdinal = 0;
                 for (index slot = 0; slot < c2f.size(); ++slot, ++iEntry)
                 {
                     const index iFace = c2f[slot], other = mesh.CellFaceOther(iCell, iFace, rowsize(slot));
                     const int side = mesh.CellIsFaceBack(iCell, iFace, rowsize(slot)) ? 0 : 1;
                     faces(iEntry, 0) = iFace;
-                    if (neighborsWrite) neighbors(iEntry, 0) = other;
                     if (rawSweep && storage.faceCoupling)
                         faceSides(iEntry, 0) = uint8_t(side);
                     const tGPoint rotation = Detail::OtherFrameInCell(mesh, iFace, side);
@@ -579,6 +576,16 @@ namespace DNDS::CFV
                         secondary.setZero();
                         if (other != UnInitIndex)
                             secondary = Eigen::Map<const Matrix>(system[iFace].data() + faceSystem.secondary + side * n * n, n, n);
+                        else if (boundaryFlags.MirrorsNext(iCell, boundaryOrdinal))
+                        {
+                            const tPoint center = Eigen::Map<const tPoint>(cellCent[iCell].data());
+                            const tPoint faceCenter = Eigen::Map<const tPoint>(faceCent[iFace].data());
+                            const auto reflection = boundaryFlags.Reflection(iFace);
+                            basis(iCell, faceCenter + reflection * (center - faceCenter), left);
+                            polynomial.Pullback(left, reflection);
+                            secondary = left.bottomRows(n);
+                            scaleSecondary(iCell, secondary);
+                        }
                     }
                     if (capabilities.sweeps || capabilities.linearSystem)
                     {

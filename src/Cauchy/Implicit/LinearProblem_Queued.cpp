@@ -269,7 +269,7 @@ namespace DNDS::Cauchy
         const auto destination = Describe(output, 0, -1);
         const auto components = _components;
         const bool fullDiagonal = _diagonalStorage == DiagonalStorage::Block;
-        const auto submit = [&](auto symbolic)
+        const auto submit = [&](auto symbolic, const auto &blockOffsets)
         {
             R::SubmitArrayBatch(engine, stream, [evaluator, right, source, destination, components, fullDiagonal, region, diagonalSlot, blocksSlot, jacobi, zero, options, rowMajorBlocks = _rowMajorBlocks, ownedRows = _space.OwnedRows(), selections = patternArrays.Selections()](R::ExecutionContext context, SpanView<const ReadRows> values, SpanView<const WriteRows> outputs, auto order, auto position, auto core, auto dependent, auto offsets, auto... symbolicViews)
                                 {
@@ -277,8 +277,9 @@ namespace DNDS::Cauchy
             const LinearPatternView pattern{symbolicColumns, order, position, core, dependent, index(ownedRows), selections};
             const auto rows = pattern.IndependentRows(region);
             A::BlockMatrixArrayView<const real> blocks;
-            if (blocksSlot >= 0)
-                blocks = {values[blocksSlot], offsets, components, rowMajorBlocks};
+            if constexpr (std::is_same_v<std::remove_const_t<typename decltype(offsets)::value_type>, index>)
+                if (blocksSlot >= 0)
+                    blocks = {values[blocksSlot], offsets, components, rowMajorBlocks};
             if (context.device != R::Device::Host())
             {
 #ifdef DNDS_USE_CUDA
@@ -307,12 +308,19 @@ namespace DNDS::Cauchy
                 CPU::JacobiLinearRows(request, b.View().OwnedPart(), x.View().OwnedPart(), x.View().GhostPart(), y.View(), zero);
             }
             else
-                CPU::ApplyLinearRows(request, x.View().OwnedPart(), x.View().GhostPart(), y.View()); }, std::move(reads), std::move(writes), std::tuple_cat(std::make_tuple(R::ReadAs<R::FixedRows<1>>(patternArrays.OrderArray()), R::ReadAs<R::FixedRows<1>>(patternArrays.PositionArray()), R::ReadAs<R::FixedRows<1>>(patternArrays.CoreArray()), R::ReadAs<R::FixedRows<1>>(patternArrays.DependentArray()), R::ReadAs<R::FixedRows<1>>(!zero && _offDiagonal ? _offDiagonal->OffsetArray() : patternArrays.OrderArray())), std::move(symbolic)));
+                CPU::ApplyLinearRows(request, x.View().OwnedPart(), x.View().GhostPart(), y.View()); }, std::move(reads), std::move(writes), std::tuple_cat(std::make_tuple(R::ReadAs<R::FixedRows<1>>(patternArrays.OrderArray()), R::ReadAs<R::FixedRows<1>>(patternArrays.PositionArray()), R::ReadAs<R::FixedRows<1>>(patternArrays.CoreArray()), R::ReadAs<R::FixedRows<1>>(patternArrays.DependentArray()), R::ReadAs<R::FixedRows<1>>(blockOffsets)), std::move(symbolic)));
+        };
+        const auto withOffsets = [&](auto symbolic)
+        {
+            if (!zero && _offDiagonal)
+                submit(std::move(symbolic), _offDiagonal->OffsetArray());
+            else
+                submit(std::move(symbolic), patternArrays.OrderArray());
         };
         if (patternArrays.UsesInt32())
-            submit(std::make_tuple(R::ReadAs<R::FixedRows<1>>(patternArrays.Columns32()), R::ReadAs<R::FixedRows<1>>(patternArrays.Offsets32())));
+            withOffsets(std::make_tuple(R::ReadAs<R::FixedRows<1>>(patternArrays.Columns32()), R::ReadAs<R::FixedRows<1>>(patternArrays.Offsets32())));
         else
-            submit(std::make_tuple(R::ReadAs<R::CSRRows>(patternArrays.ColumnsArray())));
+            withOffsets(std::make_tuple(R::ReadAs<R::CSRRows>(patternArrays.ColumnsArray())));
     }
 
     void LinearProblemContext::SubmitApply(R::EagerEngine &engine, const R::ExecutionStream &stream, const Field &input, Field &output, LinearRegion region) const

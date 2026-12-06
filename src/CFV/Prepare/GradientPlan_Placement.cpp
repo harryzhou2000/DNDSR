@@ -19,8 +19,9 @@ namespace DNDS::CFV
     {
         _data->metrics.Validate();
         metrics.Validate();
-        DNDS_check_throw_info(metrics.Space().Same(_data->metrics.Space()) && metrics.Device() == context.device,
-                              "gradient placement metrics have a different origin/device");
+        DNDS_check_throw_info(metrics.Space().Same(_data->metrics.Space()) && metrics.Device() == context.device &&
+                                  metrics.SameBoundaryFlags(_data->metrics),
+                              "gradient placement metrics differ in origin, device or WBAP boundary policy");
         if (metrics.Device() == Device())
             return *this;
         DNDS_check_throw_info(Device() == R::Device::Host() && metrics.Device().space == R::MemorySpace::CUDA,

@@ -144,7 +144,7 @@ namespace DNDS::Cauchy::ACM
         for (index entry = stencil.jacobianOffsets(cell, 0); entry < stencil.jacobianOffsets(cell + 1, 0); ++entry)
         {
             const auto sample = stencil.JacobianSample(cell, entry);
-            const auto &bc = request.conditions[sample.condition];
+            const auto &bc = request.conditions[sample.zoneSlot];
             const bool boundary = sample.other == UnInitIndex;
             const real weight = request.residualScale * metric.GetFaceArea(sample.face);
             if (boundary && !request.physicalBoundary)
@@ -215,7 +215,7 @@ namespace DNDS::Cauchy::ACM
                 static_assert(C == 5 || C == 6);
                 if (!boundary && !sample.changesFrame && sample.other != cell)
                 {
-                    if (sample.jacobianColumn == UnInitIndex)
+                    if (sample.jacobianColumn < 0)
                         return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
                     auto block = DenseBlock<C>(request.offDiagonal(cell, sample.jacobianColumn), request.offDiagonal.rowMajorBlocks);
                     const auto rightFlux = [&](const State &q, State &out)
@@ -245,7 +245,7 @@ namespace DNDS::Cauchy::ACM
             }
             else
             {
-                if (sample.jacobianColumn == UnInitIndex)
+                if (sample.jacobianColumn < 0)
                     return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
                 auto block = DenseBlock<C>(request.offDiagonal(cell, sample.jacobianColumn), request.offDiagonal.rowMajorBlocks);
                 if (const auto status = AddACMFluxDerivative<C>(remote, weight, rightFlux, block); !status)

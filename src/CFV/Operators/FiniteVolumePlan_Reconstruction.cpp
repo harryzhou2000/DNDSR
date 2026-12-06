@@ -147,6 +147,7 @@ namespace DNDS::CFV
             CPU::ReconstructionLimiterView LimiterPolicy(index components, int order) const
             {
                 CPU::ReconstructionLimiterView result;
+                result.boundaryFlags = data->metrics.BoundaryFlags();
                 result.modes = data->n;
                 result.components = components;
                 result.begin = order == 1 ? 0 : Math::PolynomialSize(data->metrics.Dimension(), order - 1) - 1;
@@ -160,10 +161,11 @@ namespace DNDS::CFV
         /// counterparts use HostReconstructionContext and declared operands.
         struct HostReconstructionRead : HostReconstructionContext
         {
-            R::Array<index>::ReadLease offsets, neighbors;
+            R::Array<LocalIndex>::ReadLease offsets;
+            R::Array<index>::ReadLease neighbors;
             R::Array<real>::ReadLease rotations;
             R::Array<uint8_t>::ReadLease rotationActive;
-            std::optional<R::Array<index>::ReadLease> boundaryOffsets, faces;
+            std::optional<R::Array<LocalIndex>::ReadLease> boundaryOffsets, faces;
             std::optional<R::Array<real>::ReadLease> matrices, vectors, injection, inverse, secondary;
             std::optional<R::Array<float>::ReadLease> matrices32, inverse32;
             std::optional<R::Array<uint8_t>::ReadLease> faceSides;
@@ -306,7 +308,7 @@ namespace DNDS::CFV
                                             view.inverse = operand;
                                         else if constexpr (std::is_same_v<Scalar, float>)
                                             view.inverse32 = operand;
-                                        else if constexpr (std::is_same_v<Scalar, index>)
+                                        else if constexpr (std::is_same_v<Scalar, LocalIndex>)
                                             view.faces = operand;
                                         else
                                             view.faceSides = operand;

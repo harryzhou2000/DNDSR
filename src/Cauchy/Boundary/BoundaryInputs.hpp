@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cauchy/Physics/EquationSystem.hpp"
+#include "DNDS/Config/IndexWidths.hpp"
 #include "Cauchy/State/EquationDofs.hpp"
 #include "Cauchy/Core/StateEpoch.hpp"
 #include "Geom/Spatial/ElementGeometry.hpp"
@@ -21,7 +22,7 @@ namespace DNDS::Cauchy
     /// face center. This is prepared geometry, validated by its FiniteVolume.
     struct BoundaryPoint
     {
-        index cell, face, quadrature;
+        LocalIndex cell, face, quadrature;
         int zone;
         Vector3 point, normal;
         bool interface;
@@ -32,9 +33,9 @@ namespace DNDS::Cauchy
     /// is this record's ordinal in the boundary-face registry.
     struct BoundaryFaceRange
     {
-        index face = UnInitIndex;
-        index quadratureBegin = 0;
-        index quadratureCount = 0;
+        LocalIndex face = -1;
+        LocalIndex quadratureBegin = 0;
+        LocalIndex quadratureCount = 0;
         bool interface = false;
     };
     /// One completed inter-domain matching/sampling source retained by a

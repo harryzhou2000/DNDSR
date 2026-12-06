@@ -12,7 +12,7 @@ namespace DNDS::Cauchy
     class CPUAMG
     {
         index rows, width;
-        std::vector<index> slots;
+        std::vector<LocalIndex> slots;
         R::Array<real> blocks, diagonal, input, output;
         std::unique_ptr<Solver::AggregationAMG> solver;
         uint64_t diagonalEpoch = 0, offEpoch = 0;

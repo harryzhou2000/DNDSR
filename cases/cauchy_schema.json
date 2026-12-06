@@ -685,6 +685,25 @@
                   }
                 }
               },
+              "wbapMirrorBoundaries": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Reflected WBAP candidates at selected stationary inviscid walls. Empty selects no walls.",
+                "properties": {
+                  "kinds": {
+                    "type": "array",
+                    "default": [],
+                    "description": "Uniform boundary kinds whose reflected neighbor enters WBAP. Supported kind: slipWall."
+                  },
+                  "zones": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "boolean"
+                    },
+                    "description": "Mesh zone IDs overriding the kind selection. True includes a slip wall and false excludes a zone."
+                  }
+                }
+              },
               "flux": {
                 "type": "string",
                 "default": "rusanov",
@@ -1716,7 +1735,7 @@
                       "indices": {
                         "type": "string",
                         "default": "auto",
-                        "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                        "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                       }
                     }
                   },
@@ -2078,7 +2097,7 @@
                                     "indices": {
                                       "type": "string",
                                       "default": "auto",
-                                      "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                                      "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                                     }
                                   }
                                 },
@@ -3515,6 +3534,25 @@
                 }
               }
             },
+            "wbapMirrorBoundaries": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Reflected WBAP candidates at selected stationary inviscid walls. Empty selects no walls.",
+              "properties": {
+                "kinds": {
+                  "type": "array",
+                  "default": [],
+                  "description": "Uniform boundary kinds whose reflected neighbor enters WBAP. Supported kind: slipWall."
+                },
+                "zones": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "description": "Mesh zone IDs overriding the kind selection. True includes a slip wall and false excludes a zone."
+                }
+              }
+            },
             "flux": {
               "type": "string",
               "default": "rusanov",
@@ -4546,7 +4584,7 @@
                     "indices": {
                       "type": "string",
                       "default": "auto",
-                      "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                      "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                     }
                   }
                 },
@@ -4908,7 +4946,7 @@
                                   "indices": {
                                     "type": "string",
                                     "default": "auto",
-                                    "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                                    "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                                   }
                                 }
                               },
@@ -6370,6 +6408,25 @@
                       }
                     }
                   },
+                  "wbapMirrorBoundaries": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Reflected WBAP candidates at selected stationary inviscid walls. Empty selects no walls.",
+                    "properties": {
+                      "kinds": {
+                        "type": "array",
+                        "default": [],
+                        "description": "Uniform boundary kinds whose reflected neighbor enters WBAP. Supported kind: slipWall."
+                      },
+                      "zones": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "boolean"
+                        },
+                        "description": "Mesh zone IDs overriding the kind selection. True includes a slip wall and false excludes a zone."
+                      }
+                    }
+                  },
                   "flux": {
                     "type": "string",
                     "default": "rusanov",
@@ -7401,7 +7458,7 @@
                           "indices": {
                             "type": "string",
                             "default": "auto",
-                            "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                            "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                           }
                         }
                       },
@@ -7763,7 +7820,7 @@
                                         "indices": {
                                           "type": "string",
                                           "default": "auto",
-                                          "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                                          "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                                         }
                                       }
                                     },

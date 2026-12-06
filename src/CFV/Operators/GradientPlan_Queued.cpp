@@ -60,7 +60,7 @@ namespace DNDS::CFV
         R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, dimension](R::ExecutionContext context, auto offsets, auto boundaryIds, auto weights, auto codes, auto parameters, auto rows, auto owned, auto ghost, auto boundary, auto starts, auto output)
                         {
                             const Detail::GradientKernelView plan{offsets, boundaryIds, weights, geometry->View(), {codes, parameters}, dimension};
-                            const Runtime::RowSelection selection{shape, rows};
+                            const LocalRowSelection selection{shape, rows};
                             const Detail::GradientField values{owned, ghost};
                             if (context.device == R::Device::Host())
                                 Detail::EvaluateGradient(plan, selection, {{starts.data, starts.RowCount()}}, values, boundary, output);
@@ -94,7 +94,7 @@ namespace DNDS::CFV
                         {
                             const Detail::GradientKernelView plan{offsets, boundaryIds, weights, geometry->View(), {codes, parameters}, dimension};
                             const Detail::GradientBarthGeometry metric{centers, faces};
-                            const Runtime::RowSelection selection{shape, rows};
+                            const LocalRowSelection selection{shape, rows};
                             const Detail::GradientField values{owned, ghost};
                             if (context.device == R::Device::Host())
                                 Detail::EvaluateGradientBarth(plan, metric, selection, {{starts.data, starts.RowCount()}}, values, boundary, raw, output);
