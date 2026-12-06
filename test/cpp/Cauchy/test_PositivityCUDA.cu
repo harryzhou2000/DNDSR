@@ -69,13 +69,14 @@ namespace
         const auto context = nonDefaultStream.Context();
         auto faceRows = Table<I>(cells, 0, [](I, I)
                                  { return I(0); });
-        auto offsets = Table<I>(cells + 1, 1, [](I i, I)
-                                { return 2 * i; });
+        auto offsets = Table<C::LocalIndex>(cells + 1, 1, [](I i, I)
+                                            { return 2 * i; });
         auto basis = Table<real>(2 * cells, old.modes, [](I q, I mode)
                                  { return (q % 2 ? -1. : 1.) / (mode + 1); });
         R::Array<real> points(R::RowLayout::Dense(0, 3)), empty(R::RowLayout::Dense(0, 0)),
             cellCent(R::RowLayout::Dense(0, 3)), cellScale(R::RowLayout::Dense(0, 1));
-        const auto faceRead = faceRows.Read(), offsetsRead = offsets.Read();
+        const auto faceRead = faceRows.Read();
+        const auto offsetsRead = offsets.Read();
         const auto basisRead = basis.Read(), pointRead = points.Read(), emptyRead = empty.Read(),
                    centRead = cellCent.Read(), scaleRead = cellScale.Read();
         C::FiniteVolumeStencilView stencil;
@@ -108,9 +109,11 @@ namespace
         policy.clippedPolicy = old.clippedPolicy;
         policy.modeEnd = {0, 2, 5, 9};
         auto dmeans = means.To(device), dbasis = basis.To(device);
-        auto dfaces = faceRows.To(device), doffsets = offsets.To(device);
+        auto dfaces = faceRows.To(device);
+        auto doffsets = offsets.To(device);
         auto dpoints = points.To(device), dempty = empty.To(device), dcent = cellCent.To(device), dscale = cellScale.To(device);
-        const auto deviceFaces = dfaces.Read(context), deviceOffsets = doffsets.Read(context);
+        const auto deviceFaces = dfaces.Read(context);
+        const auto deviceOffsets = doffsets.Read(context);
         const auto deviceBasis = dbasis.Read(context), devicePoints = dpoints.Read(context), deviceEmpty = dempty.Read(context),
                    deviceCent = dcent.Read(context), deviceScale = dscale.Read(context);
         auto deviceStencil = stencil;

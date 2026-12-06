@@ -17,7 +17,10 @@ namespace DNDS::CFV::Detail::V2
     template <int M, int C, class Storage>
     struct Sweep
     {
-        Rows<const index, 1> offsets, neighbors, faces, boundaryOffsets, vectorStarts;
+        Rows<const LocalIndex, 1> offsets;
+        Rows<const index, 1> neighbors;
+        Rows<const LocalIndex, 1> faces, boundaryOffsets;
+        Rows<const index, 1> vectorStarts;
         Rows<const uint8_t, 1> side, rotationActive;
         Rows<const real, 9> rotation;
         Rows<const Storage, M * M> matrix;

@@ -62,7 +62,8 @@ namespace CauchyTest
                         route.boundaryFace = I(ranges.size());
                         route.boundaryBegin = boundaryRows;
                         const I count = centers ? 0 : metric.FaceQuadratureEnd(iFace) - metric.FaceQuadratureBegin(iFace);
-                        ranges.push_back({iFace, boundaryRows, count, false});
+                        using Slot = DNDS::Cauchy::LocalIndex;
+                        ranges.push_back({Slot(iFace), Slot(boundaryRows), Slot(count), false});
                         boundaryRows += centers ? 1 : count;
                     }
                 }

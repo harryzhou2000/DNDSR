@@ -90,7 +90,7 @@ TEST_CASE("CUDA boundary producers match generic CPU face exterior and interface
         geometry.cellFaces = {{0}, {1}, {2}};
         geometry.faceCells = {{{0, DNDS::UnInitIndex}}, {{1, DNDS::UnInitIndex}}, {{2, DNDS::UnInitIndex}}};
         geometry.faceOffsets = {0, 1, 2, 3};
-        geometry.routing = {{0, 0, 1, 1, DNDS::UnInitIndex}, {1, 1, 2, 2, DNDS::UnInitIndex}, {2, 2, 0, 0, DNDS::UnInitIndex}};
+        geometry.routing = {{0, 0, 1, 1}, {1, 1, 2, 2}, {2, 2, 0, 0}};
         for (I iCell = 0; iCell < 3; ++iCell)
         {
             geometry.cells.insert(geometry.cells.end(), {1, 0, 0, 0, 0, 0, 0, 1});
@@ -310,7 +310,7 @@ TEST_CASE("CUDA face auxiliaries distinguish rotated neighbor physical boundary 
     const auto incoming = gas.Conservative({1.2, -.15, .21, 0., 1.3});
     auto params = DeviceRows<C::PerfectGasSpatialParameters>({parameters});
     auto own = DeviceStates({left}), ghost = DeviceStates({neighbor}), packet = DeviceStates({incoming, incoming});
-    auto selected = DeviceRows<I>({2, 0, 1}), selectedCells = DeviceRows<I>({0});
+    auto selected = DeviceRows<C::LocalIndex>({2, 0, 1}), selectedCells = DeviceRows<C::LocalIndex>({0});
     auto kinds = DeviceRows<C::BoundaryKind>({C::BoundaryKind::Interior, C::BoundaryKind::Farfield, C::BoundaryKind::Interface});
     CauchyTest::CompactStencilFixture::Input input;
     input.cellFaces = {{0, 1, 2}};
@@ -321,9 +321,7 @@ TEST_CASE("CUDA face auxiliaries distinguish rotated neighbor physical boundary 
     input.parameters.rotatedGenerators = 1;
     input.parameters.generators.rotation[1].map() << 0, -1, 0, 1, 0, 0, 0, 0, 1;
     input.parameters.generators.translation[1].map().setZero();
-    input.routing = {{0, 0, DNDS::UnInitIndex, DNDS::UnInitIndex, DNDS::UnInitIndex},
-                     {1, 1, 0, 0, DNDS::UnInitIndex},
-                     {2, 2, 1, 1, DNDS::UnInitIndex}};
+    input.routing = {{0, 0}, {1, 1, 0, 0}, {2, 2, 1, 1}};
     for (I iFace = 0; iFace < 3; ++iFace)
     {
         const std::initializer_list<real> metric{.2, .1 * iFace, 0, 1, 0, 0, std::array<real, 3>{1., .8, 1.2}[iFace]};

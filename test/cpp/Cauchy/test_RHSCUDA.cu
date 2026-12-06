@@ -142,10 +142,7 @@ namespace
             geometry.parameters.generators.rotation[1].map() << 0, -1, 0, 1, 0, 0, 0, 0, 1;
             geometry.parameters.generators.rotationCenter[1].map() = DNDS::Geom::tPoint{1, 0, 0};
             geometry.parameters.generators.translation[1].map().setZero();
-            geometry.routing = {{0, 1, 0, 0, DNDS::UnInitIndex},
-                                {1, 0, DNDS::UnInitIndex, DNDS::UnInitIndex, DNDS::UnInitIndex},
-                                {2, 0, DNDS::UnInitIndex, DNDS::UnInitIndex, DNDS::UnInitIndex},
-                                {3, 2, 1, 2, DNDS::UnInitIndex}};
+            geometry.routing = {{0, 1, 0, 0}, {1, 0}, {2, 0}, {3, 2, 1, 2}};
             geometry.coreCells = {1};
             geometry.dependentCells = {0};
             geometry.coreFaces = {3, 1, 0};

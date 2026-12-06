@@ -2,6 +2,7 @@
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Cauchy/Input/FlowProfileMath.hpp"
 #include "Cauchy/Motion/RigidFrameParameters.hpp"
+#include "DNDS/Config/IndexWidths.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 #include <limits>
 
