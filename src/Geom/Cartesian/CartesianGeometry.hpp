@@ -1,6 +1,8 @@
 #pragma once
 
+#include "DNDS/Core/Defines.hpp"
 #include "Geom/DyadicTree/Node.hpp"
+#include "Geom/Geometry/AxisAlignedBox.hpp"
 #include <cmath>
 #include <limits>
 
@@ -10,18 +12,7 @@ namespace DNDS::Geom::Cartesian
     using Point = std::array<double, dim>;
 
     template <int dim>
-    struct Box
-    {
-        Point<dim> lower{}, upper{};
-
-        bool Intersects(const Box &other) const
-        {
-            for (int axis = 0; axis < dim; ++axis)
-                if (lower[axis] > other.upper[axis] || other.lower[axis] > upper[axis])
-                    return false;
-            return true;
-        }
-    };
+    using Box = AxisAlignedBox<dim>;
 
     template <int dim>
     struct CartesianRoot
@@ -55,7 +46,7 @@ namespace DNDS::Geom::Cartesian
                 }
             }
         }
-        Point<dim> World(const Point<dim> &normalized) const
+        DNDS_DEVICE_CALLABLE Point<dim> World(const Point<dim> &normalized) const
         {
             auto result = origin;
             for (int row = 0; row < dim; ++row)
@@ -63,7 +54,7 @@ namespace DNDS::Geom::Cartesian
                     result[row] += side * axes[row][axis] * normalized[axis];
             return result;
         }
-        Point<dim> Normalized(const Point<dim> &world) const
+        DNDS_DEVICE_CALLABLE Point<dim> Normalized(const Point<dim> &world) const
         {
             Point<dim> result{};
             for (int axis = 0; axis < dim; ++axis)

@@ -47,6 +47,7 @@ namespace DNDS::Geom::Cartesian
     {
         struct State
         {
+            std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
             CartesianTreeMesh<dim> mesh;
             EntitySpace cells;
             State(CartesianTreeMesh<dim> source, EntitySpace space) : mesh(std::move(source)), cells(std::move(space)) {}
@@ -102,7 +103,18 @@ namespace DNDS::Geom::Cartesian
         }
         const EntitySpace &Cells() const { return _state->cells; }
         const CartesianTreeMesh<dim> &Mesh() const { return _state->mesh; }
-        std::shared_ptr<const void> Publication() const { return _state; }
+        std::shared_ptr<const void> Publication() const { return _state->identity; }
+        /// Place compact mesh input without rebuilding numbering or halo routes.
+        /// Field payload placement remains the EntityField/Runtime caller's task.
+        CartesianCellSpace Placed(Runtime::Device device, Runtime::ExecutionContext context) const
+        {
+            auto mesh = Mesh().Placed(device, context);
+            if (device == Mesh().GetDevice())
+                return *this;
+            auto state = std::make_shared<State>(std::move(mesh), Cells());
+            state->identity = _state->identity;
+            return CartesianCellSpace(std::move(state));
+        }
         void ValidateFor(const CartesianTreeMesh<dim> &mesh) const
         {
             Cells().Validate();

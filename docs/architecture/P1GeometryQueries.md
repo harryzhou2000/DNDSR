@@ -52,6 +52,13 @@ rejects a singular matrix; approximate orthogonality is not a substitute.
 `Diameter` encloses the maximum nodal distance and `NonnegativeSumUpper`
 safely combines nonnegative geometric margins.
 
+`CenteredBallBox` classifies an axis-aligned box against a centered ball with
+exact nearest/farthest squared-distance comparisons. It supports dimensions
+1–3 with zero unused coordinates, includes closed tangencies in `Covered`,
+and distinguishes strict `Outside` from partial `Intersects`. The independent
+[analytical region and sizing facility](AnalyticSizing.md) uses this primitive
+for disk/sphere and capped-cylinder bounds.
+
 `RigidCayleyPath` evaluates exact rational rigid poses and inverse donor-point
 queries over a continuous path. It exposes outward geometry enclosures and a
 uniform support-radius displacement bound. See the

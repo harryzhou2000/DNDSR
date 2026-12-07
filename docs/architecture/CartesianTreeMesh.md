@@ -1,10 +1,12 @@
-# CPU Cartesian tree mesh and conforming faces
+# Cartesian tree mesh and conforming faces
 
 `Geom/Cartesian/CartesianTreeMesh.hpp` prepares a Cartesian mesh from one
 `DistributedDyadicTree<d>` publication and a fixed `CartesianRoot<d>`.
 The root contains an origin, orthonormal axes and side length. Tree keys remain
 integer geometric identities, independent of physical placement or SFC order.
-All construction, query buffers and forwarded views in this module are CPU-only.
+Tree construction, search and adaptation use CPU data. Explicit placement of
+the compact mesh publication supplies CPU/CUDA topology and analytic geometry
+queries; it does not move tree preparation or geometric search onto a device.
 
 ## Downstream read contract
 
@@ -14,12 +16,38 @@ contains views and root parameters, with no per-face ownership/controller.
 Mesh copies share the same publication; preparing a different mesh leaves old
 read scopes valid. A borrowed descriptor alone does not extend lifetime.
 
+`mesh.Placed(device, context)` returns an immutable placement of its integer
+keys, incidence, parent maps, ownership and zones. It introduces no per-cell
+metric, coordinate or quadrature arrays. Logical `Publication()` identity and
+tree generation survive placement; another independently built mesh has a
+different identity. Repeating a placement on the same device shares buffers.
+`CartesianCellSpace::Placed` also retains the existing entity numbering and
+halo associations. Field placement remains a separate Runtime operation.
+
+Acquire a placed mesh with `AcquireRead(context)`. `View()` returns a borrowed
+`CartesianMeshKernelView`, with allocation-free, device-callable arithmetic;
+`DeviceView()` additionally requires a device acquisition. The historical
+`HostView()` retains checked CPU argument handling and rejects device pointers.
+Read acquisition checks residency and extents, but never uploads buffers or
+creates mirrors. Runtime Arrays own values and any required device CSR metadata.
+Call `Complete(completion)` after the last kernel submission, then `Wait()`;
+the completion must cover every stream using the descriptor. Completion seals
+the read against further view acquisition. Destruction waits for the attached
+completion, or records and waits for the acquisition stream when none was
+attached. CPU worker tasks must retain their read until their work returns.
+Archive and visualization APIs continue to require a host mesh publication.
+
 `MeshFacade::AcquireRead` always requests face data, even for a primary-only
 request. Direct `MeshFacadeView` construction requires a face-enabled host
 read with complete owned incidence. Generic access checks cell, face and slot
 ranges before indexing. Cell geometry accepts local rows, while cell-to-face
 queries require owned cells. `VisitTyped` exposes the original borrowed view
 for specialized operators.
+For either mesh kind, `MeshFacade::AcquireRead(requirements, context)` uses an
+already prepared placement. `VisitKernelTyped` selects the concrete borrowed
+kernel view once on the host, allowing specialized CPU/CUDA submission beneath
+the common facade. It does not dispatch through a variant inside a cell loop.
+The facade read forwards the same `Complete`/`Wait` lifetime contract.
 
 The view separates an unsplit **box side**, numbered `2*axis + upper`, from a
 **conforming integration face**. A coarse box side has two subfaces in 2D or
@@ -28,8 +56,8 @@ four in 3D when its opposite leaves are finer. With face 2:1, a cell has at most
 slot is never an Elements local-face number.
 
 Owned cells have complete CSR `CellFaces` grouped by box side, with byte-sized
-`2*d+1` side offsets. Required ghost neighbors carry keys, owner rows and cell
-metrics. Ghost cell-face rows are not implicitly promised; reconstruction that
+`2*d+1` side offsets. Required ghost neighbors carry keys and owner rows for
+derived cell metrics. Ghost cell-face rows are not implicitly promised; reconstruction that
 needs wider closure must request it separately. Face parents are two-slot
 tables. A root face has the owned cell in slot zero and `UnInitIndex` in slot
 one. Interior slot zero is the negative-axis-side parent and slot one the
@@ -115,6 +143,14 @@ The mode defaults to `Face`; `FaceEdge` and `Full` also apply during initial
 construction, coarsening admission, and final repair. In 2D the latter two
 select the same face/vertex relation. This check avoids repeatedly
 coarsening and recreating balance-required leaves on an unchanged field.
+
+The [independent analytical sizing facility](AnalyticSizing.md) provides box,
+disk/sphere and capped-cylinder regions with whole-box envelopes and minimum
+composition. The historical Cartesian provider names remain compatibility
+wrappers; the adaptation protocol is unchanged. Analytical geometry can be
+reused separately by solid classification, without making every size region
+a solid. The [static solid-mask service](CartesianSolid.md) prepares independent
+body/zone activity and physical staircase walls without a foreground domain.
 
 Both providers require `maximumLevel` within the tree height and
 `root.side * 2^(-maximumLevel) >= minimumSide > 0`. The analytic path

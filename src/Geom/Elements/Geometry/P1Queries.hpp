@@ -86,6 +86,12 @@ namespace DNDS::Geom::ElementsGeometry
         Inverted
     };
 
+    /// Exact relation of a closed axis-aligned box to the centered ball in
+    /// dimension 1..3. Unused coordinates must be zero. Covered includes
+    /// tangency; Outside is strict disjointness; Intersects is a partial cut.
+    /// Comparisons use the existing exact backend and do not square in fp64.
+    QueryStatus CenteredBallBox(const QueryBox &box, int dimension, real radius);
+
     enum class P1Backend : uint8_t
     {
         Unsupported,

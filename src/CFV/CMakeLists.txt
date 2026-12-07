@@ -4,6 +4,11 @@
 
 set(LIBNAME cfv)
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(Math/CartesianTaylorBasis.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
 set(LINKS geom)
 
 set(LINKS_SHARED
@@ -13,6 +18,7 @@ ${DNDS_EXTERNAL_LIBS}
 )
 
 set(CPPS
+Math/CartesianTaylorBasis.cpp
 Legacy/FiniteVolume.cpp
 Legacy/VariationalReconstruction.cpp
 Legacy/ModelEvaluator.cpp

@@ -2,73 +2,32 @@
 
 #include "RootQueryGeometry.hpp"
 #include "RootAgreement.hpp"
+#include "Geom/SizeField/SizeField.hpp"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include <functional>
 #include <map>
 
 namespace DNDS::Geom::Cartesian
 {
-    struct SizeEnvelope
-    {
-        double lower = 0, upper = 0;
-        uint64_t version = 0;
-    };
-
-    /// CPU local evaluation after the provider's distributed support has been
-    /// prepared. Bounds enclose the requested size over the ENTIRE world box.
-    /// A callback cannot enter MPI or synthesize an uncertified point sample.
+    using SizeEnvelope = Sizing::SizeEnvelope;
     template <int dim>
-    using SizeField = std::function<SizeEnvelope(const Box<dim> &)>;
+    using SizeField = Sizing::SizeField<dim>;
 
+    /// Compatibility names: pure providers are independent of tree adaptation.
     template <int dim>
     SizeField<dim> ConstantSize(double size, uint64_t version = 1)
     {
-        DNDS_check_throw_info(size > 0 && std::isfinite(size), "constant size must be positive and finite");
-        return [size, version](const Box<dim> &)
-        { return SizeEnvelope{size, size, version}; };
+        return Sizing::ConstantSize<dim>(size, version);
     }
-
-    /// A conservative local box primitive. A straddling query gets both size
-    /// values; refinement uses the lower one and cannot under-resolve its cut.
     template <int dim>
     SizeField<dim> BoxSize(Box<dim> region, double inside, double outside, uint64_t version = 1)
     {
-        DNDS_check_throw_info(inside > 0 && outside > 0 && std::isfinite(inside) && std::isfinite(outside), "invalid box size values");
-        for (int axis = 0; axis < dim; ++axis)
-            DNDS_check_throw_info(std::isfinite(region.lower[axis]) && std::isfinite(region.upper[axis]) &&
-                                      region.lower[axis] <= region.upper[axis],
-                                  "invalid size region");
-        return [region, inside, outside, version](const Box<dim> &query)
-        {
-            bool contained = true;
-            for (int axis = 0; axis < dim; ++axis)
-                contained = contained && query.lower[axis] >= region.lower[axis] && query.upper[axis] <= region.upper[axis];
-            if (contained)
-                return SizeEnvelope{inside, inside, version};
-            if (!region.Intersects(query))
-                return SizeEnvelope{outside, outside, version};
-            return SizeEnvelope{std::min(inside, outside), std::max(inside, outside), version};
-        };
+        return Sizing::BoxSize<dim>(std::move(region), inside, outside, version);
     }
-
     template <int dim>
     SizeField<dim> MinimumSizeField(std::vector<SizeField<dim>> providers, uint64_t version)
     {
-        DNDS_check_throw_info(!providers.empty(), "minimum size field has no providers");
-        for (const auto &provider : providers)
-            DNDS_check_throw_info(provider, "empty size provider");
-        return [providers = std::move(providers), version](const Box<dim> &query)
-        {
-            SizeEnvelope result{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), version};
-            for (const auto &provider : providers)
-            {
-                const auto bounds = provider(query);
-                DNDS_check_throw_info(bounds.lower > 0 && bounds.upper >= bounds.lower && std::isfinite(bounds.upper), "invalid size provider envelope");
-                result.lower = std::min(result.lower, bounds.lower);
-                result.upper = std::min(result.upper, bounds.upper);
-            }
-            return result;
-        };
+        return Sizing::MinimumSizeField<dim>(std::move(providers), version);
     }
 
     struct SizeUpdateSettings

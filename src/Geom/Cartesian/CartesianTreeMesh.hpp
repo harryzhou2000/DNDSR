@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RootAgreement.hpp"
+#include "CartesianMeshView.hpp"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include "Geom/Access/MeshView.hpp"
 #include "DNDS/Serializer/SerializerBase.hpp"
@@ -10,230 +11,6 @@
 
 namespace DNDS::Geom::Cartesian
 {
-    /// Borrowed CPU descriptor. The read scope owns storage and every pointer.
-    /// CellFaces is complete for owned cells; ghost keys/metrics are available
-    /// for face neighbors. Wider reconstruction closure is a separate request.
-    template <int dim>
-    struct CartesianMeshView
-    {
-        Runtime::ArrayView<const uint32_t> cellKeys{}, faceKeys{};
-        Runtime::ArrayView<const index> cellFaces{}, faceCells{}, cellOwners{};
-        Runtime::ArrayView<const uint8_t> sideOffsets{}, parentMaps{};
-        Runtime::ArrayView<const int32_t> faceOwners{};
-        Runtime::ArrayView<const int8_t> normalSigns{};
-        Runtime::ArrayView<const ElemInfo> faceInfo{};
-        CartesianRoot<dim> root;
-        unsigned height = 0;
-        index ownedCells = 0, localCells = 0, ownedFaces = 0, localFaces = 0;
-        uint64_t generation = 0;
-        const void *publicationIdentity = nullptr;
-
-        /// Canonical FV incidence projection. Root faces carry configured BC
-        /// zones; periodic bits are absent. The parent-map extension remains
-        /// available through FaceInCell for integration/reference geometry.
-        CellFaceIncidenceView Incidence() const
-        {
-            CellFaceIncidenceView result;
-            result.cellFaces.owned = cellFaces;
-            result.faceCells = SplitFaces(faceCells);
-            result.faceInfo = SplitFaces(faceInfo);
-            return result;
-        }
-
-        auto CellFaces(index cell) const { return cellFaces[cell]; }
-        auto FaceCells(index face) const { return faceCells[face]; }
-        Runtime::RowSpan<const index> FacesOnBoxSide(index cell, unsigned side) const
-        {
-            DNDS_check_throw_info(side < 2u * dim, "Cartesian box side out of range");
-            const auto row = cellFaces[cell];
-            const auto first = sideOffsets(cell, side), end = sideOffsets(cell, side + 1);
-            return {row.data() + first, index(end - first), row.ElementStride()};
-        }
-        index OtherCell(index cell, index face) const
-        {
-            const auto parents = faceCells[face];
-            DNDS_check_throw_info(parents[0] == cell || parents[1] == cell, "cell is not a parent of this Cartesian face");
-            return parents[parents[0] == cell ? 1 : 0];
-        }
-        FaceParentMap FaceInCell(index cell, index face) const
-        {
-            const auto parents = faceCells[face];
-            DNDS_check_throw_info(parents[0] == cell || parents[1] == cell, "cell is not a Cartesian face parent");
-            const int slot = parents[0] == cell ? 0 : 1;
-            return {parentMaps(face, 2 * slot), parentMaps(face, 2 * slot + 1), int8_t(slot ? -1 : 1)};
-        }
-        DyadicTree::DyadicNodeKey<dim> CellKey(index cell) const
-        {
-            DyadicTree::DyadicNodeKey<dim> key;
-            for (int axis = 0; axis < dim; ++axis)
-                key.anchor[axis] = cellKeys(cell, axis);
-            key.level = uint8_t(cellKeys(cell, dim));
-            return key;
-        }
-        FaceKey<dim> IntegrationFaceKey(index face) const
-        {
-            FaceKey<dim> key;
-            for (int axis = 0; axis < dim; ++axis)
-                key.anchor[axis] = faceKeys(face, axis);
-            key.level = uint8_t(faceKeys(face, dim));
-            key.axis = uint8_t(faceKeys(face, dim + 1));
-            return key;
-        }
-        double CellSide(index cell) const { return std::ldexp(root.side, -int(CellKey(cell).level)); }
-        double CellJacobian(index cell) const { return std::ldexp(CellVolume(cell), -dim); }
-        double FaceSide(index face) const { return std::ldexp(root.side, -int(IntegrationFaceKey(face).level)); }
-        double FaceJacobian(index face) const
-        {
-            const double half = .5 * FaceSide(face);
-            return dim == 2 ? half : half * half;
-        }
-        Point<dim> CellPoint(index cell, const Point<dim> &reference) const
-        {
-            const auto key = CellKey(cell);
-            const double half = std::ldexp(.5, -int(key.level));
-            Point<dim> point;
-            for (int axis = 0; axis < dim; ++axis)
-                point[axis] = std::ldexp(double(key.anchor[axis]), -int(height)) + half * (1 + reference[axis]);
-            return root.World(point);
-        }
-        Point<dim> CellReference(index cell, const Point<dim> &world) const
-        {
-            const auto key = CellKey(cell);
-            auto reference = root.Normalized(world);
-            for (int axis = 0; axis < dim; ++axis)
-                reference[axis] = std::ldexp(reference[axis] - std::ldexp(double(key.anchor[axis]), -int(height)), key.level + 1) - 1;
-            return reference;
-        }
-        Box<dim> CellBounds(index cell) const { return root.WorldBounds(CellKey(cell), height); }
-
-        /// Increasing root axes define the patch coordinates, independently
-        /// of the outward normal sign and of the SFC orientation.
-        std::array<Point<dim>, dim - 1> FaceTangents(index face) const
-        {
-            const auto normal = IntegrationFaceKey(face).axis;
-            std::array<Point<dim>, dim - 1> tangents;
-            int tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-                if (axis != normal)
-                {
-                    for (int i = 0; i < dim; ++i)
-                        tangents[tangent][i] = root.axes[i][axis];
-                    ++tangent;
-                }
-            return tangents;
-        }
-        Point<dim> FacePoint(index face, const Point<dim - 1> &reference) const
-        {
-            return root.World(ReferencePatch<dim>(IntegrationFaceKey(face), height).Map(reference));
-        }
-        Point<dim> FaceReferenceInCell(index cell, index face, const Point<dim - 1> &reference) const
-        {
-            const auto map = FaceInCell(cell, face);
-            Point<dim> result;
-            int tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-                if (axis == map.boxSide / 2)
-                    result[axis] = map.boxSide % 2 ? 1 : -1;
-                else
-                {
-                    double value = reference[tangent];
-                    if (map.subface)
-                        value = .5 * (value + (((map.subface - 1) >> tangent) & 1 ? 1 : -1));
-                    result[axis] = value;
-                    ++tangent;
-                }
-            return result;
-        }
-        Point<dim> OutwardNormal(index cell, index face) const
-        {
-            const auto map = FaceInCell(cell, face);
-            Point<dim> result;
-            for (int i = 0; i < dim; ++i)
-                result[i] = (map.boxSide % 2 ? 1 : -1) * root.axes[i][map.boxSide / 2];
-            return result;
-        }
-        Point<dim> CenterDisplacement(index from, index to) const
-        {
-            const auto a = CellKey(from), b = CellKey(to);
-            const double halfDifference = std::ldexp(.5, -int(b.level)) - std::ldexp(.5, -int(a.level));
-            Point<dim> result{};
-            for (int axis = 0; axis < dim; ++axis)
-            {
-                const int64_t delta = int64_t(b.anchor[axis]) - int64_t(a.anchor[axis]);
-                const double length = root.side * (std::ldexp(double(delta), -int(height)) + halfDifference);
-                for (int i = 0; i < dim; ++i)
-                    result[i] += root.axes[i][axis] * length;
-            }
-            return result;
-        }
-        double NormalDistance(index cell, index face) const
-        {
-            const auto other = OtherCell(cell, face);
-            return .5 * (CellSide(cell) + (other == UnInitIndex ? 0 : CellSide(other)));
-        }
-        double CellVolume(index cell) const
-        {
-            const double side = CellSide(cell);
-            double measure = 1;
-            for (int axis = 0; axis < dim; ++axis)
-                measure *= side;
-            return measure;
-        }
-        Point<dim> CellCenter(index cell) const
-        {
-            const auto key = CellKey(cell);
-            const double scale = std::ldexp(1., -int(height)), half = std::ldexp(.5, -int(key.level));
-            Point<dim> point;
-            for (int axis = 0; axis < dim; ++axis)
-                point[axis] = key.anchor[axis] * scale + half;
-            return root.World(point);
-        }
-        FaceMetric<dim> FaceGeometry(index face) const
-        {
-            const auto key = IntegrationFaceKey(face);
-            return Metric(key, normalSigns(face, 0));
-        }
-        FaceMetric<dim> BoxSideGeometry(index cell, unsigned side) const
-        {
-            DNDS_check_throw_info(side < 2u * dim, "Cartesian box side out of range");
-            const auto cellKey = CellKey(cell);
-            FaceKey<dim> key{cellKey.anchor, cellKey.level, uint8_t(side / 2)};
-            if (side % 2)
-                key.anchor[side / 2] += uint32_t(uint64_t(1) << (height - key.level));
-            return Metric(key, side % 2 ? 1 : -1);
-        }
-
-    private:
-        template <class T>
-        Runtime::PairReadView<T> SplitFaces(Runtime::ArrayView<const T> full) const
-        {
-            // Face publications use dense row-major tables. No metadata or
-            // values are copied; the read scope retains both subviews.
-            auto owned = full, ghost = full;
-            owned.rows = ownedFaces;
-            ghost.rows = localFaces - ownedFaces;
-            if (ghost.data)
-                ghost.data += ownedFaces * ghost.stride;
-            return {owned, ghost};
-        }
-        FaceMetric<dim> Metric(const FaceKey<dim> &key, int sign) const
-        {
-            FaceMetric<dim> metric;
-            Point<dim> point;
-            const double scale = std::ldexp(1., -int(height)), width = std::ldexp(1., -int(key.level));
-            for (int axis = 0; axis < dim; ++axis)
-            {
-                point[axis] = key.anchor[axis] * scale + (axis == key.axis ? 0 : .5 * width);
-                metric.normal[axis] = sign * root.axes[axis][key.axis];
-            }
-            metric.center = root.World(point);
-            metric.measure = 1;
-            for (int axis = 1; axis < dim; ++axis)
-                metric.measure *= root.side * width;
-            return metric;
-        }
-    };
-
     template <int dim>
     class CartesianTreeMesh
     {
@@ -241,6 +18,8 @@ namespace DNDS::Geom::Cartesian
         using Key = DyadicTree::DyadicNodeKey<dim>;
         struct State
         {
+            // Logical geometry identity is unchanged by immutable placement.
+            std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
             Tree tree;
             CartesianRoot<dim> root;
             std::array<int32_t, 2 * dim> boundaryZones{};
@@ -267,19 +46,75 @@ namespace DNDS::Geom::Cartesian
             Runtime::Array<int32_t>::ReadLease _faceOwners;
             Runtime::Array<int8_t>::ReadLease _normalSigns;
             Runtime::Array<ElemInfo>::ReadLease _faceInfo;
-            explicit Read(std::shared_ptr<const State> state)
-                : _state(std::move(state)), _cells(_state->cells.Read()), _faces(_state->faces.Read()),
-                  _cellFaces(_state->cellFaces.Read()), _faceCells(_state->faceCells.Read()), _cellOwners(_state->cellOwners.Read()),
-                  _sideOffsets(_state->sideOffsets.Read()), _parentMaps(_state->parentMaps.Read()),
-                  _faceOwners(_state->faceOwners.Read()), _normalSigns(_state->normalSigns.Read()), _faceInfo(_state->faceInfo.Read()) {}
+            Runtime::ExecutionContext _context;
+            Runtime::Completion _completion;
+            bool _completed = false;
+            explicit Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context)
+                : _state(std::move(state)), _cells(_state->cells.Read(context)), _faces(_state->faces.Read(context)),
+                  _cellFaces(_state->cellFaces.Read(context)), _faceCells(_state->faceCells.Read(context)), _cellOwners(_state->cellOwners.Read(context)),
+                  _sideOffsets(_state->sideOffsets.Read(context)), _parentMaps(_state->parentMaps.Read(context)),
+                  _faceOwners(_state->faceOwners.Read(context)), _normalSigns(_state->normalSigns.Read(context)), _faceInfo(_state->faceInfo.Read(context)),
+                  _context(context)
+            {
+                View().ValidateDevice(context.device);
+            }
 
         public:
-            CartesianMeshView<dim> HostView() const
+            Read(const Read &) = delete;
+            Read &operator=(const Read &) = delete;
+            Read(Read &&) noexcept = default;
+            Read &operator=(Read &&) = delete;
+            ~Read()
             {
+                // Keep topology and CSR metadata until the acquisition stream,
+                // or an explicitly attached joined completion, has finished.
+                try
+                {
+                    Wait();
+                }
+                catch (...)
+                {
+                }
+            }
+            CartesianMeshKernelView<dim> View() const
+            {
+                DNDS_check_throw_info(_state && !_completed, "Cartesian read was moved or sealed");
                 return {_cells.View(), _faces.View(), _cellFaces.View(), _faceCells.View(), _cellOwners.View(),
                         _sideOffsets.View(), _parentMaps.View(), _faceOwners.View(), _normalSigns.View(), _faceInfo.View(),
                         _state->root, _state->tree.Topology().Height(), _state->tree.OwnedCount(),
-                        _state->cells.RowCount(), _state->ownedFaces, _state->faces.RowCount(), _state->tree.Generation(), _state.get()};
+                        _state->cells.RowCount(), _state->ownedFaces, _state->faces.RowCount(), _state->tree.Generation(), _state->identity.get()};
+            }
+            CartesianMeshView<dim> HostView() const
+            {
+                DNDS_check_throw_info(_context.device == Runtime::Device::Host(), "HostView requires a host Cartesian read");
+                return CartesianMeshView<dim>(View());
+            }
+            CartesianMeshKernelView<dim> DeviceView() const
+            {
+                DNDS_check_throw_info(_context.device.IsValid() && _context.device != Runtime::Device::Host(),
+                                      "DeviceView requires a placed Cartesian read");
+                return View();
+            }
+            /// Seal after the last submission. The completion must cover the
+            /// acquisition stream and every other stream using the view.
+            void Complete(Runtime::Completion completion)
+            {
+                DNDS_check_throw_info(_state && !_completed && completion.Matches(_context),
+                                      "Cartesian completion context mismatch or already attached");
+                _completion = std::move(completion);
+                _completed = true;
+                std::apply([&](auto &...lease)
+                           { (lease.Complete(_completion), ...); },
+                           std::tie(_cells, _faces, _cellFaces, _faceCells, _cellOwners,
+                                    _sideOffsets, _parentMaps, _faceOwners, _normalSigns, _faceInfo));
+            }
+            void Wait()
+            {
+                if (!_state)
+                    return;
+                if (!_completed)
+                    Complete(Runtime::Completion::Record(_context));
+                _completion.Wait();
             }
         };
 
@@ -464,7 +299,38 @@ namespace DNDS::Geom::Cartesian
                 *queries = adjacent.counters;
             return CartesianTreeMesh(std::move(state));
         }
-        Read AcquireRead() const { return Read(_state); }
+        /// Explicit immutable setup placement. Only compact topology is copied;
+        /// no expanded per-cell metric or quadrature storage is introduced.
+        /// Repeating the same placement shares the existing buffers. Reads never
+        /// place data, allocate mirrors or synchronize a numerical producer.
+        CartesianTreeMesh Placed(Runtime::Device device, Runtime::ExecutionContext context) const
+        {
+            DNDS_check_throw_info(device.IsValid() &&
+                                      context.device == (device == Runtime::Device::Host() ? GetDevice() : device),
+                                  "Cartesian placement requires the transfer device context");
+            if (device == GetDevice())
+                return *this;
+            auto state = std::make_shared<State>(*_state);
+            const auto place = [&](auto member)
+            { state.get()->*member = (_state.get()->*member).To(device, context); };
+            place(&State::cells);
+            place(&State::faces);
+            place(&State::cellFaces);
+            place(&State::faceCells);
+            place(&State::cellOwners);
+            place(&State::sideOffsets);
+            place(&State::parentMaps);
+            place(&State::faceOwners);
+            place(&State::normalSigns);
+            place(&State::faceInfo);
+            return CartesianTreeMesh(std::move(state));
+        }
+        Runtime::Device GetDevice() const { return _state->cells.GetDevice(); }
+        Read AcquireRead(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const
+        {
+            DNDS_check_throw_info(context.device == GetDevice(), "Cartesian read requires an existing matching placement");
+            return Read(_state, context);
+        }
         const Tree &Topology() const { return _state->tree; }
         const CartesianRoot<dim> &Root() const { return _state->root; }
         const auto &BoundaryZones() const { return _state->boundaryZones; }
@@ -488,6 +354,6 @@ namespace DNDS::Geom::Cartesian
         void WriteHyperTreeGridVTKHDF(std::string filename, std::string series, double time,
                                       const VTKHDFArrayList &cellArrays, const Runtime::Array<uint8_t> &holes,
                                       bool includeHoles = true, const VTKHDFSettings &settings = {}) const;
-        std::shared_ptr<const void> Publication() const { return _state; }
+        std::shared_ptr<const void> Publication() const { return _state->identity; }
     };
 }

@@ -4,6 +4,7 @@
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "DNDS/Runtime/Array/ArrayView.hpp"
 #include <algorithm>
+#include <type_traits>
 #include <variant>
 
 namespace DNDS::Geom
@@ -238,14 +239,17 @@ namespace DNDS::Geom
             Lease _lease;
             EntitySpace _cells;
             EntitySpace::NumberingRead _numbering;
+            Runtime::ExecutionContext _context;
 
-            Read(const std::shared_ptr<UnstructuredMesh> &mesh, const MeshReadRequirements &requirements)
-                : _lease(mesh->AcquireRead(requirements)), _cells(mesh->Entities(EntityKind::Cell)),
-                  _numbering(_cells.ReadNumbering()) {}
+            Read(const std::shared_ptr<UnstructuredMesh> &mesh, const MeshReadRequirements &requirements,
+                 Runtime::ExecutionContext context)
+                : _lease(mesh->AcquireRead(requirements, context)), _cells(mesh->Entities(EntityKind::Cell)),
+                  _numbering(_cells.ReadNumbering()), _context(context) {}
             template <int dim>
-            Read(const Cartesian::CartesianCellSpace<dim> &space, const MeshReadRequirements &requirements)
-                : _lease(space.Mesh().AcquireRead()), _cells(space.Cells()),
-                  _numbering(_cells.ReadNumbering())
+            Read(const Cartesian::CartesianCellSpace<dim> &space, const MeshReadRequirements &requirements,
+                 Runtime::ExecutionContext context)
+                : _lease(space.Mesh().AcquireRead(context)), _cells(space.Cells()),
+                  _numbering(_cells.ReadNumbering()), _context(context)
             {
                 DNDS_check_throw_info(!requirements.edges && !requirements.inverse && !requirements.wallDistance &&
                                           !requirements.cellFaceNeighbors,
@@ -260,17 +264,41 @@ namespace DNDS::Geom
                 return std::visit([&](const auto &lease) -> decltype(auto)
                                   { return fn(lease.HostView()); }, _lease);
             }
+            /// Dispatch once on the host to a borrowed device-callable view.
+            /// The visitor may submit a typed kernel; it must retain this read
+            /// through completion. No placement or pointwise variant dispatch.
+            template <class F>
+            decltype(auto) VisitKernelTyped(F &&fn) const
+            {
+                return std::visit([&](const auto &lease) -> decltype(auto)
+                                  {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(lease)>, MeshReadAccess>)
+                        return fn(_context.device == Runtime::Device::Host() ? lease.HostView() : lease.DeviceView());
+                    else
+                        return fn(lease.View()); }, _lease);
+            }
+            void Complete(Runtime::Completion completion)
+            {
+                std::visit([&](auto &lease)
+                           { lease.Complete(completion); }, _lease);
+            }
+            void Wait()
+            {
+                std::visit([](auto &lease)
+                           { lease.Wait(); }, _lease);
+            }
             MeshFacadeView HostView() const
             {
                 return VisitTyped([](const auto &view)
                                   { return MeshFacadeView(view); });
             }
         };
-        Read AcquireRead(MeshReadRequirements requirements = MeshReadRequirements::CellFlux()) const
+        Read AcquireRead(MeshReadRequirements requirements = MeshReadRequirements::CellFlux(),
+                         Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const
         {
             requirements.faces = true;
             return std::visit([&](const auto &source)
-                              { return Read(source, requirements); }, _source);
+                              { return Read(source, requirements, context); }, _source);
         }
     };
 }

@@ -22,7 +22,8 @@ namespace DNDS::Geom::TreeOverset
         std::shared_ptr<Runtime::CommunicationContext> context, EntitySpace cells,
         CellFaceIncidenceView incidence, std::vector<uint8_t> ownedActive,
         std::vector<int32_t> farZones, std::shared_ptr<const void> sourceGeometry,
-        std::shared_ptr<const void> masks, std::function<void()> validateSource)
+        std::shared_ptr<const void> masks, std::function<void()> validateSource,
+        InactiveBoundaryPolicy inactiveBoundary)
     {
         DNDS_check_throw_info(context, "active cell faces require a domain communication context");
         context->LocalStage([&]
@@ -35,11 +36,18 @@ namespace DNDS::Geom::TreeOverset
             incidence.ValidateDevice(Runtime::Device::Host());
             DNDS_check_throw_info(incidence.cellFaces.owned.RowCount() == size_t(cells.NumOwned()), "active incidence owned extent mismatch");
             for (auto bit : ownedActive) DNDS_check_throw_info(bit <= 1, "active mask is not Boolean");
+            DNDS_check_throw_info(inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::Overset ||
+                                      inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::PhysicalSolid,
+                                  "invalid inactive-boundary policy");
+            DNDS_check_throw_info(bool(inactiveBoundary.physicalZone) ==
+                                      (inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::PhysicalSolid),
+                                  "physical-solid policy needs an explicit local zone callback");
             std::sort(farZones.begin(), farZones.end());
             farZones.erase(std::unique(farZones.begin(), farZones.end()), farZones.end()); });
         Setup::AgreeControl(context, std::array<uint64_t, 1>{farZones.size()});
         for (const auto zone : farZones)
             Setup::AgreeControl(context, std::array<uint64_t, 1>{uint64_t(int64_t(zone))});
+        Setup::AgreeControl(context, std::array<uint64_t, 2>{uint64_t(inactiveBoundary.kind), inactiveBoundary.identity});
         // WithCommunication checks congruence before any domain transfer and
         // preserves the exact cell order/maps, including empty-rank metadata.
         cells = cells.WithCommunication(context);
@@ -92,6 +100,12 @@ namespace DNDS::Geom::TreeOverset
                             DNDS_check_throw_info(!far, "an overset far zone has two physical parents");
                             item.kind = active[size_t(other)] ? ActiveFaceKind::Neighbor : ActiveFaceKind::OversetHole;
                             if (item.kind == ActiveFaceKind::Neighbor) item.neighbor = other;
+                            else if (inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::PhysicalSolid)
+                            {
+                                item.kind = ActiveFaceKind::PhysicalSolid;
+                                item.zone = inactiveBoundary.physicalZone(cell, face, other);
+                                DNDS_check_throw_info(item.zone > 0, "physical-solid face needs a positive BC zone");
+                            }
                         }
                         faces.push_back(item);
                         if (item.IsOverset()) receivers.push_back({cell,item});

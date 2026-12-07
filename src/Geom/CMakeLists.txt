@@ -7,7 +7,7 @@ set(LIBNAME geom)
 # Certificate decisions and outward-rounded interval endpoints must retain
 # IEEE finite/NaN behavior even in a caller-selected fast numerical build.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(Elements/Geometry/P1Queries.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
+    set_source_files_properties(Elements/Geometry/P1Queries.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
 
@@ -46,8 +46,12 @@ endif()
 message(STATUS "DNDS_PCH_TARGETS: ${DNDS_PCH_TARGETS}")
 
 set(CPPS
+Boundary/BoundaryGeometry.cpp
+IO/BoundaryCGNS.cpp
 Elements/Elements.cpp
 Elements/Geometry/P1Queries.cpp
+Geometry/AnalyticRegion.cpp
+SizeField/SizeField.cpp
 TreeOverset/ForegroundSnapshot.cpp
 TreeOverset/PartitionPolicy.cpp
 TreeOverset/NativeMigration.cpp

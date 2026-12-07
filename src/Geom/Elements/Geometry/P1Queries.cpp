@@ -341,6 +341,32 @@ namespace DNDS::Geom::ElementsGeometry
         }
         return upperSquared <= std::nextafter(radius * radius, -inf);
     }
+    QueryStatus CenteredBallBox(const QueryBox &box, int dimension, real radius)
+    {
+        box.Validate();
+        DNDS_check_throw_info(dimension >= 1 && dimension <= 3 && std::isfinite(radius) && radius > 0,
+                              "invalid centered-ball query");
+        for (int axis = dimension; axis < 3; ++axis)
+            DNDS_check_throw_info(box.lower[axis] == 0 && box.upper[axis] == 0,
+                                  "centered-ball query has nonzero inactive coordinates");
+        Rational minimum = 0, maximum = 0;
+        for (int axis = 0; axis < dimension; ++axis)
+        {
+            const real nearest = box.lower[axis] > 0 ? box.lower[axis] : box.upper[axis] < 0 ? box.upper[axis]
+                                                                                             : 0;
+            const real farthest = std::abs(box.lower[axis]) > std::abs(box.upper[axis]) ? box.lower[axis] : box.upper[axis];
+            const Rational nearValue(nearest), farValue(farthest);
+            minimum += nearValue * nearValue;
+            maximum += farValue * farValue;
+        }
+        const Rational threshold = Rational(radius) * Rational(radius);
+        if (maximum <= threshold)
+            return QueryStatus::Covered;
+        if (minimum > threshold)
+            return QueryStatus::Outside;
+        return QueryStatus::Intersects;
+    }
+
     GeometryCapabilities Capabilities(Elem::ElemType type)
     {
         DNDS_check_throw_info(type > Elem::UnknownElem && type < Elem::ElemType_NUM, "unknown Elements type in geometry query");

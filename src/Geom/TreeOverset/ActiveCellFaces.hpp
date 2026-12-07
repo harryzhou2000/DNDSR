@@ -11,7 +11,23 @@ namespace DNDS::Geom::TreeOverset
         Neighbor,
         PhysicalBoundary,
         OversetFar,
-        OversetHole
+        OversetHole,
+        PhysicalSolid
+    };
+
+    /// Shared topology projection policy for an inactive interior neighbor.
+    /// The callback reads preprepared local/ghost metadata only, never MPI.
+    /// Overset remains the default for existing assembly callers.
+    struct InactiveBoundaryPolicy
+    {
+        enum class Kind : uint8_t
+        {
+            Overset,
+            PhysicalSolid
+        };
+        Kind kind = Kind::Overset;
+        uint64_t identity = 0;
+        std::function<int32_t(index activeCell, index face, index inactiveCell)> physicalZone;
     };
 
     /// One incidence of a face on an active, owned cell. A hole is never an
@@ -82,7 +98,8 @@ namespace DNDS::Geom::TreeOverset
             std::shared_ptr<Runtime::CommunicationContext> context, EntitySpace cells,
             CellFaceIncidenceView incidence, std::vector<uint8_t> ownedActive,
             std::vector<int32_t> farZones, std::shared_ptr<const void> sourceGeometry,
-            std::shared_ptr<const void> masks, std::function<void()> validateSource);
+            std::shared_ptr<const void> masks, std::function<void()> validateSource,
+            InactiveBoundaryPolicy inactiveBoundary = {});
 
         void Validate() const;
         void ValidateFor(const EntitySpace &cells, const std::shared_ptr<const void> &geometry,
