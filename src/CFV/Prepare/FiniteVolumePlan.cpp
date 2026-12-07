@@ -15,6 +15,8 @@ namespace DNDS::CFV
     using namespace Geom::Elem;
     const Algebra::DofSpace &FiniteVolumePlan::Space() const { return _data->dofs; }
     std::shared_ptr<R::CommunicationContext> FiniteVolumePlan::Communication() const { return _data->communication; }
+    int FiniteVolumePlan::IntegrationOrder() const { return _data->intOrder; }
+    int FiniteVolumePlan::FaceIntegrationOrder() const { return _data->faceIntOrder; }
 
     namespace
     {

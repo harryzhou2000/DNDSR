@@ -68,8 +68,7 @@ the configured integration order and either the same face order or midpoint
 faces. Setup explicitly rejects axisymmetric weighting, cell-scale smoothing,
 WBAP mirror setup, wall-distance samples, stored penalty samples and optional
 `CellQuadrature` publications. Periodic faces require canonical periodic
-topology first. Cartesian VR template preparation also rejects explicitly
-until its numerical provider is implemented. Physical-solid activity and
+topology first. Physical-solid activity and
 device-readable active-face disposition are separate Geom/numerical input
 work; this metric foundation alone does not make a solver hole-aware.
 
@@ -87,3 +86,60 @@ They exercise empty-rank layouts, retained reads, the shared field/halo
 contract, checked legacy access and CUDA placement/execution. Existing
 unstructured FV/VR tests remain the regression baseline. These checks qualify
 metric access; they do not establish complete Cartesian solver parity.
+
+## Shared reconstruction profile
+
+The existing `VariationalReconstructionPlan::ConstructRecCoeff` accepts the
+Cartesian metric publication for degree-one, Euclidean Jacobi reconstruction.
+The currently admitted functional is `GWNone`, `ManualDirWeight`, `BaryDiff`,
+with no zone-specific boundary override. Set the immutable capabilities to
+sweeps only: `sweeps=true`, with `wbap`, `linearSystem`,
+`localPreconditioner`, and `inverseDiagnostics` all false. Cached basis,
+packed storage, SOR and higher polynomial degrees fail explicitly. This is
+an initial numerical profile, not full Cartesian CFV/Cauchy coverage.
+
+The internal owner is a checked backend variant. Cartesian storage consists
+of a shared signature bank, one root-frame Taylor adapter, boundary face IDs,
+and core/dependent row selections. There are no per-cell metrics, matrices,
+moments, or template IDs. Each owned row derives its bounded face signature
+from integer topology and selects a shared canonical operator; inverse
+variants retain their logical level because an absolute SVD threshold depends
+on the physical face measure. The storage report separates bank tables from
+boundary/work addressing. Repeating an existing geometric class does not
+allocate another numerical operator. Geometry, halo routes, workspaces and
+standard-library metadata retain their existing accounting boundaries.
+
+Boundary values use one row per owned physical boundary face and reference
+quadrature point, addressed by the sorted local face ID and quadrature
+ordinal. `GetBoundaryQuadrature` derives points and normals on the host;
+no point coordinates are stored per boundary sample. Nonzero derivative
+boundary weights retain their baseline meaning of homogeneous derivative
+targets. For prescribed-value affine recovery, choose
+`boundaryDerivativeWeights={1,0,0,0}`.
+
+The existing field, workspace, boundary-value, placement, halo and managed
+submission methods remain the entrypoints on both CPU and CUDA. Core sweeps
+acquire no solution ghost leases; refresh halos before the dependent phase.
+Both phases write the existing temporary field and publish through the
+ordinary commit method. Nonfinite output marks status and prevents commit;
+a failure in the core phase survives the dependent phase. Immutable reads
+attach the producing launch's completion before retiring.
+
+`Evaluate` and `EvaluateDerivative` use shared Taylor arithmetic directly for
+owned and ready ghost cells. Coefficients are in the root frame with `h/2`
+normalization; derivative results are along physical Cartesian axes. The
+identity-root specialization bypasses rotation. Placing with
+`retainHostPayloads=false` keeps device operations and sampling available,
+but rejects host boundary geometry queries. Re-placing on the same device
+still validates supplied shared metrics. Dropping retained CFV host payloads on
+that device publishes a shallow owner sharing the numerical arrays and field
+identity; the original plan remains unchanged. Restoring host payloads after
+they were dropped requires placement from the original host plan. Host
+execution inherently retains its host publication regardless of this flag.
+Geom numbering and work-partition metadata may remain host-resident; this
+retention flag describes the CFV reconstruction payload, not all mesh memory.
+Legacy array-shaped resident and
+basis APIs remain checked unstructured-only access rather than creating a
+Cartesian compatibility cache. Periodic stencils, solid-face numerical
+conditions, modal WBAP, the full operator family and Cauchy orchestration
+acceptance remain subsequent integration work.

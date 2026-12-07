@@ -1,0 +1,173 @@
+#include "DNDS/Runtime/Execution/CUDAStream.hpp"
+#include "DNDS/Runtime/Execution/KernelArguments.hpp"
+#include "CFV/Detail/CartesianReconstructionKernels.hpp"
+#include <cuda_runtime.h>
+
+namespace DNDS::CFV::Detail
+{
+    namespace R = Runtime;
+    namespace
+    {
+        /// Pass only topology used by the sweep. Expanding this borrowed
+        /// descriptor makes no allocation and publishes no numerical cache.
+        template <int dim>
+        struct SweepArguments
+        {
+            using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
+            decltype(Mesh::cellKeys) cellKeys;
+            decltype(Mesh::faceKeys) faceKeys;
+            decltype(Mesh::cellFaces) cellFaces;
+            decltype(Mesh::faceCells) faceCells;
+            decltype(Mesh::parentMaps) parentMaps;
+            decltype(Mesh::root) root;
+            unsigned height;
+            index owned, local;
+            const void *identity;
+            CartesianReconstructionBankView<dim> bank;
+            R::ArrayView<const LocalIndex> boundaries;
+            R::ArrayView<const index> selected;
+            R::PairReadView<real> mean, coefficients;
+            R::ArrayView<const real> boundary;
+            R::ArrayView<real> output;
+            index components, count, nq;
+            real relaxation;
+            bool all, resetStatus;
+
+            explicit SweepArguments(const CartesianReconstructionKernelView<dim> &v)
+                : cellKeys(v.geometry.mesh.cellKeys), faceKeys(v.geometry.mesh.faceKeys),
+                  cellFaces(v.geometry.mesh.cellFaces), faceCells(v.geometry.mesh.faceCells), parentMaps(v.geometry.mesh.parentMaps),
+                  root(v.geometry.mesh.root), height(v.geometry.mesh.height), owned(v.geometry.mesh.ownedCells),
+                  local(v.geometry.mesh.localCells), identity(v.geometry.mesh.publicationIdentity), bank(v.bank),
+                  boundaries(v.boundaryFaces), selected(v.selected), mean(v.mean), coefficients(v.coefficients),
+                  boundary(v.boundary), output(v.output), components(v.components), count(v.count),
+                  nq(v.geometry.faceRule.RowCount()), relaxation(v.relaxation), all(v.all), resetStatus(v.resetStatus) {}
+
+            DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
+            {
+                CartesianReconstructionKernelView<dim> v;
+                v.geometry.mesh.cellKeys = cellKeys;
+                v.geometry.mesh.faceKeys = faceKeys;
+                v.geometry.mesh.cellFaces = cellFaces;
+                v.geometry.mesh.faceCells = faceCells;
+                v.geometry.mesh.parentMaps = parentMaps;
+                v.geometry.mesh.root = root;
+                v.geometry.mesh.height = height;
+                v.geometry.mesh.ownedCells = owned;
+                v.geometry.mesh.localCells = local;
+                v.geometry.mesh.publicationIdentity = identity;
+                // Sweep uses only the shared rule count; Injection uses bank.rule.
+                v.geometry.faceRule.rows = nq;
+                v.bank = bank;
+                v.boundaryFaces = boundaries;
+                v.selected = selected;
+                v.mean = mean;
+                v.coefficients = coefficients;
+                v.boundary = boundary;
+                v.output = output;
+                v.components = components;
+                v.count = count;
+                v.relaxation = relaxation;
+                v.all = all;
+                v.resetStatus = resetStatus;
+                return v;
+            }
+        };
+
+        template <int dim>
+        struct SampleArguments
+        {
+            using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
+            decltype(Mesh::cellKeys) keys;
+            decltype(Mesh::root) root;
+            unsigned height;
+            index local;
+            R::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
+            R::PairReadView<real> mean, coefficients;
+            R::ArrayView<real> output;
+            index components;
+            explicit SampleArguments(const CartesianReconstructionKernelView<dim> &v)
+                : keys(v.geometry.mesh.cellKeys), root(v.geometry.mesh.root), height(v.geometry.mesh.height),
+                  local(v.geometry.mesh.localCells), basis(v.basis), mean(v.mean), coefficients(v.coefficients),
+                  output(v.output), components(v.components) {}
+            DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
+            {
+                CartesianReconstructionKernelView<dim> v;
+                v.geometry.mesh.cellKeys = keys;
+                v.geometry.mesh.root = root;
+                v.geometry.mesh.height = height;
+                v.geometry.mesh.localCells = local;
+                v.basis = basis;
+                v.mean = mean;
+                v.coefficients = coefficients;
+                v.output = output;
+                v.components = components;
+                return v;
+            }
+        };
+
+        template <int dim>
+        __global__ void Sweep(SweepArguments<dim> arguments, R::ArrayView<int> status)
+        {
+            const auto view = arguments.Expand();
+            for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.count; row += index(gridDim.x) * blockDim.x)
+                if (!view.Sweep(row))
+                    atomicExch(&status(0, 0), 1);
+        }
+        template <int dim, bool IdentityFrame>
+        __global__ void Sample(SampleArguments<dim> arguments, R::ArrayView<const index> cells,
+                               R::ArrayView<const real> points, int derivative, R::ArrayView<int> status)
+        {
+            const auto view = arguments.Expand();
+            for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < cells.RowCount(); row += index(gridDim.x) * blockDim.x)
+                if (!view.template Sample<IdentityFrame>(row, cells, points, derivative))
+                    atomicExch(&status(0, 0), 1);
+        }
+        template <int dim>
+        void LaunchSweep(R::ExecutionContext context, const CartesianReconstructionKernelView<dim> &view, R::ArrayView<int> status)
+        {
+            R::CheckKernelArgumentBudget<SweepArguments<dim>, decltype(status)>();
+            const auto stream = R::CUDAStream(context);
+            if (view.resetStatus)
+                DNDS_check_throw_info(cudaMemsetAsync(status.data, 0, sizeof(int), stream) == cudaSuccess, "Cartesian status initialization failed");
+            if (view.count)
+                Sweep<<<unsigned(std::min<index>(256, (view.count + 127) / 128)), 128, 0, stream>>>(SweepArguments<dim>(view), status);
+            DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian reconstruction CUDA launch failed");
+        }
+        template <int dim>
+        void LaunchSample(R::ExecutionContext context, const CartesianReconstructionKernelView<dim> &view,
+                          R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative,
+                          bool identity, R::ArrayView<int> status)
+        {
+            R::CheckKernelArgumentBudget<SampleArguments<dim>, decltype(cells), decltype(points), int, decltype(status)>();
+            const auto stream = R::CUDAStream(context);
+            DNDS_check_throw_info(cudaMemsetAsync(status.data, 0, sizeof(int), stream) == cudaSuccess, "Cartesian sample status initialization failed");
+            if (cells.RowCount())
+            {
+                const unsigned blocks = unsigned(std::min<index>(256, (cells.RowCount() + 127) / 128));
+                if (identity)
+                    Sample<dim, true><<<blocks, 128, 0, stream>>>(SampleArguments<dim>(view), cells, points, derivative, status);
+                else
+                    Sample<dim, false><<<blocks, 128, 0, stream>>>(SampleArguments<dim>(view), cells, points, derivative, status);
+            }
+            DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian sampling CUDA launch failed");
+        }
+    }
+    void LaunchCartesianSweep(R::ExecutionContext context, CartesianReconstructionKernelView<2> view, R::ArrayView<int> status)
+    {
+        LaunchSweep(context, view, status);
+    }
+    void LaunchCartesianSweep(R::ExecutionContext context, CartesianReconstructionKernelView<3> view, R::ArrayView<int> status)
+    {
+        LaunchSweep(context, view, status);
+    }
+    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionKernelView<2> view,
+                               R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative, bool identity, R::ArrayView<int> status)
+    {
+        LaunchSample(context, view, cells, points, derivative, identity, status);
+    }
+    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionKernelView<3> view,
+                               R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative, bool identity, R::ArrayView<int> status)
+    {
+        LaunchSample(context, view, cells, points, derivative, identity, status);
+    }
+}

@@ -1,0 +1,226 @@
+#include "CFV/Detail/CartesianReconstruction.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
+
+namespace DNDS::CFV
+{
+    namespace R = Runtime;
+    VariationalReconstructionPlan VariationalReconstructionPlan::ConstructCartesianRecCoeff(
+        FiniteVolumePlan metrics, ReconstructionSettings settings, ReconstructionCapabilities capabilities,
+        Diagnostics::SetupProgress progress, bool packRaw)
+    {
+        auto stage = progress.Stage("VR/CartesianSharedTemplates");
+        const auto communication = metrics.Communication();
+        std::shared_ptr<Detail::ReconstructionData> data;
+        communication->LocalStage([&]
+                                  {
+            metrics.Validate();
+            settings.Validate();
+            DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
+            DNDS_check_throw_info(capabilities.sweeps && !capabilities.wbap && !capabilities.linearSystem &&
+                                      !capabilities.localPreconditioner && !capabilities.inverseDiagnostics,
+                                  "Cartesian reconstruction currently supports the sweep-only capability profile");
+            DNDS_check_throw_info(!packRaw && !settings.SORInstead && !settings.cacheDiffBase &&
+                                      !settings.storage.Raw() && !settings.storage.PackedRawB() && !settings.storage.PackedInverse() &&
+                                      settings.storage.aosRowPadding == 1 && settings.storage.allocationAlignmentBytes == 0,
+                                  "Cartesian shared reconstruction currently requires FP64 Jacobi and on-demand arithmetic basis");
+            DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
+                                  "Cartesian reconstruction requires matching cell/face quadrature orders"); });
+        // Exact agreement precedes publication and every transfer; valid but
+        // different rules/weights on adjacent ranks cannot silently coexist.
+        nlohmann::ordered_json controls;
+        communication->LocalStage([&]
+                                  { controls = settings; controls["capabilities"] = capabilities.Mask(); });
+        Geom::Setup::AgreeControl(communication, controls.dump());
+        communication->LocalStage([&]
+                                  { std::visit([&](const auto &geometry)
+                                               {
+                using Geometry = std::decay_t<decltype(geometry)>;
+                if constexpr (!std::is_same_v<Geometry, Detail::UnstructuredFiniteVolumeData>)
+                {
+                    constexpr int dim = std::is_same_v<Geometry, Detail::CartesianFiniteVolumeData<2>> ? 2 : 3;
+                    const auto read = geometry.space.Mesh().AcquireRead();
+                    const auto mesh = read.View();
+                    auto payload = std::make_shared<Detail::CartesianReconstructionData>(
+                        Detail::CartesianReconstructionBank<dim>::Build(mesh, settings, geometry.faceRule));
+                    std::vector<LocalIndex> boundaries;
+                    for (index face = 0; face < mesh.localFaces; ++face)
+                        if (mesh.FaceCells(face)[1] == UnInitIndex && mesh.FaceCells(face)[0] < mesh.ownedCells)
+                            boundaries.push_back(IndexBounds::Cast<LocalIndex>(face, "Cartesian boundary face"));
+                    payload->boundaryFaces = R::Array<LocalIndex>(R::RowLayout::Dense(boundaries.size(), 1));
+                    {
+                        auto write = payload->boundaryFaces.Write();
+                        for (index row = 0; row < index(boundaries.size()); ++row) write.View()(row, 0) = boundaries[size_t(row)];
+                    }
+                    payload->nq = geometry.faceRule.RowCount();
+                    IndexBounds::Cast<LocalIndex>(CheckedSize::Multiply(index(boundaries.size()), payload->nq), "Cartesian boundary samples");
+                    Geom::tGPoint axes = Geom::tGPoint::Identity();
+                    for (int i = 0; i < dim; ++i)
+                        for (int j = 0; j < dim; ++j) axes(i, j) = mesh.root.axes[i][j];
+                    const auto parameters = Math::MakeCartesianTaylorBasis(dim, 1, axes);
+                    payload->identityAxes = parameters.identityAxes;
+                    payload->basis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
+                    { auto write = payload->basis.Write(); write.View()(0, 0) = parameters; }
+                    data = std::make_shared<Detail::ReconstructionData>(metrics, settings, capabilities, payload);
+                    data->workPartition = metrics.CellWorkPartition();
+                    const auto publishRows = [&](const std::vector<index> &rows)
+                    {
+                        R::Array<index> result(R::RowLayout::Dense(rows.size(), 1));
+                        auto write = result.Write();
+                        for (index row = 0; row < index(rows.size()); ++row) write.View()(row, 0) = rows[size_t(row)];
+                        return result;
+                    };
+                    payload->core = publishRows(data->workPartition->Core());
+                    payload->dependent = publishRows(data->workPartition->HaloDependent());
+                    payload->boundaryFaces.SetName("CFV/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
+                    payload->core.SetName("CFV/Cartesian/coreRows", DNDS_ALLOCATION_SITE());
+                    payload->dependent.SetName("CFV/Cartesian/dependentRows", DNDS_ALLOCATION_SITE());
+                    payload->basis.SetName("CFV/Cartesian/rootBasis", DNDS_ALLOCATION_SITE());
+                } }, metrics._data->payload); });
+        return VariationalReconstructionPlan(std::move(data));
+    }
+}
+
+namespace DNDS::CFV::Detail
+{
+    namespace R = Runtime;
+    ReconstructionStorageReport CartesianStorage(const std::shared_ptr<const ReconstructionData> &data)
+    {
+        const auto &payload = *data->Cartesian();
+        auto report = std::visit([](const auto &bank)
+                                 { return bank.StorageReport(); }, payload.bank);
+        const auto add = [&](const char *name, const auto &array)
+        {
+            using Value = typename std::decay_t<decltype(array)>::value_type;
+            const auto bytes = uint64_t(array.RowCount()) * array.Layout().Width() * sizeof(Value);
+            uint64_t allocated = 0;
+            array.SharedStorage()->VisitAllocations([&](uint64_t, size_t extent, auto)
+                                                    { allocated += extent; });
+            report.tables.push_back({name, true, bytes, allocated});
+            report.retainedPayloadBytes += bytes;
+            report.retainedAllocationBytes += allocated;
+        };
+        add("Cartesian/boundaryFaces", payload.boundaryFaces);
+        add("Cartesian/coreRows", payload.core);
+        add("Cartesian/dependentRows", payload.dependent);
+        add("Cartesian/rootBasis", payload.basis);
+        report.preparationRuntimePeakBytes = report.retainedAllocationBytes;
+        return report;
+    }
+
+    ReconstructionWorkspace CartesianWorkspace(const std::shared_ptr<const ReconstructionData> &data, index components,
+                                               R::RowLayout prototype, std::vector<index> vectorStarts)
+    {
+        DNDS_check_throw_info(vectorStarts.empty(), "Cartesian reconstruction has no periodic vector transform in this profile");
+        ReconstructionWorkspace result{data->metrics.BuildField(std::move(prototype), data->metrics.Device()),
+                                       R::Array<real>(R::RowLayout::Dense(0, data->n * components), data->metrics.Device()),
+                                       components,
+                                       data,
+                                       {}};
+        R::Array<int> status(R::RowLayout::Dense(1, 1));
+        {
+            auto write = status.Write();
+            write.View()(0, 0) = 0;
+        }
+        result.deviceStatus = data->metrics.Device() == R::Device::Host() ? status : status.To(data->metrics.Device());
+        return result;
+    }
+
+    BoundaryQuadraturePoint CartesianBoundaryPoint(const std::shared_ptr<const ReconstructionData> &data, index point)
+    {
+        const auto source = data->metrics.Device() == R::Device::Host() ? data : data->Cartesian()->hostSource;
+        DNDS_check_throw_info(source, "Cartesian boundary geometry requires retained host payloads");
+        const auto &payload = *source->Cartesian();
+        DNDS_check_throw_info(point >= 0 && point < payload.boundaryFaces.RowCount() * payload.nq, "Cartesian boundary point out of range");
+        const auto faces = payload.boundaryFaces.Read();
+        const index face = faces.View()(point / payload.nq, 0), q = point % payload.nq;
+        BoundaryQuadraturePoint result;
+        auto metrics = source->metrics.AcquireRead();
+        metrics.VisitTyped([&](const auto &view)
+                           {
+            if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeHostView>)
+                result = {IndexBounds::Cast<LocalIndex>(view.mesh.FaceCells(face)[0], "boundary cell"),
+                          IndexBounds::Cast<LocalIndex>(face, "boundary face"), int(q),
+                          view.GetFacePoint(face * payload.nq + q), view.GetFaceNorm(face * payload.nq + q)}; });
+        return result;
+    }
+
+    std::shared_ptr<const ReconstructionData> CartesianPlace(const std::shared_ptr<const ReconstructionData> &data,
+                                                             R::Device device, R::ExecutionContext context,
+                                                             ReconstructionResidencyOptions options, const FiniteVolumePlan *sharedMetrics)
+    {
+        DNDS_check_throw_info(context.device == device && (device == R::Device::Host() || device.space == R::MemorySpace::CUDA),
+                              "unsupported Cartesian reconstruction placement");
+        DNDS_check_throw_info(options.matrixPrecision == ReconstructionMatrixPrecision::FP64,
+                              "Cartesian shared reconstruction currently uses FP64 tables");
+        DNDS_check_throw_info(options.sweeps && !options.basis && !options.mesh &&
+                                  options.basisDerivativeOrder >= 0 && options.basisDerivativeOrder <= 1,
+                              "Cartesian reconstruction uses typed topology and arithmetic basis; legacy resident-array views are unavailable");
+        const bool sameDevice = device == data->metrics.Device();
+        DNDS_check_throw_info(sameDevice || data->metrics.Device() == R::Device::Host(),
+                              "place Cartesian reconstruction from its retained host publication");
+        const auto metrics = sharedMetrics ? *sharedMetrics : sameDevice ? data->metrics
+                                                                         : data->metrics.Placed(device, context);
+        metrics.Validate();
+        DNDS_check_throw_info(metrics.IsCartesian() && metrics.Device() == device && metrics.Space().Same(data->metrics.Space()),
+                              "shared Cartesian metrics have a different placement or field identity");
+        DNDS_check_throw_info(metrics.IntegrationOrder() == data->metrics.IntegrationOrder() &&
+                                  metrics.FaceIntegrationOrder() == data->metrics.FaceIntegrationOrder(),
+                              "shared Cartesian metrics use a different effective integration rule");
+        const auto &source = *data->Cartesian();
+        {
+            const auto read = metrics.AcquireRead(context);
+            read.VisitTyped([&](const auto &view)
+                            {
+                using View = std::decay_t<decltype(view)>;
+                if constexpr (!std::is_same_v<View, FiniteVolumeHostView>)
+                {
+                    constexpr int dim = std::is_same_v<View, CartesianFiniteVolumeView<2>> ? 2 : 3;
+                    const auto *bank = std::get_if<CartesianReconstructionBank<dim>>(&source.bank);
+                    DNDS_check_throw_info(bank, "shared Cartesian metric dimension differs from reconstruction");
+                    bank->ValidateFor(view.mesh);
+                    DNDS_check_throw_info(view.faceRule.RowCount() == source.nq,
+                                          "shared Cartesian reference rule extent differs from reconstruction");
+                } });
+        }
+        std::shared_ptr<const CartesianReconstructionData> payload;
+        if (sameDevice)
+        {
+            // Host execution inherently retains its host publication. On a
+            // device, retention can be narrowed without copying any table.
+            DNDS_check_throw_info(device == R::Device::Host() || !options.retainHostPayloads || source.hostSource,
+                                  "Cartesian host payloads were released; place again from the host plan to restore them");
+            const bool changeRetention = device != R::Device::Host() && bool(source.hostSource) != options.retainHostPayloads;
+            if (!sharedMetrics && !changeRetention)
+                return data;
+            if (changeRetention)
+            {
+                auto shallow = std::make_shared<CartesianReconstructionData>(source);
+                shallow->hostSource.reset();
+                payload = std::move(shallow);
+            }
+            else
+                payload = data->Cartesian();
+        }
+        else
+        {
+            std::shared_ptr<CartesianReconstructionData> placed;
+            std::visit([&](const auto &bank)
+                       { placed = std::make_shared<CartesianReconstructionData>(bank.Placed(device, context)); }, source.bank);
+            placed->boundaryFaces = source.boundaryFaces.To(device, context);
+            placed->core = source.core.To(device, context);
+            placed->dependent = source.dependent.To(device, context);
+            placed->basis = source.basis.To(device, context);
+            placed->nq = source.nq;
+            placed->identityAxes = source.identityAxes;
+            if (options.retainHostPayloads)
+                placed->hostSource = data;
+            payload = std::move(placed);
+        }
+        auto result = std::make_shared<ReconstructionData>(metrics, data->settings, data->capabilities, payload);
+        result->identity = data->identity;
+        result->workPartition = data->workPartition;
+        if (!sameDevice)
+            context.Synchronize();
+        return result;
+    }
+}

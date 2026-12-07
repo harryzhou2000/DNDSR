@@ -91,10 +91,37 @@ geometry or cell order. Read leases retain local records through use. Storage
 is proportional to owned/ghost cells and local incidences plus small catalog
 and rank metadata; no global cell buffer is gathered on every rank.
 
+`CartesianSolidMask`, `CellActivity` and `ActiveCellFaces` support explicit
+`Placed(device, context)` followed by `AcquireRead(context)`. Placement copies
+only compact metadata through Runtime Arrays and preserves logical publication
+identity, cell order and mask generation. It neither places the Cartesian mesh
+again nor runs classification. Same-device placement shares storage. CPU
+`CellActivity::Flags()` remains available for setup; a device placement requires
+its read view and does not perform an implicit copy back.
+
+`CartesianSolidMaskView` contains local/ghost typed records, owned activity and
+the active-face projection. Its `Record`, `IsActive` and `Chi` accessors, and
+the face incidence accessors, run on CPU or CUDA. Holes have `chi=0`; only the
+forcing band has `chi=1`. Device descriptors contain no callbacks or geometry
+search machinery. Host acquisition still runs retained source validators,
+which must be local readiness/version checks without MPI or geometric search;
+their cost is proportional to the bounded body catalog. An already acquired
+view retains its immutable data if a later source validation fails.
+
+Reads pin numbering and Runtime buffers through the acquisition stream or an
+explicit joined `Complete(completion)`. Completion seals further view access;
+`Wait()` and destruction keep metadata alive until completion. A retained read
+survives release of the public owner. `HostView()` rejects device placement,
+and acquisition rejects a mismatched context. Geometry/order mismatch and stale
+source validation remain host entry checks, never per-cell device operations.
+The maintained `CartesianSolidPlacement` CPU/CUDA tests cover fluid, band and
+hole records, physical-solid BC faces, empty ranks, identity preservation,
+failed setup/retry, stale source entry and retained completion lifetimes.
+
 This interface covers host preparation and analytical sources. A bare-CGNS
 closed-surface certificate provider, its distributed support preparation,
 its patch-aware face resolver and forcing-band patch association, per-body
-unresolved-feature diagnostics and placement of solid metadata for
-CUDA numerical consumers require separate facilities. The mask does not yet
+unresolved-feature diagnostics require separate facilities. Metadata placement
+does not establish numerical wall-operator parity. The mask does not yet
 provide solver forcing, cut-cell geometry, interpolation BCs or moving-body
 state initialization.

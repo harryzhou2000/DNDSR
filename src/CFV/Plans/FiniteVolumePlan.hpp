@@ -341,6 +341,9 @@ namespace DNDS::CFV
         index NumCellProc() const;
         index NumFaceProc() const;
         int Dimension() const;
+        /// Effective immutable quadrature orders after resolving setup defaults.
+        int IntegrationOrder() const;
+        int FaceIntegrationOrder() const;
         bool Axisymmetric() const;
         const Geom::EntitySpace &Cells() const;
         const Algebra::DofSpace &Space() const;
@@ -702,6 +705,8 @@ namespace DNDS::CFV
                                   const std::function<void(const Runtime::Array<float> &, const std::string &)> &) const;
         static VariationalReconstructionPlan ConstructRecCoeffImpl(FiniteVolumePlan, ReconstructionSettings,
                                                                    ReconstructionCapabilities, Diagnostics::SetupProgress, bool, std::unique_ptr<Detail::ReconstructionMigration>);
+        static VariationalReconstructionPlan ConstructCartesianRecCoeff(FiniteVolumePlan, ReconstructionSettings,
+                                                                        ReconstructionCapabilities, Diagnostics::SetupProgress, bool);
 
     public:
         /// Collective CPU setup. The immutable capabilities must agree on all
@@ -726,7 +731,7 @@ namespace DNDS::CFV
         VariationalReconstructionPlan Place(Runtime::Device, Runtime::ExecutionContext,
                                             ReconstructionResidencyOptions = {}, const FiniteVolumePlan *sharedMetrics = nullptr) const;
         Runtime::Device Device() const;
-        bool RetainsHostPayloads() const { return bool(_data); }
+        bool RetainsHostPayloads() const;
         /// Immutable shared face sampling allocation on this plan's backend.
         /// Rows are 2*globalQuadratureOrdinal+side, columns are mode-major
         /// derivative values. Empty when caching is disabled. A device plan
@@ -868,7 +873,9 @@ namespace DNDS::CFV
         void Evaluate(const FVField &mean, const FVField &coefficients,
                       const Runtime::Array<index> &cells, const Runtime::Array<real> &points,
                       Runtime::Array<real> &values) const;
-        /// Spatial derivative of the polynomial, in the cell reference frame.
+        /// Spatial derivative along physical Cartesian axes. Cartesian tree
+        /// coefficients use the root frame; this call applies its derivative
+        /// transform. The unstructured periodic parent-frame convention is unchanged.
         /// derivative is a central Taylor multi-index ordinal (0 means value).
         /// For derivative>0 the cell mean contributes zero.
         void EvaluateDerivative(const FVField &mean, const FVField &coefficients,

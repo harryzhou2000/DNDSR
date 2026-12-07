@@ -40,7 +40,7 @@ namespace DNDS::Geom::TreeOverset
         int32_t zone = 0;
         ActiveFaceKind kind = ActiveFaceKind::PhysicalBoundary;
         bool back = false;
-        bool IsOverset() const { return kind == ActiveFaceKind::OversetFar || kind == ActiveFaceKind::OversetHole; }
+        DNDS_DEVICE_CALLABLE bool IsOverset() const { return kind == ActiveFaceKind::OversetFar || kind == ActiveFaceKind::OversetHole; }
     };
 
     struct ActiveFaceReceiver
@@ -49,18 +49,28 @@ namespace DNDS::Geom::TreeOverset
         ActiveFaceIncidence incidence;
     };
 
-    /// Borrowed CPU operator descriptor. Material cell/face numbering is
+    /// Borrowed CPU/device operator descriptor. Material cell/face numbering is
     /// unchanged. Inactive owned rows have no operator incidences. The compact
     /// owned list and every receiver are owned by the active CELL's rank, which
-    /// can differ from the original face owner. Retain Read through CPU work.
+    /// can differ from the original face owner. Retain Read through completion.
     struct ActiveCellFacesView
     {
         Runtime::ArrayView<const uint8_t> active;
         Runtime::ArrayView<const index> owned;
         Runtime::ArrayView<const ActiveFaceIncidence> faces;
         Runtime::ArrayView<const ActiveFaceReceiver> receivers;
-        bool IsActive(index localCell) const { return active(localCell, 0) != 0; }
-        auto CellFaces(index ownedCell) const { return faces[ownedCell]; }
+        index ownedCells = 0, localCells = 0;
+        const void *publicationIdentity = nullptr;
+        DNDS_DEVICE_CALLABLE bool IsActive(index localCell) const { return active(localCell, 0) != 0; }
+        DNDS_DEVICE_CALLABLE auto CellFaces(index ownedCell) const { return faces[ownedCell]; }
+        void ValidateDevice(Runtime::Device device) const
+        {
+            Runtime::ValidateViewDevices(device, active, owned, faces, receivers);
+            DNDS_check_throw_info(publicationIdentity && ownedCells >= 0 && localCells >= ownedCells &&
+                                      active.RowCount() == localCells && faces.RowCount() == ownedCells &&
+                                      active.Width() == 1 && owned.Width() == 1 && receivers.Width() == 1,
+                                  "invalid active-cell face read view");
+        }
     };
 
     /// Immutable topology/mask projection, with a native EntitySpace and one
@@ -78,15 +88,24 @@ namespace DNDS::Geom::TreeOverset
         {
             friend class ActiveCellFaces;
             std::shared_ptr<const State> _state;
-            EntitySpace::NumberingRead _numbering;
+            std::unique_ptr<EntitySpace::NumberingRead> _numbering;
             Runtime::Array<uint8_t>::ReadLease _active;
             Runtime::Array<index>::ReadLease _owned;
             Runtime::Array<ActiveFaceIncidence>::ReadLease _faces;
             Runtime::Array<ActiveFaceReceiver>::ReadLease _receivers;
-            explicit Read(std::shared_ptr<const State> state);
+            Runtime::ExecutionContext _context;
+            Runtime::Completion _completion;
+            bool _completed = false;
+            explicit Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context);
 
         public:
+            Read(const Read &) = delete;
+            Read(Read &&) noexcept = default;
+            ~Read();
+            ActiveCellFacesView View() const;
             ActiveCellFacesView HostView() const;
+            void Complete(Runtime::Completion completion);
+            void Wait();
         };
 
         /// incidence is borrowed only during this call. sourceGeometry and
@@ -107,7 +126,9 @@ namespace DNDS::Geom::TreeOverset
         const EntitySpace &Cells() const;
         index NumActiveOwned() const;
         index NumReceivers() const;
-        Read AcquireRead() const;
-        std::shared_ptr<const void> Publication() const { return _state; }
+        Runtime::Device GetDevice() const;
+        ActiveCellFaces Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
+        Read AcquireRead(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const;
+        std::shared_ptr<const void> Publication() const;
     };
 }

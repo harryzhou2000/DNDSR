@@ -22,7 +22,7 @@ namespace DNDS::Geom::Cartesian
         std::array<Point<dim>, dim> axes{};
         double side = 1;
 
-        CartesianRoot()
+        DNDS_DEVICE_CALLABLE CartesianRoot()
         {
             for (int axis = 0; axis < dim; ++axis)
                 axes[axis][axis] = 1;

@@ -1,0 +1,42 @@
+#pragma once
+
+#include "CFV/Detail/ReconstructionData.hpp"
+#include "CFV/Detail/CartesianReconstructionBank.hpp"
+#include "CFV/Math/CartesianTaylorBasis.hpp"
+
+namespace DNDS::CFV::Detail
+{
+    /// Shared numerical tables and addressing only. Cell metrics, matrices and
+    /// template IDs are deliberately absent; keys are derived at point of use.
+    struct CartesianReconstructionData
+    {
+        std::variant<CartesianReconstructionBank<2>, CartesianReconstructionBank<3>> bank;
+        Runtime::Array<LocalIndex> boundaryFaces;
+        Runtime::Array<index> core, dependent;
+        Runtime::Array<Math::CartesianTaylorBasisParameters> basis;
+        index nq = 0;
+        bool identityAxes = true;
+        std::shared_ptr<const ReconstructionData> hostSource;
+
+        template <int dim>
+        explicit CartesianReconstructionData(CartesianReconstructionBank<dim> sharedBank)
+            : bank(std::move(sharedBank)) {}
+    };
+
+    ReconstructionStorageReport CartesianStorage(const std::shared_ptr<const ReconstructionData> &);
+    ReconstructionWorkspace CartesianWorkspace(const std::shared_ptr<const ReconstructionData> &, index,
+                                               Runtime::RowLayout, std::vector<index>);
+    BoundaryQuadraturePoint CartesianBoundaryPoint(const std::shared_ptr<const ReconstructionData> &, index);
+    std::shared_ptr<const ReconstructionData> CartesianPlace(const std::shared_ptr<const ReconstructionData> &,
+                                                             Runtime::Device, Runtime::ExecutionContext,
+                                                             ReconstructionResidencyOptions, const FiniteVolumePlan *);
+    void CartesianSubmitSweep(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
+                              const Runtime::ExecutionStream &, const FVField &, const FVField &,
+                              ReconstructionWorkspace &, const ReconstructionBoundaryValues &,
+                              ReconstructionRegion, ReconstructionDeviceKernel);
+    void CartesianSubmitCommit(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
+                               const Runtime::ExecutionStream &, FVField &, ReconstructionWorkspace &);
+    void CartesianEvaluate(const std::shared_ptr<const ReconstructionData> &, const FVField &, const FVField &,
+                           const Runtime::Array<index> &, const Runtime::Array<real> &, Runtime::Array<real> &, int);
+    void CartesianCheckStatus(const std::shared_ptr<const ReconstructionData> &, const ReconstructionWorkspace &);
+}

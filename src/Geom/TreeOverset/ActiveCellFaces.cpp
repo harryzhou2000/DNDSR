@@ -6,6 +6,7 @@ namespace DNDS::Geom::TreeOverset
 {
     struct ActiveCellFaces::State
     {
+        std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
         EntitySpace cells;
         std::shared_ptr<const void> geometry, masks;
         std::function<void()> validate;
@@ -127,6 +128,7 @@ namespace DNDS::Geom::TreeOverset
 
     void ActiveCellFaces::Validate() const
     {
+        DNDS_check_throw_info(_state, "active cell faces were moved");
         _state->cells.Validate();
         _state->validate();
     }
@@ -140,16 +142,71 @@ namespace DNDS::Geom::TreeOverset
     const EntitySpace &ActiveCellFaces::Cells() const { return _state->cells; }
     index ActiveCellFaces::NumActiveOwned() const { return index(_state->owned.RowCount()); }
     index ActiveCellFaces::NumReceivers() const { return index(_state->receivers.RowCount()); }
-    ActiveCellFaces::Read ActiveCellFaces::AcquireRead() const
+    Runtime::Device ActiveCellFaces::GetDevice() const { return _state->active.GetDevice(); }
+    std::shared_ptr<const void> ActiveCellFaces::Publication() const { return _state->identity; }
+    ActiveCellFaces ActiveCellFaces::Placed(Runtime::Device device, Runtime::ExecutionContext context) const
     {
         Validate();
-        return Read(_state);
+        DNDS_check_throw_info(device.IsValid() && context.device == (device == Runtime::Device::Host() ? GetDevice() : device),
+                              "active-face placement requires the transfer device context");
+        if (device == GetDevice())
+            return *this;
+        auto target = std::make_shared<State>(*_state);
+        target->active = _state->active.To(device, context);
+        target->owned = _state->owned.To(device, context);
+        target->faces = _state->faces.To(device, context);
+        target->receivers = _state->receivers.To(device, context);
+        return ActiveCellFaces(std::move(target));
     }
-    ActiveCellFaces::Read::Read(std::shared_ptr<const State> state)
-        : _state(std::move(state)), _numbering(_state->cells.ReadNumbering()), _active(_state->active.Read()),
-          _owned(_state->owned.Read()), _faces(_state->faces.Read()), _receivers(_state->receivers.Read()) {}
+    ActiveCellFaces::Read ActiveCellFaces::AcquireRead(Runtime::ExecutionContext context) const
+    {
+        Validate();
+        DNDS_check_throw_info(context.device == GetDevice(), "active-face read requires a matching placement");
+        return Read(_state, context);
+    }
+    ActiveCellFaces::Read::Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context)
+        : _state(std::move(state)), _numbering(std::make_unique<EntitySpace::NumberingRead>(_state->cells.ReadNumbering())), _active(_state->active.Read(context)),
+          _owned(_state->owned.Read(context)), _faces(_state->faces.Read(context)), _receivers(_state->receivers.Read(context)), _context(context)
+    {
+        View().ValidateDevice(context.device);
+    }
+    ActiveCellFaces::Read::~Read()
+    {
+        try
+        {
+            Wait();
+        }
+        catch (...)
+        {
+        }
+    }
+    ActiveCellFacesView ActiveCellFaces::Read::View() const
+    {
+        DNDS_check_throw_info(_state && !_completed, "active-face read was moved or sealed");
+        return {_active.View(), _owned.View(), _faces.View(), _receivers.View(),
+                _state->cells.NumOwned(), _state->cells.NumLocal(), _state->identity.get()};
+    }
     ActiveCellFacesView ActiveCellFaces::Read::HostView() const
     {
-        return {_active.View(), _owned.View(), _faces.View(), _receivers.View()};
+        DNDS_check_throw_info(_context.device == Runtime::Device::Host(), "active-face HostView requires CPU placement");
+        return View();
+    }
+    void ActiveCellFaces::Read::Complete(Runtime::Completion completion)
+    {
+        DNDS_check_throw_info(_state && !_completed && completion.Matches(_context), "active-face completion context mismatch or already attached");
+        _completion = std::move(completion);
+        _completed = true;
+        _active.Complete(_completion);
+        _owned.Complete(_completion);
+        _faces.Complete(_completion);
+        _receivers.Complete(_completion);
+    }
+    void ActiveCellFaces::Read::Wait()
+    {
+        if (!_state)
+            return;
+        if (!_completed)
+            Complete(Runtime::Completion::Record(_context));
+        _completion.Wait();
     }
 }

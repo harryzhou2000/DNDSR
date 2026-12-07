@@ -5,21 +5,97 @@
 
 namespace DNDS::Geom::Cartesian
 {
+    struct CellActivityView
+    {
+        Runtime::ArrayView<const uint8_t> flags;
+        const void *publicationIdentity = nullptr;
+        DNDS_DEVICE_CALLABLE bool IsActive(index ownedCell) const { return flags(ownedCell, 0) != 0; }
+        void ValidateDevice(Runtime::Device device) const
+        {
+            flags.ValidateDevice(device);
+            DNDS_check_throw_info(publicationIdentity && flags.Width() == 1, "invalid activity read view");
+        }
+    };
+
     /// Immutable owned flags in one retained cell order. Copies share the
     /// same publication. Constructing a new mask always creates a new identity.
     class CellActivity
     {
         struct State
         {
+            std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
             EntitySpace cells;
-            std::vector<uint8_t> flags;
+            std::shared_ptr<const std::vector<uint8_t>> flags;
+            Runtime::Array<uint8_t> values;
 
             State(EntitySpace order, const std::vector<uint8_t> &values)
-                : cells(std::move(order)), flags(values) {}
+                : cells(std::move(order)), flags(std::make_shared<const std::vector<uint8_t>>(values)),
+                  values(Runtime::BuildArrayRows<uint8_t>(values.size(), [](size_t)
+                                                          { return size_t(1); }, [&](size_t row, auto out)
+                                                          { out[0] = values[row]; }, 1)) {}
+            State(const State &source, Runtime::Device device, Runtime::ExecutionContext context)
+                : identity(source.identity), cells(source.cells), flags(source.flags), values(source.values.To(device, context)) {}
         };
         std::shared_ptr<const State> _state;
+        explicit CellActivity(std::shared_ptr<const State> state) : _state(std::move(state)) {}
 
     public:
+        class Read
+        {
+            friend class CellActivity;
+            std::shared_ptr<const State> _state;
+            std::unique_ptr<EntitySpace::NumberingRead> _numbering;
+            Runtime::Array<uint8_t>::ReadLease _values;
+            Runtime::ExecutionContext _context;
+            Runtime::Completion _completion;
+            bool _completed = false;
+            Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context)
+                : _state(std::move(state)), _numbering(std::make_unique<EntitySpace::NumberingRead>(_state->cells.ReadNumbering())),
+                  _values(_state->values.Read(context)), _context(context)
+            {
+                View().ValidateDevice(context.device);
+            }
+
+        public:
+            Read(const Read &) = delete;
+            Read(Read &&) noexcept = default;
+            ~Read()
+            {
+                try
+                {
+                    Wait();
+                }
+                catch (...)
+                {
+                }
+            }
+            CellActivityView View() const
+            {
+                DNDS_check_throw_info(_state && !_completed, "activity read was moved or sealed");
+                return {_values.View(), _state->identity.get()};
+            }
+            CellActivityView HostView() const
+            {
+                DNDS_check_throw_info(_context.device == Runtime::Device::Host(), "activity HostView requires CPU placement");
+                return View();
+            }
+            void Complete(Runtime::Completion completion)
+            {
+                DNDS_check_throw_info(_state && !_completed && completion.Matches(_context), "activity completion context mismatch or already attached");
+                _completion = std::move(completion);
+                _completed = true;
+                _values.Complete(_completion);
+            }
+            void Wait()
+            {
+                if (!_state)
+                    return;
+                if (!_completed)
+                    Complete(Runtime::Completion::Record(_context));
+                _completion.Wait();
+            }
+        };
+
         CellActivity(EntitySpace cells, const std::vector<uint8_t> &flags)
         {
             cells.Validate();
@@ -30,8 +106,26 @@ namespace DNDS::Geom::Cartesian
             _state = std::make_shared<State>(std::move(cells), flags);
         }
         const EntitySpace &Cells() const { return _state->cells; }
-        const std::vector<uint8_t> &Flags() const { return _state->flags; }
-        std::shared_ptr<const void> Publication() const { return _state; }
+        const std::vector<uint8_t> &Flags() const
+        {
+            DNDS_check_throw_info(GetDevice() == Runtime::Device::Host(), "activity Flags requires CPU placement; acquire a placed read");
+            return *_state->flags;
+        }
+        std::shared_ptr<const void> Publication() const { return _state->identity; }
+        Runtime::Device GetDevice() const { return _state->values.GetDevice(); }
+        CellActivity Placed(Runtime::Device device, Runtime::ExecutionContext context) const
+        {
+            ValidateFor(Cells());
+            DNDS_check_throw_info(device.IsValid() && context.device == (device == Runtime::Device::Host() ? GetDevice() : device),
+                                  "activity placement requires the transfer device context");
+            return device == GetDevice() ? *this : CellActivity(std::make_shared<State>(*_state, device, context));
+        }
+        Read AcquireRead(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const
+        {
+            ValidateFor(Cells());
+            DNDS_check_throw_info(context.device == GetDevice(), "activity read requires a matching placement");
+            return Read(_state, context);
+        }
         void ValidateFor(const EntitySpace &space) const
         {
             DNDS_check_throw_info(_state && Cells().SameOrder(space), "activity belongs to a different cell space");

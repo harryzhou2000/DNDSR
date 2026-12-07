@@ -11,10 +11,11 @@ namespace CartesianFVTest
     using I = DNDS::index;
 
     template <int dim>
-    C::CartesianCellSpace<dim> Space(D::SfcOrdering ordering, bool adaptive, bool rotated = true)
+    C::CartesianCellSpace<dim> Space(D::SfcOrdering ordering, bool adaptive, bool rotated = true,
+                                     unsigned uniformLevel = 0, MPI_Comm communicator = MPI_COMM_WORLD)
     {
-        const auto context = R::CommunicationContext::Duplicate(MPI_COMM_WORLD);
-        auto tree = D::DistributedDyadicTree<dim>::Uniform(context, 5, adaptive ? 1 : 0, ordering);
+        const auto context = R::CommunicationContext::Duplicate(communicator);
+        auto tree = D::DistributedDyadicTree<dim>::Uniform(context, 5, adaptive ? 1 : uniformLevel, ordering);
         if (adaptive)
         {
             std::vector<uint8_t> refine(size_t(tree.OwnedCount()));

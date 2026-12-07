@@ -167,6 +167,9 @@ namespace DNDS::Geom
     public:
         NumberingRead(const NumberingRead &) = delete;
         NumberingRead &operator=(const NumberingRead &) = delete;
+        /// Transfer the existing numbering pin without acquiring another lease.
+        /// Lookups require a non-moved read.
+        NumberingRead(NumberingRead &&) noexcept = default;
 
         index LocalToGlobal(index local) const { return _space.LocalToGlobalPinned(local); }
         std::optional<index> GlobalToLocal(index global) const { return _space.GlobalToLocalPinned(global); }

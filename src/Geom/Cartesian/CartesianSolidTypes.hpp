@@ -23,8 +23,8 @@ namespace DNDS::Geom::Cartesian
         index body = UnInitIndex;
         int32_t zone = 0;
         SolidCellKind kind = SolidCellKind::Fluid;
-        bool IsActive() const { return kind != SolidCellKind::Hole; }
-        real Chi() const { return kind == SolidCellKind::ForcingBand ? 1 : 0; }
+        DNDS_DEVICE_CALLABLE bool IsActive() const { return kind != SolidCellKind::Hole; }
+        DNDS_DEVICE_CALLABLE real Chi() const { return kind == SolidCellKind::ForcingBand ? 1 : 0; }
     };
 
     /// Small replicated body catalog, with rank-local prepared geometry behind
@@ -40,6 +40,9 @@ namespace DNDS::Geom::Cartesian
         ElementsGeometry::QueryBox support;
         std::string definition;
         std::function<RegionBoxRelation(const ElementsGeometry::QueryBox &)> classify;
+        /// Local readiness/version check, also used at host acquisition of a
+        /// placed mask. It must do no MPI or geometric searching. Device views
+        /// contain no callbacks; acquisition cost includes the bounded catalog.
         std::function<void()> validate;
         /// Optional patch-aware wall assignment. Every active-hole face uses
         /// this resolver when present; zone above is the cell/default zone.

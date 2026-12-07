@@ -600,7 +600,18 @@ add_dependencies(geom_unit_tests geom_test_distributed_dyadic_tree)
 geom_add_mpi_test(cartesian_tree_mesh "Geom/test_CartesianTreeMesh.cpp" "geom;dnds")
 target_sources(geom_test_cartesian_tree_mesh PRIVATE Geom/test_CartesianClosure.cpp Geom/test_CartesianTransition.cpp Geom/test_CartesianPlacement.cpp)
 add_dependencies(geom_unit_tests geom_test_cartesian_tree_mesh)
+geom_add_mpi_test(cartesian_solid_placement "Geom/test_CartesianSolidPlacement.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_cartesian_solid_placement)
 if(DNDS_USE_CUDA)
+    geom_add_unit_test(cartesian_solid_placement_cuda "Geom/test_CartesianSolidPlacement_CUDA.cu" "geom;dnds")
+    add_dependencies(geom_unit_tests geom_test_cartesian_solid_placement_cuda)
+    set_tests_properties(geom_cartesian_solid_placement_cuda PROPERTIES LABELS "cuda;geom")
+    dnds_register_test(geom_test_cartesian_solid_placement_cuda geom_cartesian_solid_placement_cuda_np2
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+            ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py
+            $<TARGET_FILE:geom_test_cartesian_solid_placement_cuda> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(geom_cartesian_solid_placement_cuda_np2 PROPERTIES
+        PROCESSORS 2 TIMEOUT 180 LABELS "cuda;geom;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
     geom_add_unit_test(cartesian_tree_mesh_cuda "Geom/test_CartesianTreeMesh_CUDA.cu" "geom;dnds")
     add_dependencies(geom_unit_tests geom_test_cartesian_tree_mesh_cuda)
     set_tests_properties(geom_cartesian_tree_mesh_cuda PROPERTIES LABELS "cuda;geom")
@@ -856,6 +867,9 @@ cfv_add_unit_test(cartesian_stencil_template "CFV/test_CartesianStencilTemplate.
 add_dependencies(cfv_unit_tests cfv_test_cartesian_stencil_template)
 cfv_add_mpi_test(cartesian_finite_volume "CFV/test_CartesianFiniteVolume.cpp" "cfv;geom;dnds")
 add_dependencies(cfv_unit_tests cfv_test_cartesian_finite_volume)
+cfv_add_mpi_test(cartesian_reconstruction "CFV/test_CartesianReconstruction.cpp" "cfv;geom;dnds")
+target_sources(cfv_test_cartesian_reconstruction PRIVATE CFV/CartesianReconstructionFixture.cpp)
+add_dependencies(cfv_unit_tests cfv_test_cartesian_reconstruction)
 if(DNDS_USE_CUDA)
     cfv_add_unit_test(quadrature_layout_cuda "CFV/test_QuadratureLayout_CUDA.cu" "dnds")
     add_dependencies(cfv_unit_tests cfv_test_quadrature_layout_cuda)
@@ -916,6 +930,16 @@ if(DNDS_USE_CUDA)
 
     cfv_add_cuda_mpi_test(reconstruction_cuda "CFV/test_ReconstructionCUDA.cu" "cfv;geom;dnds")
     cfv_add_cuda_mpi_test(cartesian_finite_volume_cuda "CFV/test_CartesianFiniteVolume_CUDA.cu" "cfv;geom;dnds")
+    cfv_add_cuda_mpi_test(cartesian_reconstruction_cuda "CFV/test_CartesianReconstruction_CUDA.cu" "cfv;geom;dnds")
+    target_sources(cfv_test_cartesian_reconstruction_cuda PRIVATE CFV/CartesianReconstructionFixture.cpp)
+    add_dependencies(cfv_unit_tests cfv_test_cartesian_reconstruction_cuda)
+    set_tests_properties(cfv_cartesian_reconstruction_cuda_np1 PROPERTIES LABELS "cuda;cfv")
+    dnds_register_test(cfv_test_cartesian_reconstruction_cuda cfv_cartesian_reconstruction_cuda_np2
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+            ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py
+            $<TARGET_FILE:cfv_test_cartesian_reconstruction_cuda> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(cfv_cartesian_reconstruction_cuda_np2 PROPERTIES
+        PROCESSORS 2 TIMEOUT 180 LABELS "cuda;cfv;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
     add_dependencies(cfv_unit_tests cfv_test_cartesian_finite_volume_cuda)
     set_tests_properties(cfv_cartesian_finite_volume_cuda_np1 PROPERTIES LABELS "cuda;cfv")
     dnds_register_test(cfv_test_cartesian_finite_volume_cuda cfv_cartesian_finite_volume_cuda_np2

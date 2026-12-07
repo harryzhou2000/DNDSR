@@ -1,0 +1,244 @@
+#include "CFV/Detail/CartesianReconstruction.hpp"
+#include "CFV/Detail/CartesianReconstructionKernels.hpp"
+#include "CFV/Detail/ReconstructionDeviceKernels.hpp"
+#include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
+#include "DNDS/Runtime/Execution/CUDAExecution.hpp"
+#include "DNDS/Core/NumericalStatus.hpp"
+
+namespace DNDS::CFV::Detail
+{
+    namespace R = Runtime;
+    namespace
+    {
+        template <class T>
+        void CheckShape(const R::Array<T> &array, index rows, index width, R::Device device)
+        {
+            DNDS_check_throw_info(array.IsValid() && array.GetDevice() == device && !array.Layout().IsVariable() &&
+                                      array.RowCount() == rows && index(array.Layout().Width()) == width,
+                                  "Cartesian reconstruction operand shape/placement mismatch");
+        }
+        void CheckWorkspace(const std::shared_ptr<const ReconstructionData> &data, const ReconstructionWorkspace &work)
+        {
+            DNDS_check_throw_info(work.plan == data && work.components > 0 && work.periodicVectorStarts.empty(),
+                                  "Cartesian reconstruction workspace belongs to another plan/profile");
+            data->metrics.ValidateField(work.temporary, data->n * work.components);
+            DNDS_check_throw_info(work.temporary.Owned().GetDevice() == data->metrics.Device(), "Cartesian workspace device mismatch");
+            CheckShape(work.deviceStatus, 1, 1, data->metrics.Device());
+        }
+        void CheckInputs(const std::shared_ptr<const ReconstructionData> &data, const FVField &mean, const FVField &input, index components)
+        {
+            data->metrics.ValidateField(mean, components);
+            data->metrics.ValidateField(input, data->n * components);
+            for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost()})
+                DNDS_check_throw_info(array->GetDevice() == data->metrics.Device(), "Cartesian reconstruction input device mismatch");
+        }
+        void CheckStream(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine, const R::ExecutionStream &stream)
+        {
+            data->metrics.Validate();
+            DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == data->metrics.Device(),
+                                  "Cartesian reconstruction needs a matching managed execution stream");
+        }
+        void Disjoint(const R::Array<real> &output, const R::Array<real> &input)
+        {
+            DNDS_check_throw_info(!Algebra::Detail::Overlaps(output.Storage(), input.Storage()), "Cartesian reconstruction output aliases input");
+        }
+
+        template <int dim>
+        struct Read
+        {
+            std::shared_ptr<const ReconstructionData> owner;
+            FiniteVolumeRead geometry;
+            typename CartesianReconstructionBank<dim>::Read bank;
+            R::Array<LocalIndex>::ReadLease boundaries;
+            R::Array<index>::ReadLease selected;
+            R::Array<Math::CartesianTaylorBasisParameters>::ReadLease basis;
+            CartesianReconstructionKernelView<dim> view;
+
+            Read(std::shared_ptr<const ReconstructionData> data, R::ExecutionContext context, ReconstructionRegion region)
+                : owner(std::move(data)), geometry(owner->metrics.AcquireRead(context)),
+                  bank(std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).AcquireRead(context)),
+                  boundaries(owner->Cartesian()->boundaryFaces.Read(context)),
+                  selected((region == ReconstructionRegion::Core ? owner->Cartesian()->core : owner->Cartesian()->dependent).Read(context)),
+                  basis(owner->Cartesian()->basis.Read(context))
+            {
+                geometry.VisitTyped([&](const auto &values)
+                                    {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(values)>, CartesianFiniteVolumeView<dim>>)
+                        view.geometry = values; });
+                view.bank = bank.View();
+                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.geometry.mesh);
+                view.boundaryFaces = boundaries.View();
+                view.selected = selected.View();
+                view.basis = basis.View();
+                view.all = region == ReconstructionRegion::All;
+                view.resetStatus = region != ReconstructionRegion::HaloDependent;
+                view.count = view.all ? owner->metrics.NumCell() : view.selected.RowCount();
+                view.relaxation = owner->settings.jacobiRelax;
+            }
+            void Complete(R::ExecutionContext context)
+            {
+                const auto done = R::Completion::Record(context);
+                geometry.Complete(done);
+                bank.Complete(done);
+                boundaries.Complete(done);
+                selected.Complete(done);
+                basis.Complete(done);
+            }
+        };
+
+        template <int dim>
+        void SubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
+                         const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
+                         ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, ReconstructionRegion region)
+        {
+            auto retained = std::make_shared<Read<dim>>(data, stream.Context(), region);
+            auto view = retained->view;
+            view.components = work.components;
+            using Operand = R::ArrayOperand<real, false>;
+            std::vector<Operand> inputs{R::Read(mean.Owned()), R::Read(input.Owned()), R::Read(boundary.values)};
+            if (region != ReconstructionRegion::Core)
+            {
+                inputs.push_back(R::Read(mean.Ghost()));
+                inputs.push_back(R::Read(input.Ghost()));
+            }
+            std::vector<R::ArrayOperand<real, true>> outputs{R::Write(work.temporary.Owned())};
+            R::SubmitArrayBatch(engine, stream, [retained, view, region](R::ExecutionContext context, auto reads, auto writes, auto status) mutable
+                                {
+                    view.mean = {reads[0], region == ReconstructionRegion::Core ? R::ArrayView<const real>{} : reads[3]};
+                    view.coefficients = {reads[1], region == ReconstructionRegion::Core ? R::ArrayView<const real>{} : reads[4]};
+                    view.boundary = reads[2];
+                    view.output = writes[0];
+                    if (context.device == R::Device::Host())
+                    {
+                        const auto result = OMP::ForRowsStatus(0, view.count, [&](index row) -> NumericalStatus
+                        { return view.Sweep(row) ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, row}; });
+                        status(0, 0) = (!view.resetStatus && status(0, 0)) || !result;
+                    }
+                    else LaunchCartesianSweep(context, view, status);
+                    retained->Complete(context); }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadWrite(work.deviceStatus)));
+        }
+
+        template <int dim>
+        void SubmitSample(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
+                          const R::ExecutionStream &stream, const FVField &mean, const FVField &coefficients,
+                          const R::Array<index> &cells, const R::Array<real> &points, R::Array<real> &values,
+                          int derivative, R::Array<int> &status)
+        {
+            auto retained = std::make_shared<Read<dim>>(data, stream.Context(), ReconstructionRegion::All);
+            auto view = retained->view;
+            view.components = mean.Owned().Layout().Width();
+            const bool identity = data->Cartesian()->identityAxes;
+            R::SubmitArrays(engine, stream, [retained, view, identity, derivative](R::ExecutionContext context, auto mo, auto mg, auto co, auto cg, auto ids, auto coordinates, auto output, auto result) mutable
+                            {
+                    view.mean = {mo, mg}; view.coefficients = {co, cg}; view.output = output;
+                    if (context.device == R::Device::Host())
+                    {
+                        const auto run = [&](auto frame)
+                        {
+                            return OMP::ForRowsStatus(0, ids.RowCount(), [&](index row) -> NumericalStatus
+                            { return view.template Sample<decltype(frame)::value>(row, ids, coordinates, derivative) ?
+                                     NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, row}; });
+                        };
+                        const auto success = identity ? run(std::true_type{}) : run(std::false_type{});
+                        result(0, 0) = success ? 0 : 1;
+                    }
+                    else LaunchCartesianSample(context, view, ids, coordinates, derivative, identity, result);
+                    retained->Complete(context); }, R::Read(mean.Owned()), R::Read(mean.Ghost()), R::Read(coefficients.Owned()), R::Read(coefficients.Ghost()), R::Read(cells), R::Read(points), R::Write(values), R::Write(status));
+        }
+    }
+
+    void CartesianSubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
+                              const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
+                              ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
+                              ReconstructionRegion region, ReconstructionDeviceKernel kernel)
+    {
+        CheckStream(data, engine, stream);
+        DNDS_check_throw_info(data->capabilities.sweeps && kernel == ReconstructionDeviceKernel::FP64,
+                              "Cartesian shared reconstruction requires the prepared FP64 sweep");
+        CheckWorkspace(data, work);
+        CheckInputs(data, mean, input, work.components);
+        DNDS_check_throw_info(region == ReconstructionRegion::All || region == ReconstructionRegion::Core || region == ReconstructionRegion::HaloDependent,
+                              "invalid Cartesian reconstruction work region");
+        data->workPartition->Validate();
+        DNDS_check_throw_info(boundary.plan == data->identity, "Cartesian boundary values belong to another plan");
+        CheckShape(boundary.values, data->Cartesian()->boundaryFaces.RowCount() * data->Cartesian()->nq, work.components, data->metrics.Device());
+        for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost(), &boundary.values})
+            Disjoint(work.temporary.Owned(), *array);
+        if (data->metrics.Dimension() == 2)
+            SubmitSweep<2>(data, engine, stream, mean, input, work, boundary, region);
+        else
+            SubmitSweep<3>(data, engine, stream, mean, input, work, boundary, region);
+    }
+
+    void CartesianSubmitCommit(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
+                               const R::ExecutionStream &stream, FVField &coefficients, ReconstructionWorkspace &work)
+    {
+        CheckStream(data, engine, stream);
+        CheckWorkspace(data, work);
+        data->metrics.ValidateField(coefficients, data->n * work.components);
+        DNDS_check_throw_info(coefficients.Owned().GetDevice() == data->metrics.Device(), "Cartesian commit device mismatch");
+        Disjoint(coefficients.Owned(), work.temporary.Owned());
+        R::SubmitArrays(engine, stream, [data](R::ExecutionContext context, auto input, auto output, auto status)
+                        {
+            if (context.device == R::Device::Host())
+            {
+                if (!status(0, 0))
+                    OMP::ForRows(0, output.RowCount(), [&](index row)
+                    { for (index column = 0; column < output.Width(); ++column) output(row, column) = input(row, column); });
+            }
+            else LaunchCommit(context, input, output, status); }, R::Read(work.temporary.Owned()), R::Write(coefficients.Owned()), R::Read(work.deviceStatus));
+    }
+
+    void CartesianCheckStatus(const std::shared_ptr<const ReconstructionData> &data, const ReconstructionWorkspace &work)
+    {
+        CheckWorkspace(data, work);
+        const auto host = work.deviceStatus.To(R::Device::Host(), {data->metrics.Device(), nullptr});
+        const auto read = host.Read();
+        DNDS_check_throw_info(read.View()(0, 0) == 0, "Cartesian reconstruction produced an invalid or nonfinite result");
+    }
+
+    void CartesianEvaluate(const std::shared_ptr<const ReconstructionData> &data, const FVField &mean, const FVField &coefficients,
+                           const R::Array<index> &cells, const R::Array<real> &points, R::Array<real> &values, int derivative)
+    {
+        data->metrics.Validate();
+        const auto device = data->metrics.Device();
+        const index components = mean.Owned().Layout().Width();
+        CheckInputs(data, mean, coefficients, components);
+        DNDS_check_throw_info(derivative >= 0 && derivative <= data->n, "unsupported Cartesian derivative ordinal");
+        CheckShape(cells, cells.RowCount(), 1, device);
+        CheckShape(points, cells.RowCount(), 3, device);
+        CheckShape(values, cells.RowCount(), components, device);
+        for (const auto *array : {&mean.Owned(), &mean.Ghost(), &coefficients.Owned(), &coefficients.Ghost(), &points})
+            Disjoint(values, *array);
+        R::Array<int> status(R::RowLayout::Dense(1, 1), device);
+        R::EagerEngine engine;
+        const auto stream = device == R::Device::Host() ? engine.CreateCPUStream() : engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal));
+        if (data->metrics.Dimension() == 2)
+            SubmitSample<2>(data, engine, stream, mean, coefficients, cells, points, values, derivative, status);
+        else
+            SubmitSample<3>(data, engine, stream, mean, coefficients, cells, points, values, derivative, status);
+        engine.Synchronize();
+        const auto host = status.To(R::Device::Host(), {device, nullptr});
+        const auto read = host.Read();
+        DNDS_check_throw_info(read.View()(0, 0) == 0, "Cartesian sampling received an invalid cell or nonfinite result");
+    }
+
+#ifndef DNDS_USE_CUDA
+    void LaunchCartesianSweep(R::ExecutionContext, CartesianReconstructionKernelView<2>, R::ArrayView<int>)
+    {
+        DNDS_check_throw_info(false, "Cartesian CUDA reconstruction unavailable");
+    }
+    void LaunchCartesianSweep(R::ExecutionContext, CartesianReconstructionKernelView<3>, R::ArrayView<int>)
+    {
+        DNDS_check_throw_info(false, "Cartesian CUDA reconstruction unavailable");
+    }
+    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionKernelView<2>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
+    {
+        DNDS_check_throw_info(false, "Cartesian CUDA sampling unavailable");
+    }
+    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionKernelView<3>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
+    {
+        DNDS_check_throw_info(false, "Cartesian CUDA sampling unavailable");
+    }
+#endif
+}

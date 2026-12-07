@@ -44,16 +44,16 @@ namespace DNDS::CFV
                                   source._data && !source._data->hasRotatedPeriodicity && source._data->capabilities.sweeps,
                               "VR AMG prototype needs a host sweep plan, CUDA, and no rotated periodicity");
         const auto &host = *source._data;
-        DNDS_check_throw_info(!host.rawMatrixB32 && !host.localInverse32,
+        DNDS_check_throw_info(!host.Unstructured().rawMatrixB32 && !host.Unstructured().localInverse32,
                               "VR AMG requires full-precision host matrices");
         const auto &space = host.metrics.Space();
         DNDS_check_throw_info(!space.Distributed() || MPIInfo(space.Communicator()).size == 1,
                               "VR AMG currently supports one rank/device; no hidden principal extraction");
         const index rows = host.metrics.NumCell(), n = host.n;
         DNDS_check_throw_info(rows > 0 && n > 0 && n <= 19 && rows <= INT_MAX / n, "VR AMG rows/modes exceed provider extent");
-        const auto offsetRead = host.metrics.CellFaceOffsets().Read(), faceRead = host.faces.Read();
-        const auto neighborRead = host.neighbors.Read();
-        const auto boundaryRead = host.boundaryOffsets.Read();
+        const auto offsetRead = host.metrics.CellFaceOffsets().Read(), faceRead = host.Unstructured().faces.Read();
+        const auto neighborRead = host.Unstructured().neighbors.Read();
+        const auto boundaryRead = host.Unstructured().boundaryOffsets.Read();
         const auto offsets = offsetRead.View(), faces = faceRead.View(), boundary = boundaryRead.View();
         const auto neighbors = neighborRead.View();
         const auto matrixRead = host.SweepMatrices().Read(), vectorRead = host.SweepVectors().Read(), injectionRead = host.SweepInjection().Read();
@@ -61,9 +61,9 @@ namespace DNDS::CFV
         std::optional<R::Array<real>::ReadLease> inverseRead;
         std::optional<R::Array<uint8_t>::ReadLease> sideRead;
         if (host.settings.storage.Raw())
-            inverseRead.emplace(host.localInverse->Read());
+            inverseRead.emplace(host.Unstructured().localInverse->Read());
         if (host.settings.storage.faceCoupling)
-            sideRead.emplace(host.rawFaceSide->Read());
+            sideRead.emplace(host.Unstructured().rawFaceSide->Read());
         const auto inverse = inverseRead ? inverseRead->View() : R::ArrayView<const real>{};
         const auto sides = sideRead ? sideRead->View() : R::ArrayView<const uint8_t>{};
         std::vector<std::vector<int>> columns(static_cast<size_t>(rows));
@@ -117,11 +117,11 @@ namespace DNDS::CFV
         result._data = std::make_shared<Data>(residentMetrics, host.identity, context.device);
         auto &data = *result._data;
         data.rows = rows, data.entries = entries, data.modes = int(n);
-        data.boundaryPoints = host.boundaryPoints.RowCount();
+        data.boundaryPoints = host.Unstructured().boundaryPoints.RowCount();
         data.offsets = std::move(primaryOffsets), data.columns = std::move(primaryColumns);
         data.deviceOffsets = data.offsets.To(context.device, context), data.deviceColumns = data.columns.To(context.device, context);
-        data.neighbors = host.neighbors.To(context.device, context);
-        data.boundaryOffsets = host.boundaryOffsets.To(context.device, context);
+        data.neighbors = host.Unstructured().neighbors.To(context.device, context);
+        data.boundaryOffsets = host.Unstructured().boundaryOffsets.To(context.device, context);
         data.values = numeric.To(context.device, context), data.vectors = normalizedVectors.To(context.device, context);
         data.injection = normalizedInjection.To(context.device, context);
         data.values.SetName("CFV/AMG/nativeOperator", DNDS_ALLOCATION_SITE());

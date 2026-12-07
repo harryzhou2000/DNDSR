@@ -254,25 +254,12 @@ namespace DNDS::CFV::Detail
                     return value.faces; }, payload);
         }
     };
-    struct ReconstructionData
+    /// Existing per-cell/incidence tables, owned only by the unstructured
+    /// reconstruction backend. Cartesian publications select another payload
+    /// directly and never instantiate these placeholder Runtime arrays.
+    struct UnstructuredReconstructionData
     {
-        std::shared_ptr<const ReconstructionIdentity> identity;
-        FiniteVolumePlan metrics;
-        ReconstructionSettings settings;
-        ReconstructionCapabilities capabilities;
-        uint64_t preparationRuntimeScratchBytes = 0;
-        ReconstructionInverseDiagnostics inverseDiagnostics;
         std::optional<Runtime::Array<real>> inverseConditions;
-        std::optional<Geom::EntityWorkPartition> workPartition;
-        Runtime::RowSelectionShape coreRows, dependentRows;
-        // Inverse logical order for split SOR. Independent of physical row order.
-        std::vector<LocalIndex> coreFirstPosition;
-        /// Immutable host subpartition ranges copied from the prepared mesh.
-        /// Block SOR reads changing output only within its own range; neighbors
-        /// in other ranges always use the frozen input, independent of timing.
-        Runtime::MetadataBuffer<WorkerRowRanges> hostWorkers;
-        int hostThreads = 1;
-        int n, cachedDerivatives;
         Runtime::Array<real> moments;
         Runtime::Array<real> faceBasis;
         // One row per owned cell-face incidence, preallocated from cell2face.
@@ -287,23 +274,79 @@ namespace DNDS::CFV::Detail
         /// Raw face representation reuses faces as its row mapping. This byte
         /// records the canonical parent side; side one reads B transposed.
         std::optional<Runtime::Array<uint8_t>> rawFaceSide;
-        const Runtime::Array<real> &SweepMatrices() const { return settings.storage.Raw() ? *rawMatrixB : *matrixAInvB; }
-        const Runtime::Array<real> &SweepVectors() const { return settings.storage.Raw() ? *rawVectorB : *vectorAInvB; }
-        const Runtime::Array<real> &SweepInjection() const { return settings.storage.Raw() ? *rawBoundaryInjection : *boundaryInjection; }
         Runtime::Array<real> neighborRotation;
         /// Setup-time incidence classification. A byte avoids hot-loop matrix
         /// comparisons and distinguishes ordinary/translated faces in a mesh
         /// that also contains genuinely rotated periodic incidences.
         Runtime::Array<uint8_t> neighborRotationActive;
-        bool hasRotatedPeriodicity = false;
         // Dirichlet injection already multiplied by A^{-1} and quadrature weight.
         std::optional<Runtime::Array<real>> boundaryInjection;
         Runtime::Array<LocalIndex> boundaryPoints;
-        ReconstructionData(FiniteVolumePlan m, ReconstructionSettings s, ReconstructionCapabilities c)
-            : identity(std::make_shared<const ReconstructionIdentity>()), metrics(std::move(m)), settings(s), capabilities(c), n(Math::PolynomialSize(metrics.Dimension(), s.maxOrder) - 1),
+    };
+    struct CartesianReconstructionData;
+    /// Common publication identity, settings and execution-control metadata.
+    /// Numerical storage belongs to exactly one concrete backend payload.
+    struct ReconstructionData
+    {
+        using Payload = std::variant<UnstructuredReconstructionData, std::shared_ptr<const CartesianReconstructionData>>;
+        Payload payload;
+        std::shared_ptr<const ReconstructionIdentity> identity;
+        FiniteVolumePlan metrics;
+        ReconstructionSettings settings;
+        ReconstructionCapabilities capabilities;
+        uint64_t preparationRuntimeScratchBytes = 0;
+        ReconstructionInverseDiagnostics inverseDiagnostics;
+        std::optional<Geom::EntityWorkPartition> workPartition;
+        Runtime::RowSelectionShape coreRows, dependentRows;
+        // Inverse logical order for split SOR. Independent of physical row order.
+        std::vector<LocalIndex> coreFirstPosition;
+        /// Immutable host subpartition ranges copied from the prepared mesh.
+        /// Block SOR reads changing output only within its own range; neighbors
+        /// in other ranges always use the frozen input, independent of timing.
+        Runtime::MetadataBuffer<WorkerRowRanges> hostWorkers;
+        int hostThreads = 1;
+        int n, cachedDerivatives;
+        bool hasRotatedPeriodicity = false;
+
+        ReconstructionData(FiniteVolumePlan m, ReconstructionSettings s, ReconstructionCapabilities c,
+                           std::shared_ptr<const CartesianReconstructionData> cartesian = {})
+            : payload(cartesian ? Payload(std::in_place_type<std::shared_ptr<const CartesianReconstructionData>>, std::move(cartesian))
+                                : Payload(std::in_place_type<UnstructuredReconstructionData>)),
+              identity(std::make_shared<const ReconstructionIdentity>()), metrics(std::move(m)), settings(s), capabilities(c), n(Math::PolynomialSize(metrics.Dimension(), s.maxOrder) - 1),
               cachedDerivatives(s.cacheDiffBase ? Math::TaylorBasis(metrics.Dimension(), s.maxOrder).DerivativeNumber(s.cacheDiffBaseOrder) : 0)
         {
             hostThreads = OMP::DistributedThreads();
+        }
+        bool IsCartesian() const { return std::holds_alternative<std::shared_ptr<const CartesianReconstructionData>>(payload); }
+        UnstructuredReconstructionData &Unstructured()
+        {
+            DNDS_check_throw_info(!IsCartesian(), "stored reconstruction tables require the unstructured backend");
+            return std::get<UnstructuredReconstructionData>(payload);
+        }
+        const UnstructuredReconstructionData &Unstructured() const
+        {
+            DNDS_check_throw_info(!IsCartesian(), "stored reconstruction tables require the unstructured backend");
+            return std::get<UnstructuredReconstructionData>(payload);
+        }
+        const std::shared_ptr<const CartesianReconstructionData> &Cartesian() const
+        {
+            DNDS_check_throw_info(IsCartesian(), "Cartesian reconstruction payload requires the Cartesian backend");
+            return std::get<std::shared_ptr<const CartesianReconstructionData>>(payload);
+        }
+        const Runtime::Array<real> &SweepMatrices() const
+        {
+            const auto &stored = Unstructured();
+            return settings.storage.Raw() ? *stored.rawMatrixB : *stored.matrixAInvB;
+        }
+        const Runtime::Array<real> &SweepVectors() const
+        {
+            const auto &stored = Unstructured();
+            return settings.storage.Raw() ? *stored.rawVectorB : *stored.vectorAInvB;
+        }
+        const Runtime::Array<real> &SweepInjection() const
+        {
+            const auto &stored = Unstructured();
+            return settings.storage.Raw() ? *stored.rawBoundaryInjection : *stored.boundaryInjection;
         }
     };
     /// Prepare the immutable hot-path face cache independently of VR matrix

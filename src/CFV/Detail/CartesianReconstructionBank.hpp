@@ -1,0 +1,232 @@
+#pragma once
+
+#include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "CFV/Math/CartesianStencilTemplate.hpp"
+#include "Geom/Cartesian/CartesianMeshView.hpp"
+
+namespace DNDS::CFV::Detail
+{
+    /// Transient lookup result, never a per-cell publication. measure=h^(d-1).
+    struct CartesianReconstructionCellTemplate
+    {
+        index raw = -1, canonical = -1, inverse = -1;
+        real measure = 0;
+    };
+
+    template <int dim>
+    struct CartesianReconstructionBankView
+    {
+        using Signature = Math::CartesianStencilSignature<dim>;
+        static constexpr int Capacity = Signature::Capacity;
+        static constexpr int KeyWidth = 1 + Capacity;
+        static constexpr int CanonicalColumn = KeyWidth;
+        static constexpr int ModeColumn = CanonicalColumn + 1;
+        static constexpr int SignColumn = ModeColumn + dim;
+        static constexpr int FaceColumn = SignColumn + dim;
+        static constexpr int InverseColumn = FaceColumn + Capacity;
+        static constexpr int CouplingWidth = dim * dim + dim + 1;
+        static constexpr int InverseWidth = dim * dim + 4;
+        Runtime::ArrayView<const uint32_t> lookup;
+        Runtime::ArrayView<const real> matrix, inverse, coupling, rule;
+        std::array<uint8_t, 3> modeAxes{};
+        unsigned height = 0;
+        real rootSide = 0;
+        const void *publicationIdentity = nullptr;
+
+        void ValidateDevice(Runtime::Device expected) const
+        {
+            Runtime::ValidateViewDevices(expected, lookup, matrix, inverse, coupling, rule);
+            DNDS_check_throw_info(publicationIdentity && lookup.Width() == InverseColumn + height + 1 &&
+                                      matrix.Width() == dim * dim && inverse.Width() == InverseWidth &&
+                                      coupling.Width() == CouplingWidth && rule.Width() == 4,
+                                  "invalid Cartesian reconstruction bank views");
+        }
+
+        /// Integer token for one admitted all-active face. Boundary classes are
+        /// one prescribed-value class; original zone IDs remain in Geom.
+        DNDS_DEVICE_CALLABLE static uint32_t FaceToken(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                                       index cell, index face)
+        {
+            const auto key = mesh.CellKey(cell);
+            const auto patch = mesh.IntegrationFaceKey(face);
+            const auto parent = mesh.FaceInCell(cell, face);
+            const auto other = mesh.OtherCell(cell, face);
+            const bool boundary = other == UnInitIndex;
+            const auto neighbor = boundary ? key : mesh.CellKey(other);
+            const int difference = int(neighbor.level) - int(key.level);
+            const uint32_t relation = boundary ? 3u : uint32_t(difference + 1);
+            uint32_t mask = 0;
+            int tangent = 0;
+            for (int axis = 0; axis < dim; ++axis)
+                if (axis != patch.axis)
+                {
+                    bool positive = false;
+                    if (!boundary && difference == 1)
+                        positive = patch.anchor[axis] > key.anchor[axis];
+                    if (!boundary && difference == -1)
+                    {
+                        const int64_t a = 2 * int64_t(key.anchor[axis]) + (int64_t(1) << (mesh.height - key.level));
+                        const int64_t b = 2 * int64_t(neighbor.anchor[axis]) + (int64_t(1) << (mesh.height - neighbor.level));
+                        positive = b > a;
+                    }
+                    if (positive)
+                        mask |= 1u << tangent;
+                    ++tangent;
+                }
+            return uint32_t(patch.axis) | (uint32_t(parent.boxSide % 2) << 2) | (relation << 3) | (mask << 5) |
+                   (boundary ? (uint32_t(Math::CartesianFaceRole::DomainBoundary) << 7) | (1u << 9) : 0);
+        }
+
+        DNDS_DEVICE_CALLABLE CartesianReconstructionCellTemplate Select(
+            const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, index cell) const
+        {
+            DNDS_HD_assert(mesh.publicationIdentity == publicationIdentity && cell >= 0 && cell < mesh.ownedCells);
+            std::array<uint32_t, KeyWidth> key{};
+            const auto faces = mesh.CellFaces(cell);
+            DNDS_HD_assert(faces.size() <= Capacity);
+            key[0] = uint32_t(faces.size());
+            for (index slot = 0; slot < faces.size(); ++slot)
+            {
+                const uint32_t token = FaceToken(mesh, cell, faces[slot]);
+                index position = slot;
+                while (position > 0 && key[size_t(position)] > token)
+                {
+                    key[size_t(position + 1)] = key[size_t(position)];
+                    --position;
+                }
+                key[size_t(position + 1)] = token;
+            }
+            index first = 0, end = lookup.RowCount();
+            while (first < end)
+            {
+                const index middle = first + (end - first) / 2;
+                int comparison = 0;
+                for (int column = 0; column < KeyWidth && comparison == 0; ++column)
+                    comparison = lookup(middle, column) < key[column] ? -1 : lookup(middle, column) > key[column] ? 1
+                                                                                                                  : 0;
+                if (comparison < 0)
+                    first = middle + 1;
+                else
+                    end = middle;
+            }
+            DNDS_HD_assert(first < lookup.RowCount());
+            for (int column = 0; column < KeyWidth; ++column)
+                DNDS_HD_assert(lookup(first, column) == key[column]);
+            const auto level = mesh.CellKey(cell).level;
+            DNDS_HD_assert(level <= height && lookup(first, InverseColumn + level) > 0);
+            const real side = mesh.CellSide(cell);
+            return {first, index(lookup(first, CanonicalColumn)), index(lookup(first, InverseColumn + level)) - 1,
+                    dim == 2 ? side : side * side};
+        }
+
+        /// Sorted raw-key ordinal, not the mesh incidence slot or global face.
+        DNDS_DEVICE_CALLABLE index RawFaceOrdinal(const CartesianReconstructionCellTemplate &selected,
+                                                  const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                                  index cell, index face) const
+        {
+            const uint32_t token = FaceToken(mesh, cell, face);
+            index first = 0, end = lookup(selected.raw, 0);
+            while (first < end)
+            {
+                const index middle = first + (end - first) / 2;
+                if (lookup(selected.raw, 1 + middle) < token)
+                    first = middle + 1;
+                else
+                    end = middle;
+            }
+            DNDS_HD_assert(first < lookup(selected.raw, 0) && lookup(selected.raw, 1 + first) == token);
+            return first;
+        }
+        DNDS_DEVICE_CALLABLE real ModeSign(const CartesianReconstructionCellTemplate &selected, int mode) const
+        {
+            return lookup(selected.raw, SignColumn + mode) ? 1 : -1;
+        }
+        DNDS_DEVICE_CALLABLE int CanonicalMode(const CartesianReconstructionCellTemplate &selected, int mode) const
+        {
+            return int(lookup(selected.raw, ModeColumn + mode));
+        }
+        DNDS_DEVICE_CALLABLE index CanonicalFace(const CartesianReconstructionCellTemplate &selected, index ordinal) const
+        {
+            return selected.canonical * Capacity + lookup(selected.raw, FaceColumn + ordinal);
+        }
+        DNDS_DEVICE_CALLABLE real Matrix(const CartesianReconstructionCellTemplate &selected, int row, int column) const
+        {
+            return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
+                   matrix(selected.canonical, CanonicalMode(selected, row) + dim * CanonicalMode(selected, column));
+        }
+        DNDS_DEVICE_CALLABLE real Inverse(const CartesianReconstructionCellTemplate &selected, int row, int column) const
+        {
+            return ModeSign(selected, row) * ModeSign(selected, column) *
+                   inverse(selected.inverse, CanonicalMode(selected, row) + dim * CanonicalMode(selected, column));
+        }
+        DNDS_DEVICE_CALLABLE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
+        {
+            return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
+                   coupling(CanonicalFace(selected, ordinal), CanonicalMode(selected, row) + dim * CanonicalMode(selected, column));
+        }
+        DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row) const
+        {
+            return selected.measure * ModeSign(selected, row) * coupling(CanonicalFace(selected, ordinal), dim * dim + CanonicalMode(selected, row));
+        }
+        DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row) const
+        {
+            const auto token = lookup(selected.raw, 1 + ordinal);
+            DNDS_HD_assert(((token >> 3) & 3u) == 3u && q >= 0 && q < rule.RowCount());
+            const unsigned normal = token & 3u, modeAxis = modeAxes[row];
+            const real coordinate = modeAxis == normal ? ((token & 4u) ? 1 : -1) : rule(q, modeAxis < normal ? modeAxis : modeAxis - 1);
+            return selected.measure * coupling(CanonicalFace(selected, ordinal), dim * dim + dim) * rule(q, 3) * coordinate;
+        }
+        DNDS_DEVICE_CALLABLE int Rank(const CartesianReconstructionCellTemplate &selected) const
+        {
+            return int(inverse(selected.inverse, dim * dim));
+        }
+    };
+
+    /// Immutable per-rank requested-class bank. No collectives or global mesh
+    /// replicas; the caller coordinates setup validation across ranks. The
+    /// enclosing reconstruction owner retains the source mesh publication.
+    template <int dim>
+    class CartesianReconstructionBank
+    {
+        struct State;
+        std::shared_ptr<const State> _state;
+        explicit CartesianReconstructionBank(std::shared_ptr<const State> state) : _state(std::move(state)) {}
+
+    public:
+        class Read
+        {
+            friend class CartesianReconstructionBank;
+            std::shared_ptr<const State> _state;
+            Runtime::Array<uint32_t>::ReadLease _lookup;
+            Runtime::Array<real>::ReadLease _matrix, _inverse, _coupling, _rule;
+            CartesianReconstructionBankView<dim> _view;
+            Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context);
+
+        public:
+            Read(const Read &) = delete;
+            Read(Read &&) noexcept = default;
+            const CartesianReconstructionBankView<dim> &View() const { return _view; }
+            void Complete(const Runtime::Completion &completion)
+            {
+                _lookup.Complete(completion);
+                _matrix.Complete(completion);
+                _inverse.Complete(completion);
+                _coupling.Complete(completion);
+                _rule.Complete(completion);
+            }
+        };
+        static CartesianReconstructionBank Build(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                                 const ReconstructionSettings &settings, const Runtime::Array<real> &faceRule);
+        CartesianReconstructionBank Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
+        Read AcquireRead(Runtime::ExecutionContext context = {}) const;
+        void ValidateFor(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh) const;
+        Runtime::Device Device() const;
+        index RawCount() const;
+        index CanonicalCount() const;
+        index InverseCount() const;
+        ReconstructionStorageReport StorageReport() const;
+    };
+
+    extern template class CartesianReconstructionBank<2>;
+    extern template class CartesianReconstructionBank<3>;
+}

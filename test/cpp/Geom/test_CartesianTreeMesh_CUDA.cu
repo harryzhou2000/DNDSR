@@ -13,6 +13,68 @@ namespace
     using I = DNDS::index;
 
     template <int dim>
+    __global__ void ProbeDefaultConstruction(R::ArrayView<double> output)
+    {
+        const C::CartesianRoot<dim> direct;
+        const C::CartesianMeshKernelView<dim> nested;
+        for (I row = 0; row < 2; ++row)
+        {
+            const auto &root = row ? nested.root : direct;
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                output(row, axis) = root.origin[axis];
+                for (int other = 0; other < dim; ++other)
+                    output(row, dim + axis * dim + other) = root.axes[axis][other];
+            }
+            constexpr int metadata = dim + dim * dim;
+            output(row, metadata) = root.side;
+            output(row, metadata + 1) = row ? nested.height : 0;
+            output(row, metadata + 2) = row ? nested.ownedCells : 0;
+            output(row, metadata + 3) = row ? nested.localCells : 0;
+            output(row, metadata + 4) = row ? nested.generation : 0;
+            output(row, metadata + 5) = row ? nested.cellKeys.RowCount() : 0;
+            output(row, metadata + 6) = 73 + row;
+        }
+    }
+
+    template <int dim>
+    void CheckDefaultConstruction(int ordinal)
+    {
+        constexpr int metadata = dim + dim * dim;
+        R::Array<double> seed(R::RowLayout::Dense(2, metadata + 7));
+        {
+            auto write = seed.Write();
+            for (I row = 0; row < 2; ++row)
+                for (I column = 0; column < metadata + 7; ++column)
+                    write.View()(row, column) = -97;
+        }
+        const auto stream = R::CreateCUDAStream(ordinal);
+        const auto context = R::ExecutionContext::CUDA(ordinal, stream);
+        auto output = seed.To(context.device, context);
+        {
+            auto write = output.Write(context);
+            ProbeDefaultConstruction<dim><<<1, 1, 0, R::CUDAStream(context)>>>(write.View());
+            REQUIRE(cudaGetLastError() == cudaSuccess);
+            write.Complete(R::Completion::Record(context));
+        }
+        const auto host = output.To(R::Device::Host(), context);
+        const auto read = host.Read();
+        for (I row = 0; row < 2; ++row)
+        {
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                CHECK(read.View()(row, axis) == 0);
+                for (int other = 0; other < dim; ++other)
+                    CHECK(read.View()(row, dim + axis * dim + other) == (axis == other ? 1 : 0));
+            }
+            CHECK(read.View()(row, metadata) == 1);
+            for (I column = metadata + 1; column <= metadata + 5; ++column)
+                CHECK(read.View()(row, column) == 0);
+            CHECK(read.View()(row, metadata + 6) == 73 + row);
+        }
+    }
+
+    template <int dim>
     struct CellProbe
     {
         std::array<uint32_t, dim> anchor{};
@@ -298,6 +360,8 @@ TEST_CASE("Cartesian CUDA topology and analytic geometry match retained host pub
     const int ordinal = devices == 1 ? 0 : mpi.rank;
     REQUIRE(ordinal < devices);
     REQUIRE(cudaSetDevice(ordinal) == cudaSuccess);
+    CheckDefaultConstruction<2>(ordinal);
+    CheckDefaultConstruction<3>(ordinal);
     for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
         for (bool adaptive : {false, true})
         {

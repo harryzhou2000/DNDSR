@@ -10,6 +10,30 @@
 
 namespace DNDS::Geom::Cartesian
 {
+    /// Plain borrowed static-solid metadata; material cell order is unchanged.
+    /// records/faces.active include ghosts, activity.flags contains owned rows.
+    /// No geometry, classifiers, callbacks or implicit host transfers occur here.
+    struct CartesianSolidMaskView
+    {
+        Runtime::ArrayView<const SolidCellRecord> records;
+        CellActivityView activity;
+        TreeOverset::ActiveCellFacesView faces;
+        uint64_t generation = 0;
+        const void *publicationIdentity = nullptr;
+        DNDS_DEVICE_CALLABLE SolidCellRecord Record(index cell) const { return records(cell, 0); }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return Record(cell).IsActive(); }
+        DNDS_DEVICE_CALLABLE real Chi(index cell) const { return Record(cell).Chi(); }
+        void ValidateDevice(Runtime::Device device) const
+        {
+            records.ValidateDevice(device);
+            activity.ValidateDevice(device);
+            faces.ValidateDevice(device);
+            DNDS_check_throw_info(publicationIdentity && records.Width() == 1 && records.RowCount() == faces.localCells &&
+                                      activity.flags.RowCount() == faces.ownedCells,
+                                  "invalid solid metadata read view");
+        }
+    };
+
     namespace SolidDetail
     {
         inline uint64_t Bits(real value)
@@ -62,6 +86,7 @@ namespace DNDS::Geom::Cartesian
     {
         struct Masks
         {
+            std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
             CartesianCellSpace<dim> space;
             CellActivity activity;
             Runtime::Array<SolidCellRecord> records;
@@ -73,6 +98,9 @@ namespace DNDS::Geom::Cartesian
                   SolidMaskSummary totals, uint64_t epoch)
                 : space(std::move(cells)), activity(space.Cells(), flags), records(std::move(values)),
                   bodies(std::move(sources)), summary(totals), generation(epoch) {}
+            Masks(const Masks &source, Runtime::Device device, Runtime::ExecutionContext context)
+                : identity(source.identity), space(source.space), activity(source.activity.Placed(device, context)),
+                  records(source.records.To(device, context)), bodies(source.bodies), summary(source.summary), generation(source.generation) {}
             void Validate() const
             {
                 space.ValidateFor(space.Mesh());
@@ -92,6 +120,67 @@ namespace DNDS::Geom::Cartesian
         explicit CartesianSolidMask(std::shared_ptr<const State> state) : _state(std::move(state)) {}
 
     public:
+        class Read
+        {
+            friend class CartesianSolidMask;
+            std::shared_ptr<const State> _state;
+            std::unique_ptr<EntitySpace::NumberingRead> _numbering;
+            Runtime::Array<SolidCellRecord>::ReadLease _records;
+            CellActivity::Read _activity;
+            TreeOverset::ActiveCellFaces::Read _faces;
+            Runtime::ExecutionContext _context;
+            Runtime::Completion _completion;
+            bool _completed = false;
+            Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context)
+                : _state(std::move(state)), _numbering(std::make_unique<EntitySpace::NumberingRead>(_state->masks->space.Cells().ReadNumbering())),
+                  _records(_state->masks->records.Read(context)), _activity(_state->masks->activity.AcquireRead(context)),
+                  _faces(_state->faces.AcquireRead(context)), _context(context)
+            {
+                View().ValidateDevice(context.device);
+            }
+
+        public:
+            Read(const Read &) = delete;
+            Read(Read &&) noexcept = default;
+            ~Read()
+            {
+                try
+                {
+                    Wait();
+                }
+                catch (...)
+                {
+                }
+            }
+            CartesianSolidMaskView View() const
+            {
+                DNDS_check_throw_info(_state && !_completed, "solid read was moved or sealed");
+                return {_records.View(), _activity.View(), _faces.View(), _state->masks->generation, _state->masks->identity.get()};
+            }
+            CartesianSolidMaskView HostView() const
+            {
+                DNDS_check_throw_info(_context.device == Runtime::Device::Host(), "solid HostView requires CPU placement");
+                return View();
+            }
+            void Complete(Runtime::Completion completion)
+            {
+                DNDS_check_throw_info(_state && !_completed && completion.Matches(_context), "solid completion context mismatch or already attached");
+                _completion = std::move(completion);
+                _completed = true;
+                _records.Complete(_completion);
+                _activity.Complete(_completion);
+                _faces.Complete(_completion);
+            }
+            void Wait()
+            {
+                if (!_state)
+                    return;
+                if (!_completed)
+                    Complete(Runtime::Completion::Record(_context));
+                _completion.Wait();
+            }
+        };
+
         static CartesianSolidMask Prepare(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
                                           SolidGuardSettings settings = {})
         {
@@ -268,7 +357,7 @@ namespace DNDS::Geom::Cartesian
                 }
                 return body->faceZone(record.body, bounds, center);
             };
-            auto faces = TreeOverset::ActiveCellFaces::Prepare(context, space.Cells(), meshView.Incidence(), std::move(active), {}, mesh.Publication(), masks, [masks]
+            auto faces = TreeOverset::ActiveCellFaces::Prepare(context, space.Cells(), meshView.Incidence(), std::move(active), {}, mesh.Publication(), masks->identity, [masks]
                                                                { masks->Validate(); }, std::move(policy));
             std::shared_ptr<const State> result;
             context->LocalStage([&]
@@ -278,6 +367,7 @@ namespace DNDS::Geom::Cartesian
 
         void Validate() const
         {
+            DNDS_check_throw_info(_state, "solid mask was moved");
             _state->masks->Validate();
             _state->faces.Validate();
         }
@@ -293,11 +383,30 @@ namespace DNDS::Geom::Cartesian
         const SolidMaskSummary &Summary() const { return _state->masks->summary; }
         const EntitySpace &Cells() const { return _state->masks->space.Cells(); }
         uint64_t Generation() const { return _state->masks->generation; }
-        auto ReadRecords() const
+        Runtime::Device GetDevice() const { return _state->masks->records.GetDevice(); }
+        CartesianSolidMask Placed(Runtime::Device device, Runtime::ExecutionContext context) const
         {
             Validate();
-            return _state->masks->records.Read();
+            DNDS_check_throw_info(device.IsValid() && context.device == (device == Runtime::Device::Host() ? GetDevice() : device),
+                                  "solid placement requires the transfer device context");
+            if (device == GetDevice())
+                return *this;
+            auto masks = std::make_shared<const Masks>(*_state->masks, device, context);
+            auto faces = _state->faces.Placed(device, context);
+            return CartesianSolidMask(std::make_shared<const State>(std::move(masks), std::move(faces)));
         }
-        std::shared_ptr<const void> Publication() const { return _state->masks; }
+        Read AcquireRead(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const
+        {
+            Validate();
+            DNDS_check_throw_info(context.device == GetDevice(), "solid read requires a matching placement");
+            return Read(_state, context);
+        }
+        auto ReadRecords(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const
+        {
+            Validate();
+            DNDS_check_throw_info(context.device == GetDevice(), "solid records require a matching placement");
+            return _state->masks->records.Read(context);
+        }
+        std::shared_ptr<const void> Publication() const { return _state->masks->identity; }
     };
 }
