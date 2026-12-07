@@ -20,7 +20,7 @@ namespace DNDS::CFV::Detail
         }
         void CheckWorkspace(const std::shared_ptr<const ReconstructionData> &data, const ReconstructionWorkspace &work)
         {
-            DNDS_check_throw_info(work.plan == data && work.components > 0 && work.periodicVectorStarts.empty(),
+            DNDS_check_throw_info(work.plan == data && work.components > 0,
                                   "Cartesian reconstruction workspace belongs to another plan/profile");
             data->metrics.ValidateField(work.temporary, data->n * work.components);
             DNDS_check_throw_info(work.temporary.Owned().GetDevice() == data->metrics.Device(), "Cartesian workspace device mismatch");

@@ -567,7 +567,7 @@ namespace DNDS::CFV
     {
         Require(ReconstructionOperation::WBAP);
         Validate();
-        DNDS_check_throw_info(!_device,
+        DNDS_check_throw_info(Device() == R::Device::Host(),
                               "build mutable characteristic transforms on the host plan, then place them on the selected backend");
         DNDS_check_throw_info(first >= 0 && count >= 0 && count <= 64, "invalid characteristic component range");
         if (count == 0)
@@ -591,7 +591,7 @@ namespace DNDS::CFV
     {
         Require(ReconstructionOperation::WBAP);
         Validate();
-        DNDS_check_throw_info(!_device, "finalize characteristic transforms before backend placement");
+        DNDS_check_throw_info(Device() == R::Device::Host(), "finalize characteristic transforms before backend placement");
         DNDS_check_throw_info(transform.validation == CharacteristicValidation::Frozen, "queued characteristics do not use host version finalization");
         transform.forwardVersion = transform.inverseVersion = 0;
         DNDS_check_throw_info(transform.plan == _identity && transform.first >= 0 && transform.count >= 0 && transform.count <= 64,
@@ -835,6 +835,16 @@ namespace DNDS::CFV
                                                                LimiterIndicatorRef indicator, real threshold) const
     {
         const auto *indicatorArray = indicator ? &indicator->get() : nullptr;
+        if (_data && _data->IsCartesian())
+        {
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            SubmitLimiterWBAP_3OrderTo(engine, stream, coefficients, work, order, transform, region, indicator, threshold);
+            engine.Synchronize();
+            CheckStatus(work);
+            return;
+        }
         if (_device)
         {
             R::EagerEngine engine;
@@ -886,6 +896,12 @@ namespace DNDS::CFV
         LimiterIndicatorRef indicator, real threshold) const
     {
         const auto *indicatorArray = indicator ? &indicator->get() : nullptr;
+        if (_data && _data->IsCartesian())
+        {
+            Require(ReconstructionOperation::WBAP);
+            Detail::CartesianSubmitLimiter(_data, engine, stream, coefficients, work, order, transform, region, indicatorArray, threshold);
+            return;
+        }
         if (_device)
         {
             SubmitDeviceLimiterWBAP_3OrderTo(engine, stream, coefficients, work, order, transform, region, indicatorArray, threshold);

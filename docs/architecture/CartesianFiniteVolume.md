@@ -94,8 +94,8 @@ Cartesian metric publication for degree-one through degree-three, Euclidean
 Jacobi reconstruction.
 The currently admitted functional is `GWNone`, `ManualDirWeight`, `BaryDiff`,
 with no zone-specific boundary override. Set the immutable capabilities to
-sweeps only: `sweeps=true`, with `wbap`, `linearSystem`,
-`localPreconditioner`, and `inverseDiagnostics` all false. Cached basis,
+`sweeps=true`, with optional `wbap`; `linearSystem`, `localPreconditioner`,
+and `inverseDiagnostics` remain false. Cached basis,
 packed storage, SOR and degrees outside one through three fail explicitly. This is
 an initial numerical profile, not full Cartesian CFV/Cauchy coverage.
 
@@ -125,6 +125,39 @@ Both phases write the existing temporary field and publish through the
 ordinary commit method. Nonfinite output marks status and prevents commit;
 a failure in the core phase survives the dependent phase. Immutable reads
 attach the producing launch's completion before retiring.
+
+The existing `DoLimiterWBAP_3OrderTo` and `SubmitLimiterWBAP_3OrderTo` methods
+support order-wise scalar and characteristic modal WBAP on CPU and CUDA.
+With `wbap=true`, preparation adds one optional shared table of oriented
+neighbor polynomial substitutions. Each selected degree uses all donor modes
+before selecting its receiver modes; other orders are copied unchanged.
+Six scratch matrices belong to each CPU worker or CUDA block, with no
+per-cell limiter matrix, basis or template-ID storage. Scalar component count
+is unrestricted by the arithmetic kernel; a characteristic block retains the
+existing limit of 64 components. Uniform AoS and SoA field layouts use their
+actual row/component strides.
+
+`FiniteVolumeMetricOptions::wbapMirrorZones` selects reflected donors at root
+boundaries; other root boundaries are skipped by WBAP, matching the
+unstructured policy. The sorted zone list is collectively agreed, and the
+tree's agreed `BoundaryZones()` supplies the same fixed root-side mask on
+every rank, including ranks without owned boundary faces. Varying labels on
+a root side are rejected. The shared polynomial substitution reflects geometry;
+vector triples declared in `BuildWorkspace` additionally apply physical
+reflection before characteristic limiting. No boundary normals or masks are
+expanded into per-cell numerical arrays. Periodic donors and interior solid
+boundary conditions are outside this admitted all-active profile.
+
+Indicators activate limiting at or above the supplied threshold. Core work
+does not acquire coefficient ghost leases; dependent work uses the ordinary
+halo contract. Characteristic transforms use the existing frozen/queued
+publication APIs, including optional stream-ordered inverse diagnostics.
+Nonfinite indicators or computed coefficients set sticky workspace status,
+and the ordinary commit refuses to publish failed output. Status is preserved
+across limiter calls and core/dependent phases; recovery requires the caller's
+explicit workspace-status reset. All submissions pin compact geometry,
+shared secondary maps and declared field operands through their exact launch
+completion.
 
 `Evaluate` and `EvaluateDerivative` use shared Taylor arithmetic directly for
 owned and ready ghost cells. Coefficients are in the root frame with `h/2`
@@ -166,5 +199,5 @@ implicit work inside numerical kernels. The shared-table `FromSharedBasis`
 constructor remains unstructured-only.
 
 Periodic stencils, solid-face numerical
-conditions, modal WBAP, the full operator family and Cauchy orchestration
+conditions, the full operator family and Cauchy orchestration
 acceptance remain subsequent integration work.

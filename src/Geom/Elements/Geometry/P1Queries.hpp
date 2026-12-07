@@ -47,6 +47,8 @@ namespace DNDS::Geom::ElementsGeometry
         friend class PreparedSimplex;
         friend class MappedP1Geometry;
         friend class PreparedP1Volume;
+        friend class PreparedBoundarySimplex;
+        friend class BoundaryClosestWitness;
 
     public:
         static GeometryPoint FromCoordinates(const tPoint &point);

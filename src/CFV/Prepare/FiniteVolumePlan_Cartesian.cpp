@@ -61,10 +61,10 @@ namespace DNDS::CFV
                                           options.geometryOrder <= INT_ORDER_MAX,
                                       "invalid Cartesian FV quadrature order");
                 DNDS_check_throw_info(!options.axisymmetric && options.nIterCellSmoothScale == 0 &&
-                                          options.wbapMirrorZones.empty() && !options.wallDistance &&
+                                          !options.wallDistance &&
                                           !options.facePenaltyDistances && options.cellQuadratures.empty(),
                                       "Cartesian FV foundation supports Cartesian measures and shared integration rules; "
-                                      "axisymmetry, scale smoothing, WBAP mirrors, wall/penalty samples and optional volume-rule publications are not implemented");
+                                      "axisymmetry, scale smoothing, wall/penalty samples and optional volume-rule publications are not implemented");
                 DNDS_check_throw_info(space.Mesh().GetDevice() == R::Device::Host(), "construct Cartesian FV metrics on the host, then place the plan");
                 space.ValidateFor(space.Mesh());
                 const auto read = space.Mesh().AcquireRead();
@@ -89,11 +89,13 @@ namespace DNDS::CFV
                                               std::isfinite(mesh.CellSide(cell)) && mesh.CellSide(cell) > 0 &&
                                               RepresentableWeights(mesh.CellJacobian(cell), cellWeights),
                                           "Cartesian FV cell has nonpositive or unrepresentable measure/quadrature weights");
-                data = std::make_shared<Detail::FiniteVolumeData>(space, options, std::move(faceRule), std::move(cellRule), mesh.localFaces, communication); });
+                data = std::make_shared<Detail::FiniteVolumeData>(space, options, std::move(faceRule), std::move(cellRule), mesh.localFaces, communication);
+                DNDS::SortUnique(data->options.wbapMirrorZones); });
             // Neighbor ranks must integrate a shared face using the same rule.
             // This is a numerical protocol requirement, not optional preflight.
             // geometryOrder does not affect arithmetic affine Cartesian metrics.
             Geom::Setup::AgreeControl(communication, std::array<uint64_t, 3>{uint64_t(dim), uint64_t(data->intOrder), uint64_t(data->faceIntOrder)});
+            Geom::Setup::AgreeControl(communication, nlohmann::ordered_json(data->options.wbapMirrorZones).dump());
             data->halo.emplace(data->cells.BuildRowTransferPlan(communication));
             return data;
         }

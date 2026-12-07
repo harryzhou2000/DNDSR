@@ -608,6 +608,8 @@ namespace DNDS::CFV
     }
     bool FiniteVolumePlan::SameBoundaryFlags(const FiniteVolumePlan &other) const
     {
+        if (IsCartesian() || other.IsCartesian())
+            return IsCartesian() && other.IsCartesian() && _data->options.wbapMirrorZones == other._data->options.wbapMirrorZones;
         const auto &a = _data->Unstructured().boundaryFlags;
         const auto &b = other._data->Unstructured().boundaryFlags;
         return a == b || (a && b && a->zones == b->zones);

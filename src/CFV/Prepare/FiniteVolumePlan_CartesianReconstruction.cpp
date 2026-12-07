@@ -16,9 +16,9 @@ namespace DNDS::CFV
             metrics.Validate();
             settings.Validate();
             DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
-            DNDS_check_throw_info(capabilities.sweeps && !capabilities.wbap && !capabilities.linearSystem &&
+            DNDS_check_throw_info(capabilities.sweeps && !capabilities.linearSystem &&
                                       !capabilities.localPreconditioner && !capabilities.inverseDiagnostics,
-                                  "Cartesian reconstruction currently supports the sweep-only capability profile");
+                                  "Cartesian reconstruction supports sweeps with optional modal WBAP");
             DNDS_check_throw_info(!packRaw && !settings.SORInstead && !settings.cacheDiffBase &&
                                       !settings.storage.Raw() && !settings.storage.PackedRawB() && !settings.storage.PackedInverse() &&
                                       settings.storage.aosRowPadding == 1 && settings.storage.allocationAlignmentBytes == 0,
@@ -41,7 +41,18 @@ namespace DNDS::CFV
                     const auto read = geometry.space.Mesh().AcquireRead();
                     const auto mesh = read.View();
                     auto payload = std::make_shared<Detail::CartesianReconstructionData>(
-                        Detail::CartesianReconstructionBank<dim>::Build(mesh, settings, geometry.faceRule));
+                        Detail::CartesianReconstructionBank<dim>::Build(mesh, settings, geometry.faceRule, capabilities.wbap));
+                    const auto &zones = geometry.space.Mesh().BoundaryZones();
+                    for (int side = 0; side < 2 * dim; ++side)
+                        payload->mirrorSides[side] = std::binary_search(metrics._data->options.wbapMirrorZones.begin(),
+                            metrics._data->options.wbapMirrorZones.end(), zones[side]);
+                    for (index face = 0; face < mesh.localFaces; ++face)
+                        if (mesh.FaceCells(face)[1] == UnInitIndex)
+                        {
+                            const auto side = mesh.parentMaps(face, 0);
+                            DNDS_check_throw_info(side < 2 * dim && mesh.Incidence().GetFaceZone(face) == zones[side],
+                                "Cartesian WBAP requires uniform root-side boundary labels");
+                        }
                     std::vector<LocalIndex> boundaries;
                     for (index face = 0; face < mesh.localFaces; ++face)
                         if (mesh.FaceCells(face)[1] == UnInitIndex && mesh.FaceCells(face)[0] < mesh.ownedCells)
@@ -110,12 +121,23 @@ namespace DNDS::CFV::Detail
     ReconstructionWorkspace CartesianWorkspace(const std::shared_ptr<const ReconstructionData> &data, index components,
                                                R::RowLayout prototype, std::vector<index> vectorStarts)
     {
-        DNDS_check_throw_info(vectorStarts.empty(), "Cartesian reconstruction has no periodic vector transform in this profile");
+        ValidateVectorBlocks(components, vectorStarts);
+        const index workers = data->metrics.Device() == R::Device::Host() ? data->hostThreads : std::min<index>(1024, std::max<index>(1, data->metrics.NumCell()));
         ReconstructionWorkspace result{data->metrics.BuildField(std::move(prototype), data->metrics.Device()),
-                                       R::Array<real>(R::RowLayout::Dense(0, data->n * components), data->metrics.Device()),
+                                       R::Array<real>(R::RowLayout::Dense(data->capabilities.wbap ? 6 * workers : 0, data->n * components), data->metrics.Device()),
                                        components,
                                        data,
-                                       {}};
+                                       std::move(vectorStarts)};
+        result.deviceBlocks = workers;
+        R::Array<index> blocks(R::RowLayout::Dense(result.periodicVectorStarts.size(), 1));
+        {
+            auto write = blocks.Write();
+            for (index i = 0; i < blocks.RowCount(); ++i)
+                write.View()(i, 0) = result.periodicVectorStarts[size_t(i)];
+        }
+        result.devicePeriodicVectorStarts = data->metrics.Device() == R::Device::Host() ? blocks : blocks.To(data->metrics.Device());
+        result.devicePeriodicIdentity = result.devicePeriodicVectorStarts.Identity();
+        result.devicePeriodicVersion = result.devicePeriodicVectorStarts.Version();
         R::Array<int> status(R::RowLayout::Dense(1, 1));
         {
             auto write = status.Write();
@@ -164,7 +186,7 @@ namespace DNDS::CFV::Detail
         DNDS_check_throw_info(metrics.IsCartesian() && metrics.Device() == device && metrics.Space().Same(data->metrics.Space()),
                               "shared Cartesian metrics have a different placement or field identity");
         DNDS_check_throw_info(metrics.IntegrationOrder() == data->metrics.IntegrationOrder() &&
-                                  metrics.FaceIntegrationOrder() == data->metrics.FaceIntegrationOrder(),
+                                  metrics.FaceIntegrationOrder() == data->metrics.FaceIntegrationOrder() && metrics.SameBoundaryFlags(data->metrics),
                               "shared Cartesian metrics use a different effective integration rule");
         const auto &source = *data->Cartesian();
         {
@@ -212,6 +234,7 @@ namespace DNDS::CFV::Detail
             placed->basis = source.basis.To(device, context);
             placed->nq = source.nq;
             placed->identityAxes = source.identityAxes;
+            placed->mirrorSides = source.mirrorSides;
             if (options.retainHostPayloads)
                 placed->hostSource = data;
             payload = std::move(placed);

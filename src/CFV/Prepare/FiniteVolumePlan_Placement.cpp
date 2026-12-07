@@ -729,7 +729,7 @@ namespace DNDS::CFV
     FaceCharacteristicTransform VariationalReconstructionPlan::PlaceFaceTransform(const FaceCharacteristicTransform &source) const
     {
         Validate();
-        DNDS_check_throw_info(_device && source.plan == _identity && source.first >= 0 && source.count >= 0 && source.count <= 64,
+        DNDS_check_throw_info(Device().space == R::MemorySpace::CUDA && (_device || (_data && _data->IsCartesian())) && source.plan == _identity && source.first >= 0 && source.count >= 0 && source.count <= 64,
                               "device characteristic source belongs to another plan or has an invalid range");
         if (source.count == 0)
         {
@@ -742,6 +742,9 @@ namespace DNDS::CFV
             source.validation == CharacteristicValidation::Frozen && source.forwardVersion == source.forward.Version() && source.inverseVersion == source.inverse.Version() && source.forwardVersion &&
                 source.forwardIdentity == source.forward.Identity() && source.inverseIdentity == source.inverse.Identity(),
             "unfinalized device characteristic source");
+        const index faces = _data && _data->IsCartesian() ? _data->metrics.NumFaceProc() : _device->faces;
+        ValidateArray(source.forward, R::Device::Host(), faces, source.count * source.count);
+        ValidateArray(source.inverse, R::Device::Host(), faces, source.count * source.count);
         FaceCharacteristicTransform result{source.first, source.count, source.forward.To(Device()), source.inverse.To(Device()), _identity};
         result.forwardVersion = result.forward.Version();
         result.inverseVersion = result.inverse.Version();
@@ -756,7 +759,7 @@ namespace DNDS::CFV
         Validate();
         DNDS_check_throw_info(first >= 0 && count >= 0 && count <= 64,
                               "queued characteristic buffers require a valid component range");
-        if (!_device)
+        if (Device() == R::Device::Host())
         {
             auto result = BuildFaceTransform(first, count);
             result.validation = CharacteristicValidation::Queued;
@@ -766,8 +769,8 @@ namespace DNDS::CFV
         result.validation = CharacteristicValidation::Queued;
         if (!count)
             return result;
-        result.forward = R::Array<real>(R::RowLayout::Dense(_device->faces, count * count), Device());
-        result.inverse = R::Array<real>(R::RowLayout::Dense(_device->faces, count * count), Device());
+        result.forward = R::Array<real>(R::RowLayout::Dense(_data && _data->IsCartesian() ? _data->metrics.NumFaceProc() : _device->faces, count * count), Device());
+        result.inverse = R::Array<real>(R::RowLayout::Dense(_data && _data->IsCartesian() ? _data->metrics.NumFaceProc() : _device->faces, count * count), Device());
         result.forward.SetName("CFV/reconstruction/characteristics/forward", DNDS_ALLOCATION_SITE());
         result.inverse.SetName("CFV/reconstruction/characteristics/inverse", DNDS_ALLOCATION_SITE());
         result.forwardIdentity = result.forward.Identity();
@@ -777,6 +780,12 @@ namespace DNDS::CFV
     void VariationalReconstructionPlan::SubmitValidateFaceTransform(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                                     const FaceCharacteristicTransform &transform, ReconstructionWorkspace &work) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            Require(ReconstructionOperation::WBAP);
+            Detail::CartesianValidateCharacteristics(_data, engine, stream, transform, work);
+            return;
+        }
         ValidateDeviceStream(*this, stream);
         ValidateDeviceWorkspace(_device, work);
         DNDS_check_throw_info(transform.plan == _identity && transform.validation == CharacteristicValidation::Queued &&

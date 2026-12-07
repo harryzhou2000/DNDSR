@@ -24,12 +24,13 @@ namespace DNDS::CFV::Detail
         static constexpr int ModeColumn = CanonicalColumn + 1;
         static constexpr int MaxModes = dim == 2 ? 9 : 19;
         Runtime::ArrayView<const uint32_t> lookup;
-        Runtime::ArrayView<const real> matrix, inverse, coupling, rule;
+        Runtime::ArrayView<const real> matrix, inverse, coupling, rule, secondary;
         /// Shared canonical total-degree order and exact cube means. These
         /// bounded values are plan metadata, never stored for each cell.
         Math::TaylorBasisParameters basis;
         std::array<real, 20> moments{};
         int modes = 0, degree = 0; // Nonconstant modes; derivative ordinals are 0..modes.
+        bool hasSecondary = false;
         unsigned height = 0;
         real rootSide = 0;
         const void *publicationIdentity = nullptr;
@@ -42,13 +43,15 @@ namespace DNDS::CFV::Detail
 
         void ValidateDevice(Runtime::Device expected) const
         {
-            Runtime::ValidateViewDevices(expected, lookup, matrix, inverse, coupling, rule);
+            Runtime::ValidateViewDevices(expected, lookup, matrix, inverse, coupling, rule, secondary);
             DNDS_check_throw_info(publicationIdentity && degree >= 1 && degree <= 3 &&
                                       modes > 0 && modes <= MaxModes && basis.dimension == dim &&
                                       basis.degree == degree && basis.size == modes + 1 &&
                                       lookup.Width() == InverseColumn() + height + 1 &&
                                       matrix.Width() == modes * modes && inverse.Width() == InverseWidth() &&
-                                      coupling.Width() == CouplingWidth() && rule.Width() == 4,
+                                      coupling.Width() == CouplingWidth() && rule.Width() == 4 &&
+                                      secondary.Width() == modes * modes &&
+                                      secondary.RowCount() == (hasSecondary ? coupling.RowCount() : 0),
                                   "invalid Cartesian reconstruction bank views");
         }
 
@@ -157,7 +160,8 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE index CanonicalFace(const CartesianReconstructionCellTemplate &selected, index ordinal) const
         {
-            return selected.canonical * Capacity + lookup(selected.raw, FaceColumn() + ordinal);
+            // Oriented interaction rows are interned across entire stencils.
+            return lookup(selected.raw, FaceColumn() + ordinal);
         }
         DNDS_DEVICE_CALLABLE real Matrix(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
@@ -177,6 +181,17 @@ namespace DNDS::CFV::Detail
         DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row) const
         {
             return selected.measure * ModeSign(selected, row) * coupling(CanonicalFace(selected, ordinal), modes * modes + CanonicalMode(selected, row));
+        }
+        /// Nonconstant Taylor coefficients of the donor polynomial in the
+        /// receiver's root frame. All donor modes participate before selecting
+        /// the receiver order. No physical solution-vector reflection is done.
+        /// A root boundary uses xi'_normal=2*side-xi_normal, i.e. the reflected
+        /// self polynomial; the limiter independently chooses mirrored zones.
+        DNDS_DEVICE_CALLABLE real Secondary(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
+        {
+            DNDS_HD_assert(hasSecondary && row >= 0 && row < modes && column >= 0 && column < modes);
+            return ModeSign(selected, row) * ModeSign(selected, column) *
+                   secondary(CanonicalFace(selected, ordinal), CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row) const
         {
@@ -204,7 +219,8 @@ namespace DNDS::CFV::Detail
     /// enclosing reconstruction owner retains the source mesh publication.
     /// Degrees 1..3 use analytic Euclidean cube means and Frobenius derivative
     /// contractions. GWNone/manual/BaryDiff and one root BC class are admitted;
-    /// secondary reconstruction and other functional/BC profiles are separate.
+    /// Optional secondary tables share oriented interactions across signatures;
+    /// they contain no boundary value/vector policy. Other profiles are separate.
     template <int dim>
     class CartesianReconstructionBank
     {
@@ -218,7 +234,7 @@ namespace DNDS::CFV::Detail
             friend class CartesianReconstructionBank;
             std::shared_ptr<const State> _state;
             Runtime::Array<uint32_t>::ReadLease _lookup;
-            Runtime::Array<real>::ReadLease _matrix, _inverse, _coupling, _rule;
+            Runtime::Array<real>::ReadLease _matrix, _inverse, _coupling, _rule, _secondary;
             CartesianReconstructionBankView<dim> _view;
             Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context);
 
@@ -233,10 +249,12 @@ namespace DNDS::CFV::Detail
                 _inverse.Complete(completion);
                 _coupling.Complete(completion);
                 _rule.Complete(completion);
+                _secondary.Complete(completion);
             }
         };
         static CartesianReconstructionBank Build(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
-                                                 const ReconstructionSettings &settings, const Runtime::Array<real> &faceRule);
+                                                 const ReconstructionSettings &settings, const Runtime::Array<real> &faceRule,
+                                                 bool secondary = false);
         CartesianReconstructionBank Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
         Read AcquireRead(Runtime::ExecutionContext context = {}) const;
         void ValidateFor(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh) const;
@@ -244,6 +262,7 @@ namespace DNDS::CFV::Detail
         index RawCount() const;
         index CanonicalCount() const;
         index InverseCount() const;
+        index InteractionCount() const;
         ReconstructionStorageReport StorageReport() const;
     };
 

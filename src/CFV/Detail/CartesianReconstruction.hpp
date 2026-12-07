@@ -16,6 +16,7 @@ namespace DNDS::CFV::Detail
         Runtime::Array<Math::CartesianTaylorBasisParameters> basis;
         index nq = 0;
         bool identityAxes = true;
+        std::array<uint8_t, 6> mirrorSides{};
         std::shared_ptr<const ReconstructionData> hostSource;
 
         template <int dim>
@@ -38,5 +39,10 @@ namespace DNDS::CFV::Detail
                                const Runtime::ExecutionStream &, FVField &, ReconstructionWorkspace &);
     void CartesianEvaluate(const std::shared_ptr<const ReconstructionData> &, const FVField &, const FVField &,
                            const Runtime::Array<index> &, const Runtime::Array<real> &, Runtime::Array<real> &, int);
+    void CartesianSubmitLimiter(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
+                                const Runtime::ExecutionStream &, const FVField &, ReconstructionWorkspace &, int,
+                                FaceCharacteristicTransformRef, ReconstructionRegion, const Runtime::Array<real> *, real);
+    void CartesianValidateCharacteristics(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
+                                          const Runtime::ExecutionStream &, const FaceCharacteristicTransform &, ReconstructionWorkspace &);
     void CartesianCheckStatus(const std::shared_ptr<const ReconstructionData> &, const ReconstructionWorkspace &);
 }

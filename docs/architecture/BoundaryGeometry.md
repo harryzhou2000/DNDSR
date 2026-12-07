@@ -43,6 +43,11 @@ a borrowed `ElementGeometryView`; it does not imply closest-point or signed
 distance semantics. In particular, `SurfacePointMap` normal projection must
 not be substituted for a nearest-point or inside/outside query.
 
+The separate [P1 boundary query primitives](P1BoundaryQueries.md) prepare
+exact Line2/Tri3 parity-ray contributions and clamped nearest witnesses from
+these represented rows. They do not establish complete distributed support
+or classify a closed body by themselves.
+
 ## Represented Quad4 geometry
 
 Each Quad4 produces four consistently oriented triangles

@@ -1,6 +1,7 @@
 #include "P1Queries.hpp"
 #include "MappedP1Geometry.hpp"
 #include "P1VolumeCoverage.hpp"
+#include "P1BoundaryQueries.hpp"
 #ifdef DNDS_GEOM_EXACT_GMP
 #    include <boost/multiprecision/gmp.hpp>
 #else
@@ -975,6 +976,223 @@ namespace DNDS::Geom::ElementsGeometry
         ExactPoint coordinates;
         explicit Data(ExactPoint point) : coordinates(std::move(point)) {}
     };
+
+    BoundaryQueryCapabilities BoundaryCapabilities(Elem::ElemType type)
+    {
+        DNDS_check_throw_info(type > Elem::UnknownElem && type < Elem::ElemType_NUM, "unknown Elements type in boundary query");
+        return Elem::DispatchElementType(type, [](auto traits)
+                                         { return BoundaryGeometryQueryTraits<decltype(traits)::elemType>::Capabilities(); });
+    }
+
+    struct PreparedBoundarySimplex::Data
+    {
+        Elem::ElemType type;
+        int count;
+        std::array<ExactPoint, 3> nodes;
+        ExactPoint edge0, edge1, normal;
+        Rational squared0, squared1, product, determinant;
+        QueryBox bounds;
+        explicit Data(const P1GeometryView &face)
+            : type(face.Type()), count(int(face.Coordinates().cols())), bounds(face.Bounds())
+        {
+            // The borrowed source may have changed since its view construction.
+            DNDS_check_throw_info(face.Coordinates().allFinite(), "nonfinite boundary simplex coordinates");
+            for (int node = 0; node < count; ++node)
+                nodes[size_t(node)] = Exact(face.Coordinates().col(node));
+            edge0 = Subtract(nodes[1], nodes[0]);
+            squared0 = Dot(edge0, edge0);
+            DNDS_check_throw_info(squared0 > 0, "degenerate boundary simplex edge");
+            if (count == 3)
+            {
+                edge1 = Subtract(nodes[2], nodes[0]);
+                squared1 = Dot(edge1, edge1);
+                product = Dot(edge0, edge1);
+                normal = Cross(edge0, edge1);
+                determinant = Dot(normal, normal);
+                DNDS_check_throw_info(determinant > 0, "degenerate boundary triangle");
+            }
+        }
+        bool Contains(const ExactPoint &point) const
+        {
+            const auto delta = Subtract(point, nodes[0]);
+            if (count == 2)
+            {
+                const auto perpendicular = Cross(edge0, delta);
+                const auto projection = Dot(delta, edge0);
+                return Dot(perpendicular, perpendicular) == 0 && projection >= 0 && projection <= squared0;
+            }
+            if (Dot(normal, delta) != 0)
+                return false;
+            const auto first = Dot(Cross(delta, edge1), normal);
+            const auto second = Dot(Cross(edge0, delta), normal);
+            return first >= 0 && second >= 0 && first + second <= determinant;
+        }
+    };
+    struct BoundaryClosestWitness::Data
+    {
+        ExactPoint point;
+        Rational squared;
+        std::array<Rational, 3> weights;
+        int nodes;
+        Data(ExactPoint position, Rational distanceSquared, std::array<Rational, 3> barycentric, int count)
+            : point(std::move(position)), squared(std::move(distanceSquared)), weights(std::move(barycentric)), nodes(count) {}
+    };
+    PreparedBoundarySimplex PreparedBoundarySimplex::Prepare(const P1GeometryView &face)
+    {
+        return Elem::DispatchElementType(face.Type(), [&](auto traits)
+                                         {
+            constexpr auto capabilities = BoundaryGeometryQueryTraits<decltype(traits)::elemType>::Capabilities();
+            DNDS_check_throw_info(capabilities.closestPoint, "boundary queries require represented P1 Line2 or Tri3; no implicit triangulation or P2 demotion");
+            return PreparedBoundarySimplex(std::make_shared<const Data>(face)); });
+    }
+    Elem::ElemType PreparedBoundarySimplex::Type() const
+    {
+        DNDS_check_throw_info(_data, "boundary simplex was moved");
+        return _data->type;
+    }
+    QueryBox PreparedBoundarySimplex::Bounds() const
+    {
+        DNDS_check_throw_info(_data, "boundary simplex was moved");
+        return _data->bounds;
+    }
+    BoundaryClosestWitness PreparedBoundarySimplex::ClosestPoint(const GeometryPoint &point) const
+    {
+        DNDS_check_throw_info(_data && point._data, "boundary simplex or query point was moved");
+        const auto &query = point._data->coordinates;
+        std::array<Rational, 3> weights{};
+        auto witness = [&](std::array<Rational, 3> barycentric)
+        {
+            ExactPoint nearest{};
+            for (int node = 0; node < _data->count; ++node)
+                for (int axis = 0; axis < 3; ++axis)
+                    nearest[axis] += barycentric[size_t(node)] * _data->nodes[size_t(node)][axis];
+            const auto delta = Subtract(query, nearest);
+            return BoundaryClosestWitness::Data(std::move(nearest), Dot(delta, delta), std::move(barycentric), _data->count);
+        };
+        if (_data->count == 3)
+        {
+            const auto delta = Subtract(query, _data->nodes[0]);
+            const auto first = Dot(delta, _data->edge0), second = Dot(delta, _data->edge1);
+            weights[1] = (_data->squared1 * first - _data->product * second) / _data->determinant;
+            weights[2] = (_data->squared0 * second - _data->product * first) / _data->determinant;
+            weights[0] = 1 - weights[1] - weights[2];
+            if (weights[0] >= 0 && weights[1] >= 0 && weights[2] >= 0)
+                return BoundaryClosestWitness(std::make_shared<const BoundaryClosestWitness::Data>(witness(std::move(weights))));
+        }
+        std::optional<BoundaryClosestWitness::Data> best;
+        const int edges = _data->count == 2 ? 1 : 3;
+        for (int edge = 0; edge < edges; ++edge)
+        {
+            const int next = (edge + 1) % _data->count;
+            const auto direction = Subtract(_data->nodes[size_t(next)], _data->nodes[size_t(edge)]);
+            const Rational fraction = std::clamp(Dot(Subtract(query, _data->nodes[size_t(edge)]), direction) / Dot(direction, direction), Rational(0), Rational(1));
+            weights = {};
+            weights[size_t(edge)] = 1 - fraction;
+            weights[size_t(next)] = fraction;
+            auto candidate = witness(weights);
+            if (!best || candidate.squared < best->squared)
+                best = std::move(candidate);
+        }
+        return BoundaryClosestWitness(std::make_shared<const BoundaryClosestWitness::Data>(std::move(*best)));
+    }
+    GeometryPoint BoundaryClosestWitness::Point() const
+    {
+        DNDS_check_throw_info(_data, "closest witness was moved");
+        return GeometryPoint(std::make_shared<const GeometryPoint::Data>(_data->point));
+    }
+    ScalarInterval BoundaryClosestWitness::SquaredDistance() const
+    {
+        DNDS_check_throw_info(_data, "closest witness was moved");
+        return Enclose(_data->squared);
+    }
+    ScalarInterval BoundaryClosestWitness::Distance() const
+    {
+        DNDS_check_throw_info(_data, "closest witness was moved");
+        return SquareRoot(_data->squared);
+    }
+    int BoundaryClosestWitness::CompareDistance(const BoundaryClosestWitness &other) const
+    {
+        DNDS_check_throw_info(_data && other._data, "closest witness was moved");
+        return _data->squared < other._data->squared ? -1 : _data->squared > other._data->squared ? 1
+                                                                                                  : 0;
+    }
+    int BoundaryClosestWitness::FeatureDimension() const
+    {
+        DNDS_check_throw_info(_data, "closest witness was moved");
+        return int(std::count_if(_data->weights.begin(), _data->weights.end(), [](const Rational &weight)
+                                 { return weight > 0; })) -
+               1;
+    }
+    int BoundaryClosestWitness::Nodes() const
+    {
+        DNDS_check_throw_info(_data, "closest witness was moved");
+        return _data->nodes;
+    }
+    std::array<ScalarInterval, 3> BoundaryClosestWitness::BarycentricWeights() const
+    {
+        DNDS_check_throw_info(_data, "closest witness was moved");
+        return {Enclose(_data->weights[0]), Enclose(_data->weights[1]), Enclose(_data->weights[2])};
+    }
+    namespace
+    {
+        // Sign of a degree-two formal polynomial for positive infinitesimal
+        // epsilon. No numerical epsilon, geometry tolerance or retry exists.
+        int InfinitesimalSign(const std::array<Rational, 3> &polynomial)
+        {
+            for (const auto &coefficient : polynomial)
+                if (coefficient != 0)
+                    return coefficient > 0 ? 1 : -1;
+            return 0;
+        }
+    }
+    BoundaryRayContribution PreparedBoundarySimplex::RayParity(const GeometryPoint &point, int dimension, unsigned axis) const
+    {
+        DNDS_check_throw_info(_data && point._data, "boundary simplex or query point was moved");
+        DNDS_check_throw_info(dimension == _data->count && axis < unsigned(dimension), "parity ray dimension or axis differs from boundary simplex");
+        const auto &query = point._data->coordinates;
+        if (dimension == 2)
+        {
+            DNDS_check_throw_info(query[2] == 0 && _data->nodes[0][2] == 0 && _data->nodes[1][2] == 0,
+                                  "Line2 parity requires geometry and query in the XY plane");
+        }
+        if (_data->Contains(query))
+            return {true, false};
+        if (dimension == 2)
+        {
+            const unsigned transverse = 1 - axis;
+            const auto &a = _data->nodes[0], &b = _data->nodes[1];
+            const int aSide = InfinitesimalSign({a[transverse] - query[transverse], Rational(-1), Rational(0)});
+            const int bSide = InfinitesimalSign({b[transverse] - query[transverse], Rational(-1), Rational(0)});
+            if (aSide == bSide)
+                return {};
+            const Rational denominator = b[transverse] - a[transverse];
+            const auto delta = Subtract(b, a);
+            const std::array<Rational, 3> distanceNumerator{
+                denominator * (a[axis] - query[axis]) + delta[axis] * (query[transverse] - a[transverse]),
+                delta[axis], Rational(0)};
+            return {false, InfinitesimalSign(distanceNumerator) == (denominator > 0 ? 1 : -1)};
+        }
+        const Rational denominator = _data->normal[axis];
+        if (denominator == 0)
+            return {}; // Formal transverse displacement misses a parallel plane.
+        const int orientation = denominator > 0 ? 1 : -1;
+        const unsigned first = (axis + 1) % 3, second = (axis + 2) % 3;
+        std::array<Rational, 3> distanceNumerator{};
+        for (int vertex = 0; vertex < 3; ++vertex)
+        {
+            const auto &a = _data->nodes[size_t((vertex + 1) % 3)];
+            const auto &b = _data->nodes[size_t((vertex + 2) % 3)];
+            const Rational u = b[first] - a[first], v = b[second] - a[second];
+            const std::array<Rational, 3> numerator{
+                u * (query[second] - a[second]) - v * (query[first] - a[first]), -v, u};
+            if (InfinitesimalSign(numerator) != orientation)
+                return {};
+            for (unsigned degree = 0; degree < 3; ++degree)
+                distanceNumerator[degree] += numerator[degree] * (_data->nodes[size_t(vertex)][axis] - query[axis]);
+        }
+        return {false, InfinitesimalSign(distanceNumerator) == orientation};
+    }
+
     GeometryPoint GeometryPoint::FromCoordinates(const tPoint &point)
     {
         DNDS_check_throw_info(point.allFinite(), "nonfinite exact geometry point");

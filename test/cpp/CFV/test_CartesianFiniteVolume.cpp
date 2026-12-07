@@ -148,7 +148,7 @@ TEST_CASE("FV facade preserves unstructured typed reads and stored metric getter
     }
 }
 
-TEST_CASE("Cartesian FV rejects unsupported profile requests collectively")
+TEST_CASE("Cartesian FV admits mirror policies and rejects unsupported profiles collectively")
 {
     const auto space = T::Space<2>(T::D::SfcOrdering::Morton, false);
     for (int request = 0; request < 7; ++request)
@@ -168,32 +168,48 @@ TEST_CASE("Cartesian FV rejects unsupported profile requests collectively")
             options.integrationOrder = 0;
         if (request == 6)
             options.wallDistance.emplace();
-        CHECK_THROWS(F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options));
+        if (request == 2)
+        {
+            const auto plan = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
+            options.wbapMirrorZones = {7, 7};
+            const auto same = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
+            CHECK(plan.SameBoundaryFlags(same));
+            options.wbapMirrorZones = {10};
+            const auto other = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
+            CHECK_FALSE(plan.SameBoundaryFlags(other));
+        }
+        else
+            CHECK_THROWS(F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options));
     }
 }
 
-TEST_CASE("Cartesian FV rejects rank-disagreeing quadrature and permits a consistent retry")
+TEST_CASE("Cartesian FV rejects rank-disagreeing quadrature or mirror policy and permits a consistent retry")
 {
     const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
     if (mpi.size < 2)
     {
-        MESSAGE("Cross-rank quadrature disagreement is exercised by the np2/np4/np8 registrations");
+        MESSAGE("Cross-rank quadrature and mirror-policy disagreement is exercised by the np2/np4/np8 registrations");
         return;
     }
     const auto space = T::Space<2>(T::D::SfcOrdering::Morton, true);
-    for (int mismatch = 0; mismatch < 2; ++mismatch)
+    for (int mismatch = 0; mismatch < 3; ++mismatch)
     {
         F::FiniteVolumeMetricOptions options;
         if (mismatch == 0)
             options.integrationOrder = mpi.rank == 0 ? 3 : 5;
-        else
+        else if (mismatch == 1)
             options.faceIntegrationOrder = mpi.rank == 0 ? 1 : 5;
+        else
+            options.wbapMirrorZones = mpi.rank == 0 ? std::vector<int>{7} : std::vector<int>{10};
         CHECK_THROWS(F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options));
         options.integrationOrder = 5;
         // Implicit and explicit forms of the same effective rule agree.
         options.faceIntegrationOrder = mpi.rank == 0 ? 0 : 5;
         // geometryOrder has no role in exact affine Cartesian metrics.
         options.geometryOrder = mpi.rank == 0 ? 0 : 3;
+        // A retry must replace the disagreeing mirror policy too. Equivalent
+        // sets agree despite ordering and duplicate zone entries.
+        options.wbapMirrorZones = mpi.rank == 0 ? std::vector<int>{10, 7, 7} : std::vector<int>{7, 10};
         const auto retry = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
         CHECK(retry.NumCellProc() == space.Cells().NumLocal());
         const auto read = retry.AcquireRead();
