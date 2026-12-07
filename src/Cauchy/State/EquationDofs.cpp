@@ -247,6 +247,13 @@ namespace DNDS::Cauchy
         Validate();
         return {_definition, std::move(fields)};
     }
+    EquationDofs EquationDofs::RebindPartition(Algebra::DofBundle fields) const
+    {
+        Validate();
+        auto definition = std::make_shared<Definition>(*_definition);
+        definition->partition = fields.Space().Pin();
+        return {std::move(definition), std::move(fields)};
+    }
     EquationDofs EquationDofs::NumericAlias() const
     {
         Validate();

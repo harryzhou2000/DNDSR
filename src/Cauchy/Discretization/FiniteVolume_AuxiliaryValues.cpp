@@ -57,10 +57,10 @@ namespace DNDS::Cauchy
                     work.execution.push_back(_data->gradient.BuildWorkspace(field.Width(), work.vectors.back()));
             }
             work.fields = result.fields;
-            if (Device().space == R::MemorySpace::CUDA && _data->boundaryFaces.RowCount())
+            if (Device().space == R::MemorySpace::CUDA && _data->BoundaryFaces().RowCount())
             {
 #ifdef DNDS_USE_CUDA
-                const index rows = _data->boundaryFaces.RowCount();
+                const index rows = _data->BoundaryFaces().RowCount();
                 work.deviceBoundaryStatus.emplace(MeanGradients::Data::DeviceBoundaryStatus{
                     R::Array<NumericalStatus>(R::RowLayout::Dense(rows, 1), Device()),
                     R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(rows), 1), Device()),

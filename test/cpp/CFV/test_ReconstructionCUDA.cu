@@ -3,6 +3,7 @@
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "CFV/Plans/PolynomialSamplingPlan.hpp"
 #include "CFV/Plans/GradientPlan.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "CFV/Detail/ReconstructionDeviceKernels.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -61,6 +62,64 @@ static void Equal(const C::FVField &a, const C::FVField &b, double tolerance = 5
     for (I iRow = 0; iRow < host.RowCount(); ++iRow)
         for (I iComp = 0; iComp < I(a.Width()); ++iComp)
             CHECK(right.View()(iRow, iComp) == doctest::Approx(left.View()(iRow, iComp)).epsilon(tolerance).scale(1));
+}
+
+TEST_CASE("Resident VR migration exports numerical blocks without full FV residency")
+{
+    const auto mesh = CFVTest::CartesianHexes(mpi, 2);
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh, 3);
+    C::ReconstructionSettings settings;
+    settings.maxOrder = 2;
+    settings.intOrder = 3;
+    const auto resident = [&]
+    {
+        auto plan = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
+        C::ReconstructionResidencyOptions options;
+        options.retainHostPayloads = false;
+        options.arbitraryPointSampling = true;
+        return plan.Place(R::Device::CUDA(0), R::ExecutionContext::CUDA(0), options);
+    }();
+    CHECK_FALSE(resident.RetainsHostPayloads());
+    G::ReorderInput input;
+    if (mpi.size == 1)
+    {
+        std::vector<I> reversed(size_t(metrics.NumCell()));
+        for (I i = 0; i < metrics.NumCell(); ++i)
+            reversed[i] = metrics.NumCell() - 1 - i;
+        input.localPermutations.emplace(G::EntityKind::Cell, std::move(reversed));
+    }
+    else
+        input.explicitMaps.push_back({G::EntityKind::Cell, std::vector<DNDS::MPI_int>(size_t(metrics.NumCell()), (mpi.rank + 1) % mpi.size)});
+    G::MeshTransitionHandle handle(mesh);
+    auto transition = G::PreparedMeshTransition::Prepare(handle, input, {});
+    C::DerivedDataTransfer transfer(transition);
+    const auto nextMetrics = C::FiniteVolumePlan::ConstructMetrics(transition.DestinationMesh(), 3);
+    const auto moved = resident.Redistribute(nextMetrics, transfer, C::DerivedDataPolicy::Migrate);
+    const auto cold = C::VariationalReconstructionPlan::ConstructRecCoeff(nextMetrics, settings);
+    bool imported = false;
+    for (const auto &record : transfer.Records())
+        if (record.field == "CFV/VR/matrixAInvB")
+            imported |= record.migrated;
+    CHECK(imported);
+    auto mean = nextMetrics.BuildField(1);
+    Fill(mean, 1);
+    nextMetrics.BindHalo(mean).Begin().Wait();
+    const auto sweep = [&](const auto &plan)
+    {
+        auto coefficients = plan.BuildCoefficients(1);
+        Fill(coefficients, .02);
+        plan.BindHalo(coefficients).Begin().Wait();
+        auto boundary = plan.BuildBoundaryValues(1);
+        {
+            auto write = boundary.values.Write();
+            for (I i = 0; i < boundary.values.RowCount(); ++i)
+                write.View()(i, 0) = 1;
+        }
+        auto workspace = plan.BuildWorkspace(1);
+        plan.DoReconstructionIter(mean, coefficients, workspace, boundary);
+        return coefficients;
+    };
+    Equal(sweep(cold), sweep(moved));
 }
 
 static void CompareSharedSweep(const C::FiniteVolumePlan &metrics, const C::VariationalReconstructionPlan &plan,
@@ -520,7 +579,7 @@ TEST_CASE("Resident face basis supports direct and partial caches without unrela
         plan.reset();
         auto read = resident.AcquireResidentRead();
         CHECK_THROWS(read.MetricView());
-        bool moments = false, cellGeometry = false;
+        bool moments = false;
         for (const auto &buffer : resident.ResidentBuffers())
         {
             CHECK(buffer.name != "faceQuadrature");
@@ -529,10 +588,12 @@ TEST_CASE("Resident face basis supports direct and partial caches without unrela
             CHECK(buffer.name != "faceMeanNorm");
             CHECK(buffer.name != "faceArea");
             moments |= buffer.name == "quadrature/cellMoments";
-            cellGeometry |= buffer.name == "quadrature/cellCent" || buffer.name == "quadrature/cellScale";
         }
         CHECK(moments == (cacheOrder < 1));
-        CHECK(cellGeometry == (cacheOrder < 1));
+        // Cell geometry is now borrowed from the FV owner, not duplicated in
+        // the reconstruction allocation inventory. Check the borrowed views.
+        CHECK(read.PointBasisView().cellCent.RowCount() == (cacheOrder < 1 ? metrics.NumCellProc() : 0));
+        CHECK(read.PointBasisView().cellScale.RowCount() == (cacheOrder < 1 ? metrics.NumCellProc() : 0));
         R::Array<double> output(R::RowLayout::Dense(I(queries.size()), 3 * modes), device);
         {
             const auto queryRead = residentQueries.Read(context);

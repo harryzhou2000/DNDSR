@@ -132,7 +132,7 @@ namespace DNDS::Cauchy::CUDA
                 request.samples.ValidateDevice(context.device);
                 CheckTable(request.samples, request.weights.RowCount(), request.components);
             }
-            DNDS_check_throw_info(request.offsets.RowCount() == cells + 1 && request.wallPoints.RowCount() >= cells, "CUDA quadrature source geometry differs");
+            DNDS_check_throw_info(request.offsets.RowCount() >= cells + 1 && request.wallPoints.RowCount() >= cells, "CUDA quadrature source geometry differs");
         }
         for (int d = 0; request.basis.polynomial.size <= 1 && d < request.dimension; ++d)
         {

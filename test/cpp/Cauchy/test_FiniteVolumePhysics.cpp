@@ -1853,18 +1853,18 @@ TEST_CASE("Shared quadrature keeps chemical source and P3 positivity caches uniq
                 continue;
             const auto named = [&](const char *name)
             { return std::find(record.names.begin(), record.names.end(), name) != record.names.end(); };
-            if (named("Cauchy/quadrature/volume/basis"))
+            if (named("CFV/sampling/volumeQ5/basis"))
             {
                 ++sourceBanks;
                 CHECK(record.bytes == size_t(fv.Metrics().NumCell() * 9 * modes) * sizeof(double));
             }
             bool hotBasis = false;
             for (const auto &name : record.names)
-                hotBasis |= (name.find("CFV/quadrature/") == 0 || name.find("Cauchy/quadrature/") == 0) &&
+                hotBasis |= (name.find("CFV/quadrature/") == 0 || name.find("CFV/sampling/") == 0) &&
                             name.size() >= 6 && name.compare(name.size() - 6, 6, "/basis") == 0;
             hotBanks += hotBasis;
             if (cache)
-                CHECK_FALSE(named("Cauchy/quadrature/volume/points"));
+                CHECK_FALSE(named("CFV/metrics/volumeQ5/points"));
         }
         CHECK(sourceBanks == I(cache && fv.Metrics().NumCell() > 0));
         CHECK(hotBanks == (cache && fv.Metrics().NumCell() > 0 ? 2 : 0));

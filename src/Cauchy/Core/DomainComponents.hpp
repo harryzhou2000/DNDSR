@@ -29,6 +29,8 @@ namespace DNDS::Cauchy
         DomainProblem(std::string name, ssp<Geom::UnstructuredMesh> mesh,
                       const DomainSettings &settings, const TimeSettings &time,
                       EquationSystem equation, Diagnostics::SetupProgress progress = {});
+        DomainProblem(std::string domainName, EquationSystem physics, FiniteVolume spatial)
+            : name(std::move(domainName)), equation(std::move(physics)), finiteVolume(std::move(spatial)) {}
     };
 
     /// Restart-relevant mutable numerical state. Every member either appears
@@ -60,6 +62,8 @@ namespace DNDS::Cauchy
                     const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
                     const std::vector<real> &initialConservative,
                     Diagnostics::SetupProgress progress = {});
+        DomainState(EquationDofs acceptedState, EquationDofs trialState, EquationDofs residualState, EquationDofs initialState)
+            : accepted(std::move(acceptedState)), trial(std::move(trialState)), residual(std::move(residualState)), initial(std::move(initialState)) {}
     };
 
     /// Small host-side description of the currently prepared mathematical
@@ -145,7 +149,7 @@ namespace DNDS::Cauchy
         DomainExecution(DomainProblem &problem, DomainState &state,
                         const ExecutionSettings &settings,
                         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-                        Diagnostics::SetupProgress progress = {});
+                        Diagnostics::SetupProgress progress = {}, bool alreadyPlaced = false);
 
         Runtime::EagerEngine &Engine() const { return context.Engine(); }
         DomainExecutionContext &Context() { return context; }

@@ -307,8 +307,8 @@ namespace DNDS::Cauchy
             std::optional<WallDistanceRead> walls;
             if (nv > 4)
             {
-                DNDS_check_throw_info(_data->wallDistance, "ACM RANS Jacobian requires wall distances");
-                walls.emplace(_data->wallDistance->AcquireRead());
+                DNDS_check_throw_info(_data->metrics.WallDistance(), "ACM RANS Jacobian requires wall distances");
+                walls.emplace(_data->metrics.WallDistance()->AcquireRead());
             }
             auto diagonal = output.Diagonal().Write();
             std::optional<Algebra::BlockMatrixStorage::WriteAccess> off;
@@ -393,9 +393,9 @@ namespace DNDS::Cauchy
         if (rans && _data->equation.RANS().ComponentNumber() == 2)
         {
             DNDS_check_throw_info(
-                _data->wallDistance,
+                _data->metrics.WallDistance(),
                 "two-equation boundary Jacobian needs wall-distance samples");
-            wallRead.emplace(_data->wallDistance->AcquireRead());
+            wallRead.emplace(_data->metrics.WallDistance()->AcquireRead());
         }
         const auto wallValues = wallRead ? wallRead->HostView()
                                          : WallDistanceView{};

@@ -172,7 +172,7 @@ namespace DNDS::CFV
             HostReconstructionRead(std::shared_ptr<const Detail::ReconstructionData> values, Geom::MeshReadAccess meshRead,
                                    const ReconstructionWorkspace &work, ReconstructionRegion region, bool limiter)
                 : HostReconstructionContext(std::move(values), std::move(meshRead), work, region),
-                  offsets(data->offsets.Read()), neighbors(data->neighbors.Read()), rotations(data->neighborRotation.Read()),
+                  offsets(data->metrics.CellFaceOffsets().Read()), neighbors(data->neighbors.Read()), rotations(data->neighborRotation.Read()),
                   rotationActive(data->neighborRotationActive.Read())
             {
                 if (limiter)
@@ -328,7 +328,7 @@ namespace DNDS::CFV
                                     DNDS_check_throw_info(status, "reconstruction penalty alpha must be finite and in [0,1]"); };
             const auto submit = [&](const auto &matrices, auto... inverse)
             {
-                auto operands = std::make_tuple(R::ReadAs<R::FixedRows<1>>(data->offsets), R::ReadAs<R::FixedRows<1>>(data->neighbors),
+                auto operands = std::make_tuple(R::ReadAs<R::FixedRows<1>>(data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(data->neighbors),
                                                 R::ReadAs<R::FixedRows<1>>(data->boundaryOffsets), R::ReadAs<R::UniformTableRows>(matrices),
                                                 R::ReadAs<R::UniformTableRows>(data->SweepVectors()), R::ReadAs<R::UniformTableRows>(data->SweepInjection()),
                                                 R::ReadAs<R::FixedRows<9>>(data->neighborRotation), R::ReadAs<R::FixedRows<1>>(data->neighborRotationActive), inverse...);
@@ -433,7 +433,8 @@ namespace DNDS::CFV
             DNDS_REC_STORAGE(faceBasis);
         else
             result.tables.push_back({"faceBasis", false, 0, 0});
-        DNDS_REC_STORAGE(offsets);
+        // Incidence layout belongs to metrics and is shared by all operators.
+        result.tables.push_back({"offsets (borrowed from metrics)", false, 0, 0});
         DNDS_REC_STORAGE(neighbors);
         DNDS_REC_STORAGE(faces);
         DNDS_REC_STORAGE(boundaryOffsets);
@@ -470,7 +471,7 @@ namespace DNDS::CFV
     {
         Require(ReconstructionOperation::InverseDiagnostics);
         Validate();
-        DNDS_check_throw_info(_data, "per-cell inverse diagnostics require retained host payloads");
+        DNDS_check_throw_info(_data && _data->inverseConditions, "per-cell inverse diagnostics require retained host payloads");
         DNDS_check_throw_info(iCell >= 0 && iCell < Metrics().NumCell(), "inverse diagnostic cell is not owned");
         auto read = _data->inverseConditions->Read();
         const auto values = read.View<Runtime::FixedRows<4>>();
@@ -894,7 +895,7 @@ namespace DNDS::CFV
                                 view.output = outputs[0];
                                 view.scratch = TableView(outputs[1]);
                                 const auto status = CPU::ReconstructionLimiterWBAP(view, retained->selection);
-                                DNDS_check_throw_info(status, "limiter indicator must be finite"); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::FixedRows<1>>(_data->offsets), R::ReadAs<R::FixedRows<1>>(_data->neighbors), R::ReadAs<R::FixedRows<1>>(_data->faces), R::ReadAs<R::TableRows>(*_data->secondary), R::ReadAs<R::FixedRows<9>>(_data->neighborRotation), R::ReadAs<R::FixedRows<1>>(_data->neighborRotationActive)));
+                                DNDS_check_throw_info(status, "limiter indicator must be finite"); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::FixedRows<1>>(_data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_data->neighbors), R::ReadAs<R::FixedRows<1>>(_data->faces), R::ReadAs<R::TableRows>(*_data->secondary), R::ReadAs<R::FixedRows<9>>(_data->neighborRotation), R::ReadAs<R::FixedRows<1>>(_data->neighborRotationActive)));
     }
     void VariationalReconstructionPlan::DoLimiterWBAP_3Order(FVField &coefficients,
                                                              ReconstructionWorkspace &work, int order,

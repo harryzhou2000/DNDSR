@@ -222,6 +222,7 @@ namespace DNDS::Cauchy
         std::vector<std::optional<BoundaryInputs>> accepted;
         bool useAccepted = false;
         bool refreshEveryNonlinearIteration = false;
+        std::array<bool, 2> rebuildValueRoute{};
         std::vector<Connection> connections;
         index changedDonors = 0;
         uint64_t mapBuilds = 0;
@@ -402,6 +403,27 @@ namespace DNDS::Cauchy
     {
         auto session = _data->Enter(true);
         _data->useAccepted = true;
+    }
+    void InterfaceCoupling::TransferHistory(const InterfaceCoupling &source,
+                                            const std::function<BoundaryInputs(index, const BoundaryInputs &)> &transfer)
+    {
+        auto oldLease = source._data->Enter();
+        auto nextLease = _data->Enter();
+        DNDS_check_throw_info(_data->incoming.size() == source._data->incoming.size(), "interface migration changed domain count");
+        for (index i = 0; i < index(_data->incoming.size()); ++i)
+        {
+            const auto copy = [&](const std::optional<BoundaryInputs> &packet) -> std::optional<BoundaryInputs>
+            {
+                if (!packet || !packet->IsPublished())
+                    return {};
+                return transfer(i, *packet);
+            };
+            _data->incoming[i] = copy(source._data->incoming[i]);
+            _data->accepted[i] = copy(source._data->accepted[i]);
+        }
+        _data->useAccepted = source._data->useAccepted;
+        _data->rebuildValueRoute.fill(true);
+        _data->mapBuilds = source._data->mapBuilds;
     }
     InterfaceDiagnostics InterfaceCoupling::Diagnostics() const
     {
@@ -873,7 +895,10 @@ namespace DNDS::Cauchy
         const std::vector<InterfaceDomainInput> &domains, real time,
         StateEpoch epoch)
     {
-        return BeginRefreshImpl(domains, time, epoch, true);
+        const bool rebuild = _data->rebuildValueRoute.at(size_t(epoch.coupledStage));
+        auto result = BeginRefreshImpl(domains, time, epoch, !rebuild);
+        _data->rebuildValueRoute.at(size_t(epoch.coupledStage)) = false;
+        return result;
     }
 
     InterfaceCoupling::RefreshOperation::~RefreshOperation()

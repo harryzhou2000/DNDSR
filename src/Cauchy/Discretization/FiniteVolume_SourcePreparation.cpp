@@ -41,7 +41,7 @@ namespace DNDS::Cauchy
                                                         DiagonalStorage storage, real scale, PointEvaluator &evaluator,
                                                         OptionalRef<const MeanLinearizationOutput> linearization, bool rowMajorBlocks, OptionalRef<IterationChecks> checks) const
     {
-        if (sourceOffsets.RowCount() == 0)
+        if (!owner->quadrature.source)
             return false;
         std::vector<std::optional<R::Array<real>::ReadLease>> gradientReads;
         using CPU::SourceGradientView;
@@ -67,7 +67,7 @@ namespace DNDS::Cauchy
         std::optional<R::Array<real>::ReadLease> lengthRead;
         if (ransFirst >= 0)
         {
-            wallRead.emplace(owner->wallDistance->AcquireRead());
+            wallRead.emplace(owner->metrics.WallDistance()->AcquireRead());
             lengthRead.emplace(owner->metrics.CellMaxLenScale().Read());
         }
         const auto walls = wallRead ? wallRead->HostView() : WallDistanceView{};
@@ -78,7 +78,7 @@ namespace DNDS::Cauchy
         std::vector<EquationBlockLocation> locations;
         for (index iBlock = 0; iBlock < state.BlockNumber(); ++iBlock)
             locations.push_back(state.LocateBlock(iBlock));
-        const auto offsetRead = sourceOffsets.Read();
+        const auto offsetRead = SourceOffsets().Read();
         CPU::SourceKernelRequest request;
         request.offsets = offsetRead.View<R::FixedRows<1>>();
         request.rows = R::RowSelectionShape::AllRows(owner->metrics.NumCell());
@@ -136,7 +136,7 @@ namespace DNDS::Cauchy
             CPU::AddEquationRotationSource(metric, frame, flow, output,
                                            lowWrite ? std::make_optional(lowOutput) : std::nullopt, owner->equation.IsACM() ? 0 : 1, R::RowSelectionShape::AllRows(owner->metrics.NumCell()));
         }
-        if (sourceOffsets.RowCount() == 0)
+        if (!owner->quadrature.source)
             return;
         if (!sourceSampling && ransFirst >= 0)
             RefreshDirectGradients(state, false, time);
@@ -178,10 +178,10 @@ namespace DNDS::Cauchy
             request.coefficients = {coefficientViews.data(), index(coefficientViews.size())};
         }
         std::optional<WallDistanceRead> wallRead;
-        if (owner->wallDistance)
-            wallRead.emplace(owner->wallDistance->AcquireRead());
+        if (owner->metrics.WallDistance())
+            wallRead.emplace(owner->metrics.WallDistance()->AcquireRead());
         const auto walls = wallRead ? wallRead->HostView() : WallDistanceView{};
-        const auto weightRead = sourceWeights.Read();
+        const auto weightRead = SourceWeights().Read();
         const auto weights = weightRead.View<R::FixedRows<1>>();
         std::optional<R::Array<real>::ReadLease> lengthRead;
         if (ransFirst >= 0)
@@ -198,7 +198,7 @@ namespace DNDS::Cauchy
         std::vector<EquationBlockLocation> locations;
         for (index iBlock = 0; iBlock < state.BlockNumber(); ++iBlock)
             locations.push_back(state.LocateBlock(iBlock));
-        const auto offsetRead = sourceOffsets.Read();
+        const auto offsetRead = SourceOffsets().Read();
         request.offsets = offsetRead.View<R::FixedRows<1>>();
         request.rows = R::RowSelectionShape::AllRows(owner->metrics.NumCell());
         request.components = state.ComponentNumber();

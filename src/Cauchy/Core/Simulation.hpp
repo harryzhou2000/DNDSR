@@ -2,6 +2,7 @@
 
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -36,8 +37,25 @@ namespace DNDS::Cauchy
         std::optional<Json> _restoredOutputController;
         std::function<bool()> _stopAfterCorrection;
         std::vector<std::optional<NonlinearSession>> *_activeSessions = nullptr;
+        struct PendingRedistribution
+        {
+            std::vector<Geom::ReorderInput> domains;
+            index afterIteration = 1;
+            int ghostLayers = 1;
+        };
+        std::optional<PendingRedistribution> _pendingRedistribution;
+        std::vector<std::vector<CFV::DerivedTransferRecord>> _redistributionRecords;
+        void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
 
     public:
+        /// Queue a collective same-geometry redistribution of the complete
+        /// finest domain group. Call on every simulation rank, serialized with
+        /// stepping; inputs are in configuration order (unused on nonmembers).
+        /// It is consumed after the specified nonlinear round is published,
+        /// including pressure projection and completed interface exchanges.
+        /// No communication or allocations are added when no request is queued.
+        void QueueRedistribution(std::vector<Geom::ReorderInput> domains, index afterIteration = 1, int ghostLayers = 1);
+        const auto &RedistributionRecords() const { return _redistributionRecords; }
         void ApplyLiveImplicitSettings(index domain, const ImplicitSettings &settings, bool updatePseudoCFL = false);
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
         using MeshFactory = std::function<ssp<Geom::UnstructuredMesh>(index, const DomainConfig &, const MPIInfo &)>;

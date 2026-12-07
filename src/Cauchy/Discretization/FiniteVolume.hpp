@@ -187,6 +187,10 @@ namespace DNDS::Cauchy
         struct PositivityWorkspace;
         std::shared_ptr<const Data> _data;
         explicit FiniteVolume(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
+        FiniteVolume(ssp<Geom::UnstructuredMesh>, const DomainSettings &, const EquationSystem &,
+                     Diagnostics::SetupProgress, std::optional<CFV::FiniteVolumePlan>,
+                     std::optional<CFV::VariationalReconstructionPlan> = {}, const FiniteVolume *source = nullptr,
+                     CFV::DerivedDataTransfer *transfer = nullptr);
         void ValidateBoundaryLayout(const BoundaryInputs &input) const;
         enum class BoundaryTarget
         {
@@ -710,6 +714,13 @@ namespace DNDS::Cauchy
                              std::optional<JacobianContext> context = std::nullopt) const;
         FiniteVolume(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const EquationSystem &equation,
                      Diagnostics::SetupProgress progress = {});
+        /// Construct a detached destination with fresh routing and workspaces.
+        FiniteVolume Redistribute(CFV::DerivedDataTransfer &, CFV::DerivedDataPolicy,
+                                  Runtime::ExecutionContext, Diagnostics::SetupProgress = {}) const;
+        void TransferReconstruction(ReconstructionState &, const ReconstructionState &, CFV::DerivedDataTransfer &) const;
+        BoundaryInputs TransferBoundaryInputs(const FiniteVolume &source, const BoundaryInputs &,
+                                              CFV::DerivedDataTransfer &, BoundaryMigrationCache &,
+                                              std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = {}) const;
         /// Explicit synchronous setup placement of immutable spatial inputs.
         /// The returned handle uses the same FV API/row spaces; numerical
         /// kernels are still selected by each operator. Does not move means,

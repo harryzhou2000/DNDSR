@@ -50,9 +50,9 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
             auto parametersArray = Table<C::PerfectGasSpatialParameters>(1, 1, [&](I, I)
                                                                          { return parameters; })
                                        .To(device);
-            auto offsets = Table<C::LocalIndex>(3, 1, [](I i, I)
-                                                { return i == 0 ? 0 : i == 1 ? 2
-                                                                             : 5; });
+            auto offsets = Table<DNDS::CFV::LocalIndex>(3, 1, [](I i, I)
+                                                        { return i == 0 ? 0 : i == 1 ? 2
+                                                                                     : 5; });
             auto selected = Table<C::LocalIndex>(2, 1, [](I i, I)
                                                  { return 1 - i; })
                                 .To(device);
@@ -132,7 +132,7 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
                 request.samples = Span(points);
                 request.gradients = Span(derivatives);
                 request.walls.cellMean = wm.View<R::FixedRows<1>, false>();
-                request.walls.cells = wp.View<R::CSRRows, false>();
+                request.walls.cells = {wp.View().data, request.offsets.data, request.offsets.rows - 1, R::Device::Host()};
                 request.ransMean = rans;
                 request.ransOutput = {output.View<R::UniformTableRows>(), 5, width - 5};
                 request.matrix = output.View<R::UniformTableRows>();
@@ -222,7 +222,7 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
                 request.weights = w.View<R::FixedRows<1>>();
                 request.lengths = len.View<R::FixedRows<1>>();
                 request.wallMean = wm.View<R::FixedRows<1>>();
-                request.wallPoints = wp.View<R::CSRRows>();
+                request.wallPoints = {wp.View().data, request.offsets.data, request.offsets.rows - 1, device};
                 request.cells = geo.View<R::FixedRows<1>, false>();
                 request.output = output.View<R::UniformTableRows>();
                 request.status = errors.View<R::FixedRows<1>>();

@@ -125,8 +125,9 @@ namespace DNDS::Cauchy
         Runtime::ArrayView<const FaceRouting, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> routing;
         Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> columns;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> viscousDistance;
-        Indices jacobianOffsets, stencilFaces, auxiliaryCoreFaces, auxiliaryDependentFaces,
-            rhsCoreFaces, rhsDependentFaces, auxiliaryCellOffsets, auxiliaryCellFaces,
+        Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> jacobianOffsets, auxiliaryCellOffsets;
+        Indices stencilFaces, auxiliaryCoreFaces, auxiliaryDependentFaces,
+            rhsCoreFaces, rhsDependentFaces, auxiliaryCellFaces,
             coreCells, dependentCells,
             auxiliaryInterfaceIndependentFaces, auxiliaryInterfaceFaces,
             interfaceIndependentCells, interfaceCoreCells;
@@ -256,14 +257,11 @@ namespace DNDS::Cauchy
     {
         Runtime::Array<FaceRouting> routing{Runtime::RowLayout::Dense(0, 1)};
         Runtime::Array<LocalIndex> columns{Runtime::RowLayout::Dense(0, 2)};
-        Runtime::Array<real> viscousDistance{Runtime::RowLayout::Dense(0, 1)};
-        Runtime::Array<LocalIndex> jacobianOffsets{Runtime::RowLayout::Dense(0, 1)},
-            stencilFaces{Runtime::RowLayout::Dense(0, 1)},
+        Runtime::Array<LocalIndex> stencilFaces{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryCoreFaces{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryDependentFaces{Runtime::RowLayout::Dense(0, 1)},
             rhsCoreFaces{Runtime::RowLayout::Dense(0, 1)},
             rhsDependentFaces{Runtime::RowLayout::Dense(0, 1)},
-            auxiliaryCellOffsets{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryCellFaces{Runtime::RowLayout::Dense(0, 1)},
             coreCells{Runtime::RowLayout::Dense(0, 1)},
             dependentCells{Runtime::RowLayout::Dense(0, 1)},
@@ -286,6 +284,7 @@ namespace DNDS::Cauchy
             Runtime::Array<FaceRouting>::ReadLease routing;
             Runtime::Array<LocalIndex>::ReadLease columns;
             Runtime::Array<real>::ReadLease distance;
+            Runtime::Array<CFV::LocalIndex>::ReadLease incidence;
             std::vector<Runtime::Array<LocalIndex>::ReadLease> indices;
             FiniteVolumeStencilView view;
             Runtime::MetadataBuffer<FiniteVolumeStencilView> descriptor;
@@ -293,7 +292,8 @@ namespace DNDS::Cauchy
                 : topology(geometry.AcquireTopologyRead()), metric(geometry.AcquireRead({geometry.Device(), nullptr})),
                   routing(s.routing.Read({geometry.Device(), nullptr})),
                   columns(s.columns.Read({geometry.Device(), nullptr})),
-                  distance(s.viscousDistance.Read({geometry.Device(), nullptr}))
+                  distance(geometry.FacePenaltyDistances().Read({geometry.Device(), nullptr})),
+                  incidence(geometry.CellFaceOffsets().Read({geometry.Device(), nullptr}))
             {
                 view.topology = topology.View();
                 view.metric = metric.View();
@@ -307,13 +307,13 @@ namespace DNDS::Cauchy
                     indices.push_back(array.Read({geometry.Device(), nullptr}));
                     return indices.back().View<Runtime::FixedRows<1>>();
                 };
-                view.jacobianOffsets = capture(s.jacobianOffsets);
+                view.jacobianOffsets = incidence.View<Runtime::FixedRows<1>>();
                 view.stencilFaces = capture(s.stencilFaces);
                 view.auxiliaryCoreFaces = capture(s.auxiliaryCoreFaces);
                 view.auxiliaryDependentFaces = capture(s.auxiliaryDependentFaces);
                 view.rhsCoreFaces = capture(s.rhsCoreFaces);
                 view.rhsDependentFaces = capture(s.rhsDependentFaces);
-                view.auxiliaryCellOffsets = capture(s.auxiliaryCellOffsets);
+                view.auxiliaryCellOffsets = view.jacobianOffsets;
                 view.auxiliaryCellFaces = capture(s.auxiliaryCellFaces);
                 view.rhsRegions = s.rhsRegions;
                 view.coreCells = capture(s.coreCells);
@@ -370,7 +370,6 @@ namespace DNDS::Cauchy
             result.auxiliaryRegions = auxiliaryRegions;
             result.routing = routing.To(device, context);
             result.columns = columns.To(device, context);
-            result.viscousDistance = viscousDistance.To(device, context);
             result.quadratureBoundaryValues = quadratureBoundaryValues;
             result.mirrorBarthBounds = mirrorBarthBounds;
             result.incidenceCount = incidenceCount;
@@ -379,13 +378,11 @@ namespace DNDS::Cauchy
                 output = input.To(device, context);
                 output.SetName(std::string("Cauchy/stencil/") + name, DNDS_ALLOCATION_SITE());
             };
-            place(jacobianOffsets, result.jacobianOffsets, "incidenceOffsets");
             place(stencilFaces, result.stencilFaces, "activeFaces");
             place(auxiliaryCoreFaces, result.auxiliaryCoreFaces, "auxiliaryCoreFaces");
             place(auxiliaryDependentFaces, result.auxiliaryDependentFaces, "auxiliaryDependentFaces");
             place(rhsCoreFaces, result.rhsCoreFaces, "rhsCoreFaces");
             place(rhsDependentFaces, result.rhsDependentFaces, "rhsDependentFaces");
-            result.auxiliaryCellOffsets = result.jacobianOffsets;
             place(auxiliaryCellFaces, result.auxiliaryCellFaces, "auxiliaryCellFaces");
             place(coreCells, result.coreCells, "coreCells");
             place(dependentCells, result.dependentCells, "dependentCells");
@@ -395,7 +392,6 @@ namespace DNDS::Cauchy
             place(interfaceCoreCells, result.interfaceCoreCells, "interfaceCoreCells");
             result.routing.SetName("Cauchy/stencil/faceRouting", DNDS_ALLOCATION_SITE());
             result.columns.SetName("Cauchy/stencil/jacobianColumns", DNDS_ALLOCATION_SITE());
-            result.viscousDistance.SetName("Cauchy/stencil/viscousDistance", DNDS_ALLOCATION_SITE());
             result.Freeze(metrics);
             return result;
         }

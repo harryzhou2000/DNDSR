@@ -19,7 +19,7 @@ namespace DNDS::Cauchy
         state.RequireSchema(owner->equation.Schema());
         DNDS_check_throw_info(state.Space().Same(owner->metrics.Space()) && state.PhysicalFieldNumber() == index(fields.size()),
                               "boundary submission row space or grouping differs");
-        if (!owner->boundaryFaces.RowCount())
+        if (!owner->BoundaryFaces().RowCount())
             return; // Empty consumer: no values, mutable worker or launch needed.
         if (owner->metrics.Device() != R::Device::Host())
         {
@@ -35,7 +35,7 @@ namespace DNDS::Cauchy
                                       "boundary interface section shape or placement differs from selected location");
         };
         validatePacket(incoming, owner->BoundaryValueRows(), owner->hasLocalInterfaceRows);
-        validatePacket(incomingCenters, owner->boundaryFaces.RowCount(), primitiveBoundary && owner->hasLocalInterfaceRows);
+        validatePacket(incomingCenters, owner->BoundaryFaces().RowCount(), primitiveBoundary && owner->hasLocalInterfaceRows);
         const auto timing = BeginQueuedPhase(engine, stream, BoundaryPhase);
         struct Inputs
         {
@@ -57,7 +57,7 @@ namespace DNDS::Cauchy
             Inputs(std::shared_ptr<const Data> data, const ThermalPolicy &policy,
                    R::MetadataBuffer<index> offsets, std::shared_ptr<PointEvaluator> pointEvaluator)
                 : owner(std::move(data)), thermal(policy), logicalFirst(std::move(offsets)),
-                  stencil(owner->stencil.Read()), faces(owner->boundaryFaces.Read()), evaluator(std::move(pointEvaluator)) {}
+                  stencil(owner->stencil.Read()), faces(owner->BoundaryFaces().Read()), evaluator(std::move(pointEvaluator)) {}
         };
         const auto pin = std::make_shared<Inputs>(owner, thermal, logicalFirst, std::move(evaluator));
         pin->workers = workers;
@@ -186,7 +186,7 @@ namespace DNDS::Cauchy
                 primitive.flowFirst = pin->flowFirst;
                 primitive.time = time;
                 RequireNumericalSuccess(CPU::FillPrimitiveBoundary(primitive, conditions), "queued primitive center boundary");
-            } }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? owner->wallDistance->CellMeans() : owner->deviceEmpty)));
+            } }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellMeans() : owner->deviceEmpty)));
         EndQueuedPhase(engine, stream, timing);
     }
 }

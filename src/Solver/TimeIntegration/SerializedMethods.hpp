@@ -85,6 +85,22 @@ namespace DNDS::ODE
             _history = previous != nullptr;
             _previousDt = previous ? previousDt : 0;
         }
+        /// Direct owner-to-owner transfer at a quiescent iteration boundary.
+        /// copy remaps owned rows into preallocated destination storage.
+        template <class Copy>
+        void TransferFrom(const BDFMethod &source, bool active, Copy &&copy)
+        {
+            DNDS_check_throw_info(_order == source._order, "BDF migration changed method order");
+            if (active)
+            {
+                copy(_initial, source._initial);
+                copy(_source, source._source);
+            }
+            if (source._history)
+                copy(_previous, source._previous);
+            _history = source._history;
+            _previousDt = source._previousDt;
+        }
     };
 
     /// DIRK-owned initial state, resOther and completed-stage RHS cache. No
@@ -145,6 +161,20 @@ namespace DNDS::ODE
             _operations.Copy(_initial, initial);
             for (index stage = 0; stage < index(rates.size()); ++stage)
                 _operations.Copy(_rates[size_t(stage)], rates[size_t(stage)].get());
+        }
+        template <class Copy>
+        void TransferFrom(const DIRKMethod &source, bool active, int completedRates, Copy &&copy)
+        {
+            DNDS_check_throw_info(_rates.size() == source._rates.size() && completedRates >= 0 &&
+                                      completedRates <= int(_rates.size()),
+                                  "DIRK migration changed stage layout");
+            if (active)
+            {
+                copy(_initial, source._initial);
+                copy(_source, source._source);
+                for (int stage = 0; stage < completedRates; ++stage)
+                    copy(_rates[stage], source._rates[stage]);
+            }
         }
     };
 }

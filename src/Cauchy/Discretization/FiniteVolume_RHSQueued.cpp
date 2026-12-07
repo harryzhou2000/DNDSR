@@ -127,14 +127,13 @@ namespace DNDS::Cauchy
                 view.basis = basis->PointBasisView();
                 view.hasBasis = true;
             }
-            if (owner->wallDistance)
+            if (owner->metrics.WallDistance())
             {
-                walls.emplace(owner->wallDistance->AcquireRead(context));
+                walls.emplace(owner->metrics.WallDistance()->AcquireRead(context));
                 const auto wall = walls->View();
                 view.wallMean = {wall.cellMean.data, wall.cellMean.offsets, wall.cellMean.rows, wall.cellMean.width,
                                  wall.cellMean.stride, wall.cellMean.sizes, wall.cellMean.kind, wall.cellMean.device};
-                view.wallFaces = {wall.faces.data, wall.faces.offsets, wall.faces.rows, wall.faces.width,
-                                  wall.faces.stride, wall.faces.sizes, wall.faces.kind, wall.faces.device};
+                view.wallFaces = wall.faces;
                 view.hasWall = true;
             }
             geometry.emplace(view, context);

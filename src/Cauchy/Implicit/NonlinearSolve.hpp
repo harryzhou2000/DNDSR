@@ -52,6 +52,12 @@ namespace DNDS::Cauchy
         /// Apply runtime-steered implicit controls to an active session at a
         /// collective iteration boundary.
         void UpdateSettings(const ImplicitSettings &settings, bool updatePseudoCFL = false);
+        /// Replace numerical callbacks with a newly prepared destination
+        /// session, retaining this live controller's cursor, residual bases,
+        /// next CFL, report and locally held/converged state. Only legal after
+        /// every member of the finest group published the previous iteration.
+        void RebindNumerics(NonlinearSession replacement);
+        void ValidateRebind(const NonlinearSession &replacement) const;
         [[nodiscard]] bool ObservationBeforeUpdate() const;
         [[nodiscard]] int CoupledStageNumber() const;
         [[nodiscard]] index Iteration() const;
@@ -91,6 +97,10 @@ namespace DNDS::Cauchy
         /// Optional collective poll after a correction, before observers
         /// publish its restart cursor. It does not change convergence state.
         std::function<bool()> stopAfterCorrection;
+        /// Group-wide quiescent publication, after FinishIteration on every
+        /// domain (including locally held ones), before any next BeginIteration.
+        /// No stage-rate/halo operation may remain in flight here.
+        std::function<void(index iteration, bool terminal)> afterPublication;
 
         /// Begin one round and validate local cursors. Optional cross-rank
         /// diagnostics obey the Cauchy collective-check master switch.

@@ -29,11 +29,9 @@ namespace DNDS::CFV
         auto placed = std::make_shared<Data>(*_data);
         placed->metrics = std::move(metrics);
         const auto device = placed->metrics.Device();
-        placed->offsets = _data->offsets.To(device, context);
         placed->boundaryIds = _data->boundaryIds.To(device, context);
         placed->regionRows.Place(context, "CFV/gradient");
         placed->weights = _data->weights.To(device, context);
-        placed->offsets.SetName("CFV/gradient/offsets", DNDS_ALLOCATION_SITE());
         placed->boundaryIds.SetName("CFV/gradient/boundaryIds", DNDS_ALLOCATION_SITE());
         placed->weights.SetName("CFV/gradient/weights", DNDS_ALLOCATION_SITE());
         // Boundary coordinates are setup inputs, not device gradient operands.

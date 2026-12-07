@@ -39,7 +39,7 @@ namespace DNDS::CFV
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> scalar{scalarRead.View<R::UniformTableRows>(), scalarGhost ? scalarGhost->View<R::UniformTableRows>() : R::ArrayView<const real, R::AccessBoundsChecks, R::UniformTableRows>{}};
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> gate{gateRead.View<R::UniformTableRows>(), gateGhost ? gateGhost->View<R::UniformTableRows>() : R::ArrayView<const real, R::AccessBoundsChecks, R::UniformTableRows>{}};
         const auto prior = history.View<R::UniformTableRows>();
-        auto offsets = _offsets.Read();
+        auto offsets = _metrics.CellFaceOffsets().Read();
         auto neighbors = _neighbors.Read();
         auto boundary = _boundary.Read();
         const auto o = offsets.View<R::FixedRows<1>>();
@@ -78,7 +78,7 @@ namespace DNDS::CFV
         if (region != ReconstructionRegion::Core)
             ghost.emplace(input.Ghost().Read());
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> source{owned.View<R::UniformTableRows>(), ghost ? ghost->View<R::UniformTableRows>() : R::ArrayView<const real, R::AccessBoundsChecks, R::UniformTableRows>{}};
-        auto offsets = _offsets.Read();
+        auto offsets = _metrics.CellFaceOffsets().Read();
         auto neighbors = _neighbors.Read();
         auto boundary = _boundary.Read();
         const auto o = offsets.View<R::FixedRows<1>>();

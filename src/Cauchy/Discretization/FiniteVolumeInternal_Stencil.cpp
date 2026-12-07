@@ -19,7 +19,10 @@ namespace DNDS::Cauchy
         IndexBounds::Cast<LocalIndex>(metric.FaceQuadratureBegin(faces), "Cauchy local face quadrature rows", mesh->mpi.rank);
         std::vector<index> activeFaces, coreFaces, dependentFaces, rhsCore, rhsDependent,
             independentFaces, interfaceFaces, independentCells, interfaceCells;
-        std::vector<index> offsets(size_t(owned) + 1), cellAuxiliary;
+        const auto incidenceRead = metrics.CellFaceOffsets().Read();
+        const auto incidence = incidenceRead.View<R::FixedRows<1>>();
+        const auto *offsets = incidence.data;
+        std::vector<index> cellAuxiliary;
         std::vector<BoundaryFaceRange> boundaryRanges;
         std::set<int> localZones;
 
@@ -38,16 +41,12 @@ namespace DNDS::Cauchy
                 boundaryConditions.push_back(boundary.At(zoneIds[i]));
             }
             boundaryConditions.emplace_back();
-            offsets[owned] = OMP::ExclusivePrefixRows<LocalIndex>(
-                owned,
-                [&](index iCell) -> index { return index(topology.CellFaces(iCell).size()); },
-                [&](index iCell, index start) { offsets[iCell] = start; }, "Cauchy cell-face incidence offsets");
             for (index iCell = 0; iCell < owned; ++iCell)
                 maximumGradientPoints = std::max(maximumGradientPoints, index(topology.CellFaces(iCell).size()));
             // Prefixes and boundary numbering stay in canonical cell order.
             // Every worker owns one preallocated incidence range; no concurrent
             // append, Array lease acquisition or MPI occurs in the fill.
-            activeFaces.resize(size_t(offsets.back()));
+            activeFaces.resize(size_t(offsets[owned]));
             OMP::ForRows(0, owned, [&](index iCell)
             {
                 const auto row = topology.CellFaces(iCell);
@@ -56,26 +55,20 @@ namespace DNDS::Cauchy
             DNDS::SortUnique(activeFaces);
             stencil.routing = R::Array<FaceRouting>(R::RowLayout::Dense(faces, 1));
             stencil.columns = R::Array<LocalIndex>(R::RowLayout::Dense(faces, 2));
-            stencil.viscousDistance = R::Array<real>(R::RowLayout::Dense(metric.faceOffsets(faces, 0), 1));
             stencil.mirrorBarthBounds = settings.numerics.P1Limiter() == "WBAP_Barth";
             stencil.quadratureBoundaryValues = settings.numerics.reconstruction == "variational";
             stencil.routing.SetName("Cauchy/stencil/faceRouting", DNDS_ALLOCATION_SITE());
             stencil.columns.SetName("Cauchy/stencil/jacobianColumns", DNDS_ALLOCATION_SITE());
-            stencil.viscousDistance.SetName("Cauchy/stencil/viscousDistance", DNDS_ALLOCATION_SITE());
             auto routingWrite = stencil.routing.Write();
             auto columnWrite = stencil.columns.Write();
-            auto distanceWrite = stencil.viscousDistance.Write();
             const auto routing = routingWrite.View<R::FixedRows<1>>();
             const auto slots = columnWrite.View<R::FixedRows<2>>();
-            const auto distance = distanceWrite.View<R::FixedRows<1>>();
             OMP::ForRows(0, faces, [&](index iFace)
             {
                 routing(iFace, 0) = FaceRouting{};
                 routing(iFace, 0).zoneSlot = interiorSlot;
                 slots(iFace, 0) = slots(iFace, 1) = FaceRouting::Absent;
             });
-            OMP::ForRows(0, distance.RowCount(), [&](index iPoint)
-            { distance(iPoint, 0) = 0; });
             rhsPeriodic = topology.IsPeriodic();
             for (index iAux = 0; iAux < index(activeFaces.size()); ++iAux)
             {
@@ -101,37 +94,6 @@ namespace DNDS::Cauchy
                 }
                 hasRotatedFrames = hasRotatedFrames || metric.periodic.Rotates(iFace);
             }
-            OMP::ForSetupRows(0, index(activeFaces.size()), [&](index iAux)
-            {
-                const index iFace = activeFaces[iAux];
-                const auto parents = topology.FaceCells(iFace);
-                real area = 0;
-                Geom::tPoint center = Geom::tPoint::Zero();
-                for (index q = metric.FaceQuadratureBegin(iFace); q < metric.FaceQuadratureEnd(iFace); ++q)
-                {
-                    area += metric.GetFaceWeight(q);
-                    center += metric.GetFaceWeight(q) * metric.GetFacePoint(q);
-                }
-                DNDS_check_throw_info(std::isfinite(area) && area >= 0, "invalid viscous face area");
-                center = area > 0 ? Geom::tPoint(center / area) : metric.GetFaceCent(iFace);
-                const auto leftBary = metric.GetCellBary(parents[0]);
-                const Geom::tPoint delta = parents[1] == UnInitIndex ? Geom::tPoint(2 * (center - leftBary)) :
-                    Geom::tPoint(metric.periodic.OtherPoint(iFace, 0, metric.GetCellBary(parents[1])) - leftBary);
-                // Preserve the quadrature-normal centroid projection and its
-                // original two-cell volume/area clamp. Zero weighted-area axis
-                // faces contribute no flux; their valid positive length avoids
-                // an otherwise meaningless divide by zero.
-                const real scale = area > 0 ? 2 * std::min(metric.GetCellVol(parents[0]),
-                    metric.GetCellVol(parents[1] == UnInitIndex ? parents[0] : parents[1])) / area : metric.GetCellScale(parents[0]);
-                for (index q = metric.FaceQuadratureBegin(iFace); q < metric.FaceQuadratureEnd(iFace); ++q)
-                {
-                    distance(q, 0) = std::max(.25 * scale, std::min(2 * scale, std::abs(delta.dot(metric.GetFaceNorm(q)))));
-                    // A boundary jump ends at the physical face, halfway to the virtual neighbor.
-                    if (parents[1] == UnInitIndex)
-                        distance(q, 0) *= .5;
-                    DNDS_check_throw_info(std::isfinite(distance(q, 0)) && distance(q, 0) > 0, "invalid viscous distance");
-                }
-            });
             std::vector<std::vector<index>> columns(static_cast<size_t>(owned));
             OMP::ForSetupRows(0, owned, [&](index iCell)
             {
@@ -162,7 +124,7 @@ namespace DNDS::Cauchy
             boundaryLayout->integrationOrder = settings.numerics.RHSIntegrationOrder();
             boundaryLayout->meanIntegrationOrder = settings.numerics.cfv.intOrder;
             boundaryLayout->axisymmetric = metrics.Axisymmetric();
-            cellAuxiliary.resize(size_t(offsets.back()));
+            cellAuxiliary.resize(size_t(offsets[owned]));
             OMP::ForSetupRows(0, owned, [&](index iCell)
             {
                 const auto cellFaces = topology.CellFaces(iCell);
@@ -206,15 +168,14 @@ namespace DNDS::Cauchy
             for (index iBoundary = 0; iBoundary < index(boundaryRanges.size()); ++iBoundary)
                 DNDS_check_throw_info(gradient.GetBoundaryQuadrature(iBoundary).face == boundaryRanges[iBoundary].face,
                                       "gradient boundary centers have a different order");
-            boundaryFaces = R::Array<BoundaryFaceRange>(R::RowLayout::Dense(index(boundaryRanges.size()), 1));
+            boundaryLayout->faces = R::Array<BoundaryFaceRange>(R::RowLayout::Dense(index(boundaryRanges.size()), 1));
             {
-                auto write = boundaryFaces.Write();
+                auto write = boundaryLayout->faces.Write();
                 const auto values = write.View<R::FixedRows<1>>();
                 OMP::ForRows(0, index(boundaryRanges.size()), [&](index iBoundary)
                 { values(iBoundary, 0) = boundaryRanges[iBoundary]; });
             }
-            boundaryFaces.SetName("Cauchy/boundary/faceRanges", DNDS_ALLOCATION_SITE());
-            boundaryLayout->faces = boundaryFaces;
+            boundaryLayout->faces.SetName("Cauchy/boundary/faceRanges", DNDS_ALLOCATION_SITE());
             const auto isInterface = [&](index iAux)
             {
                 const auto &route = routing(activeFaces[iAux], 0);
@@ -258,7 +219,7 @@ namespace DNDS::Cauchy
             setAuxiliaryRegion(AuxiliaryRegion::Core, coreFaces, partition.Core());
             setAuxiliaryRegion(AuxiliaryRegion::InterfaceCore, interfaceFaces, interfaceCells);
             setAuxiliaryRegion(AuxiliaryRegion::Dependent, dependentFaces, partition.HaloDependent());
-            IndexBounds::Cast<LocalIndex>(offsets.back(), "Cauchy cell-face incidence offsets", mesh->mpi.rank);
+            IndexBounds::Cast<LocalIndex>(offsets[owned], "Cauchy cell-face incidence offsets", mesh->mpi.rank);
             // The row spaces for all selections were bounded above.
             const auto publish = [](const auto &values, auto &array, const char *name)
             {
@@ -269,9 +230,7 @@ namespace DNDS::Cauchy
                 { output(iRow, 0) = values[iRow]; });
                 array.SetName(std::string("Cauchy/stencil/") + name, DNDS_ALLOCATION_SITE());
             };
-            publish(offsets, stencil.jacobianOffsets, "incidenceOffsets");
-            stencil.incidenceCount = offsets.back();
-            stencil.auxiliaryCellOffsets = stencil.jacobianOffsets;
+            stencil.incidenceCount = offsets[owned];
             publish(activeFaces, stencil.stencilFaces, "activeFaces");
             publish(coreFaces, stencil.auxiliaryCoreFaces, "auxiliaryCoreFaces");
             publish(dependentFaces, stencil.auxiliaryDependentFaces, "auxiliaryDependentFaces");

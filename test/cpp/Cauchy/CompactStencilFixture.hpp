@@ -38,7 +38,8 @@ namespace CauchyTest
     private:
         CompactR::Array<CompactIndex> _cellFaces, _faceCells;
         CompactR::Array<CFVSlot> _faceOffsets;
-        CompactR::Array<CauchySlot> _incidenceOffsets,
+        CompactR::Array<CFVSlot> _incidenceOffsets;
+        CompactR::Array<CauchySlot>
             _columns, _active, _auxiliaryCellFaces, _coreCells, _dependentCells, _coreFaces, _dependentFaces;
         CompactR::Array<DNDS::Geom::NodePeriodicBits> _bits;
         CompactR::Array<DNDS::Geom::ElemInfo> _faceInfo;
@@ -150,7 +151,7 @@ namespace CauchyTest
             _faceCells = Dense<CompactIndex>(2, parents);
             _faceInfo = Dense<DNDS::Geom::ElemInfo>(1, info);
             _faceOffsets = Dense<CFVSlot>(1, input.faceOffsets);
-            _incidenceOffsets = Dense<CauchySlot>(1, offsets);
+            _incidenceOffsets = Dense<CFVSlot>(1, offsets);
             _columns = Dense<CauchySlot>(2, columns);
             _active = Dense<CauchySlot>(1, active);
             const size_t nCells = input.cells.size() / 8;
@@ -249,7 +250,7 @@ namespace CauchyTest
             _view.routing = Capture<DNDS::Cauchy::FaceRouting, CompactR::FixedRows<1>>(_routing);
             _view.columns = Capture<CauchySlot, CompactR::FixedRows<2>>(_columns);
             _view.viscousDistance = Capture<DNDS::real, CompactR::FixedRows<1>>(_distances);
-            _view.jacobianOffsets = Capture<CauchySlot, CompactR::FixedRows<1>>(_incidenceOffsets);
+            _view.jacobianOffsets = Capture<CFVSlot, CompactR::FixedRows<1>>(_incidenceOffsets);
             _view.stencilFaces = Capture<CauchySlot, CompactR::FixedRows<1>>(_active);
             _view.coreCells = Capture<CauchySlot, CompactR::FixedRows<1>>(_coreCells);
             _view.dependentCells = Capture<CauchySlot, CompactR::FixedRows<1>>(_dependentCells);

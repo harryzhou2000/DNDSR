@@ -11,6 +11,7 @@
 #include "Physics/StateInput.hpp"
 #include "Physics/Chemistry/ReactorStepSettings.hpp"
 #include "Cauchy/Config/RestartSettings.hpp"
+#include "Cauchy/Config/RedistributionSettings.hpp"
 #include <map>
 #include <optional>
 
@@ -130,6 +131,7 @@ namespace DNDS::Cauchy
         bool overlap = true;
         std::optional<bool> coreFirstCellOrdering;
         bool haloFreshnessChecks = false;
+        RedistributionSetup redistributionSetup = RedistributionSetup::Rebuild;
         /// Check the actual MPI process capability before constructing workers.
         /// FUNNELED permits CPU workers; MPI calls still belong to the controller.
         /// SINGLE forbids worker threads even if workers themselves never call MPI.
@@ -151,6 +153,8 @@ namespace DNDS::Cauchy
             config.field_optional(&T::coreFirstCellOrdering, "coreFirstCellOrdering", "Place all node-star core cells before dependent cells within the rank during mesh setup; defaults to overlap");
             DNDS_FIELD(overlap, "Overlap input halo exchanges with owned-only core work; false waits then runs unsplit kernels");
             DNDS_FIELD(haloFreshnessChecks, "Extra collective halo-publication audits; default off, also disabled by implicit.collectiveChecks=false");
+            config.field_schema(&T::redistributionSetup, "redistributionSetup",
+                                "Finest nonlinear-boundary redistribution: rebuild all derived data (default), rebuildOperators after migrating eligible FV geometry, or migrate compatible CFV operator data too. Live solution and time history always migrate; routing, solvers and scratch always rebuild.", RedistributionSetupSchema);
         }
     };
     struct MeshSettings

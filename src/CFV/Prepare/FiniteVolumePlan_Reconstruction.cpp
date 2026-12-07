@@ -1,4 +1,5 @@
 #include "CFV/Detail/ReconstructionData.hpp"
+#include "CFV/Transition/ReconstructionMigration.hpp"
 #include "CFV/Math/ReconstructionMatrixAccess.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
@@ -87,13 +88,25 @@ namespace DNDS::CFV
                                                                                    Diagnostics::SetupProgress progress,
                                                                                    bool packRawMatricesOnHost)
     {
+        return ConstructRecCoeffImpl(std::move(metrics), std::move(settings), capabilities, std::move(progress), packRawMatricesOnHost, {});
+    }
+    VariationalReconstructionPlan VariationalReconstructionPlan::ConstructRecCoeffImpl(FiniteVolumePlan metrics, ReconstructionSettings settings,
+                                                                                       ReconstructionCapabilities capabilities, Diagnostics::SetupProgress progress, bool packRawMatricesOnHost,
+                                                                                       std::unique_ptr<Detail::ReconstructionMigration> migration)
+    {
         auto completeStage = progress.Stage("VR/complete");
         auto geometry = metrics._data;
         // Capability differences change payload construction and diagnostics
         // collectives. This is required protocol agreement, not optional safety.
         const auto &storage = settings.storage;
-        const bool packB = packRawMatricesOnHost && storage.PackedRawB();
-        const bool packInverse = packRawMatricesOnHost && storage.PackedInverse();
+        const bool imported = bool(migration);
+        const bool inheritedDiagnostics = imported && migration->aggregateDiagnostics.has_value();
+        const bool packB = storage.PackedRawB() && (migration ? migration->floats.count("rawMatrixB32") != 0 : packRawMatricesOnHost);
+        const bool packInverse = storage.PackedInverse() && (migration ? migration->floats.count("localInverse32") != 0 : packRawMatricesOnHost);
+        const auto table = [&](const char *name, const R::RowLayout &layout, R::AllocationOptions allocation = {})
+        { return imported ? migration->Take<real>(name) : R::Array<real>(layout, R::Device::Host(), allocation); };
+        const auto floatTable = [&](const char *name, const R::RowLayout &layout)
+        { return imported ? migration->Take<float>(name) : R::Array<float>(layout, R::Device::Host(), storage.Allocation()); };
         const int mode = capabilities.Mask() | (int(packB) << 5) | (int(packInverse) << 6);
         int modes[]{mode, -mode};
         MPI_Allreduce(MPI_IN_PLACE, modes, 2, MPI_INT, MPI_MIN, geometry->communication->Communicator());
@@ -150,9 +163,9 @@ namespace DNDS::CFV
             const auto original = originalRead->View<R::FixedRows<1>>();
 
             // Count rows in parallel, then publish deterministic stable offsets.
-            std::vector<index> incidenceCounts(static_cast<size_t>(nCell));
             std::vector<index> boundaryCounts(static_cast<size_t>(nCell));
-            std::vector<index> cellOffsets(static_cast<size_t>(nCell + 1));
+            const auto incidenceRead = metrics.CellFaceOffsets().Read();
+            const auto offsets = incidenceRead.View<R::FixedRows<1>>();
             std::vector<uint8_t> active(size_t(nFace), 0); // local faces only
             index incidences = 0, boundaryCount = 0;
             {
@@ -160,7 +173,6 @@ namespace DNDS::CFV
             OMP::ForSetupRows(0, nCell, [&](index iCell)
             {
                 const auto faces = mesh.CellFaces(iCell);
-                incidenceCounts[size_t(iCell)] = index(faces.size());
                 index boundaries = 0;
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
@@ -170,9 +182,7 @@ namespace DNDS::CFV
                 }
                 boundaryCounts[size_t(iCell)] = boundaries;
             });
-            incidences = OMP::ExclusivePrefixRows<LocalIndex>(
-                nCell, [&](index row) noexcept { return incidenceCounts[size_t(row)]; },
-                [&](index row, index value) noexcept { cellOffsets[size_t(row)] = value; }, "CFV reconstruction incidence offsets");
+            incidences = offsets(nCell, 0);
             boundaryCount = OMP::ExclusivePrefixRows<LocalIndex>(
                 nCell, [&](index row) noexcept { return boundaryCounts[size_t(row)]; },
                 [](index, index) noexcept {}, "CFV reconstruction boundary point offsets");
@@ -183,41 +193,39 @@ namespace DNDS::CFV
                                         (parents[1] >= 0 && parents[1] < nCell);
             });
             }
-            data->moments = R::Array<real>(R::RowLayout::Dense(mesh.NumCellProc(), n + 1));
+            data->moments = table("moments", R::RowLayout::Dense(mesh.NumCellProc(), n + 1));
             data->moments.SetName("CFV/quadrature/cellMoments", DNDS_ALLOCATION_SITE());
-            data->offsets = R::Array<LocalIndex>(R::RowLayout::Dense(nCell + 1, 1));
             data->faces = R::Array<LocalIndex>(R::RowLayout::Dense(incidences, 1));
             data->neighbors = metrics.PackedFaceNeighbors(incidences);
             data->boundaryOffsets = R::Array<LocalIndex>(R::RowLayout::Dense(incidences + 1, 1));
-            data->offsets.SetName("CFV/offsets", DNDS_ALLOCATION_SITE());
             data->faces.SetName("CFV/faces", DNDS_ALLOCATION_SITE());
             data->boundaryOffsets.SetName("CFV/boundaryOffsets", DNDS_ALLOCATION_SITE());
             // Central operation-to-storage dependency table. Do not construct
             // full tables and discard them after setup: that retains peak cost.
             if (capabilities.sweeps && !rawSweep)
             {
-                data->matrixAInvB.emplace(storage.Layout(incidences, n * n), R::Device::Host(), storage.Allocation());
-                data->vectorAInvB.emplace(storage.Layout(incidences, n), R::Device::Host(), storage.Allocation());
-                data->boundaryInjection.emplace(storage.Layout(boundaryCount, n), R::Device::Host(), storage.Allocation());
+                data->matrixAInvB.emplace(table("matrixAInvB", storage.Layout(incidences, n * n), storage.Allocation()));
+                data->vectorAInvB.emplace(table("vectorAInvB", storage.Layout(incidences, n), storage.Allocation()));
+                data->boundaryInjection.emplace(table("boundaryInjection", storage.Layout(boundaryCount, n), storage.Allocation()));
             }
             if (capabilities.wbap)
-                data->secondary.emplace(R::RowLayout::Dense(incidences, n * n));
+                data->secondary.emplace(table("secondary", R::RowLayout::Dense(incidences, n * n)));
             if (capabilities.linearSystem)
             {
-                data->localMatrix.emplace(R::RowLayout::Dense(nCell, n * n));
-                data->rawMatrixB.emplace(R::RowLayout::Dense(incidences, n * n));
-                data->rawVectorB.emplace(R::RowLayout::Dense(incidences, n));
-                data->rawBoundaryInjection.emplace(R::RowLayout::Dense(boundaryCount, n));
+                data->localMatrix.emplace(table("localMatrix", R::RowLayout::Dense(nCell, n * n)));
+                data->rawMatrixB.emplace(table("rawMatrixB", R::RowLayout::Dense(incidences, n * n)));
+                data->rawVectorB.emplace(table("rawVectorB", R::RowLayout::Dense(incidences, n)));
+                data->rawBoundaryInjection.emplace(table("rawBoundaryInjection", R::RowLayout::Dense(boundaryCount, n)));
             }
             if (rawSweep)
             {
                 const auto layout = storage.Layout(storage.faceCoupling ? nFace : incidences, n * n);
                 if (packB)
-                    data->rawMatrixB32.emplace(layout, R::Device::Host(), storage.Allocation());
+                    data->rawMatrixB32.emplace(floatTable("rawMatrixB32", layout));
                 else
-                    data->rawMatrixB.emplace(layout, R::Device::Host(), storage.Allocation());
-                data->rawVectorB.emplace(storage.Layout(incidences, n), R::Device::Host(), storage.Allocation());
-                data->rawBoundaryInjection.emplace(storage.Layout(boundaryCount, n), R::Device::Host(), storage.Allocation());
+                    data->rawMatrixB.emplace(table("rawMatrixB", layout, storage.Allocation()));
+                data->rawVectorB.emplace(table("rawVectorB", storage.Layout(incidences, n), storage.Allocation()));
+                data->rawBoundaryInjection.emplace(table("rawBoundaryInjection", storage.Layout(boundaryCount, n), storage.Allocation()));
                 if (storage.faceCoupling)
                     data->rawFaceSide.emplace(R::RowLayout::Dense(incidences, 1));
             }
@@ -227,12 +235,12 @@ namespace DNDS::CFV
                                         ? storage.Layout(nCell, storage.inverseTriangle ? n * (n + 1) / 2 : n * n)
                                         : R::RowLayout::Dense(nCell, n * n);
                 if (packInverse)
-                    data->localInverse32.emplace(layout, R::Device::Host(), storage.Allocation());
+                    data->localInverse32.emplace(floatTable("localInverse32", layout));
                 else
-                    data->localInverse.emplace(layout, R::Device::Host(), storage.Allocation());
+                    data->localInverse.emplace(table("localInverse", layout, storage.Allocation()));
             }
-            if (capabilities.inverseDiagnostics)
-                data->inverseConditions.emplace(R::RowLayout::Dense(nCell, 4));
+            if (capabilities.inverseDiagnostics && !inheritedDiagnostics)
+                data->inverseConditions.emplace(table("inverseConditions", R::RowLayout::Dense(nCell, 4)));
             // Match the placed sweep table names so host and device reports group the same operators.
             const auto nameTable = [](const auto &table, const char *name)
             {
@@ -288,7 +296,7 @@ namespace DNDS::CFV
             // Only requested face-system blocks exist. This is preparation
             // scratch, released before returning the immutable plan.
             std::optional<R::Array<real>> systems;
-            if (faceSystem.width)
+            if (faceSystem.width && !imported)
             {
                 systems.emplace(R::RowLayout::Dense(nFace, faceSystem.width));
                 systems->SetName("CFV/setup/faceSystems", DNDS_ALLOCATION_SITE());
@@ -296,7 +304,7 @@ namespace DNDS::CFV
             }
             auto momentWrite = data->moments.Write();
             const auto moment = momentWrite.View<R::TableRows>();
-            const bool needHalfBoxes = faceSystem.width &&
+            const bool needHalfBoxes = !imported && faceSystem.width &&
                 settings.functional.scaleType == ReconstructionFunctionalSettings::LengthScale::MeanAACBB;
             R::Array<real> halfBoxStorage(R::RowLayout::Dense(needHalfBoxes ? mesh.NumCellProc() : 0, 3));
             halfBoxStorage.SetName("CFV/setup/halfBoxes", DNDS_ALLOCATION_SITE());
@@ -305,7 +313,7 @@ namespace DNDS::CFV
             const auto halfBoxes = halfBoxWrite.View<R::FixedRows<3>>();
             {
             auto setupStage = progress.Stage("VR/moments");
-            OMP::ForSetupRows(0, mesh.NumCellProc(), [&](index iCell)
+            OMP::ForSetupRows(imported ? nCell : 0, mesh.NumCellProc(), [&](index iCell)
             {
                 SmallMatrix full;
                 tSmallCoords coords;
@@ -349,7 +357,7 @@ namespace DNDS::CFV
             auto setupStage = progress.Stage("VR/face-systems");
             OMP::ForSetupRows(0, nFace, [&](index iFace)
             {
-                if (!active[size_t(iFace)]) return;
+                if (imported || !active[size_t(iFace)]) return;
                 if (!faceSystem.width) return;
                 SmallMatrix left, right, weighted, aL, aR, bLR, secondaryL, secondaryR;
                 tSmallCoords coords;
@@ -475,10 +483,10 @@ namespace DNDS::CFV
                 }
             });
             }
-            auto offsetsWrite = data->offsets.Write(), facesWrite = data->faces.Write();
+            auto facesWrite = data->faces.Write();
             auto bOffsetsWrite = data->boundaryOffsets.Write(), bPointsWrite = data->boundaryPoints.Write();
             OptionalTableWriter matrixWrite(data->matrixAInvB), vectorWrite(data->vectorAInvB), secondaryWrite(data->secondary), injectionWrite(data->boundaryInjection);
-            const auto offsets = offsetsWrite.View<R::FixedRows<1>>(), faces = facesWrite.View<R::FixedRows<1>>();
+            const auto faces = facesWrite.View<R::FixedRows<1>>();
             const auto bOffsets = bOffsetsWrite.View<R::FixedRows<1>>();
             const auto bPoints = bPointsWrite.View<R::FixedRows<4>>();
             const auto matrices = matrixWrite.values, vectors = vectorWrite.values, secondaries = secondaryWrite.values, injections = injectionWrite.values;
@@ -487,8 +495,7 @@ namespace DNDS::CFV
             std::vector<index> entryBoundaryCounts(static_cast<size_t>(incidences));
             OMP::ForSetupRows(0, nCell, [&](index iCell)
             {
-                offsets(iCell, 0) = cellOffsets[size_t(iCell)];
-                index iEntry = cellOffsets[size_t(iCell)];
+                index iEntry = offsets(iCell, 0);
                 const auto c2f = mesh.CellFaces(iCell);
                 for (index slot = 0; slot < c2f.size(); ++slot, ++iEntry)
                 {
@@ -499,7 +506,6 @@ namespace DNDS::CFV
                             : 0;
                 }
             });
-            offsets(nCell, 0) = incidences;
             const index publishedBoundaryCount = OMP::ExclusivePrefixRows(
                 incidences, [&](index row) noexcept { return entryBoundaryCounts[size_t(row)]; },
                 [&](index row, index value) noexcept { bOffsets(row, 0) = value; });
@@ -519,6 +525,8 @@ namespace DNDS::CFV
                 index iEntry = offsets(iCell, 0), iBoundary = bOffsets(iEntry, 0);
                 A.setZero(n, n);
                 const auto c2f = mesh.CellFaces(iCell);
+                if (!imported)
+                {
                 for (index slot = 0; faceSystem.a >= 0 && slot < c2f.size(); ++slot)
                 {
                     const index iFace = c2f[slot];
@@ -559,6 +567,7 @@ namespace DNDS::CFV
                     conditions(iCell, 2) = spectrum.retainedCondition;
                     conditions(iCell, 3) = spectrum.relativeCutoff;
                 }
+                }
                 index boundaryOrdinal = 0;
                 for (index slot = 0; slot < c2f.size(); ++slot, ++iEntry)
                 {
@@ -570,7 +579,7 @@ namespace DNDS::CFV
                     const tGPoint rotation = Detail::OtherFrameInCell(mesh, iFace, side);
                     Eigen::Map<tGPoint>(rotations[iEntry].data()) = rotation;
                     rotationActive(iEntry, 0) = !rotation.isApprox(tGPoint::Identity(), 1e-14);
-                    if (capabilities.wbap)
+                    if (capabilities.wbap && !imported)
                     {
                         auto secondary = Eigen::Map<Matrix>(secondaries[iEntry].data(), n, n);
                         secondary.setZero();
@@ -587,7 +596,7 @@ namespace DNDS::CFV
                             scaleSecondary(iCell, secondary);
                         }
                     }
-                    if (capabilities.sweeps || capabilities.linearSystem)
+                    if (!imported && (capabilities.sweeps || capabilities.linearSystem))
                     {
                         // Retain originals only when requested. A bounded local
                         // scratch block gives sweeps the same Map/product shape;
@@ -644,7 +653,7 @@ namespace DNDS::CFV
                     if (other == UnInitIndex)
                         for (index iQ = faceOffset(iFace, 0); iQ < faceOffset(iFace + 1, 0); ++iQ, ++iBoundary)
                         {
-                            if (capabilities.sweeps || capabilities.linearSystem)
+                            if (!imported && (capabilities.sweeps || capabilities.linearSystem))
                             {
                                 basis(iCell, {point(iQ, 0), point(iQ, 1), point(iQ, 2)}, left);
                                 auto rawInjection = Eigen::Map<Eigen::VectorXd>(capabilities.linearSystem ? rawInjections[iBoundary].data() : rawVectorScratch.data(), n);
@@ -675,7 +684,7 @@ namespace DNDS::CFV
             // diagnostics, not atomics inside each inverse/face arithmetic path.
             for (index i = 0; i < incidences; ++i)
                 data->hasRotatedPeriodicity |= bool(rotationActive(i, 0));
-            if (capabilities.inverseDiagnostics)
+            if (capabilities.inverseDiagnostics && !inheritedDiagnostics)
                 for (index iCell = 0; iCell < nCell; ++iCell)
                 {
                     auto &summary = data->inverseDiagnostics;
@@ -700,7 +709,9 @@ namespace DNDS::CFV
             geometry->communication->LocalStage([&]
                                                 { Detail::PrepareFaceBasis(*data, *geometry); });
         }
-        if (capabilities.inverseDiagnostics)
+        if (inheritedDiagnostics)
+            data->inverseDiagnostics = *migration->aggregateDiagnostics;
+        else if (capabilities.inverseDiagnostics)
         {
             auto &summary = data->inverseDiagnostics;
             index local[]{summary.cells, summary.filteredCells, summary.discardedModes, summary.rankZeroCells}, global[4]{};

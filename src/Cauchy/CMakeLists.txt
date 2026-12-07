@@ -4,6 +4,7 @@ set(CPPS
     Core/DomainExecutionContext.cpp
     Core/NumericalReductions.cpp
     Core/DomainComponents.cpp
+    Core/Domain_Migration.cpp
     Core/Domain_Operations.cpp
     Core/DomainStateSnapshot.cpp
     Core/Domain.cpp
@@ -15,6 +16,7 @@ set(CPPS
     Core/ConnectedPressureGauge.cpp
     Core/Simulation.cpp
     Core/Simulation_Advance.cpp
+    Core/Simulation_Migration.cpp
 
     Config/SimulationConfig.cpp
     Config/RestartConfiguration.cpp
@@ -86,6 +88,7 @@ set(CPPS
     Discretization/FiniteVolume_Evaluation.cpp
     Discretization/FiniteVolume_Profiling.cpp
     Discretization/FiniteVolume_ReconstructionState.cpp
+    Discretization/FiniteVolume_Migration.cpp
     Discretization/FiniteVolume_ReconstructionRestore.cpp
     Discretization/FiniteVolume_BoundaryInputs.cpp
     Discretization/FiniteVolume_BoundaryQueued.cpp
@@ -113,7 +116,6 @@ set(CPPS
     Discretization/FiniteVolume_PrepareAuxValues.cpp
     Discretization/FiniteVolume_TimeStep.cpp
     Discretization/FiniteVolume_InitializeField.cpp
-    Discretization/WallDistanceSamples.cpp
     Discretization/PerfectGasKernelPoint.cpp
 
     Implicit/LinearPattern.cpp

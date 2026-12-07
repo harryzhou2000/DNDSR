@@ -29,11 +29,13 @@ namespace DNDS::CFV
             bool fp64TensorCore = false;
             bool tf32TensorCore = false;
             std::optional<Algebra::DofSpace> dofs;
+            std::optional<FiniteVolumePlan> metrics;
             std::shared_ptr<R::CommunicationContext> communication;
             std::optional<R::RowTransferPlan> halo;
             std::vector<ResidentBufferInfo> buffers;
             std::vector<R::Array<real>> realArrays;
             std::vector<R::Array<float>> floatArrays;
+            std::vector<std::string> realArrayNames, floatArrayNames;
             std::vector<R::Array<index>> indexArrays;
             std::vector<R::Array<std::int32_t>> index32Arrays;
             std::vector<R::Array<uint8_t>> byteArrays;
@@ -46,6 +48,9 @@ namespace DNDS::CFV
             std::vector<R::Array<std::int32_t>::ReadLease> index32Reads;
             std::vector<R::Array<uint8_t>::ReadLease> byteReads;
             std::vector<R::Array<FacePeriodicParameters>::ReadLease> periodicReads;
+            std::vector<R::Array<real>::ReadLease> borrowedRealReads;
+            std::vector<R::Array<index>::ReadLease> borrowedIndexReads;
+            std::vector<R::Array<std::int32_t>::ReadLease> borrowedIndex32Reads;
             std::shared_ptr<const FiniteVolumeData::BoundaryFlags> sharedBoundaryFlags;
             R::Array<real> empty;
             ReconstructionDeviceView view;
@@ -53,8 +58,9 @@ namespace DNDS::CFV
             FiniteVolumeHostView metricView;
             ReconstructionBasisHostView basisView;
             ReconstructionPointBasisView pointBasisView;
-            std::optional<R::Array<real>> samplingMoments, samplingCellCent, samplingCellScale;
-            std::optional<R::Array<real>> samplingFaceBasis;
+            std::optional<size_t> samplingMoments;
+            std::optional<FiniteVolumeRead> metricRead;
+            std::optional<size_t> samplingFaceBasis;
             std::shared_ptr<Geom::UnstructuredMeshSnapshot> mesh;
             ReconstructionPlacementData(const std::shared_ptr<const ReconstructionData> &source, R::Device placement,
                                         ReconstructionResidencyOptions requested)
@@ -69,6 +75,26 @@ namespace DNDS::CFV
                 capabilities.sweeps = capabilities.sweeps && requested.sweeps;
             }
             template <class T>
+            R::ArrayView<const T> Borrow(const R::Array<T> &array, R::ExecutionContext context)
+            {
+                if constexpr (std::is_same_v<T, real>)
+                {
+                    borrowedRealReads.push_back(array.Read(context));
+                    return borrowedRealReads.back().View();
+                }
+                else if constexpr (std::is_same_v<T, index>)
+                {
+                    borrowedIndexReads.push_back(array.Read(context));
+                    return borrowedIndexReads.back().View();
+                }
+                else
+                {
+                    static_assert(std::is_same_v<T, std::int32_t>);
+                    borrowedIndex32Reads.push_back(array.Read(context));
+                    return borrowedIndex32Reads.back().View();
+                }
+            }
+            template <class T>
             R::ArrayView<const T> Add(const char *name, const R::Array<T> &input, R::ExecutionContext context, R::AllocationOptions allocation = {})
             {
                 // Explicit placement preserves requested base alignment; To()
@@ -80,12 +106,14 @@ namespace DNDS::CFV
                 if constexpr (std::is_same_v<T, real>)
                 {
                     realArrays.push_back(std::move(array));
+                    realArrayNames.emplace_back(name);
                     realReads.push_back(realArrays.back().Read({device, nullptr}));
                     return realReads.back().View();
                 }
                 else if constexpr (std::is_same_v<T, float>)
                 {
                     floatArrays.push_back(std::move(array));
+                    floatArrayNames.emplace_back(name);
                     floatReads.push_back(floatArrays.back().Read({device, nullptr}));
                     return floatReads.back().View();
                 }
@@ -213,6 +241,55 @@ namespace DNDS::CFV
         DNDS_check_throw_info(_device, "reconstruction plan has no device placement");
         return _device->settings;
     }
+    bool VariationalReconstructionPlan::CanExportMigrationTables() const
+    {
+        return !_device || (!_device->view.quantized && _device->samplingMoments.has_value());
+    }
+    const FiniteVolumePlan &VariationalReconstructionPlan::MigrationMetrics() const
+    {
+        return _device ? *_device->metrics : _data->metrics;
+    }
+    void VariationalReconstructionPlan::VisitMigrationTables(
+        const std::function<void(const R::Array<real> &, const std::string &)> &values,
+        const std::function<void(const R::Array<float> &, const std::string &)> &floats) const
+    {
+        if (_device)
+        {
+            for (size_t i = 0; i < _device->realArrays.size(); ++i)
+            {
+                const auto &name = _device->realArrayNames.at(i);
+                if (name == "quadrature/cellMoments")
+                    values(_device->realArrays[i], "moments");
+                else if (name == "matrixAInvB" || name == "vectorAInvB" || name == "boundaryInjection" ||
+                         name == "rawMatrixB" || name == "rawVectorB" || name == "rawBoundaryInjection" ||
+                         name == "localInverse" || name == "secondary")
+                    values(_device->realArrays[i], name);
+            }
+            for (size_t i = 0; i < _device->floatArrays.size(); ++i)
+                if (_device->floatArrayNames[i] == "rawMatrixB32" || _device->floatArrayNames[i] == "localInverse32")
+                    floats(_device->floatArrays[i], _device->floatArrayNames[i]);
+            return;
+        }
+        values(_data->moments, "moments");
+#define DNDS_VISIT_REAL(name) \
+    if (_data->name)          \
+    values(*_data->name, #name)
+        DNDS_VISIT_REAL(localMatrix);
+        DNDS_VISIT_REAL(localInverse);
+        DNDS_VISIT_REAL(inverseConditions);
+        DNDS_VISIT_REAL(matrixAInvB);
+        DNDS_VISIT_REAL(vectorAInvB);
+        DNDS_VISIT_REAL(secondary);
+        DNDS_VISIT_REAL(rawMatrixB);
+        DNDS_VISIT_REAL(rawVectorB);
+        DNDS_VISIT_REAL(rawBoundaryInjection);
+        DNDS_VISIT_REAL(boundaryInjection);
+#undef DNDS_VISIT_REAL
+        if (_data->rawMatrixB32)
+            floats(*_data->rawMatrixB32, "rawMatrixB32");
+        if (_data->localInverse32)
+            floats(*_data->localInverse32, "localInverse32");
+    }
     ReconstructionCapabilities VariationalReconstructionPlan::PlacementCapabilities() const
     {
         DNDS_check_throw_info(_device, "reconstruction plan has no device placement");
@@ -328,7 +405,11 @@ namespace DNDS::CFV
         DNDS_check_throw_info(options.sweeps || (!view.packedRawB && !view.packedInverse),
                               "independent raw matrix storage requires resident relaxation sweeps");
 #define DNDS_REC_ADD(member) view.member = result->Add(#member, host.member, context)
-        DNDS_REC_ADD(offsets);
+        const Math::TaylorBasis requiredBasis(Metrics().Dimension(), Settings().maxOrder);
+        const bool directBasis = options.basis && (options.arbitraryPointSampling || !Settings().cacheDiffBase ||
+                                                   host.cachedDerivatives < requiredBasis.DerivativeNumber(options.basisDerivativeOrder));
+        result->metrics.emplace(sharedMetrics ? *sharedMetrics : host.metrics.PlacedReconstructionGeometry(device, context, options.metrics, directBasis, options.basis && Settings().cacheDiffBase, host.capabilities.wbap));
+        view.offsets = result->Borrow(result->metrics->CellFaceOffsets(), context);
         std::optional<R::Array<index>> sharedNeighbors;
         if (sharedMetrics)
         {
@@ -409,65 +490,19 @@ namespace DNDS::CFV
         result->faces = metric.faceOffsets.RowCount() - 1;
         if (options.metrics)
         {
-            const auto cellVolume = result->Add("quadrature/cellVolume", metric.cellVolume, context);
-            const auto cellCent = result->Add("quadrature/cellCent", metric.cellCent, context);
-            result->samplingCellCent = result->realArrays.back();
-            const auto cellBary = result->Add("quadrature/cellBary", metric.cellBary, context);
-            const auto cellScale = result->Add("quadrature/cellScale", metric.cellScale, context);
-            result->samplingCellScale = result->realArrays.back();
-            const auto cellMaxLen = result->Add("quadrature/cellMaxLenScale", metric.cellMaxLenScale, context);
-            const auto offsets = result->Add("faceOffsets", metric.faceOffsets, context);
-            const auto quadrature = result->Add("faceQuadrature", metric.faceQuadrature, context);
-            const auto radial = result->Add("radialMoment", metric.radialMoment, context);
-            const auto faceCent = result->Add("faceCent", metric.faceCent, context);
-            const auto faceMeanNorm = result->Add("faceMeanNorm", metric.faceMeanNorm, context);
-            const auto faceArea = result->Add("faceArea", metric.faceArea, context);
-            const auto periodicCodes = result->Add("facePeriodicCodes", metric.facePeriodicCodes, context);
-            const auto periodicParams = result->Add("periodicParameters", metric.periodicParameters, context);
-            result->metricView = {R::Detail::ProjectView<const real, false, R::FixedRows<1>>(cellVolume, metric.cellVolume.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<3>>(cellCent, metric.cellCent.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<3>>(cellBary, metric.cellBary.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<1>>(cellScale, metric.cellScale.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<1>>(cellMaxLen, metric.cellMaxLenScale.Layout()),
-                                  R::Detail::ProjectView<const LocalIndex, false, R::FixedRows<1>>(offsets, metric.faceOffsets.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<7>>(quadrature, metric.faceQuadrature.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<3>>(radial, metric.radialMoment.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<3>>(faceCent, metric.faceCent.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<3>>(faceMeanNorm, metric.faceMeanNorm.Layout()),
-                                  R::Detail::ProjectView<const real, false, R::FixedRows<1>>(faceArea, metric.faceArea.Layout()),
-                                  {R::Detail::ProjectView<const uint8_t, false, R::FixedRows<1>>(periodicCodes, metric.facePeriodicCodes.Layout()),
-                                   R::Detail::ProjectView<const FacePeriodicParameters, false, R::FixedRows<1>>(periodicParams, metric.periodicParameters.Layout())}};
+            result->metricRead.emplace(result->metrics->AcquireRead(context));
+            result->metricView = result->metricRead->View();
         }
         if (host.capabilities.wbap && metric.boundaryFlags)
         {
-            if (sharedMetrics)
-            {
-                result->sharedBoundaryFlags = sharedMetrics->_data->boundaryFlags;
-                view.boundaryFlags = result->sharedBoundaryFlags->View();
-            }
-            else
-            {
-                const auto flags = result->Add("boundary/flags", metric.boundaryFlags->flags, context);
-                const auto starts = result->Add("boundary/cellStarts", metric.boundaryFlags->cellStarts, context);
-                const real *normals = options.metrics ? result->metricView.faceMeanNorm.data : result->Add("boundary/faceMeanNorm", metric.faceMeanNorm, context).data;
-                view.boundaryFlags = {flags.data, starts.data, normals};
-            }
+            result->sharedBoundaryFlags = result->metrics->_data->boundaryFlags;
+            view.boundaryFlags = result->sharedBoundaryFlags->View();
             result->metricView.boundaryFlags = view.boundaryFlags;
         }
         if (options.arbitraryPointSampling)
         {
             result->Add("quadrature/cellMoments", host.moments, context);
-            result->samplingMoments = result->realArrays.back();
-            if (!result->samplingCellCent)
-            {
-                result->Add("quadrature/cellCent", metric.cellCent, context);
-                result->samplingCellCent = result->realArrays.back();
-            }
-            if (!result->samplingCellScale)
-            {
-                result->Add("quadrature/cellScale", metric.cellScale, context);
-                result->samplingCellScale = result->realArrays.back();
-            }
+            result->samplingMoments = result->realArrays.size() - 1;
         }
         if (options.basis)
         {
@@ -479,10 +514,10 @@ namespace DNDS::CFV
             if (pointBasis.cachedDerivatives)
             {
                 const auto basis = result->Add("quadrature/face/basis", host.faceBasis, context);
-                result->samplingFaceBasis = result->realArrays.back();
+                result->samplingFaceBasis = result->realArrays.size() - 1;
                 pointBasis.cached = R::Detail::ProjectView<const real, false, R::TableRows>(basis, host.faceBasis.Layout());
                 const auto offsets = options.metrics ? result->metricView.faceOffsets
-                                                     : R::Detail::ProjectView<const LocalIndex, false, R::FixedRows<1>>(result->Add("faceOffsets", metric.faceOffsets, context), metric.faceOffsets.Layout());
+                                                     : R::Detail::ProjectView<const LocalIndex, false, R::FixedRows<1>>(result->Borrow(result->metrics->FaceOffsets(), context), metric.faceOffsets.Layout());
                 result->basisView = {pointBasis.cached, offsets, host.n, host.cachedDerivatives};
             }
             // A face-center trace can be off the cached quadrature rule even
@@ -493,26 +528,16 @@ namespace DNDS::CFV
                 if (!result->samplingMoments)
                 {
                     result->Add("quadrature/cellMoments", host.moments, context);
-                    result->samplingMoments = result->realArrays.back();
-                }
-                if (!result->samplingCellCent)
-                {
-                    result->Add("quadrature/cellCent", metric.cellCent, context);
-                    result->samplingCellCent = result->realArrays.back();
-                }
-                if (!result->samplingCellScale)
-                {
-                    result->Add("quadrature/cellScale", metric.cellScale, context);
-                    result->samplingCellScale = result->realArrays.back();
+                    result->samplingMoments = result->realArrays.size() - 1;
                 }
                 // Add retains immutable read leases with this publication;
                 // these handles also seed the PP/source placement memo.
-                const auto moments = result->samplingMoments->Read(context);
-                const auto cents = result->samplingCellCent->Read(context);
-                const auto scales = result->samplingCellScale->Read(context);
+                const auto moments = result->realArrays.at(*result->samplingMoments).Read(context);
+                const auto cents = result->Borrow(result->metrics->CellCenters(), context);
+                const auto scales = result->Borrow(result->metrics->CellScales(), context);
                 pointBasis.moments = moments.View<R::TableRows, false>();
-                pointBasis.cellCent = cents.View<R::FixedRows<3>, false>();
-                pointBasis.cellScale = scales.View<R::FixedRows<1>, false>();
+                pointBasis.cellCent = R::Detail::ProjectView<const real, false, R::FixedRows<3>>(cents, result->metrics->CellCenters().Layout());
+                pointBasis.cellScale = R::Detail::ProjectView<const real, false, R::FixedRows<1>>(scales, result->metrics->CellScales().Layout());
             }
         }
         if (options.mesh)
@@ -534,7 +559,7 @@ namespace DNDS::CFV
         if (!_device->settings.cacheDiffBase)
             return _device->empty;
         DNDS_check_throw_info(_device->samplingFaceBasis, "resident face sampling basis was not requested at reconstruction placement");
-        return *_device->samplingFaceBasis;
+        return _device->realArrays.at(*_device->samplingFaceBasis);
     }
     const R::Array<real> &VariationalReconstructionPlan::SamplingMoments() const
     {
@@ -542,25 +567,25 @@ namespace DNDS::CFV
         if (!_device)
             return _data->moments;
         DNDS_check_throw_info(_device->samplingMoments, "resident moments require direct-basis or arbitrary-point sampling placement");
-        return *_device->samplingMoments;
+        return _device->realArrays.at(*_device->samplingMoments);
     }
     const R::Array<real> &VariationalReconstructionPlan::SamplingCellCenters() const
     {
         Validate();
         if (!_device)
             return _data->metrics._data->cellCent;
-        DNDS_check_throw_info(_device->samplingCellCent,
+        DNDS_check_throw_info(_device->metrics,
                               "resident cell centers require direct-basis, metric or arbitrary-point sampling placement");
-        return *_device->samplingCellCent;
+        return _device->metrics->CellCenters();
     }
     const R::Array<real> &VariationalReconstructionPlan::SamplingCellScales() const
     {
         Validate();
         if (!_device)
             return _data->metrics._data->cellScale;
-        DNDS_check_throw_info(_device->samplingCellScale,
+        DNDS_check_throw_info(_device->metrics,
                               "resident cell scales require direct-basis, metric or arbitrary-point sampling placement");
-        return *_device->samplingCellScale;
+        return _device->metrics->CellScales();
     }
     R::Device VariationalReconstructionPlan::Device() const
     {

@@ -494,6 +494,15 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Extra collective halo-publication audits; default off, also disabled by implicit.collectiveChecks=false"
+              },
+              "redistributionSetup": {
+                "type": "string",
+                "enum": [
+                  "rebuild",
+                  "rebuildOperators",
+                  "migrate"
+                ],
+                "description": "Finest nonlinear-boundary redistribution: rebuild all derived data (default), rebuildOperators after migrating eligible FV geometry, or migrate compatible CFV operator data too. Live solution and time history always migrate; routing, solvers and scratch always rebuild."
               }
             }
           },
@@ -3343,6 +3352,15 @@
               "type": "boolean",
               "default": false,
               "description": "Extra collective halo-publication audits; default off, also disabled by implicit.collectiveChecks=false"
+            },
+            "redistributionSetup": {
+              "type": "string",
+              "enum": [
+                "rebuild",
+                "rebuildOperators",
+                "migrate"
+              ],
+              "description": "Finest nonlinear-boundary redistribution: rebuild all derived data (default), rebuildOperators after migrating eligible FV geometry, or migrate compatible CFV operator data too. Live solution and time history always migrate; routing, solvers and scratch always rebuild."
             }
           }
         },
@@ -6217,6 +6235,15 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Extra collective halo-publication audits; default off, also disabled by implicit.collectiveChecks=false"
+                  },
+                  "redistributionSetup": {
+                    "type": "string",
+                    "enum": [
+                      "rebuild",
+                      "rebuildOperators",
+                      "migrate"
+                    ],
+                    "description": "Finest nonlinear-boundary redistribution: rebuild all derived data (default), rebuildOperators after migrating eligible FV geometry, or migrate compatible CFV operator data too. Live solution and time history always migrate; routing, solvers and scratch always rebuild."
                   }
                 }
               },

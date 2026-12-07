@@ -55,7 +55,7 @@ namespace DNDS::CFV
         static ReconstructionAMGPlan Prepare(const VariationalReconstructionPlan &source,
                                              Runtime::ExecutionContext context,
                                              ReconstructionAMGStorage storage = ReconstructionAMGStorage::PublicUpload,
-                                             Algebra::AmgXSettings settings = {});
+                                             Algebra::AmgXSettings settings = {}, const FiniteVolumePlan *sharedMetrics = nullptr);
         ReconstructionAMGWorkspace BuildWorkspace(index components) const;
         ReconstructionBoundaryValues PlaceBoundaryValues(const ReconstructionBoundaryValues &) const;
         /** @brief One fixed zero-start AMG defect correction into distinct output.

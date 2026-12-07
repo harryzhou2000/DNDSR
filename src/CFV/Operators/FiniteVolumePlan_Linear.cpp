@@ -20,7 +20,7 @@ namespace DNDS::CFV
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> x{owned.View<R::UniformTableRows>(), ghost.View<R::UniformTableRows>()};
         auto write = output.Owned().Write();
         const auto y = write.View<R::UniformTableRows>();
-        auto offsetRead = _data->offsets.Read();
+        auto offsetRead = _data->metrics.CellFaceOffsets().Read();
         auto neighborRead = _data->neighbors.Read();
         auto rotationRead = _data->neighborRotation.Read();
         auto rotationActiveRead = _data->neighborRotationActive.Read();
@@ -63,7 +63,7 @@ namespace DNDS::CFV
         const auto bc = boundaryRead.View<R::TableRows>();
         auto write = output.Owned().Write();
         const auto y = write.View<R::UniformTableRows>();
-        auto offsetRead = _data->offsets.Read(), boundaryOffsetRead = _data->boundaryOffsets.Read();
+        auto offsetRead = _data->metrics.CellFaceOffsets().Read(), boundaryOffsetRead = _data->boundaryOffsets.Read();
         auto neighborRead = _data->neighbors.Read();
         auto rotationRead = _data->neighborRotation.Read();
         auto rotationActiveRead = _data->neighborRotationActive.Read();

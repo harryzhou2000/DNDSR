@@ -137,13 +137,13 @@ namespace DNDS::Cauchy
         DomainProblem &problem, DomainState &state,
         const ExecutionSettings &settings,
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-        Diagnostics::SetupProgress progress)
+        Diagnostics::SetupProgress progress, bool alreadyPlaced)
         : context(settings, std::move(workers))
     {
         {
             auto placementStage = progress.Stage("device/place");
             const auto where = context.ComputeStream().Context();
-            if (where.device != R::Device::Host())
+            if (!alreadyPlaced && where.device != R::Device::Host())
             {
                 // Mesh/CFV setup and programmable initial-value evaluation remain
                 // host operations. Place the finalized immutable plan once, then

@@ -21,7 +21,7 @@ namespace DNDS::Cauchy::CPU
     struct SourceKernelRequest
     {
         CFV::FiniteVolumeHostView metric;
-        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets;
+        Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> weights, lengths;
         SpanView<const EquationBlockReadView> blocks;
         SpanView<const EquationBlockLocation> locations;

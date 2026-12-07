@@ -80,14 +80,8 @@ namespace DNDS::Cauchy
     {
         if (!owner->quadrature.source)
             return;
-        // Geometry is frozen once by the plan before placement; workspaces
-        // share its immutable handles. No host mesh access
-        // or reconstruction setup is required for a CUDA workspace.
-        const auto &prepared = *owner->quadrature.source;
-        sourceOffsets = prepared.offsets;
-        sourceWeights = prepared.weights;
-        if (!meanOnly)
-            sourceSampling = prepared.sampling;
+        if (!meanOnly && owner->quadrature.volumeSampling)
+            sourceSampling = &*owner->quadrature.volumeSampling;
     }
     EquationDofs FiniteVolume::Workspace::BindBoundary(const EquationDofs &state, const std::vector<Field> &fields, index rows)
     {

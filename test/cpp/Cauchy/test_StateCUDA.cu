@@ -825,11 +825,11 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
             starts[size_t(iCell + 1)] = starts[size_t(iCell)] + DNDS::Geom::Elem::Quadrature(
                                                                     view.GetCellElement(iCell), DNDS::Geom::Elem::INT_ORDER_MAX)
                                                                     .GetNumPoints();
-        R::Array<C::LocalIndex> offsets(R::RowLayout::Dense(rows + 1, 1));
-        R::Array<real> points(R::RowLayout::Dense(starts.back(), 4)), cells(R::RowLayout::Dense(rows, 1));
+        R::Array<DNDS::CFV::LocalIndex> offsets(R::RowLayout::Dense(rows + 1, 1));
+        R::Array<real> points(R::RowLayout::Dense(starts.back(), 3)), weights(R::RowLayout::Dense(starts.back(), 1)), cells(R::RowLayout::Dense(rows, 1));
         {
             auto o = offsets.Write();
-            auto p = points.Write(), c = cells.Write();
+            auto p = points.Write(), w = weights.Write(), c = cells.Write();
             for (I iRow = 0; iRow <= rows; ++iRow)
                 o.View()(iRow, 0) = starts[size_t(iRow)];
             for (I iCell = 0; iCell < rows; ++iCell)
@@ -845,13 +845,13 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
                     const DNDS::Geom::tPoint point = DNDS::Geom::Elem::PPhysicsCoordD01Nj(coords, shape);
                     for (int d = 0; d < 3; ++d)
                         p.View()(starts[size_t(iCell)] + iQ, d) = point[d];
-                    p.View()(starts[size_t(iCell)] + iQ, 3) = DNDS::Geom::Elem::CellJacobianDet(dimension, coords, shape) * quadrature.GetWeight(iQ);
+                    w.View()(starts[size_t(iCell)] + iQ, 0) = DNDS::Geom::Elem::CellJacobianDet(dimension, coords, shape) * quadrature.GetWeight(iQ);
                 }
             }
         }
         const auto device = R::Device::CUDA(0);
         auto doffsets = offsets.To(device);
-        auto dpoints = points.To(device), dcells = cells.To(device);
+        auto dpoints = points.To(device), dweights = weights.To(device), dcells = cells.To(device);
         C::PerfectGas gas;
         C::RigidMotionSettings motion;
         motion.angularVelocity = {0, 0, .2};
@@ -900,8 +900,8 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
             const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
             const auto submit = [&](R::Array<K::FlowErrorReduction> &result)
             {
-                R::SubmitArrays(engine, stream, [parameters = C::PrepareFlowProfile(profile), primitive, gas, frame = frame.KernelParameters(), time](R::ExecutionContext context, auto offsets, auto points, auto cells, auto means, auto scratch, auto output, auto counter)
-                                { K::MeasureFlowError(context, {offsets, points, cells}, means, parameters, primitive, gas, frame, time, scratch, output, counter); }, R::ReadAs<R::FixedRows<1>>(doffsets), R::ReadAs<R::FixedRows<4>>(dpoints), R::ReadAs<R::FixedRows<1>>(dcells), R::ReadAs<R::TableRows>(dmeans), R::WriteAs<R::FixedRows<1>>(scratch), R::WriteAs<R::FixedRows<1>>(result), R::WriteAs<R::FixedRows<1>>(completed));
+                R::SubmitArrays(engine, stream, [parameters = C::PrepareFlowProfile(profile), primitive, gas, frame = frame.KernelParameters(), time](R::ExecutionContext context, auto offsets, auto points, auto weights, auto cells, auto means, auto scratch, auto output, auto counter)
+                                { K::MeasureFlowError(context, {offsets, points, weights, cells}, means, parameters, primitive, gas, frame, time, scratch, output, counter); }, R::ReadAs<R::FixedRows<1>>(doffsets), R::ReadAs<R::FixedRows<3>>(dpoints), R::ReadAs<R::FixedRows<1>>(dweights), R::ReadAs<R::FixedRows<1>>(dcells), R::ReadAs<R::TableRows>(dmeans), R::WriteAs<R::FixedRows<1>>(scratch), R::WriteAs<R::FixedRows<1>>(result), R::WriteAs<R::FixedRows<1>>(completed));
             };
             submit(output);
             submit(repeat); // no host visibility or scratch reallocation between submissions

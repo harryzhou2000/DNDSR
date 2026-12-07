@@ -42,7 +42,9 @@ namespace DNDS::Cauchy
     /// boundary publication. Poses are exact values for this physical stage;
     /// routeGeneration changes whenever matching is rebuilt. routeOwner pins
     /// the distributed match, return route and donor geometry snapshot after
-    /// the controller returns. Payload arrays remain owned by BoundaryInputs.
+    /// the controller returns. After same-geometry redistribution, a frozen
+    /// trace retains only its origin identity; routes and donors are rebuilt
+    /// at the next configured refresh. Payload arrays belong to BoundaryInputs.
     struct BoundaryInterfaceSource
     {
         index donorDomain = -1, receiverDomain = -1;
@@ -115,6 +117,7 @@ namespace DNDS::Cauchy
               _property(std::move(property)), _admissibility(std::move(admissibility)) {}
 
     public:
+        bool IsPublished() const { return bool(Published()); }
         /// O(1) identity of a completed publication, preserved by packet alias.
         /// This does not test live payload versions: ValidateBoundaryInputs
         /// separately rejects a write or shape edit after publication.
@@ -155,4 +158,7 @@ namespace DNDS::Cauchy
             return publication->sources;
         }
     };
+    /// Transaction-local deduplication of frozen packet publications. The cache
+    /// is released after redistribution; it never becomes another field owner.
+    using BoundaryMigrationCache = std::vector<std::pair<BoundaryInputs, BoundaryInputs>>;
 }

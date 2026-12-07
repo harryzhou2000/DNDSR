@@ -54,6 +54,8 @@ Euler exterior targets, conservative gradient traces, viscous wall laws,
 farfield switching and approximate implicit boundary derivatives.
 The [compact geometry and cell-local PP contract](architecture/CauchyCompactGeometry.md)
 describes canonical face incidence, center consumers, immutable placement and fused positivity.
+The [derived-data migration guide](architecture/DerivedDataMigration.md) defines
+FV geometry ownership, rebuild policies and live nonlinear-boundary redistribution.
 The [Cauchy positivity policy](architecture/CauchyPositivity.md) specifies
 thermal constraints, component scopes and preserved Euler repair ordering.
 The [Cauchy output contract](architecture/CauchyOutput.md) defines centralized

@@ -123,7 +123,7 @@ namespace DNDS::CFV
             u.ghost = ghost->View<R::UniformTableRows>();
         }
         auto outWrite = gradient.Owned().Write();
-        auto offsets = _data->offsets.Read(), boundaryIds = _data->boundaryIds.Read();
+        auto offsets = _data->metrics.CellFaceOffsets().Read(), boundaryIds = _data->boundaryIds.Read();
         auto weights = _data->weights.Read();
         auto codes = _data->metrics.FacePeriodicCodes().Read();
         auto parameters = _data->metrics.PeriodicParameters().Read();

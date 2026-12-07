@@ -36,11 +36,11 @@ namespace DNDS::CFV
         // Prefix each cell's incidence and physical-boundary ranges before
         // filling. Per-cell SVD setup then writes disjoint preallocated rows;
         // neither boundary ordering nor incidence summation depends on OMP.
-        data->offsets = R::Array<LocalIndex>(R::RowLayout::Dense(metrics.NumCell() + 1, 1));
         R::Array<LocalIndex> boundaryOffsets(R::RowLayout::Dense(metrics.NumCell() + 1, 1));
-        auto offsetWrite = data->offsets.Write(), boundaryOffsetWrite = boundaryOffsets.Write();
-        const auto offsets = offsetWrite.View<R::FixedRows<1>>(), boundaryStarts = boundaryOffsetWrite.View<R::FixedRows<1>>();
-        std::vector<index> entryCounts(static_cast<size_t>(metrics.NumCell()));
+        const auto offsetRead = metrics.CellFaceOffsets().Read();
+        auto boundaryOffsetWrite = boundaryOffsets.Write();
+        const auto offsets = offsetRead.View<R::FixedRows<1>>();
+        const auto boundaryStarts = boundaryOffsetWrite.View<R::FixedRows<1>>();
         std::vector<index> boundaryCounts(static_cast<size_t>(metrics.NumCell()));
         OMP::ForSetupRows(0, metrics.NumCell(), [&](index iCell)
                           {
@@ -51,13 +51,8 @@ namespace DNDS::CFV
                 if (view.CellFaceOther(iCell, face, rowsize(slot)) == UnInitIndex)
                     ++boundaries;
             }
-            entryCounts[size_t(iCell)] = index(view.CellFaces(iCell).size());
             boundaryCounts[size_t(iCell)] = boundaries; });
-        const index entries = OMP::ExclusivePrefixRows<LocalIndex>(
-            metrics.NumCell(), [&](index row) noexcept
-            { return entryCounts[size_t(row)]; },
-            [&](index row, index value) noexcept
-            { offsets(row, 0) = value; }, "CFV gradient incidence offsets");
+        const index entries = offsets(metrics.NumCell(), 0);
         const index boundaryCount = OMP::ExclusivePrefixRows<LocalIndex>(
             metrics.NumCell(), [&](index row) noexcept
             { return boundaryCounts[size_t(row)]; },
@@ -65,7 +60,6 @@ namespace DNDS::CFV
             { boundaryStarts(row, 0) = value; }, "CFV gradient boundary rows");
         data->boundaryIds = R::Array<LocalIndex>(R::RowLayout::Dense(entries, 1));
         data->weights = R::Array<real>(R::RowLayout::Dense(entries, 3));
-        data->offsets.SetName("CFV/gradient/offsets", DNDS_ALLOCATION_SITE());
         data->boundaryIds.SetName("CFV/gradient/boundaryIds", DNDS_ALLOCATION_SITE());
         data->weights.SetName("CFV/gradient/weights", DNDS_ALLOCATION_SITE());
         data->boundary.resize(size_t(boundaryCount));

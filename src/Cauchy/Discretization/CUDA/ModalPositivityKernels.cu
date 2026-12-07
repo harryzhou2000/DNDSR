@@ -362,7 +362,7 @@ namespace DNDS::Cauchy::CUDA
                                   request.coefficients.RowCount() == request.means.RowCount() &&
                                   (!request.beta.RowCount() || request.beta.RowCount() == request.means.RowCount()) &&
                                   (!request.degree.RowCount() || request.degree.RowCount() == request.means.RowCount()) &&
-                                  request.geometry.volumeOffsets.RowCount() == request.means.RowCount() + 1 && request.geometry.maximumCellPoints >= 0,
+                                  request.geometry.volumeOffsets.RowCount() >= request.means.RowCount() + 1 && request.geometry.maximumCellPoints >= 0,
                               "modal PP perfect-gas shape/physics mismatch");
         if (request.refresh)
         {

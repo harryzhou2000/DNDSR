@@ -51,7 +51,7 @@ namespace DNDS::Cauchy
                               "queued boundary needs combined state in its prepared row space");
         const bool mapped = options.target != BoundaryTarget::Quadrature || !_data->stencil.quadratureBoundaryValues;
         const bool primitive = options.target == BoundaryTarget::PrimitiveGradient;
-        const index rows = mapped ? _data->boundaryFaces.RowCount() : _data->BoundaryValueRows();
+        const index rows = mapped ? _data->BoundaryFaces().RowCount() : _data->BoundaryValueRows();
         DNDS_check_throw_info(output.RowCount() == rows && output.Layout().Kind() == R::RowLayoutKind::Table &&
                                   output.Layout().Width() == (primitive ? 5 : state.ComponentNumber()) && status.RowCount() == rows &&
                                   status.Layout().Kind() == R::RowLayoutKind::Table && status.Layout().Width() == 1 &&
@@ -93,7 +93,7 @@ namespace DNDS::Cauchy
                 if (polynomial)
                     basis.emplace(owner->reconstruction->AcquireResidentRead());
                 if (hasWall)
-                    DNDS_check_throw_info(owner->wallDistance, "two-equation boundary requires wall distance");
+                    DNDS_check_throw_info(owner->metrics.WallDistance(), "two-equation boundary requires wall distance");
             }
         };
         const auto pin = std::make_shared<Inputs>(_data, bool(coefficients), primitive);
@@ -132,7 +132,7 @@ namespace DNDS::Cauchy
                     request.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
                 }
                 if (primitive) CUDA::FillPrimitiveBoundary(context, request);
-                else CUDA::FillBoundaryTraces(context, request); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1>>(_data->boundaryFaces), R::ReadAs<R::TableRows>(pin->hasWall ? _data->wallDistance->CellMeans() : _data->deviceEmpty));
+                else CUDA::FillBoundaryTraces(context, request); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty));
 #else
         DNDS_check_throw_info(false, "CUDA boundary execution is not built");
 #endif
@@ -144,7 +144,7 @@ namespace DNDS::Cauchy
 #ifdef DNDS_USE_CUDA
         const auto device = owner->metrics.Device();
         const index quadrature = owner->BoundaryValueRows();
-        const index primitive = primitiveBoundary ? owner->boundaryFaces.RowCount() : 0;
+        const index primitive = primitiveBoundary ? owner->BoundaryFaces().RowCount() : 0;
         const bool gradientPP = nativeDirectGradient && owner->settings.GradientPositivity();
         const index owned = primitiveGradient || owner->equation.HasRANS() ? owner->metrics.NumCell() : 0;
         const index ghost = primitiveGradient ? owner->metrics.NumCellProc() - owner->metrics.NumCell() : 0;

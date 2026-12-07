@@ -1,4 +1,5 @@
 #pragma once
+#include "CFV/Plans/QuadratureLayout.hpp"
 #include "Cauchy/Discretization/VolumeSourceBasis.hpp"
 
 #include "Cauchy/Discretization/PerfectGasKernelPoint.hpp"
@@ -11,7 +12,8 @@ namespace DNDS::Cauchy::CUDA
 {
     using SourceInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using SourceOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
-    using SourceIndices = Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+    // Volume quadrature offsets are owned by CFV, independently of Cauchy row IDs.
+    using SourceIndices = Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using SourceScalar = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using SourceStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
@@ -47,7 +49,7 @@ namespace DNDS::Cauchy::CUDA
         std::array<SourceGradient, 3> gradients;
         SourceIndices offsets;
         SourceScalar weights, lengths, wallMean;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::CSRRows> wallPoints;
+        CFV::SampledScalarRows<const real> wallPoints;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cells;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> output;
         /// Optional canonical row-major dense (or diagonal-only) integrated

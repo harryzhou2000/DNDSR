@@ -469,7 +469,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         request.faceValues = face.View<R::UniformTableRows>();
                         request.lowFaceValues = lowFace.View<R::UniformTableRows>();
                         request.wallFlux = force.View<R::FixedRows<3>>();
-                        request.wall.faces = wall.View<R::CSRRows, false>();
+                        request.wall.faces = {wall.View().data, request.metric.faceOffsets.data, request.metric.faceOffsets.rows - 1, R::Device::Host()};
                         request.wall.cellMean = wm.View<R::FixedRows<1>, false>();
                         request.thermal = thermal.View();
                         request.frame = frame;
@@ -561,7 +561,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         geometry.quadrature = geometry.stencil.metric.quadrature;
                         geometry.conditions = conditions.View<R::FixedRows<1>>();
                         geometry.wallMean = wm.View<R::FixedRows<1>>();
-                        geometry.wallFaces = wall.View<R::CSRRows>();
+                        geometry.wallFaces = {wall.View().data, geometry.faceOffsets.data, geometry.faceOffsets.rows - 1, device};
                         geometry.hasWall = true;
                         geometry.hasBasis = reconstruction >= 2;
                         geometry.basis.cached = cached.View<R::TableRows, false>();

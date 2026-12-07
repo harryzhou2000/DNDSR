@@ -136,7 +136,7 @@ namespace DNDS::Cauchy
                    R::MetadataBuffer<index> offsets, R::MetadataBuffer<index> vectors,
                    std::shared_ptr<PointEvaluator> pointEvaluator, const EquationDofs &state, EquationDofs &output)
                 : owner(std::move(data)), thermal(policy), logicalFirst(std::move(offsets)), vectorStarts(std::move(vectors)),
-                  geometry(owner->metrics.AcquireMeshRead(bool(owner->wallDistance))), stencil(owner->stencil.Read()), evaluator(std::move(pointEvaluator)),
+                  geometry(owner->metrics.AcquireMeshRead(bool(owner->metrics.WallDistance()))), stencil(owner->stencil.Read()), evaluator(std::move(pointEvaluator)),
                   means{state.NumericAlias(), {}}, result{output.NumericAlias(), {}} {}
         };
         auto pin = std::make_shared<Inputs>(owner, thermal, logicalFirst, vectorStarts, std::move(evaluator), state, output);
@@ -156,7 +156,7 @@ namespace DNDS::Cauchy
         {
             if (modal)
                 pin->basis = true;
-            if (owner->wallDistance)
+            if (owner->metrics.WallDistance())
                 pin->walls = true;
         }
         for (index iBlock = 0; iBlock < state.BlockNumber(); ++iBlock)
@@ -383,7 +383,7 @@ namespace DNDS::Cauchy
                 request.genericFluxOracle = pin->genericFluxOracle;
                 if (pin->walls)
                 {
-                    request.wall.faces = {wallFaces.data, wallFaces.offsets, wallFaces.rows, wallFaces.width, wallFaces.stride, wallFaces.sizes, wallFaces.kind, wallFaces.device};
+                    request.wall.faces = {wallFaces.data, request.metric.faceOffsets.data, request.metric.faceOffsets.rows - 1, wallFaces.device};
                     request.wall.cellMean = {wallMean.data, wallMean.offsets, wallMean.rows, wallMean.width, wallMean.stride, wallMean.sizes, wallMean.kind, wallMean.device};
                 }
                 request.thermal = pin->thermal.View();
@@ -427,7 +427,7 @@ namespace DNDS::Cauchy
                 result->fluxStatus = evaluated.status;
                 result->faceFallbacks = evaluated.value;
             }
-            result->completed.store(true, std::memory_order_release); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::TableRows>(pin->basis ? owner->reconstruction->SamplingFaceBasis() : owner->deviceEmpty), R::ReadAs<R::TableRows>(pin->basis ? owner->reconstruction->SamplingMoments() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->wallDistance->FaceValues() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->wallDistance->CellMeans() : owner->deviceEmpty)));
+            result->completed.store(true, std::memory_order_release); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::TableRows>(pin->basis ? owner->reconstruction->SamplingFaceBasis() : owner->deviceEmpty), R::ReadAs<R::TableRows>(pin->basis ? owner->reconstruction->SamplingMoments() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->FaceValues() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellMeans() : owner->deviceEmpty)));
         EndQueuedPhase(engine, stream, timing);
         return result;
     }

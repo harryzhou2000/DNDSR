@@ -234,6 +234,29 @@ namespace DNDS::ODE
             _prepared = false;
             _nextCoupledStage = 0;
         }
+        template <class Copy>
+        void TransferFrom(const DITRMethod &source, State &endpoint, Copy &&copy)
+        {
+            DNDS_check_throw_info(!source._prepared && source._nextCoupledStage == 0,
+                                  "DITR migration requires both corrections and their stopping observation");
+            if (source._active)
+            {
+                copy(_initial, source._initial);
+                copy(_middle, source._middle);
+                copy(_initialRate, source._initialRate);
+                copy(_middleRate, source._middleRate);
+                copy(_endRate, source._endRate);
+            }
+            _time = source._time;
+            _dt = source._dt;
+            _inverseDt = source._inverseDt;
+            _active = source._active;
+            _prepared = false;
+            _nextCoupledStage = 0;
+            _middleBinding = Binding(_middle);
+            if (_active)
+                _endpointBinding.emplace(endpoint);
+        }
         /// Caller commits its endpoint only after acceptance/publication. No
         /// hidden time/history commit is required for this one-step method.
         void Discard() noexcept

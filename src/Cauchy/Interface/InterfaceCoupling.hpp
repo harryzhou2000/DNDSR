@@ -111,5 +111,9 @@ namespace DNDS::Cauchy
         /// accepted packets without copying their payload or changing its epoch.
         void Commit() noexcept;
         void Discard() noexcept;
+        /// Preserve frozen/rollback publications while rebuilding partition
+        /// routes. Does not sample donors or advance the refresh cadence.
+        void TransferHistory(const InterfaceCoupling &source,
+                             const std::function<BoundaryInputs(index, const BoundaryInputs &)> &transfer);
     };
 }

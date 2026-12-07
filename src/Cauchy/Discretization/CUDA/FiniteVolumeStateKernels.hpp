@@ -75,19 +75,20 @@ namespace DNDS::Cauchy::CUDA
                            StateReductionInput identity, StateReductionOutput result);
 
     /// Prepared reference-coordinate quadrature, in the CPU oracle's exact
-    /// element/quadrature order. points rows are [x,y,z,Jacobian*weight]. These
+    /// element/quadrature order. FV owns points and Jacobian-weight columns. These
     /// are setup-owned immutable arrays, not reconstructed solution samples.
     /// The enclosing operator retains the geometry version and all allocations.
     /// Use INT_ORDER_MAX when comparing with CPU::MeasureFlowError, independently
     /// of the lower order optionally chosen for spatial residual integration.
     struct FlowProfileQuadrature
     {
-        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<4>> points;
+        Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets;
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> points;
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> weights;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cells;
         void ValidateDevice(Runtime::Device device) const
         {
-            Runtime::ValidateViewDevices(device, offsets, points, cells);
+            Runtime::ValidateViewDevices(device, offsets, points, weights, cells);
         }
     };
     /// Unnormalized rank-local L1/L2-squared/Linf contributions. A host reporting

@@ -21,7 +21,8 @@ namespace CauchyTest
         DNDS::index boundaryRows = 0;
 
         explicit CompactManagedStencilFixture(std::shared_ptr<DNDS::Geom::UnstructuredMesh> source, bool centers = false)
-            : mesh(std::move(source)), metrics(DNDS::CFV::FiniteVolumePlan::ConstructMetrics(mesh, 5))
+            : mesh(std::move(source)), metrics(DNDS::CFV::FiniteVolumePlan::ConstructMetrics(mesh, []
+                                                                                             { DNDS::CFV::FiniteVolumeMetricOptions options; options.facePenaltyDistances = true; return options; }()))
         {
             namespace R = DNDS::Runtime;
             using I = DNDS::index;
@@ -38,14 +39,12 @@ namespace CauchyTest
             active.erase(std::unique(active.begin(), active.end()), active.end());
             stencil.routing = R::Array<DNDS::Cauchy::FaceRouting>(R::RowLayout::Dense(faces, 1));
             stencil.columns = R::Array<DNDS::Cauchy::LocalIndex>(R::RowLayout::Dense(faces, 2));
-            stencil.viscousDistance = R::Array<DNDS::real>(R::RowLayout::Dense(metrics.FaceQuadrature().RowCount(), 1));
             stencil.stencilFaces = R::Array<DNDS::Cauchy::LocalIndex>(R::RowLayout::Dense(active.size(), 1));
-            stencil.jacobianOffsets = R::Array<DNDS::Cauchy::LocalIndex>(R::RowLayout::Dense(metrics.NumCell() + 1, 1));
             stencil.quadratureBoundaryValues = !centers;
             std::vector<DNDS::Cauchy::BoundaryFaceRange> ranges;
             {
                 auto routing = stencil.routing.Write();
-                auto indices = stencil.stencilFaces.Write(), columns = stencil.columns.Write(), offsets = stencil.jacobianOffsets.Write();
+                auto indices = stencil.stencilFaces.Write(), columns = stencil.columns.Write();
                 for (I iFace = 0; iFace < faces; ++iFace)
                 {
                     routing.View()(iFace, 0) = {};
@@ -67,10 +66,8 @@ namespace CauchyTest
                         boundaryRows += centers ? 1 : count;
                     }
                 }
-                offsets.View()(0, 0) = 0;
                 for (I iCell = 0; iCell < metrics.NumCell(); ++iCell)
                 {
-                    offsets.View()(iCell + 1, 0) = offsets.View()(iCell, 0) + topology.CellFaces(iCell).size();
                     std::vector<I> neighbors;
                     const auto cellFaces = topology.CellFaces(iCell);
                     for (DNDS::rowsize slot = 0; slot < cellFaces.size(); ++slot)
@@ -90,7 +87,7 @@ namespace CauchyTest
                         columns.View()(iFace, side) = std::lower_bound(neighbors.begin(), neighbors.end(), other) - neighbors.begin();
                     }
                 }
-                stencil.incidenceCount = offsets.View()(metrics.NumCell(), 0);
+                stencil.incidenceCount = metrics.CellFaceOffsets().Read().View()(metrics.NumCell(), 0);
             }
             boundaryFaces = R::Array<DNDS::Cauchy::BoundaryFaceRange>(R::RowLayout::Dense(ranges.size(), 1));
             {

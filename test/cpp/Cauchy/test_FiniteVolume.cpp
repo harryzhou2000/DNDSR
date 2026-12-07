@@ -481,7 +481,7 @@ TEST_CASE("Euler reconstruction PP selects a mean or progressively truncated ref
                 // independent maximum-order PP bank hidden alongside them.
                 bool foundVolume = false;
                 for (const auto &record : R::AllocationDiagnostics::Snapshot().allocations)
-                    if (std::find(record.names.begin(), record.names.end(), "Cauchy/quadrature/volume/points") != record.names.end())
+                    if (std::find(record.names.begin(), record.names.end(), "CFV/metrics/volumeQ" + std::to_string(quadratureOrder) + "/points") != record.names.end())
                     {
                         foundVolume = true;
                         // Cell-major offsets now imply cell identity: no PP

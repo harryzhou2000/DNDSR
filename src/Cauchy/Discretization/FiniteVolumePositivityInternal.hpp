@@ -20,7 +20,7 @@ namespace DNDS::Cauchy
         FiniteVolumeStencilStorage::ReadAccess stencil;
         std::optional<CFV::ReconstructionBasisRead> hostBasis;
         std::optional<CFV::ReconstructionResidentRead> residentBasis;
-        std::optional<R::Array<LocalIndex>::ReadLease> volumeOffsets;
+        std::optional<R::Array<CFV::LocalIndex>::ReadLease> volumeOffsets;
         std::optional<R::Array<real>::ReadLease> volumePoints, volumeBasis;
         ModalPositivityGeometry geometry;
         // The CPU summary is published by a queued host callback. Its small
@@ -65,9 +65,9 @@ namespace DNDS::Cauchy
         {
             DNDS_check_throw_info(owner->quadrature.positivity && owner->reconstruction,
                                   "modal PP requires prepared cell-local geometry and a variational plan");
-            volumeOffsets.emplace(owner->quadrature.positivity->volumeOffsets.Read({owner->metrics.Device(), nullptr}));
-            volumePoints.emplace(owner->quadrature.positivity->volumePoints.Read({owner->metrics.Device(), nullptr}));
-            volumeBasis.emplace(owner->quadrature.positivity->volumeBasis.Read({owner->metrics.Device(), nullptr}));
+            volumeOffsets.emplace(owner->metrics.VolumeQuadrature(owner->settings.numerics.RHSIntegrationOrder()).Offsets().Read({owner->metrics.Device(), nullptr}));
+            volumePoints.emplace(owner->quadrature.volumeSampling->PointStorage().Read({owner->metrics.Device(), nullptr}));
+            volumeBasis.emplace(owner->quadrature.volumeSampling->BasisStorage().Read({owner->metrics.Device(), nullptr}));
             const auto &numerics = owner->settings.numerics;
             policy.bounds = thermal.View();
             policy.components = int(input.ComponentNumber());
@@ -104,7 +104,7 @@ namespace DNDS::Cauchy
             geometry.volumeOffsets = volumeOffsets->View<R::FixedRows<1>>();
             geometry.volumePoints = volumePoints->View<R::FixedRows<3>>();
             geometry.volumeBasis = volumeBasis->View<R::TableRows>();
-            geometry.volumeCachedDerivatives = owner->quadrature.positivity->cachedDerivatives;
+            geometry.volumeCachedDerivatives = owner->quadrature.volumeSampling->CachedDerivativeNumber();
             geometry.maximumCellPoints = owner->quadrature.positivity->maximumCellPoints;
             const auto deviceLocation = owner->metrics.Device();
             if (deviceLocation == R::Device::Host())

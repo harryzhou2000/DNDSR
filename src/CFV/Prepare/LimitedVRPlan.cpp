@@ -10,17 +10,9 @@ namespace DNDS::CFV
         DNDS_check_throw_info(result.Device() == Runtime::Device::Host(), "LVR topology preparation requires host metrics");
         auto read = result._metrics._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         const auto mesh = read.HostView();
-        result._offsets = Runtime::Array<LocalIndex>(Runtime::RowLayout::Dense(result._metrics.NumCell() + 1, 1));
-        result._offsets.SetName("CFV/limitedVR/offsets", DNDS_ALLOCATION_SITE());
-        auto offsets = result._offsets.Write();
+        const auto offsets = result._metrics.CellFaceOffsets().Read();
         const auto o = offsets.View<Runtime::FixedRows<1>>();
-        const index count = OMP::ExclusivePrefixRows<LocalIndex>(
-            result._metrics.NumCell(),
-            [&](index iCell) -> index
-            { return index(mesh.CellFaces(iCell).size()); },
-            [&](index iCell, index start)
-            { o(iCell, 0) = start; }, "CFV LVR neighbor offsets");
-        o(result._metrics.NumCell(), 0) = count;
+        const index count = o(result._metrics.NumCell(), 0);
         result._neighbors = result._metrics.PackedFaceNeighbors(count);
         result._boundary = Runtime::Array<std::uint8_t>(Runtime::RowLayout::Dense(result._metrics.NumCell(), 1));
         result._boundary.SetName("CFV/limitedVR/boundaryMask", DNDS_ALLOCATION_SITE());

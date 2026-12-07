@@ -165,6 +165,41 @@ namespace DNDS::ODE
         }
         bool HasHistory() const { return _bdf && _bdf->HasHistory(); }
         bool HasPendingTrial() const { return _pending; }
+        /// Transfer live method payloads directly to this freshly prepared
+        /// destination. No checkpoint clones or third set of stage fields.
+        /// copy must preserve each field's meaning while remapping owned rows;
+        /// all asynchronous writes finish before return. The caller replaces
+        /// its old StageGroup ticket with ActiveGroup() after publication.
+        template <class Copy>
+        void TransferFrom(const StateTimeStepper &source, Field &trial, Copy &&copy, bool currentRateReady = false)
+        {
+            DNDS_check_throw_info(_method == source._method && bool(_ditr) == bool(source._ditr),
+                                  "time migration changed method");
+            const bool active = source._stagesActive || source._pending;
+            if (_bdf)
+                _bdf->TransferFrom(*source._bdf, active, copy);
+            if (_dirk)
+                _dirk->TransferFrom(*source._dirk, active, source._nextStage + int(source._stagePrepared && currentRateReady), copy);
+            if (_ditr)
+                _ditr->TransferFrom(*source._ditr, trial, copy);
+            _pendingDt = source._pendingDt;
+            _startTime = source._startTime;
+            _pending = source._pending;
+            _pendingSteady = source._pendingSteady;
+            _stagesActive = source._stagesActive;
+            _stagePrepared = source._stagePrepared;
+            _nextStage = source._nextStage;
+            _preparedEquation = source._preparedEquation;
+            _preparedSource.reset();
+            _preparedState.reset();
+            if (_stagePrepared)
+            {
+                _preparedState.emplace(trial);
+                if (!_ditr)
+                    _preparedSource.emplace(Source());
+            }
+            ++_stageGeneration;
+        }
         /// Serialized group count: DIRK tableau stages, otherwise one group.
         int GroupNumber() const { return _dirk ? _dirk->StageNumber() : 1; }
         int CoupledStageNumber() const { return _ditr ? 2 : 1; }
