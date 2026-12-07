@@ -113,11 +113,13 @@ namespace DNDS::CFV::Detail
         template <int dim>
         void SubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
                          const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
-                         ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, ReconstructionRegion region)
+                         ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
+                         const FVField *target, const R::Array<real> *alpha)
         {
             auto retained = std::make_shared<Read<dim>>(data, stream.Context(), region);
             auto view = retained->view;
             view.components = work.components;
+            view.limited = target != nullptr;
             using Operand = R::ArrayOperand<real, false>;
             std::vector<Operand> inputs{R::Read(mean.Owned()), R::Read(input.Owned()), R::Read(boundary.values)};
             if (region != ReconstructionRegion::Core)
@@ -125,31 +127,55 @@ namespace DNDS::CFV::Detail
                 inputs.push_back(R::Read(mean.Ghost()));
                 inputs.push_back(R::Read(input.Ghost()));
             }
+            const index targetSlot = target ? index(inputs.size()) : -1;
+            if (target)
+            {
+                inputs.push_back(R::Read(target->Owned()));
+                inputs.push_back(R::Read(*alpha));
+            }
             std::vector<R::ArrayOperand<real, true>> outputs{
                 view.sor && region == ReconstructionRegion::HaloDependent ? R::ReadWrite(work.temporary.Owned())
                                                                           : R::Write(work.temporary.Owned())};
-            R::SubmitArrayBatch(engine, stream, [retained, view, region](R::ExecutionContext context, auto reads, auto writes, auto status) mutable
+            R::SubmitArrayBatch(engine, stream, [retained, view, region, targetSlot](R::ExecutionContext context, auto reads, auto writes, auto status) mutable
                                 {
                     view.mean = {reads[0], region == ReconstructionRegion::Core ? R::ArrayView<const real>{} : reads[3]};
                     view.coefficients = {reads[1], region == ReconstructionRegion::Core ? R::ArrayView<const real>{} : reads[4]};
                     view.boundary = reads[2];
                     view.output = writes[0];
+                    if (targetSlot >= 0)
+                    {
+                        view.target = reads[targetSlot];
+                        view.alpha = reads[targetSlot + 1];
+                    }
                     if (context.device == R::Device::Host())
                     {
                         // A failed core worker may leave predecessors unwritten.
                         // Keep the failure sticky and do not consume those rows.
-                        if (view.sor && !view.resetStatus && status(0, 0))
+                        if ((view.sor || view.limited) && !view.resetStatus && status(0, 0))
                         {
                             retained->Complete(context);
                             return;
                         }
-                        const auto run = [&](auto ordered)
+                        if (view.limited)
+                        {
+                            const auto valid = OMP::ForRowsStatus(0, view.target.RowCount(), [&](index cell) -> NumericalStatus
+                            { return view.ValidPenalty(cell) ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, cell}; });
+                            status(0, 0) = valid ? 0 : 1;
+                            if (!valid)
+                            {
+                                retained->Complete(context);
+                                return;
+                            }
+                        }
+                        const auto run = [&](auto ordered, auto limited)
                         {
                             return OMP::ForRowsStatus(0, view.count, [&](index row) -> NumericalStatus
-                            { return view.template Sweep<decltype(ordered)::value>(row) ? NumericalStatus{} :
+                            { return view.template Sweep<decltype(ordered)::value, decltype(limited)::value>(row) ? NumericalStatus{} :
                                      NumericalStatus{NumericalError::InvalidInput, 0, row}; });
                         };
-                        const auto result = view.sor ? run(std::true_type{}) : run(std::false_type{});
+                        const auto policy = [&](auto ordered)
+                        { return view.limited ? run(ordered, std::true_type{}) : run(ordered, std::false_type{}); };
+                        const auto result = view.sor ? policy(std::true_type{}) : policy(std::false_type{});
                         status(0, 0) = (!view.resetStatus && status(0, 0)) || !result;
                     }
                     else LaunchCartesianSweep(context, view, status);
@@ -197,13 +223,15 @@ namespace DNDS::CFV::Detail
     void CartesianSubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
                               const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
                               ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
-                              ReconstructionRegion region, ReconstructionDeviceKernel kernel)
+                              ReconstructionRegion region, ReconstructionDeviceKernel kernel,
+                              const FVField *target, const R::Array<real> *alpha)
     {
         CheckStream(data, engine, stream);
         DNDS_check_throw_info(data->capabilities.sweeps && kernel == ReconstructionDeviceKernel::FP64,
                               "Cartesian shared reconstruction requires the prepared FP64 sweep");
         CheckWorkspace(data, work);
         CheckInputs(data, mean, input, work.components);
+        DNDS_check_throw_info(bool(target) == bool(alpha), "Cartesian limited reconstruction requires target and alpha together");
         DNDS_check_throw_info(region == ReconstructionRegion::All || region == ReconstructionRegion::Core || region == ReconstructionRegion::HaloDependent,
                               "invalid Cartesian reconstruction work region");
         data->workPartition->Validate();
@@ -211,10 +239,18 @@ namespace DNDS::CFV::Detail
         CheckShape(boundary.values, data->Cartesian()->boundaryFaces.RowCount() * data->Cartesian()->nq, work.components, data->metrics.Device());
         for (const auto *array : {&mean.Owned(), &mean.Ghost(), &input.Owned(), &input.Ghost(), &boundary.values})
             Disjoint(work.temporary.Owned(), *array);
+        if (target)
+        {
+            data->metrics.ValidateField(*target, data->n * work.components);
+            DNDS_check_throw_info(target->Device() == data->metrics.Device(), "Cartesian penalty target device mismatch");
+            CheckShape(*alpha, data->metrics.NumCell(), 1, data->metrics.Device());
+            for (const auto *array : {&target->Owned(), &target->Ghost(), alpha})
+                Disjoint(work.temporary.Owned(), *array);
+        }
         if (data->metrics.Dimension() == 2)
-            SubmitSweep<2>(data, engine, stream, mean, input, work, boundary, region);
+            SubmitSweep<2>(data, engine, stream, mean, input, work, boundary, region, target, alpha);
         else
-            SubmitSweep<3>(data, engine, stream, mean, input, work, boundary, region);
+            SubmitSweep<3>(data, engine, stream, mean, input, work, boundary, region, target, alpha);
     }
 
     void CartesianSubmitCommit(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,

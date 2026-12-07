@@ -271,6 +271,18 @@ TEST_CASE("Boundary primitives reject unsupported and degenerate geometry withou
     CHECK_THROWS(Q::PreparedBoundarySimplex::Prepare(borrowed));
 }
 
+TEST_CASE("Contact-box diameters enclose exact lengths including underflow")
+{
+    CHECK(Q::QueryBox{{0, 0, 0}, {3, 4, 0}}.DiameterUpper() == 5);
+    CHECK(Q::QueryBox{{1, 2, 3}, {1, 2, 3}}.DiameterUpper() == 0);
+    const double tiny = std::ldexp(1., -600);
+    const double radius = Q::QueryBox{{0, 0, 0}, {tiny, tiny, tiny}}.DiameterUpper();
+    CHECK(std::isfinite(radius));
+    CHECK(Rational(radius) * Rational(radius) >= 3 * Rational(tiny) * Rational(tiny));
+    CHECK_THROWS(Q::QueryBox{{1, 0, 0}, {0, 0, 0}}.DiameterUpper());
+    CHECK_THROWS(Q::QueryBox{G::tPoint::Constant(std::numeric_limits<double>::quiet_NaN()), G::tPoint::Zero()}.DiameterUpper());
+}
+
 TEST_CASE("Inclusive candidate box queries agree across native and CGAL indices")
 {
     const double tiny = std::numeric_limits<double>::denorm_min();

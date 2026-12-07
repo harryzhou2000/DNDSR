@@ -41,7 +41,8 @@ namespace DNDS::CFV::Detail
     void CartesianSubmitSweep(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
                               const Runtime::ExecutionStream &, const FVField &, const FVField &,
                               ReconstructionWorkspace &, const ReconstructionBoundaryValues &,
-                              ReconstructionRegion, ReconstructionDeviceKernel);
+                              ReconstructionRegion, ReconstructionDeviceKernel,
+                              const FVField *target = nullptr, const Runtime::Array<real> *alpha = nullptr);
     void CartesianSubmitCommit(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
                                const Runtime::ExecutionStream &, FVField &, ReconstructionWorkspace &);
     void CartesianEvaluate(const std::shared_ptr<const ReconstructionData> &, const FVField &, const FVField &,

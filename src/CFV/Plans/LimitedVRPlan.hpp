@@ -9,6 +9,8 @@ namespace DNDS::CFV
     /// Immutable face-incidence stencil for scalar LVR gates. No EOS, target
     /// construction, communication or retained iteration history is hidden here.
     /// Copies share immutable metadata buffers and the metric/mesh publication.
+    /// Stored unstructured incidence and direct Cartesian split-face topology
+    /// feed the same scalar arithmetic; Cartesian has no extra per-cell table.
     class LimitedVRPlan
     {
         FiniteVolumePlan _metrics;

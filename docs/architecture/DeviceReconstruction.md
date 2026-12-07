@@ -7,6 +7,13 @@ likewise the only public workspace type. Cauchy and other callers do not select
 between CPU/device plan classes. CPU preparation, SVD, mesh mutation,
 partitioning and spatial search remain on the host.
 
+The placement details below describe the stored **unstructured** payload.
+The same public plan also dispatches to the compact Cartesian payload described
+in [Cartesian finite volume](CartesianFiniteVolume.md), including its shared
+operator banks, ordered SOR, limited sweeps and current profile restrictions.
+Those restrictions differ from the unstructured envelope; neither backend
+silently materializes the other representation.
+
 ```mermaid
 flowchart TD
     M[CPU UnstructuredMesh] --> F[CPU FV metrics and VR plan]
@@ -113,7 +120,7 @@ the same workspace on different streams requires an explicit join. No device
 allocation occurs in these kernels. This is a correct baseline mapping, not a
 claim of optimal occupancy or fastest layout.
 
-CUDA SOR/GS and tree meshes remain outside this reconstruction sweep API.
+Unstructured CUDA SOR/GS remains outside this stored reconstruction path.
 Gradient/conversion and polynomial sampling have separate queued CFV operators;
 they are not CPU fallbacks hidden in a sweep. CUDA graph capture is a separate
 qualification target, not implied by a device-resident operand.

@@ -52,6 +52,10 @@ namespace DNDS::Geom::Cartesian
                               const ElementsGeometry::GeometryPoint &faceCenter)>
             faceZone;
         std::string faceZoneDefinition;
+        /// Optional finite prepared support binds to this immutable geometry.
+        /// Analytic/global providers leave it empty. The mask checks identity
+        /// before invoking a rank-local cached classifier on a new target.
+        std::shared_ptr<const void> preparedGeometry;
 
         static SolidBodyCertificate Analytic(index id, int32_t zone, AnalyticRegion region, uint64_t version = 1)
         {

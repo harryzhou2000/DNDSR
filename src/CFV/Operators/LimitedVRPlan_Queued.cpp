@@ -1,7 +1,7 @@
 #include "CFV/Plans/LimitedVRPlan.hpp"
 #include "CFV/Detail/LimitedVRKernels.hpp"
+#include "CFV/Detail/LimitedVRTopologyRead.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
-#include "Geom/Access/MeshAccess.hpp"
 
 namespace DNDS::CFV
 {
@@ -17,11 +17,11 @@ namespace DNDS::CFV
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(Device() == R::Device::Host(), "CUDA LVR kernels are not built");
 #endif
-        auto geometry = std::make_shared<Geom::MeshReadAccess>(_metrics.AcquireMeshRead());
+        auto topology = std::make_shared<Detail::LimitedVRTopologyRead>(_metrics, _neighbors, _boundary, stream.Context());
         const auto &selected = _regionRows.Get(region);
-        R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, parameters](R::ExecutionContext context, auto offsets, auto neighbors, auto boundary, auto rows, auto scalar, auto scalarGhost, auto gate, auto gateGhost, auto prior, auto result)
-                        {
-                            const Detail::LimitedVRStencilView stencil{offsets, neighbors, boundary};
+        topology->Visit([&](const auto &stencil)
+                        { R::SubmitArrays(engine, stream, [topology, stencil, shape = selected.shape, parameters](R::ExecutionContext context, auto rows, auto scalar, auto scalarGhost, auto gate, auto gateGhost, auto prior, auto result)
+                                          {
                             const LocalRowSelection selection{shape, rows};
                             const Detail::LVRField scalars{scalar, scalarGhost}, gates{gate, gateGhost};
                             if (context.device == R::Device::Host())
@@ -30,8 +30,7 @@ namespace DNDS::CFV
                             else
                                 Detail::LaunchLimitedVRSeeds(context, stencil, selection, scalars, gates, prior, result, parameters);
 #endif
-                        },
-                        R::ReadAs<R::FixedRows<1>>(_metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(meanScalars.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : meanScalars.Ghost()), R::ReadAs<R::UniformTableRows>(baseGates.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : baseGates.Ghost()), R::ReadAs<R::UniformTableRows>(previous), R::WriteAs<R::UniformTableRows>(output.Owned()));
+                            topology->Complete(R::Completion::Record(context)); }, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(meanScalars.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : meanScalars.Ghost()), R::ReadAs<R::UniformTableRows>(baseGates.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : baseGates.Ghost()), R::ReadAs<R::UniformTableRows>(previous), R::WriteAs<R::UniformTableRows>(output.Owned())); });
     }
     template <class Kernel, class... Writes>
     void LimitedVRPlan::QueueMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input,
@@ -47,11 +46,13 @@ namespace DNDS::CFV
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(Device() == R::Device::Host(), "CUDA LVR kernels are not built");
 #endif
-        auto geometry = std::make_shared<Geom::MeshReadAccess>(_metrics.AcquireMeshRead());
+        auto topology = std::make_shared<Detail::LimitedVRTopologyRead>(_metrics, _neighbors, _boundary, stream.Context());
         const auto &selected = _regionRows.Get(region);
-        R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, kernel](R::ExecutionContext context, auto offsets, auto neighbors, auto boundary, auto indices, auto owned, auto ghost, auto base, auto... outputs)
-                        { kernel(context, Detail::LimitedVRStencilView{offsets, neighbors, boundary},
-                                 LocalRowSelection{shape, indices}, Detail::LVRField{owned, ghost}, base, outputs...); }, R::ReadAs<R::FixedRows<1>>(_metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(base ? *base : _empty), std::forward<Writes>(writes)...);
+        topology->Visit([&](const auto &stencil)
+                        { R::SubmitArrays(engine, stream, [topology, stencil, shape = selected.shape, kernel](R::ExecutionContext context, auto indices, auto owned, auto ghost, auto base, auto... outputs)
+                                          {
+                            kernel(context, stencil, LocalRowSelection{shape, indices}, Detail::LVRField{owned, ghost}, base, outputs...);
+                            topology->Complete(R::Completion::Record(context)); }, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(base ? *base : _empty), std::forward<Writes>(writes)...); });
     }
     void LimitedVRPlan::NeighborMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
                                         std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,

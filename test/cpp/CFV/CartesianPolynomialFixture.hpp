@@ -93,5 +93,9 @@ namespace CartesianPolynomialTest
     template <int dim>
     Eigen::MatrixXd OrderedSweep(const T::C::CartesianCellSpace<dim> &, const F::ReconstructionSettings &,
                                  const Polynomial &, const F::FVField &, const F::FVField &, I blockCells, bool coreFirst);
+    template <int dim>
+    Eigen::MatrixXd LimitedSweep(const T::C::CartesianCellSpace<dim> &, const F::ReconstructionSettings &,
+                                 const Polynomial &, const F::FVField &, const F::FVField &,
+                                 const F::FVField &target, const R::Array<double> &alpha, I blockCells, bool coreFirst);
     void CheckField(const F::FVField &, const Eigen::MatrixXd &, double tolerance = 3e-10);
 }

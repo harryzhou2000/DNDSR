@@ -1,4 +1,5 @@
 #include "PreparedBoundaryQueries.hpp"
+#include "Geom/Setup/ReceiverCredits.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include <algorithm>
 #include <climits>
@@ -70,41 +71,6 @@ namespace DNDS::Geom
             options.mode = R::TransferMode::Transient;
             auto binding = payload.Bind(source, result, R::TransferTransport::Direct, options);
             binding.Begin().Wait();
-            return result;
-        }
-        /// Count-only control rows are O(P), independently of geometric input.
-        std::vector<size_t> ExchangePeerCounts(const std::shared_ptr<R::CommunicationContext> &context,
-                                               const std::vector<size_t> &counts, Setup::ExchangeCounters &measured)
-        {
-            std::vector<std::array<uint64_t, 1>> rows;
-            std::vector<std::vector<index>> destinations;
-            context->LocalStage([&]
-                                {
-                destinations.resize(counts.size());
-                for (size_t peer = 0; peer < counts.size(); ++peer)
-                    if (counts[peer])
-                    {
-                        destinations[peer].push_back(index(rows.size()));
-                        rows.push_back({counts[peer]});
-                    } });
-            const auto incoming = Setup::ExchangeRecords(context, rows, destinations);
-            std::vector<size_t> result;
-            context->LocalStage([&]
-                                {
-                measured += incoming.counters;
-                result.assign(counts.size(), 0);
-                const auto read = incoming.rows.Read();
-                for (size_t peer = 0; peer < counts.size(); ++peer)
-                {
-                    const index begin = incoming.sourceOffsets[peer], end = incoming.sourceOffsets[peer + 1];
-                    DNDS_check_throw_info(end - begin <= 1, "boundary query has duplicate peer controls");
-                    if (begin != end)
-                    {
-                        const auto value = read.View()(begin, 0);
-                        DNDS_check_throw_info(value <= std::numeric_limits<size_t>::max(), "boundary query count exceeds local size");
-                        result[peer] = size_t(value);
-                    }
-                } });
             return result;
         }
     }
@@ -317,25 +283,13 @@ namespace DNDS::Geom
             if (!MPI::AllreduceValue<MPI::Reduction::Max>(uint64_t(!pending.empty()), mpi.comm))
                 break;
             ++measured.rounds;
-            std::vector<size_t> proposals, grants;
+            std::vector<size_t> proposals;
             context->LocalStage([&]
                                 {
                 proposals.assign(size_t(mpi.size), 0);
                 for (const auto &packet : pending)
                     ++proposals[size_t(packet.peer)]; });
-            const auto offered = ExchangePeerCounts(context, proposals, measured.controls);
-            context->LocalStage([&]
-                                {
-                grants.assign(size_t(mpi.size), 0);
-                size_t remaining = budget;
-                const size_t first = (measured.rounds - 1) % size_t(mpi.size);
-                for (size_t slot = 0; slot < size_t(mpi.size); ++slot)
-                {
-                    const size_t peer = (first + slot) % size_t(mpi.size);
-                    grants[peer] = std::min(offered[peer], remaining);
-                    remaining -= grants[peer];
-                } });
-            auto granted = ExchangePeerCounts(context, grants, measured.controls);
+            auto granted = Setup::AllocateReceiverCredits(context, proposals, budget, measured.rounds - 1, measured.controls);
             std::vector<Packet> outgoing;
             std::vector<std::vector<index>> destinations;
             R::Array<index> headers;

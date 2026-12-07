@@ -326,6 +326,17 @@ namespace DNDS::Geom::ElementsGeometry
         result.Validate();
         return result;
     }
+    real QueryBox::DiameterUpper() const
+    {
+        Validate();
+        Rational squared = 0;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const Rational width = Rational(upper[axis]) - Rational(lower[axis]);
+            squared += width * width;
+        }
+        return SquareRoot(squared).upper;
+    }
     bool QueryBox::CertifiedInsideBall(const tPoint &center, real radius) const
     {
         Validate();

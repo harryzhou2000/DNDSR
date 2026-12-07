@@ -22,6 +22,10 @@ namespace DNDS::Geom::ElementsGeometry
         tPoint lower = tPoint::Zero(), upper = tPoint::Zero();
         void Validate() const;
         QueryBox Expanded(real radius) const;
+        /// Outward upper diameter of the represented closed box. The result
+        /// may be infinity for extreme bounds; no finite-radius guarantee is
+        /// made when squared-distance intervals overflow.
+        real DiameterUpper() const;
         /// Sufficient test only. Fall back to exact support tests on false.
         bool CertifiedInsideBall(const tPoint &center, real radius) const;
     };

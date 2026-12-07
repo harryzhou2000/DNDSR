@@ -176,6 +176,35 @@ consumed and coefficient commit is rejected. A fresh `All` or `Core` pass resets
 status for recovery. This uses the existing sweep/commit contract and introduces
 no solver orchestration.
 
+### Limited sweeps and scalar LVR
+
+`DoReconstructionIterLimitedTo` and `SubmitReconstructionIterLimitedTo` use
+the same Cartesian Jacobi/SOR order and shared inverse/coupling bank. For each
+owned cell, they blend the ordinary reconstruction target with a caller-supplied
+modal target using `alpha`, then apply the configured relaxation against the
+old coefficient. Every owned penalty must be finite in `[0,1]`, and every owned
+target coefficient must be finite even at `alpha=0`. These checks run before
+the selected numerical rows. Target ghosts are neither leased nor consumed.
+At `alpha=1`, the ordinary neighbor, mean, boundary and inverse arithmetic is
+skipped. Relaxation retains the common settings contract `0 < relaxation < 2`;
+zero is rejected. The old self coefficient still participates in the relaxation
+expression and must be valid.
+
+A failed validation or numerical row leaves the workspace unusable for commit.
+Repairing the input before `HaloDependent` does not clear an earlier failure;
+restart with `All` or `Core`. Queued inputs and shared geometry remain retained
+through completion. This contract adds no numerical bank or per-cell cache.
+
+`LimitedVRPlan` accepts the same all-active Cartesian FV publication. Its seed,
+neighbor-maximum and temporal-history operators share scalar CPU/CUDA arithmetic
+with the stored unstructured path. Typed topology supplies face counts,
+neighbors and boundary adjacency. Cartesian reads the canonical split-face
+incidence directly, including its coarse/fine multiplicity, and allocates no
+extra offsets, packed neighbors or boundary mask. Core execution reads owned
+fields only; full/dependent execution requires the caller-completed halos.
+Queued topology leases retire against the actual launch completion. Physical
+solid boundary routing and Cauchy integration have separate acceptance gates.
+
 Boundary values use one row per owned physical boundary face and reference
 quadrature point, addressed by the sorted local face ID and quadrature
 ordinal. `GetBoundaryQuadrature` derives points and normals on the host;

@@ -209,6 +209,8 @@ namespace DNDS::Geom::Cartesian
                     DNDS_check_throw_info(i == 0 || bodies[i-1].id != body.id, "duplicate solid body identity");
                     DNDS_check_throw_info(bool(body.faceZone) == !body.faceZoneDefinition.empty(),
                                           "solid face-zone resolver needs an explicit control definition");
+                    DNDS_check_throw_info(!body.preparedGeometry || body.preparedGeometry == mesh.Publication(),
+                                          "solid certificate support belongs to another geometry publication");
                     body.support.Validate();
                     if constexpr (dim == 2)
                         DNDS_check_throw_info(body.support.lower[2] == 0 && body.support.upper[2] == 0, "2D solid support must stay in XY");

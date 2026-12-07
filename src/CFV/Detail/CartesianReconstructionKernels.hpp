@@ -9,6 +9,18 @@
 
 namespace DNDS::CFV::Detail
 {
+    DNDS_DEVICE_CALLABLE inline bool CartesianPenaltyValid(Runtime::ArrayView<const real> target,
+                                                           Runtime::ArrayView<const real> alpha, index cell)
+    {
+        const real value = alpha(cell, 0);
+        if (!std::isfinite(value) || value < 0 || value > 1)
+            return false;
+        for (index column = 0; column < target.Width(); ++column)
+            if (!std::isfinite(target(cell, column)))
+                return false;
+        return true;
+    }
+
     template <int dim>
     struct CartesianReconstructionKernelView
     {
@@ -18,22 +30,45 @@ namespace DNDS::CFV::Detail
         Runtime::ArrayView<const index> selected;
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
         Runtime::PairReadView<real> mean, coefficients;
-        Runtime::ArrayView<const real> boundary;
+        Runtime::ArrayView<const real> boundary, target, alpha;
         Runtime::ArrayView<real> output;
         SpanView<const WorkerRowRanges> workers;
         SpanView<const LocalIndex> coreFirstPosition;
         index components = 0, count = 0, coreCount = 0;
         real relaxation = 1;
-        bool all = true, resetStatus = true, sor = false, coreFirst = false, core = false;
+        bool all = true, resetStatus = true, sor = false, coreFirst = false, core = false, limited = false;
+
+        DNDS_DEVICE_CALLABLE bool ValidPenalty(index cell) const
+        {
+            return CartesianPenaltyValid(target, alpha, cell);
+        }
 
         DNDS_DEVICE_CALLABLE index Position(index cell) const
         {
             return coreFirst ? index(coreFirstPosition[cell]) : cell;
         }
 
-        template <bool Ordered>
+        template <bool Ordered, bool Limited>
         DNDS_DEVICE_CALLABLE bool SweepCell(index cell, WorkerRowRanges worker = {}) const
         {
+            const real penalty = Limited ? alpha(cell, 0) : 0;
+            const real scale = Limited ? relaxation * (1 - penalty) : relaxation;
+            if constexpr (Limited)
+                if (scale == 0)
+                {
+                    // The target bypasses the filtered inverse. In particular,
+                    // alpha=1 must not read neighbor, mean, BC or inverse data.
+                    for (index column = 0; column < components * bank.modes; ++column)
+                    {
+                        real value = (1 - relaxation) * coefficients(cell, column);
+                        if (penalty > 0)
+                            value += relaxation * penalty * target(cell, column);
+                        if (!std::isfinite(value))
+                            return false;
+                        output(cell, column) = value;
+                    }
+                    return true;
+                }
             const auto entry = bank.Select(geometry.mesh, cell);
             const auto faces = geometry.mesh.CellFaces(cell);
             for (index component = 0; component < components; ++component)
@@ -81,7 +116,10 @@ namespace DNDS::CFV::Detail
                     real value = 0;
                     for (int j = 0; j < bank.modes; ++j)
                         value += bank.Inverse(entry, i, j) * rhs[j];
-                    value = relaxation * value + (1 - relaxation) * coefficients(cell, bank.modes * component + i);
+                    value = scale * value + (1 - relaxation) * coefficients(cell, bank.modes * component + i);
+                    if constexpr (Limited)
+                        if (penalty > 0)
+                            value += relaxation * penalty * target(cell, bank.modes * component + i);
                     if (!std::isfinite(value))
                         return false;
                     output(cell, bank.modes * component + i) = value;
@@ -90,11 +128,11 @@ namespace DNDS::CFV::Detail
             return true;
         }
 
-        template <bool Ordered>
+        template <bool Ordered, bool Limited = false>
         DNDS_DEVICE_CALLABLE bool Sweep(index row) const
         {
             if constexpr (!Ordered)
-                return SweepCell<false>(all ? row : selected(row, 0));
+                return SweepCell<false, Limited>(all ? row : selected(row, 0));
             else
             {
                 const auto worker = workers[row];
@@ -113,7 +151,7 @@ namespace DNDS::CFV::Detail
                         const auto range = run == 0 ? worker.first : worker.second;
                         for (index cell = range.begin; cell < range.end; ++cell)
                             if ((!coreFirst || (coreFirstPosition[cell] < coreCount) == corePhase) &&
-                                !SweepCell<true>(cell, worker))
+                                !SweepCell<true, Limited>(cell, worker))
                                 return false;
                     }
                 }

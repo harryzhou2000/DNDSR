@@ -654,7 +654,16 @@ namespace DNDS::CFV
                                                                       const ReconstructionBoundaryValues &boundary, const FVField &target,
                                                                       const R::Array<real> &alpha, ReconstructionRegion region) const
     {
-        DNDS_check_throw_info(!_data || !_data->IsCartesian(), "limited Cartesian reconstruction is not implemented");
+        if (_data && _data->IsCartesian())
+        {
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            SubmitReconstructionIterLimitedTo(engine, stream, mean, input, work, boundary, target, alpha, region);
+            engine.Synchronize();
+            CheckStatus(work);
+            return;
+        }
         if (_device)
         {
             R::EagerEngine engine;
@@ -696,7 +705,12 @@ namespace DNDS::CFV
         ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, const FVField &target,
         const R::Array<real> &alpha, ReconstructionRegion region, ReconstructionDeviceKernel kernel) const
     {
-        DNDS_check_throw_info(!_data || !_data->IsCartesian(), "limited Cartesian reconstruction is not implemented");
+        if (_data && _data->IsCartesian())
+        {
+            Validate();
+            Detail::CartesianSubmitSweep(_data, engine, stream, mean, input, work, boundary, region, kernel, &target, &alpha);
+            return;
+        }
         if (_device)
         {
             SubmitDeviceReconstructionIterLimitedTo(engine, stream, mean, input, work, boundary, target, alpha, region, kernel);

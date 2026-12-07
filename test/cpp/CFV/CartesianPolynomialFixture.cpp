@@ -2,6 +2,7 @@
 #include "CartesianPolynomialFixture.hpp"
 #include <Eigen/Eigenvalues>
 #include <map>
+#include <optional>
 
 namespace CartesianPolynomialTest
 {
@@ -369,9 +370,9 @@ namespace CartesianPolynomialTest
         return result;
     }
     template <int dim>
-    Eigen::MatrixXd OrderedSweep(const T::C::CartesianCellSpace<dim> &space, const F::ReconstructionSettings &settings,
-                                 const Polynomial &polynomial, const F::FVField &means, const F::FVField &coefficients,
-                                 I blockCells, bool coreFirst)
+    Eigen::MatrixXd OrderedSweepImpl(const T::C::CartesianCellSpace<dim> &space, const F::ReconstructionSettings &settings,
+                                     const Polynomial &polynomial, const F::FVField &means, const F::FVField &coefficients,
+                                     I blockCells, bool coreFirst, const F::FVField *target, const R::Array<double> *alpha)
     {
         REQUIRE(blockCells >= 0);
         const auto operators = Operators(space, settings);
@@ -380,6 +381,12 @@ namespace CartesianPolynomialTest
         const auto mesh = read.View();
         const int modes = polynomial.Modes();
         const auto owned = coefficients.Owned().Read(), ghost = coefficients.Ghost().Read();
+        std::optional<R::Array<double>::ReadLease> targets, penalties;
+        if (target)
+        {
+            targets.emplace(target->Owned().Read());
+            penalties.emplace(alpha->Read());
+        }
         Eigen::MatrixXd original(mesh.localCells, modes * Components);
         for (I cell = 0; cell < mesh.localCells; ++cell)
             for (I column = 0; column < modes * Components; ++column)
@@ -394,7 +401,7 @@ namespace CartesianPolynomialTest
                     core[size_t(cell)] = 0;
             }
         const I width = blockCells ? blockCells : std::max<I>(1, mesh.ownedCells);
-        for (I first = 0; first < mesh.ownedCells; first += width)
+        for (I first = 0; first < mesh.ownedCells;)
         {
             const I end = first + std::min(width, mesh.ownedCells - first);
             std::vector<I> order;
@@ -407,26 +414,51 @@ namespace CartesianPolynomialTest
                 const auto &op = operators[size_t(cell)];
                 for (int component = 0; component < Components; ++component)
                 {
-                    Eigen::VectorXd rhs = affine.row(cell).segment(component * modes, modes).transpose();
-                    for (const auto &face : op.faces)
+                    const double penalty = penalties ? penalties->View()(cell, 0) : 0;
+                    Eigen::VectorXd update = Eigen::VectorXd::Zero(modes);
+                    if (penalty < 1 && settings.jacobiRelax != 0)
                     {
-                        const I other = mesh.OtherCell(cell, face.face);
-                        if (other == DNDS::UnInitIndex)
-                            continue;
-                        const bool useNew = other >= first && other < end && completed[size_t(other)];
-                        if (useNew)
-                            rhs.noalias() += face.coupling * result.row(other).segment(component * modes, modes).transpose();
-                        else
-                            rhs.noalias() += face.coupling * original.row(other).segment(component * modes, modes).transpose();
+                        Eigen::VectorXd rhs = affine.row(cell).segment(component * modes, modes).transpose();
+                        for (const auto &face : op.faces)
+                        {
+                            const I other = mesh.OtherCell(cell, face.face);
+                            if (other == DNDS::UnInitIndex)
+                                continue;
+                            const bool useNew = other >= first && other < end && completed[size_t(other)];
+                            if (useNew)
+                                rhs.noalias() += face.coupling * result.row(other).segment(component * modes, modes).transpose();
+                            else
+                                rhs.noalias() += face.coupling * original.row(other).segment(component * modes, modes).transpose();
+                        }
+                        update.noalias() = (1 - penalty) * (op.inverse * rhs);
                     }
+                    if (targets)
+                        for (int mode = 0; mode < modes; ++mode)
+                            update[mode] += penalty * targets->View()(cell, component * modes + mode);
                     result.row(cell).segment(component * modes, modes) =
                         (1 - settings.jacobiRelax) * original.row(cell).segment(component * modes, modes) +
-                        settings.jacobiRelax * (op.inverse * rhs).transpose();
+                        settings.jacobiRelax * update.transpose();
                 }
                 completed[size_t(cell)] = 1;
             }
+            first = end;
         }
         return result;
+    }
+    template <int dim>
+    Eigen::MatrixXd OrderedSweep(const T::C::CartesianCellSpace<dim> &space, const F::ReconstructionSettings &settings,
+                                 const Polynomial &polynomial, const F::FVField &means, const F::FVField &coefficients,
+                                 I blockCells, bool coreFirst)
+    {
+        return OrderedSweepImpl(space, settings, polynomial, means, coefficients, blockCells, coreFirst, nullptr, nullptr);
+    }
+    template <int dim>
+    Eigen::MatrixXd LimitedSweep(const T::C::CartesianCellSpace<dim> &space, const F::ReconstructionSettings &settings,
+                                 const Polynomial &polynomial, const F::FVField &means, const F::FVField &coefficients,
+                                 const F::FVField &target, const R::Array<double> &alpha, I blockCells, bool coreFirst)
+    {
+        return OrderedSweepImpl(space, settings, polynomial, means, coefficients,
+                                settings.SORInstead ? blockCells : I(1), coreFirst, &target, &alpha);
     }
     void CheckField(const F::FVField &field, const Eigen::MatrixXd &expected, double tolerance)
     {
@@ -453,4 +485,6 @@ namespace CartesianPolynomialTest
     template LinearReference Linear<3>(const T::C::CartesianCellSpace<3> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &);
     template Eigen::MatrixXd OrderedSweep<2>(const T::C::CartesianCellSpace<2> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &, I, bool);
     template Eigen::MatrixXd OrderedSweep<3>(const T::C::CartesianCellSpace<3> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &, I, bool);
+    template Eigen::MatrixXd LimitedSweep<2>(const T::C::CartesianCellSpace<2> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &, const F::FVField &, const R::Array<double> &, I, bool);
+    template Eigen::MatrixXd LimitedSweep<3>(const T::C::CartesianCellSpace<3> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &, const F::FVField &, const R::Array<double> &, I, bool);
 }

@@ -8,6 +8,40 @@ namespace DNDS::CFV::Detail
     namespace R = Runtime;
     namespace
     {
+        /// Sweep-only projection of the retained shared bank. Matrix, secondary
+        /// reconstruction and diagnostic-count descriptors are not operands.
+        template <int dim>
+        struct SweepBankArguments
+        {
+            R::ArrayView<const uint32_t> lookup;
+            R::ArrayView<const real> inverse, coupling, rule;
+            Math::TaylorBasisParameters basis;
+            std::array<real, 20> moments;
+            int modes;
+            unsigned height;
+            const void *identity;
+            bool hasInverse, hasCoupling;
+            explicit SweepBankArguments(const CartesianReconstructionBankView<dim> &v)
+                : lookup(v.lookup), inverse(v.inverse), coupling(v.coupling), rule(v.rule), basis(v.basis),
+                  moments(v.moments), modes(v.modes), height(v.height), identity(v.publicationIdentity),
+                  hasInverse(v.hasInverse), hasCoupling(v.hasCoupling) {}
+            DNDS_DEVICE_CALLABLE CartesianReconstructionBankView<dim> Expand() const
+            {
+                CartesianReconstructionBankView<dim> v;
+                v.lookup = lookup;
+                v.inverse = inverse;
+                v.coupling = coupling;
+                v.rule = rule;
+                v.basis = basis;
+                v.moments = moments;
+                v.modes = modes;
+                v.height = height;
+                v.publicationIdentity = identity;
+                v.hasInverse = hasInverse;
+                v.hasCoupling = hasCoupling;
+                return v;
+            }
+        };
         /// Pass only topology used by the sweep. Expanding this borrowed
         /// descriptor makes no allocation and publishes no numerical cache.
         template <int dim>
@@ -23,11 +57,11 @@ namespace DNDS::CFV::Detail
             unsigned height;
             index owned, local;
             const void *identity;
-            CartesianReconstructionBankView<dim> bank;
+            SweepBankArguments<dim> bank;
             R::ArrayView<const LocalIndex> boundaries;
             R::ArrayView<const index> selected;
             R::PairReadView<real> mean, coefficients;
-            R::ArrayView<const real> boundary;
+            R::ArrayView<const real> boundary, target, alpha;
             R::ArrayView<real> output;
             SpanView<const WorkerRowRanges> workers;
             SpanView<const LocalIndex> coreFirstPosition;
@@ -41,7 +75,7 @@ namespace DNDS::CFV::Detail
                   root(v.geometry.mesh.root), height(v.geometry.mesh.height), owned(v.geometry.mesh.ownedCells),
                   local(v.geometry.mesh.localCells), identity(v.geometry.mesh.publicationIdentity), bank(v.bank),
                   boundaries(v.boundaryFaces), selected(v.selected), mean(v.mean), coefficients(v.coefficients),
-                  boundary(v.boundary), output(v.output), workers(v.workers), coreFirstPosition(v.coreFirstPosition),
+                  boundary(v.boundary), target(v.target), alpha(v.alpha), output(v.output), workers(v.workers), coreFirstPosition(v.coreFirstPosition),
                   components(v.components), count(v.count), nq(v.geometry.faceRule.RowCount()), coreCount(v.coreCount),
                   relaxation(v.relaxation), all(v.all), resetStatus(v.resetStatus), coreFirst(v.coreFirst), core(v.core) {}
 
@@ -60,12 +94,14 @@ namespace DNDS::CFV::Detail
                 v.geometry.mesh.publicationIdentity = identity;
                 // Sweep uses only the shared rule count; Injection uses bank.rule.
                 v.geometry.faceRule.rows = nq;
-                v.bank = bank;
+                v.bank = bank.Expand();
                 v.boundaryFaces = boundaries;
                 v.selected = selected;
                 v.mean = mean;
                 v.coefficients = coefficients;
                 v.boundary = boundary;
+                v.target = target;
+                v.alpha = alpha;
                 v.output = output;
                 v.workers = workers;
                 v.coreFirstPosition = coreFirstPosition;
@@ -113,19 +149,25 @@ namespace DNDS::CFV::Detail
             }
         };
 
-        template <int dim, bool Ordered>
+        __global__ void ValidatePenalty(R::ArrayView<const real> target, R::ArrayView<const real> alpha, R::ArrayView<int> status)
+        {
+            for (index cell = index(blockIdx.x) * blockDim.x + threadIdx.x; cell < target.RowCount(); cell += index(gridDim.x) * blockDim.x)
+                if (!CartesianPenaltyValid(target, alpha, cell))
+                    atomicExch(&status(0, 0), 1);
+        }
+        template <int dim, bool Ordered, bool Limited>
         __global__ void Sweep(SweepArguments<dim> arguments, R::ArrayView<int> status)
         {
             const auto view = arguments.Expand();
             // Earlier core failure leaves the entire sweep unusable. A stream
             // dependency makes that status visible before dependent execution.
-            if constexpr (Ordered)
-                if (!view.resetStatus && atomicAdd(&status(0, 0), 0))
+            if constexpr (Ordered || Limited)
+                if ((Limited || !view.resetStatus) && atomicAdd(&status(0, 0), 0))
                     return;
             // For SOR one thread processes one immutable logical worker at a
             // time. CUDA block dimensions do not change the mathematical order.
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.count; row += index(gridDim.x) * blockDim.x)
-                if (!view.template Sweep<Ordered>(row))
+                if (!view.template Sweep<Ordered, Limited>(row))
                     atomicExch(&status(0, 0), 1);
         }
         template <int dim, bool IdentityFrame>
@@ -144,13 +186,25 @@ namespace DNDS::CFV::Detail
             const auto stream = R::CUDAStream(context);
             if (view.resetStatus)
                 DNDS_check_throw_info(cudaMemsetAsync(status.data, 0, sizeof(int), stream) == cudaSuccess, "Cartesian status initialization failed");
+            if (view.limited && view.target.RowCount())
+            {
+                R::CheckKernelArgumentBudget<decltype(view.target), decltype(view.alpha), decltype(status)>();
+                ValidatePenalty<<<unsigned(std::min<index>(256, (view.target.RowCount() + 127) / 128)), 128, 0, stream>>>(view.target, view.alpha, status);
+            }
             if (view.count)
             {
                 const unsigned blocks = unsigned(std::min<index>(256, (view.count + 127) / 128));
+                const auto launch = [&](auto ordered)
+                {
+                    if (view.limited)
+                        Sweep<dim, decltype(ordered)::value, true><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                    else
+                        Sweep<dim, decltype(ordered)::value, false><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                };
                 if (view.sor)
-                    Sweep<dim, true><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                    launch(std::true_type{});
                 else
-                    Sweep<dim, false><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                    launch(std::false_type{});
             }
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian reconstruction CUDA launch failed");
         }

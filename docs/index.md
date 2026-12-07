@@ -79,6 +79,7 @@ snapping and nonlinear checkpoints.
 | Original mapped P1 volume regularity and outer enclosures | [Mapped P1 geometry](architecture/MappedP1Geometry.md) |
 | Original P1 patch boundaries and box coverage | [P1 volume coverage](architecture/P1VolumeCoverage.md) |
 | Exact boundary parity and bounded distributed nearest queries | [Prepared boundary queries](architecture/PreparedBoundaryQueries.md) |
+| Prepared wall contacts, whole-cell holes and selected patch support | [Prepared Cartesian wall](architecture/PreparedCartesianWall.md) |
 | Distributed FG material fields, BG moderation and certified hole masks | [CPU tree overset assembly](architecture/TreeOverset.md) |
 | Explicit communication policy in owned mesh preparation | [Mesh preparation policy](architecture/MeshPreparationPolicy.md) |
 | Owned construction API and mesh access examples | [Native mesh construction](architecture/NativeMesh.md) |
