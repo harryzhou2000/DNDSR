@@ -29,9 +29,11 @@ namespace DNDS::CFV::Detail
             R::PairReadView<real> mean, coefficients;
             R::ArrayView<const real> boundary;
             R::ArrayView<real> output;
-            index components, count, nq;
+            SpanView<const WorkerRowRanges> workers;
+            SpanView<const LocalIndex> coreFirstPosition;
+            index components, count, nq, coreCount;
             real relaxation;
-            bool all, resetStatus;
+            bool all, resetStatus, coreFirst, core;
 
             explicit SweepArguments(const CartesianReconstructionKernelView<dim> &v)
                 : cellKeys(v.geometry.mesh.cellKeys), faceKeys(v.geometry.mesh.faceKeys),
@@ -39,8 +41,9 @@ namespace DNDS::CFV::Detail
                   root(v.geometry.mesh.root), height(v.geometry.mesh.height), owned(v.geometry.mesh.ownedCells),
                   local(v.geometry.mesh.localCells), identity(v.geometry.mesh.publicationIdentity), bank(v.bank),
                   boundaries(v.boundaryFaces), selected(v.selected), mean(v.mean), coefficients(v.coefficients),
-                  boundary(v.boundary), output(v.output), components(v.components), count(v.count),
-                  nq(v.geometry.faceRule.RowCount()), relaxation(v.relaxation), all(v.all), resetStatus(v.resetStatus) {}
+                  boundary(v.boundary), output(v.output), workers(v.workers), coreFirstPosition(v.coreFirstPosition),
+                  components(v.components), count(v.count), nq(v.geometry.faceRule.RowCount()), coreCount(v.coreCount),
+                  relaxation(v.relaxation), all(v.all), resetStatus(v.resetStatus), coreFirst(v.coreFirst), core(v.core) {}
 
             DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
             {
@@ -64,11 +67,16 @@ namespace DNDS::CFV::Detail
                 v.coefficients = coefficients;
                 v.boundary = boundary;
                 v.output = output;
+                v.workers = workers;
+                v.coreFirstPosition = coreFirstPosition;
                 v.components = components;
                 v.count = count;
+                v.coreCount = coreCount;
                 v.relaxation = relaxation;
                 v.all = all;
                 v.resetStatus = resetStatus;
+                v.coreFirst = coreFirst;
+                v.core = core;
                 return v;
             }
         };
@@ -105,12 +113,19 @@ namespace DNDS::CFV::Detail
             }
         };
 
-        template <int dim>
+        template <int dim, bool Ordered>
         __global__ void Sweep(SweepArguments<dim> arguments, R::ArrayView<int> status)
         {
             const auto view = arguments.Expand();
+            // Earlier core failure leaves the entire sweep unusable. A stream
+            // dependency makes that status visible before dependent execution.
+            if constexpr (Ordered)
+                if (!view.resetStatus && atomicAdd(&status(0, 0), 0))
+                    return;
+            // For SOR one thread processes one immutable logical worker at a
+            // time. CUDA block dimensions do not change the mathematical order.
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.count; row += index(gridDim.x) * blockDim.x)
-                if (!view.Sweep(row))
+                if (!view.template Sweep<Ordered>(row))
                     atomicExch(&status(0, 0), 1);
         }
         template <int dim, bool IdentityFrame>
@@ -130,7 +145,13 @@ namespace DNDS::CFV::Detail
             if (view.resetStatus)
                 DNDS_check_throw_info(cudaMemsetAsync(status.data, 0, sizeof(int), stream) == cudaSuccess, "Cartesian status initialization failed");
             if (view.count)
-                Sweep<<<unsigned(std::min<index>(256, (view.count + 127) / 128)), 128, 0, stream>>>(SweepArguments<dim>(view), status);
+            {
+                const unsigned blocks = unsigned(std::min<index>(256, (view.count + 127) / 128));
+                if (view.sor)
+                    Sweep<dim, true><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                else
+                    Sweep<dim, false><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+            }
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian reconstruction CUDA launch failed");
         }
         template <int dim>

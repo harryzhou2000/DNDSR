@@ -41,7 +41,9 @@ namespace DNDS::CFV::Detail
         }
         void Disjoint(const R::Array<real> &output, const R::Array<real> &input)
         {
-            DNDS_check_throw_info(!Algebra::Detail::Overlaps(output.Storage(), input.Storage()), "Cartesian reconstruction output aliases input");
+            DNDS_check_throw_info(output.Identity() != input.Identity() &&
+                                      !Algebra::Detail::Overlaps(output.Storage(), input.Storage()),
+                                  "Cartesian reconstruction output aliases input");
         }
 
         template <int dim>
@@ -53,6 +55,8 @@ namespace DNDS::CFV::Detail
             R::Array<LocalIndex>::ReadLease boundaries;
             R::Array<index>::ReadLease selected;
             R::Array<Math::CartesianTaylorBasisParameters>::ReadLease basis;
+            std::optional<R::Array<WorkerRowRanges>::ReadLease> workers;
+            std::optional<R::Array<LocalIndex>::ReadLease> positions;
             CartesianReconstructionKernelView<dim> view;
 
             Read(std::shared_ptr<const ReconstructionData> data, R::ExecutionContext context, ReconstructionRegion region)
@@ -75,6 +79,21 @@ namespace DNDS::CFV::Detail
                 view.resetStatus = region != ReconstructionRegion::HaloDependent;
                 view.count = view.all ? owner->metrics.NumCell() : view.selected.RowCount();
                 view.relaxation = owner->settings.jacobiRelax;
+                view.sor = owner->settings.SORInstead;
+                view.coreFirst = !view.all || owner->settings.coreFirst;
+                view.core = region == ReconstructionRegion::Core;
+                if (view.sor)
+                {
+                    const auto &payload = *owner->Cartesian();
+                    workers.emplace(payload.sorWorkers.Read(context));
+                    positions.emplace(payload.sorPositions.Read(context));
+                    const auto ranges = workers->template View<R::FixedRows<1>>();
+                    const auto order = positions->template View<R::FixedRows<1>>();
+                    view.workers = {ranges.data, ranges.RowCount()};
+                    view.coreFirstPosition = {order.data, order.RowCount()};
+                    view.coreCount = payload.sorCoreCount;
+                    view.count = view.workers.size();
+                }
             }
             void Complete(R::ExecutionContext context)
             {
@@ -84,6 +103,10 @@ namespace DNDS::CFV::Detail
                 boundaries.Complete(done);
                 selected.Complete(done);
                 basis.Complete(done);
+                if (workers)
+                    workers->Complete(done);
+                if (positions)
+                    positions->Complete(done);
             }
         };
 
@@ -102,7 +125,9 @@ namespace DNDS::CFV::Detail
                 inputs.push_back(R::Read(mean.Ghost()));
                 inputs.push_back(R::Read(input.Ghost()));
             }
-            std::vector<R::ArrayOperand<real, true>> outputs{R::Write(work.temporary.Owned())};
+            std::vector<R::ArrayOperand<real, true>> outputs{
+                view.sor && region == ReconstructionRegion::HaloDependent ? R::ReadWrite(work.temporary.Owned())
+                                                                          : R::Write(work.temporary.Owned())};
             R::SubmitArrayBatch(engine, stream, [retained, view, region](R::ExecutionContext context, auto reads, auto writes, auto status) mutable
                                 {
                     view.mean = {reads[0], region == ReconstructionRegion::Core ? R::ArrayView<const real>{} : reads[3]};
@@ -111,8 +136,20 @@ namespace DNDS::CFV::Detail
                     view.output = writes[0];
                     if (context.device == R::Device::Host())
                     {
-                        const auto result = OMP::ForRowsStatus(0, view.count, [&](index row) -> NumericalStatus
-                        { return view.Sweep(row) ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, row}; });
+                        // A failed core worker may leave predecessors unwritten.
+                        // Keep the failure sticky and do not consume those rows.
+                        if (view.sor && !view.resetStatus && status(0, 0))
+                        {
+                            retained->Complete(context);
+                            return;
+                        }
+                        const auto run = [&](auto ordered)
+                        {
+                            return OMP::ForRowsStatus(0, view.count, [&](index row) -> NumericalStatus
+                            { return view.template Sweep<decltype(ordered)::value>(row) ? NumericalStatus{} :
+                                     NumericalStatus{NumericalError::InvalidInput, 0, row}; });
+                        };
+                        const auto result = view.sor ? run(std::true_type{}) : run(std::false_type{});
                         status(0, 0) = (!view.resetStatus && status(0, 0)) || !result;
                     }
                     else LaunchCartesianSweep(context, view, status);

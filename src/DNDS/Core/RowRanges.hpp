@@ -45,6 +45,29 @@ namespace DNDS
         return result;
     }
 
+    /// Fixed logical chunks in original row order, independent of executor
+    /// concurrency. Zero selects one whole-extent block; empty extents have
+    /// no work. Reordering traversal within a block does not change membership.
+    inline std::vector<WorkerRowRanges> WorkerRangesFromBlockSize(index extent, index blockSize)
+    {
+        DNDS_check_throw_info(extent >= 0 && blockSize >= 0, "negative logical worker extent or block size");
+        std::vector<WorkerRowRanges> result;
+        if (!extent)
+            return result;
+        if (!blockSize)
+            blockSize = extent;
+        const index count = extent / blockSize + (extent % blockSize != 0);
+        DNDS_check_throw_info(uint64_t(count) <= result.max_size(), "logical worker count exceeds storage capacity");
+        result.reserve(size_t(count));
+        for (index begin = 0; begin < extent;)
+        {
+            const index end = begin + std::min(blockSize, extent - begin);
+            result.push_back({{begin, end}, {}});
+            begin = end;
+        }
+        return result;
+    }
+
     /// Normalize adjacent/empty runs and prove exact coverage without a cell-sized bitmap.
     inline void ValidateWorkerRanges(std::vector<WorkerRowRanges> &workers, index extent)
     {

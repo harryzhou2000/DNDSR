@@ -1,4 +1,5 @@
 #include "CFV/Detail/CartesianReconstruction.hpp"
+#include "DNDS/Core/Permutation.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 
 namespace DNDS::CFV
@@ -16,10 +17,10 @@ namespace DNDS::CFV
             metrics.Validate();
             settings.Validate();
             DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
-            DNDS_check_throw_info(!packRaw && !settings.SORInstead && !settings.cacheDiffBase &&
+            DNDS_check_throw_info(!packRaw && !settings.cacheDiffBase &&
                                       !settings.storage.Raw() && !settings.storage.PackedRawB() && !settings.storage.PackedInverse() &&
                                       settings.storage.aosRowPadding == 1 && settings.storage.allocationAlignmentBytes == 0,
-                                  "Cartesian shared reconstruction currently requires FP64 Jacobi and on-demand arithmetic basis");
+                                  "Cartesian shared reconstruction requires FP64 shared operators and on-demand arithmetic basis");
             DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
                                   "Cartesian reconstruction requires matching cell/face quadrature orders"); });
         // Exact agreement precedes publication and every transfer; valid but
@@ -102,6 +103,28 @@ namespace DNDS::CFV
                     };
                     payload->core = publishRows(data->workPartition->Core());
                     payload->dependent = publishRows(data->workPartition->HaloDependent());
+                    payload->sorWorkers = R::Array<WorkerRowRanges>(R::RowLayout::Dense(0, 1));
+                    payload->sorPositions = R::Array<LocalIndex>(R::RowLayout::Dense(0, 1));
+                    if (settings.SORInstead && capabilities.sweeps)
+                    {
+                        const auto workers = WorkerRangesFromBlockSize(mesh.ownedCells, settings.sorBlockCells);
+                        const auto positions = BuildPermutationFromRanges<LocalIndex>(
+                            mesh.ownedCells, data->workPartition->Core(), data->workPartition->HaloDependent(),
+                            "Cartesian reconstruction work partition does not cover owned cells").second;
+                        payload->sorWorkers = R::Array<WorkerRowRanges>(R::RowLayout::Dense(workers.size(), 1));
+                        payload->sorPositions = R::Array<LocalIndex>(R::RowLayout::Dense(mesh.ownedCells, 1));
+                        payload->sorCoreCount = index(data->workPartition->Core().size());
+                        {
+                            auto workerWrite = payload->sorWorkers.Write();
+                            auto positionWrite = payload->sorPositions.Write();
+                            for (index row = 0; row < index(workers.size()); ++row)
+                                workerWrite.View()(row, 0) = workers[size_t(row)];
+                            for (index cell = 0; cell < mesh.ownedCells; ++cell)
+                                positionWrite.View()(cell, 0) = positions[size_t(cell)];
+                        }
+                        payload->sorWorkers.SetName("CFV/Cartesian/sorWorkers", DNDS_ALLOCATION_SITE());
+                        payload->sorPositions.SetName("CFV/Cartesian/sorPositions", DNDS_ALLOCATION_SITE());
+                    }
                     payload->boundaryFaces.SetName("CFV/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
                     payload->core.SetName("CFV/Cartesian/coreRows", DNDS_ALLOCATION_SITE());
                     payload->dependent.SetName("CFV/Cartesian/dependentRows", DNDS_ALLOCATION_SITE());
@@ -150,6 +173,11 @@ namespace DNDS::CFV::Detail
         add("Cartesian/coreRows", payload.core);
         add("Cartesian/dependentRows", payload.dependent);
         add("Cartesian/rootBasis", payload.basis);
+        if (data->settings.SORInstead)
+        {
+            add("Cartesian/sorWorkers", payload.sorWorkers);
+            add("Cartesian/sorPositions", payload.sorPositions);
+        }
         report.preparationRuntimePeakBytes = report.retainedAllocationBytes;
         return report;
     }
@@ -271,6 +299,9 @@ namespace DNDS::CFV::Detail
             placed->core = source.core.To(device, context);
             placed->dependent = source.dependent.To(device, context);
             placed->basis = source.basis.To(device, context);
+            placed->sorWorkers = source.sorWorkers.To(device, context);
+            placed->sorPositions = source.sorPositions.To(device, context);
+            placed->sorCoreCount = source.sorCoreCount;
             placed->nq = source.nq;
             placed->identityAxes = source.identityAxes;
             placed->mirrorSides = source.mirrorSides;

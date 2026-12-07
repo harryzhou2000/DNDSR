@@ -8,6 +8,7 @@
 #include "DNDS/Core/Offsets.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "DNDS/Core/Ranges.hpp"
+#include "DNDS/Core/RowRanges.hpp"
 #include "DNDS/Algebra/OperandChecks.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 
@@ -117,6 +118,39 @@ TEST_CASE("ValidateContiguousRanges covers empty, unsorted, gap, overlap, and ze
     CHECK_FALSE(DNDS::ValidateContiguousRanges({{0, 3}, {2, 5}}, 5, false));
     CHECK_FALSE(DNDS::ValidateContiguousRanges({{0, 0}, {0, 3}}, 3, false));
     CHECK_THROWS(DNDS::ValidateContiguousRanges({{0, 2}}, 4, true));
+}
+
+TEST_CASE("Logical worker block sizes give exact coverage without arithmetic overflow")
+{
+    CHECK(DNDS::WorkerRangesFromBlockSize(0, 0).empty());
+    CHECK(DNDS::WorkerRangesFromBlockSize(0, 3).empty());
+    CHECK_THROWS(DNDS::WorkerRangesFromBlockSize(-1, 3));
+    CHECK_THROWS(DNDS::WorkerRangesFromBlockSize(3, -1));
+    for (DNDS::index width : {DNDS::index(0), DNDS::index(100)})
+    {
+        const auto whole = DNDS::WorkerRangesFromBlockSize(5, width);
+        REQUIRE(whole.size() == 1);
+        CHECK(whole[0].first.begin == 0);
+        CHECK(whole[0].first.end == 5);
+        CHECK(whole[0].second.Size() == 0);
+    }
+    auto blocks = DNDS::WorkerRangesFromBlockSize(10, 3);
+    REQUIRE(blocks.size() == 4);
+    CHECK_NOTHROW(DNDS::ValidateWorkerRanges(blocks, 10));
+    for (DNDS::index row = 0; row < 10; ++row)
+    {
+        CHECK(blocks[size_t(row / 3)].Contains(row));
+        CHECK(blocks[size_t(row / 3)].RowAt(row % 3) == row);
+        CHECK(blocks[size_t(row / 3)].second.Size() == 0);
+    }
+    CHECK(blocks.back().Size() == 1);
+    const auto largest = std::numeric_limits<DNDS::index>::max();
+    auto tail = DNDS::WorkerRangesFromBlockSize(largest, largest - 1);
+    REQUIRE(tail.size() == 2);
+    CHECK(tail[0].Size() == largest - 1);
+    CHECK(tail[1].first.begin == largest - 1);
+    CHECK(tail[1].first.end == largest);
+    CHECK_NOTHROW(DNDS::ValidateWorkerRanges(tail, largest));
 }
 
 TEST_CASE("Format::ParseFloatSpec parses alignment, sign, width, precision, and rejects invalid chars")

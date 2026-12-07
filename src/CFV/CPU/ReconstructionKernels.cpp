@@ -171,9 +171,10 @@ namespace DNDS::CFV::CPU
         }
         else
         {
-            // OMP=1 is the canonical serial sweep. With multiple threads, each
-            // mesh subpartition is one ordered block; cross-block reads remain
-            // frozen input. A split call preserves core-first logical ordering.
+            // Explicit logical blocks never change with executor concurrency.
+            // Legacy zero-block-size behavior keeps OMP=1 as a serial sweep
+            // and otherwise uses mesh subpartitions. Cross-block reads remain
+            // frozen input; split calls preserve core-first logical ordering.
             const auto sweep = [&](WorkerRowRanges worker)
             {
                 const index coreCount = index(work.coreCount);
@@ -189,7 +190,7 @@ namespace DNDS::CFV::CPU
                 if (coreFirst && (work.all || !work.core))
                     run(false);
             };
-            if (OMP::DistributedThreads() == 1)
+            if (!work.fixedSORBlocks && OMP::DistributedThreads() == 1)
                 sweep({{0, owned}, {}});
             else
                 OMP::ForRows(0, index(work.workerRanges.size()), [&](index part)

@@ -19,7 +19,8 @@ namespace DNDS::CFV::CPU
 
     /// Borrowed work metadata, retained by the enclosing operator. An all-cell
     /// selection visits physical row order; split SOR uses core-first logical
-    /// order inside each mesh subpartition, with frozen cross-partition reads.
+    /// order inside each logical block, with frozen cross-block reads. Positive
+    /// sorBlockCells makes those blocks independent of executor concurrency.
     struct ReconstructionWorkSelection
     {
         Runtime::RowSelection rows; // Borrows Geom's host work partition.
@@ -27,7 +28,7 @@ namespace DNDS::CFV::CPU
         SpanView<const index> vectorStarts;
         SpanView<const WorkerRowRanges> workerRanges;
         index owned = 0, coreCount = 0, workers = 1;
-        bool all = true, core = false, coreFirst = false;
+        bool all = true, core = false, coreFirst = false, fixedSORBlocks = false;
     };
     struct ReconstructionSweepView
     {

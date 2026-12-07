@@ -11,8 +11,9 @@ declared boundary representation rather than an implicit triangulation here.
 
 These are local CPU primitives. They do not classify a distributed body,
 establish that a selected wall is closed, decide nesting semantics, or supply
-complete geometric support. A future prepared distributed service owns those
-contracts. No solver, overset controller or mask publication is introduced.
+complete geometric support. The [prepared distributed service](PreparedBoundaryQueries.md)
+owns query support and body parity contracts. No solver, overset controller or
+mask publication is introduced.
 
 ## Deterministic ray contributions
 
@@ -68,6 +69,10 @@ not infer equality from overlapping numerical intervals. Exact equality leaves
 the deterministic body/patch/primitive ID tie-break to the consumer. Witnesses
 from different query points may also be compared; query association is the
 consumer's responsibility.
+
+`WithinDistance(radius)` performs an exact closed-radius comparison against a
+finite nonnegative binary radius. It avoids inferring radius membership from
+overlapping outward intervals; radius zero retains exact surface contact.
 
 Every result refers to the represented simplex. The boundary importer's
 source-to-representation discrepancy, such as a warped Quad4 fan error, is

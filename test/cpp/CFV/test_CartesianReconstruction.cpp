@@ -191,7 +191,7 @@ TEST_CASE("Cartesian reconstruction unsupported profiles fail before a valid ret
     CHECK_THROWS(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, V::Capabilities()));
     settings = V::Settings();
     settings.SORInstead = true;
-    CHECK_THROWS(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, V::Capabilities()));
+    CHECK_NOTHROW(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, V::Capabilities()));
     settings = V::Settings();
     CHECK_NOTHROW(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, V::Capabilities()));
     const DNDS::MPIInfo mpi(MPI_COMM_WORLD);

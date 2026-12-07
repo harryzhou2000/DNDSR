@@ -57,6 +57,10 @@ namespace DNDS::CFV
         real jacobiRelax = 1., WBAP_nStd = 10.;
         bool SORInstead = false, HQMWeights = false;
         bool coreFirst = false;
+        /// Positive values fix SOR block membership in original owned-row
+        /// chunks, independent of thread/block concurrency. Zero keeps legacy
+        /// unstructured workers and selects one rank-local Cartesian block.
+        index sorBlockCells = 0;
         bool cacheDiffBase = false;
         int cacheDiffBaseOrder = 1;
         ReconstructionFunctionalSettings functional;
@@ -73,7 +77,8 @@ namespace DNDS::CFV
             DNDS_FIELD(intOrder, "Supported integration degree, independent of polynomial degree; lower rules deliberately change the discrete functional");
             DNDS_FIELD(jacobiRelax, "Jacobi/SOR relaxation");
             DNDS_FIELD(SORInstead, "Use ordered two-buffer SOR with completed local predecessors from the output");
-            DNDS_FIELD(coreFirst, "Use conservative node-star core before dependent cells for ordered SOR");
+            DNDS_FIELD(coreFirst, "Use the prepared dependency core before dependent cells for ordered SOR");
+            DNDS_FIELD(sorBlockCells, "SOR cells per logical original-row block; zero preserves legacy unstructured workers or one rank-local Cartesian block");
             DNDS_FIELD(HQMWeights, "Legacy HQM_OPT derivative and HQM_SD geometry weights");
             config.field_section(&T::functional, "functional", "Independent isotropic functional weights and length policy");
             config.field_section(&T::storage, "storage", "Independent sweep representation and matrix payload layouts");
@@ -815,9 +820,10 @@ namespace DNDS::CFV
         /// One local sweep. Caller refreshes mean/coefficient halos first.
         /// Both methods write temporary then publish owned output. SOR follows
         /// logical cell order using new local predecessors and old other values.
-        /// With distributed OpenMP enabled, each mesh subpartition is an ordered
-        /// block. Other blocks always use frozen input; OMP=1 retains the global
-        /// serial sweep. Injected meshes need prepared subpartitions for speed.
+        /// Positive sorBlockCells fixes contiguous original-row block membership
+        /// independently of executor concurrency. Other blocks use frozen input.
+        /// At zero, Cartesian uses one rank-local block; unstructured preserves
+        /// legacy mesh subpartitions with a whole-rank sweep when OMP=1.
         /// No implicit MPI, allocation in the cell loop, or callbacks.
         void DoReconstructionIter(const FVField &mean, FVField &coefficients, ReconstructionWorkspace &work,
                                   const ReconstructionBoundaryValues &boundary,
@@ -826,9 +832,12 @@ namespace DNDS::CFV
         /// methods. SOR reads already produced local predecessors from temporary.
         /// Split SOR automatically uses core-first logical ordering; All uses
         /// that same ordering when settings.coreFirst is enabled.
-        /// OpenMP workers never consume another subpartition's changing output.
-        /// Core acquires no input ghost leases. Finish both phases before
-        /// CommitReconstruction; never update a live direct MPI send buffer.
+        /// Execution workers never consume another logical block's changing
+        /// output. Core acquires no input ghost leases. For split SOR the caller
+        /// must finish or queue Core before HaloDependent on the same workspace,
+        /// with unchanged owned input and refreshed ghosts. No phase-completion
+        /// tracker infers or repairs a missing Core call. Finish both phases
+        /// before CommitReconstruction; never update a live direct MPI send buffer.
         void DoReconstructionIterTo(const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
                                     const ReconstructionBoundaryValues &boundary,
                                     ReconstructionRegion region = ReconstructionRegion::All) const;

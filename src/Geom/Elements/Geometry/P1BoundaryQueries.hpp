@@ -54,6 +54,9 @@ namespace DNDS::Geom::ElementsGeometry
         /// -1, 0 or +1 by exact squared distance. Equality leaves body/patch/
         /// primitive identity tie-breaking to the caller. Queries may differ.
         int CompareDistance(const BoundaryClosestWitness &other) const;
+        /// Exact closed-radius test; no inference from rounded intervals.
+        /// Nonfinite or negative radii reject.
+        bool WithinDistance(real radius) const;
         /// Feature dimension: 0 at a vertex, 1 on an open edge, 2 in the
         /// triangle interior. Unused barycentric entries are zero.
         int FeatureDimension() const;

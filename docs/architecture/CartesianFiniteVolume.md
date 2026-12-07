@@ -91,12 +91,12 @@ metric access; they do not establish complete Cartesian solver parity.
 
 The existing `VariationalReconstructionPlan::ConstructRecCoeff` accepts the
 Cartesian metric publication for degree-one through degree-three, Euclidean
-Jacobi reconstruction.
+Jacobi and ordered SOR reconstruction.
 The currently admitted functional is `GWNone`, `ManualDirWeight`, `BaryDiff`,
 with no zone-specific boundary override. The immutable `sweeps`, `wbap`,
 `linearSystem`, `localPreconditioner` and `inverseDiagnostics` capabilities
 independently select their prepared shared tables. Cached basis,
-packed storage, SOR and degrees outside one through three fail explicitly. This is
+packed storage and degrees outside one through three fail explicitly. This is
 an initial numerical profile, not full Cartesian CFV/Cauchy coverage.
 
 The internal owner is a checked backend variant. Cartesian storage consists
@@ -141,6 +141,40 @@ Default device placement preserves the prepared raw, inverse and diagnostic
 capabilities even after releasing CFV host payloads. Setting `sweeps=false`
 disables sweep execution without rebuilding shared bank storage; retained
 tables remain truthfully listed in `StorageReport`.
+
+### Ordered SOR execution
+
+`SORInstead=true` selects an ordered two-buffer sweep. The immutable
+`sorBlockCells` setting fixes logical blocks of contiguous original owned cell
+IDs. Positive values retain exactly that membership on CPU and CUDA,
+independently of executor thread count. A zero value selects one rank-local
+Cartesian block; unstructured CPU execution keeps its historical worker policy
+at zero. One-cell blocks give Jacobi, while a rank-local block gives serial
+rank-local SOR with frozen remote inputs. The existing unstructured CUDA path
+continues to reject SOR.
+
+A cell reads new coefficients only from earlier cells in its own logical block.
+Cross-block and ghost coefficients remain frozen inputs. `All` follows ascending
+owned IDs unless `coreFirst` is enabled. Split execution always visits each
+block's core cells first, then its dependent cells. Block membership is unchanged
+by that filtering. Core holds no input ghost lease; dependent work reserves the
+temporary for read/write and consumes completed same-block core predecessors.
+The caller must finish core work and the halo before dependent work, and finish
+both phases before commit. There is no separate logical phase-completion tracker.
+
+The ordinary plan/workspace facade retains scheduling arrays and their leases
+through execution. These integer work-address arrays are reported separately
+from the shared numerical bank; no cell metric, basis, matrix or template-ID
+cache is added. CPU workers and CUDA threads execute independent logical blocks.
+The initial CUDA path is serial within each block, so the longest block bounds
+its sequential work; tree height does not bound that dependency chain. Explicit
+block size is a numerical ordering choice as well as a performance control.
+
+A failed cell stops its block. A failed core phase leaves status sticky and
+suppresses dependent numerical work, so undefined failed predecessors are not
+consumed and coefficient commit is rejected. A fresh `All` or `Core` pass resets
+status for recovery. This uses the existing sweep/commit contract and introduces
+no solver orchestration.
 
 Boundary values use one row per owned physical boundary face and reference
 quadrature point, addressed by the sorted local face ID and quadrature

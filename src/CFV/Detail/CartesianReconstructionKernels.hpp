@@ -4,6 +4,8 @@
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "DNDS/Runtime/Array/ArrayView.hpp"
+#include "DNDS/Core/RowRanges.hpp"
+#include "DNDS/Core/Span.hpp"
 
 namespace DNDS::CFV::Detail
 {
@@ -18,13 +20,20 @@ namespace DNDS::CFV::Detail
         Runtime::PairReadView<real> mean, coefficients;
         Runtime::ArrayView<const real> boundary;
         Runtime::ArrayView<real> output;
-        index components = 0, count = 0;
+        SpanView<const WorkerRowRanges> workers;
+        SpanView<const LocalIndex> coreFirstPosition;
+        index components = 0, count = 0, coreCount = 0;
         real relaxation = 1;
-        bool all = true, resetStatus = true;
+        bool all = true, resetStatus = true, sor = false, coreFirst = false, core = false;
 
-        DNDS_DEVICE_CALLABLE bool Sweep(index row) const
+        DNDS_DEVICE_CALLABLE index Position(index cell) const
         {
-            const index cell = all ? row : selected(row, 0);
+            return coreFirst ? index(coreFirstPosition[cell]) : cell;
+        }
+
+        template <bool Ordered>
+        DNDS_DEVICE_CALLABLE bool SweepCell(index cell, WorkerRowRanges worker = {}) const
+        {
             const auto entry = bank.Select(geometry.mesh, cell);
             const auto faces = geometry.mesh.CellFaces(cell);
             for (index component = 0; component < components; ++component)
@@ -36,11 +45,16 @@ namespace DNDS::CFV::Detail
                     const index ordinal = bank.RawFaceOrdinal(entry, geometry.mesh, cell, face);
                     if (neighbor != UnInitIndex)
                     {
+                        bool completed = false;
+                        if constexpr (Ordered)
+                            completed = worker.Contains(neighbor) && Position(neighbor) < Position(cell);
                         for (int i = 0; i < bank.modes; ++i)
                         {
                             rhs[i] += bank.Mean(entry, ordinal, i) * (mean(neighbor, component) - mean(cell, component));
                             for (int j = 0; j < bank.modes; ++j)
-                                rhs[i] += bank.Coupling(entry, ordinal, i, j) * coefficients(neighbor, bank.modes * component + j);
+                                rhs[i] += bank.Coupling(entry, ordinal, i, j) *
+                                          (completed ? output(neighbor, bank.modes * component + j)
+                                                     : coefficients(neighbor, bank.modes * component + j));
                         }
                     }
                     else
@@ -74,6 +88,37 @@ namespace DNDS::CFV::Detail
                 }
             }
             return true;
+        }
+
+        template <bool Ordered>
+        DNDS_DEVICE_CALLABLE bool Sweep(index row) const
+        {
+            if constexpr (!Ordered)
+                return SweepCell<false>(all ? row : selected(row, 0));
+            else
+            {
+                const auto worker = workers[row];
+                // Each logical worker alone owns these output rows. Other
+                // workers and remote cells always supply frozen input values.
+                // Split calls use core-first ordering, including predecessors
+                // already written by the completed core submission.
+                const int phases = coreFirst ? 2 : 1;
+                for (int phase = 0; phase < phases; ++phase)
+                {
+                    const bool corePhase = phase == 0;
+                    if (coreFirst && !all && corePhase != core)
+                        continue;
+                    for (int run = 0; run < 2; ++run)
+                    {
+                        const auto range = run == 0 ? worker.first : worker.second;
+                        for (index cell = range.begin; cell < range.end; ++cell)
+                            if ((!coreFirst || (coreFirstPosition[cell] < coreCount) == corePhase) &&
+                                !SweepCell<true>(cell, worker))
+                                return false;
+                    }
+                }
+                return true;
+            }
         }
 
         template <bool IdentityFrame>

@@ -87,5 +87,11 @@ namespace CartesianPolynomialTest
     template <int dim>
     LinearReference Linear(const T::C::CartesianCellSpace<dim> &, const F::ReconstructionSettings &,
                            const Polynomial &, const F::FVField &, const F::FVField &);
+    /// Independent ordered recurrence on original owned-ID chunks. Core-first
+    /// classification is derived directly from neighbor ownership, without
+    /// production work partitions or prepared reconstruction scheduling data.
+    template <int dim>
+    Eigen::MatrixXd OrderedSweep(const T::C::CartesianCellSpace<dim> &, const F::ReconstructionSettings &,
+                                 const Polynomial &, const F::FVField &, const F::FVField &, I blockCells, bool coreFirst);
     void CheckField(const F::FVField &, const Eigen::MatrixXd &, double tolerance = 3e-10);
 }

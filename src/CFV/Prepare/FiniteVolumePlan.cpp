@@ -148,7 +148,7 @@ namespace DNDS::CFV
         // No degree+1 rule guarantees exact integration of the full functional.
         // Keep the supported-rule range; SVD handles the chosen discrete system.
         DNDS_check_throw_info(maxOrder >= 1 && maxOrder <= 3 && intOrder >= 1 && intOrder <= INT_ORDER_MAX &&
-                                  cacheDiffBaseOrder >= 0 && cacheDiffBaseOrder <= 3 &&
+                                  cacheDiffBaseOrder >= 0 && cacheDiffBaseOrder <= 3 && sorBlockCells >= 0 &&
                                   std::isfinite(jacobiRelax) && jacobiRelax > 0 && jacobiRelax < 2 &&
                                   std::isfinite(bcWeight) && bcWeight >= 0 &&
                                   std::isfinite(svdTolerance) && svdTolerance >= 0 && svdTolerance <= 1 &&

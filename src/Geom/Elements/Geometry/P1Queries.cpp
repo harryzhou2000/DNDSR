@@ -1116,6 +1116,11 @@ namespace DNDS::Geom::ElementsGeometry
         return _data->squared < other._data->squared ? -1 : _data->squared > other._data->squared ? 1
                                                                                                   : 0;
     }
+    bool BoundaryClosestWitness::WithinDistance(real radius) const
+    {
+        DNDS_check_throw_info(_data && std::isfinite(radius) && radius >= 0, "closest-witness radius must be finite and nonnegative");
+        return _data->squared <= Rational(radius) * Rational(radius);
+    }
     int BoundaryClosestWitness::FeatureDimension() const
     {
         DNDS_check_throw_info(_data, "closest witness was moved");

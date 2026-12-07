@@ -300,7 +300,8 @@ namespace DNDS::CFV::Detail
         Runtime::RowSelectionShape coreRows, dependentRows;
         // Inverse logical order for split SOR. Independent of physical row order.
         std::vector<LocalIndex> coreFirstPosition;
-        /// Immutable host subpartition ranges copied from the prepared mesh.
+        /// Immutable logical ranges: explicit original-row chunks when
+        /// sorBlockCells>0, otherwise legacy subpartitions from the mesh.
         /// Block SOR reads changing output only within its own range; neighbors
         /// in other ranges always use the frozen input, independent of timing.
         Runtime::MetadataBuffer<WorkerRowRanges> hostWorkers;

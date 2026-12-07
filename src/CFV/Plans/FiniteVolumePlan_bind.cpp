@@ -92,6 +92,7 @@ namespace DNDS::CFV
             .def_readwrite("jacobiRelax", &ReconstructionSettings::jacobiRelax)
             .def_readwrite("SORInstead", &ReconstructionSettings::SORInstead)
             .def_readwrite("coreFirst", &ReconstructionSettings::coreFirst)
+            .def_readwrite("sorBlockCells", &ReconstructionSettings::sorBlockCells)
             .def_readwrite("HQMWeights", &ReconstructionSettings::HQMWeights)
             .def_readwrite("cacheDiffBase", &ReconstructionSettings::cacheDiffBase)
             .def_readwrite("cacheDiffBaseOrder", &ReconstructionSettings::cacheDiffBaseOrder)

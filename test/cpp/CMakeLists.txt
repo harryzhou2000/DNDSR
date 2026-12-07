@@ -587,6 +587,8 @@ geom_add_unit_test(analytic_size_field "Geom/test_AnalyticSizeField.cpp" "geom;d
 add_dependencies(geom_unit_tests geom_test_analytic_size_field)
 geom_add_mpi_test(boundary_cgns "Geom/test_BoundaryCGNS.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_boundary_cgns)
+geom_add_mpi_test(prepared_boundary_queries "Geom/test_PreparedBoundaryQueries.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_prepared_boundary_queries)
 geom_add_mpi_test(cartesian_solid "Geom/test_CartesianSolid.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_cartesian_solid)
 geom_add_mpi_test(foreground_snapshot "Geom/test_ForegroundSnapshot.cpp" "geom;dnds")
@@ -889,6 +891,23 @@ add_dependencies(cfv_unit_tests cfv_test_cartesian_linear)
 cfv_add_mpi_test(cartesian_bank_capabilities "CFV/test_CartesianBankCapabilities.cpp" "cfv;geom;dnds")
 target_sources(cfv_test_cartesian_bank_capabilities PRIVATE CFV/CartesianPolynomialFixture.cpp)
 add_dependencies(cfv_unit_tests cfv_test_cartesian_bank_capabilities)
+cfv_add_mpi_test(cartesian_sor "CFV/test_CartesianSOR.cpp" "cfv;geom;dnds")
+target_sources(cfv_test_cartesian_sor PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/CartesianSORCases.cpp)
+add_dependencies(cfv_unit_tests cfv_test_cartesian_sor)
+foreach(NP ${DNDS_TEST_NP_LIST})
+    set_tests_properties(cfv_cartesian_sor_np${NP} PROPERTIES
+        ENVIRONMENT "OMP_NUM_THREADS=2;DNDS_DIST_OMP_NUM_THREADS=2")
+endforeach()
+dnds_register_test(cfv_test_cartesian_sor cfv_cartesian_sor_serial_np2
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+        $<TARGET_FILE:cfv_test_cartesian_sor> ${MPIEXEC_POSTFLAGS})
+set_tests_properties(cfv_cartesian_sor_serial_np2 PROPERTIES
+    PROCESSORS 2 TIMEOUT 600 LABELS "cpp;cfv;mpi" ENVIRONMENT "OMP_NUM_THREADS=1;DNDS_DIST_OMP_NUM_THREADS=1")
+dnds_register_test(cfv_test_fv_completion cfv_fv_completion_omp2_np2
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+        $<TARGET_FILE:cfv_test_fv_completion> ${MPIEXEC_POSTFLAGS})
+set_tests_properties(cfv_fv_completion_omp2_np2 PROPERTIES
+    PROCESSORS 2 TIMEOUT 600 LABELS "cpp;cfv;mpi" ENVIRONMENT "OMP_NUM_THREADS=2;DNDS_DIST_OMP_NUM_THREADS=2")
 if(DNDS_USE_CUDA)
     cfv_add_unit_test(quadrature_layout_cuda "CFV/test_QuadratureLayout_CUDA.cu" "dnds")
     add_dependencies(cfv_unit_tests cfv_test_quadrature_layout_cuda)
@@ -966,6 +985,10 @@ if(DNDS_USE_CUDA)
     target_sources(cfv_test_cartesian_linear_cuda PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/CartesianLinearCases.cpp)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_linear_cuda)
     set_tests_properties(cfv_cartesian_linear_cuda_np1 PROPERTIES LABELS "cuda;cfv")
+    cfv_add_cuda_mpi_test(cartesian_sor_cuda "CFV/test_CartesianSOR_CUDA.cu" "cfv;geom;dnds")
+    target_sources(cfv_test_cartesian_sor_cuda PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/CartesianSORCases.cpp)
+    add_dependencies(cfv_unit_tests cfv_test_cartesian_sor_cuda)
+    set_tests_properties(cfv_cartesian_sor_cuda_np1 PROPERTIES LABELS "cuda;cfv")
     dnds_register_test(cfv_test_cartesian_wbap_cuda cfv_cartesian_wbap_cuda_np2
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
             ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py

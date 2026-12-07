@@ -131,6 +131,7 @@ namespace DNDS::CFV
                 selection.all = region == ReconstructionRegion::All;
                 selection.core = region == ReconstructionRegion::Core;
                 selection.coreFirst = !selection.all || data->settings.coreFirst;
+                selection.fixedSORBlocks = data->settings.sorBlockCells > 0;
             }
             CPU::ReconstructionSweepView SweepPolicy(index components) const
             {

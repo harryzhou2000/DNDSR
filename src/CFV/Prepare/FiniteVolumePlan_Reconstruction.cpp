@@ -137,8 +137,11 @@ namespace DNDS::CFV
             const index nCell = mesh.NumCell(), nFace = mesh.NumFaceProc();
             const auto parts = geometry->Unstructured().mesh->NLocalParts();
             std::vector<WorkerRowRanges> workers;
-            for (int part = 0; part < parts; ++part)
-                workers.push_back(geometry->Unstructured().mesh->LocalPartRanges(part));
+            if (settings.sorBlockCells > 0)
+                workers = WorkerRangesFromBlockSize(nCell, settings.sorBlockCells);
+            else
+                for (int part = 0; part < parts; ++part)
+                    workers.push_back(geometry->Unstructured().mesh->LocalPartRanges(part));
             data->hostWorkers = R::MetadataBuffer<WorkerRowRanges>(std::move(workers));
             data->coreFirstPosition = DNDS::BuildPermutationFromRanges<LocalIndex>(
                                           nCell, data->workPartition->Core(), data->workPartition->HaloDependent(),

@@ -236,6 +236,13 @@ TEST_CASE("Exact nearest witnesses clamp to line and triangle features")
     CHECK(near.CompareDistance(far) == -1);
     CHECK(far.CompareDistance(near) == 1);
     CHECK(far.CompareDistance(far) == 0);
+    CHECK(near.WithinDistance(1));
+    CHECK_FALSE(far.WithinDistance(1));
+    CHECK(line.ClosestPoint(G::tPoint(1, 0, 0)).WithinDistance(0));
+    CHECK_FALSE(near.WithinDistance(0));
+    CHECK_THROWS(near.WithinDistance(-1));
+    CHECK_THROWS(near.WithinDistance(std::numeric_limits<double>::quiet_NaN()));
+    CHECK_THROWS(near.WithinDistance(std::numeric_limits<double>::infinity()));
 }
 
 TEST_CASE("Boundary primitives reject unsupported and degenerate geometry without losing prepared values")

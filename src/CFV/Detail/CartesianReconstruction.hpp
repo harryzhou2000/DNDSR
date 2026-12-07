@@ -14,6 +14,12 @@ namespace DNDS::CFV::Detail
         std::variant<CartesianReconstructionBank<2>, CartesianReconstructionBank<3>> bank;
         Runtime::Array<LocalIndex> boundaryFaces;
         Runtime::Array<index> core, dependent;
+        /// Immutable logical scheduling metadata, not numerical cell caches.
+        /// Membership is original owned-row chunks; core-first changes only
+        /// traversal order. Empty unless an SOR sweep was requested.
+        Runtime::Array<WorkerRowRanges> sorWorkers;
+        Runtime::Array<LocalIndex> sorPositions;
+        index sorCoreCount = 0;
         Runtime::Array<Math::CartesianTaylorBasisParameters> basis;
         index nq = 0;
         bool identityAxes = true;
