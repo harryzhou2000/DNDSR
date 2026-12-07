@@ -29,18 +29,18 @@ namespace DNDS::CFV::Detail
             const auto faces = geometry.mesh.CellFaces(cell);
             for (index component = 0; component < components; ++component)
             {
-                real rhs[dim]{};
+                real rhs[19]{};
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
                     const index face = faces[slot], neighbor = geometry.mesh.OtherCell(cell, face);
                     const index ordinal = bank.RawFaceOrdinal(entry, geometry.mesh, cell, face);
                     if (neighbor != UnInitIndex)
                     {
-                        for (int i = 0; i < dim; ++i)
+                        for (int i = 0; i < bank.modes; ++i)
                         {
                             rhs[i] += bank.Mean(entry, ordinal, i) * (mean(neighbor, component) - mean(cell, component));
-                            for (int j = 0; j < dim; ++j)
-                                rhs[i] += bank.Coupling(entry, ordinal, i, j) * coefficients(neighbor, dim * component + j);
+                            for (int j = 0; j < bank.modes; ++j)
+                                rhs[i] += bank.Coupling(entry, ordinal, i, j) * coefficients(neighbor, bank.modes * component + j);
                         }
                     }
                     else
@@ -57,20 +57,20 @@ namespace DNDS::CFV::Detail
                         if (first == boundaryFaces.RowCount() || boundaryFaces(first, 0) != face)
                             return false;
                         for (index q = 0; q < geometry.faceRule.RowCount(); ++q)
-                            for (int i = 0; i < dim; ++i)
+                            for (int i = 0; i < bank.modes; ++i)
                                 rhs[i] += bank.Injection(entry, ordinal, q, i) *
                                           (boundary(first * geometry.faceRule.RowCount() + q, component) - mean(cell, component));
                     }
                 }
-                for (int i = 0; i < dim; ++i)
+                for (int i = 0; i < bank.modes; ++i)
                 {
                     real value = 0;
-                    for (int j = 0; j < dim; ++j)
+                    for (int j = 0; j < bank.modes; ++j)
                         value += bank.Inverse(entry, i, j) * rhs[j];
-                    value = relaxation * value + (1 - relaxation) * coefficients(cell, dim * component + i);
+                    value = relaxation * value + (1 - relaxation) * coefficients(cell, bank.modes * component + i);
                     if (!std::isfinite(value))
                         return false;
-                    output(cell, dim * component + i) = value;
+                    output(cell, bank.modes * component + i) = value;
                 }
             }
             return true;
@@ -92,9 +92,9 @@ namespace DNDS::CFV::Detail
             for (index component = 0; component < components; ++component)
             {
                 real value = derivative ? 0 : mean(cell, component);
-                for (int mode = 0; mode < dim; ++mode)
+                for (int mode = 0; mode < basis(0, 0).basis.size - 1; ++mode)
                     value += basis(0, 0).template ReconstructionDerivative<IdentityFrame>(derivative, mode, point) *
-                             coefficients(cell, dim * component + mode);
+                             coefficients(cell, (basis(0, 0).basis.size - 1) * component + mode);
                 if (!std::isfinite(value))
                     return false;
                 output(row, component) = value;

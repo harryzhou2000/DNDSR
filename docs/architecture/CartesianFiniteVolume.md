@@ -90,12 +90,13 @@ metric access; they do not establish complete Cartesian solver parity.
 ## Shared reconstruction profile
 
 The existing `VariationalReconstructionPlan::ConstructRecCoeff` accepts the
-Cartesian metric publication for degree-one, Euclidean Jacobi reconstruction.
+Cartesian metric publication for degree-one through degree-three, Euclidean
+Jacobi reconstruction.
 The currently admitted functional is `GWNone`, `ManualDirWeight`, `BaryDiff`,
 with no zone-specific boundary override. Set the immutable capabilities to
 sweeps only: `sweeps=true`, with `wbap`, `linearSystem`,
 `localPreconditioner`, and `inverseDiagnostics` all false. Cached basis,
-packed storage, SOR and higher polynomial degrees fail explicitly. This is
+packed storage, SOR and degrees outside one through three fail explicitly. This is
 an initial numerical profile, not full Cartesian CFV/Cauchy coverage.
 
 The internal owner is a checked backend variant. Cartesian storage consists
@@ -138,8 +139,32 @@ they were dropped requires placement from the original host plan. Host
 execution inherently retains its host publication regardless of this flag.
 Geom numbering and work-partition metadata may remain host-resident; this
 retention flag describes the CFV reconstruction payload, not all mesh memory.
-Legacy array-shaped resident and
-basis APIs remain checked unstructured-only access rather than creating a
-Cartesian compatibility cache. Periodic stencils, solid-face numerical
+`AcquireBasisRead(context).VisitTyped` selects either the stored unstructured
+point basis or `CartesianPointBasisView<2/3>` once outside numerical loops or
+kernel launches. The Cartesian view derives its center and half-side from
+the cell key and uses one shared root Taylor adapter for analytic cube moments
+and physical derivatives through the full degree. `PreparePointInFrame` and
+`EvaluateAtPointInFrame` let callers specialize the identity-root case before
+entering their loop. Attach the exact submitted completion to the read when
+queuing work; retaining the scope without attaching completion is safe but
+may wait when the scope retires. Legacy array-shaped resident and basis APIs
+remain checked unstructured-only access rather than creating a Cartesian
+compatibility cache.
+
+The existing `PolynomialSamplingPlan` also accepts Cartesian reconstruction.
+It snapshots query cell IDs and coordinates and supports derivative ordinals,
+ghost donors, output scatter maps, field pitches and CPU/CUDA placement through
+the same public methods. Its Cartesian backend retains compact FV geometry
+and the shared root adapter independently of the reconstruction matrix bank.
+It never materializes cell moments, cell centers, cell scales or a per-query
+basis table; raw getters for those unstructured arrays reject Cartesian plans.
+Sampling remains available after the reconstruction owner is released. Setup
+from a device source explicitly transfers compact geometry when host geometry
+was not supplied, and transfers only the shared root adapter when matching
+host metrics were supplied. Placement and capture are setup operations, not
+implicit work inside numerical kernels. The shared-table `FromSharedBasis`
+constructor remains unstructured-only.
+
+Periodic stencils, solid-face numerical
 conditions, modal WBAP, the full operator family and Cauchy orchestration
 acceptance remain subsequent integration work.

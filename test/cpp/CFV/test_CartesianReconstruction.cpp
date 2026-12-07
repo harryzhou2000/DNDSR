@@ -187,7 +187,7 @@ TEST_CASE("Cartesian reconstruction unsupported profiles fail before a valid ret
     const auto metrics = F::FiniteVolumePlan::ConstructMetrics(V::G::MeshFacade(space));
     auto settings = V::Settings();
     CHECK_THROWS(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings));
-    settings.maxOrder = 2;
+    settings.maxOrder = 4;
     CHECK_THROWS(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, V::Capabilities()));
     settings = V::Settings();
     settings.SORInstead = true;

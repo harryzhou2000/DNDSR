@@ -4,6 +4,7 @@
 #include "CFV/Plans/WallDistanceSamples.hpp"
 #include "CFV/Plans/CellQuadrature.hpp"
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
+#include "CFV/Plans/CartesianPointBasisView.hpp"
 
 #include "DNDS/Algebra/DofField.hpp"
 #include "DNDS/Config/ConfigParam.hpp"
@@ -108,6 +109,7 @@ namespace DNDS::CFV
         struct ReconstructionData;
         struct ReconstructionPlacementData;
         struct ReconstructionDeviceView;
+        struct ReconstructionBasisReadData;
     }
     class DerivedDataTransfer;
     enum class DerivedDataPolicy;
@@ -620,19 +622,30 @@ namespace DNDS::CFV
     /// Pins the geometry generation and Runtime cache allocations once outside
     /// a hot loop. Face queries must be in an owned-cell stencil and select a
     /// real parent. Generic/debug access can use checked GetCachedFaceBasis.
+    class VariationalReconstructionPlan;
     class ReconstructionBasisRead
     {
-        std::shared_ptr<const Detail::ReconstructionData> _data;
-        FiniteVolumeRead _geometry;
-        std::optional<Runtime::Array<real>::ReadLease> _basis;
-        Runtime::Array<real>::ReadLease _moments;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows> _basisView, _momentView;
-        std::shared_ptr<Geom::MeshReadAccess> _meshRead;
-        ReconstructionBasisEvaluationView _evaluation;
-        explicit ReconstructionBasisRead(std::shared_ptr<const Detail::ReconstructionData> data);
+        std::shared_ptr<Detail::ReconstructionBasisReadData> _source;
+        std::variant<ReconstructionPointBasisView, CartesianPointBasisView<2>, CartesianPointBasisView<3>> _view;
+        explicit ReconstructionBasisRead(const VariationalReconstructionPlan &, Runtime::ExecutionContext);
+        void CheckReadable() const;
         friend class VariationalReconstructionPlan;
 
     public:
+        ReconstructionBasisRead(const ReconstructionBasisRead &) = delete;
+        ReconstructionBasisRead &operator=(const ReconstructionBasisRead &) = delete;
+        ReconstructionBasisRead(ReconstructionBasisRead &&) noexcept = default;
+        ReconstructionBasisRead &operator=(ReconstructionBasisRead &&) noexcept = default;
+        /// Select stored or arithmetic basis once outside CPU loops or device
+        /// launches. The read pins every borrowed input through completion.
+        template <class F>
+        decltype(auto) VisitTyped(F &&fn) const
+        {
+            CheckReadable();
+            return std::visit(std::forward<F>(fn), _view);
+        }
+        void Complete(Runtime::Completion);
+        void Wait();
         ReconstructionBasisHostView HostView() const;
         /// Frozen cached/on-demand operands; retains no owner or lease itself.
         const ReconstructionBasisEvaluationView &EvaluationView() const;
@@ -667,6 +680,7 @@ namespace DNDS::CFV
     {
         friend class PolynomialSamplingPlan;
         friend class ReconstructionAMGPlan;
+        friend class ReconstructionBasisRead;
         std::shared_ptr<const Detail::ReconstructionData> _data;
         std::shared_ptr<const Detail::ReconstructionPlacementData> _device;
         std::shared_ptr<const Detail::ReconstructionIdentity> _identity;
@@ -886,7 +900,7 @@ namespace DNDS::CFV
         /// Throws when caching was disabled, the parent is exterior, or the
         /// face lies outside every owned cell stencil.
         Eigen::MatrixXd GetCachedFaceBasis(index iFace, int side, int iQuadrature) const;
-        ReconstructionBasisRead AcquireBasisRead() const;
+        ReconstructionBasisRead AcquireBasisRead(Runtime::ExecutionContext context = {}) const;
         /// Unscaled assembled linear system A*x - sum(B*x_neighbor). Callers
         /// refresh coefficient ghosts explicitly. Distinct output is required.
         /// Geometry/BC weights are frozen with this plan; no relaxation enters

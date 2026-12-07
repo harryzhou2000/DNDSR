@@ -182,6 +182,11 @@ unprepared exterior or ghost-only face stencils fail explicitly. The cache is
 in Runtime buffers, with basis/config/metric identity retained by the immutable
 plan. `AcquireBasisRead().HostView()` exposes borrowed pointer/shape views for
 hot loops; retain the scope and use only real parents in owned-cell stencils.
+`AcquireBasisRead(context).VisitTyped` is the common stored/arithmetic point
+basis interface, including placed Cartesian reads. Its Cartesian alternative
+uses tree keys and one shared root adapter instead of per-cell arrays; see
+[Cartesian finite volume](CartesianFiniteVolume.md). Attach the command's
+completion to a read retained by queued work.
 Its `derivatives` count is the matrix leading dimension. The read scope's
 `FaceBasis(face,side,globalPoint,order,scratch)` borrows covered cached rows or
 evaluates missing rows in caller-owned bounded scratch; it works with caching

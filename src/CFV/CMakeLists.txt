@@ -7,7 +7,8 @@ set(LIBNAME cfv)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(Math/CartesianTaylorBasis.cpp Detail/CartesianReconstructionBank.cpp
         Prepare/FiniteVolumePlan_Cartesian.cpp Prepare/FiniteVolumePlan_CartesianReconstruction.cpp
-        Operators/CartesianReconstruction.cpp PROPERTIES
+        Operators/CartesianReconstruction.cpp Prepare/ReconstructionBasisRead.cpp
+        Prepare/PolynomialSamplingPlan.cpp Operators/PolynomialSamplingPlan_Cartesian.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
 
@@ -29,6 +30,7 @@ Prepare/FiniteVolumePlan.cpp
 Prepare/FiniteVolumePlan_Read.cpp
 Prepare/FiniteVolumePlan_Cartesian.cpp
 Prepare/FiniteVolumePlan_CartesianReconstruction.cpp
+Prepare/ReconstructionBasisRead.cpp
 Prepare/WallDistanceSamples.cpp
 Prepare/CellQuadrature.cpp
 Prepare/CellPolynomialSampling.cpp
@@ -48,6 +50,7 @@ Operators/GradientPlan_Limiter.cpp
 CPU/GradientKernels.cpp
 CPU/LimitedVRKernels.cpp
 Operators/PolynomialSamplingPlan.cpp
+Operators/PolynomialSamplingPlan_Cartesian.cpp
 CPU/PolynomialSamplingKernels.cpp
 CPU/PolynomialSamplingKernels_Values.cpp
 CPU/PolynomialSamplingKernels_ValueGradient.cpp
@@ -68,7 +71,7 @@ Operators/CartesianReconstruction.cpp
 Operators/FiniteVolumePlan_Linear.cpp
 )
 if (DNDS_USE_CUDA)
-list(APPEND CPPS Operators/CUDA/CharacteristicKernels_CUDA.cu Operators/CUDA/GradientKernels_CUDA.cu Operators/CUDA/LimitedVRKernels_CUDA.cu Operators/CUDA/PolynomialSamplingKernels_CUDA.cu Operators/CUDA/ReconstructionDevice.cu Operators/CUDA/ReconstructionTensorCore.cu Operators/CUDA/CartesianReconstruction.cu)
+list(APPEND CPPS Operators/CUDA/CharacteristicKernels_CUDA.cu Operators/CUDA/GradientKernels_CUDA.cu Operators/CUDA/LimitedVRKernels_CUDA.cu Operators/CUDA/PolynomialSamplingKernels_CUDA.cu Operators/CUDA/ReconstructionDevice.cu Operators/CUDA/ReconstructionTensorCore.cu Operators/CUDA/CartesianReconstruction.cu Operators/CUDA/CartesianPolynomialSampling.cu)
 option(DNDS_CFV_CUDA_ENABLE_V1_KERNELS "Build historical CFV CUDA sweep comparison kernels" OFF)
 list(APPEND CPPS Operators/CUDA/ReconstructionDeviceKernels_Staged.cu Operators/CUDA/ReconstructionDevice_General_FP64.cu
     Operators/CUDA/ReconstructionSweepV2.cu)

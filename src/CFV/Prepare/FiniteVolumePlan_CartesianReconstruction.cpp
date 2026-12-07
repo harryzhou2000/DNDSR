@@ -56,7 +56,7 @@ namespace DNDS::CFV
                     Geom::tGPoint axes = Geom::tGPoint::Identity();
                     for (int i = 0; i < dim; ++i)
                         for (int j = 0; j < dim; ++j) axes(i, j) = mesh.root.axes[i][j];
-                    const auto parameters = Math::MakeCartesianTaylorBasis(dim, 1, axes);
+                    const auto parameters = Math::MakeCartesianTaylorBasis(dim, settings.maxOrder, axes);
                     payload->identityAxes = parameters.identityAxes;
                     payload->basis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
                     { auto write = payload->basis.Write(); write.View()(0, 0) = parameters; }
@@ -152,8 +152,8 @@ namespace DNDS::CFV::Detail
                               "unsupported Cartesian reconstruction placement");
         DNDS_check_throw_info(options.matrixPrecision == ReconstructionMatrixPrecision::FP64,
                               "Cartesian shared reconstruction currently uses FP64 tables");
-        DNDS_check_throw_info(options.sweeps && !options.basis && !options.mesh &&
-                                  options.basisDerivativeOrder >= 0 && options.basisDerivativeOrder <= 1,
+        DNDS_check_throw_info(options.sweeps && !options.mesh &&
+                                  options.basisDerivativeOrder >= 0 && options.basisDerivativeOrder <= data->settings.maxOrder,
                               "Cartesian reconstruction uses typed topology and arithmetic basis; legacy resident-array views are unavailable");
         const bool sameDevice = device == data->metrics.Device();
         DNDS_check_throw_info(sameDevice || data->metrics.Device() == R::Device::Host(),

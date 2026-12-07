@@ -1,5 +1,6 @@
 #include "CFV/Detail/CartesianReconstruction.hpp"
 #include "CFV/Detail/CartesianReconstructionKernels.hpp"
+#include "CFV/Detail/CartesianBasisRead.hpp"
 #include "CFV/Detail/ReconstructionDeviceKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -124,8 +125,17 @@ namespace DNDS::CFV::Detail
                           const R::Array<index> &cells, const R::Array<real> &points, R::Array<real> &values,
                           int derivative, R::Array<int> &status)
         {
-            auto retained = std::make_shared<Read<dim>>(data, stream.Context(), ReconstructionRegion::All);
-            auto view = retained->view;
+            const auto &payload = *data->Cartesian();
+            const CartesianBasisPublication publication(data->metrics, payload.basis, data->settings.maxOrder, payload.identityAxes);
+            auto retained = std::make_shared<CartesianBasisRead>(publication.AcquireRead(stream.Context()));
+            CartesianReconstructionKernelView<dim> view;
+            retained->VisitTyped([&](const auto &basis)
+                                 {
+                if constexpr (std::is_same_v<std::decay_t<decltype(basis)>, CartesianPointBasisView<dim>>)
+                {
+                    view.geometry.mesh = basis.mesh;
+                    view.basis = basis.parameters;
+                } });
             view.components = mean.Owned().Layout().Width();
             const bool identity = data->Cartesian()->identityAxes;
             R::SubmitArrays(engine, stream, [retained, view, identity, derivative](R::ExecutionContext context, auto mo, auto mg, auto co, auto cg, auto ids, auto coordinates, auto output, auto result) mutable
@@ -143,7 +153,7 @@ namespace DNDS::CFV::Detail
                         result(0, 0) = success ? 0 : 1;
                     }
                     else LaunchCartesianSample(context, view, ids, coordinates, derivative, identity, result);
-                    retained->Complete(context); }, R::Read(mean.Owned()), R::Read(mean.Ghost()), R::Read(coefficients.Owned()), R::Read(coefficients.Ghost()), R::Read(cells), R::Read(points), R::Write(values), R::Write(status));
+                    retained->Complete(R::Completion::Record(context)); }, R::Read(mean.Owned()), R::Read(mean.Ghost()), R::Read(coefficients.Owned()), R::Read(coefficients.Ghost()), R::Read(cells), R::Read(points), R::Write(values), R::Write(status));
         }
     }
 

@@ -1026,42 +1026,4 @@ namespace DNDS::CFV
         const auto view = read.View<R::TableRows>();
         return ConstMap(view[2 * (begin + iQuadrature) + side].data(), _data->cachedDerivatives, NRecDOF());
     }
-    ReconstructionBasisRead::ReconstructionBasisRead(std::shared_ptr<const Detail::ReconstructionData> data)
-        : _data(std::move(data)), _geometry(_data->metrics.AcquireRead()), _moments(_data->Unstructured().moments.Read()),
-          _meshRead(std::make_shared<Geom::MeshReadAccess>(_data->metrics._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux())))
-    {
-        if (_data->settings.cacheDiffBase)
-        {
-            _basis.emplace(_data->Unstructured().faceBasis.Read());
-            _basisView = _basis->View<R::TableRows>();
-        }
-        // Freeze plain pointers once while the enclosing read scopes pin both
-        // metadata and allocations. Face queries acquire no new Array views.
-        _momentView = _moments.View<R::TableRows>();
-        _evaluation = {_basisView, _momentView, _geometry.HostView(),
-                       _meshRead->HostView(), _data->metrics.Dimension(),
-                       _data->settings.maxOrder, _data->n,
-                       _data->cachedDerivatives};
-    }
-    ReconstructionBasisHostView ReconstructionBasisRead::HostView() const
-    {
-        DNDS_check_throw_info(bool(_basis), "face basis caching was disabled");
-        return {_basisView, _geometry.HostView().faceOffsets, _data->n, _data->cachedDerivatives};
-    }
-    Math::ReconstructionBasisView ReconstructionBasisRead::FaceBasis(index face, int side, index point,
-                                                                     int derivativeOrder, Math::SmallMatrix &scratch) const
-    {
-        return CPU::EvaluateFaceBasis(EvaluationView(), face, side, point,
-                                      derivativeOrder, scratch);
-    }
-    const ReconstructionBasisEvaluationView &ReconstructionBasisRead::EvaluationView() const
-    {
-        return _evaluation;
-    }
-    ReconstructionBasisRead VariationalReconstructionPlan::AcquireBasisRead() const
-    {
-        Validate();
-        DNDS_check_throw_info(_data, "host basis read requires retained host payloads");
-        return ReconstructionBasisRead(_data);
-    }
 }

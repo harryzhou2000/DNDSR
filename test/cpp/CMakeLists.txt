@@ -870,6 +870,9 @@ add_dependencies(cfv_unit_tests cfv_test_cartesian_finite_volume)
 cfv_add_mpi_test(cartesian_reconstruction "CFV/test_CartesianReconstruction.cpp" "cfv;geom;dnds")
 target_sources(cfv_test_cartesian_reconstruction PRIVATE CFV/CartesianReconstructionFixture.cpp)
 add_dependencies(cfv_unit_tests cfv_test_cartesian_reconstruction)
+cfv_add_mpi_test(cartesian_polynomial "CFV/test_CartesianPolynomial.cpp" "cfv;geom;dnds")
+target_sources(cfv_test_cartesian_polynomial PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/test_CartesianPolynomialSampling.cpp)
+add_dependencies(cfv_unit_tests cfv_test_cartesian_polynomial)
 if(DNDS_USE_CUDA)
     cfv_add_unit_test(quadrature_layout_cuda "CFV/test_QuadratureLayout_CUDA.cu" "dnds")
     add_dependencies(cfv_unit_tests cfv_test_quadrature_layout_cuda)
@@ -934,6 +937,17 @@ if(DNDS_USE_CUDA)
     target_sources(cfv_test_cartesian_reconstruction_cuda PRIVATE CFV/CartesianReconstructionFixture.cpp)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_reconstruction_cuda)
     set_tests_properties(cfv_cartesian_reconstruction_cuda_np1 PROPERTIES LABELS "cuda;cfv")
+    cfv_add_cuda_mpi_test(cartesian_polynomial_cuda "CFV/test_CartesianPolynomial_CUDA.cu" "cfv;geom;dnds")
+    target_sources(cfv_test_cartesian_polynomial_cuda PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/test_CartesianPolynomialSampling.cpp)
+    target_compile_definitions(cfv_test_cartesian_polynomial_cuda PRIVATE DNDS_CARTESIAN_SAMPLING_TEST_CUDA)
+    add_dependencies(cfv_unit_tests cfv_test_cartesian_polynomial_cuda)
+    set_tests_properties(cfv_cartesian_polynomial_cuda_np1 PROPERTIES LABELS "cuda;cfv")
+    dnds_register_test(cfv_test_cartesian_polynomial_cuda cfv_cartesian_polynomial_cuda_np2
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+            ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py
+            $<TARGET_FILE:cfv_test_cartesian_polynomial_cuda> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(cfv_cartesian_polynomial_cuda_np2 PROPERTIES
+        PROCESSORS 2 TIMEOUT 600 LABELS "cuda;cfv;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
     dnds_register_test(cfv_test_cartesian_reconstruction_cuda cfv_cartesian_reconstruction_cuda_np2
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
             ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py

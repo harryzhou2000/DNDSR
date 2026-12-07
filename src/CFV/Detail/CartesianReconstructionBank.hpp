@@ -2,6 +2,7 @@
 
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "CFV/Math/CartesianStencilTemplate.hpp"
+#include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "Geom/Cartesian/CartesianMeshView.hpp"
 
 namespace DNDS::CFV::Detail
@@ -21,24 +22,33 @@ namespace DNDS::CFV::Detail
         static constexpr int KeyWidth = 1 + Capacity;
         static constexpr int CanonicalColumn = KeyWidth;
         static constexpr int ModeColumn = CanonicalColumn + 1;
-        static constexpr int SignColumn = ModeColumn + dim;
-        static constexpr int FaceColumn = SignColumn + dim;
-        static constexpr int InverseColumn = FaceColumn + Capacity;
-        static constexpr int CouplingWidth = dim * dim + dim + 1;
-        static constexpr int InverseWidth = dim * dim + 4;
+        static constexpr int MaxModes = dim == 2 ? 9 : 19;
         Runtime::ArrayView<const uint32_t> lookup;
         Runtime::ArrayView<const real> matrix, inverse, coupling, rule;
-        std::array<uint8_t, 3> modeAxes{};
+        /// Shared canonical total-degree order and exact cube means. These
+        /// bounded values are plan metadata, never stored for each cell.
+        Math::TaylorBasisParameters basis;
+        std::array<real, 20> moments{};
+        int modes = 0, degree = 0; // Nonconstant modes; derivative ordinals are 0..modes.
         unsigned height = 0;
         real rootSide = 0;
         const void *publicationIdentity = nullptr;
 
+        DNDS_DEVICE_CALLABLE int SignColumn() const { return ModeColumn + modes; }
+        DNDS_DEVICE_CALLABLE int FaceColumn() const { return SignColumn() + modes; }
+        DNDS_DEVICE_CALLABLE int InverseColumn() const { return FaceColumn() + Capacity; }
+        DNDS_DEVICE_CALLABLE int CouplingWidth() const { return modes * modes + modes + 1; }
+        DNDS_DEVICE_CALLABLE int InverseWidth() const { return modes * modes + 4; }
+
         void ValidateDevice(Runtime::Device expected) const
         {
             Runtime::ValidateViewDevices(expected, lookup, matrix, inverse, coupling, rule);
-            DNDS_check_throw_info(publicationIdentity && lookup.Width() == InverseColumn + height + 1 &&
-                                      matrix.Width() == dim * dim && inverse.Width() == InverseWidth &&
-                                      coupling.Width() == CouplingWidth && rule.Width() == 4,
+            DNDS_check_throw_info(publicationIdentity && degree >= 1 && degree <= 3 &&
+                                      modes > 0 && modes <= MaxModes && basis.dimension == dim &&
+                                      basis.degree == degree && basis.size == modes + 1 &&
+                                      lookup.Width() == InverseColumn() + height + 1 &&
+                                      matrix.Width() == modes * modes && inverse.Width() == InverseWidth() &&
+                                      coupling.Width() == CouplingWidth() && rule.Width() == 4,
                                   "invalid Cartesian reconstruction bank views");
         }
 
@@ -113,9 +123,9 @@ namespace DNDS::CFV::Detail
             for (int column = 0; column < KeyWidth; ++column)
                 DNDS_HD_assert(lookup(first, column) == key[column]);
             const auto level = mesh.CellKey(cell).level;
-            DNDS_HD_assert(level <= height && lookup(first, InverseColumn + level) > 0);
+            DNDS_HD_assert(level <= height && lookup(first, InverseColumn() + level) > 0);
             const real side = mesh.CellSide(cell);
-            return {first, index(lookup(first, CanonicalColumn)), index(lookup(first, InverseColumn + level)) - 1,
+            return {first, index(lookup(first, CanonicalColumn)), index(lookup(first, InverseColumn() + level)) - 1,
                     dim == 2 ? side : side * side};
         }
 
@@ -139,7 +149,7 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE real ModeSign(const CartesianReconstructionCellTemplate &selected, int mode) const
         {
-            return lookup(selected.raw, SignColumn + mode) ? 1 : -1;
+            return lookup(selected.raw, SignColumn() + mode) ? 1 : -1;
         }
         DNDS_DEVICE_CALLABLE int CanonicalMode(const CartesianReconstructionCellTemplate &selected, int mode) const
         {
@@ -147,44 +157,54 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE index CanonicalFace(const CartesianReconstructionCellTemplate &selected, index ordinal) const
         {
-            return selected.canonical * Capacity + lookup(selected.raw, FaceColumn + ordinal);
+            return selected.canonical * Capacity + lookup(selected.raw, FaceColumn() + ordinal);
         }
         DNDS_DEVICE_CALLABLE real Matrix(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
             return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
-                   matrix(selected.canonical, CanonicalMode(selected, row) + dim * CanonicalMode(selected, column));
+                   matrix(selected.canonical, CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Inverse(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
             return ModeSign(selected, row) * ModeSign(selected, column) *
-                   inverse(selected.inverse, CanonicalMode(selected, row) + dim * CanonicalMode(selected, column));
+                   inverse(selected.inverse, CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
         {
             return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
-                   coupling(CanonicalFace(selected, ordinal), CanonicalMode(selected, row) + dim * CanonicalMode(selected, column));
+                   coupling(CanonicalFace(selected, ordinal), CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row) const
         {
-            return selected.measure * ModeSign(selected, row) * coupling(CanonicalFace(selected, ordinal), dim * dim + CanonicalMode(selected, row));
+            return selected.measure * ModeSign(selected, row) * coupling(CanonicalFace(selected, ordinal), modes * modes + CanonicalMode(selected, row));
         }
         DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row) const
         {
             const auto token = lookup(selected.raw, 1 + ordinal);
             DNDS_HD_assert(((token >> 3) & 3u) == 3u && q >= 0 && q < rule.RowCount());
-            const unsigned normal = token & 3u, modeAxis = modeAxes[row];
-            const real coordinate = modeAxis == normal ? ((token & 4u) ? 1 : -1) : rule(q, modeAxis < normal ? modeAxis : modeAxis - 1);
-            return selected.measure * coupling(CanonicalFace(selected, ordinal), dim * dim + dim) * rule(q, 3) * coordinate;
+            const unsigned normal = token & 3u;
+            std::array<real, 3> coordinate{};
+            for (int axis = 0; axis < dim; ++axis)
+                coordinate[axis] = unsigned(axis) == normal ? ((token & 4u) ? 1 : -1) : rule(q, unsigned(axis) < normal ? axis : axis - 1);
+            // Evaluate the original root-frame mode at the original rule q.
+            // This avoids a reflected/permuted quadrature-index lookup, while
+            // retaining the shared boundary functional factor and cube moment.
+            const auto point = Math::TaylorPointEvaluation::FromNormalized(coordinate, 1.);
+            const real value = basis.Derivative(0, row + 1, point) - moments[row + 1];
+            return selected.measure * coupling(CanonicalFace(selected, ordinal), modes * modes + modes) * rule(q, 3) * value;
         }
         DNDS_DEVICE_CALLABLE int Rank(const CartesianReconstructionCellTemplate &selected) const
         {
-            return int(inverse(selected.inverse, dim * dim));
+            return int(inverse(selected.inverse, modes * modes));
         }
     };
 
     /// Immutable per-rank requested-class bank. No collectives or global mesh
     /// replicas; the caller coordinates setup validation across ranks. The
     /// enclosing reconstruction owner retains the source mesh publication.
+    /// Degrees 1..3 use analytic Euclidean cube means and Frobenius derivative
+    /// contractions. GWNone/manual/BaryDiff and one root BC class are admitted;
+    /// secondary reconstruction and other functional/BC profiles are separate.
     template <int dim>
     class CartesianReconstructionBank
     {
