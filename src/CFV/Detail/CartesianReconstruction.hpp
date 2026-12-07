@@ -6,6 +6,7 @@
 
 namespace DNDS::CFV::Detail
 {
+    enum class CartesianLinearOperation;
     /// Shared numerical tables and addressing only. Cell metrics, matrices and
     /// template IDs are deliberately absent; keys are derived at point of use.
     struct CartesianReconstructionData
@@ -45,4 +46,7 @@ namespace DNDS::CFV::Detail
     void CartesianValidateCharacteristics(const std::shared_ptr<const ReconstructionData> &, Runtime::EagerEngine &,
                                           const Runtime::ExecutionStream &, const FaceCharacteristicTransform &, ReconstructionWorkspace &);
     void CartesianCheckStatus(const std::shared_ptr<const ReconstructionData> &, const ReconstructionWorkspace &);
+    void CartesianLinear(const std::shared_ptr<const ReconstructionData> &, CartesianLinearOperation,
+                         const FVField &, FVField &, const FVField *, const ReconstructionBoundaryValues *, const std::vector<index> &);
+    HardEigen::SVDInverseDiagnostics CartesianInverseDiagnostics(const std::shared_ptr<const ReconstructionData> &, index);
 }

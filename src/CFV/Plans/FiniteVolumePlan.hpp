@@ -438,6 +438,9 @@ namespace DNDS::CFV
         bool mesh = false, metrics = false, basis = false;
         /// Alternative reconstruction solvers may retain sampling/WBAP without
         /// uploading ordinary sweep matrices. Such placements reject sweeps.
+        /// Cartesian placement narrows execution support while sharing its
+        /// prepared class tables; other capabilities remain available and the
+        /// storage report continues reporting every retained table.
         bool sweeps = true;
         /// Keep the CPU preparation publication reachable from the placed
         /// handle. Disable only when all later setup/debug queries use the host
@@ -906,6 +909,9 @@ namespace DNDS::CFV
         /// Geometry/BC weights are frozen with this plan; no relaxation enters
         /// these operators. General GMRES is valid; symmetry/SPD and nullspace
         /// conditions for PCG must be established by the caller.
+        /// Cartesian CPU/CUDA implementations are synchronous and validate
+        /// finite computed results. On numerical failure discard the output;
+        /// these direct operations do not use the guarded sweep commit protocol.
         void ApplyLinearOperator(const FVField &coefficients, FVField &output,
                                  const std::vector<index> &periodicVectorStarts = {}) const;
         /// Affine mean/Dirichlet forcing in unscaled coordinates. Homogeneous

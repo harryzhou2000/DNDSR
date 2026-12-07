@@ -49,6 +49,13 @@ namespace DNDS::Geom::DyadicTree
         Setup::ExchangeCounters exchange;
     };
 
+    struct TreePredicateQueryCounters
+    {
+        TreeQueryCounters tree;
+        uint64_t rankPredicateTests = 0, localPredicateTests = 0;
+        uint64_t emittedRanks = 0, emittedLeaves = 0;
+    };
+
     template <int dim>
     struct LeafQueryResult
     {
@@ -143,45 +150,60 @@ namespace DNDS::Geom::DyadicTree
                                           box.upper[axis] <= Topology().LatticeSize(),
                                       "invalid closed lattice query box");
         }
-        void RouteBox(const Key &node, const LatticeBox<dim> &box, std::vector<int> &peers,
-                      TreeQueryCounters &counters) const
+        template <class MayIntersect, class Emit>
+        void RouteFilteredBox(const Key &node, const LatticeBox<dim> &box, MayIntersect &mayIntersect,
+                              Emit &emit, int &previousRank, TreeQueryCounters &counters) const
         {
             ++counters.routeNodeVisits;
-            if (!Intersects(Bounds(node), box))
+            if (!Intersects(Bounds(node), box) || !mayIntersect(node))
                 return;
             const auto interval = Codec().Interval(node);
             const int first = Directory().Owner(interval.begin), last = Directory().Owner(interval.end - 1);
             if (first == last)
             {
-                if (peers.empty() || peers.back() != first)
-                    peers.push_back(first);
+                if (previousRank != first)
+                {
+                    previousRank = first;
+                    emit(first);
+                }
                 return;
             }
             // Curve order keeps owner ranks monotone, so deduplication needs
             // only the previous rank, without an O(P) bitmap per query.
             for (unsigned ordinal = 0; ordinal < Topology().ChildCount; ++ordinal)
-                RouteBox(Topology().Child(node, Codec().GeometricChild(node, ordinal)), box, peers, counters);
+                RouteFilteredBox(Topology().Child(node, Codec().GeometricChild(node, ordinal)), box, mayIntersect, emit, previousRank, counters);
         }
-        template <class Emit>
-        void SearchLocal(const Key &node, const LatticeBox<dim> &box, size_t first, size_t last,
-                         Emit &emit, TreeQueryCounters &counters) const
+        void RouteBox(const Key &node, const LatticeBox<dim> &box, std::vector<int> &peers,
+                      TreeQueryCounters &counters) const
+        {
+            auto accept = [](const Key &)
+            { return true; };
+            auto append = [&](int rank)
+            { peers.push_back(rank); };
+            int previousRank = peers.empty() ? -1 : peers.back();
+            RouteFilteredBox(node, box, accept, append, previousRank, counters);
+        }
+        template <bool AcceptContainedSpan, class MayIntersect, class Emit>
+        void SearchFilteredLocal(const Key &node, const LatticeBox<dim> &box, size_t first, size_t last,
+                                 MayIntersect &mayIntersect, Emit &emit, TreeQueryCounters &counters) const
         {
             ++counters.localNodeVisits;
-            if (first == last || !Intersects(Bounds(node), box))
+            if (first == last || !Intersects(Bounds(node), box) || !mayIntersect(node))
                 return;
-            if (Contains(box, Bounds(node)))
-            {
-                for (size_t row = first; row < last; ++row)
-                    emit(index(row));
-                return;
-            }
+            if constexpr (AcceptContainedSpan)
+                if (Contains(box, Bounds(node)))
+                {
+                    for (size_t row = first; row < last; ++row)
+                        emit(index(row));
+                    return;
+                }
             // Small contiguous SFC ranges are cheaper to test directly than
             // decoding child orientations and binary-searching all siblings.
             if (last - first <= Topology().ChildCount * 2)
             {
                 counters.localNodeVisits += last - first;
                 for (size_t row = first; row < last; ++row)
-                    if (Intersects(Bounds(OwnedNode(index(row))), box))
+                    if (Intersects(Bounds(OwnedNode(index(row))), box) && mayIntersect(OwnedNode(index(row))))
                         emit(index(row));
                 return;
             }
@@ -191,8 +213,17 @@ namespace DNDS::Geom::DyadicTree
                 const auto interval = Codec().Interval(child);
                 const auto lower = std::lower_bound(_state->starts.begin() + first, _state->starts.begin() + last, interval.begin);
                 const auto upper = std::lower_bound(lower, _state->starts.begin() + last, interval.end);
-                SearchLocal(child, box, size_t(lower - _state->starts.begin()), size_t(upper - _state->starts.begin()), emit, counters);
+                SearchFilteredLocal<AcceptContainedSpan>(child, box, size_t(lower - _state->starts.begin()),
+                                                         size_t(upper - _state->starts.begin()), mayIntersect, emit, counters);
             }
+        }
+        template <class Emit>
+        void SearchLocal(const Key &node, const LatticeBox<dim> &box, size_t first, size_t last,
+                         Emit &emit, TreeQueryCounters &counters) const
+        {
+            auto accept = [](const Key &)
+            { return true; };
+            SearchFilteredLocal<true>(node, box, first, last, accept, emit, counters);
         }
 
         template <class Emit>
@@ -976,6 +1007,66 @@ namespace DNDS::Geom::DyadicTree
             return box;
         }
         LeafQueryResult<dim> IntersectBoxes(const std::vector<LatticeBox<dim>> &boxes) const { return Query(boxes, false); }
+        /// Raw noncollective query using the replicated SFC directory. The
+        /// predicate must return false only when the represented closed node
+        /// cannot meet the query; true means possible, not complete coverage.
+        /// Emits each candidate rank once in increasing rank order. Callbacks
+        /// are synchronous and must not enter communication. No leaf list or
+        /// per-rank bitmap is allocated. Counters accumulate when supplied.
+        template <class MayIntersect, class EmitRank>
+        void VisitIntersectingRanks(const LatticeBox<dim> &box, MayIntersect &&mayIntersect, EmitRank &&emitRank,
+                                    TreePredicateQueryCounters *counters = nullptr) const
+        {
+            DNDS_check_throw_info(_state, "tree predicate query requires a retained publication");
+            const auto retained = *this;
+            retained.ValidateBox(box);
+            TreePredicateQueryCounters ignored;
+            auto &measured = counters ? *counters : ignored;
+            ++measured.tree.servedQueries;
+            auto predicate = [&](const Key &node)
+            {
+                ++measured.rankPredicateTests;
+                return bool(mayIntersect(node));
+            };
+            auto emit = [&](int rank)
+            {
+                ++measured.emittedRanks;
+                emitRank(rank);
+            };
+            int previousRank = -1;
+            retained.RouteFilteredBox(retained.Topology().Root(), box, predicate, emit, previousRank, measured.tree);
+        }
+        /// Raw noncollective query over actual owned SFC leaf spans. A box
+        /// containing a subtree never bypasses the supplied predicate. Each
+        /// emitted leaf satisfies the predicate itself; virtual ancestors may
+        /// also be queried for conservative pruning. Small spans test actual
+        /// leaves directly, so unused logical levels are never rasterized.
+        /// Emits owned row indices once in SFC order and retains the source
+        /// through callback execution. The predicate has the same conservative
+        /// closed-node contract as VisitIntersectingRanks.
+        template <class MayIntersect, class EmitLeaf>
+        void VisitOwnedLeaves(const LatticeBox<dim> &box, MayIntersect &&mayIntersect, EmitLeaf &&emitLeaf,
+                              TreePredicateQueryCounters *counters = nullptr) const
+        {
+            DNDS_check_throw_info(_state, "tree predicate query requires a retained publication");
+            const auto retained = *this;
+            retained.ValidateBox(box);
+            TreePredicateQueryCounters ignored;
+            auto &measured = counters ? *counters : ignored;
+            ++measured.tree.servedQueries;
+            auto predicate = [&](const Key &node)
+            {
+                ++measured.localPredicateTests;
+                return bool(mayIntersect(node));
+            };
+            auto emit = [&](index row)
+            {
+                ++measured.emittedLeaves;
+                emitLeaf(row);
+            };
+            retained.template SearchFilteredLocal<false>(retained.Topology().Root(), box, 0, retained._state->starts.size(),
+                                                         predicate, emit, measured.tree);
+        }
         LeafQueryResult<dim> LocateLeaves(const std::vector<std::array<uint32_t, dim>> &points) const
         {
             std::vector<LatticeBox<dim>> boxes;

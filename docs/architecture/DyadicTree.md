@@ -97,6 +97,27 @@ visits and remote logical payload bytes are reported separately. Payload bytes
 exclude loopback, transport headers and control metadata. Count discovery is
 O(P) per phase; broad query/output size and service skew remain explicit costs.
 
+`VisitIntersectingRanks` and `VisitOwnedLeaves` are synchronous, noncollective
+raw queries for a caller-supplied closed-node predicate. The first uses the
+existing rank-cut directory and emits candidate ranks once in increasing order;
+the second emits owned row indices once in SFC order. Both retain their source
+publication through callbacks, propagate callback failures, and allocate no
+global leaf list. The caller must return false only when the represented node
+cannot intersect its query. A true result means possible intersection, not
+permission to accept every descendant.
+
+These queries share the existing hierarchy traversal. A predicate query never
+uses the box-containment shortcut to emit a whole span: its leaves are tested
+individually, while rejected ancestors prune actual stored spans. Thus an
+oblique surface whose AABB fills the root can prune against exact surface/box
+tests without enumerating all finest addresses or returning a global volume
+candidate list. `TreePredicateQueryCounters` separates routing/local node
+visits, predicate calls and rank/leaf emissions. The predicate's own geometric
+cost and possible rank fanout remain explicit; this is not a constant-cost
+surface-search guarantee. Callbacks perform no communication. Any later facet
+routing, bounded receive buffers, distributed sign reduction and wall-support
+publication belong to a prepared consumer, not these raw query operations.
+
 ## Prepared topology and distribution changes
 
 `RefineOwned` splits each selected leaf once. `CoarsenOwned` sends eligible

@@ -474,6 +474,8 @@ namespace DNDS::CFV
     {
         Require(ReconstructionOperation::InverseDiagnostics);
         Validate();
+        if (_data && _data->IsCartesian())
+            return Detail::CartesianInverseDiagnostics(_data, iCell);
         DNDS_check_throw_info(_data && _data->Unstructured().inverseConditions, "per-cell inverse diagnostics require retained host payloads");
         DNDS_check_throw_info(iCell >= 0 && iCell < Metrics().NumCell(), "inverse diagnostic cell is not owned");
         auto read = _data->Unstructured().inverseConditions->Read();

@@ -44,7 +44,8 @@ namespace DNDS::CFV::Detail
 
         template <int dim, class Rule, class Coupling>
         Math::SmallMatrix AssembleFace(const Math::CartesianStencilFace &face,
-                                       const ReconstructionSettings &settings, Rule rule, Coupling coupling, index target)
+                                       const ReconstructionSettings &settings, Rule rule, Coupling coupling, index target,
+                                       bool retainCoupling)
         {
             const Math::TaylorBasis basis(dim, settings.maxOrder);
             const int modes = basis.Size() - 1;
@@ -84,14 +85,14 @@ namespace DNDS::CFV::Detail
                             point[axis] += .5 * patchSide * rule(q, tangent++);
                     }
                     basis.Reconstruction(left, point, Geom::tPoint::Zero(), .5, moments, settings.maxOrder);
-                    if (!boundary)
+                    if (!boundary && retainCoupling)
                         basis.Reconstruction(right, point, neighborCenter, neighborHalf, moments, settings.maxOrder);
                     const real quadratureWeight = jacobian * rule(q, 3);
                     weighted = left;
                     for (int derivative = 0; derivative <= modes; ++derivative)
                         weighted.row(derivative) *= diagonal[derivative] * quadratureWeight;
                     A.noalias() += left.transpose() * weighted;
-                    if (!boundary)
+                    if (!boundary && retainCoupling)
                     {
                         b.noalias() += left.row(0).transpose() * (diagonal[0] * quadratureWeight);
                         B.noalias() += weighted.transpose() * right;
@@ -99,12 +100,15 @@ namespace DNDS::CFV::Detail
                 }
                 DNDS_check_throw_info(A.allFinite() && B.allFinite() && b.allFinite() && std::isfinite(diagonal[0] * jacobian),
                                       "Cartesian normalized reconstruction system is not finite");
-                for (int j = 0; j < modes; ++j)
+                if (retainCoupling)
+                {
+                    for (int j = 0; j < modes; ++j)
+                        for (int i = 0; i < modes; ++i)
+                            coupling(target, i + modes * j) = B(i, j);
                     for (int i = 0; i < modes; ++i)
-                        coupling(target, i + modes * j) = B(i, j);
-                for (int i = 0; i < modes; ++i)
-                    coupling(target, modes * modes + i) = b[i];
-                coupling(target, modes * modes + modes) = boundary ? diagonal[0] * jacobian : 0;
+                        coupling(target, modes * modes + i) = b[i];
+                    coupling(target, modes * modes + modes) = boundary ? diagonal[0] * jacobian : 0;
+                }
             }
             return A;
         }
@@ -156,7 +160,8 @@ namespace DNDS::CFV::Detail
         Math::TaylorBasisParameters basis;
         std::array<real, 20> moments{};
         int modes = 0, degree = 0;
-        bool hasSecondary = false;
+        bool hasMatrix = false, hasInverse = false, hasCoupling = false, hasSecondary = false, hasDiagnostics = false;
+        index canonicalCount = 0, interactionCount = 0, spectrumCount = 0;
         unsigned height = 0;
         real rootSide = 0;
         const void *publicationIdentity = nullptr;
@@ -167,10 +172,25 @@ namespace DNDS::CFV::Detail
         const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
         const ReconstructionSettings &settings, const R::Array<real> &faceRule, bool secondary)
     {
+        ReconstructionCapabilities capabilities;
+        capabilities.wbap = secondary;
+        return Build(mesh, settings, faceRule, capabilities);
+    }
+
+    template <int dim>
+    CartesianReconstructionBank<dim> CartesianReconstructionBank<dim>::Build(
+        const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+        const ReconstructionSettings &settings, const R::Array<real> &faceRule, const ReconstructionCapabilities &capabilities)
+    {
         using View = CartesianReconstructionBankView<dim>;
         using Signature = typename View::Signature;
         using Key = std::array<uint32_t, View::KeyWidth>;
         using Functional = ReconstructionFunctionalSettings;
+        const bool needInverse = capabilities.sweeps || capabilities.localPreconditioner;
+        const bool needSpectrum = needInverse || capabilities.inverseDiagnostics;
+        const bool needCoupling = capabilities.sweeps || capabilities.linearSystem;
+        const bool needSystem = capabilities.linearSystem || needSpectrum;
+        const bool needGeometry = needSystem || capabilities.wbap;
         mesh.ValidateDevice(R::Device::Host());
         settings.Validate();
         DNDS_check_throw_info(settings.maxOrder >= 1 && settings.maxOrder <= 3 && !settings.HQMWeights && settings.boundaryZoneWeights.empty() &&
@@ -201,7 +221,7 @@ namespace DNDS::CFV::Detail
             index canonical = -1;
         };
         std::map<Key, Requested> requested;
-        for (index cell = 0; cell < mesh.ownedCells; ++cell)
+        for (index cell = 0; needGeometry && cell < mesh.ownedCells; ++cell)
         {
             const auto key = mesh.CellKey(cell);
             const auto incidence = mesh.CellFaces(cell);
@@ -232,6 +252,7 @@ namespace DNDS::CFV::Detail
 
         std::vector<Signature> canonical;
         std::map<Signature, index> canonicalIds;
+        std::set<std::pair<index, unsigned>> systemLevels;
         std::map<std::pair<index, unsigned>, index> inverseIds;
         std::map<Math::CartesianStencilFace, index> interactionIds;
         for (auto &[key, entry] : requested)
@@ -242,8 +263,12 @@ namespace DNDS::CFV::Detail
                 canonical.push_back(mapped.signature);
             entry.canonical = inserted.first->second;
             entry.symmetry = mapped.toCanonical;
-            for (auto level : entry.levels)
-                inverseIds.emplace(std::make_pair(entry.canonical, level), -1);
+            if (needSystem)
+                for (auto level : entry.levels)
+                    systemLevels.emplace(entry.canonical, level);
+            if (needSpectrum)
+                for (auto level : entry.levels)
+                    inverseIds.emplace(std::make_pair(entry.canonical, level), -1);
         }
         for (const auto &signature : canonical)
             for (unsigned face = 0; face < signature.size; ++face)
@@ -265,18 +290,27 @@ namespace DNDS::CFV::Detail
         state->basis = basis.KernelParameters();
         state->modes = basis.Size() - 1;
         state->degree = settings.maxOrder;
-        state->hasSecondary = secondary;
+        state->hasMatrix = capabilities.linearSystem;
+        state->hasInverse = needInverse;
+        state->hasCoupling = needCoupling;
+        state->hasSecondary = capabilities.wbap;
+        state->hasDiagnostics = capabilities.inverseDiagnostics;
+        state->canonicalCount = index(canonical.size());
+        state->interactionCount = index(interactionIds.size());
+        state->spectrumCount = index(inverseIds.size());
         const int modes = state->modes;
         for (int mode = 0; mode <= modes; ++mode)
             state->moments[mode] = Math::CartesianTaylorBasisParameters::MonomialMean(basis.MultiIndex(mode));
         View layout;
         layout.modes = modes;
-        state->lookup = R::Array<uint32_t>(R::RowLayout::Dense(requested.size(), layout.InverseColumn() + mesh.height + 1));
-        state->matrix = R::Array<real>(R::RowLayout::Dense(canonical.size(), modes * modes));
+        layout.hasInverse = needInverse;
+        layout.hasDiagnostics = capabilities.inverseDiagnostics;
+        state->lookup = R::Array<uint32_t>(R::RowLayout::Dense(requested.size(), layout.InverseColumn() + (needSpectrum ? mesh.height + 1 : 0)));
+        state->matrix = R::Array<real>(R::RowLayout::Dense(state->hasMatrix ? canonical.size() : 0, modes * modes));
         state->inverse = R::Array<real>(R::RowLayout::Dense(inverseIds.size(), layout.InverseWidth()));
-        state->coupling = R::Array<real>(R::RowLayout::Dense(interactionIds.size(), layout.CouplingWidth()));
-        state->secondary = R::Array<real>(R::RowLayout::Dense(secondary ? interactionIds.size() : 0, modes * modes));
-        state->rule = R::Array<real>(R::RowLayout::Dense(faceRule.RowCount(), 4));
+        state->coupling = R::Array<real>(R::RowLayout::Dense(needCoupling ? interactionIds.size() : 0, layout.CouplingWidth()));
+        state->secondary = R::Array<real>(R::RowLayout::Dense(capabilities.wbap ? interactionIds.size() : 0, modes * modes));
+        state->rule = R::Array<real>(R::RowLayout::Dense(needCoupling ? faceRule.RowCount() : 0, 4));
         {
             auto write = state->rule.Write();
             const auto values = write.View();
@@ -311,37 +345,87 @@ namespace DNDS::CFV::Detail
                     DNDS_check_throw_info(canonicalFace < target.size, "Cartesian canonical face map is incomplete");
                     values(row, layout.FaceColumn() + ordinal) = uint32_t(interactionIds.at(transformed));
                 }
-                for (auto level : entry.levels)
-                    values(row, layout.InverseColumn() + level) = uint32_t(inverseIds.at({entry.canonical, level}) + 1);
+                if (needSpectrum)
+                    for (auto level : entry.levels)
+                        values(row, layout.InverseColumn() + level) = uint32_t(inverseIds.at({entry.canonical, level}) + 1);
                 ++row;
             }
         }
+        // Only finite-class setup scratch contains A when the published
+        // capability does not use it. WBAP/sampling do not assemble systems.
+        std::vector<Math::SmallMatrix> canonicalMatrices(needSystem ? canonical.size() : 0);
         {
             auto matrixWrite = state->matrix.Write(), couplingWrite = state->coupling.Write(), secondaryWrite = state->secondary.Write();
             const auto matrices = matrixWrite.View(), couplings = couplingWrite.View(), secondaries = secondaryWrite.View();
             // Setup scratch scales with the finite oriented interaction catalog,
             // not local cell count. Assemble each interaction only once.
-            std::vector<Math::SmallMatrix> faceMatrices(interactionIds.size());
+            std::vector<Math::SmallMatrix> faceMatrices(needSystem ? interactionIds.size() : 0);
             for (const auto &[face, row] : interactionIds)
             {
-                faceMatrices[size_t(row)] = AssembleFace<dim>(face, settings, inputRule, couplings, row);
-                if (secondary)
+                if (needSystem)
+                    faceMatrices[size_t(row)] = AssembleFace<dim>(face, settings, inputRule, couplings, row, needCoupling);
+                if (capabilities.wbap)
                     AssembleSecondary<dim>(face, state->basis, secondaries, row);
             }
-            for (index row = 0; row < index(canonical.size()); ++row)
+            for (index row = 0; needSystem && row < index(canonical.size()); ++row)
             {
                 Math::SmallMatrix A = Math::SmallMatrix::Zero(modes, modes);
                 const auto &signature = canonical[size_t(row)];
                 for (unsigned face = 0; face < signature.size; ++face)
                     A += faceMatrices[size_t(interactionIds.at(signature.faces[face]))];
-                for (int j = 0; j < modes; ++j)
-                    for (int i = 0; i < modes; ++i)
-                        matrices(row, i + modes * j) = A(i, j);
+                canonicalMatrices[size_t(row)] = A;
+                if (state->hasMatrix)
+                    for (int j = 0; j < modes; ++j)
+                        for (int i = 0; i < modes; ++i)
+                            matrices(row, i + modes * j) = A(i, j);
+            }
+        }
+        if (needSystem)
+        {
+            // This validation is independent of inverse preparation. Raw-only
+            // plans must also reject unrepresentable physical operators. Visit
+            // each requested class/level, not one numerical record per cell.
+            const auto couplingRead = state->coupling.Read();
+            const auto couplings = couplingRead.View();
+            for (const auto &[canonicalRow, level] : systemLevels)
+            {
+                const real side = std::ldexp(mesh.root.side, -int(level));
+                const real measure = dim == 2 ? side : side * side;
+                DNDS_check_throw_info(std::isfinite(measure) && measure > 0,
+                                      "Cartesian reconstruction face scale is not representable");
+                DNDS_check_throw_info((measure * canonicalMatrices[size_t(canonicalRow)]).allFinite(),
+                                      "Cartesian physical reconstruction system is not finite");
+                if (!needCoupling)
+                    continue;
+                const auto &signature = canonical[size_t(canonicalRow)];
+                for (unsigned faceOrdinal = 0; faceOrdinal < signature.size; ++faceOrdinal)
+                {
+                    const auto &face = signature.faces[faceOrdinal];
+                    const index row = interactionIds.at(face);
+                    for (int column = 0; column < layout.CouplingWidth(); ++column)
+                        DNDS_check_throw_info(std::isfinite(measure * couplings(row, column)),
+                                              "Cartesian physical face coupling is not finite");
+                    if (face.role != Math::CartesianFaceRole::DomainBoundary)
+                        continue;
+                    const real factor = measure * couplings(row, modes * modes + modes);
+                    for (index q = 0; q < inputRule.RowCount(); ++q)
+                    {
+                        std::array<real, 3> coordinate{};
+                        int tangent = 0;
+                        for (int axis = 0; axis < dim; ++axis)
+                            coordinate[axis] = axis == face.axis ? face.side : inputRule(q, tangent++);
+                        const auto point = Math::TaylorPointEvaluation::FromNormalized(coordinate, 1.);
+                        for (int mode = 1; mode <= modes; ++mode)
+                        {
+                            const real value = state->basis.Derivative(0, mode, point) - state->moments[mode];
+                            DNDS_check_throw_info(std::isfinite(factor * inputRule(q, 3) * value),
+                                                  "Cartesian physical boundary injection is not finite");
+                        }
+                    }
+                }
             }
         }
         {
-            const auto matrixRead = state->matrix.Read();
-            const auto matrices = matrixRead.View();
             auto inverseWrite = state->inverse.Write();
             const auto inverses = inverseWrite.View();
             for (const auto &[key, row] : inverseIds)
@@ -349,27 +433,36 @@ namespace DNDS::CFV::Detail
                 const real side = std::ldexp(mesh.root.side, -int(key.second));
                 const real measure = dim == 2 ? side : side * side;
                 DNDS_check_throw_info(std::isfinite(measure) && measure > 0, "Cartesian reconstruction face scale is not representable");
-                Math::SmallMatrix A(modes, modes), inverse;
-                for (int j = 0; j < modes; ++j)
-                    for (int i = 0; i < modes; ++i)
-                        A(i, j) = measure * matrices(key.first, i + modes * j);
+                const Math::SmallMatrix A = measure * canonicalMatrices[size_t(key.first)];
+                Math::SmallMatrix inverse;
                 DNDS_check_throw_info(A.allFinite(), "Cartesian physical reconstruction system is not finite");
                 const auto diagnostics = HardEigen::EigenSVDInverse(A, inverse, settings.svdTolerance, settings.svdAbsoluteTolerance);
-                for (int j = 0; j < modes; ++j)
-                    for (int i = 0; i < modes; ++i)
-                        inverses(row, i + modes * j) = inverse(i, j);
-                inverses(row, modes * modes) = real(diagnostics.rank);
-                inverses(row, modes * modes + 1) = diagnostics.rawCondition;
-                inverses(row, modes * modes + 2) = diagnostics.retainedCondition;
-                inverses(row, modes * modes + 3) = diagnostics.relativeCutoff;
+                if (needInverse)
+                    for (int j = 0; j < modes; ++j)
+                        for (int i = 0; i < modes; ++i)
+                            inverses(row, i + modes * j) = inverse(i, j);
+                if (capabilities.inverseDiagnostics)
+                {
+                    const int column = layout.DiagnosticsColumn();
+                    inverses(row, column) = real(diagnostics.rank);
+                    inverses(row, column + 1) = diagnostics.rawCondition;
+                    inverses(row, column + 2) = diagnostics.retainedCondition;
+                    inverses(row, column + 3) = diagnostics.relativeCutoff;
+                }
             }
         }
-        state->lookup.SetName("CFV/CartesianVR/rawLookup", DNDS_ALLOCATION_SITE());
-        state->matrix.SetName("CFV/CartesianVR/canonicalA", DNDS_ALLOCATION_SITE());
-        state->inverse.SetName("CFV/CartesianVR/levelInverse", DNDS_ALLOCATION_SITE());
-        state->coupling.SetName("CFV/CartesianVR/faceCoupling", DNDS_ALLOCATION_SITE());
-        state->rule.SetName("CFV/CartesianVR/referenceRule", DNDS_ALLOCATION_SITE());
-        if (secondary)
+        if (needGeometry)
+            state->lookup.SetName("CFV/CartesianVR/rawLookup", DNDS_ALLOCATION_SITE());
+        if (state->hasMatrix)
+            state->matrix.SetName("CFV/CartesianVR/canonicalA", DNDS_ALLOCATION_SITE());
+        if (needSpectrum)
+            state->inverse.SetName(needInverse ? "CFV/CartesianVR/levelInverse" : "CFV/CartesianVR/levelSpectrum", DNDS_ALLOCATION_SITE());
+        if (needCoupling)
+        {
+            state->coupling.SetName("CFV/CartesianVR/faceCoupling", DNDS_ALLOCATION_SITE());
+            state->rule.SetName("CFV/CartesianVR/referenceRule", DNDS_ALLOCATION_SITE());
+        }
+        if (capabilities.wbap)
             state->secondary.SetName("CFV/CartesianVR/faceSecondary", DNDS_ALLOCATION_SITE());
         return CartesianReconstructionBank(std::move(state));
     }
@@ -390,7 +483,14 @@ namespace DNDS::CFV::Detail
         _view.moments = _state->moments;
         _view.modes = _state->modes;
         _view.degree = _state->degree;
+        _view.hasMatrix = _state->hasMatrix;
+        _view.hasInverse = _state->hasInverse;
+        _view.hasCoupling = _state->hasCoupling;
         _view.hasSecondary = _state->hasSecondary;
+        _view.hasDiagnostics = _state->hasDiagnostics;
+        _view.canonicalCount = _state->canonicalCount;
+        _view.interactionCount = _state->interactionCount;
+        _view.spectrumCount = _state->spectrumCount;
         _view.height = _state->height;
         _view.rootSide = _state->rootSide;
         _view.publicationIdentity = _state->publicationIdentity;
@@ -419,7 +519,14 @@ namespace DNDS::CFV::Detail
         target->moments = _state->moments;
         target->modes = _state->modes;
         target->degree = _state->degree;
+        target->hasMatrix = _state->hasMatrix;
+        target->hasInverse = _state->hasInverse;
+        target->hasCoupling = _state->hasCoupling;
         target->hasSecondary = _state->hasSecondary;
+        target->hasDiagnostics = _state->hasDiagnostics;
+        target->canonicalCount = _state->canonicalCount;
+        target->interactionCount = _state->interactionCount;
+        target->spectrumCount = _state->spectrumCount;
         target->height = _state->height;
         target->rootSide = _state->rootSide;
         target->publicationIdentity = _state->publicationIdentity;
@@ -437,11 +544,13 @@ namespace DNDS::CFV::Detail
     template <int dim>
     index CartesianReconstructionBank<dim>::RawCount() const { return _state->lookup.RowCount(); }
     template <int dim>
-    index CartesianReconstructionBank<dim>::CanonicalCount() const { return _state->matrix.RowCount(); }
+    index CartesianReconstructionBank<dim>::CanonicalCount() const { return _state->canonicalCount; }
     template <int dim>
-    index CartesianReconstructionBank<dim>::InverseCount() const { return _state->inverse.RowCount(); }
+    index CartesianReconstructionBank<dim>::InverseCount() const { return _state->hasInverse ? _state->spectrumCount : 0; }
     template <int dim>
-    index CartesianReconstructionBank<dim>::InteractionCount() const { return _state->coupling.RowCount(); }
+    index CartesianReconstructionBank<dim>::SpectrumCount() const { return _state->spectrumCount; }
+    template <int dim>
+    index CartesianReconstructionBank<dim>::InteractionCount() const { return _state->interactionCount; }
     template <int dim>
     ReconstructionStorageReport CartesianReconstructionBank<dim>::StorageReport() const
     {
@@ -460,11 +569,17 @@ namespace DNDS::CFV::Detail
             result.tables.push_back({name, true, payload, allocation});
             result.retainedPayloadBytes += payload;
         };
-        add("Cartesian/rawLookup", _state->lookup);
-        add("Cartesian/canonicalA", _state->matrix);
-        add("Cartesian/levelInverse", _state->inverse);
-        add("Cartesian/faceCoupling", _state->coupling);
-        add("Cartesian/referenceRule", _state->rule);
+        if (_state->hasMatrix || _state->hasInverse || _state->hasCoupling || _state->hasSecondary || _state->hasDiagnostics)
+            add("Cartesian/rawLookup", _state->lookup);
+        if (_state->hasMatrix)
+            add("Cartesian/canonicalA", _state->matrix);
+        if (_state->hasInverse || _state->hasDiagnostics)
+            add(_state->hasInverse ? "Cartesian/levelInverse" : "Cartesian/levelSpectrum", _state->inverse);
+        if (_state->hasCoupling)
+        {
+            add("Cartesian/faceCoupling", _state->coupling);
+            add("Cartesian/referenceRule", _state->rule);
+        }
         if (_state->hasSecondary)
             add("Cartesian/faceSecondary", _state->secondary);
         // Standard-library unique-class scratch is not a Runtime allocation.

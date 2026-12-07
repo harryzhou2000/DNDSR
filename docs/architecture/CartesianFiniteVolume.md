@@ -93,9 +93,9 @@ The existing `VariationalReconstructionPlan::ConstructRecCoeff` accepts the
 Cartesian metric publication for degree-one through degree-three, Euclidean
 Jacobi reconstruction.
 The currently admitted functional is `GWNone`, `ManualDirWeight`, `BaryDiff`,
-with no zone-specific boundary override. Set the immutable capabilities to
-`sweeps=true`, with optional `wbap`; `linearSystem`, `localPreconditioner`,
-and `inverseDiagnostics` remain false. Cached basis,
+with no zone-specific boundary override. The immutable `sweeps`, `wbap`,
+`linearSystem`, `localPreconditioner` and `inverseDiagnostics` capabilities
+independently select their prepared shared tables. Cached basis,
 packed storage, SOR and degrees outside one through three fail explicitly. This is
 an initial numerical profile, not full Cartesian CFV/Cauchy coverage.
 
@@ -109,6 +109,38 @@ on the physical face measure. The storage report separates bank tables from
 boundary/work addressing. Repeating an existing geometric class does not
 allocate another numerical operator. Geometry, halo routes, workspaces and
 standard-library metadata retain their existing accounting boundaries.
+
+`ApplyLinearOperator`, `BuildRightHandSide`, `ComputeResidual`, and
+`ApplyLocalPreconditioner` use the same public APIs on CPU and CUDA. The first
+three use the original physical-scale equation, with no relaxation or inverse
+filtering: `A*x-sum(B*x_neighbor)`, affine mean/boundary forcing, and `rhs-L*x`.
+The preconditioner separately applies the truncated cell-diagonal inverse.
+Consequently, discarding every singular mode zeroes the preconditioner without
+zeroing the raw equation. Raw-only preparation retains no inverse; inverse-only
+preparation retains no coupling or boundary-injection rule. A diagnostics-only
+publication stores four spectrum values per requested class/level, without
+inverse matrices. Sampling-only preparation needs no operator tables.
+
+These direct operators preserve the existing component-major modal schema and
+accept uniform AoS/SoA layouts with their actual pitches. They write owned rows
+only. Raw action/residual require coefficient ghosts and RHS construction
+requires mean ghosts; callers refresh those halos. The local preconditioner
+declares no input ghost access, so it may run during an input halo transfer.
+Field identity, BC identity, layout and alias checks precede mutation. Calls
+are synchronous managed CPU/CUDA operations and reject nonfinite computed
+results after completion. A numerical failure can leave partial output: discard
+that output or replace it with a complete successful rerun. This is distinct
+from the guarded temporary/commit contract used by sweeps and WBAP.
+
+`GetInverseDiagnostics` reports globally reduced owned-cell counts and maximum
+raw condition from the same shared spectra used for truncation, without ghost
+double counting. `GetCellInverseDiagnostics` selects the shared class/level
+spectrum for an owned cell and requires retained host payloads, matching the
+host diagnostic query contract. No per-cell diagnostic array is created.
+Default device placement preserves the prepared raw, inverse and diagnostic
+capabilities even after releasing CFV host payloads. Setting `sweeps=false`
+disables sweep execution without rebuilding shared bank storage; retained
+tables remain truthfully listed in `StorageReport`.
 
 Boundary values use one row per owned physical boundary face and reference
 quadrature point, addressed by the sorted local face ID and quadrature

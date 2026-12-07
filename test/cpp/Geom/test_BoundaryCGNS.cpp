@@ -196,6 +196,23 @@ TEST_CASE("Bare CGNS line patches form one body and retain unselected BC geometr
         options.distribution = distribution;
         const auto geometry = G::ReadBoundaryCGNS(mpi, fixture.path, options);
         CheckPartition(geometry, mpi, options);
+        REQUIRE(geometry.IsDistributed());
+        REQUIRE(geometry.DistributionContext());
+        CHECK_NOTHROW(geometry.ValidateDistributedFor(*geometry.DistributionContext()));
+        const auto congruent = DNDS::Runtime::CommunicationContext::Duplicate(mpi.comm);
+        CHECK_NOTHROW(geometry.ValidateDistributedFor(*congruent));
+        const auto alias = geometry;
+        CHECK(alias.Publication() == geometry.Publication());
+        if (mpi.size > 1)
+        {
+            const auto self = DNDS::Runtime::CommunicationContext::Duplicate(MPI_COMM_SELF);
+            CHECK_THROWS(geometry.ValidateDistributedFor(*self));
+            MPI_Comm reversed = MPI_COMM_NULL;
+            DNDS_check_throw_info(MPI_Comm_split(mpi.comm, 0, mpi.size - 1 - mpi.rank, &reversed) == MPI_SUCCESS,
+                                  "boundary provenance test communicator split failed");
+            const auto reordered = DNDS::Runtime::CommunicationContext::Adopt(reversed);
+            CHECK_THROWS(geometry.ValidateDistributedFor(*reordered));
+        }
         CHECK(geometry.PhysicalDimension() == 2);
         CHECK(geometry.GlobalSourceElementCount() == 5);
         CHECK(geometry.GlobalPrimitiveCount() == 5);
@@ -224,6 +241,10 @@ TEST_CASE("Bare CGNS line patches form one body and retain unselected BC geometr
             CHECK_NOTHROW([&]
                           {
             const auto serial = G::ReadBoundaryCGNSSerial(fixture.path, 2, options.walls);
+            CHECK_FALSE(serial.IsDistributed());
+            CHECK_FALSE(serial.DistributionContext());
+            CHECK_THROWS(serial.ValidateDistributedFor(*geometry.DistributionContext()));
+            CHECK(serial.Publication() != geometry.Publication());
             CHECK(serial.Size() == 5);
             CHECK(serial.Labels().size() == geometry.Labels().size());
             for (size_t label = 0; label < serial.Labels().size(); ++label)

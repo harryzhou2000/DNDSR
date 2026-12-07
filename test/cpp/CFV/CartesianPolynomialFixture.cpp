@@ -322,6 +322,52 @@ namespace CartesianPolynomialTest
         }
         return result;
     }
+    template <int dim>
+    LinearReference Linear(const T::C::CartesianCellSpace<dim> &space, const F::ReconstructionSettings &settings,
+                           const Polynomial &polynomial, const F::FVField &means, const F::FVField &coefficients)
+    {
+        const auto operators = Operators(space, settings);
+        const auto read = space.Mesh().AcquireRead();
+        const auto mesh = read.View();
+        const int n = polynomial.Modes();
+        const auto mo = means.Owned().Read(), mg = means.Ghost().Read();
+        const auto co = coefficients.Owned().Read(), cg = coefficients.Ghost().Read();
+        const auto mean = [&](I cell, int component)
+        { return cell < mesh.ownedCells ? mo.View()(cell, component) : mg.View()(cell - mesh.ownedCells, component); };
+        const auto modal = [&](I cell, int component)
+        {
+            Eigen::VectorXd value(n);
+            for (int mode = 0; mode < n; ++mode)
+                value[mode] = cell < mesh.ownedCells ? co.View()(cell, component * n + mode) : cg.View()(cell - mesh.ownedCells, component * n + mode);
+            return value;
+        };
+        LinearReference result{Eigen::MatrixXd::Zero(mesh.ownedCells, n * Components),
+                               Eigen::MatrixXd::Zero(mesh.ownedCells, n * Components),
+                               Eigen::MatrixXd::Zero(mesh.ownedCells, n * Components)};
+        for (I cell = 0; cell < mesh.ownedCells; ++cell)
+        {
+            const auto &op = operators[size_t(cell)];
+            for (int component = 0; component < Components; ++component)
+            {
+                result.action.row(cell).segment(component * n, n) = (op.matrix * modal(cell, component)).transpose();
+                result.inverse.row(cell).segment(component * n, n) = (op.inverse * modal(cell, component)).transpose();
+                for (const auto &face : op.faces)
+                {
+                    const I neighbor = mesh.OtherCell(cell, face.face);
+                    if (neighbor != DNDS::UnInitIndex)
+                    {
+                        result.action.row(cell).segment(component * n, n) -= (face.coupling * modal(neighbor, component)).transpose();
+                        result.rhs.row(cell).segment(component * n, n) += ((mean(neighbor, component) - mean(cell, component)) * face.mean).transpose();
+                    }
+                    else
+                        VisitFace(mesh, cell, face.face, settings, [&](const auto &point, const auto &left, const auto &, const auto &factors, I)
+                                  { result.rhs.row(cell).segment(component * n, n) += factors[0] *
+                                                                                      (polynomial.Evaluate(point, component) - mean(cell, component)) * left.row(0); });
+                }
+            }
+        }
+        return result;
+    }
     void CheckField(const F::FVField &field, const Eigen::MatrixXd &expected, double tolerance)
     {
         const auto read = field.Owned().Read();
@@ -343,4 +389,6 @@ namespace CartesianPolynomialTest
     template std::vector<LocalOperator> Operators<3>(const T::C::CartesianCellSpace<3> &, const F::ReconstructionSettings &);
     template Eigen::MatrixXd Sweep<2>(const T::C::CartesianCellSpace<2> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &);
     template Eigen::MatrixXd Sweep<3>(const T::C::CartesianCellSpace<3> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &);
+    template LinearReference Linear<2>(const T::C::CartesianCellSpace<2> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &);
+    template LinearReference Linear<3>(const T::C::CartesianCellSpace<3> &, const F::ReconstructionSettings &, const Polynomial &, const F::FVField &, const F::FVField &);
 }

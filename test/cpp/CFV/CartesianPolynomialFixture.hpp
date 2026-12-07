@@ -78,5 +78,14 @@ namespace CartesianPolynomialTest
     template <int dim>
     Eigen::MatrixXd Sweep(const T::C::CartesianCellSpace<dim> &, const F::ReconstructionSettings &,
                           const Polynomial &, const F::FVField &, const F::FVField &);
+    struct LinearReference
+    {
+        Eigen::MatrixXd action, rhs, inverse;
+    };
+    /// Physical-coordinate functional assembly, before inverse application.
+    /// Kept out of CUDA translation units and independent of production banks.
+    template <int dim>
+    LinearReference Linear(const T::C::CartesianCellSpace<dim> &, const F::ReconstructionSettings &,
+                           const Polynomial &, const F::FVField &, const F::FVField &);
     void CheckField(const F::FVField &, const Eigen::MatrixXd &, double tolerance = 3e-10);
 }

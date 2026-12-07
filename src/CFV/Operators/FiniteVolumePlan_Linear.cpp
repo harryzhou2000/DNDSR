@@ -1,5 +1,7 @@
 #include "CFV/Detail/ReconstructionData.hpp"
 #include "CFV/CPU/ReconstructionKernels.hpp"
+#include "CFV/Detail/CartesianReconstruction.hpp"
+#include "CFV/Detail/CartesianLinearKernels.hpp"
 
 namespace DNDS::CFV
 {
@@ -9,6 +11,11 @@ namespace DNDS::CFV
                                                             const std::vector<index> &periodicVectorStarts) const
     {
         Require(ReconstructionOperation::LinearSystem);
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Apply, coefficients, output, nullptr, nullptr, periodicVectorStarts);
+            return;
+        }
         auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         Validate();
         const index n = NRecDOF();
@@ -49,6 +56,11 @@ namespace DNDS::CFV
                                                            FVField &output, const std::vector<index> &periodicVectorStarts) const
     {
         Require(ReconstructionOperation::LinearSystem);
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::RightHandSide, mean, output, nullptr, &boundary, periodicVectorStarts);
+            return;
+        }
         auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         Validate();
         const index n = NRecDOF(), components = mean.Width();
@@ -92,6 +104,11 @@ namespace DNDS::CFV
                                                         const std::vector<index> &periodicVectorStarts) const
     {
         Require(ReconstructionOperation::LinearSystem);
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Residual, coefficients, output, &rhs, nullptr, periodicVectorStarts);
+            return;
+        }
         Metrics().ValidateField(rhs, coefficients.Width());
         DNDS_check_throw_info(!Algebra::Detail::Overlaps(rhs.Owned().Storage(), output.Owned().Storage()), "residual output aliases RHS");
         ApplyLinearOperator(coefficients, output, periodicVectorStarts);
@@ -104,6 +121,11 @@ namespace DNDS::CFV
     void VariationalReconstructionPlan::ApplyLocalPreconditioner(const FVField &input, FVField &output) const
     {
         Require(ReconstructionOperation::LocalPreconditioner);
+        if (_data && _data->IsCartesian())
+        {
+            Detail::CartesianLinear(_data, Detail::CartesianLinearOperation::Inverse, input, output, nullptr, nullptr, {});
+            return;
+        }
         auto geometry = Metrics().AcquireRead();
         Validate();
         const index n = NRecDOF();

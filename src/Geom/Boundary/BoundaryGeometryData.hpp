@@ -10,6 +10,7 @@ namespace DNDS::Geom::Detail
     {
         int dimension = 0;
         index globalPrimitives = 0, globalSourceElements = 0;
+        std::shared_ptr<Runtime::CommunicationContext> distribution;
         std::vector<BoundaryLabel> labels;
         std::vector<BoundaryBody> bodies;
         Runtime::Array<index> records;

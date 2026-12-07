@@ -16,6 +16,17 @@ global surface replica are constructed on ordinary ranks. Runtime arrays hold
 the integer records, xyz coordinates, and representation-error values; read
 leases freeze all three for the lifetime of the snapshot.
 
+Distributed ingress also retains the immutable communicator scope that assigned
+its owned rows. `IsDistributed`, `DistributionContext` and `Publication` expose
+that provenance; copies share one publication. `ValidateDistributedFor` is a
+setup-only local communicator comparison accepting identical or congruent
+rank ordering and rejecting a different rank set/order. A serial read has no
+distributed provenance, including on a one-rank communicator, so independently
+replicated serial snapshots cannot silently masquerade as distributed owned
+rows. Prepared consumers validate scope once, retain the snapshot, and use
+publication identity for later local readiness checks. This adds no collective
+or geometry transfer to ordinary borrowed geometry access.
+
 ## Labels, patches, and bodies
 
 The replicated catalog preserves base, zone, section and BC names, source

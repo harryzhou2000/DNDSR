@@ -186,7 +186,7 @@ TEST_CASE("Cartesian reconstruction unsupported profiles fail before a valid ret
     const auto space = V::T::Space<2>(V::T::D::SfcOrdering::Morton, true);
     const auto metrics = F::FiniteVolumePlan::ConstructMetrics(V::G::MeshFacade(space));
     auto settings = V::Settings();
-    CHECK_THROWS(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings));
+    CHECK_NOTHROW(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings));
     settings.maxOrder = 4;
     CHECK_THROWS(F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, V::Capabilities()));
     settings = V::Settings();
@@ -287,7 +287,7 @@ TEST_CASE("Cartesian shared operator banks do not grow with repeated geometric c
         const auto report = plan.StorageReport();
         for (const auto &table : report.tables)
         {
-            if (table.name == "Cartesian/rawLookup" || table.name == "Cartesian/canonicalA" ||
+            if (table.name == "Cartesian/rawLookup" ||
                 table.name == "Cartesian/levelInverse" || table.name == "Cartesian/faceCoupling" ||
                 table.name == "Cartesian/referenceRule")
             {
@@ -297,10 +297,13 @@ TEST_CASE("Cartesian shared operator banks do not grow with repeated geometric c
             // Legacy metric/basis/operator arrays must not be populated to
             // manufacture compatibility with array-shaped unstructured reads.
             if (table.name == "moments" || table.name == "faceBasis" || table.name == "matrixAInvB" ||
-                table.name == "rawMatrixA" || table.name == "rawMatrixB" || table.name == "localInverse")
+                table.name == "rawMatrixA" || table.name == "rawMatrixB" || table.name == "localInverse" ||
+                table.name == "Cartesian/canonicalA")
                 CHECK(table.payloadBytes == 0);
         }
-        REQUIRE(bank.size() == 5);
+        // Sweeps consume inverse and face coupling; retaining raw A would
+        // serve only the separately requested linear-system capability.
+        REQUIRE(bank.size() == 4);
         if (level == 2)
             reference = bank;
         else

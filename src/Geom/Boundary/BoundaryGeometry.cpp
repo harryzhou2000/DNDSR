@@ -1,5 +1,6 @@
 #include "BoundaryGeometryData.hpp"
 #include "Geom/Elements/Geometry/P1Queries.hpp"
+#include "DNDS/Runtime/Communication/CommunicationContext.hpp"
 #include <cmath>
 #include <set>
 
@@ -62,4 +63,27 @@ namespace DNDS::Geom
     const Runtime::Array<index> &BoundaryGeometry::Records() const { return _data->records; }
     const Runtime::Array<real> &BoundaryGeometry::Coordinates() const { return _data->coordinates; }
     const Runtime::Array<real> &BoundaryGeometry::RepresentationErrors() const { return _data->errors; }
+    bool BoundaryGeometry::IsDistributed() const
+    {
+        DNDS_check_throw_info(_data, "boundary geometry was moved");
+        return bool(_data->distribution);
+    }
+    std::shared_ptr<const void> BoundaryGeometry::Publication() const
+    {
+        DNDS_check_throw_info(_data, "boundary geometry was moved");
+        return _data;
+    }
+    std::shared_ptr<Runtime::CommunicationContext> BoundaryGeometry::DistributionContext() const
+    {
+        DNDS_check_throw_info(_data, "boundary geometry was moved");
+        return _data->distribution;
+    }
+    void BoundaryGeometry::ValidateDistributedFor(const Runtime::CommunicationContext &context) const
+    {
+        DNDS_check_throw_info(_data && _data->distribution, "distributed boundary queries require collectively assigned owned rows, not serial or replicated input");
+        int relation = MPI_UNEQUAL;
+        DNDS_check_throw_info(MPI_Comm_compare(_data->distribution->Communicator(), context.Communicator(), &relation) == MPI_SUCCESS &&
+                                  (relation == MPI_IDENT || relation == MPI_CONGRUENT),
+                              "boundary ownership context has different ranks or ordering");
+    }
 }

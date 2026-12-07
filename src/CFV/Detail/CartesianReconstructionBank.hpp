@@ -7,7 +7,8 @@
 
 namespace DNDS::CFV::Detail
 {
-    /// Transient lookup result, never a per-cell publication. measure=h^(d-1).
+    /// Transient geometric lookup result, never a per-cell publication.
+    /// measure=h^(d-1); inverse=-1 when no class/level spectrum was requested.
     struct CartesianReconstructionCellTemplate
     {
         index raw = -1, canonical = -1, inverse = -1;
@@ -30,7 +31,8 @@ namespace DNDS::CFV::Detail
         Math::TaylorBasisParameters basis;
         std::array<real, 20> moments{};
         int modes = 0, degree = 0; // Nonconstant modes; derivative ordinals are 0..modes.
-        bool hasSecondary = false;
+        bool hasMatrix = false, hasInverse = false, hasCoupling = false, hasSecondary = false, hasDiagnostics = false;
+        index canonicalCount = 0, interactionCount = 0, spectrumCount = 0;
         unsigned height = 0;
         real rootSide = 0;
         const void *publicationIdentity = nullptr;
@@ -39,7 +41,11 @@ namespace DNDS::CFV::Detail
         DNDS_DEVICE_CALLABLE int FaceColumn() const { return SignColumn() + modes; }
         DNDS_DEVICE_CALLABLE int InverseColumn() const { return FaceColumn() + Capacity; }
         DNDS_DEVICE_CALLABLE int CouplingWidth() const { return modes * modes + modes + 1; }
-        DNDS_DEVICE_CALLABLE int InverseWidth() const { return modes * modes + 4; }
+        DNDS_DEVICE_CALLABLE int DiagnosticsColumn() const { return hasInverse ? modes * modes : 0; }
+        DNDS_DEVICE_CALLABLE int InverseWidth() const
+        {
+            return hasInverse || hasDiagnostics ? DiagnosticsColumn() + (hasDiagnostics ? 4 : 0) : modes * modes;
+        }
 
         void ValidateDevice(Runtime::Device expected) const
         {
@@ -47,11 +53,16 @@ namespace DNDS::CFV::Detail
             DNDS_check_throw_info(publicationIdentity && degree >= 1 && degree <= 3 &&
                                       modes > 0 && modes <= MaxModes && basis.dimension == dim &&
                                       basis.degree == degree && basis.size == modes + 1 &&
-                                      lookup.Width() == InverseColumn() + height + 1 &&
+                                      lookup.Width() == InverseColumn() + (hasInverse || hasDiagnostics ? height + 1 : 0) &&
                                       matrix.Width() == modes * modes && inverse.Width() == InverseWidth() &&
                                       coupling.Width() == CouplingWidth() && rule.Width() == 4 &&
                                       secondary.Width() == modes * modes &&
-                                      secondary.RowCount() == (hasSecondary ? coupling.RowCount() : 0),
+                                      canonicalCount >= 0 && interactionCount >= 0 && spectrumCount >= 0 &&
+                                      matrix.RowCount() == (hasMatrix ? canonicalCount : 0) &&
+                                      inverse.RowCount() == (hasInverse || hasDiagnostics ? spectrumCount : 0) &&
+                                      coupling.RowCount() == (hasCoupling ? interactionCount : 0) &&
+                                      secondary.RowCount() == (hasSecondary ? interactionCount : 0) &&
+                                      (hasCoupling ? rule.RowCount() > 0 : rule.RowCount() == 0),
                                   "invalid Cartesian reconstruction bank views");
         }
 
@@ -126,10 +137,17 @@ namespace DNDS::CFV::Detail
             for (int column = 0; column < KeyWidth; ++column)
                 DNDS_HD_assert(lookup(first, column) == key[column]);
             const auto level = mesh.CellKey(cell).level;
-            DNDS_HD_assert(level <= height && lookup(first, InverseColumn() + level) > 0);
+            DNDS_HD_assert(level <= height);
+            // Geometry selection does not require an inverse. Raw operators
+            // and WBAP omit the entire level-index suffix and perform no SVD.
+            index spectrum = -1;
+            if (lookup.Width() > InverseColumn())
+            {
+                DNDS_HD_assert(lookup(first, InverseColumn() + level) > 0);
+                spectrum = index(lookup(first, InverseColumn() + level)) - 1;
+            }
             const real side = mesh.CellSide(cell);
-            return {first, index(lookup(first, CanonicalColumn)), index(lookup(first, InverseColumn() + level)) - 1,
-                    dim == 2 ? side : side * side};
+            return {first, index(lookup(first, CanonicalColumn)), spectrum, dim == 2 ? side : side * side};
         }
 
         /// Sorted raw-key ordinal, not the mesh incidence slot or global face.
@@ -165,21 +183,25 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE real Matrix(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
+            DNDS_HD_assert(hasMatrix);
             return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
                    matrix(selected.canonical, CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Inverse(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
+            DNDS_HD_assert(hasInverse && selected.inverse >= 0);
             return ModeSign(selected, row) * ModeSign(selected, column) *
                    inverse(selected.inverse, CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
         {
+            DNDS_HD_assert(hasCoupling);
             return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
                    coupling(CanonicalFace(selected, ordinal), CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row) const
         {
+            DNDS_HD_assert(hasCoupling);
             return selected.measure * ModeSign(selected, row) * coupling(CanonicalFace(selected, ordinal), modes * modes + CanonicalMode(selected, row));
         }
         /// Nonconstant Taylor coefficients of the donor polynomial in the
@@ -195,6 +217,7 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row) const
         {
+            DNDS_HD_assert(hasCoupling);
             const auto token = lookup(selected.raw, 1 + ordinal);
             DNDS_HD_assert(((token >> 3) & 3u) == 3u && q >= 0 && q < rule.RowCount());
             const unsigned normal = token & 3u;
@@ -210,7 +233,17 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE int Rank(const CartesianReconstructionCellTemplate &selected) const
         {
-            return int(inverse(selected.inverse, modes * modes));
+            DNDS_HD_assert(hasDiagnostics && selected.inverse >= 0);
+            return int(inverse(selected.inverse, DiagnosticsColumn()));
+        }
+        /// The same class/level SVD diagnostics used to filter the inverse.
+        /// Diagnostics-only banks retain four values per class/level, not n*n.
+        DNDS_DEVICE_CALLABLE HardEigen::SVDInverseDiagnostics Diagnostics(const CartesianReconstructionCellTemplate &selected) const
+        {
+            DNDS_HD_assert(hasDiagnostics && selected.inverse >= 0);
+            const auto column = DiagnosticsColumn();
+            return {modes, Eigen::Index(inverse(selected.inverse, column)), inverse(selected.inverse, column + 3),
+                    inverse(selected.inverse, column + 1), inverse(selected.inverse, column + 2)};
         }
     };
 
@@ -252,9 +285,15 @@ namespace DNDS::CFV::Detail
                 _secondary.Complete(completion);
             }
         };
+        /// Compatibility profile retaining raw A, inverse, coupling, rule and
+        /// spectral diagnostics, plus optional secondary transforms. Production
+        /// owners use the explicit capability overload to omit unused tables.
         static CartesianReconstructionBank Build(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
                                                  const ReconstructionSettings &settings, const Runtime::Array<real> &faceRule,
                                                  bool secondary = false);
+        static CartesianReconstructionBank Build(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                                 const ReconstructionSettings &settings, const Runtime::Array<real> &faceRule,
+                                                 const ReconstructionCapabilities &capabilities);
         CartesianReconstructionBank Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
         Read AcquireRead(Runtime::ExecutionContext context = {}) const;
         void ValidateFor(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh) const;
@@ -262,6 +301,8 @@ namespace DNDS::CFV::Detail
         index RawCount() const;
         index CanonicalCount() const;
         index InverseCount() const;
+        /// Requested class/level rows serving inverse and/or diagnostics.
+        index SpectrumCount() const;
         index InteractionCount() const;
         ReconstructionStorageReport StorageReport() const;
     };

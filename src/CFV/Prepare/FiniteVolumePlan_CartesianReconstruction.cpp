@@ -16,9 +16,6 @@ namespace DNDS::CFV
             metrics.Validate();
             settings.Validate();
             DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
-            DNDS_check_throw_info(capabilities.sweeps && !capabilities.linearSystem &&
-                                      !capabilities.localPreconditioner && !capabilities.inverseDiagnostics,
-                                  "Cartesian reconstruction supports sweeps with optional modal WBAP");
             DNDS_check_throw_info(!packRaw && !settings.SORInstead && !settings.cacheDiffBase &&
                                       !settings.storage.Raw() && !settings.storage.PackedRawB() && !settings.storage.PackedInverse() &&
                                       settings.storage.aosRowPadding == 1 && settings.storage.allocationAlignmentBytes == 0,
@@ -41,7 +38,7 @@ namespace DNDS::CFV
                     const auto read = geometry.space.Mesh().AcquireRead();
                     const auto mesh = read.View();
                     auto payload = std::make_shared<Detail::CartesianReconstructionData>(
-                        Detail::CartesianReconstructionBank<dim>::Build(mesh, settings, geometry.faceRule, capabilities.wbap));
+                        Detail::CartesianReconstructionBank<dim>::Build(mesh, settings, geometry.faceRule, capabilities));
                     const auto &zones = geometry.space.Mesh().BoundaryZones();
                     for (int side = 0; side < 2 * dim; ++side)
                         payload->mirrorSides[side] = std::binary_search(metrics._data->options.wbapMirrorZones.begin(),
@@ -72,6 +69,29 @@ namespace DNDS::CFV
                     payload->basis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
                     { auto write = payload->basis.Write(); write.View()(0, 0) = parameters; }
                     data = std::make_shared<Detail::ReconstructionData>(metrics, settings, capabilities, payload);
+                    if (capabilities.inverseDiagnostics)
+                    {
+                        const auto bank = std::get<Detail::CartesianReconstructionBank<dim>>(payload->bank).AcquireRead();
+                        const auto &view = bank.View();
+                        const auto numbering = metrics.Cells().ReadNumbering();
+                        auto &summary = data->inverseDiagnostics;
+                        summary.cells = mesh.ownedCells;
+                        for (index cell = 0; cell < mesh.ownedCells; ++cell)
+                        {
+                            const auto spectrum = view.Diagnostics(view.Select(mesh, cell));
+                            const index rank = spectrum.rank, global = numbering.LocalToGlobal(cell);
+                            summary.filteredCells += rank < data->n;
+                            summary.discardedModes += data->n - rank;
+                            summary.rankZeroCells += rank == 0;
+                            ++summary.rankCounts[size_t(rank)];
+                            if (spectrum.rawCondition > summary.maxCondition ||
+                                (spectrum.rawCondition == summary.maxCondition && (summary.maxConditionCell == UnInitIndex || global < summary.maxConditionCell)))
+                            {
+                                summary.maxCondition = spectrum.rawCondition;
+                                summary.maxConditionCell = global;
+                            }
+                        }
+                    }
                     data->workPartition = metrics.CellWorkPartition();
                     const auto publishRows = [&](const std::vector<index> &rows)
                     {
@@ -87,6 +107,22 @@ namespace DNDS::CFV
                     payload->dependent.SetName("CFV/Cartesian/dependentRows", DNDS_ALLOCATION_SITE());
                     payload->basis.SetName("CFV/Cartesian/rootBasis", DNDS_ALLOCATION_SITE());
                 } }, metrics._data->payload); });
+        if (capabilities.inverseDiagnostics)
+        {
+            auto &summary = data->inverseDiagnostics;
+            index local[]{summary.cells, summary.filteredCells, summary.discardedModes, summary.rankZeroCells}, global[4]{};
+            const auto comm = metrics.Communicator();
+            MPI::Allreduce(local, global, 4, DNDS_MPI_INDEX, MPI_SUM, comm);
+            real condition = 0;
+            MPI::Allreduce(&summary.maxCondition, &condition, 1, DNDS_MPI_REAL, MPI_MAX, comm);
+            const index candidate = summary.maxCondition == condition && summary.maxConditionCell != UnInitIndex ? summary.maxConditionCell : INT64_MAX;
+            index globalCell = INT64_MAX;
+            MPI::Allreduce(&candidate, &globalCell, 1, DNDS_MPI_INDEX, MPI_MIN, comm);
+            std::array<index, 20> counts{};
+            MPI::Allreduce(summary.rankCounts.data(), counts.data(), int(counts.size()), DNDS_MPI_INDEX, MPI_SUM, comm);
+            summary = {global[0], global[1], global[2], global[3], condition,
+                       globalCell == INT64_MAX ? UnInitIndex : globalCell, counts};
+        }
         return VariationalReconstructionPlan(std::move(data));
     }
 }
@@ -174,9 +210,12 @@ namespace DNDS::CFV::Detail
                               "unsupported Cartesian reconstruction placement");
         DNDS_check_throw_info(options.matrixPrecision == ReconstructionMatrixPrecision::FP64,
                               "Cartesian shared reconstruction currently uses FP64 tables");
-        DNDS_check_throw_info(options.sweeps && !options.mesh &&
+        DNDS_check_throw_info(!options.mesh &&
                                   options.basisDerivativeOrder >= 0 && options.basisDerivativeOrder <= data->settings.maxOrder,
                               "Cartesian reconstruction uses typed topology and arithmetic basis; legacy resident-array views are unavailable");
+        auto capabilities = data->capabilities;
+        capabilities.sweeps = capabilities.sweeps && options.sweeps;
+        const bool changeCapabilities = capabilities.Mask() != data->capabilities.Mask();
         const bool sameDevice = device == data->metrics.Device();
         DNDS_check_throw_info(sameDevice || data->metrics.Device() == R::Device::Host(),
                               "place Cartesian reconstruction from its retained host publication");
@@ -212,7 +251,7 @@ namespace DNDS::CFV::Detail
             DNDS_check_throw_info(device == R::Device::Host() || !options.retainHostPayloads || source.hostSource,
                                   "Cartesian host payloads were released; place again from the host plan to restore them");
             const bool changeRetention = device != R::Device::Host() && bool(source.hostSource) != options.retainHostPayloads;
-            if (!sharedMetrics && !changeRetention)
+            if (!sharedMetrics && !changeRetention && !changeCapabilities)
                 return data;
             if (changeRetention)
             {
@@ -239,9 +278,10 @@ namespace DNDS::CFV::Detail
                 placed->hostSource = data;
             payload = std::move(placed);
         }
-        auto result = std::make_shared<ReconstructionData>(metrics, data->settings, data->capabilities, payload);
+        auto result = std::make_shared<ReconstructionData>(metrics, data->settings, capabilities, payload);
         result->identity = data->identity;
         result->workPartition = data->workPartition;
+        result->inverseDiagnostics = data->inverseDiagnostics;
         if (!sameDevice)
             context.Synchronize();
         return result;

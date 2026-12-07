@@ -567,6 +567,7 @@ namespace DNDS::Geom
                             {
             data = std::make_shared<Detail::BoundaryGeometryData>();
             DecodeMetadata(Json::parse(metadata), *data);
+            data->distribution = context;
             records = serial ? serial->Records() : Runtime::Array<index>(Runtime::RowLayout::Dense(0, 7));
             coordinates = serial ? serial->Coordinates() : Runtime::Array<real>(Runtime::RowLayout::Dense(0, size_t(3 * options.physicalDimension)));
             errors = serial ? serial->RepresentationErrors() : Runtime::Array<real>(Runtime::RowLayout::Dense(0, 1));

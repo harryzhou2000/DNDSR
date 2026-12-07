@@ -6,6 +6,11 @@
 #include <string>
 #include <vector>
 
+namespace DNDS::Runtime
+{
+    class CommunicationContext;
+}
+
 namespace DNDS::Geom
 {
     enum class BoundaryLabelKind
@@ -98,5 +103,16 @@ namespace DNDS::Geom
         const Runtime::Array<index> &Records() const;
         const Runtime::Array<real> &Coordinates() const;
         const Runtime::Array<real> &RepresentationErrors() const;
+        /// Serial ingress has no distributed ownership scope, even at one
+        /// rank. Distributed ingress retains the communicator that assigned
+        /// these owned rows. Copies share the immutable publication identity.
+        bool IsDistributed() const;
+        std::shared_ptr<const void> Publication() const;
+        std::shared_ptr<Runtime::CommunicationContext> DistributionContext() const;
+        /// Setup-only local communicator comparison; never a collective.
+        /// Reject serial/replicated input and a different rank set or ordering.
+        /// Retained query callbacks compare publication identities instead of
+        /// calling MPI repeatedly through this validation boundary.
+        void ValidateDistributedFor(const Runtime::CommunicationContext &context) const;
     };
 }
