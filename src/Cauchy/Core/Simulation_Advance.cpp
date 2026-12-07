@@ -234,6 +234,11 @@ namespace DNDS::Cauchy
                         for (int stage = 0; stage < description.coupledStages; ++stage)
                             _pressureGauge->ProjectStage(stage);
                     };
+                group.afterPublication = [&](index iteration, bool)
+                {
+                    if (_pendingRedistribution && iteration >= _pendingRedistribution->afterIteration)
+                        ApplyPendingRedistribution(sessions);
+                };
                 // Exactly one dispatch. The selected policy owns its entire
                 // nonlinear loop and orders interface/domain sweeps itself.
                 struct ActiveSessionsGuard

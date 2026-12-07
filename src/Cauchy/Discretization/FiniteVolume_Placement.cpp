@@ -37,7 +37,6 @@ namespace DNDS::Cauchy
         if (placed->settings.execution.communication == "nccl")
             placed->haloProvider = R::NCCLTransferProvider::Create(placed->metrics.Communication(), device);
         placed->gradient = _data->gradient.Placed(placed->metrics, context);
-        CFV::SamplingPlacementMemo samplingPlacement(device, context);
         if (_data->reconstruction)
         {
             CFV::ReconstructionResidencyOptions options;
@@ -51,7 +50,7 @@ namespace DNDS::Cauchy
                     *_data->reconstruction, context,
                     solver.amgxStorage == "native" ? CFV::ReconstructionAMGStorage::NativeStorage
                                                    : CFV::ReconstructionAMGStorage::PublicUpload,
-                    settings);
+                    settings, &placed->metrics);
                 // AMG owns the projected matrix. Keep only polynomial sampling
                 // and optional WBAP data in the ordinary resident publication.
                 options.sweeps = false;
@@ -76,16 +75,6 @@ namespace DNDS::Cauchy
                                        placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64Pipelined),
                                   "LVR requires general fp64 or production fp64Pipelined reconstruction");
             placed->reconstruction = _data->reconstruction->Place(device, context, options, &placed->metrics);
-            placed->quadrature.faceBasis = placed->reconstruction->SamplingFaceBasis();
-            samplingPlacement.Seed(_data->quadrature.faceBasis, placed->quadrature.faceBasis);
-            const auto &cache = _data->reconstruction->Settings();
-            const bool directBasis = !cache.cacheDiffBase || cache.cacheDiffBaseOrder < options.basisDerivativeOrder;
-            if (directBasis || options.arbitraryPointSampling)
-            {
-                samplingPlacement.Seed(_data->reconstruction->SamplingMoments(), placed->reconstruction->SamplingMoments());
-                samplingPlacement.Seed(_data->reconstruction->SamplingCellCenters(), placed->reconstruction->SamplingCellCenters());
-                samplingPlacement.Seed(_data->reconstruction->SamplingCellScales(), placed->reconstruction->SamplingCellScales());
-            }
             DNDS_check_throw_info(solver.UsesAMG() || placed->reconstruction->SupportsKernel(placed->reconstructionKernel),
                                   "requested CFV reconstruction kernel is unsupported on this device/build (legacy selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS)");
         }
@@ -96,7 +85,8 @@ namespace DNDS::Cauchy
             target.SetName(std::string("Cauchy/") + name, DNDS_ALLOCATION_SITE());
             return target;
         };
-        placed->boundaryFaces = moveField(_data->boundaryFaces, "boundary/faces");
+        placed->boundaryLayout = std::make_shared<Detail::BoundaryPointLayout>(*_data->boundaryLayout);
+        placed->boundaryLayout->deviceFaces.emplace(moveField(_data->boundaryLayout->faces, "boundary/faces"));
         if (_data->equation.IsACM())
         {
             placed->deviceACMBoundaryConditions = R::MetadataBuffer<ACM::BoundaryParameters>::Generate(
@@ -156,22 +146,8 @@ namespace DNDS::Cauchy
                                           .CopyTo(device, context);
         placed->deviceBoundaryKinds.SetDiagnosticName("Cauchy/boundaryKinds", DNDS_ALLOCATION_SITE());
         placed->deviceEmpty = R::Array<real>(R::RowLayout::Dense(0, 0), device);
-        if (_data->wallDistance)
-            placed->wallDistance = _data->wallDistance->Placed(device, context);
-        if (_data->quadrature.positivity)
-            placed->quadrature.positivity = _data->quadrature.positivity->Placed(samplingPlacement);
-        if (_data->quadrature.source)
-        {
-            auto source = std::make_shared<Detail::SourceQuadrature>(*_data->quadrature.source);
-            // PP and source must share row boundaries on the placed backend,
-            // just as their volume point/basis storage does.
-            source->offsets = samplingPlacement.Place(source->offsets);
-            source->weights = moveField(source->weights, "sourceWeights");
-            if (source->sampling)
-                source->sampling = source->sampling->Placed(samplingPlacement);
-
-            placed->quadrature.source = std::move(source);
-        }
+        if (_data->quadrature.volumeSampling)
+            placed->quadrature.volumeSampling = _data->quadrature.volumeSampling->Placed(placed->metrics, *placed->reconstruction, context);
         if (_data->limitedVRGeometry)
         {
             auto limited = std::make_shared<LimitedVRGeometry>(*_data->limitedVRGeometry);

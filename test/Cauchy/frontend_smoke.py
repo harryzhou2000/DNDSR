@@ -115,7 +115,7 @@ def main():
             "prefix": str(folder / "exact"),
             # Exercise the detached writer and restart at two ranks.
             "asynchronous": args.np == 2,
-            "implicit": {"checkpointInterval": 1, "visualizationInterval": 1,
+            "implicit": {"exactCheckpoint": True, "checkpointInterval": 1, "visualizationInterval": 1,
                          "consoleInterval": 5},
         })
         exact_config = folder / "exact.json"
@@ -168,7 +168,7 @@ def main():
                 (folder / f"selected-D0-S1_0_{iteration}-manifest.json").read_text())
             assert (manifest["step"], manifest["stage"],
                     manifest["iteration"]) == (1, 0, iteration)
-            assert manifest["restartScope"] == "exact_internal"
+            assert manifest["restartScope"] == "latest_iterate"
             assert [artifact["kind"]
                     for artifact in manifest["artifacts"]] == kinds
         if args.np == 1:

@@ -1,7 +1,8 @@
 #pragma once
 
 #include "DNDS/Runtime/Array/Array.hpp"
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "DNDS/Config/IndexWidths.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 #include "DNDS/Core/Span.hpp"
 #include "Cauchy/Boundary/BoundarySystem.hpp"
 #include "Geom/Geometry/Geometric.hpp"
@@ -13,7 +14,7 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
     {
         index cell, other, point;
         int side;
-        int zone;
+        int zoneId;
         Geom::tPoint normal, ownPoint, otherPoint;
         Geom::tGPoint rotation;
         const BoundaryCondition &boundary;
@@ -27,9 +28,8 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
         /// Row in the incoming packet used by this sample: RHS flow for
         /// quadrature samples, faceFlow for centered Jacobian samples.
         index boundaryPoint = UnInitIndex;
-        /// Dense RHSLocalDiagnostics force slot, resolved once during setup.
-        /// Non-wall and interior samples keep UnInitIndex.
-        index forceSlot = UnInitIndex;
+        /// Dense index of the configured condition and its per-zone force bin.
+        std::int32_t zoneSlot = 0;
         /// Exact setup-time frame test. Ordinary and translated-periodic faces
         /// keep components unchanged; even a small nonidentity rotation remains
         /// active. Default true keeps hand-built samples conservative.
@@ -41,11 +41,12 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
     /// pairs remain shared publications. Boundary policies are held once.
     struct SampleRecord
     {
-        index cell, other, point, condition;
-        int side, zone;
+        index cell, other, point;
+        std::int32_t zoneSlot;
+        int side, zoneId;
         std::array<real, 3> normal, ownPoint, otherPoint;
         std::array<real, 9> rotation;
-        index auxiliaryFace, face, jacobianColumn, boundaryPoint, forceSlot;
+        index auxiliaryFace, face, jacobianColumn, boundaryPoint;
         real viscousDistance;
         bool changesFrame;
     };
@@ -56,15 +57,15 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
     {
         const auto point = [](const auto &v)
         { return Geom::tPoint{v[0], v[1], v[2]}; };
-        SampleValue sample{record.cell, record.other, record.point, record.side, record.zone,
+        SampleValue sample{record.cell, record.other, record.point, record.side, record.zoneId,
                            point(record.normal), point(record.ownPoint), point(record.otherPoint),
-                           Eigen::Map<const Geom::tGPoint>(record.rotation.data()), conditions[record.condition]};
+                           Eigen::Map<const Geom::tGPoint>(record.rotation.data()), conditions[record.zoneSlot]};
         sample.auxiliaryFace = record.auxiliaryFace;
         sample.viscousDistance = record.viscousDistance;
         sample.face = record.face;
         sample.jacobianColumn = record.jacobianColumn;
         sample.boundaryPoint = record.boundaryPoint;
-        sample.forceSlot = record.forceSlot;
+        sample.zoneSlot = record.zoneSlot;
         sample.changesFrame = record.changesFrame;
         return sample;
     }
@@ -83,13 +84,14 @@ namespace DNDS::Cauchy
     /// CFV/Geom. Boundary rows use the canonical cell-face traversal order.
     struct FaceRouting
     {
-        index auxiliaryFace = UnInitIndex;
-        index condition = 0;
-        index boundaryFace = UnInitIndex;
-        index boundaryBegin = UnInitIndex;
-        index forceSlot = UnInitIndex;
+        static constexpr LocalIndex Absent = std::numeric_limits<LocalIndex>::min();
+        LocalIndex auxiliaryFace = Absent;
+        std::int32_t zoneSlot = 0;
+        LocalIndex boundaryFace = Absent;
+        LocalIndex boundaryBegin = Absent;
     };
     static_assert(std::is_trivially_copyable_v<FaceRouting>);
+    static_assert(sizeof(FaceRouting) == 4 * sizeof(LocalIndex));
 
     struct RHSRegionShapes
     {
@@ -117,30 +119,32 @@ namespace DNDS::Cauchy
      */
     struct FiniteVolumeStencilView
     {
-        using Indices = Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+        using Indices = Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
         Geom::CellFaceIncidenceView topology;
         CFV::FiniteVolumeHostView metric;
         Runtime::ArrayView<const FaceRouting, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> routing;
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> columns;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> columns;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> viscousDistance;
-        Indices jacobianOffsets, stencilFaces, auxiliaryCoreFaces, auxiliaryDependentFaces,
-            rhsCoreFaces, rhsDependentFaces, auxiliaryCellOffsets, auxiliaryCellFaces,
+        Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> jacobianOffsets, auxiliaryCellOffsets;
+        Indices stencilFaces, auxiliaryCoreFaces, auxiliaryDependentFaces,
+            rhsCoreFaces, rhsDependentFaces, auxiliaryCellFaces,
             coreCells, dependentCells,
             auxiliaryInterfaceIndependentFaces, auxiliaryInterfaceFaces,
             interfaceIndependentCells, interfaceCoreCells;
         RHSRegionShapes rhsRegions;
         bool quadratureBoundaryValues = true;
+        bool mirrorBarthBounds = false;
 
         /// Face selections address active stencil slots; cell selections address owned rows.
-        Runtime::RowSelection RHSRows(CFV::ReconstructionRegion region, bool face, index owned) const
+        LocalRowSelection RHSRows(CFV::ReconstructionRegion region, bool face, index owned) const
         {
             if (region == CFV::ReconstructionRegion::All)
                 return {Runtime::RowSelectionShape::AllRows(face ? stencilFaces.RowCount() : owned), {}};
             if (region == CFV::ReconstructionRegion::Core)
-                return face ? Runtime::RowSelection{rhsRegions.coreFaces, rhsCoreFaces}
-                            : Runtime::RowSelection{rhsRegions.coreCells, coreCells};
-            return face ? Runtime::RowSelection{rhsRegions.dependentFaces, rhsDependentFaces}
-                        : Runtime::RowSelection{rhsRegions.dependentCells, dependentCells};
+                return face ? LocalRowSelection{rhsRegions.coreFaces, rhsCoreFaces}
+                            : LocalRowSelection{rhsRegions.coreCells, coreCells};
+            return face ? LocalRowSelection{rhsRegions.dependentFaces, rhsDependentFaces}
+                        : LocalRowSelection{rhsRegions.dependentCells, dependentCells};
         }
 
         void ValidateDevice(Runtime::Device device) const
@@ -154,6 +158,11 @@ namespace DNDS::Cauchy
         DNDS_DEVICE_CALLABLE index IncidenceNumber() const
         {
             return jacobianOffsets.RowCount() ? jacobianOffsets(jacobianOffsets.RowCount() - 1, 0) : 0;
+        }
+        DNDS_DEVICE_CALLABLE bool MirrorsBoundary(index face) const
+        {
+            return metric.boundaryFlags.flags && routing(face, 0).boundaryFace >= 0 &&
+                   metric.boundaryFlags.Has(routing(face, 0).boundaryFace, CFV::BoundaryFaceFlag::WBAPMirror);
         }
         DNDS_DEVICE_CALLABLE Vector3 FluxFaceNormal(index iFace, int side) const
         {
@@ -179,9 +188,9 @@ namespace DNDS::Cauchy
             result.cell = parents[side];
             result.other = parents[1 - side];
             result.point = iPoint;
-            result.condition = route.condition;
+            result.zoneSlot = route.zoneSlot;
             result.side = side;
-            result.zone = topology.GetFaceZone(iFace);
+            result.zoneId = topology.GetFaceZone(iFace);
             for (int d = 0; d < 3; ++d)
             {
                 result.normal[d] = normal[d];
@@ -195,7 +204,6 @@ namespace DNDS::Cauchy
             result.jacobianColumn = columns(iFace, side);
             result.boundaryPoint = result.other != UnInitIndex ? UnInitIndex : location == FaceEvaluationLocation::Center || !quadratureBoundaryValues ? route.boundaryFace
                                                                                                                                                        : route.boundaryBegin + iPoint - metric.FaceQuadratureBegin(iFace);
-            result.forceSlot = route.forceSlot;
             result.viscousDistance = location == FaceEvaluationLocation::Quadrature ? viscousDistance(iPoint, 0) : 0;
             result.changesFrame = metric.periodic.Rotates(iFace);
             return result;
@@ -248,15 +256,12 @@ namespace DNDS::Cauchy
     struct FiniteVolumeStencilStorage
     {
         Runtime::Array<FaceRouting> routing{Runtime::RowLayout::Dense(0, 1)};
-        Runtime::Array<index> columns{Runtime::RowLayout::Dense(0, 2)};
-        Runtime::Array<real> viscousDistance{Runtime::RowLayout::Dense(0, 1)};
-        Runtime::Array<index> jacobianOffsets{Runtime::RowLayout::Dense(0, 1)},
-            stencilFaces{Runtime::RowLayout::Dense(0, 1)},
+        Runtime::Array<LocalIndex> columns{Runtime::RowLayout::Dense(0, 2)};
+        Runtime::Array<LocalIndex> stencilFaces{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryCoreFaces{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryDependentFaces{Runtime::RowLayout::Dense(0, 1)},
             rhsCoreFaces{Runtime::RowLayout::Dense(0, 1)},
             rhsDependentFaces{Runtime::RowLayout::Dense(0, 1)},
-            auxiliaryCellOffsets{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryCellFaces{Runtime::RowLayout::Dense(0, 1)},
             coreCells{Runtime::RowLayout::Dense(0, 1)},
             dependentCells{Runtime::RowLayout::Dense(0, 1)},
@@ -267,6 +272,7 @@ namespace DNDS::Cauchy
         RHSRegionShapes rhsRegions;
         std::array<AuxiliaryRowShapes, 4> auxiliaryRegions;
         bool quadratureBoundaryValues = true;
+        bool mirrorBarthBounds = false;
         index incidenceCount = 0;
         index IncidenceNumber() const { return incidenceCount; }
 
@@ -276,16 +282,18 @@ namespace DNDS::Cauchy
             CFV::FiniteVolumeTopologyRead topology;
             CFV::FiniteVolumeRead metric;
             Runtime::Array<FaceRouting>::ReadLease routing;
-            Runtime::Array<index>::ReadLease columns;
+            Runtime::Array<LocalIndex>::ReadLease columns;
             Runtime::Array<real>::ReadLease distance;
-            std::vector<Runtime::Array<index>::ReadLease> indices;
+            Runtime::Array<CFV::LocalIndex>::ReadLease incidence;
+            std::vector<Runtime::Array<LocalIndex>::ReadLease> indices;
             FiniteVolumeStencilView view;
             Runtime::MetadataBuffer<FiniteVolumeStencilView> descriptor;
             Publication(const FiniteVolumeStencilStorage &s, const CFV::FiniteVolumePlan &geometry)
                 : topology(geometry.AcquireTopologyRead()), metric(geometry.AcquireRead({geometry.Device(), nullptr})),
                   routing(s.routing.Read({geometry.Device(), nullptr})),
                   columns(s.columns.Read({geometry.Device(), nullptr})),
-                  distance(s.viscousDistance.Read({geometry.Device(), nullptr}))
+                  distance(geometry.FacePenaltyDistances().Read({geometry.Device(), nullptr})),
+                  incidence(geometry.CellFaceOffsets().Read({geometry.Device(), nullptr}))
             {
                 view.topology = topology.View();
                 view.metric = metric.View();
@@ -293,18 +301,19 @@ namespace DNDS::Cauchy
                 view.columns = columns.View<Runtime::FixedRows<2>>();
                 view.viscousDistance = distance.View<Runtime::FixedRows<1>>();
                 view.quadratureBoundaryValues = s.quadratureBoundaryValues;
-                const auto capture = [&](const Runtime::Array<index> &array)
+                view.mirrorBarthBounds = s.mirrorBarthBounds;
+                const auto capture = [&](const Runtime::Array<LocalIndex> &array)
                 {
                     indices.push_back(array.Read({geometry.Device(), nullptr}));
                     return indices.back().View<Runtime::FixedRows<1>>();
                 };
-                view.jacobianOffsets = capture(s.jacobianOffsets);
+                view.jacobianOffsets = incidence.View<Runtime::FixedRows<1>>();
                 view.stencilFaces = capture(s.stencilFaces);
                 view.auxiliaryCoreFaces = capture(s.auxiliaryCoreFaces);
                 view.auxiliaryDependentFaces = capture(s.auxiliaryDependentFaces);
                 view.rhsCoreFaces = capture(s.rhsCoreFaces);
                 view.rhsDependentFaces = capture(s.rhsDependentFaces);
-                view.auxiliaryCellOffsets = capture(s.auxiliaryCellOffsets);
+                view.auxiliaryCellOffsets = view.jacobianOffsets;
                 view.auxiliaryCellFaces = capture(s.auxiliaryCellFaces);
                 view.rhsRegions = s.rhsRegions;
                 view.coreCells = capture(s.coreCells);
@@ -361,21 +370,19 @@ namespace DNDS::Cauchy
             result.auxiliaryRegions = auxiliaryRegions;
             result.routing = routing.To(device, context);
             result.columns = columns.To(device, context);
-            result.viscousDistance = viscousDistance.To(device, context);
             result.quadratureBoundaryValues = quadratureBoundaryValues;
+            result.mirrorBarthBounds = mirrorBarthBounds;
             result.incidenceCount = incidenceCount;
             const auto place = [&](const auto &input, auto &output, const char *name)
             {
                 output = input.To(device, context);
                 output.SetName(std::string("Cauchy/stencil/") + name, DNDS_ALLOCATION_SITE());
             };
-            place(jacobianOffsets, result.jacobianOffsets, "incidenceOffsets");
             place(stencilFaces, result.stencilFaces, "activeFaces");
             place(auxiliaryCoreFaces, result.auxiliaryCoreFaces, "auxiliaryCoreFaces");
             place(auxiliaryDependentFaces, result.auxiliaryDependentFaces, "auxiliaryDependentFaces");
             place(rhsCoreFaces, result.rhsCoreFaces, "rhsCoreFaces");
             place(rhsDependentFaces, result.rhsDependentFaces, "rhsDependentFaces");
-            result.auxiliaryCellOffsets = result.jacobianOffsets;
             place(auxiliaryCellFaces, result.auxiliaryCellFaces, "auxiliaryCellFaces");
             place(coreCells, result.coreCells, "coreCells");
             place(dependentCells, result.dependentCells, "dependentCells");
@@ -385,7 +392,6 @@ namespace DNDS::Cauchy
             place(interfaceCoreCells, result.interfaceCoreCells, "interfaceCoreCells");
             result.routing.SetName("Cauchy/stencil/faceRouting", DNDS_ALLOCATION_SITE());
             result.columns.SetName("Cauchy/stencil/jacobianColumns", DNDS_ALLOCATION_SITE());
-            result.viscousDistance.SetName("Cauchy/stencil/viscousDistance", DNDS_ALLOCATION_SITE());
             result.Freeze(metrics);
             return result;
         }

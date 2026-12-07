@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
@@ -51,7 +52,7 @@ namespace DNDS::Cauchy::CPU
     NumericalStatus PrepareAuxiliaryFaces(const AuxiliaryKernelRequest &request,
                                           const EquationSystem &equation, const BoundaryPointOperator &boundary,
                                           SpanView<AuxiliaryWorkerScratch> workers,
-                                          Runtime::RowSelection faces) noexcept;
+                                          LocalRowSelection faces) noexcept;
     void ReduceAuxiliaryCells(const AuxiliaryKernelRequest &request,
-                              Runtime::RowSelection cells);
+                              LocalRowSelection cells);
 }

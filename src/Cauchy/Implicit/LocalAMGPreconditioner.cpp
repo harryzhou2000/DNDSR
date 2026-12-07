@@ -75,6 +75,8 @@ namespace DNDS::Cauchy
         const auto &weights = problem.GeometricWeights();
         settings.geometricAggregation = true;
         settings.measureFirstCorrection = data.diagnostics;
+        // Mandatory Cauchy inverse: the adapter registers the custom guarded
+        // inverse/fallback for every level; native AmgX inversion is not allowed.
         data.provider = std::make_shared<Algebra::AmgXPreconditioner>(problem.Device(), settings);
 #ifdef DNDS_USE_CUDA
         if (problem.Space().GhostRows())

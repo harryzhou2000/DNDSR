@@ -4,6 +4,7 @@ set(CPPS
     Core/DomainExecutionContext.cpp
     Core/NumericalReductions.cpp
     Core/DomainComponents.cpp
+    Core/Domain_Migration.cpp
     Core/Domain_Operations.cpp
     Core/DomainStateSnapshot.cpp
     Core/Domain.cpp
@@ -15,6 +16,7 @@ set(CPPS
     Core/ConnectedPressureGauge.cpp
     Core/Simulation.cpp
     Core/Simulation_Advance.cpp
+    Core/Simulation_Migration.cpp
 
     Config/SimulationConfig.cpp
     Config/RestartConfiguration.cpp
@@ -86,6 +88,7 @@ set(CPPS
     Discretization/FiniteVolume_Evaluation.cpp
     Discretization/FiniteVolume_Profiling.cpp
     Discretization/FiniteVolume_ReconstructionState.cpp
+    Discretization/FiniteVolume_Migration.cpp
     Discretization/FiniteVolume_ReconstructionRestore.cpp
     Discretization/FiniteVolume_BoundaryInputs.cpp
     Discretization/FiniteVolume_BoundaryQueued.cpp
@@ -113,7 +116,6 @@ set(CPPS
     Discretization/FiniteVolume_PrepareAuxValues.cpp
     Discretization/FiniteVolume_TimeStep.cpp
     Discretization/FiniteVolume_InitializeField.cpp
-    Discretization/WallDistanceSamples.cpp
     Discretization/PerfectGasKernelPoint.cpp
 
     Implicit/LinearPattern.cpp
@@ -215,6 +217,14 @@ if(DNDS_USE_CUDA)
             configure_file(Discretization/CUDA/FiniteVolumeACMFluxKernels.cu.in "${acm_source}" @ONLY)
             list(APPEND CPPS "${acm_source}")
         endforeach()
+        if(DNDS_CAUCHY_ENABLE_3D)
+            # The qualified SST P2 128-thread route can keep more private
+            # state in registers. The ordinary catalog retains its 128-register
+            # cap and remains valid for explicitly selected larger CTAs.
+            list(APPEND CPPS Discretization/CUDA/FiniteVolumeACMFluxKernels_RegisterRich.cu)
+            set_property(SOURCE Discretization/CUDA/FiniteVolumeACMFluxKernels_RegisterRich.cu
+                APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--maxrregcount=255>")
+        endif()
     endif()
     if(DNDS_CAUCHY_ENABLE_COMPRESSIBLE)
         # Keep reduced-precision face kernels in bounded instantiation groups.

@@ -5,6 +5,17 @@
 
 namespace DNDS::Cauchy
 {
+    std::unique_ptr<ConnectedPressureGauge> ConnectedPressureGauge::Rebound(const std::vector<std::unique_ptr<Domain>> &next) const
+    {
+        auto result = std::make_unique<ConnectedPressureGauge>(*this);
+        for (auto &component : result->_components)
+            if (const auto &anchor = next.at(size_t(component.domains.front())))
+                component.measurement.emplace(anchor->_problem.finiteVolume.Metrics(), *anchor->_problem.admissibility,
+                                              anchor->_execution.ComputeStream().Context(), anchor->_problem.finiteVolume.Reductions());
+        // Preserve the datum. Construction must not project or change any of
+        // the active/accepted fields at this already-published boundary.
+        return result;
+    }
     ConnectedPressureGauge::ConnectedPressureGauge(const SimulationConfig &config, const DomainPlacement &placement,
                                                    const std::vector<std::unique_ptr<Domain>> &domains)
         : _placement(placement), _domains(domains)

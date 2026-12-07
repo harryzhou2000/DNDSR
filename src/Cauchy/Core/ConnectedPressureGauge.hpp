@@ -33,5 +33,6 @@ namespace DNDS::Cauchy
         ConnectedPressureGauge(const SimulationConfig &, const DomainPlacement &, const std::vector<std::unique_ptr<Domain>> &);
         void ProjectStage(int stage) { Project(Phase::Stage, stage); }
         void ProjectRestartMeans() { Project(Phase::RestartMeans); }
+        std::unique_ptr<ConnectedPressureGauge> Rebound(const std::vector<std::unique_ptr<Domain>> &) const;
     };
 }

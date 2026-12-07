@@ -83,15 +83,11 @@ namespace DNDS::Cauchy
                 variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2};
         }
         std::set<std::string> payloadNames;
-        index payloadOrdinal = 0;
-        for (const auto &payload : time.at("payloads"))
+        const auto readTimeField = [&](const std::string &name, const std::string &prefix, const Json &storage)
         {
-            const auto name = payload.at("name").get<std::string>();
             DNDS_check_throw_info(!name.empty() && payloadNames.insert(name).second,
                                   "duplicate exact time-checkpoint payload");
-            auto archive = StateArchive::Read(serializer,
-                                              "internal_time_" + std::to_string(payloadOrdinal) + "_field_",
-                                              payload.at("storage"), mpi, shard);
+            auto archive = StateArchive::Read(serializer, prefix, storage, mpi, shard);
             std::optional<EquationDofs> field;
             MPI::LocalStage(mpi, [&]
                             {
@@ -100,7 +96,19 @@ namespace DNDS::Cauchy
             archive.Restore(*field, route, context, _execution.ComputeStream().Context());
             result->time.names.push_back(name);
             result->time.fields.push_back(std::move(*field));
-            ++payloadOrdinal;
+        };
+        for (const auto &payload : time.at("payloads"))
+            readTimeField(payload.at("name").get<std::string>(),
+                          "internal_time_" + std::to_string(result->time.fields.size()) + "_field_", payload.at("storage"));
+        if (result->time.schemaVersion == 3)
+        {
+            if (time.at("initial_from_accepted").get<bool>())
+            {
+                DNDS_check_throw_info(!_sourceStrang, "split source checkpoint requires its transport initial state");
+                readTimeField(result->time.method == "ditr" ? "ditr_initial" : "time_initial", "state_field_", metadata.at("state_storage"));
+            }
+            if (metadata.at("history").get<bool>())
+                readTimeField("bdf_previous", "history_field_", metadata.at("state_storage"));
         }
         const auto restoreReconstruction = [&](const char *prefix, const Json &description)
         {
@@ -116,7 +124,7 @@ namespace DNDS::Cauchy
         if (polynomial)
         {
             result->endpointWarm.emplace(restoreReconstruction("internal_endpoint_warm_field_", metadata.at("endpoint_warm_storage")));
-            result->endpointFinal.emplace(restoreReconstruction("internal_endpoint_final_field_", metadata.at("endpoint_final_storage")));
+            result->endpointFinal.emplace(metadata.value("endpoint_final_from_warm", false) ? result->endpointWarm->NumericAlias() : restoreReconstruction("internal_endpoint_final_field_", metadata.at("endpoint_final_storage")));
         }
         const auto entries = serializer->ListCurrentPath();
         const auto restoreCellArray = [&](const std::string &name, index width) -> std::optional<Runtime::Array<real>>
@@ -150,12 +158,13 @@ namespace DNDS::Cauchy
         if (polynomial && result->ditr)
         {
             result->middleWarm.emplace(restoreReconstruction("internal_middle_warm_field_", metadata.at("middle_warm_storage")));
-            result->middleFinal.emplace(restoreReconstruction("internal_middle_final_field_", metadata.at("middle_final_storage")));
+            result->middleFinal.emplace(metadata.value("middle_final_from_warm", false) ? result->middleWarm->NumericAlias() : restoreReconstruction("internal_middle_final_field_", metadata.at("middle_final_storage")));
             result->middleHistory = restoreCellArray("internal_middle_limited_vr_history", 0);
         }
         result->nonlinear = NonlinearSolveState::FromJson(metadata.at("nonlinear_state"));
         if (result->nonlinear.terminal && !result->ditr && result->time.method != "bdf1" && result->time.method != "bdf2")
-            DNDS_check_throw_info(metadata.value("terminal_dirk_rate_saved", false),
+            DNDS_check_throw_info(metadata.value("terminal_dirk_rate_saved", false) &&
+                                      payloadNames.count("dirk_rate_" + std::to_string(result->time.nextStage)),
                                   "older terminal DIRK checkpoint lacks the observed stage rate; use a step checkpoint or means-only restart");
         const auto &epoch = metadata.at("trial_epoch");
         result->trialEpoch.acceptedStep = epoch.at("accepted_step").get<uint64_t>();

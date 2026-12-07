@@ -944,6 +944,26 @@ TEST_CASE("Configured RANS BDF2 restores all fields across layouts and rejects c
         Remove({path});
     }
 }
+TEST_CASE("Legacy numerical defaults remain mandatory for exact internal restart")
+{
+    const C::Json activePP{{"defaults", {{"numerics", {{"positivity", true}}}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(activePP, mpi.comm);
+    for (const auto *field : {"riemann/useStencil", "positivityReconstruction"})
+    {
+        CAPTURE(field);
+        auto saved = config.Root();
+        auto &numerics = saved["domains"][0]["settings"]["numerics"];
+        if (std::string(field) == "riemann/useStencil")
+            numerics["riemann"].erase("useStencil");
+        else
+            numerics.erase("positivityReconstruction");
+        CHECK(C::CheckpointMetadata::ConfigurationSelected(saved, config.Root(), false));
+        CHECK_FALSE(C::CheckpointMetadata::ConfigurationSelected(saved, config.Root(), true));
+        auto input = C::Json{{"restart", {{"defaultPolicy", "fromCheckpoint"}}}};
+        const auto restored = C::SimulationConfig::ResolveCollective(input, mpi.comm).WithCheckpointConfiguration(saved, mpi.size);
+        CHECK(C::CheckpointMetadata::ConfigurationSelected(saved, restored.Root(), true));
+    }
+}
 TEST_CASE("Older viscous archives retain primitive gradients and reject a silent polynomial method change")
 {
     const auto path = Path("cauchy-viscous-policy-");
@@ -1224,7 +1244,9 @@ TEST_CASE("ACM internal restart adopts the stored absolute pressure target")
     auto mesh = CauchyTest::PeriodicQuads(mpi, 4);
     C::Domain direct("acm", mesh, settings, time);
     const auto path = Path("cauchy-acm-internal-");
-    const C::Json metadata{{"case", "ACM internal restart"}};
+    C::OutputSettings output;
+    output.implicit.exactCheckpoint = true;
+    const C::Json metadata{{"case", "ACM internal restart"}, {"output", output}};
     bool written = false;
     direct.SetQuiescentObserver([&](const C::NonlinearSolveState &state)
                                 {
@@ -1464,76 +1486,112 @@ TEST_CASE("Rigid motion restart retains absolute-state convention and BDF histor
             CHECK(u(iCell, j) == v(iCell, j));
     Remove({path});
 }
-TEST_CASE("Means-only restart selects the steady trial or the accepted transient state")
+TEST_CASE("Internal checkpoint scope selects current stage means or exact restart payloads")
 {
     for (const bool steady : {true, false})
-    {
-        CAPTURE(steady);
-        const auto path = Path("cauchy-internal-means-");
-        C::Json input{
-            {"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "variational"}, {"cfv", {{"maxOrder", 2}}}}}, {"implicit", {{"iterations", 2}, {"minIterations", 2}}}}},
-            {"time", {{"method", steady ? "bdf1" : "bdf2"}, {"steady", steady}}}};
-        const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &domainMPI)
-        { return CauchyTest::PeriodicQuads(domainMPI, 4); };
-        const auto sourceConfig = C::SimulationConfig::ResolveCollective(input, mpi.comm);
-        C::Simulation source(sourceConfig, mpi.comm, factory);
-        auto &domain = source.GetDomain(0);
-        Initialize(domain);
-        if (!steady)
-            REQUIRE(source.Advance(.001).accepted);
-        const auto accepted = domain.Dofs().CoupledField().Owned().Clone();
-        const auto expectedTime = source.Time();
-        const auto expectedStep = source.Step();
-        bool written = false;
-        domain.SetQuiescentObserver([&](const C::NonlinearSolveState &state)
-                                    {
+        for (const bool exact : {true, false})
+        {
+            CAPTURE(steady);
+            CAPTURE(exact);
+            const auto path = Path("cauchy-internal-means-");
+            C::Json input{
+                {"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "variational"}, {"cfv", {{"maxOrder", 2}}}}}, {"implicit", {{"iterations", 2}, {"minIterations", 2}}}}},
+                {"time", {{"method", steady ? "bdf1" : "bdf2"}, {"steady", steady}}}};
+            if (exact)
+                input["output"]["implicit"]["exactCheckpoint"] = true;
+            const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &domainMPI)
+            { return CauchyTest::PeriodicQuads(domainMPI, 4); };
+            const auto sourceConfig = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::Simulation source(sourceConfig, mpi.comm, factory);
+            auto &domain = source.GetDomain(0);
+            Initialize(domain);
+            if (!steady)
+                REQUIRE(source.Advance(.001).accepted);
+            const auto accepted = domain.Dofs().CoupledField().Owned().Clone();
+            const auto expectedTime = source.Time() + (steady || exact ? 0 : .002);
+            const auto expectedStep = source.Step();
+            bool written = false;
+            domain.SetQuiescentObserver([&](const C::NonlinearSolveState &state)
+                                        {
             if (state.terminal && !written)
             {
                 domain.WriteInternalCheckpoint(path, sourceConfig.Root(), state, C::Json{{"sentinel", 1}});
                 written = true;
             } });
-        REQUIRE(source.Advance(.002).accepted);
-        REQUIRE(written);
-
-        input["defaults"]["numerics"]["vrBoundaryValue"] = "physicalMirrored";
-        const auto targetConfig = C::SimulationConfig::ResolveCollective(input, mpi.comm);
-        C::Simulation target(targetConfig, mpi.comm, factory);
-        CHECK_THROWS(target.ReadCheckpoint(path));
-        target.ReadCheckpoint(path, C::CheckpointLoadMode::MeansOnly);
-        CHECK(target.Time() == expectedTime);
-        CHECK(target.Step() == expectedStep);
-        CHECK(target.GetDomain(0).PreviousTimeStep() == 0);
-        CHECK_FALSE(target.RestoredOutputController());
-        {
-            const auto now = domain.Dofs().CoupledField().Owned().Read();
-            const auto before = accepted.Read();
-            const auto imported = target.GetDomain(0).Dofs().CoupledField().Owned().Read();
-            bool changed = false;
-            for (DNDS::index iCell = 0; iCell < imported.View().RowCount(); ++iCell)
-                for (int j = 0; j < 5; ++j)
+            REQUIRE(source.Advance(.002).accepted);
+            REQUIRE(written);
+            {
+                DNDS::Serializer::SerializerH5 file(mpi);
+                file.OpenFile(path, true);
+                const auto keys = file.ListCurrentPath();
+                std::string description;
+                file.ReadString("metadata_json", description);
+                const auto metadata = C::Json::parse(description);
+                CHECK(metadata.at("restart_scope") == (exact ? "exact_internal" : "latest_iterate"));
+                CHECK(bool(keys.count("cauchy_internal_format")) == exact);
+                CHECK(bool(keys.count("output_controller_json")) == exact);
+                CHECK(bool(keys.count("history_field_0")) == (exact && !steady));
+                if (exact)
                 {
-                    changed |= before.View()(iCell, j) != now.View()(iCell, j);
-                    CHECK(imported.View()(iCell, j) == (steady ? now.View()(iCell, j) : before.View()(iCell, j)));
+                    const auto &payloads = metadata.at("time_state").at("payloads");
+                    REQUIRE(payloads.size() == 1);
+                    CHECK(payloads.at(0).at("name") == "trial");
                 }
-            CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(int(changed), mpi.comm) == 1);
+                else
+                {
+                    CHECK(keys.count("state_field_0") == 1);
+                    CHECK(keys.count("internal_time_0_field_0") == 0);
+                    CHECK(keys.count("reconstruction_field_0") == 0);
+                }
+                file.CloseFile();
+            }
+
+            input["defaults"]["numerics"]["vrBoundaryValue"] = "physicalMirrored";
+            const auto targetConfig = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::Simulation target(targetConfig, mpi.comm, factory);
+            if (exact)
+            {
+                CHECK_THROWS(target.ReadCheckpoint(path));
+                target.ReadCheckpoint(path, C::CheckpointLoadMode::MeansOnly);
+            }
+            else
+                target.ReadCheckpoint(path);
+            CHECK(target.Time() == expectedTime);
+            CHECK(target.Step() == expectedStep);
+            CHECK(target.GetDomain(0).PreviousTimeStep() == 0);
+            CHECK_FALSE(target.RestoredOutputController());
+            {
+                const auto now = domain.Dofs().CoupledField().Owned().Read();
+                const auto before = accepted.Read();
+                const auto imported = target.GetDomain(0).Dofs().CoupledField().Owned().Read();
+                bool changed = false;
+                for (DNDS::index iCell = 0; iCell < imported.View().RowCount(); ++iCell)
+                    for (int j = 0; j < 5; ++j)
+                    {
+                        changed |= before.View()(iCell, j) != now.View()(iCell, j);
+                        CHECK(imported.View()(iCell, j) == (steady || !exact ? now.View()(iCell, j) : before.View()(iCell, j)));
+                    }
+                CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(int(changed), mpi.comm) == 1);
+            }
+            {
+                const auto snapshot = target.GetDomain(0).CaptureStateSnapshot(true);
+                const auto reconstruction = snapshot.Reconstruction();
+                REQUIRE(reconstruction);
+                const auto coefficients = reconstruction->CoupledField().Owned().Read();
+                for (DNDS::index iCell = 0; iCell < coefficients.View().RowCount(); ++iCell)
+                    for (const auto value : coefficients.View()[iCell])
+                        CHECK(value == 0);
+            }
+            REQUIRE(target.Advance(.002).accepted);
+            Remove({path});
         }
-        {
-            const auto snapshot = target.GetDomain(0).CaptureStateSnapshot(true);
-            const auto reconstruction = snapshot.Reconstruction();
-            REQUIRE(reconstruction);
-            const auto coefficients = reconstruction->CoupledField().Owned().Read();
-            for (DNDS::index iCell = 0; iCell < coefficients.View().RowCount(); ++iCell)
-                for (const auto value : coefficients.View()[iCell])
-                    CHECK(value == 0);
-        }
-        REQUIRE(target.Advance(.002).accepted);
-        Remove({path});
-    }
 }
 
 TEST_CASE("Exact internal checkpoints resume BDF DIRK and DITR nonlinear iterations")
 {
-    const auto metadata = C::Json{{"test", "exact internal nonlinear continuation"}};
+    C::OutputSettings output;
+    output.implicit.exactCheckpoint = true;
+    const C::Json metadata{{"test", "exact internal nonlinear continuation"}, {"output", output}};
     for (const std::string method : {"bdf2", "esdirk4", "esdirk4-terminal", "ditr", "ditr-sa-quadrature"})
     {
         CAPTURE(method);
@@ -1569,6 +1627,8 @@ TEST_CASE("Exact internal checkpoints resume BDF DIRK and DITR nonlinear iterati
                                     { return false; });
         C::Domain uninterrupted("flow", mesh, settings, time);
         Initialize(uninterrupted);
+        if (method == "bdf2")
+            REQUIRE(uninterrupted.Advance(.001).accepted); // Resume with a live previous time level.
         bool written = false;
         uninterrupted.SetQuiescentObserver([&](const C::NonlinearSolveState &state)
                                            {
@@ -1607,7 +1667,7 @@ TEST_CASE("A stop queued on one rank checkpoints the accepted step or steady cor
         const auto prefix = directory + "/run";
         const C::Json input{{"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "variational"}, {"cfv", {{"maxOrder", 2}}}}}, {"implicit", {{"iterations", 5}, {"minIterations", 5}, {"relativeTolerance", 1}}}}},
                             {"time", {{"method", "bdf1"}, {"steady", steady}, {"dt", .002}, {"steps", 2}}},
-                            {"output", {{"prefix", prefix}, {"finalSnapshot", false}}}};
+                            {"output", {{"prefix", prefix}, {"finalSnapshot", false}, {"implicit", {{"exactCheckpoint", true}}}}}};
         const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
         const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &domainMPI)
         { return CauchyTest::PeriodicQuads(domainMPI, 4); };

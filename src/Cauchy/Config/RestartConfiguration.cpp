@@ -63,10 +63,26 @@ namespace DNDS::Cauchy
         }
         return root;
     }
+    Json NormalizeCheckpointConfiguration(Json root)
+    {
+        if (root.is_object() && root.contains("domains") && root["domains"].is_array())
+            for (auto &domain : root["domains"])
+            {
+                auto &settings = domain.at("settings");
+                // These two defaults changed after the earliest archives. Do
+                // this before generic defaults erase the missing-field evidence.
+                // Explicit saved values always win, even when PP is inactive.
+                if (!settings.contains("numerics"))
+                    settings["numerics"] = Json::object();
+                auto &numerics = settings["numerics"];
+                Defaults(numerics, Json{{"positivityReconstruction", "Segment"}, {"riemann", {{"useStencil", false}}}});
+            }
+        return NormalizeRestartConfiguration(std::move(root));
+    }
     Json SelectRestartConfiguration(const Json &current, const Json &saved)
     {
         auto result = NormalizeRestartConfiguration(current);
-        const auto old = NormalizeRestartConfiguration(saved);
+        const auto old = NormalizeCheckpointConfiguration(saved);
         DNDS_check_throw_info(result.contains("domains") && old.contains("domains") && result["domains"].size() == old["domains"].size(),
                               "restart domain count differs");
         const auto selection = result.at("restart").get<RestartSettings>();

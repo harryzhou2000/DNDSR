@@ -1,4 +1,5 @@
 #pragma once
+#include "CFV/Detail/LocalRows.hpp"
 #include "CFV/Detail/ReconstructionSweepArguments.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Runtime/Execution/KernelViews.hpp"
@@ -16,7 +17,10 @@ namespace DNDS::CFV::Detail::V2
     template <int M, int C, class Storage>
     struct Sweep
     {
-        Rows<const index, 1> offsets, neighbors, faces, boundaryOffsets, vectorStarts;
+        Rows<const LocalIndex, 1> offsets;
+        Rows<const index, 1> neighbors;
+        Rows<const LocalIndex, 1> faces, boundaryOffsets;
+        Rows<const index, 1> vectorStarts;
         Rows<const uint8_t, 1> side, rotationActive;
         Rows<const real, 9> rotation;
         Rows<const Storage, M * M> matrix;
@@ -30,7 +34,7 @@ namespace DNDS::CFV::Detail::V2
         Rows<const real, C * M> target;
         Rows<const real, 1> alpha;
         Rows<const int, 1> status;
-        R::RowSelection selection;
+        LocalRowSelection selection;
         real relax;
         bool rotated, faceCoupling;
 

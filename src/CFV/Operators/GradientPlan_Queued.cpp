@@ -60,7 +60,7 @@ namespace DNDS::CFV
         R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, dimension](R::ExecutionContext context, auto offsets, auto boundaryIds, auto weights, auto codes, auto parameters, auto rows, auto owned, auto ghost, auto boundary, auto starts, auto output)
                         {
                             const Detail::GradientKernelView plan{offsets, boundaryIds, weights, geometry->View(), {codes, parameters}, dimension};
-                            const Runtime::RowSelection selection{shape, rows};
+                            const LocalRowSelection selection{shape, rows};
                             const Detail::GradientField values{owned, ghost};
                             if (context.device == R::Device::Host())
                                 Detail::EvaluateGradient(plan, selection, {{starts.data, starts.RowCount()}}, values, boundary, output);
@@ -69,6 +69,40 @@ namespace DNDS::CFV
                                 Detail::LaunchGradient(context, plan, selection, {starts.DynamicView()}, values, boundary, output);
 #endif
                         },
-                        R::ReadAs<R::FixedRows<1>>(_data->offsets), R::ReadAs<R::FixedRows<1>>(_data->boundaryIds), R::ReadAs<R::FixedRows<3>>(_data->weights), R::ReadAs<R::FixedRows<1>>(_data->metrics.FacePeriodicCodes()), R::ReadAs<R::FixedRows<1>>(_data->metrics.PeriodicParameters()), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? workspace.empty : mean.Ghost()), R::ReadAs<R::UniformTableRows>(boundaryValues), R::ReadAs<R::FixedRows<1>>(workspace.periodicVectorStarts), R::WriteAs<R::UniformTableRows>(gradient.Owned()));
+                        R::ReadAs<R::FixedRows<1>>(_data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_data->boundaryIds), R::ReadAs<R::FixedRows<3>>(_data->weights), R::ReadAs<R::FixedRows<1>>(_data->metrics.FacePeriodicCodes()), R::ReadAs<R::FixedRows<1>>(_data->metrics.PeriodicParameters()), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? workspace.empty : mean.Ghost()), R::ReadAs<R::UniformTableRows>(boundaryValues), R::ReadAs<R::FixedRows<1>>(workspace.periodicVectorStarts), R::WriteAs<R::UniformTableRows>(gradient.Owned()));
+    }
+    void GradientPlan::EvaluateBarth(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                     const FVField &mean, const R::Array<real> &boundaryValues,
+                                     FVField &gradient, FVField &limited, const GradientWorkspace &workspace,
+                                     ReconstructionRegion region) const
+    {
+        ValidateEvaluation(mean, boundaryValues, gradient, region);
+        ValidateEvaluation(mean, boundaryValues, limited, region);
+        ValidateWorkspace(workspace, mean.Width());
+        DNDS_check_throw_info(stream.Context().device == Device() && mean.Width() >= 4 && mean.Width() <= 6,
+                              "fused gradient/Barth requires 4--6 components on the stream device");
+        DNDS_check_throw_info(gradient.Owned().Identity() != limited.Owned().Identity() &&
+                                  !Algebra::Detail::Overlaps(gradient.Owned().Storage(), limited.Owned().Storage()),
+                              "raw and limited gradient outputs overlap");
+#ifndef DNDS_USE_CUDA
+        DNDS_check_throw_info(Device() == R::Device::Host(), "CUDA gradients are not built");
+#endif
+        auto geometry = std::make_shared<FiniteVolumeTopologyRead>(_data->metrics.AcquireTopologyRead());
+        const auto &selected = _data->regionRows.Get(region);
+        const int dimension = _data->metrics.Dimension();
+        R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, dimension](R::ExecutionContext context, auto offsets, auto boundaryIds, auto weights, auto codes, auto parameters, auto rows, auto centers, auto faces, auto owned, auto ghost, auto boundary, auto starts, auto raw, auto output)
+                        {
+                            const Detail::GradientKernelView plan{offsets, boundaryIds, weights, geometry->View(), {codes, parameters}, dimension};
+                            const Detail::GradientBarthGeometry metric{centers, faces};
+                            const LocalRowSelection selection{shape, rows};
+                            const Detail::GradientField values{owned, ghost};
+                            if (context.device == R::Device::Host())
+                                Detail::EvaluateGradientBarth(plan, metric, selection, {{starts.data, starts.RowCount()}}, values, boundary, raw, output);
+#ifdef DNDS_USE_CUDA
+                            else
+                                Detail::LaunchGradientBarth(context, plan, metric, selection, {starts.DynamicView()}, values, boundary, raw, output);
+#endif
+                        },
+                        R::ReadAs<R::FixedRows<1>>(_data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_data->boundaryIds), R::ReadAs<R::FixedRows<3>>(_data->weights), R::ReadAs<R::FixedRows<1>>(_data->metrics.FacePeriodicCodes()), R::ReadAs<R::FixedRows<1>>(_data->metrics.PeriodicParameters()), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::FixedRows<3>>(_data->metrics.CellBarycenters()), R::ReadAs<R::FixedRows<3>>(_data->metrics.FaceCenters()), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? workspace.empty : mean.Ghost()), R::ReadAs<R::UniformTableRows>(boundaryValues), R::ReadAs<R::FixedRows<1>>(workspace.periodicVectorStarts), R::WriteAs<R::UniformTableRows>(gradient.Owned()), R::WriteAs<R::UniformTableRows>(limited.Owned()));
     }
 }

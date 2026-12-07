@@ -50,11 +50,11 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
             auto parametersArray = Table<C::PerfectGasSpatialParameters>(1, 1, [&](I, I)
                                                                          { return parameters; })
                                        .To(device);
-            auto offsets = Table<I>(3, 1, [](I i, I)
-                                    { return i == 0 ? 0 : i == 1 ? 2
-                                                                 : 5; });
-            auto selected = Table<I>(2, 1, [](I i, I)
-                                     { return 1 - i; })
+            auto offsets = Table<DNDS::CFV::LocalIndex>(3, 1, [](I i, I)
+                                                        { return i == 0 ? 0 : i == 1 ? 2
+                                                                                     : 5; });
+            auto selected = Table<C::LocalIndex>(2, 1, [](I i, I)
+                                                 { return 1 - i; })
                                 .To(device);
             // Geometry includes a ghost row, as the production mesh caches do.
             // Source operands/outputs still have only two owned cell rows.
@@ -132,7 +132,7 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
                 request.samples = Span(points);
                 request.gradients = Span(derivatives);
                 request.walls.cellMean = wm.View<R::FixedRows<1>, false>();
-                request.walls.cells = wp.View<R::CSRRows, false>();
+                request.walls.cells = {wp.View().data, request.offsets.data, request.offsets.rows - 1, R::Device::Host()};
                 request.ransMean = rans;
                 request.ransOutput = {output.View<R::UniformTableRows>(), 5, width - 5};
                 request.matrix = output.View<R::UniformTableRows>();
@@ -207,7 +207,8 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
                 const auto params = parametersArray.Read(context);
                 const auto u = du.Read(context), q = dq.Read(context), w = dw.Read(context), len = dl.Read(context), wm = dm.Read(context), wp = dp.Read(context), geo = dg.Read(context);
                 const auto g0 = derivativeDevice[0].Read(context), g1 = derivativeDevice[1].Read(context), g2 = derivativeDevice[2].Read(context);
-                const auto off = offDevice.Read(context), rows = selected.Read(context);
+                const auto off = offDevice.Read(context);
+                const auto rows = selected.Read(context);
                 auto output = actual.Write(context);
                 auto errors = status.Write(context);
                 auto record = deviceDerivative.Write(context);
@@ -222,7 +223,7 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
                 request.weights = w.View<R::FixedRows<1>>();
                 request.lengths = len.View<R::FixedRows<1>>();
                 request.wallMean = wm.View<R::FixedRows<1>>();
-                request.wallPoints = wp.View<R::CSRRows>();
+                request.wallPoints = {wp.View().data, request.offsets.data, request.offsets.rows - 1, device};
                 request.cells = geo.View<R::FixedRows<1>, false>();
                 request.output = output.View<R::UniformTableRows>();
                 request.status = errors.View<R::FixedRows<1>>();
@@ -244,8 +245,8 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
                     request.basis.cached = modalBasisRead->View<R::UniformTableRows>();
                     request.basis.cachedDerivatives = 3;
                 }
-                const R::RowSelection selection = mean ? R::RowSelection{R::RowSelectionShape::AllRows(request.means.RowCount())}
-                                                       : R::RowSelection{rows.View<R::FixedRows<1>>()};
+                const C::LocalRowSelection selection = mean ? C::LocalRowSelection{R::RowSelectionShape::AllRows(request.means.RowCount())}
+                                                            : C::LocalRowSelection{rows.View<R::FixedRows<1>>()};
                 K::AddRANSSources(context, request, selection);
                 REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
             }
@@ -279,8 +280,8 @@ TEST_CASE("CUDA moving-axis source preserves scalar components")
                             { return 1 + .2 * i + .1 * j; });
     auto geometry = Table<real>(2, 1, [](I i, I)
                                 { return real(2 + i); });
-    auto selected = Table<I>(2, 1, [](I i, I)
-                             { return 1 - i; })
+    auto selected = Table<C::LocalIndex>(2, 1, [](I i, I)
+                                         { return 1 - i; })
                         .To(device);
     auto dm = mean.To(device), dg = geometry.To(device);
     auto output = Table<real>(2, 7, [](I, I)

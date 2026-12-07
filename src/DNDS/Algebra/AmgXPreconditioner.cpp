@@ -1,5 +1,6 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
+#include "DNDS/Algebra/AmgXPreconditioner_Inverse.hpp"
 #include "DNDS/Device/CUDADeviceScope.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 #include <cmath>
@@ -17,9 +18,6 @@
 
 namespace DNDS::Algebra
 {
-#ifdef DNDS_USE_AMGX
-    int ComputeAmgXBlockInverse(int rows, int width, const int *diag, const double *values, double *inverse);
-#endif
     namespace
     {
         template <class T>
@@ -269,11 +267,11 @@ namespace DNDS::Algebra
         DeviceScope scope(device.ordinal);
         _state->provider = AcquireResources(device);
         Check(AMGX_config_create(&_state->config, Configuration(settings).c_str()));
-        if (settings.robustACMInverse)
-        {
-            static const AMGX_block_inverse inverse{ComputeAmgXBlockInverse};
-            Check(AMGX_config_set_block_inverse(_state->config, &inverse));
-        }
+        // Cauchy must always use its application-owned inverse and fallback,
+        // also for coarse resetup and runtime-selected modal block widths.
+        // Register before solver construction; never silently use native AmgX.
+        static const AMGX_block_inverse inverse{ComputeAmgXBlockInverse};
+        Check(AMGX_config_set_block_inverse(_state->config, &inverse));
         Check(AMGX_matrix_create(&_state->matrix, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_vector_create(&_state->rhs, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_vector_create(&_state->solution, _state->provider->handle, AMGX_mode_dDDI));

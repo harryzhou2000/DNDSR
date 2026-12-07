@@ -19,10 +19,12 @@ namespace DNDS::CFV
         index rows = 0, entries = 0, boundaryPoints = 0;
         int modes = 0;
         R::Array<int> offsets, columns, deviceOffsets, deviceColumns;
-        R::Array<index> incidenceOffsets, neighbors, boundaryOffsets;
+        R::Array<LocalIndex> boundaryOffsets;
+        R::Array<index> neighbors;
         R::Array<real> values, vectors, injection;
         std::vector<R::Array<int>::ReadLease> intReads;
-        std::vector<R::Array<index>::ReadLease> indexReads;
+        std::vector<R::Array<LocalIndex>::ReadLease> indexReads;
+        std::optional<R::Array<index>::ReadLease> neighborRead;
         std::vector<R::Array<real>::ReadLease> realReads;
         Detail::ReconstructionAMGGeometry geometry;
         // Destroy the provider before any borrowed fine storage/read scope.
@@ -33,7 +35,7 @@ namespace DNDS::CFV
 
     ReconstructionAMGPlan ReconstructionAMGPlan::Prepare(const VariationalReconstructionPlan &source,
                                                          R::ExecutionContext context, ReconstructionAMGStorage storage,
-                                                         Algebra::AmgXSettings settings)
+                                                         Algebra::AmgXSettings settings, const FiniteVolumePlan *sharedMetrics)
     {
         source.Validate();
         DNDS_check_throw_info(storage == ReconstructionAMGStorage::PublicUpload || storage == ReconstructionAMGStorage::NativeStorage,
@@ -49,9 +51,11 @@ namespace DNDS::CFV
                               "VR AMG currently supports one rank/device; no hidden principal extraction");
         const index rows = host.metrics.NumCell(), n = host.n;
         DNDS_check_throw_info(rows > 0 && n > 0 && n <= 19 && rows <= INT_MAX / n, "VR AMG rows/modes exceed provider extent");
-        const auto offsetRead = host.offsets.Read(), neighborRead = host.neighbors.Read(), faceRead = host.faces.Read();
+        const auto offsetRead = host.metrics.CellFaceOffsets().Read(), faceRead = host.faces.Read();
+        const auto neighborRead = host.neighbors.Read();
         const auto boundaryRead = host.boundaryOffsets.Read();
-        const auto offsets = offsetRead.View(), neighbors = neighborRead.View(), faces = faceRead.View(), boundary = boundaryRead.View();
+        const auto offsets = offsetRead.View(), faces = faceRead.View(), boundary = boundaryRead.View();
+        const auto neighbors = neighborRead.View();
         const auto matrixRead = host.SweepMatrices().Read(), vectorRead = host.SweepVectors().Read(), injectionRead = host.SweepInjection().Read();
         const auto matrices = matrixRead.View(), vector = vectorRead.View(), injection = injectionRead.View();
         std::optional<R::Array<real>::ReadLease> inverseRead;
@@ -67,7 +71,7 @@ namespace DNDS::CFV
         for (index iCell = 0; iCell < rows; ++iCell)
         {
             auto &row = columns[size_t(iCell)];
-            row.reserve(size_t(offsets(iCell + 1, 0) - offsets(iCell, 0) + 1));
+            row.reserve(size_t(offsets(iCell + 1, 0) - offsets(iCell, 0)) + 1);
             row.push_back(int(iCell));
             for (index entry = offsets(iCell, 0); entry < offsets(iCell + 1, 0); ++entry)
                 if (const index other = neighbors(entry, 0); other != UnInitIndex)
@@ -107,13 +111,16 @@ namespace DNDS::CFV
                 a(i, 0) = 0;
         }
         ReconstructionAMGPlan result;
-        result._data = std::make_shared<Data>(host.metrics, host.identity, context.device);
+        const auto residentMetrics = sharedMetrics ? *sharedMetrics : host.metrics.Placed(context.device, context);
+        DNDS_check_throw_info(residentMetrics.Space().Same(host.metrics.Space()) && residentMetrics.Device() == context.device,
+                              "VR AMG metric placement differs from its source");
+        result._data = std::make_shared<Data>(residentMetrics, host.identity, context.device);
         auto &data = *result._data;
         data.rows = rows, data.entries = entries, data.modes = int(n);
         data.boundaryPoints = host.boundaryPoints.RowCount();
         data.offsets = std::move(primaryOffsets), data.columns = std::move(primaryColumns);
         data.deviceOffsets = data.offsets.To(context.device, context), data.deviceColumns = data.columns.To(context.device, context);
-        data.incidenceOffsets = host.offsets.To(context.device, context), data.neighbors = host.neighbors.To(context.device, context);
+        data.neighbors = host.neighbors.To(context.device, context);
         data.boundaryOffsets = host.boundaryOffsets.To(context.device, context);
         data.values = numeric.To(context.device, context), data.vectors = normalizedVectors.To(context.device, context);
         data.injection = normalizedInjection.To(context.device, context);
@@ -122,10 +129,11 @@ namespace DNDS::CFV
         data.injection.SetName("CFV/AMG/boundaryInjection", DNDS_ALLOCATION_SITE());
         data.deviceOffsets.SetName("CFV/AMG/rowOffsets", DNDS_ALLOCATION_SITE());
         data.deviceColumns.SetName("CFV/AMG/columns", DNDS_ALLOCATION_SITE());
-        data.incidenceOffsets.SetName("CFV/AMG/incidenceOffsets", DNDS_ALLOCATION_SITE());
         data.neighbors.SetName("CFV/AMG/neighbors", DNDS_ALLOCATION_SITE());
         data.boundaryOffsets.SetName("CFV/AMG/boundaryOffsets", DNDS_ALLOCATION_SITE());
         settings.blockFormat = Algebra::AmgXBlockFormat::RowMajor;
+        // Cauchy reconstruction AMG must use the adapter's custom inverse with
+        // fallback too, including runtime-selected modal widths and coarse levels.
         data.provider = std::make_unique<Algebra::AmgXPreconditioner>(context.device, settings);
         data.provider->SetPattern(data.offsets, data.columns, int(n), false);
         if (storage == ReconstructionAMGStorage::NativeStorage)
@@ -145,11 +153,12 @@ namespace DNDS::CFV
         const R::ExecutionContext retainedContext{context.device, nullptr};
         for (const auto *array : {&data.deviceOffsets, &data.deviceColumns})
             data.intReads.push_back(array->Read(retainedContext));
-        for (const auto *array : {&data.incidenceOffsets, &data.neighbors, &data.boundaryOffsets})
+        data.neighborRead.emplace(data.neighbors.Read(retainedContext));
+        for (const auto *array : std::array<const R::Array<LocalIndex> *, 2>{&data.metrics.CellFaceOffsets(), &data.boundaryOffsets})
             data.indexReads.push_back(array->Read(retainedContext));
         for (const auto *array : {&data.values, &data.vectors, &data.injection})
             data.realReads.push_back(array->Read(retainedContext));
-        data.geometry = {data.indexReads[0].View(), data.indexReads[1].View(), data.indexReads[2].View(),
+        data.geometry = {data.indexReads[0].View(), data.neighborRead->View(), data.indexReads[1].View(),
                          data.realReads[1].View(), data.realReads[2].View(), data.intReads[0].View(), data.intReads[1].View(), data.realReads[0].View(), int(n)};
         return result;
     }

@@ -46,9 +46,7 @@ namespace DNDS::Cauchy::NonlinearDetail
         result.diagonal = table(settings.matrixStorage.diagonal);
         result.inverse = table(settings.matrixStorage.inverse);
         result.offDiagonal = table(settings.matrixStorage.offDiagonal);
-        result.indices = settings.matrixStorage.indices == "int32" || (settings.matrixStorage.indices == "auto" && amg)
-                             ? LinearIndexStorage::Int32
-                             : LinearIndexStorage::Int64;
+        result.indices = ResolveLinearIndices(settings.matrixStorage.indices);
         result.rowMajorBlocks = amg;
         result.cpuAMG = EffectiveLinearProvider(settings) == "amg";
         DNDS_check_throw_info(settings.matrixStorage.amgxStorage == "upload" ||
@@ -57,7 +55,7 @@ namespace DNDS::Cauchy::NonlinearDetail
         result.amgxNativeStorage = settings.matrixStorage.amgxStorage == "native";
         return result;
     }
-    inline LinearSolveSettings ResolveLinear(const ImplicitSettings &settings, bool acm)
+    inline LinearSolveSettings ResolveLinear(const ImplicitSettings &settings)
     {
         LinearSolveSettings result;
         result.method = settings.linear.method;
@@ -69,7 +67,6 @@ namespace DNDS::Cauchy::NonlinearDetail
         result.relativeTolerance = settings.linear.relativeTolerance;
         result.absoluteTolerance = settings.linear.absoluteTolerance;
         result.sgsSweeps = settings.sgs.sweeps;
-        result.robustACMInverse = acm;
         if (settings.linear.amgxAggregateSize != 0)
             result.amgxAggregateSize = settings.linear.amgxAggregateSize;
         result.amgMaxLevels = settings.linear.amgMaxLevels;

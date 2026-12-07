@@ -388,9 +388,9 @@ namespace DNDS::Cauchy::CPU
                             lowFlux[component] -= viscous[component];
                         }
                     }
-                    if (sample.forceSlot != UnInitIndex)
+                    if (!internal && (sample.boundary.kind == BoundaryKind::SlipWall || sample.boundary.kind == BoundaryKind::NoSlipWall))
                         for (int d = 0; d < 3; ++d)
-                            diagnostics.AddBoundaryForce(sample.forceSlot, d, weight * flux[1 + d]);
+                            diagnostics.AddBoundaryForce(sample.zoneSlot, d, weight * flux[1 + d]);
                     if (output.boundaryMomentum.RowCount() && sample.boundaryPoint != UnInitIndex)
                         for (int d = 0; d < 3; ++d)
                             output.boundaryMomentum(sample.boundaryPoint, d) = weight * flux[1 + d];

@@ -22,7 +22,8 @@ namespace DNDS::Cauchy::CPU
                                                              Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> r,
                                                              std::optional<PerfectGas> gas,
                                                              std::optional<MeanThermodynamicView> thermodynamics,
-                                                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> compact) noexcept
+                                                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> compact,
+                                                             bool checkInverse) noexcept
     {
         const auto &metric = stencil.metric;
         // The wrapper selects one provider, once. No EOS/worker call occurs
@@ -45,7 +46,7 @@ namespace DNDS::Cauchy::CPU
             {
                 for (int j = 0; j < CompactGradientCharacteristics::Width; ++j)
                     compact(iFace, j) = 0;
-                if (stencil.routing(iFace, 0).auxiliaryFace == UnInitIndex)
+                if (stencil.routing(iFace, 0).auxiliaryFace == FaceRouting::Absent)
                     return index(0);
             }
             const auto cells = stencil.topology.FaceCells(iFace);
@@ -57,12 +58,14 @@ namespace DNDS::Cauchy::CPU
                 right = stencil.metric.periodic.Rotates(iFace)
                             ? FiniteVolumeDetail::RotateState(loadFlow(cells[1]), stencil.metric.periodic.OtherRotation(iFace, 0))
                             : loadFlow(cells[1]);
+            else if (cells[1] == UnInitIndex && stencil.MirrorsBoundary(iFace))
+                right = FiniteVolumeDetail::RotateState(left, stencil.metric.boundaryFlags.Reflection(iFace));
             const auto normal = metric.GetFaceMeanNorm(iFace);
             const index rightCell = cells[1] >= 0 && cells[1] < metric.NumCellProc() ? cells[1] : cells[0];
             const auto result = thermodynamics
                                     ? TryCachedMeanCharacteristics(left, right, thermodynamics->Characteristics(cells[0]),
-                                                                   thermodynamics->Characteristics(rightCell), {normal[0], normal[1], normal[2]})
-                                    : TryPerfectGasCharacteristics(*gas, left, right, {normal[0], normal[1], normal[2]});
+                                                                   thermodynamics->Characteristics(rightCell), {normal[0], normal[1], normal[2]}, checkInverse)
+                                    : TryPerfectGasCharacteristics(*gas, left, right, {normal[0], normal[1], normal[2]}, checkInverse);
             if (!result)
                 return result.status.At(cells[0], iFace);
             const auto &matrices = result.value;

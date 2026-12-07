@@ -755,7 +755,7 @@ namespace DNDS::Cauchy
                 artifacts.push_back(
                     {{"kind", "checkpoint"},
                      {"path", plan.InternalCheckpointPath(iDomain, token)},
-                     {"schema", "dndsr.cauchy.checkpoint.internal.v1"}});
+                     {"schema", output.implicit.exactCheckpoint ? "dndsr.cauchy.checkpoint.internal.v1" : "dndsr.cauchy.checkpoint.v6"}});
             if (visualization)
             {
                 artifacts.push_back(
@@ -768,7 +768,7 @@ namespace DNDS::Cauchy
             const Json manifest{
                 {"schema", "dndsr.cauchy.internal-snapshot.v1"},
                 {"restartScope",
-                 checkpoint ? "exact_internal" : "visualization_only"},
+                 checkpoint ? (output.implicit.exactCheckpoint ? "exact_internal" : "latest_iterate") : "visualization_only"},
                 {"domain", iDomain},
                 {"step", simulation.Step() + 1},
                 {"stage", nonlinear.stage},
@@ -776,7 +776,7 @@ namespace DNDS::Cauchy
                 {"iteration", completedIteration},
                 {"time", domain.InternalObservationTime()},
                 {"artifacts", std::move(artifacts)}};
-            auto controller = checkpoint ? CaptureDomainState(iDomain) : Json();
+            auto controller = checkpoint && output.implicit.exactCheckpoint ? CaptureDomainState(iDomain) : Json();
             if (liveSnap && iDomain == domains - 1)
                 pendingInternalSnapshot.reset();
             if (asynchronous)

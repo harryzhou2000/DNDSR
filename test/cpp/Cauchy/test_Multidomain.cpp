@@ -829,6 +829,87 @@ TEST_CASE("Split flow and SA fields cross a rotating interface as one equation p
             }
         }
 }
+TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinear cadence")
+{
+    const auto snapshot = [](const C::Simulation &simulation)
+    {
+        struct Row
+        {
+            I domain, cell;
+            std::array<double, 4> values;
+        };
+        std::vector<Row> rows;
+        for (I d = 0; d < 2; ++d)
+            if (simulation.Local(d))
+            {
+                const auto &domain = simulation.GetDomain(d);
+                const auto read = domain.Dofs().CoupledField().Owned().Read();
+                for (I i = 0; i < domain.Discretization().Metrics().NumCell(); ++i)
+                {
+                    Row row{d, domain.Discretization().Mesh().OriginalEntityId(DNDS::Geom::EntityKind::Cell, i), {}};
+                    for (int j = 0; j < 4; ++j)
+                        row.values[j] = read.View()(i, j);
+                    rows.push_back(row);
+                }
+            }
+        const int bytes = int(rows.size() * sizeof(Row));
+        std::vector<int> sizes(size_t(mpi.size)), offsets(size_t(mpi.size));
+        MPI_Allgather(&bytes, 1, MPI_INT, sizes.data(), 1, MPI_INT, mpi.comm);
+        int total = 0;
+        for (int rank = 0; rank < mpi.size; ++rank)
+        {
+            offsets[rank] = total;
+            total += sizes[rank];
+        }
+        std::vector<Row> all(size_t(total / sizeof(Row)));
+        MPI_Allgatherv(rows.data(), bytes, MPI_BYTE, all.data(), sizes.data(), offsets.data(), MPI_BYTE, mpi.comm);
+        std::sort(all.begin(), all.end(), [](const auto &a, const auto &b)
+                  { return std::tie(a.domain, a.cell) < std::tie(b.domain, b.cell); });
+        return all;
+    };
+    for (const std::string method : {"bdf1", "ditr"})
+        for (const std::string cadence : {"stageFrozen", "nonlinearIteration"})
+        {
+            INFO(method);
+            INFO(cadence);
+            auto input = MovingACMInput();
+            input["time"]["method"] = method;
+            input["defaults"]["implicit"]["minIterations"] = 3;
+            // Fixed-work transport comparison, not an ACM constraint solve.
+            input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.;
+            input["defaults"]["execution"]["redistributionSetup"] = "migrate";
+            for (auto &connection : input["interfaces"])
+                connection["refreshCadence"] = cadence;
+            const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            const auto factory = [](I d, const auto &, const auto &domainMPI)
+            { return CauchyTest::VortexPatch(domainMPI, d == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };
+            C::Simulation reference(config, mpi.comm, factory), changed(config, mpi.comm, factory);
+            for (int step = 0; step < 2; ++step)
+            {
+                std::vector<DNDS::Geom::ReorderInput> requests(2);
+                for (I d = 0; d < 2; ++d)
+                    if (changed.Local(d))
+                    {
+                        const auto &domain = changed.GetDomain(d);
+                        const DNDS::MPIInfo domainMPI(domain.Communicator());
+                        requests[d].explicitMaps.push_back({DNDS::Geom::EntityKind::Cell,
+                                                            std::vector<DNDS::MPI_int>(size_t(domain.Discretization().Metrics().NumCell()), (domainMPI.rank + 1) % domainMPI.size)});
+                    }
+                changed.QueueRedistribution(std::move(requests), 1);
+                REQUIRE(reference.Advance(1e-4).accepted);
+                REQUIRE(changed.Advance(1e-4).accepted);
+                const auto a = snapshot(reference), b = snapshot(changed);
+                REQUIRE(a.size() == b.size());
+                for (size_t i = 0; i < a.size(); ++i)
+                {
+                    CHECK(a[i].domain == b[i].domain);
+                    CHECK(a[i].cell == b[i].cell);
+                    for (int j = 0; j < 4; ++j)
+                        CHECK(b[i].values[j] == doctest::Approx(a[i].values[j]).epsilon(5e-9).scale(1));
+                }
+            }
+        }
+}
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

@@ -111,7 +111,7 @@ namespace DNDS::Cauchy::CPU
                 return worker.status;
         return {};
     }
-    NumericalStatus PrepareAuxiliaryFaces(const AuxiliaryKernelRequest &request, const EquationSystem &equation, const BoundaryPointOperator &boundary, SpanView<AuxiliaryWorkerScratch> workers, Runtime::RowSelection faces) noexcept
+    NumericalStatus PrepareAuxiliaryFaces(const AuxiliaryKernelRequest &request, const EquationSystem &equation, const BoundaryPointOperator &boundary, SpanView<AuxiliaryWorkerScratch> workers, LocalRowSelection faces) noexcept
     {
         const bool spectral = request.enabled[1] || request.enabled[4], wave = request.enabled[2] || request.enabled[5], pressure = request.enabled[3] || request.enabled[6];
         if (!spectral && !wave && !pressure)
@@ -266,7 +266,7 @@ namespace DNDS::Cauchy::CPU
                 return worker.status;
         return {};
     }
-    void ReduceAuxiliaryCells(const AuxiliaryKernelRequest &request, Runtime::RowSelection cells)
+    void ReduceAuxiliaryCells(const AuxiliaryKernelRequest &request, LocalRowSelection cells)
     {
         if (!request.enabled[4] && !request.enabled[5] && !request.enabled[6])
             return;

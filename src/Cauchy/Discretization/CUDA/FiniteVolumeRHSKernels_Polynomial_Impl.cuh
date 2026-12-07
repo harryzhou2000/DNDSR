@@ -38,28 +38,58 @@ namespace DNDS::Cauchy::CUDA::Detail
         const auto &physics = parameters(0, 0);
         const auto stage = [&](RHSFacePackage package, SpanView<real, false> bank)
         {
-            const index words = index(package.faces) * 2 * prepared.shape.width;
-            for (index iWord = threadIdx.x; iWord < words; iWord += int(blockDim.x))
+            if constexpr (Dimension == 3 && Modes == 9)
             {
-                const int slot = int(iWord / (2 * prepared.shape.width));
-                const int side = int(iWord / prepared.shape.width) % 2;
-                const int column = int(iWord % prepared.shape.width);
-                const auto face = prepared.segments(package.firstSegment + slot, 0);
-                // Staging needs only canonical parent IDs, not a quadrature
-                // sample's metric, boundary or periodic point data.
-                const auto parents = geometry.stencil.topology.FaceCells(geometry.stencil.stencilFaces(face.auxiliaryFace, 0));
-                const real *source = FaceStageSource(fields, controls, prepared.shape,
-                                                     parents[side], column);
-                if (source)
+                // Reuse each face descriptor for a warp's contiguous staging
+                // words. The existing shared banks and point order are unchanged.
+                for (int slot = int(threadIdx.x) / 32; slot < package.faces; slot += int(blockDim.x) / 32)
                 {
+                    const auto face = prepared.segments(package.firstSegment + slot, 0);
+                    const auto parents = geometry.stencil.topology.FaceCells(geometry.stencil.stencilFaces(face.auxiliaryFace, 0));
+                    for (int word = int(threadIdx.x) % 32; word < 2 * prepared.shape.width; word += 32)
+                    {
+                        const int side = word / prepared.shape.width;
+                        const int column = word % prepared.shape.width;
+                        const index iWord = index(slot) * 2 * prepared.shape.width + word;
+                        const real *source = FaceStageSource(fields, controls, prepared.shape, parents[side], column);
+                        if (source)
+                        {
 #if __CUDA_ARCH__ >= 800
-                    __pipeline_memcpy_async(&bank[iWord], source, sizeof(real));
+                            __pipeline_memcpy_async(&bank[iWord], source, sizeof(real));
 #else
-                    bank[iWord] = *source;
+                            bank[iWord] = *source;
 #endif
+                        }
+                        else
+                            bank[iWord] = 0;
+                    }
                 }
-                else
-                    bank[iWord] = 0;
+            }
+            else
+            {
+                const index words = index(package.faces) * 2 * prepared.shape.width;
+                for (index iWord = threadIdx.x; iWord < words; iWord += int(blockDim.x))
+                {
+                    const int slot = int(iWord / (2 * prepared.shape.width));
+                    const int side = int(iWord / prepared.shape.width) % 2;
+                    const int column = int(iWord % prepared.shape.width);
+                    const auto face = prepared.segments(package.firstSegment + slot, 0);
+                    // Staging needs only canonical parent IDs, not a quadrature
+                    // sample's metric, boundary or periodic point data.
+                    const auto parents = geometry.stencil.topology.FaceCells(geometry.stencil.stencilFaces(face.auxiliaryFace, 0));
+                    const real *source = FaceStageSource(fields, controls, prepared.shape,
+                                                         parents[side], column);
+                    if (source)
+                    {
+#if __CUDA_ARCH__ >= 800
+                        __pipeline_memcpy_async(&bank[iWord], source, sizeof(real));
+#else
+                        bank[iWord] = *source;
+#endif
+                    }
+                    else
+                        bank[iWord] = 0;
+                }
             }
 #if __CUDA_ARCH__ >= 800
             __pipeline_commit();

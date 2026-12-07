@@ -40,9 +40,9 @@ namespace DNDS::Cauchy
      */
     struct JacobianGeometryView
     {
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::CSRRows> columns;
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> blockOffsets;
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::CSRRows> incidences;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> columns;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> blockOffsets;
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> incidences;
         Runtime::ArrayView<const FiniteVolumeStencilView, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
         DNDS_DEVICE_CALLABLE auto Points(index iCell, index iBlock) const
         {
@@ -71,7 +71,7 @@ namespace DNDS::Cauchy
      */
     class JacobianGeometryStorage
     {
-        Runtime::Array<index> _columns, _blockOffsets, _incidences;
+        Runtime::Array<LocalIndex> _columns, _blockOffsets, _incidences;
         FiniteVolumeStencilStorage::ReadAccess _stencil;
         void Build(const std::vector<std::vector<index>> &, Geom::CellFaceIncidenceView,
                    Runtime::ExecutionContext);
@@ -86,7 +86,7 @@ namespace DNDS::Cauchy
                                 bool sameFrames, Runtime::ExecutionContext context);
         class ReadAccess
         {
-            Runtime::Array<index>::ReadLease _columns, _blockOffsets, _incidences;
+            Runtime::Array<LocalIndex>::ReadLease _columns, _blockOffsets, _incidences;
             FiniteVolumeStencilStorage::ReadAccess _stencil;
 
         public:

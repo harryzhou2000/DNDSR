@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Core/IndexBounds.hpp"
 
 #include "DNDS/Core/Defines.hpp"
 #include "DNDS/Core/Errors.hpp"
@@ -55,11 +56,12 @@ namespace DNDS
     }
 
     /// Validate @p perm as a bijection of `[0, n)` and return its inverse (`inverse[perm[i]] == i`).
-    template <class Range>
-    std::vector<index> InvertPermutationChecked(const Range &perm, const char *message = "invalid permutation")
+    template <class Position = index, class Range>
+    std::vector<Position> InvertPermutationChecked(const Range &perm, const char *message = "invalid permutation")
     {
         const index n = index(std::distance(std::begin(perm), std::end(perm)));
-        std::vector<index> inverse(size_t(n), -1);
+        IndexBounds::Cast<Position>(n, "permutation inverse rows");
+        std::vector<Position> inverse(size_t(n), -1);
         index i = 0;
         for (const auto &raw : perm)
         {
@@ -72,8 +74,8 @@ namespace DNDS
 
     /// Concatenate disjoint index ranges (e.g., core + halo-dependent) into an order vector
     /// and verify it forms a bijection of `[0, n)`, returning `{order, position}` where `position[order[i]] == i`.
-    template <class RangeA, class RangeB>
-    std::pair<std::vector<index>, std::vector<index>> BuildPermutationFromRanges(
+    template <class Position = index, class RangeA, class RangeB>
+    std::pair<std::vector<index>, std::vector<Position>> BuildPermutationFromRanges(
         index n, const RangeA &first, const RangeB &second, const char *message = "ranges do not form a permutation")
     {
         DNDS_check_throw_info(n >= 0, message);
@@ -84,7 +86,7 @@ namespace DNDS
         for (const auto &v : second)
             order.push_back(index(v));
         DNDS_check_throw_info(index(order.size()) == n, message);
-        auto position = InvertPermutationChecked(order, message);
+        auto position = InvertPermutationChecked<Position>(order, message);
         return {std::move(order), std::move(position)};
     }
 }

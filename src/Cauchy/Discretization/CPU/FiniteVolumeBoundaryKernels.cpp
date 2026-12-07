@@ -42,7 +42,7 @@ namespace DNDS::Cauchy::CPU
             {
                 const index iPoint = request.centers ? iBoundaryFace : range.quadratureBegin + iLocalPoint;
                 const auto sample = BoundaryTracePoint(request.stencil, range, iBoundaryFace, iLocalPoint, request.centers);
-                const auto &condition = conditions[sample.condition];
+                const auto &condition = conditions[sample.zoneSlot];
                 Gather(request.means, sample.cell, cellMean);
                 point = cellMean;
                 if (request.polynomial)
@@ -166,7 +166,7 @@ namespace DNDS::Cauchy::CPU
         return OMP::ForRowsStatus(0, request.output.RowCount(), [&](index iPoint) -> NumericalStatus
                                   {
             const auto sample = BoundaryTracePoint(request.stencil, request.faces(iPoint, 0), iPoint, 0, true);
-            const auto &condition = conditions[sample.condition];
+            const auto &condition = conditions[sample.zoneSlot];
             FlowState inside{};
             index first = 0;
             for (const auto &block : request.means)

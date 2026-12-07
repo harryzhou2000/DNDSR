@@ -60,6 +60,14 @@ code, pre, .kpi-value { font-family: var(--font-mono); }
   border-bottom: 1px solid var(--border);
 }
 .topbar-left, .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.refresh-status { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
+.refresh-spinner {
+  flex: 0 0 14px; width: 14px; height: 14px;
+  border: 2px solid var(--border); border-top-color: var(--accent);
+  border-radius: 50%; animation: refresh-spin 0.8s linear infinite;
+}
+@keyframes refresh-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .refresh-spinner { animation: none; } }
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand-mark {
   width: 32px; height: 32px; border-radius: 9px;

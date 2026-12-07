@@ -34,10 +34,10 @@ namespace
     }
     struct Geometry
     {
-        R::Array<I> columns{R::RowLayout::Ragged({2, 1, 0, 1})};
-        R::Array<I> offsets = Table<I>(5, 1, [](I i, I)
-                                       { return std::array<I, 5>{0, 2, 3, 3, 4}[i]; });
-        R::Array<I> points{R::RowLayout::Ragged({2, 1, 1, 1})};
+        R::Array<C::LocalIndex> columns{R::RowLayout::Ragged({2, 1, 0, 1})};
+        R::Array<C::LocalIndex> offsets = Table<C::LocalIndex>(5, 1, [](I i, I)
+                                                               { return std::array<I, 5>{0, 2, 3, 3, 4}[i]; });
+        R::Array<C::LocalIndex> points{R::RowLayout::Ragged({2, 1, 1, 1})};
         CauchyTest::CompactStencilFixture::Input input;
         Geometry()
         {
@@ -87,12 +87,12 @@ TEST_CASE("CUDA frozen Jacobians match CPU blocks and actions including ALE peri
     const auto dc = geometry.columns.To(context.device), doff = geometry.offsets.To(context.device);
     const auto dp = geometry.points.To(context.device);
     CauchyTest::CompactStencilFixture hostStencil(geometry.input), deviceStencil(geometry.input, context);
-    auto all = Table<I>(4, 1, [](I i, I)
-                        { return i; });
-    auto core = Table<I>(3, 1, [](I i, I)
-                         { return i + 1; });
-    auto dependent = Table<I>(1, 1, [](I, I)
-                              { return I(0); });
+    auto all = Table<C::LocalIndex>(4, 1, [](I i, I)
+                                    { return i; });
+    auto core = Table<C::LocalIndex>(3, 1, [](I i, I)
+                                     { return i + 1; });
+    auto dependent = Table<C::LocalIndex>(1, 1, [](I, I)
+                                          { return I(0); });
     const auto dall = all.To(context.device), dcore = core.To(context.device), ddep = dependent.To(context.device);
     const auto cRead = geometry.columns.Read(), oRead = geometry.offsets.Read();
     const auto pRead = geometry.points.Read();
@@ -302,8 +302,8 @@ TEST_CASE("CUDA diagonal initialization preserves CPU mass and moving-frame bloc
                                    { return .7 + .3 * i; });
     const auto tau = Table<real>(4, 1, [](I i, I)
                                  { return .1 * i; });
-    const auto rows = Table<I>(4, 1, [](I i, I)
-                               { return 3 - i; });
+    const auto rows = Table<C::LocalIndex>(4, 1, [](I i, I)
+                                           { return 3 - i; });
     const auto dc = cells.To(context.device), dt = tau.To(context.device);
     const auto dr = rows.To(context.device);
     C::RigidFrame frame;
@@ -377,7 +377,7 @@ TEST_CASE("CUDA centered face diagonal matches CPU wall chains Roe matrices and 
                                                               {
         C::FiniteVolumeDetail::SampleRecord sample{};
         sample.cell = i / 2; sample.other = i == 1 ? 0 : DNDS::UnInitIndex;
-        sample.point = i; sample.condition = i < 2 ? 0 : i - 1;
+        sample.point = i; sample.zoneSlot = i < 2 ? 0 : i - 1;
         sample.normal = i < 2 ? C::Vector3{.6, .8, 0} : i == 2 ? C::Vector3{0, 1, 0} : C::Vector3{1, 0, 0};
         sample.ownPoint = {.1 * i, .2, 0};
         sample.rotation = i == 1 ? std::array<real, 9>{0, 1, 0, -1, 0, 0, 0, 0, 1}
@@ -385,10 +385,10 @@ TEST_CASE("CUDA centered face diagonal matches CPU wall chains Roe matrices and 
         sample.changesFrame = i == 1; sample.face = i; sample.auxiliaryFace = i;
         sample.jacobianColumn = DNDS::UnInitIndex; sample.boundaryPoint = DNDS::UnInitIndex;
         return sample; });
-    auto offsets = Table<I>(3, 1, [](I i, I)
-                            { return 2 * i; });
-    auto selected = Table<I>(2, 1, [](I i, I)
-                             { return i; });
+    auto offsets = Table<C::LocalIndex>(3, 1, [](I i, I)
+                                        { return 2 * i; });
+    auto selected = Table<C::LocalIndex>(2, 1, [](I i, I)
+                                         { return i; });
     auto faces = Table<real>(4, 7, [](I i, I j)
                              { return j == 6 ? .5 + .1 * i : 0; });
     auto means = Table<real>(2, 5, [&](I i, I j)
@@ -430,8 +430,8 @@ TEST_CASE("CUDA centered face diagonal matches CPU wall chains Roe matrices and 
                                                 sample.normal[0], sample.normal[1], sample.normal[2], hostFaces.View()(iFace, 6)};
         geometry.faceMetrics.insert(geometry.faceMetrics.end(), point);
         geometry.quadrature.insert(geometry.quadrature.end(), point);
-        const I row = sample.other == DNDS::UnInitIndex ? boundaryRow++ : DNDS::UnInitIndex;
-        geometry.routing.push_back({iFace, sample.condition, row, row, DNDS::UnInitIndex});
+        const auto row = sample.other == DNDS::UnInitIndex ? DNDS::Cauchy::LocalIndex(boundaryRow++) : DNDS::Cauchy::FaceRouting::Absent;
+        geometry.routing.push_back({DNDS::Cauchy::LocalIndex(iFace), sample.zoneSlot, row, row});
     }
     CauchyTest::CompactStencilFixture deviceGeometry(std::move(geometry), context);
     for (int mode : {0, 1, 2}) // Euler scalar, physical scalar, Roe matrix
@@ -496,7 +496,7 @@ TEST_CASE("CUDA centered face diagonal matches CPU wall chains Roe matrices and 
                     auto right = left;
                     Matrix rotation = Matrix::Identity();
                     if (boundary)
-                        right = conditions[sample.condition].Exterior(gas, left, sample.normal, sample.ownPoint, .2, std::cref(frame));
+                        right = conditions[sample.zoneSlot].Exterior(gas, left, sample.normal, sample.ownPoint, .2, std::cref(frame));
                     else
                     {
                         rotation.block<3, 3>(1, 1) = Eigen::Map<const Eigen::Matrix3d>(sample.rotation.data());
@@ -522,7 +522,7 @@ TEST_CASE("CUDA centered face diagonal matches CPU wall chains Roe matrices and 
                     const Matrix other = factor * (Eigen::Map<const Matrix>(derivative.data()) - dissipation);
                     if (boundary)
                     {
-                        const auto exterior = conditions[sample.condition].ApproximateExteriorJacobian(left, sample.normal, sample.ownPoint, .2, std::cref(frame));
+                        const auto exterior = conditions[sample.zoneSlot].ApproximateExteriorJacobian(left, sample.normal, sample.ownPoint, .2, std::cref(frame));
                         expected += other * Eigen::Map<const Matrix>(exterior.data());
                     }
                     else

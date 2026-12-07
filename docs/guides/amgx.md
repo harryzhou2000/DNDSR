@@ -103,7 +103,8 @@ edges are checked when the linear problem is created. The physical coupled
 blocks supply the V-cycle operator. Equation ordering, individual block
 entries and changing pseudo-time steps do not change the matching weights.
 
-The flow selector targets four cells per aggregate in 2D and eight in 3D.
+The flow selector defaults to two cells per aggregate in every dimension and
+a six-level cap. Explicit aggregate sizes four and eight remain supported.
 At each coarser level the provider sums all fine strengths crossing between
 the same two aggregates. Subsequent coefficient updates on the same linear
 problem preserve the aggregate maps, transfers and CSR slot order. A numeric
@@ -111,6 +112,37 @@ resetup recomputes the physical coarse blocks and block-Jacobi inverses.
 Changing connectivity, ordering or relative geometry requires a newly
 prepared spatial operator and linear problem. Each pMG level owns its own
 linear system. CFV reconstruction AMG retains its algebraic matching policy.
+
+For retained 4/5/6/7-component flow hierarchies, numeric refresh caches the fine
+block contributors to each coarse block. It consumes the actual retained R
+ordering and accumulates in the same order as the original traversal, including
+separate diagonal contributions. The cache adds integer offsets and block IDs;
+its capacities are included in the provider's hierarchy pattern-memory report.
+It is built on the first numeric refresh and reused while topology remains
+immutable. A new full setup replaces the attachment. This changes neither the
+aggregate maps nor the number of V-cycles or outer halo exchanges.
+
+Every DNDS AmgX adapter registers the same application-owned inverse, including
+Cauchy ACM, compressible flow, pMG and reconstruction hierarchies. Coarse setup
+and coefficient refresh retain this callback; there is no implicit native AmgX
+inverse fallback. Supported runtime widths are 1 through 10 and 19. These select
+compiled specializations, not an unrestricted arbitrary-size kernel.
+
+For widths 2 through 10 and 19, guarded nonpivoted Gauss–Jordan assigns one
+diagonal to a group of 8, 16 or 32 lanes. The pivot owner computes its reciprocal
+once. Nonfinite input/output, unsafe pivots or excessive elimination growth
+reject that result. Exceptional blocks replay the immutable original diagonal
+with maximum-magnitude row scaling, partial-pivot LU and, if necessary, filtered
+SVD. The GJ screens do not estimate reciprocal condition and are not equivalent
+to LU's condition-based acceptance. Width 1 keeps the checked original scalar
+diagonal because AmgX's scalar smoother divides by it.
+
+Singular blocks use the explicitly row-scaled generalized-inverse problem;
+the result need not be the Moore–Penrose inverse of the unscaled matrix. This
+changes the historical ACM signed-diagonal normalization, which could badly
+scale a well-conditioned block with a tiny diagonal. Both GJ and LU/SVD source
+algorithms remain available for inspection, while production selects one
+combined family. Unsupported widths fail before entering native AmgX.
 
 For a single-device diagnostic, set `DNDS_AMGX_FLOW_DIAGNOSTICS=1`.
 The emitted report includes initial setup and numeric refresh times. The first

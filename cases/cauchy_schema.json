@@ -494,6 +494,15 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Extra collective halo-publication audits; default off, also disabled by implicit.collectiveChecks=false"
+              },
+              "redistributionSetup": {
+                "type": "string",
+                "enum": [
+                  "rebuild",
+                  "rebuildOperators",
+                  "migrate"
+                ],
+                "description": "Finest nonlinear-boundary redistribution: rebuild all derived data (default), rebuildOperators after migrating eligible FV geometry, or migrate compatible CFV operator data too. Live solution and time history always migrate; routing, solvers and scratch always rebuild."
               }
             }
           },
@@ -685,6 +694,25 @@
                   }
                 }
               },
+              "wbapMirrorBoundaries": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Reflected WBAP candidates at selected stationary inviscid walls. Empty selects no walls.",
+                "properties": {
+                  "kinds": {
+                    "type": "array",
+                    "default": [],
+                    "description": "Uniform boundary kinds whose reflected neighbor enters WBAP. Supported kind: slipWall."
+                  },
+                  "zones": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "boolean"
+                    },
+                    "description": "Mesh zone IDs overriding the kind selection. True includes a slip wall and false excludes a zone."
+                  }
+                }
+              },
               "flux": {
                 "type": "string",
                 "default": "rusanov",
@@ -739,13 +767,18 @@
               },
               "gradientCharacteristics": {
                 "type": "string",
-                "default": "dense",
-                "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+                "default": "auto",
+                "description": "Physical-gradient WBAP representation: auto (default) chooses matrixFree for perfect-gas flow5 with optional SA/two-equation scalars and dense otherwise; dense and matrixFree explicitly select a representation. CPU matrixFree stores 20 face scalars; CUDA prepares those scalars inside WBAP without a persistent face array. Modal WBAP still needs dense tables. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+              },
+              "characteristicFallbackCheck": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt-in limiter-basis LR/RL identity-residual check on CPU and CUDA, for both dense and matrix-free, staged and fused paths. If either squared Frobenius identity error exceeds 1e-22*min(5, squared product norm), use componentwise limiting on that face. Default false skips both products. Physical-input and finite-coefficient checks always remain active."
               },
               "characteristicDiagnostics": {
                 "type": "boolean",
                 "default": false,
-                "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
+                "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; a failed diagnostic reports an error. Separate from characteristicFallbackCheck, which substitutes a componentwise basis. Not an execution-order check"
               },
               "faceFallback": {
                 "type": "boolean",
@@ -1086,9 +1119,9 @@
                     "type": "array",
                     "default": [
                       1.0,
-                      1.0,
-                      1.0,
-                      1.0
+                      0.0,
+                      0.0,
+                      0.0
                     ],
                     "description": "Boundary weights by derivative order; nonzero derivatives impose homogeneous derivative targets"
                   },
@@ -1711,7 +1744,7 @@
                       "indices": {
                         "type": "string",
                         "default": "auto",
-                        "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                        "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                       }
                     }
                   },
@@ -2073,7 +2106,7 @@
                                     "indices": {
                                       "type": "string",
                                       "default": "auto",
-                                      "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                                      "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                                     }
                                   }
                                 },
@@ -3319,6 +3352,15 @@
               "type": "boolean",
               "default": false,
               "description": "Extra collective halo-publication audits; default off, also disabled by implicit.collectiveChecks=false"
+            },
+            "redistributionSetup": {
+              "type": "string",
+              "enum": [
+                "rebuild",
+                "rebuildOperators",
+                "migrate"
+              ],
+              "description": "Finest nonlinear-boundary redistribution: rebuild all derived data (default), rebuildOperators after migrating eligible FV geometry, or migrate compatible CFV operator data too. Live solution and time history always migrate; routing, solvers and scratch always rebuild."
             }
           }
         },
@@ -3510,6 +3552,25 @@
                 }
               }
             },
+            "wbapMirrorBoundaries": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Reflected WBAP candidates at selected stationary inviscid walls. Empty selects no walls.",
+              "properties": {
+                "kinds": {
+                  "type": "array",
+                  "default": [],
+                  "description": "Uniform boundary kinds whose reflected neighbor enters WBAP. Supported kind: slipWall."
+                },
+                "zones": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "description": "Mesh zone IDs overriding the kind selection. True includes a slip wall and false excludes a zone."
+                }
+              }
+            },
             "flux": {
               "type": "string",
               "default": "rusanov",
@@ -3564,13 +3625,18 @@
             },
             "gradientCharacteristics": {
               "type": "string",
-              "default": "dense",
-              "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+              "default": "auto",
+              "description": "Physical-gradient WBAP representation: auto (default) chooses matrixFree for perfect-gas flow5 with optional SA/two-equation scalars and dense otherwise; dense and matrixFree explicitly select a representation. CPU matrixFree stores 20 face scalars; CUDA prepares those scalars inside WBAP without a persistent face array. Modal WBAP still needs dense tables. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+            },
+            "characteristicFallbackCheck": {
+              "type": "boolean",
+              "default": false,
+              "description": "Opt-in limiter-basis LR/RL identity-residual check on CPU and CUDA, for both dense and matrix-free, staged and fused paths. If either squared Frobenius identity error exceeds 1e-22*min(5, squared product norm), use componentwise limiting on that face. Default false skips both products. Physical-input and finite-coefficient checks always remain active."
             },
             "characteristicDiagnostics": {
               "type": "boolean",
               "default": false,
-              "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
+              "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; a failed diagnostic reports an error. Separate from characteristicFallbackCheck, which substitutes a componentwise basis. Not an execution-order check"
             },
             "faceFallback": {
               "type": "boolean",
@@ -3911,9 +3977,9 @@
                   "type": "array",
                   "default": [
                     1.0,
-                    1.0,
-                    1.0,
-                    1.0
+                    0.0,
+                    0.0,
+                    0.0
                   ],
                   "description": "Boundary weights by derivative order; nonzero derivatives impose homogeneous derivative targets"
                 },
@@ -4536,7 +4602,7 @@
                     "indices": {
                       "type": "string",
                       "default": "auto",
-                      "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                      "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                     }
                   }
                 },
@@ -4898,7 +4964,7 @@
                                   "indices": {
                                     "type": "string",
                                     "default": "auto",
-                                    "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                                    "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                                   }
                                 }
                               },
@@ -6169,6 +6235,15 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Extra collective halo-publication audits; default off, also disabled by implicit.collectiveChecks=false"
+                  },
+                  "redistributionSetup": {
+                    "type": "string",
+                    "enum": [
+                      "rebuild",
+                      "rebuildOperators",
+                      "migrate"
+                    ],
+                    "description": "Finest nonlinear-boundary redistribution: rebuild all derived data (default), rebuildOperators after migrating eligible FV geometry, or migrate compatible CFV operator data too. Live solution and time history always migrate; routing, solvers and scratch always rebuild."
                   }
                 }
               },
@@ -6360,6 +6435,25 @@
                       }
                     }
                   },
+                  "wbapMirrorBoundaries": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Reflected WBAP candidates at selected stationary inviscid walls. Empty selects no walls.",
+                    "properties": {
+                      "kinds": {
+                        "type": "array",
+                        "default": [],
+                        "description": "Uniform boundary kinds whose reflected neighbor enters WBAP. Supported kind: slipWall."
+                      },
+                      "zones": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "boolean"
+                        },
+                        "description": "Mesh zone IDs overriding the kind selection. True includes a slip wall and false excludes a zone."
+                      }
+                    }
+                  },
                   "flux": {
                     "type": "string",
                     "default": "rusanov",
@@ -6414,13 +6508,18 @@
                   },
                   "gradientCharacteristics": {
                     "type": "string",
-                    "default": "dense",
-                    "description": "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+                    "default": "auto",
+                    "description": "Physical-gradient WBAP representation: auto (default) chooses matrixFree for perfect-gas flow5 with optional SA/two-equation scalars and dense otherwise; dense and matrixFree explicitly select a representation. CPU matrixFree stores 20 face scalars; CUDA prepares those scalars inside WBAP without a persistent face array. Modal WBAP still needs dense tables. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false."
+                  },
+                  "characteristicFallbackCheck": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Opt-in limiter-basis LR/RL identity-residual check on CPU and CUDA, for both dense and matrix-free, staged and fused paths. If either squared Frobenius identity error exceeds 1e-22*min(5, squared product norm), use componentwise limiting on that face. Default false skips both products. Physical-input and finite-coefficient checks always remain active."
                   },
                   "characteristicDiagnostics": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check"
+                    "description": "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; a failed diagnostic reports an error. Separate from characteristicFallbackCheck, which substitutes a componentwise basis. Not an execution-order check"
                   },
                   "faceFallback": {
                     "type": "boolean",
@@ -6761,9 +6860,9 @@
                         "type": "array",
                         "default": [
                           1.0,
-                          1.0,
-                          1.0,
-                          1.0
+                          0.0,
+                          0.0,
+                          0.0
                         ],
                         "description": "Boundary weights by derivative order; nonzero derivatives impose homogeneous derivative targets"
                       },
@@ -7386,7 +7485,7 @@
                           "indices": {
                             "type": "string",
                             "default": "auto",
-                            "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                            "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                           }
                         }
                       },
@@ -7748,7 +7847,7 @@
                                         "indices": {
                                           "type": "string",
                                           "default": "auto",
-                                          "description": "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking."
+                                          "description": "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks."
                                         }
                                       }
                                     },
@@ -8981,6 +9080,11 @@
               "type": "integer",
               "default": 0,
               "description": "Restartable nonlinear-iteration checkpoint cadence; zero disables it"
+            },
+            "exactCheckpoint": {
+              "type": "boolean",
+              "default": false,
+              "description": "Save the active nonlinear solve for exact continuation. By default save only the current iterate as fresh initial data at its stage time."
             },
             "visualizationInterval": {
               "type": "integer",

@@ -57,10 +57,10 @@ namespace DNDS::Cauchy
                     work.execution.push_back(_data->gradient.BuildWorkspace(field.Width(), work.vectors.back()));
             }
             work.fields = result.fields;
-            if (Device().space == R::MemorySpace::CUDA && _data->boundaryFaces.RowCount())
+            if (Device().space == R::MemorySpace::CUDA && _data->BoundaryFaces().RowCount())
             {
 #ifdef DNDS_USE_CUDA
-                const index rows = _data->boundaryFaces.RowCount();
+                const index rows = _data->BoundaryFaces().RowCount();
                 work.deviceBoundaryStatus.emplace(MeanGradients::Data::DeviceBoundaryStatus{
                     R::Array<NumericalStatus>(R::RowLayout::Dense(rows, 1), Device()),
                     R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(rows), 1), Device()),
@@ -89,9 +89,16 @@ namespace DNDS::Cauchy
     }
     void FiniteVolume::SubmitMeanGradientRows(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                               const EquationDofs &state, MeanGradients &gradients,
-                                              CFV::ReconstructionRegion region) const
+                                              CFV::ReconstructionRegion region, OptionalRef<CFV::FVField> barthOutput) const
     {
         auto &work = *gradients._data;
+        if (barthOutput)
+        {
+            DNDS_check_throw_info(state.PhysicalFieldNumber() == 1, "fused Barth needs a combined gradient field");
+            _data->gradient.EvaluateBarth(engine, stream, state.PhysicalField(0), work.boundary[0],
+                                          gradients.fields[0], *barthOutput, work.execution[0], region);
+            return;
+        }
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
             _data->gradient.Evaluate(engine, stream, state.PhysicalField(iField), work.boundary[iField],
                                      gradients.fields[iField], work.execution[iField], region);
@@ -125,7 +132,7 @@ namespace DNDS::Cauchy
         EquationDofs &state, AuxiliaryValues &output, MeanGradients &gradients,
         R::EagerEngine &engine, const R::ExecutionStream &stream, const R::ExecutionStream &communication,
         real time, std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-        AuxiliaryInputs inputs, bool exchangeMeans) const
+        AuxiliaryInputs inputs, bool exchangeMeans, OptionalRef<CFV::FVField> barthOutput) const
     {
         using namespace EquationFVDetail;
         const bool overlap = _data->settings.execution.overlap;
@@ -171,7 +178,7 @@ namespace DNDS::Cauchy
         work.ghostsReady = false;
         const auto gradient = [&](CFV::ReconstructionRegion region)
         {
-            SubmitMeanGradientRows(engine, stream, state, gradients, region);
+            SubmitMeanGradientRows(engine, stream, state, gradients, region, barthOutput);
         };
         std::optional<AuxiliaryPreparation> preparation;
         // These closures and the retained preparation must outlive exceptional

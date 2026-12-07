@@ -95,8 +95,8 @@ namespace DNDS::Cauchy
             const bool des = data->fluxPolicy.UsesDESDissipation() && bool(buffers.cellTurbulentViscosity);
             if (des || (data->equation.HasRANS() && data->equation.RANS().ComponentNumber() == 2))
             {
-                DNDS_check_throw_info(gradients && data->wallDistance, "RANS auxiliary transport or DES shielding requires mean gradients and wall distance");
-                walls.emplace(data->wallDistance->AcquireRead());
+                DNDS_check_throw_info(gradients && data->metrics.WallDistance(), "RANS auxiliary transport or DES shielding requires mean gradients and wall distance");
+                walls.emplace(data->metrics.WallDistance()->AcquireRead());
                 wallValues = walls->HostView();
             }
             if (des)

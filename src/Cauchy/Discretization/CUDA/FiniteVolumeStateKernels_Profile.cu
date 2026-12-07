@@ -61,7 +61,7 @@ namespace DNDS::Cauchy::CUDA
             for (index iPoint = begin; iPoint < end; ++iPoint)
             {
                 const Vector3 point{geometry.points(iPoint, 0), geometry.points(iPoint, 1), geometry.points(iPoint, 2)};
-                const real weight = geometry.points(iPoint, 3);
+                const real weight = geometry.weights(iPoint, 0);
                 const auto exact = TryProfileValue(profile, primitive, gas, frame.WorldPoint(point), time);
                 if (!exact)
                     return exact.status.At(iCell, iPoint - begin);
@@ -125,7 +125,7 @@ namespace DNDS::Cauchy::CUDA
         geometry.ValidateDevice(context.device);
         R::ValidateViewDevices(context.device, means, scratch, result, completed);
         DNDS_check_throw_info(means.kind == R::RowLayoutKind::Table && means.Width() >= 5 && means.Width() <= 7 &&
-                                  geometry.offsets.RowCount() == means.RowCount() + 1 && geometry.cells.RowCount() >= means.RowCount() &&
+                                  geometry.offsets.RowCount() >= means.RowCount() + 1 && geometry.cells.RowCount() >= means.RowCount() &&
                                   scratch.RowCount() == StateReductionScratchRows(means.RowCount()) && result.RowCount() == 1 &&
                                   scratch.data != result.data && completed.RowCount() == 1 && std::isfinite(time),
                               "flow error reduction shape/placement differs");

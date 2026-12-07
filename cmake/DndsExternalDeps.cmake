@@ -436,7 +436,7 @@ if (MPI_CXX_FOUND)
     message(STATUS "MPI_CXX_INCLUDE_DIRS ${MPI_CXX_INCLUDE_DIRS}")
 endif()
 
-set(DNDS_INCLUDES ${PROJECT_SOURCE_DIR}/src  CACHE INTERNAL "Project Public Includes")
+set(DNDS_INCLUDES ${PROJECT_SOURCE_DIR}/src ${PROJECT_BINARY_DIR}/generated/include CACHE INTERNAL "Project Public Includes")
 
 # Canonical module-rooted includes only; historical Compat/Include forwarding
 # headers were retired in Plan 63-D.

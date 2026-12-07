@@ -1,5 +1,6 @@
 # running
 running
+/.env
 # building
 build*
 !scripts/build_amgx.py

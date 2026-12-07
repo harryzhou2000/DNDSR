@@ -1,3 +1,4 @@
+#include "DNDS/Core/IndexBounds.hpp"
 #include "Cauchy/Implicit/JacobianGeometry.hpp"
 
 namespace DNDS::Cauchy
@@ -38,10 +39,10 @@ namespace DNDS::Cauchy
                                       std::adjacent_find(row.begin(), row.end()) == row.end(),
                                   "Jacobian symbolic columns must be sorted and unique");
             columnLengths.push_back(row.size());
-            blocks += index(row.size());
+            blocks = IndexBounds::Add<LocalIndex>(blocks, row.size(), "Cauchy Jacobian block offsets");
         }
-        _columns = Runtime::Array<index>(Runtime::RowLayout::Ragged(columnLengths));
-        _blockOffsets = Runtime::Array<index>(Runtime::RowLayout::Dense(index(columns.size()) + 1, 1));
+        _columns = Runtime::Array<LocalIndex>(Runtime::RowLayout::Ragged(columnLengths));
+        _blockOffsets = Runtime::Array<LocalIndex>(Runtime::RowLayout::Dense(index(columns.size()) + 1, 1));
         std::vector<size_t> lengths(blocks, 0);
         const auto columnSlot = [&](index iCell, index other)
         {
@@ -60,7 +61,7 @@ namespace DNDS::Cauchy
             {
                 offsets(iCell, 0) = first;
                 for (index j = 0; j < index(columns[iCell].size()); ++j)
-                    c(iCell, j) = columns[iCell][j];
+                    c(iCell, j) = IndexBounds::Cast<LocalIndex>(columns[iCell][j], "Cauchy Jacobian column");
                 const auto faces = topology.CellFaces(iCell);
                 for (rowsize slot = 0; slot < faces.size(); ++slot)
                 {
@@ -72,7 +73,7 @@ namespace DNDS::Cauchy
             }
             offsets(index(columns.size()), 0) = first;
         }
-        _incidences = Runtime::Array<index>(Runtime::RowLayout::Ragged(lengths));
+        _incidences = Runtime::Array<LocalIndex>(Runtime::RowLayout::Ragged(lengths));
         {
             const auto offsetsRead = _blockOffsets.Read();
             const auto offsets = offsetsRead.View<Runtime::FixedRows<1>>();

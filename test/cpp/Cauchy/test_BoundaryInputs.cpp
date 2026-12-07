@@ -170,7 +170,6 @@ TEST_CASE("VR wall target selection preserves the selected physical boundary equ
         settings.numerics.faceFallback = false;
         settings.numerics.reconstructionIterations = 1;
         settings.numerics.cfv.maxOrder = 3;
-        settings.numerics.cfv.boundaryDerivativeWeights = {1, 0, 0, 0};
         const auto equation = C::EquationSystem::Resolve(settings.equation);
         C::FiniteVolume fv(mesh, settings, equation);
         const auto plan = DNDS::CFV::VariationalReconstructionPlan::ConstructRecCoeff(fv.Metrics(), settings.numerics.cfv);

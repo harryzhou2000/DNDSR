@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 #include "DNDS/Core/NumericalStatus.hpp"
 #include "Cauchy/Discretization/LimitedVREvaluation.hpp"
 #include "Cauchy/Discretization/FiniteVolumeViews.hpp"
@@ -12,7 +13,7 @@ namespace DNDS::Cauchy::CPU
     NumericalStatus BuildLVRFaceSensors(FiniteVolumeStencilView stencil, RHSFieldView means,
                                         RHSFieldView gradients, RHSFieldView raw, int dimension, index flowFirst,
                                         const PerfectGas &, const ThermalBounds &, const CFV::LimitedVRKernelParameters &,
-                                        RHSOutputView sensors, Runtime::RowSelection) noexcept;
+                                        RHSOutputView sensors, LocalRowSelection) noexcept;
     /// Deterministic cell gather through canonical cell-face incidences.
     /// Repeated self-periodic incidences retain their semantic multiplicity.
     void GatherLVRBranches(FiniteVolumeStencilView stencil, RHSScalarView sensors, RHSOutputView branches,

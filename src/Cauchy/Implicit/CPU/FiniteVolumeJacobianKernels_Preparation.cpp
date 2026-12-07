@@ -299,7 +299,7 @@ namespace DNDS::Cauchy::CPU
                 }
                 else
                 {
-                    if (sample.jacobianColumn == UnInitIndex)
+                    if (sample.jacobianColumn < 0)
                         return NumericalStatus{NumericalError::InvalidInput}.At(iCell, sample.point);
                     auto destination = (*b)(iCell, sample.jacobianColumn);
                     addFaceBlock(sample, weight, destination);

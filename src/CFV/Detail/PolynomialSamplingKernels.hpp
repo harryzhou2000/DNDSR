@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Config/IndexWidths.hpp"
 
 #include "DNDS/Runtime/Array/ArrayView.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
@@ -6,7 +7,7 @@
 
 namespace DNDS::CFV::Detail
 {
-    using SamplingIndices = Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+    using SamplingIndices = Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using SamplingTable = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using SamplingField = Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     using SamplingOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
@@ -57,7 +58,7 @@ namespace DNDS::CFV::Detail
     /// Keep this out of the generic derivative sampler's translation unit:
     /// value specializations must not enlarge its numerical loop body.
     bool TryEvaluateCachedOwnedTable(
-        Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> cells,
+        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> cells,
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows> mean,
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows> coefficients,
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows> basis,

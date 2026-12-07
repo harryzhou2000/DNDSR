@@ -245,7 +245,7 @@ namespace DNDS::Cauchy::CUDA
         policy.Validate();
         R::ValidateViewDevices(context.device, means, offsets, status);
         DNDS_check_throw_info(means.kind == R::RowLayoutKind::Table && means.Width() == policy.components &&
-                                  offsets.RowCount() == means.RowCount() + 1 && status.RowCount() == means.RowCount(),
+                                  offsets.RowCount() >= means.RowCount() + 1 && status.RowCount() == means.RowCount(),
                               "CUDA PP input shape/layout differs");
     }
     void ValidateReconstructionMeans(R::ExecutionContext c, PolynomialPositivityRequest r) { Launch<Operation::ValidateMeans>(c, r); }

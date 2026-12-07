@@ -126,7 +126,9 @@ namespace DNDS::CFV
             .def_readwrite("faceIntegrationOrder", &FiniteVolumeMetricOptions::faceIntegrationOrder)
             .def_readwrite("geometryOrder", &FiniteVolumeMetricOptions::geometryOrder)
             .def_readwrite("axisymmetric", &FiniteVolumeMetricOptions::axisymmetric)
-            .def_readwrite("collectivePreflight", &FiniteVolumeMetricOptions::collectivePreflight);
+            .def_readwrite("collectivePreflight", &FiniteVolumeMetricOptions::collectivePreflight)
+            .def_readwrite("wbapMirrorZones", &FiniteVolumeMetricOptions::wbapMirrorZones,
+                           "Physical mesh zone IDs with stationary slip-wall reflection in gradient and modal WBAP.");
         py::class_<FiniteVolumePlan>(m, "FiniteVolumePlan")
             .def_static("ConstructMetrics", py::overload_cast<ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions>(&FiniteVolumePlan::ConstructMetrics),
                         py::arg("mesh"), py::arg("options"), "Collective metric preparation with named options.")

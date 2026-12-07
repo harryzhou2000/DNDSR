@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Implicit/JacobianRowBatches.hpp"
 
 #include "DNDS/Core/NumericalStatus.hpp"
@@ -224,7 +225,7 @@ namespace DNDS::Cauchy::CPU
     };
     void EvaluateFlowJacobianBlock(const FlowJacobianView &, const PerfectGas &, index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output);
     void ApplyFlowJacobianBlock(const FlowJacobianView &, const PerfectGas &, index iRow, index iBlock, JacobianInput input, Eigen::Ref<Eigen::VectorXd> output);
-    NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparation &, const PerfectGas &, const Riemann::RiemannFlux &, Runtime::RowSelection) noexcept;
+    NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparation &, const PerfectGas &, const Riemann::RiemannFlux &, LocalRowSelection) noexcept;
     void FreezeFlowJacobian(RHSFlowFieldView mean, RHSScalarView radius,
                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<5>> frozenMean,
                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows> frozenRadius);

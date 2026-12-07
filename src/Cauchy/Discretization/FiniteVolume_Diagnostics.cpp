@@ -53,7 +53,7 @@ namespace DNDS::Cauchy
             }
             DNDS_check_throw_info(lane.Context().device == Device(), "boundary force needs a matching execution stream");
             if (!work.boundaryForceReduction) work.boundaryForceReduction.emplace(lane.Context());
-            force = work.boundaryForceReduction->Evaluate(engine, lane, _data->stencil, _data->boundaryFaces, work.boundaryMomentumFlux, walls); });
+            force = work.boundaryForceReduction->Evaluate(engine, lane, _data->stencil, _data->BoundaryFaces(), work.boundaryMomentumFlux, walls); });
         Reductions().Reduce<Runtime::Reduction::Sum>(SpanView<real>{force.data(), 3});
         return force;
     }

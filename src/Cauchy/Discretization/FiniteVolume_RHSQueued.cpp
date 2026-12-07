@@ -31,7 +31,8 @@ namespace DNDS::Cauchy
         R::Array<NumericalStatus> faceStatus, cellStatus, partial, result;
         // Allocated only on the first standalone replay, then reused under the workspace session.
         std::array<std::optional<R::Array<NumericalStatus>>, 2> preparedStatusHost;
-        R::Array<index> fallbackCounts, emptySelection;
+        R::Array<index> fallbackCounts;
+        R::Array<LocalIndex> emptySelection;
         int submittedRegions = 0;
         bool pending = false;
         std::array<std::optional<Algebra::ArrayInputCache>, 6> inputCaches;
@@ -126,14 +127,13 @@ namespace DNDS::Cauchy
                 view.basis = basis->PointBasisView();
                 view.hasBasis = true;
             }
-            if (owner->wallDistance)
+            if (owner->metrics.WallDistance())
             {
-                walls.emplace(owner->wallDistance->AcquireRead(context));
+                walls.emplace(owner->metrics.WallDistance()->AcquireRead(context));
                 const auto wall = walls->View();
                 view.wallMean = {wall.cellMean.data, wall.cellMean.offsets, wall.cellMean.rows, wall.cellMean.width,
                                  wall.cellMean.stride, wall.cellMean.sizes, wall.cellMean.kind, wall.cellMean.device};
-                view.wallFaces = {wall.faces.data, wall.faces.offsets, wall.faces.rows, wall.faces.width,
-                                  wall.faces.stride, wall.faces.sizes, wall.faces.kind, wall.faces.device};
+                view.wallFaces = wall.faces;
                 view.hasWall = true;
             }
             geometry.emplace(view, context);
@@ -167,8 +167,11 @@ namespace DNDS::Cauchy
             cellStatus = R::Array<NumericalStatus>(R::RowLayout::Dense(cells, 1), device);
             partial = R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(cells + 1), 1), device);
             result = R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), device);
-            fallbackCounts = R::Array<index>(R::RowLayout::Dense(faces, 1), device);
-            emptySelection = R::Array<index>(R::RowLayout::Dense(0, 1), device);
+            // ACM has no thermodynamic face fallback. Its former face-sized
+            // all-zero array had no consumer; the shared kernel API accepts
+            // an empty count output for this profile.
+            fallbackCounts = R::Array<index>(R::RowLayout::Dense(controls.mechanical ? 0 : faces, 1), device);
+            emptySelection = R::Array<LocalIndex>(R::RowLayout::Dense(0, 1), device);
             faceStatus.SetName("Cauchy/fluxFaceStatus", DNDS_ALLOCATION_SITE());
             cellStatus.SetName("Cauchy/fluxCellStatus", DNDS_ALLOCATION_SITE());
             partial.SetName("Cauchy/fluxStatusPartials", DNDS_ALLOCATION_SITE());
@@ -184,8 +187,10 @@ namespace DNDS::Cauchy
                 // only these compact index arrays, never geometry or states.
                 const auto hostFaces = owner->stencil.stencilFaces.To(R::Device::Host(), context);
                 const auto hostOffsets = owner->metrics.FaceOffsets().To(R::Device::Host(), context);
-                const auto read = hostFaces.Read(), offsetsRead = hostOffsets.Read();
-                const auto ids = read.View<R::FixedRows<1>>(), offsets = offsetsRead.View<R::FixedRows<1>>();
+                const auto read = hostFaces.Read();
+                const auto offsetsRead = hostOffsets.Read();
+                const auto ids = read.View<R::FixedRows<1>>();
+                const auto offsets = offsetsRead.View<R::FixedRows<1>>();
                 std::vector<index> counts(static_cast<size_t>(faces));
                 for (index iFace = 0; iFace < faces; ++iFace)
                     counts[size_t(iFace)] = offsets(ids(iFace, 0) + 1, 0) - offsets(ids(iFace, 0), 0);

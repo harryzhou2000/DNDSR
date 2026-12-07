@@ -1,4 +1,6 @@
 #pragma once
+#include "CFV/Plans/QuadratureLayout.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSFacePackages.hpp"
 
@@ -18,7 +20,7 @@ namespace DNDS::Cauchy::CUDA
     using RHSInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using RHSOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using RHSField = Runtime::PairReadView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
-    using RHSIndices = Runtime::RowSelection;
+    using RHSIndices = LocalRowSelection;
     using RHSStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
     /// Immutable borrowed numerical geometry; no field values, physics workers
@@ -28,14 +30,14 @@ namespace DNDS::Cauchy::CUDA
     struct RHSGeometry
     {
         FiniteVolumeStencilView stencil;
-        Runtime::ArrayView<const index, false, Runtime::FixedRows<1>> faceOffsets;
+        Runtime::ArrayView<const CFV::LocalIndex, false, Runtime::FixedRows<1>> faceOffsets;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellCent;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellBary;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<7>> quadrature;
         CFV::ReconstructionPointBasisView basis;
         Runtime::ArrayView<const PerfectGasBoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> wallMean;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::CSRRows> wallFaces;
+        CFV::SampledScalarRows<const real> wallFaces;
         bool hasBasis = false, hasWall = false;
         Runtime::ArrayView<const ACM::SpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acm;
         Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acmBC;
@@ -150,6 +152,8 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Policy> high, low;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> wallForce;
         RHSStatus status;
+        /// One count per face for compressible fallback; optional for ACM,
+        /// which publishes zeros if the caller requests this output.
         Runtime::ArrayView<index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> fallbackCounts;
     };
     using RHSFaceOutputs = RHSFaceOutputsT<>;

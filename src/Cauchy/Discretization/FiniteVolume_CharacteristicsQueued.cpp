@@ -2,6 +2,7 @@
 #include "Cauchy/Discretization/CPU/FiniteVolumeReconstructionKernels.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeCharacteristicKernels.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeStateKernels.hpp"
+#include "Cauchy/Discretization/CUDA/FiniteVolumeGradientKernels.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
 
@@ -17,6 +18,26 @@ namespace DNDS::Cauchy
     void FiniteVolume::Workspace::BuildCharacteristicStorage()
     {
         characteristicEmpty = R::Array<real>(R::RowLayout::Dense(0, 1), owner->metrics.Device());
+        characteristicFlagsEmpty = R::Array<int>(R::RowLayout::Dense(0, 1), owner->metrics.Device());
+        characteristicStatusEmpty = R::Array<NumericalStatus>(R::RowLayout::Dense(0, 1), owner->metrics.Device());
+#ifdef DNDS_USE_CUDA
+        if (inlineGradientCharacteristics)
+        {
+            const auto device = owner->metrics.Device();
+            const index core = owner->settings.execution.overlap ? index(owner->partition.Core().size()) : 0;
+            const index rows = CUDA::GradientPositivitySummaryRows(core) + CUDA::GradientPositivitySummaryRows(owner->metrics.NumCell() - core);
+            inlineCharacteristicStorage.emplace(InlineCharacteristicStorage{
+                R::Array<NumericalStatus>(R::RowLayout::Dense(rows, 1), device),
+                R::Array<NumericalStatus>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(rows), 1), device),
+                R::Array<NumericalStatus>(R::RowLayout::Dense(1, 1), device),
+                R::Array<NumericalStatus>(R::RowLayout::Dense(0, 1), device),
+                R::Array<int>(R::RowLayout::Dense(rows, 1), device),
+                R::Array<index>(R::RowLayout::Dense(std::max<index>(1, std::min<index>(256, (rows + 127) / 128)), 1), device),
+                R::Array<index>(R::RowLayout::Dense(1, 1), device)});
+            inlineCharacteristicStorage->status.SetName("Cauchy/gradient/inlineCharacteristicStatusPartials", DNDS_ALLOCATION_SITE());
+            inlineCharacteristicStorage->flags.SetName("Cauchy/gradient/inlineCharacteristicFallbackPartials", DNDS_ALLOCATION_SITE());
+        }
+#endif
         if ((!flowCharacteristic && !gradientFlowCharacteristic && !gradientFlowCompact) || owner->metrics.Device() == R::Device::Host())
             return;
 #ifdef DNDS_USE_CUDA
@@ -40,6 +61,24 @@ namespace DNDS::Cauchy
 #else
         DNDS_check_throw_info(false, "CUDA characteristics are not built");
 #endif
+    }
+
+    std::shared_ptr<FiniteVolume::Workspace::CharacteristicSubmission>
+    FiniteVolume::Workspace::FinalizeInlineCharacteristics(R::EagerEngine &engine, const R::ExecutionStream &stream)
+    {
+        DNDS_check_throw_info(inlineCharacteristicStorage, "inline characteristic summaries missing");
+        auto record = std::make_shared<CharacteristicSubmission>();
+#ifdef DNDS_USE_CUDA
+        auto &storage = *inlineCharacteristicStorage;
+        R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto rows, auto empty, auto partial, auto result)
+                        { CUDA::ReduceNumericalStatus(context, rows, empty, partial, result); }, R::ReadAs<R::FixedRows<1>>(storage.status), R::ReadAs<R::FixedRows<1>>(storage.empty), R::WriteAs<R::FixedRows<1>>(storage.partial), R::WriteAs<R::FixedRows<1>>(storage.result));
+        R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto flags, auto partial, auto count)
+                        { CUDA::ReduceCharacteristicFallbacks(context, flags, partial, count); }, R::ReadAs<R::FixedRows<1>>(storage.flags), R::WriteAs<R::FixedRows<1>>(storage.countPartial), R::WriteAs<R::FixedRows<1>>(storage.count));
+        AppendPreparationStatus(engine, stream, storage.result);
+        record->inlineCount = storage.count;
+        record->resultEpoch = storage.count.MutationEpoch();
+#endif
+        return record;
     }
 
     std::shared_ptr<FiniteVolume::Workspace::CharacteristicSubmission>
@@ -81,10 +120,10 @@ namespace DNDS::Cauchy
             const auto pin = std::make_shared<Inputs>(*owner);
             auto &storage = *characteristicDevice;
             const auto &field = state.CoupledField();
-            R::SubmitArrays(engine, stream, [pin, gas = owner->equation.Gas()](R::ExecutionContext context, auto owned, auto ghost, auto left, auto right, auto status, auto flags, auto compact)
+            R::SubmitArrays(engine, stream, [pin, gas = owner->equation.Gas(), checkInverse = owner->settings.numerics.characteristicFallbackCheck](R::ExecutionContext context, auto owned, auto ghost, auto left, auto right, auto status, auto flags)
                             { CUDA::PrepareFaceCharacteristicMatrices(context,
                                                                       {pin->stencil.KernelDescriptor()},
-                                                                      {owned, ghost}, gas, left, right, status, flags, compact); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(field.Ghost()), R::WriteAs<R::TableRows>(forward), R::WriteAs<R::TableRows>(inverse), R::WriteAs<R::FixedRows<1>>(storage.status), R::WriteAs<R::FixedRows<1>>(storage.flags), R::WriteAs<R::TableRows>(compact));
+                                                                      {owned, ghost}, gas, left, right, status, flags, checkInverse); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(field.Ghost()), R::WriteAs<R::TableRows>(forward), R::WriteAs<R::TableRows>(inverse), R::WriteAs<R::FixedRows<1>>(storage.status), R::WriteAs<R::FixedRows<1>>(storage.flags));
             R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto rows, auto empty, auto partial, auto result)
                             { CUDA::ReduceNumericalStatus(context, rows, empty, partial, result); }, R::ReadAs<R::FixedRows<1>>(storage.status), R::ReadAs<R::FixedRows<1>>(storage.empty), R::WriteAs<R::FixedRows<1>>(storage.partial), R::WriteAs<R::FixedRows<1>>(storage.result));
             R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto flags, auto partial, auto result)
@@ -182,7 +221,8 @@ namespace DNDS::Cauchy
             R::ValidateViewDevices(context.device, means, left, right);
             if (thermal) thermal->values.ValidateDevice(context.device);
             record->fallbacks = RequireNumericalSuccess(CPU::PrepareFaceCharacteristicMatrices(
-                pin->stencil.View(), means, first, left, right, pin->gas, thermal, table(outputs[2])), "queued characteristics");
+                pin->stencil.View(), means, first, left, right, pin->gas, thermal, table(outputs[2]),
+                pin->owner->settings.numerics.characteristicFallbackCheck), "queued characteristics");
             if (pin->owner->settings.numerics.characteristicDiagnostics && left.RowCount())
                 RequireNumericalSuccess(CPU::ValidateFaceCharacteristicMatrices(left.ConstView(), right.ConstView()),
                                         "characteristic inverse diagnostic");
@@ -193,7 +233,14 @@ namespace DNDS::Cauchy
     void FiniteVolume::Workspace::PublishCharacteristics(const std::shared_ptr<CharacteristicSubmission> &record)
     {
         DNDS_check_throw_info(record && !record->published, "characteristic result missing or already published");
-        if (record->device)
+        if (record->inlineCount)
+        {
+            DNDS_check_throw_info(record->inlineCount->Storage().IsIdle() && record->inlineCount->MutationEpoch() == record->resultEpoch,
+                                  "inline characteristic count is not ready");
+            const auto count = record->inlineCount->To(R::Device::Host());
+            record->fallbacks = count.Read().View()(0, 0);
+        }
+        else if (record->device)
         {
             const auto &storage = *record->device;
             DNDS_check_throw_info(storage.result.Storage().IsIdle() && storage.count.Storage().IsIdle() &&

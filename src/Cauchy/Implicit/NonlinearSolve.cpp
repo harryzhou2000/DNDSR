@@ -343,6 +343,29 @@ namespace DNDS::Cauchy
         data.phase = Data::Phase::Idle;
     }
 
+    void NonlinearSession::ValidateRebind(const NonlinearSession &replacement) const
+    {
+        DNDS_check_throw_info(_data && replacement._data &&
+                                  (_data->phase == Data::Phase::Idle || _data->phase == Data::Phase::Complete) &&
+                                  (replacement._data->phase == Data::Phase::Idle || replacement._data->phase == Data::Phase::Complete),
+                              "nonlinear migration requires a published iteration boundary");
+        auto &next = *replacement._data;
+        DNDS_check_throw_info(_data->stage == next.stage &&
+                                  _data->policy->Descriptor().Metadata() == next.policy->Descriptor().Metadata() &&
+                                  _data->report.residual.size() == next.report.residual.size(),
+                              "nonlinear migration changed stage, policy or equation components");
+    }
+    void NonlinearSession::RebindNumerics(NonlinearSession replacement)
+    {
+        ValidateRebind(replacement);
+        auto &next = *replacement._data;
+        _data->problem = std::move(next.problem);
+        _data->rank = next.rank;
+        // PublishState writes the migrated controller record, but never resets
+        // the live convergence monitor or replays an observation/CFL update.
+        _data->PublishState(_data->phase == Data::Phase::Complete);
+    }
+
     void NonlinearSession::UpdateSettings(const ImplicitSettings &settings, bool updatePseudoCFL)
     {
         DNDS_check_throw_info(_data, "empty nonlinear session");
@@ -463,6 +486,8 @@ namespace DNDS::Cauchy
             _interrupted = stopAfterCorrection();
         for (auto reference : domains)
             reference.get().FinishIteration(terminal);
+        if (afterPublication)
+            afterPublication(_iteration, terminal);
         if (!terminal)
             ++_iteration;
         return terminal || _interrupted;

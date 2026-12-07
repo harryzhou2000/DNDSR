@@ -21,11 +21,11 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(!_data->hasLocalInterfaceRows || incoming,
                               "mean gradient requires its face-center interface section");
         if (incoming)
-            DNDS_check_throw_info(incoming->RowCount() == _data->boundaryFaces.RowCount() &&
+            DNDS_check_throw_info(incoming->RowCount() == _data->BoundaryFaces().RowCount() &&
                                       incoming->Layout().Width() == state.ComponentNumber() &&
                                       incoming->GetDevice() == Device() && !incoming->Layout().IsVariable(),
                                   "mean-gradient interface center section shape or placement differs");
-        if (!_data->boundaryFaces.RowCount())
+        if (!_data->BoundaryFaces().RowCount())
             return;
         if (Device().space == R::MemorySpace::CUDA)
         {
@@ -54,7 +54,7 @@ namespace DNDS::Cauchy
             index components = 0, ransFirst = -1, incoming = -1;
             Inputs(std::shared_ptr<const Data> data, std::optional<Physics::Chemistry::ChemicalWorkerPool> pool)
                 : owner(std::move(data)),
-                  stencil(owner->stencil.Read()), faces(owner->boundaryFaces.Read()),
+                  stencil(owner->stencil.Read()), faces(owner->BoundaryFaces().Read()),
                   workers(std::move(pool))
             {
                 if (owner->equation.HasRANS() && owner->equation.RANS().ComponentNumber() == 2)
@@ -119,6 +119,6 @@ namespace DNDS::Cauchy
             RequireNumericalSuccess(CPU::FillBoundaryTraces(request,
                 {pin->owner->boundaryConditions.data(), index(pin->owner->boundaryConditions.size())},
                 pin->owner->boundaryPoint, SpanView<CPU::BoundaryTraceWorkerScratch>{workers.data(), index(workers.size())}),
-                "queued mean-gradient boundary"); }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? _data->wallDistance->CellMeans() : _data->deviceEmpty)));
+                "queued mean-gradient boundary"); }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty)));
     }
 }

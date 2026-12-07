@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 
@@ -9,7 +10,7 @@ namespace DNDS::Cauchy
     /// addition and publication each occur once around these disjoint flux rows.
     class JacobianRowBatches
     {
-        std::array<Runtime::RowSelection, 2> _rows;
+        std::array<LocalRowSelection, 2> _rows;
         unsigned _size = 1;
 
     public:

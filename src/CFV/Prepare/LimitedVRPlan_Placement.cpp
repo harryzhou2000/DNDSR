@@ -14,9 +14,7 @@ namespace DNDS::CFV
         auto result = *this;
         result._metrics = std::move(metrics);
         const auto device = result.Device();
-        result._offsets = _offsets.To(device, context);
-        const auto sharedNeighbors = result._metrics.SharedFaceNeighbors();
-        result._neighbors = sharedNeighbors ? *sharedNeighbors : _neighbors.To(device, context);
+        result._neighbors = result._metrics.PackedFaceNeighbors(_neighbors.RowCount());
         result._boundary = _boundary.To(device, context);
         result._regionRows.Place(context, "CFV/limitedVR");
         result._empty = Runtime::Array<real>(Runtime::RowLayout::Dense(0, 0), device);

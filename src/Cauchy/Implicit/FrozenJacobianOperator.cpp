@@ -46,11 +46,9 @@ namespace DNDS::Cauchy
         for (const auto *array : {&_values.pressure, &_values.pressureDerivative, &_values.radius, &_values.magnitudes})
             DNDS_check_throw_info(array->Layout().Kind() == R::RowLayoutKind::Table, "frozen Jacobian publication requires AoS tables");
     }
-    SpanView<const index> FrozenJacobianOperator::ColumnRow(index iRow) const
+    LinearColumnsView::Row FrozenJacobianOperator::ColumnRow(index iRow) const
     {
-        const auto row = _geometry->_columnRead.View().columns[iRow];
-        DNDS_check_throw_info(!row.narrow, "evaluated Jacobian column span requires its native wide geometry");
-        return {row.wide, row.size()};
+        return _geometry->_columnRead.View().columns[iRow];
     }
     void FrozenJacobianOperator::EvaluateBlock(index, index, Eigen::Ref<Eigen::MatrixXd>) const
     {

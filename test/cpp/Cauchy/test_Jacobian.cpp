@@ -147,6 +147,71 @@ TEST_CASE("Scheme A characteristic action reproduces the differentiated mechanic
     }
 }
 
+TEST_CASE("ACM passive scalar columns agree with full flux differences and analytic convection diffusion")
+{
+    const auto check = [](auto width)
+    {
+        constexpr int Cn = decltype(width)::value;
+        using State = std::array<double, Cn>;
+        for (bool roe : {false, true})
+            for (int seed = 0; seed < 12; ++seed)
+            {
+                CAPTURE(Cn);
+                CAPTURE(roe);
+                CAPTURE(seed);
+                C::ACM::Parameters parameters;
+                parameters.roe = roe;
+                parameters.alpha = .2;
+                parameters.beta2 = 3;
+                parameters.entropyFix = .1;
+                const std::array<double, 3> normal{.6, 0, .8};
+                State left{}, right{};
+                for (int j = 0; j < Cn; ++j)
+                {
+                    left[j] = .2 + .11 * std::sin(.3 * (j + 1) * (seed + 1));
+                    right[j] = -.1 + .19 * std::cos(.7 * (j + 1) * (seed + 1));
+                }
+                const double grid = -.4 + .08 * seed, viscous = .017, weight = .73;
+                Eigen::Matrix<double, Cn, Cn> a = Eigen::Matrix<double, Cn, Cn>::Zero(), b = a;
+                REQUIRE(C::ACM::AddACMScalarColumns<Cn>(parameters, left, right, normal, grid, viscous, weight, a, b));
+                State flux{};
+                C::ACM::NumericalFlux(parameters, left, right, normal, flux, Cn, grid);
+                const double transport = flux[3] - grid;
+                const auto evaluate = [&](const State &l, const State &r)
+                {
+                    State out{};
+                    C::ACM::NumericalFlux(parameters, l, r, normal, out, Cn, grid);
+                    for (int i = 0; i < Cn; ++i)
+                        if (i != 3)
+                            out[i] -= viscous * (r[i] - l[i]);
+                    return out;
+                };
+                for (int j = 4; j < Cn; ++j)
+                    for (bool own : {false, true})
+                    {
+                        auto plus = own ? left : right, minus = plus;
+                        // A larger independent difference step avoids using
+                        // the production perturbation as its own oracle.
+                        plus[j] += 1e-5;
+                        minus[j] -= 1e-5;
+                        const auto fp = own ? evaluate(plus, right) : evaluate(left, plus);
+                        const auto fm = own ? evaluate(minus, right) : evaluate(left, minus);
+                        const double derivative = own ? (transport >= 0 ? transport : 0) + viscous
+                                                      : (transport < 0 ? transport : 0) - viscous;
+                        for (int i = 0; i < Cn; ++i)
+                        {
+                            const double numerical = weight * (fp[i] - fm[i]) / (plus[j] - minus[j]);
+                            const double expected = i == j ? weight * derivative : 0;
+                            CHECK(numerical == doctest::Approx(expected).epsilon(2e-8).scale(1));
+                            CHECK((own ? a(i, j) : b(i, j)) == doctest::Approx(expected).epsilon(2e-8).scale(1));
+                        }
+                    }
+            }
+    };
+    check(std::integral_constant<int, 5>{});
+    check(std::integral_constant<int, 6>{});
+}
+
 TEST_CASE("Rotational periodic ACM matrix differentiates the production face residual in stored axes")
 {
     auto mesh = CFVTest::Sector(mpi);

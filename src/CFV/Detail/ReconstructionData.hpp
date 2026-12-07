@@ -32,6 +32,7 @@ namespace DNDS::CFV::Detail
         mutable std::optional<Geom::EntityWorkPartition> workPartition;
         int dim, intOrder, faceIntOrder, geometryOrder;
         bool axisymmetric;
+        FiniteVolumeMetricOptions options;
         // Separate semantic cell geometry arrays (no raw column packing).
         Runtime::Array<real> cellVolume;
         Runtime::Array<real> cellCent;
@@ -41,6 +42,11 @@ namespace DNDS::CFV::Detail
         // Principal-axis inertia maximum extent (used by DES and VR CellMax).
         Runtime::Array<real> cellMaxLenScale;
         Runtime::Array<real> cellSmoothScaleFactors; // owned cells only
+        mutable std::once_flag cellFaceOffsetsOnce;
+        mutable std::optional<Runtime::Array<LocalIndex>> cellFaceOffsets;
+        std::optional<WallDistanceSamples> wallDistance;
+        std::map<int, CellQuadrature> cellQuadratures;
+        Runtime::Array<real> facePenaltyDistances{Runtime::RowLayout::Dense(0, 1)};
         // Integral (x-bary_r)*dA divided by radial volume, used by the weighted
         // divergence identity in axisymmetric Green-Gauss. Zero rows otherwise.
         Runtime::Array<real> radialMoment;
@@ -50,9 +56,33 @@ namespace DNDS::CFV::Detail
         Runtime::Array<real> faceCent;
         Runtime::Array<real> faceMeanNorm;
         Runtime::Array<real> faceArea;
-        Runtime::Array<index> faceOffsets;
+        QuadratureLayout faceOffsets;
         Runtime::Array<uint8_t> facePeriodicCodes;
         Runtime::Array<FacePeriodicParameters> periodicParameters;
+        struct BoundaryFlags
+        {
+            std::vector<int> zones;
+            Runtime::Array<std::uint8_t> flags;
+            Runtime::Array<LocalIndex> cellStarts;
+            Runtime::Array<std::uint8_t>::ReadLease flagsRead;
+            Runtime::Array<LocalIndex>::ReadLease startsRead;
+            Runtime::Array<real>::ReadLease normalsRead;
+
+            BoundaryFlags(std::vector<int> selectedZones, Runtime::Array<std::uint8_t> values, Runtime::Array<LocalIndex> starts,
+                          const Runtime::Array<real> &normals, Runtime::ExecutionContext context)
+                : zones(std::move(selectedZones)), flags(std::move(values)), cellStarts(std::move(starts)), flagsRead(flags.Read(context)),
+                  startsRead(cellStarts.Read(context)), normalsRead(normals.Read(context))
+            {
+                flags.SetName("CFV/boundary/flags", DNDS_ALLOCATION_SITE());
+                cellStarts.SetName("CFV/boundary/cellStarts", DNDS_ALLOCATION_SITE());
+            }
+            BoundaryFaceFlagsView View() const
+            {
+                return {flagsRead.View<Runtime::FixedRows<1>>().data, startsRead.View<Runtime::FixedRows<1>>().data,
+                        normalsRead.View<Runtime::FixedRows<3>>().data};
+            }
+        };
+        std::shared_ptr<const BoundaryFlags> boundaryFlags;
         /// Canonical incidence-only placement. It shares host native arrays
         /// and copies only the requested topology when placed on a device.
         /// Operator read scopes pin the source generation through queued use.
@@ -66,10 +96,24 @@ namespace DNDS::CFV::Detail
         {
             topology.emplace(Geom::CellFaceIncidenceStorage::Capture(mesh));
         }
+        // A new optional-attribute publication shares unchanged semantic
+        // attributes. It never relabels or copies their numerical payloads.
+        FiniteVolumeData(const FiniteVolumeData &source)
+            : mesh(source.mesh), stamp(source.stamp), cells(source.cells), communication(source.communication),
+              dofs(source.dofs), halo(source.halo), workPartition(source.workPartition),
+              dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder), geometryOrder(source.geometryOrder),
+              axisymmetric(source.axisymmetric), options(source.options), cellVolume(source.cellVolume), cellCent(source.cellCent),
+              cellBary(source.cellBary), cellScale(source.cellScale), cellMaxLenScale(source.cellMaxLenScale),
+              cellSmoothScaleFactors(source.cellSmoothScaleFactors), cellFaceOffsets(source.cellFaceOffsets),
+              wallDistance(source.wallDistance), cellQuadratures(source.cellQuadratures), facePenaltyDistances(source.facePenaltyDistances),
+              radialMoment(source.radialMoment), faceQuadrature(source.faceQuadrature), faceCent(source.faceCent),
+              faceMeanNorm(source.faceMeanNorm), faceArea(source.faceArea), faceOffsets(source.faceOffsets),
+              facePeriodicCodes(source.facePeriodicCodes), periodicParameters(source.periodicParameters),
+              boundaryFlags(source.boundaryFlags), topology(source.topology) {}
         FiniteVolumeData(const FiniteVolumeData &source, Runtime::Device device, Runtime::ExecutionContext context)
             : mesh(source.mesh), stamp(source.stamp), cells(source.cells), communication(source.communication),
               dofs(source.dofs), halo(source.halo), workPartition(source.workPartition),
-              dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder), geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric),
+              dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder), geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options),
               cellVolume(source.cellVolume.To(device, context)),
               cellCent(source.cellCent.To(device, context)),
               cellBary(source.cellBary.To(device, context)),
@@ -84,8 +128,24 @@ namespace DNDS::CFV::Detail
               faceOffsets(source.faceOffsets.To(device, context)),
               facePeriodicCodes(source.facePeriodicCodes.To(device, context)),
               periodicParameters(source.periodicParameters.To(device, context)),
-              topology(source.topology->Placed(device, context))
+              topology(source.topology ? std::make_optional(source.topology->Placed(device, context)) : std::nullopt)
         {
+            if (source.boundaryFlags)
+                boundaryFlags = std::make_shared<BoundaryFlags>(source.boundaryFlags->zones, source.boundaryFlags->flags.To(device, context),
+                                                                source.boundaryFlags->cellStarts.To(device, context), faceMeanNorm, context);
+            if (source.cellFaceOffsets)
+            {
+                cellFaceOffsets.emplace(source.cellFaceOffsets->To(device, context));
+                cellFaceOffsets->SetName("CFV/metrics/cellFaceOffsets", DNDS_ALLOCATION_SITE());
+            }
+            for (const auto &[order, rule] : source.cellQuadratures)
+                cellQuadratures.emplace(order, rule.Placed(device, context));
+            if (source.wallDistance)
+                wallDistance = source.wallDistance->Placed(device, context,
+                                                           &cellQuadratures.at(source.wallDistance->IntegrationOrder()).PointLayout(),
+                                                           source.wallDistance->IntegrationOrder() == faceIntOrder ? &faceOffsets : nullptr);
+            facePenaltyDistances = source.facePenaltyDistances.To(device, context);
+            facePenaltyDistances.SetName("CFV/metrics/facePenaltyDistances", DNDS_ALLOCATION_SITE());
             cellVolume.SetName("CFV/metrics/cellVolume", DNDS_ALLOCATION_SITE());
             cellCent.SetName("CFV/metrics/cellCent", DNDS_ALLOCATION_SITE());
             cellBary.SetName("CFV/metrics/cellBary", DNDS_ALLOCATION_SITE());
@@ -114,7 +174,7 @@ namespace DNDS::CFV::Detail
         std::optional<Geom::EntityWorkPartition> workPartition;
         Runtime::RowSelectionShape coreRows, dependentRows;
         // Inverse logical order for split SOR. Independent of physical row order.
-        std::vector<index> coreFirstPosition;
+        std::vector<LocalIndex> coreFirstPosition;
         /// Immutable host subpartition ranges copied from the prepared mesh.
         /// Block SOR reads changing output only within its own range; neighbors
         /// in other ranges always use the frozen input, independent of timing.
@@ -124,7 +184,8 @@ namespace DNDS::CFV::Detail
         Runtime::Array<real> moments;
         Runtime::Array<real> faceBasis;
         // One row per owned cell-face incidence, preallocated from cell2face.
-        Runtime::Array<index> offsets, neighbors, faces, boundaryOffsets;
+        Runtime::Array<LocalIndex> faces, boundaryOffsets;
+        Runtime::Array<index> neighbors; // Uses the mesh incidence index representation.
         std::optional<Runtime::Array<real>> matrixAInvB, vectorAInvB, secondary;
         std::optional<Runtime::Array<real>> localMatrix, localInverse;
         // Unscaled blocks retain the original assembled operator even when
@@ -145,7 +206,7 @@ namespace DNDS::CFV::Detail
         bool hasRotatedPeriodicity = false;
         // Dirichlet injection already multiplied by A^{-1} and quadrature weight.
         std::optional<Runtime::Array<real>> boundaryInjection;
-        Runtime::Array<index> boundaryPoints;
+        Runtime::Array<LocalIndex> boundaryPoints;
         ReconstructionData(FiniteVolumePlan m, ReconstructionSettings s, ReconstructionCapabilities c)
             : identity(std::make_shared<const ReconstructionIdentity>()), metrics(std::move(m)), settings(s), capabilities(c), n(Math::PolynomialSize(metrics.Dimension(), s.maxOrder) - 1),
               cachedDerivatives(s.cacheDiffBase ? Math::TaylorBasis(metrics.Dimension(), s.maxOrder).DerivativeNumber(s.cacheDiffBaseOrder) : 0)

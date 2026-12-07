@@ -1,4 +1,6 @@
 #pragma once
+#include "CFV/Plans/QuadratureLayout.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Discretization/PerfectGasKernelPoint.hpp"
 #include "Cauchy/Discretization/ACMKernelPoint.hpp"
@@ -8,7 +10,7 @@
 
 namespace DNDS::Cauchy::CUDA
 {
-    using AuxiliaryIndices = Runtime::RowSelection;
+    using AuxiliaryIndices = LocalRowSelection;
     using AuxiliaryInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using AuxiliaryOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using AuxiliaryStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
@@ -39,7 +41,7 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const FiniteVolumeStencilView, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
         index faceNumber = 0, allCells = 0;
         Runtime::ArrayView<const BoundaryKind, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::CSRRows> wallFaces;
+        CFV::SampledScalarRows<const real> wallFaces;
         AuxiliaryInput preparedMeans, incoming;
         AuxiliaryOutput spectral, wave, pressure, scratch;
         AuxiliaryStatus status;

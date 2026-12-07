@@ -6,16 +6,6 @@ namespace DNDS::CFV
 {
     namespace R = Runtime;
 
-    PolynomialSamplingPlan PolynomialSamplingPlan::FromSharedBasis(
-        FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
-        const R::Array<index> &cells, const R::Array<real> &points,
-        const R::Array<real> &basis, const R::Array<index> &rows,
-        int derivatives, bool cacheDerivatives, R::ExecutionContext sourceContext)
-    {
-        return PolynomialSamplingPlan(metrics, reconstruction, cells, points, cacheDerivatives,
-                                      sourceContext, SharedBasisInput{basis, rows, derivatives});
-    }
-
     PolynomialSamplingPlan PolynomialSamplingPlan::WithOutputRows(const R::Array<index> &rows, index totalRows) const
     {
         Validate();
@@ -25,7 +15,8 @@ namespace DNDS::CFV
                               "sampling output scatter map needs host query rows and sufficient output extent");
         auto result = *this;
         result._outputSize = totalRows;
-        result._outputRows = R::Array<index>(R::RowLayout::Dense(QueryNumber(), 1));
+        IndexBounds::Cast<LocalIndex>(totalRows, "CFV sampling output rows");
+        result._outputRows = R::Array<LocalIndex>(R::RowLayout::Dense(QueryNumber(), 1));
         const auto read = rows.Read();
         const auto input = read.View<R::FixedRows<1>>();
         auto write = result._outputRows.Write();

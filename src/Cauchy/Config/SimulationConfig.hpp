@@ -11,6 +11,7 @@
 #include "Physics/StateInput.hpp"
 #include "Physics/Chemistry/ReactorStepSettings.hpp"
 #include "Cauchy/Config/RestartSettings.hpp"
+#include "Cauchy/Config/RedistributionSettings.hpp"
 #include <map>
 #include <optional>
 
@@ -130,6 +131,7 @@ namespace DNDS::Cauchy
         bool overlap = true;
         std::optional<bool> coreFirstCellOrdering;
         bool haloFreshnessChecks = false;
+        RedistributionSetup redistributionSetup = RedistributionSetup::Rebuild;
         /// Check the actual MPI process capability before constructing workers.
         /// FUNNELED permits CPU workers; MPI calls still belong to the controller.
         /// SINGLE forbids worker threads even if workers themselves never call MPI.
@@ -151,6 +153,8 @@ namespace DNDS::Cauchy
             config.field_optional(&T::coreFirstCellOrdering, "coreFirstCellOrdering", "Place all node-star core cells before dependent cells within the rank during mesh setup; defaults to overlap");
             DNDS_FIELD(overlap, "Overlap input halo exchanges with owned-only core work; false waits then runs unsplit kernels");
             DNDS_FIELD(haloFreshnessChecks, "Extra collective halo-publication audits; default off, also disabled by implicit.collectiveChecks=false");
+            config.field_schema(&T::redistributionSetup, "redistributionSetup",
+                                "Finest nonlinear-boundary redistribution: rebuild all derived data (default), rebuildOperators after migrating eligible FV geometry, or migrate compatible CFV operator data too. Live solution and time history always migrate; routing, solvers and scratch always rebuild.", RedistributionSetupSchema);
         }
     };
     struct MeshSettings
@@ -283,24 +287,46 @@ namespace DNDS::Cauchy
     {
         Unknown,
         Dense,
-        MatrixFree
+        MatrixFree,
+        Auto
     };
     NLOHMANN_JSON_SERIALIZE_ENUM(GradientCharacteristics,
                                  {{GradientCharacteristics::Unknown, nullptr},
                                   {GradientCharacteristics::Dense, "dense"},
-                                  {GradientCharacteristics::MatrixFree, "matrixFree"}})
+                                  {GradientCharacteristics::MatrixFree, "matrixFree"},
+                                  {GradientCharacteristics::Auto, "auto"}})
+
+    struct WBAPMirrorBoundaries
+    {
+        std::vector<std::string> kinds;
+        std::map<std::string, bool> zones;
+        bool Selected(const std::string &zone, const std::string &kind) const
+        {
+            const auto override = zones.find(zone);
+            return override == zones.end() ? std::find(kinds.begin(), kinds.end(), kind) != kinds.end() : override->second;
+        }
+        DNDS_DECLARE_CONFIG(WBAPMirrorBoundaries)
+        {
+            DNDS_FIELD(kinds, "Uniform boundary kinds whose reflected neighbor enters WBAP. Supported kind: slipWall.");
+            config.field_schema(&T::zones, "zones", "Mesh zone IDs overriding the kind selection. True includes a slip wall and false excludes a zone.",
+                                []() -> Json
+                                { return {{"type", "object"}, {"additionalProperties", {{"type", "boolean"}}}}; });
+        }
+    };
 
     struct NumericsSettings
     {
         std::string reconstruction = "gradient", gradient = "greenGauss", flux = "rusanov", limiter = "none";
         std::string p1Limiter = "Barth";
+        WBAPMirrorBoundaries wbapMirrorBoundaries;
         CFV::LeastSquaresWeights leastSquares;
         int reconstructionIterations = 1;
         int reconstructionResidualCheckInterval = 4;
         real reconstructionTolerance = 0;
         ReconstructionSolverSettings reconstructionSolver;
         bool characteristicLimiter = true, faceFallback = true;
-        GradientCharacteristics gradientCharacteristics = GradientCharacteristics::Dense;
+        GradientCharacteristics gradientCharacteristics = GradientCharacteristics::Auto;
+        bool characteristicFallbackCheck = false;
         bool characteristicDiagnostics = false;
         bool reconstructionBoundaryFromPolynomial = true;
         /// VR boundary equation target only. Direct gradients and flux exterior
@@ -331,7 +357,14 @@ namespace DNDS::Cauchy
         std::string firstLayerWallDistanceMethod = "cellCenter";
         RANSStateSettings ransState;
         int metricOrder = 0;
-        CFV::ReconstructionSettings cfv;
+        /// Physical boundaries supply face values. A zero target for every Cartesian
+        /// derivative would also penalize tangential variations along the boundary.
+        CFV::ReconstructionSettings cfv = []
+        {
+            CFV::ReconstructionSettings settings;
+            settings.boundaryDerivativeWeights = {1, 0, 0, 0};
+            return settings;
+        }();
         CFV::LimitedVRSettings limitedVR;
         RiemannSettings riemann;
         /// Direct linear/constant FV uses center-point flux/source evaluation.
@@ -357,6 +390,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(gradient, "leastSquares, greenGauss, or ggmp");
             DNDS_FIELD(p1Limiter, "Shared physical P1 slope limiter for direct reconstruction, the RANS overlay and LVR: Barth, WBAP, WBAP_Barth (WBAP then Barth), or none; LVR requires a limiter");
             config.field_section(&T::leastSquares, "leastSquares", "Weights for the P1 weighted least-squares objective");
+            config.field_section(&T::wbapMirrorBoundaries, "wbapMirrorBoundaries", "Reflected WBAP candidates at selected stationary inviscid walls. Empty selects no walls.");
             DNDS_FIELD(flux, "Numerical inviscid flux family");
             DNDS_FIELD(limiter, "VR limiter: none, modal WBAP, or LVR. Legacy P1 selector: Barth or WBAP_Barth for direct gradients or the RANS P1 overlay, and WBAP for direct gradients");
             config.field_section(&T::reconstructionSolver, "reconstructionSolver", "Relaxation or explicit single-device AMG reconstruction solve");
@@ -364,8 +398,9 @@ namespace DNDS::Cauchy
             DNDS_FIELD(reconstructionResidualCheckInterval, "Observe the VR update norm every N sweeps and at the final sweep when reconstructionTolerance is positive; each observation is an explicit host stopping boundary");
             DNDS_FIELD(reconstructionTolerance, "Relative reconstruction update tolerance for relaxation or AMG; zero uses the fixed correction count");
             DNDS_FIELD(characteristicLimiter, "Use equation-provided cell-mean face characteristics for modal and physical-gradient WBAP");
-            DNDS_FIELD(gradientCharacteristics, "Physical-gradient WBAP representation: dense (compatibility default) or matrixFree (perfect-gas flow5, optionally SA/two-equation scalars). matrixFree stores 20 face scalars instead of two 25-entry matrices; dense tables remain only when modal WBAP needs them. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false.");
-            DNDS_FIELD(characteristicDiagnostics, "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; compact characteristics retain the producer's checked-basis fallback without storing dense tables. Not an execution-order check");
+            DNDS_FIELD(gradientCharacteristics, "Physical-gradient WBAP representation: auto (default) chooses matrixFree for perfect-gas flow5 with optional SA/two-equation scalars and dense otherwise; dense and matrixFree explicitly select a representation. CPU matrixFree stores 20 face scalars; CUDA prepares those scalars inside WBAP without a persistent face array. Modal WBAP still needs dense tables. Floating-point regrouping can change nonlinear WBAP decisions. Inactive for componentwise limiting when characteristicLimiter is false.");
+            DNDS_FIELD(characteristicFallbackCheck, "Opt-in limiter-basis LR/RL identity-residual check on CPU and CUDA, for both dense and matrix-free, staged and fused paths. If either squared Frobenius identity error exceeds 1e-22*min(5, squared product norm), use componentwise limiting on that face. Default false skips both products. Physical-input and finite-coefficient checks always remain active.");
+            DNDS_FIELD(characteristicDiagnostics, "Opt-in finite/inverse-matrix diagnostics after dense characteristic production; a failed diagnostic reports an error. Separate from characteristicFallbackCheck, which substitutes a componentwise basis. Not an execution-order check");
             DNDS_FIELD(faceFallback, "Fall back to the cell mean at inadmissible face values; disable for non-PP accuracy studies");
             DNDS_FIELD(reconstructionBoundaryFromPolynomial, "Project current face polynomial through BC each VR sweep; false uses mean-based boundary values");
             DNDS_FIELD(vrBoundaryValue, "VR-only boundary target: physicalTrace or physicalMirrored (Euler reflected-state target); interface values remain prescribed samples");
@@ -473,7 +508,7 @@ namespace DNDS::Cauchy
             config.field_section(&T::inverse, "inverse", "Prepared local diagonal inverses");
             config.field_section(&T::offDiagonal, "offDiagonal", "Assembled off-diagonal blocks");
             DNDS_FIELD(amgxStorage, "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies");
-            DNDS_FIELD(indices, "Primary sparse index storage: auto selects int32 for amgx and int64 otherwise; int32/int64 are explicit alternatives. AmgX requires native int32 and compatible aos blocks without adapter repacking.");
+            DNDS_FIELD(indices, "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks.");
         }
     };
     struct ImplicitLinearSettings
@@ -876,6 +911,7 @@ namespace DNDS::Cauchy
     };
     struct ImplicitOutputSettings
     {
+        bool exactCheckpoint = false;
         index consoleInterval = 1;
         index historyInterval = 1;
         index checkpointInterval = 0;
@@ -885,6 +921,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(consoleInterval, "Nonlinear iteration console cadence; zero suppresses ordinary iteration lines");
             DNDS_FIELD(historyInterval, "Nonlinear iteration CSV cadence; stage/step end rows are unconditional");
             DNDS_FIELD(checkpointInterval, "Restartable nonlinear-iteration checkpoint cadence; zero disables it");
+            DNDS_FIELD(exactCheckpoint, "Save the active nonlinear solve for exact continuation. By default save only the current iterate as fresh initial data at its stage time.");
             DNDS_FIELD(visualizationInterval, "Nonlinear-iteration visualization cadence; -1 inherits checkpointInterval and zero disables it");
         }
     };

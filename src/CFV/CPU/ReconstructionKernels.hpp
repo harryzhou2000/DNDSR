@@ -2,7 +2,8 @@
 
 #include "DNDS/Core/RowRanges.hpp"
 
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "CFV/Detail/LocalRows.hpp"
+#include "CFV/Math/BoundaryFaceFlags.hpp"
 #include "DNDS/Core/Span.hpp"
 #include "DNDS/Core/NumericalStatus.hpp"
 
@@ -12,7 +13,8 @@ namespace DNDS::CFV::CPU
     using ReconstructionReadRows = R::ArrayView<const real, R::AccessBoundsChecks, R::UniformTableRows>;
     using ReconstructionWriteRows = R::ArrayView<real, R::AccessBoundsChecks, R::UniformTableRows>;
     using ReconstructionTable = R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows>;
-    using ReconstructionIndexRows = R::ArrayView<const index, R::AccessBoundsChecks, R::FixedRows<1>>;
+    using GeometryNeighborRows = R::ArrayView<const index, R::AccessBoundsChecks, R::FixedRows<1>>;
+    using ReconstructionIndexRows = R::ArrayView<const LocalIndex, R::AccessBoundsChecks, R::FixedRows<1>>;
     using ReconstructionField = R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows>;
 
     /// Borrowed work metadata, retained by the enclosing operator. An all-cell
@@ -20,15 +22,18 @@ namespace DNDS::CFV::CPU
     /// order inside each mesh subpartition, with frozen cross-partition reads.
     struct ReconstructionWorkSelection
     {
-        R::RowSelection rows;
-        SpanView<const index> coreFirstPosition, vectorStarts;
+        Runtime::RowSelection rows; // Borrows Geom's host work partition.
+        SpanView<const LocalIndex> coreFirstPosition;
+        SpanView<const index> vectorStarts;
         SpanView<const WorkerRowRanges> workerRanges;
         index owned = 0, coreCount = 0, workers = 1;
         bool all = true, core = false, coreFirst = false;
     };
     struct ReconstructionSweepView
     {
-        ReconstructionIndexRows offsets, neighbors, boundaryOffsets;
+        ReconstructionIndexRows offsets;
+        GeometryNeighborRows neighbors;
+        ReconstructionIndexRows boundaryOffsets;
         ReconstructionReadRows matrices, vectors, injection, inverse;
         R::ArrayView<const float, R::AccessBoundsChecks, R::UniformTableRows> matrices32, inverse32;
         ReconstructionIndexRows faces;
@@ -53,7 +58,10 @@ namespace DNDS::CFV::CPU
 
     struct ReconstructionLimiterView
     {
-        ReconstructionIndexRows offsets, neighbors, faces;
+        BoundaryFaceFlagsView boundaryFlags;
+        ReconstructionIndexRows offsets;
+        GeometryNeighborRows neighbors;
+        ReconstructionIndexRows faces;
         ReconstructionTable secondary, forward, inverse;
         R::ArrayView<const real, R::AccessBoundsChecks, R::FixedRows<9>> rotations;
         R::ArrayView<const uint8_t, R::AccessBoundsChecks, R::FixedRows<1>> rotationActive;
@@ -80,7 +88,9 @@ namespace DNDS::CFV::CPU
     /// Matrix rows store column-major blocks as in setup.
     struct ReconstructionLinearView
     {
-        ReconstructionIndexRows offsets, neighbors, boundaryOffsets;
+        ReconstructionIndexRows offsets;
+        GeometryNeighborRows neighbors;
+        ReconstructionIndexRows boundaryOffsets;
         ReconstructionTable matrices, diagonal, vectors, injection, boundary;
         R::ArrayView<const real, R::AccessBoundsChecks, R::FixedRows<9>> rotations;
         R::ArrayView<const uint8_t, R::AccessBoundsChecks, R::FixedRows<1>> rotationActive;

@@ -124,7 +124,7 @@ namespace DNDS::Cauchy::CPU
             for (int j = 0; j < 2; ++j)
                 frozenRadius(iFace, j) = radius(iFace, j); });
     }
-    NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparation &request, const PerfectGas &gas, const Riemann::RiemannFlux &flux, Runtime::RowSelection rows) noexcept
+    NumericalStatus PrepareCompressibleFluxJacobian(const FlowJacobianPreparation &request, const PerfectGas &gas, const Riemann::RiemannFlux &flux, LocalRowSelection rows) noexcept
     {
         const auto &packet = request.packet;
         const auto &mean = request.mean;
@@ -262,7 +262,7 @@ namespace DNDS::Cauchy::CPU
                         own += other;
                     else if (blocks)
                     {
-                        DNDS_assert(sample.jacobianColumn != UnInitIndex);
+                        DNDS_assert(sample.jacobianColumn >= 0);
                         (*blocks)(iCell, sample.jacobianColumn) += other;
                     }
                 }

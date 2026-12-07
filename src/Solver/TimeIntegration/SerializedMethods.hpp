@@ -33,6 +33,10 @@ namespace DNDS::ODE
         TimeEquationCoefficients Prepare(State &trial, real time, real dt, bool steady)
         {
             _operations.Copy(trial, _initial);
+            return PrepareSource(time, dt, steady);
+        }
+        TimeEquationCoefficients PrepareSource(real time, real dt, bool steady)
+        {
             const BDFCoefficients coefficients(_order, time, dt, _history ? _previousDt : 0, steady);
             coefficients.template AssembleResOther<Operations>(_source, _initial, &_previous, _operations);
             return coefficients.equation;
@@ -71,16 +75,31 @@ namespace DNDS::ODE
             _previousDt = dt;
             _history = true;
         }
-        void RestoreActive(const State &initial, const State &previous, const State &source,
-                           bool history, real previousDt)
+        void RestoreActive(const State &initial, const State *previous, real previousDt)
         {
-            DNDS_check_throw_info(!history || (std::isfinite(previousDt) && previousDt > 0),
+            DNDS_check_throw_info(!previous || (std::isfinite(previousDt) && previousDt > 0),
                                   "invalid active BDF history");
             _operations.Copy(_initial, initial);
-            _operations.Copy(_previous, previous);
-            _operations.Copy(_source, source);
-            _history = history;
-            _previousDt = history ? previousDt : 0;
+            if (previous)
+                _operations.Copy(_previous, *previous);
+            _history = previous != nullptr;
+            _previousDt = previous ? previousDt : 0;
+        }
+        /// Direct owner-to-owner transfer at a quiescent iteration boundary.
+        /// copy remaps owned rows into preallocated destination storage.
+        template <class Copy>
+        void TransferFrom(const BDFMethod &source, bool active, Copy &&copy)
+        {
+            DNDS_check_throw_info(_order == source._order, "BDF migration changed method order");
+            if (active)
+            {
+                copy(_initial, source._initial);
+                copy(_source, source._source);
+            }
+            if (source._history)
+                copy(_previous, source._previous);
+            _history = source._history;
+            _previousDt = source._previousDt;
         }
     };
 
@@ -115,11 +134,16 @@ namespace DNDS::ODE
         void Begin(const State &initial) { _operations.Copy(_initial, initial); }
         TimeEquationCoefficients Prepare(State &trial, int stage, real time, real dt)
         {
+            const auto equation = PrepareSource(stage, time, dt);
+            _operations.Copy(trial, _initial);
+            return equation;
+        }
+        TimeEquationCoefficients PrepareSource(int stage, real time, real dt)
+        {
             DNDS_check_throw_info(std::isfinite(time) && std::isfinite(dt) && dt > 0 &&
                                       std::isfinite(1 / dt) && std::isfinite(time + dt) && time + dt > time,
                                   "invalid DIRK timestep");
             const bool implicit = Implicit(stage); // Validate stage before writing.
-            _operations.Copy(trial, _initial);
             const real inverseDt = 1 / dt;
             if (implicit)
             {
@@ -130,14 +154,27 @@ namespace DNDS::ODE
             }
             return {implicit ? inverseDt : 0, _tableau.a[stage][stage], StageTime(stage, time, dt)};
         }
-        void RestoreActive(const State &initial, const State &source,
+        void RestoreActive(const State &initial,
                            const std::vector<std::reference_wrapper<const State>> &rates)
         {
-            DNDS_check_throw_info(rates.size() == _rates.size(), "DIRK checkpoint rate count differs");
+            DNDS_check_throw_info(rates.size() <= _rates.size(), "DIRK checkpoint rate count differs");
             _operations.Copy(_initial, initial);
-            _operations.Copy(_source, source);
-            for (index stage = 0; stage < index(_rates.size()); ++stage)
+            for (index stage = 0; stage < index(rates.size()); ++stage)
                 _operations.Copy(_rates[size_t(stage)], rates[size_t(stage)].get());
+        }
+        template <class Copy>
+        void TransferFrom(const DIRKMethod &source, bool active, int completedRates, Copy &&copy)
+        {
+            DNDS_check_throw_info(_rates.size() == source._rates.size() && completedRates >= 0 &&
+                                      completedRates <= int(_rates.size()),
+                                  "DIRK migration changed stage layout");
+            if (active)
+            {
+                copy(_initial, source._initial);
+                copy(_source, source._source);
+                for (int stage = 0; stage < completedRates; ++stage)
+                    copy(_rates[stage], source._rates[stage]);
+            }
         }
     };
 }

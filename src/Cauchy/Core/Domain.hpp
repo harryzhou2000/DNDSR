@@ -24,14 +24,16 @@ namespace DNDS::Cauchy
         friend class DomainStateSnapshot;
         friend class AsyncOutput;
         friend class ConnectedPressureGauge;
-        PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation, OutputStaging &staging) const;
+        PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation,
+                                             OutputStaging &staging, bool latestIterate = false) const;
         PreparedCheckpoint CaptureInternalCheckpoint(std::shared_ptr<Runtime::CommunicationContext>,
-                                                     const NonlinearSolveState &, bool detach, OutputStaging &staging) const;
+                                                     const NonlinearSolveState &, bool detach, bool exact, OutputStaging &staging) const;
         PreparedVisualization CaptureInternalVisualization(int hdfDeflateLevel, OutputStaging &);
         PreparedVisualization CaptureVisualization(int hdfDeflateLevel, OutputStaging &);
         DomainProblem _problem;
         DomainState _state;
         DomainExecution _execution;
+        TimeSettings _timeSettings;
         std::vector<NonlinearIterationReport> _lastImplicit;
         std::function<void(const NonlinearProgress &)> _progressObserver;
         index _stateBoundsHistoryInterval = 0;
@@ -81,8 +83,18 @@ namespace DNDS::Cauchy
         Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
                Diagnostics::SetupProgress progress);
         void BeginTrial(real dt);
+        struct MigrationTag
+        {
+        };
+        Domain(MigrationTag, const Domain &, FiniteVolume, CFV::DerivedDataTransfer &, BoundaryMigrationCache &, Diagnostics::SetupProgress);
 
     public:
+        /// Detached same-geometry migration, entered collectively only after
+        /// the complete finest nonlinear group has published. No live owner is
+        /// modified. Caller publishes the returned owner and rebinds its active
+        /// session in the same serialized controller boundary.
+        std::unique_ptr<Domain> PrepareRedistribution(CFV::DerivedDataTransfer &, BoundaryMigrationCache &,
+                                                      Diagnostics::SetupProgress = {}) const;
         /// Domain-local preparation operations used by the simulation's
         /// selected update policy. None owns a cross-domain iteration loop.
         [[nodiscard]] StepResult BeginStep(real dt);
@@ -351,7 +363,7 @@ namespace DNDS::Cauchy
                                              CheckpointPreparation options = {}) const;
         /// Detached output values from the canonical observation pipeline.
         PreparedVisualization PrepareVisualization(int hdfDeflateLevel);
-        /// Exact nonlinear-iteration snapshot. The caller invokes this only at
+        /// Nonlinear-iteration snapshot using output.implicit.exactCheckpoint. Call only at
         /// the quiescent callback published by the nonlinear controller.
         void WriteInternalCheckpoint(const std::string &path, const Json &resolved,
                                      const NonlinearSolveState &state,

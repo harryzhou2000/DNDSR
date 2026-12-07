@@ -21,7 +21,7 @@ namespace DNDS::Cauchy
     {
         struct Data;
         std::shared_ptr<const Data> _data;
-        DomainStateSnapshot(const Domain &domain, bool reconstruction);
+        DomainStateSnapshot(const Domain &domain, bool reconstruction, bool latestIterate = false);
         explicit DomainStateSnapshot(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
         friend class Domain;
 

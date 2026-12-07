@@ -2,6 +2,8 @@
 
 #include "DNDS/Core/CheckedSize.hpp"
 #include "DNDS/Core/Defines.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
+#include "DNDS/Config/IndexWidths.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 
 #include <algorithm>
@@ -11,7 +13,7 @@ namespace DNDS::Cauchy::Detail
 {
     struct CellQuadratureLayout
     {
-        std::vector<index> offsets;
+        std::vector<LocalIndex> offsets;
         std::vector<int> preparedTypes;
         index maxPoints = 0;
     };
@@ -29,7 +31,7 @@ namespace DNDS::Cauchy::Detail
             const Geom::Elem::Quadrature quadrature(element, order);
             const index volumePoints = quadrature.GetNumPoints();
             const index cellPoints = CheckedSize::Add<index>(volumePoints, index(extraPoints(iCell, element, quadrature)));
-            layout.offsets[size_t(iCell) + 1] = CheckedSize::Add<index>(layout.offsets[size_t(iCell)], cellPoints);
+            layout.offsets[size_t(iCell) + 1] = IndexBounds::Add<LocalIndex>(layout.offsets[size_t(iCell)], cellPoints, "Cauchy volume quadrature offsets");
             layout.maxPoints = std::max(layout.maxPoints, cellPoints);
             if (std::find(layout.preparedTypes.begin(), layout.preparedTypes.end(), int(element.type)) == layout.preparedTypes.end())
             {

@@ -44,7 +44,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         else
         {
             right = left;
-            const auto &bc = geometry.acmBC(sample.condition, 0);
+            const auto &bc = geometry.acmBC(sample.zoneSlot, 0);
             kind = bc.kind;
             real omega = 0;
             if constexpr (C == 6)
@@ -87,12 +87,16 @@ namespace DNDS::Cauchy::CUDA::Detail
             ACM::KernelPoint<C> face;
             const auto &vLeft = separateViscous ? leftViscous : left.values;
             const auto &vRight = separateViscous || sample.other == UnInitIndex ? rightViscous : right.values;
+            // One physical normal distance is shared by all components and
+            // directions. Preserve the face-trace and half-distance boundary
+            // contract; only replace repeated divisions by one reciprocal.
+            const real inverseDistance = 1 / sample.viscousDistance;
             for (int j = 0; j < C; ++j)
             {
                 face.values[j] = .5 * (left.values[j] + right.values[j]);
                 for (int d = 0; d < 3; ++d)
                     face.gradients[j][d] = .5 * (left.gradients[j][d] + right.gradients[j][d]) +
-                                           sample.normal[d] * (vRight[j] - vLeft[j]) / sample.viscousDistance;
+                                           sample.normal[d] * (vRight[j] - vLeft[j]) * inverseDistance;
             }
             real viscosity = physics.flow.kinematicViscosity;
             if constexpr (C > 4)
@@ -168,11 +172,12 @@ namespace DNDS::Cauchy::CUDA::Detail
         {
             const index iFace = rowAt(iRow);
             output.status(iFace, 0) = ACMFace<C>(geometry(0, 0), controls, fields, output, iFace);
-            output.fallbackCounts(iFace, 0) = 0;
+            if (output.fallbackCounts.RowCount())
+                output.fallbackCounts(iFace, 0) = 0;
         } });
     }
 
-    // The prototype uses the same complete-face packages as the compressible
+    // This mapping uses the same complete-face packages as the compressible
     // mapping. Each lane evaluates one quadrature point; its segment leader
     // integrates in rule order, preserving the thread-per-face sum.
     template <int C, class Fields, class Output>
@@ -240,7 +245,8 @@ namespace DNDS::Cauchy::CUDA::Detail
             {
                 const index iFace = segment.auxiliaryFace;
                 output.status(iFace, 0) = faceStatus;
-                output.fallbackCounts(iFace, 0) = 0;
+                if (output.fallbackCounts.RowCount())
+                    output.fallbackCounts(iFace, 0) = 0;
                 if (faceStatus)
                     for (int j = 0; j < C; ++j)
                         output.high(iFace, j) = total[j];
@@ -278,7 +284,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             LaunchACMMapping<Components, RHSFaceMapping::Thread>(launch, launch.fields, launch.output);
     }
 
-    template <int C, int M, int D, RHSFaceMapping Mapping>
+    template <int C, int M, int D, RHSFaceMapping Mapping, class Fields = ACMPolynomialFields<C, M, D>>
     void LaunchACMRHSShape(const RHSFaceLaunch &launch)
     {
         static_assert(Mapping == RHSFaceMapping::Thread || Mapping == RHSFaceMapping::CTASegments);
@@ -287,10 +293,17 @@ namespace DNDS::Cauchy::CUDA::Detail
         DNDS_check_throw_info(controls.mechanical && controls.components == C && controls.dimension == D &&
                                   controls.mapping == Mapping && (modal ? M > 0 && controls.modes == M : M == 0),
                               "ACM flux launch differs from its prepared profile");
+        if constexpr (C == 6 && M == 9 && D == 3 && Mapping == RHSFaceMapping::CTASegments &&
+                      std::is_same_v<Fields, ACMPolynomialFields<C, M, D>>)
+            if (controls.blockSize == 128)
+            {
+                LaunchACMSSTP2RegisterRich(launch);
+                return;
+            }
         constexpr int W = C * (M ? M : D);
         using State = Runtime::FixedRows<C, C>;
         using Coefficients = Runtime::FixedRows<W, W>;
-        ACMPolynomialFields<C, M, D> fields{};
+        Fields fields{};
         fields.mean = ProjectRHSField<State>(launch.fields.mean);
         if (launch.fields.hasIncoming)
             fields.incoming = Runtime::ProjectKernelView<State>(launch.fields.incoming.DynamicView());

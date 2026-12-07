@@ -335,6 +335,7 @@ namespace DNDS::Cauchy
         OptionalRef<const R::Array<real>> incoming, incomingCenters;
         std::vector<std::shared_ptr<Workspace::RHSSubmission>> rhsSubmissions;
         std::shared_ptr<Workspace::CharacteristicSubmission> characteristicSubmission;
+        std::shared_ptr<Workspace::CharacteristicSubmission> inlineCharacteristicSubmission;
         std::shared_ptr<Workspace::GradientPositivitySubmission> gradientPositivitySubmission;
         local([&]
               {
@@ -397,6 +398,14 @@ namespace DNDS::Cauchy
             work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false; });
         if (gradientAuxiliary || centerSourceGradient || ransP1Overlay)
             EnsureMeanGradientWorkspace(state, work);
+        // Mean-only Barth bounds require no raw-gradient halo. Publish both
+        // outputs at the existing producer, leaving SST's raw halo and the
+        // limited-gradient consumer halo in their original schedule positions.
+        OptionalRef<CFV::FVField> producerBarth;
+        if (Device().space == R::MemorySpace::CUDA && _data->equation.IsACM() && work.prepareP1 &&
+            _data->settings.numerics.P1Limiter() == "Barth" && state.PhysicalFieldNumber() == 1 &&
+            state.ComponentNumber() >= 4 && state.ComponentNumber() <= 6)
+            producerBarth.Emplace(work.directGradients.front());
         const bool needsAuxiliaryPreparation = auxiliary && !gradientAuxiliary;
         if (needsAuxiliaryPreparation)
             local([&]
@@ -449,7 +458,7 @@ namespace DNDS::Cauchy
         {
             const auto timing = work.BeginQueuedPhase(engine, stream, Workspace::GradientPhase);
             if (work.meanGradients && !gradientAuxiliary)
-                SubmitMeanGradientRows(engine, stream, state, *work.meanGradients, region);
+                SubmitMeanGradientRows(engine, stream, state, *work.meanGradients, region, producerBarth);
             work.SubmitPrimitiveGradients(engine, stream, state, region);
             work.EndQueuedPhase(engine, stream, timing);
         };
@@ -545,7 +554,7 @@ namespace DNDS::Cauchy
                 inputs.boundary.Emplace(*boundary);
             inputs.deferBoundary = bool(dependency);
             auxiliaryPreparation.emplace(QueueMeanGradientAuxValues(state, *auxiliary, *work.meanGradients,
-                                                                    engine, stream, communication, time, work.workers, inputs, false));
+                                                                    engine, stream, communication, time, work.workers, inputs, false, producerBarth));
         }
         if (gradientWork)
             gradient(rest);
@@ -589,7 +598,7 @@ namespace DNDS::Cauchy
                         work.SubmitFusedGradient(engine, stream, state, region);
                         return;
                     }
-                    if (work.gradientFlowCompact)
+                    if (work.gradientFlowCompact || work.inlineGradientCharacteristics)
                     {
                         work.SubmitMatrixFreeGradient(engine, stream, state, region);
                         return;
@@ -607,10 +616,12 @@ namespace DNDS::Cauchy
                     limit(CFV::ReconstructionRegion::Core);
                 schedule.Await(rawGradientOperations);
                 limit(rest);
+                if (work.inlineGradientCharacteristics)
+                    inlineCharacteristicSubmission = work.FinalizeInlineCharacteristics(engine, stream);
                 if (!fusedGradient && limiter == "WBAP_Barth")
                     work.SubmitGradientLimiter(engine, stream, state, true, true);
             }
-            else if (limiter == "Barth" || _data->settings.PreparedP1Positivity())
+            else if (!producerBarth && (limiter == "Barth" || _data->settings.PreparedP1Positivity()))
                 work.SubmitGradientLimiter(engine, stream, state, limiter == "Barth");
             if (_data->settings.PreparedP1Positivity())
             {
@@ -812,7 +823,7 @@ namespace DNDS::Cauchy
             local(submitResidualConsumer);
         auto publish = [this, &work, &state, &reconstruction, residual, auxiliary, time, boundary, checks,
                         separateMeanGradient, gradientAuxiliary, rhsSubmissions = std::move(rhsSubmissions),
-                        characteristicSubmission, gradientPositivitySubmission, preparation = std::move(auxiliaryPreparation),
+                        characteristicSubmission, inlineCharacteristicSubmission, gradientPositivitySubmission, preparation = std::move(auxiliaryPreparation),
                         binding = std::move(activeReconstruction), session, reconstructionSession]() mutable
         {
             work.CheckNumericalStatus(bool(residual), residual && checks);
@@ -831,6 +842,8 @@ namespace DNDS::Cauchy
                 else
                     preparation->Finish(*auxiliary);
             }
+            if (inlineCharacteristicSubmission)
+                work.PublishCharacteristics(inlineCharacteristicSubmission);
             if (characteristicSubmission)
                 work.PublishCharacteristics(characteristicSubmission);
             if (gradientPositivitySubmission)

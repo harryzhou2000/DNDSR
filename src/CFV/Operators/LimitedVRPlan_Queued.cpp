@@ -22,7 +22,7 @@ namespace DNDS::CFV
         R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, parameters](R::ExecutionContext context, auto offsets, auto neighbors, auto boundary, auto rows, auto scalar, auto scalarGhost, auto gate, auto gateGhost, auto prior, auto result)
                         {
                             const Detail::LimitedVRStencilView stencil{offsets, neighbors, boundary};
-                            const Runtime::RowSelection selection{shape, rows};
+                            const LocalRowSelection selection{shape, rows};
                             const Detail::LVRField scalars{scalar, scalarGhost}, gates{gate, gateGhost};
                             if (context.device == R::Device::Host())
                                 Detail::BuildLimitedVRSeeds(stencil, selection, scalars, gates, prior, result, parameters);
@@ -31,7 +31,7 @@ namespace DNDS::CFV
                                 Detail::LaunchLimitedVRSeeds(context, stencil, selection, scalars, gates, prior, result, parameters);
 #endif
                         },
-                        R::ReadAs<R::FixedRows<1>>(_offsets), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(meanScalars.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : meanScalars.Ghost()), R::ReadAs<R::UniformTableRows>(baseGates.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : baseGates.Ghost()), R::ReadAs<R::UniformTableRows>(previous), R::WriteAs<R::UniformTableRows>(output.Owned()));
+                        R::ReadAs<R::FixedRows<1>>(_metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(meanScalars.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : meanScalars.Ghost()), R::ReadAs<R::UniformTableRows>(baseGates.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : baseGates.Ghost()), R::ReadAs<R::UniformTableRows>(previous), R::WriteAs<R::UniformTableRows>(output.Owned()));
     }
     template <class Kernel, class... Writes>
     void LimitedVRPlan::QueueMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input,
@@ -51,7 +51,7 @@ namespace DNDS::CFV
         const auto &selected = _regionRows.Get(region);
         R::SubmitArrays(engine, stream, [geometry, shape = selected.shape, kernel](R::ExecutionContext context, auto offsets, auto neighbors, auto boundary, auto indices, auto owned, auto ghost, auto base, auto... outputs)
                         { kernel(context, Detail::LimitedVRStencilView{offsets, neighbors, boundary},
-                                 Runtime::RowSelection{shape, indices}, Detail::LVRField{owned, ghost}, base, outputs...); }, R::ReadAs<R::FixedRows<1>>(_offsets), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(base ? *base : _empty), std::forward<Writes>(writes)...);
+                                 LocalRowSelection{shape, indices}, Detail::LVRField{owned, ghost}, base, outputs...); }, R::ReadAs<R::FixedRows<1>>(_metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_neighbors), R::ReadAs<R::FixedRows<1>>(_boundary), R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(base ? *base : _empty), std::forward<Writes>(writes)...);
     }
     void LimitedVRPlan::NeighborMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input, FVField &output,
                                         std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,

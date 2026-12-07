@@ -218,6 +218,7 @@ namespace DNDS::Geom
         DNDS_check_throw_info(destination, "transition handle was moved");
         std::lock_guard<std::mutex> lock(destination->mutex);
         PreparedMeshTransition result(handle);
+        result._recreated = input.destroyKinds;
         result._source = destination->mesh;
         auto &source = *result._source;
         const auto &mpi = source.mpi;
@@ -343,8 +344,52 @@ namespace DNDS::Geom
                 FieldTransferDetail::LocalStage(mpi, communication, [&]
                                                 { result._output = std::make_shared<NativeMeshOutput>(std::move(output)); });
             }
+            result._parentTransfers = std::move(plan.transfers);
             return result;
         }
+    }
+
+    const std::shared_ptr<UnstructuredMesh> &PreparedMeshTransition::SourceMesh() const
+    {
+        DNDS_check_throw_info(!_published && _source && _sourceStamp.Valid(), "mesh transition is no longer available for derived setup");
+        return _source;
+    }
+    const std::shared_ptr<UnstructuredMesh> &PreparedMeshTransition::DestinationMesh() const
+    {
+        (void)SourceMesh();
+        return _next;
+    }
+    const std::unordered_map<EntityKind, PermutationTransfer> &PreparedMeshTransition::ParentTransfers() const
+    {
+        (void)SourceMesh();
+        return _parentTransfers;
+    }
+
+    Runtime::RowTransferPlan PreparedMeshTransition::ParentRows(EntityKind kind) const
+    {
+        const auto &source = SourceMesh();
+        const auto &mpi = source->getMPI();
+        auto context = source->PreparationCommunication();
+        if (!context)
+            context = std::make_shared<Runtime::CommunicationContext>(mpi.comm);
+        context->LocalStage([&]
+                            { DNDS_check_throw_info(!Recreated(kind), "recreated mesh family has no parent-row correspondence"); });
+        const auto found = _parentTransfers.find(kind);
+        if (found != _parentTransfers.end())
+            return NativeRowTransfer(found->second, mpi, context);
+        // Build() omitted this family only because owned placement and ordering
+        // were unchanged. Its destination entity space/ghost closure is new.
+        index count = 0;
+        std::vector<std::vector<index>> rows(size_t(mpi.size));
+        context->LocalStage([&]
+                            {
+            const auto old = source->Entities(kind), next = _next->Entities(kind);
+            DNDS_check_throw_info(old.NumOwned() == next.NumOwned() && old.NumGlobal() == next.NumGlobal(),
+                                  "unchanged mesh family has inconsistent parent extent");
+            count = old.NumOwned();
+            rows[mpi.rank].resize(size_t(count));
+            std::iota(rows[mpi.rank].begin(), rows[mpi.rank].end(), index(0)); });
+        return Runtime::RowTransferPlan::Known(context, count, count, rows, rows);
     }
 
     void PreparedMeshTransition::Publish()

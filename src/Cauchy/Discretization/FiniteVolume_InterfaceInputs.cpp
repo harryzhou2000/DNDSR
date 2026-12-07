@@ -68,7 +68,7 @@ namespace DNDS::Cauchy
                     const Geom::tPoint normal = centers ? meanNormal : Geom::tPoint(normalAt(shape).normalized());
                     const index row = centers ? iBoundary : range.quadratureBegin + q;
                     const int zone = topology.GetFaceZone(range.face);
-                    output(row, 0) = {topology.FaceCells(range.face)[0], range.face, centers ? -1 : q, zone, {point[0], point[1], point[2]}, {normal[0], normal[1], normal[2]}, range.interface};
+                    output(row, 0) = {static_cast<LocalIndex>(topology.FaceCells(range.face)[0]), range.face, centers ? -1 : q, zone, {point[0], point[1], point[2]}, {normal[0], normal[1], normal[2]}, range.interface};
                 }
             }
             return result;

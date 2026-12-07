@@ -23,11 +23,11 @@ namespace DNDS::Cauchy
             FiniteVolumeStencilStorage::ReadAccess stencil;
             Geom::MeshReadAccess mesh;
             explicit Inputs(std::shared_ptr<const Data> data)
-                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})), mesh(owner->metrics.AcquireMeshRead(bool(owner->wallDistance)))
+                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})), mesh(owner->metrics.AcquireMeshRead(bool(owner->metrics.WallDistance())))
             {
                 if (owner->equation.HasRANS())
                 {
-                    DNDS_check_throw_info(owner->wallDistance, "RANS source requires prepared wall distance");
+                    DNDS_check_throw_info(owner->metrics.WallDistance(), "RANS source requires prepared wall distance");
                 }
             }
         };
@@ -45,7 +45,7 @@ namespace DNDS::Cauchy
                 R::SubmitArrays(engine, stream, [pin, frame, firstMomentum, rows](R::ExecutionContext context, auto means, auto output, auto metric)
                                 { CUDA::AddRotationSource(context, metric, frame, means, output, output, false, rows, firstMomentum); }, R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadWriteAs<R::TableRows>(output), R::ReadAs<R::FixedRows<1>>(owner->metrics.CellVolumes()));
         }
-        if (!sourceOffsets.RowCount())
+        if (!owner->quadrature.source)
             return;
         DNDS_check_throw_info(owner->equation.HasRANS() && state.PhysicalFieldNumber() == 1,
                               "device volume source requires one combined RANS field");
@@ -76,7 +76,7 @@ namespace DNDS::Cauchy
             request.basis.cellCent=cellCent; request.basis.cellScale=cellScale;
             for(int d=0; d<dimension; ++d) request.gradients[d]={grad,dimension,d};
             request.offsets = offsets; request.weights = weights; request.lengths = lengths;
-            request.wallPoints = {wallPoints.data, wallPoints.offsets, wallPoints.rows, wallPoints.width, wallPoints.stride, wallPoints.sizes, wallPoints.kind, wallPoints.device};
+            request.wallPoints = {wallPoints.data, offsets.data, offsets.rows - 1, wallPoints.device};
             request.output = output; request.status = status;
             request.components = components; request.dimension = dimension;
             CUDA::AddRANSSources(context, request, rows); };
@@ -88,7 +88,7 @@ namespace DNDS::Cauchy
                             R::ReadAs<R::UniformTableRows>(sourceSampling ? sourceSampling->MomentStorage() : empty),
                             R::ReadAs<R::UniformTableRows>(sourceSampling ? sourceSampling->CellCenterStorage() : empty),
                             R::ReadAs<R::UniformTableRows>(sourceSampling ? sourceSampling->CellScaleStorage() : empty),
-                            R::ReadAs<R::FixedRows<1>>(sourceOffsets), R::ReadAs<R::FixedRows<1>>(sourceWeights), R::ReadAs<R::FixedRows<1>>(owner->metrics.CellMaxLenScale()), R::ReadWriteAs<R::UniformTableRows>(result.CoupledField().Owned()), R::WriteAs<R::FixedRows<1>>(preparationStatus->meanOwned), R::ReadAs<R::CSRRows>(owner->wallDistance->CellValues()), record...);
+                            R::ReadAs<R::FixedRows<1>>(SourceOffsets()), R::ReadAs<R::FixedRows<1>>(SourceWeights()), R::ReadAs<R::FixedRows<1>>(owner->metrics.CellMaxLenScale()), R::ReadWriteAs<R::UniformTableRows>(result.CoupledField().Owned()), R::WriteAs<R::FixedRows<1>>(preparationStatus->meanOwned), R::ReadAs<R::FixedRows<1>>(owner->metrics.WallDistance()->CellValues()), record...);
         };
         if (sourceDerivative)
             submit(R::WriteAs<R::UniformTableRows>(*sourceDerivative));

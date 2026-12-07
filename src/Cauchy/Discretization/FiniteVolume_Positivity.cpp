@@ -12,7 +12,8 @@ namespace DNDS::Cauchy
     std::pair<index, real> FiniteVolume::PositivityWorkspace::LocalStatistics() const
     {
         auto &data = *state;
-        DNDS_check_throw_info(data.beta.Storage().IsIdle(), "modal PP statistics require the enclosing completed schedule");
+        if (!data.device)
+            DNDS_check_throw_info(data.hostCompletion.Storage().IsIdle(), "modal PP statistics require the enclosing completed schedule");
         if (data.device && data.pending)
         {
             DNDS_check_throw_info(data.device->status.Storage().IsIdle() && data.device->count.Storage().IsIdle() &&
@@ -73,15 +74,13 @@ namespace DNDS::Cauchy
         }
         auto outputScope = flux.WriteOwned();
         const auto coefficients = outputScope.ComponentLayout();
-        auto beta = data.beta.Write();
-        auto degree = data.degree.Write();
-        CPU::ModalPositivityRequest request{data.geometry, data.policy, means.View(),
-                                            initial ? initial->View() : Algebra::DofComponentView<const real>{}, coefficients.View(),
-                                            beta.View<R::FixedRows<1>>(), degree.View<R::FixedRows<1>>(), bool(initial)};
+        auto completion = data.hostCompletion.Write();
+        CPU::ModalPositivityRequest request{data.geometry, data.policy, means.View(), initial ? initial->View() : Algebra::DofComponentView<const real>{}, coefficients.View(), {}, {}, bool(initial)};
         const auto result = RequireNumericalSuccess(CPU::LimitPositiveModalCoefficients(request,
                                                                                         {data.cpuWorkers.data(), index(data.cpuWorkers.size())}),
                                                     "cell-local modal PP");
         data.limited = result.limited;
         data.minimum = result.minimum;
+        completion.View()(0, 0) = result.limited;
     }
 }

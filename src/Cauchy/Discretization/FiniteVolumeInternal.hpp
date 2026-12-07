@@ -63,6 +63,7 @@ namespace DNDS::Cauchy
             std::weak_ptr<Geom::UnstructuredMesh> mesh;
             Runtime::VersionStamp stamp;
             Runtime::Array<BoundaryFaceRange> faces{Runtime::RowLayout::Dense(0, 1)};
+            std::optional<Runtime::Array<BoundaryFaceRange>> deviceFaces;
             index quadratureRows = 0;
             int integrationOrder = 1;
             int meanIntegrationOrder = 5;
@@ -122,17 +123,20 @@ namespace DNDS::Cauchy
         mutable std::shared_ptr<const BoundaryOutputGeometry> boundaryOutputGeometry;
         std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryOutput() const;
         bool hasPressureBoundary = false;
-        std::vector<int> forceZones;
-        std::map<int, index> forceSlots;
+        std::vector<int> zoneIds;
+        std::map<int, std::int32_t> zoneSlots;
         std::shared_ptr<Detail::BoundaryPointLayout> boundaryLayout;
         /// Mesh-sized inputs declared by the boundary operator; independent of
         /// the host setup vectors used by the still-pending RHS extraction.
-        Runtime::Array<BoundaryFaceRange> boundaryFaces;
+        const Runtime::Array<BoundaryFaceRange> &BoundaryFaces() const
+        {
+            return metrics.Device() == Runtime::Device::Host() ? boundaryLayout->faces : *boundaryLayout->deviceFaces;
+        }
         /// Required RHS/VR packet section. Direct midpoint consumers share
         /// center values; no unused quadrature payload is allocated for them.
         index BoundaryValueRows() const
         {
-            return stencil.quadratureBoundaryValues ? boundaryLayout->quadratureRows : boundaryFaces.RowCount();
+            return stencil.quadratureBoundaryValues ? boundaryLayout->quadratureRows : BoundaryFaces().RowCount();
         }
         std::vector<BoundaryCondition> boundaryConditions;
         /// Small immutable backend metadata. Numeric boundary kernels consume
@@ -168,7 +172,6 @@ namespace DNDS::Cauchy
         /// orchestration and complete equation checks use defaultAdmissibility.
         std::optional<ThermalBounds> fixedFlowThermalBounds;
         std::optional<AdmissibilityPolicy> defaultAdmissibility;
-        std::optional<WallDistanceSamples> wallDistance;
         /// CPU-only immutable preparation; called before a spatial placement.
         void BuildSourceQuadrature();
         /// Build compact canonical face routing and incidence matrix slots.
@@ -196,7 +199,7 @@ namespace DNDS::Cauchy
                 options.preflight = Runtime::TransferPreflight::AbortOnFailure;
             return options;
         }
-        static CFV::FiniteVolumeMetricOptions MetricOptions(const DomainSettings &settings,
+        static CFV::FiniteVolumeMetricOptions MetricOptions(const DomainSettings &settings, const EquationSystem &equation,
                                                             Diagnostics::SetupProgress progress)
         {
             CFV::FiniteVolumeMetricOptions options;
@@ -205,6 +208,32 @@ namespace DNDS::Cauchy
             options.geometryOrder = settings.numerics.metricOrder;
             options.collectivePreflight = settings.implicit.collectiveChecks;
             options.nIterCellSmoothScale = settings.implicit.nIterCellSmoothScale;
+            options.facePenaltyDistances = true;
+            const bool source = equation.HasRANS() ||
+                                (settings.equation.source == "chemical" && equation.Mixture().SpeciesNumber() > 1);
+            const bool modal = settings.numerics.reconstruction == "variational";
+            const bool cachedVolume = settings.numerics.cfv.cacheDiffBase &&
+                                      settings.numerics.cfv.cacheDiffBaseOrder >= (equation.HasRANS() ? 1 : 0);
+            if (source || (modal && settings.numerics.positivity && !equation.IsACM()))
+                options.cellQuadratures.push_back({settings.numerics.RHSIntegrationOrder(), false, modal && !cachedVolume, source});
+            if (equation.HasRANS())
+            {
+                auto &wall = options.wallDistance.emplace();
+                wall.integrationOrder = settings.numerics.RHSIntegrationOrder();
+                wall.minimumDistance = settings.numerics.EffectiveWallDistanceFloor();
+                wall.firstLayerMethod = settings.numerics.firstLayerWallDistanceMethod == "halfMaxNodal"
+                                            ? CFV::FirstLayerWallDistance::HalfMaxNodal
+                                            : CFV::FirstLayerWallDistance::CellCenter;
+                wall.retainFirstLayer = settings.numerics.resolvedCellOmega;
+                wall.replaceFirstLayerSamples = settings.numerics.firstLayerCenterWallDistance;
+                wall.centerQuadratureSamples = settings.numerics.cellCenterWallDistanceForQuadrature;
+                for (const auto &[zone, condition] : settings.boundaries)
+                    if (condition.kind == "noSlipWall")
+                        wall.wallZones.push_back(std::stoi(zone));
+            }
+            for (const auto &[zone, condition] : settings.boundaries)
+                if (settings.numerics.wbapMirrorBoundaries.Selected(zone, condition.kind))
+                    options.wbapMirrorZones.push_back(std::stoi(zone));
             options.progress = std::move(progress);
             return options;
         }
@@ -225,20 +254,18 @@ namespace DNDS::Cauchy
             return *fixedFlowThermalBounds;
         }
         Data(ssp<Geom::UnstructuredMesh> source, DomainSettings controls, EquationSystem physics,
-             Diagnostics::SetupProgress progress)
+             Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics = {},
+             std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction = {})
             : mesh(std::move(source)), settings(std::move(controls)), equation(std::move(physics)), boundaryPoint(equation), motion(settings.motion, settings.mesh.dimension), flux(Riemann::RiemannFlux::Resolve(settings.numerics.flux)),
               fluxPolicy(FiniteVolumeDetail::ResolveFluxKernelPolicy(settings, flux)),
-              boundary(settings.boundaries, equation), metrics(CFV::FiniteVolumePlan::ConstructMetrics(mesh, MetricOptions(settings, progress))),
+              boundary(settings.boundaries, equation), metrics(preparedMetrics ? std::move(*preparedMetrics) : CFV::FiniteVolumePlan::ConstructMetrics(mesh, MetricOptions(settings, equation, progress))),
               // Only the variational family owns Taylor bases, reconstruction
               // matrices and modal coefficient storage. Direct P0/P1 consume
               // means or physical gradients without a compatibility plan.
-              reconstruction(settings.numerics.reconstruction == "variational"
-                                 ? std::make_optional(CFV::VariationalReconstructionPlan::ConstructRecCoeff(
-                                       metrics, settings.numerics.cfv,
-                                       // LVR's P1 WBAP uses GradientPlan. Only modal WBAP reads the secondary matrices.
-                                       CFV::ReconstructionCapabilities::ForSweeps(settings.numerics.limiter == "WBAP"),
-                                       progress, settings.execution.device == "cpu"))
-                                 : std::nullopt),
+              reconstruction(preparedReconstruction ? std::move(preparedReconstruction) : settings.numerics.reconstruction == "variational" ? std::make_optional(CFV::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings.numerics.cfv,
+                                                                                                                                                                                                                       // LVR's P1 WBAP uses GradientPlan. Only modal WBAP reads the secondary matrices.
+                                                                                                                                                                                                                       CFV::ReconstructionCapabilities::ForSweeps(settings.numerics.limiter == "WBAP"), progress, settings.execution.device == "cpu"))
+                                                                                                                                            : std::nullopt),
               gradient(CFV::GradientPlan::Prepare(*mesh, metrics, settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
                                                                                                                                                                                       : CFV::GradientMethod::LeastSquares,
                                                   1e-13, progress, settings.numerics.leastSquares, GradientExtrapolatedZones(settings))),

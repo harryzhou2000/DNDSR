@@ -5,6 +5,7 @@
 #include "Geom/Interface/DistributedDonorPointRoute.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 
 namespace DNDS::CFV
 {
@@ -56,14 +57,14 @@ namespace DNDS::CFV
         {
             std::optional<FiniteVolumePlan> metrics;
             Geom::DistributedDonorPointRoute map;
-            Runtime::Array<index> cells;
+            Runtime::Array<LocalIndex> cells;
             Runtime::Array<real> points;
             Runtime::RowTransferPlan returnRoute;
             std::optional<PolynomialSamplingPlan> sampling;
             Data(std::optional<FiniteVolumePlan> finiteVolume,
                  std::optional<VariationalReconstructionPlan> rec,
                  Geom::DistributedDonorPointRoute correspondence,
-                 Runtime::Array<index> rows, Runtime::Array<real> locations, Runtime::RowTransferPlan route,
+                 Runtime::Array<LocalIndex> rows, Runtime::Array<real> locations, Runtime::RowTransferPlan route,
                  Runtime::ExecutionContext execution)
                 : metrics(std::move(finiteVolume)),
                   map(std::move(correspondence)), cells(std::move(rows)),
@@ -152,7 +153,21 @@ namespace DNDS::CFV
                 }
                 // Extract shared immutable buffers before moving map: C++17
                 // does not order arguments to the Data constructor.
+#if DNDS_CFV_LOCAL_IDX_WIDTH == 64
                 auto cells = map.DonorQueryCells();
+#else
+                // Geometry owns the wide donor identities and the route.
+                // Narrow only the already routed local sampling addresses.
+                const auto &sourceCells = map.DonorQueryCells();
+                Runtime::Array<LocalIndex> cells(Runtime::RowLayout::Dense(sourceCells.RowCount(), 1));
+                {
+                    const auto source = sourceCells.Read();
+                    auto destination = cells.Write();
+                    for (index row = 0; row < cells.RowCount(); ++row)
+                        destination.View()(row, 0) = IndexBounds::Cast<LocalIndex>(
+                            source.View()(row, 0), "CFV interface donor cell");
+                }
+#endif
                 auto points = map.DonorQueryPoints();
                 auto returnRoute = map.ReturnRoute();
                 _data = std::make_shared<Data>(

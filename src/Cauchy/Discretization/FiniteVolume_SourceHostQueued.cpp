@@ -36,7 +36,7 @@ namespace DNDS::Cauchy
             checkOutput(*lowOrder);
             EquationDofOperations::RequireDistinct(result, *lowOrder);
         }
-        if (!sourceOffsets.RowCount() && !owner->motion.At(time).moving)
+        if (!owner->quadrature.source && !owner->motion.At(time).moving)
             return;
         if (owner->metrics.Device() != R::Device::Host())
         {
@@ -64,7 +64,7 @@ namespace DNDS::Cauchy
             std::array<index, 5> basisSlots{};
             VolumeSourceBasis basis;
             explicit Inputs(std::shared_ptr<const Data> data)
-                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})), geometry(owner->metrics.AcquireMeshRead(bool(owner->wallDistance))) {}
+                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})), geometry(owner->metrics.AcquireMeshRead(bool(owner->metrics.WallDistance()))) {}
         };
         auto pin = std::make_shared<Inputs>(owner);
         const auto rows = pin->stencil.View().RHSRows(region, false, owner->metrics.NumCell());
@@ -94,14 +94,14 @@ namespace DNDS::Cauchy
                 metric.cellVolume = cells;
                 CPU::AddEquationRotationSource(metric, frame, mean, output, lowOutput, pin->owner->equation.IsACM() ? 0 : 1, rows); }, std::vector<Input>{R::ReadAs<R::UniformTableRows>(state.PhysicalField(flow.physicalField).Owned())}, std::move(outputs), std::make_tuple(R::ReadAs<R::FixedRows<1>>(owner->metrics.CellVolumes())));
         }
-        if (!sourceOffsets.RowCount())
+        if (!owner->quadrature.source)
         {
             EndQueuedPhase(engine, stream, timing);
             return;
         }
         if (sourceSampling)
             sourceSampling->Validate();
-        pin->walls = bool(owner->wallDistance);
+        pin->walls = bool(owner->metrics.WallDistance());
         pin->logicalFirst = logicalFirst;
         pin->locations = R::MetadataBuffer<EquationBlockLocation>::Generate(state.BlockNumber(),
                                                                             [&](index iBlock)
@@ -174,7 +174,7 @@ namespace DNDS::Cauchy
                 request.lengths = {lengths.data, lengths.offsets, lengths.rows, lengths.width, lengths.stride, lengths.sizes, lengths.kind, lengths.device};
             if (pin->walls)
             {
-                request.walls.cells = {wallCells.data, wallCells.offsets, wallCells.rows, wallCells.width, wallCells.stride, wallCells.sizes, wallCells.kind, wallCells.device};
+                request.walls.cells = {wallCells.data, offsets.data, offsets.rows - 1, wallCells.device};
             }
             request.rows = rows;
             request.components = pin->components;
@@ -228,7 +228,7 @@ namespace DNDS::Cauchy
                     SpanView<CPU::SourceWorkerScratch>{workers.data(), index(workers.size())});
             }
             if (submission) submission->sourceStatus = status;
-            else RequireNumericalSuccess(status, "queued volume source"); }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::FixedRows<1>>(sourceOffsets), R::ReadAs<R::FixedRows<1>>(sourceWeights), R::ReadAs<R::RowLayout>(ransFirst >= 0 ? owner->metrics.CellMaxLenScale() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->wallDistance->CellValues() : owner->deviceEmpty)));
+            else RequireNumericalSuccess(status, "queued volume source"); }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::FixedRows<1>>(SourceOffsets()), R::ReadAs<R::FixedRows<1>>(SourceWeights()), R::ReadAs<R::RowLayout>(ransFirst >= 0 ? owner->metrics.CellMaxLenScale() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellValues() : owner->deviceEmpty)));
         EndQueuedPhase(engine, stream, timing);
     }
 }

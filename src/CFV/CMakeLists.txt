@@ -17,7 +17,11 @@ Legacy/FiniteVolume.cpp
 Legacy/VariationalReconstruction.cpp
 Legacy/ModelEvaluator.cpp
 Prepare/FiniteVolumePlan.cpp
+Prepare/WallDistanceSamples.cpp
+Prepare/CellQuadrature.cpp
+Prepare/CellPolynomialSampling.cpp
 Prepare/FiniteVolumePlan_Reconstruction.cpp
+Transition/ReconstructionMigration.cpp
 Prepare/ReconstructionAMGPlan.cpp
 Detail/ReconstructionData_FaceBasis.cpp
 Prepare/FiniteVolumePlan_Placement.cpp

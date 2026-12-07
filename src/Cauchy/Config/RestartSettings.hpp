@@ -39,6 +39,9 @@ namespace DNDS::Cauchy
     /// Fill declared defaults and canonicalize historical aliases. Does not
     /// construct a mesh or silently accept malformed current user input.
     nlohmann::ordered_json NormalizeRestartConfiguration(nlohmann::ordered_json root);
+    /// Resolve saved controls using historical meanings for absent legacy fields,
+    /// before filling other defaults. New input retains today's defaults.
+    nlohmann::ordered_json NormalizeCheckpointConfiguration(nlohmann::ordered_json root);
     /// Apply policies to controls only. Placement, mesh input, output prefix
     /// and endpoint connection remain supplied by the current configuration.
     nlohmann::ordered_json SelectRestartConfiguration(const nlohmann::ordered_json &current,

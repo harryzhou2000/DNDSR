@@ -1,6 +1,7 @@
 #include "Cauchy/Implicit/CPU/LocalAggregationAMG.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
 #include "Cauchy/State/EquationDofs.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include <climits>
 #include <type_traits>
 
@@ -27,7 +28,7 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(columns.size() < INT_MAX, "CPU AMG local graph exceeds int32");
                     columns.push_back(int(cols(i, j)));
                     weights.push_back(weightsView(globalSlot, 0));
-                    slots.push_back(globalSlot);
+                    slots.push_back(IndexBounds::Cast<LocalIndex>(globalSlot, "Cauchy CPU AMG off-diagonal block map"));
                 }
             offsets.push_back(int(columns.size()));
         }

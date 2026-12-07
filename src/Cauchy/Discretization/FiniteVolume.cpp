@@ -22,6 +22,7 @@
 #include "Cauchy/State/MeanStateCheck.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "CFV/Math/PeriodicFrame.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -40,6 +41,27 @@ namespace DNDS::Cauchy
     namespace R = Runtime;
     FiniteVolume::FiniteVolume(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const EquationSystem &equation,
                                Diagnostics::SetupProgress progress)
+        : FiniteVolume(std::move(mesh), settings, equation, std::move(progress), {}) {}
+    FiniteVolume FiniteVolume::Redistribute(CFV::DerivedDataTransfer &transfer, CFV::DerivedDataPolicy policy,
+                                            Runtime::ExecutionContext context, Diagnostics::SetupProgress progress) const
+    {
+        auto metrics = _data->metrics.Redistribute(transfer, policy);
+        std::optional<CFV::VariationalReconstructionPlan> reconstruction;
+        if (_data->reconstruction)
+            reconstruction = _data->reconstruction->Redistribute(metrics, transfer, policy, progress,
+                                                                 _data->settings.execution.device == "cpu");
+        FiniteVolume result(transfer.Mesh().DestinationMesh(), _data->settings, _data->equation, progress,
+                            std::move(metrics), std::move(reconstruction), policy == CFV::DerivedDataPolicy::Migrate ? this : nullptr, &transfer);
+        transfer.Record("CFV/gradient/operators", 0, false, "rebuild destination incidence weights and boundary slots");
+        if (_data->limitedVRGeometry)
+            transfer.Record("CFV/LVR/stencil", 0, false, "rebuild destination neighbor and halo routes");
+        transfer.Record("Cauchy/routing-workspace-linear", 0, false, "partition-dependent setup");
+        return context.device == R::Device::Host() ? result : result.Placed(context.device, context);
+    }
+    FiniteVolume::FiniteVolume(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const EquationSystem &equation,
+                               Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics,
+                               std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
+                               const FiniteVolume *source, CFV::DerivedDataTransfer *transfer)
     {
         // Agree the actual selection before optional stages can diverge. The
         // metric plan retains this immutable policy for subsequent operators.
@@ -47,6 +69,9 @@ namespace DNDS::Cauchy
         R::CommunicationDetail::LocalStage(mesh->getMPI().comm, settings.implicit.collectiveChecks, [&]
                                            {
             RequireBuiltEquation(equation.IsACM(), mesh->getDim());
+            auto required = Geom::MeshReadRequirements::CellFlux();
+            required.allFaceCellsLocal = true;
+            const auto closure = mesh->AcquireRead(required);
             settings.numerics.riemann.ValidateDissipation(!equation.IsACM(),
                 equation.HasRANS() ? std::string_view(equation.RANS().Settings().model) : "none",
                 equation.HasRANS() ? equation.RANS().Settings().desScale : veryLargeReal);
@@ -56,6 +81,8 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(condition.kind != "interface",
                         "DES dissipation requires the remote cell shield across a coupled-domain interface");
             settings.numerics.ValidatePositivity();
+            DNDS_check_throw_info(settings.execution.redistributionSetup != CFV::DerivedDataPolicy::Unknown,
+                                  "unknown redistribution setup policy");
             DNDS_check_throw_info(!settings.numerics.resolvedCellOmega ||
                                       (equation.IsACM() && equation.HasRANS() && equation.RANS().Kind() == Physics::RANS::ModelKind::KOmegaSST &&
                                        equation.ACMParameters().kinematicViscosity > 0),
@@ -88,26 +115,13 @@ namespace DNDS::Cauchy
                                   "LVR requires degree2/3 variational reconstruction");
             DNDS_check_throw_info(settings.numerics.viscousGradient == "primitive" || settings.numerics.viscousGradient == "polynomial",
                                   "unknown Cauchy viscous gradient scheme"); }, "invalid Cauchy finite-volume setup");
-        auto data = std::make_shared<Data>(std::move(mesh), ResolveSweepOrdering(settings), equation, progress);
+        auto data = std::make_shared<Data>(std::move(mesh), ResolveSweepOrdering(settings), equation, progress,
+                                           std::move(preparedMetrics), std::move(preparedReconstruction));
         if (equation.HasRANS())
         {
             auto setupStage = progress.Stage("FV/RANS-geometry");
-            const auto method = settings.numerics.firstLayerWallDistanceMethod == "halfMaxNodal"
-                                    ? FirstLayerWallDistance::HalfMaxNodal
-                                    : FirstLayerWallDistance::CellCenter;
-            std::optional<R::ArrayPair<uint8_t>> firstLayer;
-            if (settings.numerics.firstLayerCenterWallDistance || settings.numerics.resolvedCellOmega)
-                firstLayer.emplace(WallDistanceSamples::BuildFirstLayerMask(*data->mesh, data->metrics.Communication(),
-                                                                            [&](int zone)
-                                                                            { return data->boundary.At(zone).kind == BoundaryKind::NoSlipWall; }));
-            data->metrics.Communication()->LocalStage([&]
-                                                      { data->wallDistance.emplace(WallDistanceSamples::Construct(data->mesh, settings.numerics.RHSIntegrationOrder(),
-                                                                                                                  settings.numerics.EffectiveWallDistanceFloor(),
-                                                                                                                  firstLayer ? OptionalRef<const R::ArrayPair<uint8_t>>(*firstLayer) : OptionalRef<const R::ArrayPair<uint8_t>>{},
-                                                                                                                  method, settings.numerics.resolvedCellOmega, settings.numerics.firstLayerCenterWallDistance,
-                                                                                                                  settings.numerics.cellCenterWallDistanceForQuadrature)); });
-            real minimum[]{data->wallDistance->LocalMinimumCellCenterDistance(),
-                           data->wallDistance->LocalMinimumFirstLayerDistance()};
+            real minimum[]{data->metrics.WallDistance()->LocalMinimumCellCenterDistance(),
+                           data->metrics.WallDistance()->LocalMinimumFirstLayerDistance()};
             MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<real>{minimum, 2}, data->metrics.Communicator());
             auto wallDistanceReport = progress.Stage("FV/wall-center-distance", fmt::format("global min {:.9e}; quadrature samples use {}", minimum[0],
                                                                                             settings.numerics.cellCenterWallDistanceForQuadrature ? "cell center" : "quadrature policy"));
@@ -124,12 +138,14 @@ namespace DNDS::Cauchy
         }
         {
             auto setupStage = progress.Stage("FV/source-quadrature");
+            if (source && source->_data->quadrature.volumeSampling)
+                data->quadrature.volumeSampling.emplace(data->metrics, *data->reconstruction,
+                                                        settings.numerics.RHSIntegrationOrder(), equation.HasRANS() ? 1 : 0,
+                                                        &*source->_data->quadrature.volumeSampling, transfer);
+            else if (transfer)
+                transfer->Record("CFV/sampling/volumeBasis", 0, false, "operator rebuild policy or absent cache");
             data->BuildSourceQuadrature();
         }
-        // Face polynomial values belong to the spatial operator. Even a
-        // profile with no positivity limiter needs the same cache for RHS.
-        if (data->reconstruction)
-            data->quadrature.faceBasis = data->reconstruction->SamplingFaceBasis();
         if (!equation.IsACM())
         {
             auto setupStage = progress.Stage("FV/positivity-quadrature");
@@ -207,7 +223,7 @@ namespace DNDS::Cauchy
     {
         if (!_data->settings.numerics.resolvedCellOmega)
             return;
-        const auto &cells = _data->wallDistance->FirstLayerCells();
+        const auto &cells = _data->metrics.WallDistance()->FirstLayerCells();
         if (!cells.RowCount())
             return;
         const auto block = candidate.LocateBlock("rans");

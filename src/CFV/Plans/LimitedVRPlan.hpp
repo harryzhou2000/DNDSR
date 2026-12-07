@@ -13,7 +13,8 @@ namespace DNDS::CFV
     {
         FiniteVolumePlan _metrics;
         Geom::EntityWorkPartition _partition;
-        Runtime::Array<index> _offsets, _neighbors, _boundary;
+        Runtime::Array<index> _neighbors;
+        Runtime::Array<std::uint8_t> _boundary;
         Detail::ReconstructionRegionRows _regionRows;
         Runtime::Array<real> _empty;
         explicit LimitedVRPlan(FiniteVolumePlan metrics)

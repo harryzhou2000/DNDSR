@@ -1,7 +1,8 @@
 # Shared FV quadrature and polynomial basis
 
-Cauchy's immutable `FiniteVolume::Data` publishes a `FiniteVolumeQuadrature`
-alongside its CFV metrics. Face RHS and PP use the **same face basis allocation**.
+Cauchy's immutable `FiniteVolume::Data` retains its CFV metric and sampling
+owners. Physical quadrature belongs to `CFV::FiniteVolumePlan`; optional volume
+basis values belong to `CFV::CellPolynomialSampling`. Face RHS and PP use the **same face basis allocation**.
 Volume-source RHS and PP use the **same volume basis allocation**. Interior PP
 always follows the RHS/source integration rule, even with no active source;
 there is no separate PP quadrature control or maximum-order interior grid.
@@ -34,11 +35,12 @@ slot/Pbi disambiguates self-periodic faces. Coordinates and optional cached
 basis values use that parent's frame. No PP-only repeated cell IDs, expanded
 coordinates, basis-row map or output-scatter registry is stored.
 
-`ModalPositivityQuadrature` keeps volume offsets plus either direct points or
-cached basis. With sources it aliases `SourceQuadrature::offsets` and the
-source sampler's `BasisStorage()`/`PointStorage()`. Equality is established by
-the same prepared cell-major rule, never approximate coordinates. One placement
-memo preserves those allocations across both consumers on the device.
+`ModalPositivityQuadrature` borrows volume offsets, direct points and optional
+basis through the common metric/sampling owners. Sources borrow the same
+`CellQuadrature` and `CellPolynomialSampling`; there are no separately named
+source/PP prefix or point-array members. Equality follows the same prepared
+cell-major rule, never approximate coordinates. Placement binds both consumers
+to the same placed owner.
 
 Generic `PolynomialSamplingPlan::FromSharedBasis` and `WithOutputRows` remain
 available for explicit arbitrary-point/interface sampling. Such user-requested
@@ -90,7 +92,8 @@ is a possible future RHS specialization, not a replacement for this common
 facility; compare its register/arithmetic cost before adopting it.
 
 Allocation names distinguish `CFV/quadrature/face/basis`,
-`Cauchy/quadrature/volume/*`, and `source-jacobian-center/*`. There is no
+`CFV/metrics/volumeQ*/*`, `CFV/sampling/volumeQ*/basis`, and
+`source-jacobian-center/*`. There is no
 production `positivity/sampledValues`, `baseValues` or `pp-face` query payload.
 A name is an alias, not another allocation; memory reports
 must deduplicate identities. Arbitrary interface queries keep independent

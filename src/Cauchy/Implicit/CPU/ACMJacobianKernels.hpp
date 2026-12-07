@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 
 #include "Cauchy/Implicit/ACMJacobianRow.hpp"
@@ -31,7 +32,7 @@ namespace DNDS::Cauchy::CPU
         bool physicalBoundary = true;
         RigidFrameParameters frame;
         RHSScalarView incoming;
-        Runtime::RowSelection rows;
+        LocalRowSelection rows;
     };
     NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparation &) noexcept;
 }

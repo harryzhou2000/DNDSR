@@ -52,6 +52,39 @@ TEST_CASE("Cauchy case accepts an editor schema reference")
     CHECK_FALSE(config.Root().contains("$schema"));
     CHECK_THROWS(C::SimulationConfig::Resolve({{"$schema", 1}}, 1));
 }
+TEST_CASE("Gradient characteristics default to automatic with inverse fallback opt-in")
+{
+    const auto defaults = C::SimulationConfig::Resolve(C::Json::object(), 1);
+    CHECK(defaults.Domains()[0].settings.numerics.gradientCharacteristics == C::GradientCharacteristics::Auto);
+    CHECK_FALSE(defaults.Domains()[0].settings.numerics.characteristicFallbackCheck);
+    for (const auto mode : {"auto", "dense", "matrixFree"})
+    {
+        const C::Json input{{"defaults", {{"numerics", {{"gradientCharacteristics", mode}, {"characteristicFallbackCheck", true}}}}}};
+        const auto resolved = C::SimulationConfig::Resolve(input, 1);
+        CHECK(resolved.Domains()[0].settings.numerics.characteristicFallbackCheck);
+        CHECK(resolved.Root()["domains"][0]["settings"]["numerics"]["gradientCharacteristics"] == mode);
+    }
+}
+TEST_CASE("The WBAP boundary selector resolves kinds and sparse zone overrides")
+{
+    C::Json config{{"defaults", {{"boundaries", {{"20", {{"kind", "slipWall"}}}, {"91", {{"kind", "slipWall"}}}, {"7", {{"kind", "extrapolate"}}}}}}}};
+    auto &selector = config["defaults"]["numerics"]["wbapMirrorBoundaries"];
+    selector = {{"kinds", {"slipWall"}}, {"zones", {{"91", false}}}};
+    const auto resolved = C::SimulationConfig::Resolve(config, 1);
+    const auto &policy = resolved.Domains()[0].settings.numerics.wbapMirrorBoundaries;
+    CHECK(policy.Selected("20", "slipWall"));
+    CHECK_FALSE(policy.Selected("91", "slipWall"));
+    CHECK_FALSE(policy.Selected("7", "extrapolate"));
+    selector["zones"]["7"] = true;
+    CHECK_THROWS_WITH(C::SimulationConfig::Resolve(config, 1), doctest::Contains("uniform slip wall"));
+    selector["zones"].erase("7");
+    selector["zones"]["42"] = true;
+    CHECK_THROWS_WITH(C::SimulationConfig::Resolve(config, 1), doctest::Contains("unknown boundary zone"));
+    selector["zones"].erase("42");
+    config["defaults"]["boundaries"]["20"]["velocity"] = {1, 0, 0};
+    CHECK_THROWS_WITH(C::SimulationConfig::Resolve(config, 1), doctest::Contains("stationary walls"));
+}
+
 TEST_CASE("Restart policies select normalized controls before setup")
 {
     C::Json input{{"defaults", {{"boundaries", {{"20", {{"kind", "slipWall"}}}}}}}};
@@ -84,6 +117,44 @@ TEST_CASE("Restart policies select normalized controls before setup")
     const auto moved = C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1);
     CHECK(moved.Domains()[0].settings.boundaries.count("20") == 0);
     CHECK(moved.Domains()[0].settings.boundaries.count("21") == 1);
+}
+TEST_CASE("Restart selection preserves legacy missing controls without changing new input defaults")
+{
+    const auto current = C::SimulationConfig::Resolve(C::Json::object(), 1);
+    CHECK(current.Domains()[0].settings.numerics.riemann.useStencil);
+    CHECK(current.Domains()[0].settings.numerics.positivityReconstruction == "Euler");
+    auto saved = current.Root();
+    auto &numerics = saved["domains"][0]["settings"]["numerics"];
+    numerics.erase("positivityReconstruction");
+    numerics["riemann"].erase("useStencil");
+    const auto fromConfig = current.WithCheckpointConfiguration(saved, 1);
+    CHECK(fromConfig.Domains()[0].settings.numerics.riemann.useStencil);
+    CHECK(fromConfig.Domains()[0].settings.numerics.positivityReconstruction == "Euler");
+    for (const auto *field : {"riemann/useStencil", "positivityReconstruction"})
+    {
+        C::Json input;
+        const auto pointer = std::string("/domains/0/settings/numerics/") + field;
+        input["restart"]["policies"][pointer] = "checkConsistency";
+        CHECK_THROWS(C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1));
+        input["restart"]["policies"][pointer] = "fromCheckpoint";
+        const auto restored = C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1);
+        const C::Json expected = std::string(field) == "riemann/useStencil" ? C::Json(false) : C::Json("Segment");
+        CHECK(restored.Root()[C::Json::json_pointer(pointer)] == expected);
+        input["restart"]["policies"][pointer] = "checkConsistency";
+        input["defaults"]["numerics"][C::Json::json_pointer(std::string("/") + field)] =
+            restored.Root()[C::Json::json_pointer(pointer)];
+        CHECK_NOTHROW(C::SimulationConfig::Resolve(input, 1).WithCheckpointConfiguration(saved, 1));
+    }
+    C::Json restoreInput{{"restart", {{"defaultPolicy", "fromCheckpoint"}}}};
+    const auto restore = C::SimulationConfig::Resolve(restoreInput, 1);
+    const auto legacy = restore.WithCheckpointConfiguration(saved, 1);
+    CHECK_FALSE(legacy.Domains()[0].settings.numerics.riemann.useStencil);
+    CHECK(legacy.Domains()[0].settings.numerics.positivityReconstruction == "Segment");
+    // Modern archives are not reinterpreted as legacy merely because the
+    // policy is fromCheckpoint; explicit values survive normalization.
+    const auto modern = restore.WithCheckpointConfiguration(current.Root(), 1);
+    CHECK(modern.Domains()[0].settings.numerics.riemann.useStencil);
+    CHECK(modern.Domains()[0].settings.numerics.positivityReconstruction == "Euler");
 }
 using CUDAProfile = C::CUDAKernelDeviceProfile;
 TEST_CASE("Automatic CUDA policies select measured A100 kernels and preserve explicit overrides")
@@ -284,11 +355,11 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     settings.implicit.diagonal = "block";
     settings.implicit.linear.method = "amgx";
     CHECK(settings.implicit.linear.amgxAggregateSize == 2);
-    const auto defaults = C::NonlinearDetail::ResolveLinear(settings.implicit, false);
+    const auto defaults = C::NonlinearDetail::ResolveLinear(settings.implicit);
     CHECK(defaults.amgxAggregateSize == 2);
     CHECK(defaults.amgMaxLevels == 6);
     settings.implicit.linear.amgxAggregateSize = 0;
-    CHECK(C::NonlinearDetail::ResolveLinear(settings.implicit, false).amgxAggregateSize == 2);
+    CHECK(C::NonlinearDetail::ResolveLinear(settings.implicit).amgxAggregateSize == 2);
     settings.implicit.linear.amgxAggregateSize = 8;
     settings.implicit.linear.amgMaxLevels = 10;
     settings.implicit.linear.stopping = "fixedCount";
@@ -298,7 +369,7 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     CHECK(restored.numerics.reconstructionSolver.amgxStorage == "native");
     CHECK(restored.numerics.reconstructionSolver.amgxCycles == 2);
     CHECK(restored.implicit.linear.matrixStorage.amgxStorage == "native");
-    const auto flow = C::NonlinearDetail::ResolveLinear(restored.implicit, false);
+    const auto flow = C::NonlinearDetail::ResolveLinear(restored.implicit);
     CHECK(flow.amgxAggregateSize == 8);
     CHECK(flow.amgMaxLevels == 10);
     CHECK_THROWS_WITH(C::SimulationConfig::Resolve({{"defaults", {{"implicit", {{"linear", {{"amgMaxLevels", 0}}}}}}}}, 1),
@@ -874,7 +945,8 @@ TEST_CASE("Cauchy root resolves profiles overrides CLI and condition defaults wi
             {"name": "left", "ranks": [2, 0], "profiles": ["gas"],
              "overrides": {"equation": {"gamma": 1.45}, "boundaries": {"7": {"kind": "farfield"}},
                  "numerics": {"cfv": {"boundaryZoneWeights": [[7, [1, 0.5, 0, 0]]]}}}},
-            {"name": "right", "ranks": [1, 3]}
+            {"name": "right", "ranks": [1, 3],
+             "overrides": {"numerics": {"cfv": {"boundaryDerivativeWeights": [1, 1, 1, 1]}}}}
         ]
     })json");
     const auto resolved = C::SimulationConfig::Resolve(input, 4, {{"/domains/0/settings/equation/gamma", 1.4}});
@@ -884,7 +956,12 @@ TEST_CASE("Cauchy root resolves profiles overrides CLI and condition defaults wi
     CHECK(resolved.Domains()[0].settings.execution.layout == "soa");
     CHECK(resolved.Domains()[1].settings.execution.layout == "aos");
     CHECK(resolved.Domains()[0].settings.boundaries.at("7").primitive[4] == 1);
+    const std::array<DNDS::real, 4> valueOnly{1, 0, 0, 0}, allOrders{1, 1, 1, 1};
+    CHECK(resolved.Domains()[0].settings.numerics.cfv.boundaryDerivativeWeights == valueOnly);
     CHECK(resolved.Domains()[0].settings.numerics.cfv.boundaryZoneWeights.at(7)[1] == 0.5);
+    CHECK(resolved.Domains()[1].settings.numerics.cfv.boundaryDerivativeWeights == allOrders);
+    const auto schema = C::SimulationConfig::InputSchema();
+    CHECK(schema.at("properties").at("defaults").at("properties").at("numerics").at("properties").at("cfv").at("properties").at("boundaryDerivativeWeights").at("default") == C::Json(valueOnly));
     CHECK(resolved.RankGroups()[0].ranks == std::vector<int>{2, 0});
     CHECK(resolved.Provenance().at("/domains/0/settings/equation/gamma") == "CLI /domains/0/settings/equation/gamma");
     CHECK(resolved.Provenance().at("/domains/0/settings/execution/layout") == "profile gas");

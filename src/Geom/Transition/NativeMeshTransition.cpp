@@ -1,3 +1,4 @@
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
@@ -498,7 +499,7 @@ namespace DNDS::Geom
         }
         void Agree(const MPIInfo &mpi, const std::string &signature, const std::shared_ptr<Runtime::CommunicationContext> &communication)
         {
-            int length = int(signature.size());
+            int length = mpi.rank == 0 ? IndexBounds::Cast<int>(signature.size(), "Geom MPI schedule length", mpi.rank) : 0;
             MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
             std::string expected = mpi.rank == 0 ? signature : std::string(size_t(length), '\0');
             MPI_Bcast(expected.data(), length, MPI_CHAR, 0, mpi.comm);
@@ -1226,7 +1227,7 @@ namespace DNDS::Geom
                 DNDS_check_throw_info(read->State() == Adj_PointToGlobal, "owned transition requires global adjacency rows"); });
             auto publish = [&](RArray moved)
             {
-                movedPayloads.emplace(identity, int(movedByOrdinal.size()));
+                movedPayloads.emplace(identity, IndexBounds::Cast<int>(movedByOrdinal.size(), "Geom transition payload ordinal", mpi.rank));
                 movedByOrdinal.push_back(moved);
                 // Retain handles while receives are active. Reading/sorting
                 // occurs only after the explicit join below.

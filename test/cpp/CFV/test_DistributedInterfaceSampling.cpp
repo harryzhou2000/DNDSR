@@ -3,6 +3,8 @@
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
 #include "../Geom/NativeMeshOverlapFixture.hpp"
 #include "../Geom/InterfaceFixture.hpp"
+#include <cstdint>
+#include <limits>
 
 namespace C = DNDS::CFV;
 namespace G = DNDS::Geom;
@@ -10,7 +12,7 @@ namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
 
-TEST_CASE("Volume donor routes preserve time identity and evaluate CFV in the retained physical reference frame")
+TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the retained physical reference frame")
 {
     auto fixture = G::OverlapTest::BuildNativeFixture(mpi, true, 8);
     auto mesh = fixture.mesh;
@@ -31,6 +33,9 @@ TEST_CASE("Volume donor routes preserve time identity and evaluate CFV in the re
             g.View()(row, 1) = -.5;
         }
     }
+    // The geometric route owns this external persistent-ID namespace. Its
+    // identities remain wide even when CFV uses 32-bit local cell addresses.
+    constexpr I identityBase = I{1} << 33;
     std::vector<G::DonorPointMatch> matches;
     for (I row = 0; row < 3; ++row)
     {
@@ -38,17 +43,27 @@ TEST_CASE("Volume donor routes preserve time identity and evaluate CFV in the re
         // Independent known rectangular volume containment. Points are strictly
         // interior; no BoundaryPatch or surface projection supplies the match.
         const G::tPoint reference{(double(global % 8) + .25) / 8, (double(global / 8) + .75) / 8, 0};
-        matches.push_back({100 - row * 7, cells.Owner(global), cells.OwnerLocalRow(global), global,
+        matches.push_back({identityBase + 100 - row * 7, cells.Owner(global), cells.OwnerLocalRow(global), identityBase + global,
                            reference + G::tPoint(.75, -.25, 0), reference, G::DonorPointKind::VolumeContainment, 0.});
     }
     const auto validate = [stamp, cells]
     { stamp.Validate(); cells.Validate(); };
     const auto originalId = [publication](I row)
-    { return publication->OriginalEntityId(G::EntityKind::Cell, row); };
+    { return identityBase + publication->OriginalEntityId(G::EntityKind::Cell, row); };
     const G::DonorRouteIdentity identity{23, 11, 3, 7};
     const auto route = G::DistributedDonorPointRoute::Prepare(context, cells, matches, publication, validate, originalId, identity);
     CHECK(route.HostOnly());
     CHECK(route.Size() == 3);
+    for (I row = 0; row < route.Size(); ++row)
+    {
+        const auto match = route.Get(row);
+        CHECK(match.queryId == matches[size_t(row)].queryId);
+        CHECK(match.donorCellId == matches[size_t(row)].donorCellId);
+        CHECK(match.queryId > std::numeric_limits<std::int32_t>::max());
+        CHECK(match.donorCellId > std::numeric_limits<std::int32_t>::max());
+        CHECK(match.donorOwnedCell >= 0);
+        CHECK(match.donorOwnedCell < 64);
+    }
     CHECK_NOTHROW(route.ValidateFor(publication, identity));
     auto otherTime = identity;
     ++otherTime.time;
@@ -58,6 +73,12 @@ TEST_CASE("Volume donor routes preserve time identity and evaluate CFV in the re
         auto buffer = route.DonorQueryPoints();
         CHECK_THROWS(buffer.Write());
     }
+    // One-rank setup rejection must agree before later transfers. The same
+    // geometric route and communication context remain valid for a retry.
+    auto missingMetrics = std::make_optional(metrics);
+    if (mpi.rank == 0)
+        missingMetrics.reset();
+    CHECK_THROWS(C::DistributedInterfaceSamplingPlan(missingMetrics, std::nullopt, route));
     C::DistributedInterfaceSamplingPlan sampler(std::make_optional(metrics), std::nullopt, route);
     CHECK(sampler.GeometryIdentity() == identity);
     CHECK_NOTHROW(sampler.ValidateGeometryFor(publication, identity));
@@ -65,17 +86,19 @@ TEST_CASE("Volume donor routes preserve time identity and evaluate CFV in the re
     CHECK_THROWS(sampler.Placed(R::Device::CUDA(0), R::ExecutionContext::Host()));
     auto work = sampler.BuildWorkspace(1);
     R::Array<double> values(R::RowLayout::Dense(3, 1));
-    auto binding = sampler.BindResult(work, values);
-    for (int repeat = 0; repeat < 2; ++repeat)
     {
-        sampler.EvaluateDonors(std::make_optional(C::DonorInputs::Gradient(mean, gradient)), work);
-        binding.Begin().Wait();
-        const auto read = values.Read();
-        for (I row = 0; row < 3; ++row)
+        auto binding = sampler.BindResult(work, values);
+        for (int repeat = 0; repeat < 2; ++repeat)
         {
-            const auto match = route.Get(row);
-            CHECK(match.receiverPoint != match.donorPoint);
-            CHECK(read.View()(row, 0) == doctest::Approx(1 + 2 * match.donorPoint[0] - .5 * match.donorPoint[1] + 10 * match.donorRank));
+            sampler.EvaluateDonors(std::make_optional(C::DonorInputs::Gradient(mean, gradient)), work);
+            binding.Begin().Wait();
+            const auto read = values.Read();
+            for (I row = 0; row < 3; ++row)
+            {
+                const auto match = route.Get(row);
+                CHECK(match.receiverPoint != match.donorPoint);
+                CHECK(read.View()(row, 0) == doctest::Approx(1 + 2 * match.donorPoint[0] - .5 * match.donorPoint[1] + 10 * match.donorRank));
+            }
         }
     }
     auto badId = matches;
@@ -98,6 +121,33 @@ TEST_CASE("Volume donor routes preserve time identity and evaluate CFV in the re
         CHECK_THROWS(G::DistributedDonorPointRoute::Prepare(context, cells, matches, publication, validate, originalId, disagreed));
     }
     CHECK_NOTHROW(route.Validate());
+    for (bool allEmpty : {false, true})
+    {
+        // Empty query owners may still serve other ranks. The fixture also
+        // includes an empty cell owner when more than one rank participates.
+        auto selected = matches;
+        if (allEmpty || mpi.rank % 2 == 0)
+            selected.clear();
+        auto selectedIdentity = identity;
+        selectedIdentity.layout += allEmpty ? 2 : 1;
+        const auto emptyRoute = G::DistributedDonorPointRoute::Prepare(
+            context, cells, selected, publication, validate, originalId, selectedIdentity);
+        C::DistributedInterfaceSamplingPlan emptySampler(std::make_optional(metrics), std::nullopt, emptyRoute);
+        auto emptyWork = emptySampler.BuildWorkspace(1);
+        R::Array<double> emptyValues(R::RowLayout::Dense(selected.size(), 1));
+        CHECK(emptySampler.Size() == I(selected.size()));
+        CHECK(emptyWork.donorValues.RowCount() == emptyRoute.DonorQueryCells().RowCount());
+        if (allEmpty)
+            CHECK(emptyWork.donorValues.RowCount() == 0);
+        emptySampler.EvaluateCoupled(std::make_optional(C::DonorInputs::Gradient(mean, gradient)), emptyWork, emptyValues);
+        const auto read = emptyValues.Read();
+        for (I row = 0; row < I(selected.size()); ++row)
+        {
+            const auto &match = selected[size_t(row)];
+            CHECK(emptyRoute.Get(row).queryId == match.queryId);
+            CHECK(read.View()(row, 0) == doctest::Approx(1 + 2 * match.donorPoint[0] - .5 * match.donorPoint[1] + 10 * match.donorRank));
+        }
+    }
 }
 
 TEST_CASE("Distributed polynomial sampling evaluates on cell owners and returns query order")

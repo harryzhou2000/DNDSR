@@ -230,8 +230,8 @@ namespace DNDS::Cauchy
 
         const auto stencilRead = owner->stencil.Read();
         std::optional<WallDistanceRead> wallRead;
-        if (owner->wallDistance)
-            wallRead.emplace(owner->wallDistance->AcquireRead());
+        if (owner->metrics.WallDistance())
+            wallRead.emplace(owner->metrics.WallDistance()->AcquireRead());
         CPU::EquationRHSRequest request;
         request.stencil = stencilRead.View();
         request.metric = metric;

@@ -54,7 +54,7 @@ namespace DNDS::Cauchy::CUDA
                 Vector3 wallVelocity{};
                 if (boundary)
                 {
-                    const auto &condition = q.conditions(sample.condition, 0);
+                    const auto &condition = q.conditions(sample.zoneSlot, 0);
                     kind = ResolveBoundaryKind(condition.kind, sample.ownPoint, p.frame);
                     right = mean;
                     if (kind == BoundaryKind::Interface)
@@ -184,7 +184,7 @@ namespace DNDS::Cauchy::CUDA
             return {};
         }
         template <int N, bool FullBlock, bool Roe>
-        __global__ void AssemblePerfectGasFluxJacobianRows(JacobianFaceInput input, Runtime::RowSelection selected, MatrixWriteRows diagonal,
+        __global__ void AssemblePerfectGasFluxJacobianRows(JacobianFaceInput input, LocalRowSelection selected, MatrixWriteRows diagonal,
                                                            LinearWriteRows magnitudes, JacobianStatus status)
         {
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -203,7 +203,7 @@ namespace DNDS::Cauchy::CUDA
         }
     }
     void AssemblePerfectGasFluxJacobian(R::ExecutionContext context, const JacobianFaceInput &input,
-                                        Runtime::RowSelection selected, MatrixWriteRows diagonal, bool fullBlock,
+                                        LocalRowSelection selected, MatrixWriteRows diagonal, bool fullBlock,
                                         LinearWriteRows magnitudes, JacobianStatus status)
     {
         const auto &p = input.parameters;
@@ -254,7 +254,7 @@ namespace DNDS::Cauchy::CUDA
             DNDS_check_throw_info(!field || (field != diagonal.data && (!p.roe || field != magnitudes.data)),
                                   "CUDA Jacobian face output aliases input");
         DNDS_check_throw_info(!diagonal.data || (!p.roe || diagonal.data != magnitudes.data), "CUDA Jacobian face outputs alias");
-        R::CheckKernelArgumentBudget<JacobianFaceInput, Runtime::RowSelection, LinearWriteRows, bool, LinearWriteRows, JacobianStatus>();
+        R::CheckKernelArgumentBudget<JacobianFaceInput, LocalRowSelection, LinearWriteRows, bool, LinearWriteRows, JacobianStatus>();
         if (!selected.RowCount())
             return;
         const unsigned blocks = unsigned(std::min<index>(65535, (selected.RowCount() + 127) / 128));

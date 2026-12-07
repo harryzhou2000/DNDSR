@@ -23,7 +23,7 @@ namespace DNDS::Cauchy::CUDA
         }
         __global__ void Rotation(R::ArrayView<const real, false, R::FixedRows<1>> cells,
                                  RigidFrameParameters frame, SourceInput means, SourceOutput output,
-                                 SourceOutput low, bool produceLow, Runtime::RowSelection selected, int firstMomentum)
+                                 SourceOutput low, bool produceLow, LocalRowSelection selected, int firstMomentum)
         {
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < selected.RowCount(); iRow += index(gridDim.x) * blockDim.x)
             {
@@ -41,7 +41,7 @@ namespace DNDS::Cauchy::CUDA
         }
         unsigned Blocks(index rows) { return unsigned(std::min<index>((rows + 127) / 128, 1024)); }
         template <Detail::VolumeSourceModel Model, int C, int D>
-        void LaunchCells(cudaStream_t stream, SourceRequest request, Runtime::RowSelection rows)
+        void LaunchCells(cudaStream_t stream, SourceRequest request, LocalRowSelection rows)
         {
             const unsigned blocks = Blocks(rows.RowCount());
             const int modes = std::max(0, request.basis.polynomial.size - 1);
@@ -57,7 +57,7 @@ namespace DNDS::Cauchy::CUDA
                 DNDS_check_throw_info(false, "unsupported modal source dimension or order");
         }
         template <Detail::VolumeSourceModel Model, int C>
-        void LaunchCells(cudaStream_t stream, SourceRequest request, Runtime::RowSelection rows)
+        void LaunchCells(cudaStream_t stream, SourceRequest request, LocalRowSelection rows)
         {
             constexpr bool acm = Model == Detail::VolumeSourceModel::ACM;
             if (request.dimension == 2)
@@ -76,7 +76,7 @@ namespace DNDS::Cauchy::CUDA
                                   "CUDA source requires a correctly shaped combined AoS table");
         }
     }
-    void AddRANSSources(R::ExecutionContext context, SourceRequest request, Runtime::RowSelection selected)
+    void AddRANSSources(R::ExecutionContext context, SourceRequest request, LocalRowSelection selected)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA source requires a CUDA context");
         const bool mechanical = request.acm.RowCount() != 0;
@@ -132,7 +132,7 @@ namespace DNDS::Cauchy::CUDA
                 request.samples.ValidateDevice(context.device);
                 CheckTable(request.samples, request.weights.RowCount(), request.components);
             }
-            DNDS_check_throw_info(request.offsets.RowCount() == cells + 1 && request.wallPoints.RowCount() >= cells, "CUDA quadrature source geometry differs");
+            DNDS_check_throw_info(request.offsets.RowCount() >= cells + 1 && request.wallPoints.RowCount() >= cells, "CUDA quadrature source geometry differs");
         }
         for (int d = 0; request.basis.polynomial.size <= 1 && d < request.dimension; ++d)
         {
@@ -143,7 +143,7 @@ namespace DNDS::Cauchy::CUDA
                                       gradient.values.Width() > (request.components - 1) * gradient.componentStride + gradient.direction,
                                   "CUDA source derivative field is incomplete");
         }
-        R::CheckKernelArgumentBudget<SourceRequest, Runtime::RowSelection>();
+        R::CheckKernelArgumentBudget<SourceRequest, LocalRowSelection>();
         if (!selected.RowCount())
             return;
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
@@ -169,7 +169,7 @@ namespace DNDS::Cauchy::CUDA
         CheckLaunch();
     }
     void AddRotationSource(R::ExecutionContext context, R::ArrayView<const real, false, R::FixedRows<1>> cells,
-                           RigidFrameParameters frame, SourceInput means, SourceOutput output, SourceOutput low, bool produceLow, Runtime::RowSelection selected, int firstMomentum)
+                           RigidFrameParameters frame, SourceInput means, SourceOutput output, SourceOutput low, bool produceLow, LocalRowSelection selected, int firstMomentum)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA rotation source requires a CUDA context");
         R::ValidateViewDevices(context.device, cells, means, output, selected);
@@ -183,7 +183,7 @@ namespace DNDS::Cauchy::CUDA
             // contributes only to the three momentum components.
             CheckTable(low, means.RowCount(), means.Width());
         }
-        R::CheckKernelArgumentBudget<decltype(cells), RigidFrameParameters, SourceInput, SourceOutput, SourceOutput, bool, Runtime::RowSelection, int>();
+        R::CheckKernelArgumentBudget<decltype(cells), RigidFrameParameters, SourceInput, SourceOutput, SourceOutput, bool, LocalRowSelection, int>();
         if (!selected.RowCount() || !frame.moving)
             return;
         Rotation<<<Blocks(selected.RowCount()), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(cells, frame, means, output, low, produceLow, selected, firstMomentum);

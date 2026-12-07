@@ -1,17 +1,19 @@
 #pragma once
+#include "CFV/Plans/QuadratureLayout.hpp"
 #include "Cauchy/Discretization/VolumeSourceBasis.hpp"
 
 #include "Cauchy/Discretization/PerfectGasKernelPoint.hpp"
 #include "Cauchy/Discretization/ACMKernelPoint.hpp"
 #include "Cauchy/Motion/RigidFrameParameters.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 
 namespace DNDS::Cauchy::CUDA
 {
     using SourceInput = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
     using SourceOutput = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::TableRows>;
-    using SourceIndices = Runtime::ArrayView<const index, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+    // Volume quadrature offsets are owned by CFV, independently of Cauchy row IDs.
+    using SourceIndices = Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using SourceScalar = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using SourceStatus = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
@@ -47,7 +49,7 @@ namespace DNDS::Cauchy::CUDA
         std::array<SourceGradient, 3> gradients;
         SourceIndices offsets;
         SourceScalar weights, lengths, wallMean;
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::CSRRows> wallPoints;
+        CFV::SampledScalarRows<const real> wallPoints;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cells;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> output;
         /// Optional canonical row-major dense (or diagonal-only) integrated
@@ -63,7 +65,7 @@ namespace DNDS::Cauchy::CUDA
     /// The numerical source is committed only after all its points succeed.
     /// TODO: benchmark one CTA per modal cell with one thread per point and
     /// in-block reductions into the same RHS and optional derivative rows.
-    void AddRANSSources(Runtime::ExecutionContext context, SourceRequest request, Runtime::RowSelection selected);
+    void AddRANSSources(Runtime::ExecutionContext context, SourceRequest request, LocalRowSelection selected);
 
     void ApplyVolumeSourceDerivative(Runtime::ExecutionContext context, SourceInput source, decltype(SourceRequest::output) diagonal,
                                      index components, bool fullBlock, bool rowMajor, real scale);
@@ -73,5 +75,5 @@ namespace DNDS::Cauchy::CUDA
     void AddRotationSource(Runtime::ExecutionContext context,
                            Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cells,
                            RigidFrameParameters frame, SourceInput means, SourceOutput output,
-                           SourceOutput lowOutput, bool produceLow, Runtime::RowSelection selected, int firstMomentum = 1);
+                           SourceOutput lowOutput, bool produceLow, LocalRowSelection selected, int firstMomentum = 1);
 }

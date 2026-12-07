@@ -37,7 +37,7 @@ namespace DNDS::Cauchy::CUDA
         __global__ void BuildLVRFaceSensorsKernel(LVRStencil descriptor, LVRMeans means, LVRMeans gradients, LVRMeans raw,
                                                   int dimension, index flowFirst, PerfectGas gas, ThermalBounds bounds,
                                                   CFV::LimitedVRKernelParameters settings, LVROutput output, LVRStatus status,
-                                                  R::RowSelection selection)
+                                                  LocalRowSelection selection)
         {
             const auto &stencil = descriptor(0, 0);
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < selection.RowCount(); row += index(gridDim.x) * blockDim.x)
@@ -127,7 +127,7 @@ namespace DNDS::Cauchy::CUDA
     void BuildLVRFaceSensors(R::ExecutionContext c, LVRStencil stencil, LVRMeans means, LVRMeans gradients, LVRMeans raw,
                              int dimension, index flowFirst, PerfectGas gas, ThermalBounds bounds,
                              CFV::LimitedVRKernelParameters settings, LVROutput sensors, LVRStatus status,
-                             R::RowSelection selection)
+                             LocalRowSelection selection)
     {
         CheckDevice(c, stencil, means, gradients, raw, sensors, status, selection);
         gas.Validate();

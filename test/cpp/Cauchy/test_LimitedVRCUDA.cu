@@ -105,7 +105,7 @@ TEST_CASE("Full-width LVR target and direct sensors agree on CPU and CUDA")
             auto settings = DNDS::CFV::LimitedVRSettings::ForVariant(variant);
             settings.detectExpansion = expansion;
             const auto parameters = DNDS::CFV::LimitedVRKernelParameters::FromSettings(settings);
-            const R::RowSelection selection{R::RowSelectionShape::AllRows(faces), {}};
+            const C::LocalRowSelection selection{R::RowSelectionShape::AllRows(faces), {}};
             {
                 const auto u = means.Owned().Read(), g = means.Ghost().Read(), a = gradients.Owned().Read(), b = gradients.Ghost().Read();
                 auto s = sensors.Write();

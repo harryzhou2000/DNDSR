@@ -24,6 +24,34 @@ mean + independent center traces -> selected gradient -> Barth or gradient WBAP 
                                 existing final high-order positivity limiting
 ```
 
+## Optional reflected WBAP boundary candidates
+
+`numerics.wbapMirrorBoundaries` selects stationary slip or symmetry zones for
+both physical-gradient WBAP and modal WBAP. A zone override takes precedence
+over the boundary kind. The default selection is empty. For example, this selects
+zone 22 alone.
+
+```json
+{"wbapMirrorBoundaries": {"zones": {"22": true}}}
+```
+
+Let $x_f$ be the face center and $n$ the unit face-averaged normal. The reflection
+matrix is $H=I-2nn^T$ and the reflected point is $M(x)=x_f+H(x-x_f)$.
+A scalar candidate has value $q(M(x))$. A vector candidate has value
+$H u(M(x))$. For a gradient with vector components in its rows, the vector
+gradient therefore transforms as $H(\nabla u)H^T$. The modal candidate uses
+the same reflection of the entire polynomial, including translation between
+the cell center and its image. Conservative momentum or ACM velocity uses
+vector parity. Density, total energy and passive turbulence variables use
+scalar parity.
+
+Both limiters read the owner's frozen values on a selected face. Modal WBAP
+uses the existing secondary change-of-basis matrix for that incidence.
+When the P1 limiter is `WBAP_Barth`, the Barth bounds include the reflected
+neighbor mean as well. This selection affects limiter candidates. Physical
+boundary fluxes and the shock/contact sensor still use their own operators.
+The implementation supports a stationary wall in a stationary frame.
+
 ## Responsibility and indexing
 
 CFV owns generic scalar sensor mathematics, immutable neighbor stencils and
@@ -82,6 +110,40 @@ With `p1Limiter="WBAP"` or `"WBAP_Barth"`, the gradient plan applies WBAP to phy
 and uses the flow block's face transforms when characteristic limiting is enabled.
 Only `numerics.limiter="WBAP"` requests the modal secondary matrices, one
 square block per owned cell–face incidence. LVR sweeps use the prepared P1 target.
+
+`numerics.gradientCharacteristics="auto"` is the default. It selects compact
+matrix-free characteristics for perfect-gas gradients, including appended SA
+or two-equation RANS scalars, and dense characteristics for other supported
+equations. Explicit `"dense"` and `"matrixFree"` choices remain available;
+explicit matrix-free mode requires perfect gas. CPU uses the staged gradient
+path. CUDA selects the qualified fused WBAP/Barth/PP implementation when its
+shape and limiter requirements hold, otherwise the staged implementation.
+Modal characteristic limiting continues to use dense matrices.
+
+For CUDA matrix-free gradients, WBAP prepares the canonical-face Roe tuple
+inside the consumer from the already available means. There is no separate
+characteristic-preparation launch or persistent per-face tuple array. The
+three-dimensional fused route prepares a cell's face tuples concurrently in
+padded shared memory; standalone WBAP uses the same preparation and five-wave
+action directly. Both retain the existing raw-gradient halo dependency and
+core/dependent schedule. Small block summaries preserve numerical errors and
+count fallback faces actually consumed by gradient WBAP; unused physical
+boundary faces are not counted. CPU retains its separately prepared compact
+tuple path. Modal WBAP independently retains any dense tables it requires.
+
+The checked and unchecked CUDA consumers have separate compile-time dispatch
+so the optional dense check does not raise the unchecked kernel's register
+ceiling. With checking off, neither transformation matrix is materialized.
+
+`numerics.characteristicFallbackCheck=false` skips the two inverse-identity
+matrix products in the limiter-basis producer. Setting it to `true` restores
+the historical check of both $LR$ and $RL$: each product $X$ must satisfy
+$\|X-I\|_F^2 \le 10^{-22}\min(5,\|X\|_F^2)$. Failure selects componentwise
+limiting on that face. The same setting applies to CPU/CUDA and dense/compact
+consumers, including fused gradient limiting. Physical admissibility and
+finite-coefficient validation always remain active. This numerical fallback
+is distinct from `characteristicDiagnostics`, an optional post-production
+dense-matrix diagnostic that reports failure rather than changing the basis.
 
 | Preset | Shock cap | Contact cap | Extra contact seed layers |
 |---|---:|---:|---:|

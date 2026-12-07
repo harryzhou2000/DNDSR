@@ -825,11 +825,11 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
             starts[size_t(iCell + 1)] = starts[size_t(iCell)] + DNDS::Geom::Elem::Quadrature(
                                                                     view.GetCellElement(iCell), DNDS::Geom::Elem::INT_ORDER_MAX)
                                                                     .GetNumPoints();
-        R::Array<I> offsets(R::RowLayout::Dense(rows + 1, 1));
-        R::Array<real> points(R::RowLayout::Dense(starts.back(), 4)), cells(R::RowLayout::Dense(rows, 1));
+        R::Array<DNDS::CFV::LocalIndex> offsets(R::RowLayout::Dense(rows + 1, 1));
+        R::Array<real> points(R::RowLayout::Dense(starts.back(), 3)), weights(R::RowLayout::Dense(starts.back(), 1)), cells(R::RowLayout::Dense(rows, 1));
         {
             auto o = offsets.Write();
-            auto p = points.Write(), c = cells.Write();
+            auto p = points.Write(), w = weights.Write(), c = cells.Write();
             for (I iRow = 0; iRow <= rows; ++iRow)
                 o.View()(iRow, 0) = starts[size_t(iRow)];
             for (I iCell = 0; iCell < rows; ++iCell)
@@ -845,13 +845,13 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
                     const DNDS::Geom::tPoint point = DNDS::Geom::Elem::PPhysicsCoordD01Nj(coords, shape);
                     for (int d = 0; d < 3; ++d)
                         p.View()(starts[size_t(iCell)] + iQ, d) = point[d];
-                    p.View()(starts[size_t(iCell)] + iQ, 3) = DNDS::Geom::Elem::CellJacobianDet(dimension, coords, shape) * quadrature.GetWeight(iQ);
+                    w.View()(starts[size_t(iCell)] + iQ, 0) = DNDS::Geom::Elem::CellJacobianDet(dimension, coords, shape) * quadrature.GetWeight(iQ);
                 }
             }
         }
         const auto device = R::Device::CUDA(0);
         auto doffsets = offsets.To(device);
-        auto dpoints = points.To(device), dcells = cells.To(device);
+        auto dpoints = points.To(device), dweights = weights.To(device), dcells = cells.To(device);
         C::PerfectGas gas;
         C::RigidMotionSettings motion;
         motion.angularVelocity = {0, 0, .2};
@@ -900,8 +900,8 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
             const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
             const auto submit = [&](R::Array<K::FlowErrorReduction> &result)
             {
-                R::SubmitArrays(engine, stream, [parameters = C::PrepareFlowProfile(profile), primitive, gas, frame = frame.KernelParameters(), time](R::ExecutionContext context, auto offsets, auto points, auto cells, auto means, auto scratch, auto output, auto counter)
-                                { K::MeasureFlowError(context, {offsets, points, cells}, means, parameters, primitive, gas, frame, time, scratch, output, counter); }, R::ReadAs<R::FixedRows<1>>(doffsets), R::ReadAs<R::FixedRows<4>>(dpoints), R::ReadAs<R::FixedRows<1>>(dcells), R::ReadAs<R::TableRows>(dmeans), R::WriteAs<R::FixedRows<1>>(scratch), R::WriteAs<R::FixedRows<1>>(result), R::WriteAs<R::FixedRows<1>>(completed));
+                R::SubmitArrays(engine, stream, [parameters = C::PrepareFlowProfile(profile), primitive, gas, frame = frame.KernelParameters(), time](R::ExecutionContext context, auto offsets, auto points, auto weights, auto cells, auto means, auto scratch, auto output, auto counter)
+                                { K::MeasureFlowError(context, {offsets, points, weights, cells}, means, parameters, primitive, gas, frame, time, scratch, output, counter); }, R::ReadAs<R::FixedRows<1>>(doffsets), R::ReadAs<R::FixedRows<3>>(dpoints), R::ReadAs<R::FixedRows<1>>(dweights), R::ReadAs<R::FixedRows<1>>(dcells), R::ReadAs<R::TableRows>(dmeans), R::WriteAs<R::FixedRows<1>>(scratch), R::WriteAs<R::FixedRows<1>>(result), R::WriteAs<R::FixedRows<1>>(completed));
             };
             submit(output);
             submit(repeat); // no host visibility or scratch reallocation between submissions
@@ -922,11 +922,11 @@ TEST_CASE("CUDA analytic error uses the CPU oracle quadrature and fixed-tree ran
     }
 }
 
-TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across the halo")
+TEST_CASE("P1 WBAP and WBAP_Barth preserve staged slopes and diagnostics across the halo")
 {
     for (const bool periodic2D : {false, true})
         for (const int components : {5, 6, 7})
-            for (const auto characteristicMode : {C::GradientCharacteristics::Dense, C::GradientCharacteristics::MatrixFree})
+            for (const auto characteristicMode : {C::GradientCharacteristics::Dense, C::GradientCharacteristics::MatrixFree, C::GradientCharacteristics::Auto})
             {
                 if (periodic2D && components != 5)
                     continue;
@@ -935,12 +935,14 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                 CAPTURE(int(characteristicMode));
                 const bool withSA = components > 5;
                 const auto mpi = CauchyTest::WorldMPI();
-                const auto mesh = periodic2D ? CauchyTest::PeriodicQuads(mpi, 8) : CFVTest::CartesianHexes(mpi, 6);
+                const bool mirroredWall = !periodic2D && components == 6;
+                const auto mesh = periodic2D ? CauchyTest::PeriodicQuads(mpi, 8) : CFVTest::CartesianHexes(mpi, 6, mirroredWall);
                 if (withSA)
                     mesh->BuildNodeWallDist([](auto zone)
                                             { return zone == 7; });
                 C::DomainSettings settings;
                 settings.numerics.gradientCharacteristics = characteristicMode;
+                settings.numerics.characteristicFallbackCheck = components == 7 || periodic2D;
                 if (withSA)
                 {
                     settings.equation.transport = "NewtonianFourier";
@@ -951,6 +953,11 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                 }
                 if (!periodic2D)
                     settings.boundaries["7"].kind = "extrapolate";
+                if (mirroredWall)
+                {
+                    settings.boundaries["8"].kind = "slipWall";
+                    settings.numerics.wbapMirrorBoundaries.zones["8"] = true;
+                }
                 settings.numerics.cfv.maxOrder = 1;
                 settings.numerics.p1Limiter = "WBAP";
                 settings.numerics.positivity = false;
@@ -984,18 +991,21 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                 hostEngine.Synchronize();
                 const auto &wbapSlopes = wbapWork->directGradients.front().Owned();
                 settings.numerics.positivity = true;
-                settings.numerics.p1Limiter = "Barth";
-                const C::FiniteVolume barth(mesh, settings, equation);
-                auto referenceState = C::EquationDofs::Coupled(equation.Schema(), barth.Metrics().BuildField(components));
-                referenceState.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned()).Wait();
-                barth.BindHalo(referenceState.CoupledField()).Begin().Wait();
-                auto referenceWork = barth.BuildWorkspace(referenceState);
                 const auto &unlimited = wbapWork->fields.front().gradient->Owned();
-                for (const bool useWBAP : {false, true})
+                for (const std::string limiter : {"Barth", "WBAP", "WBAP_Barth"})
                 {
+                    CAPTURE(limiter);
+                    const bool useWBAP = limiter != "Barth";
+                    const bool useBarth = limiter != "WBAP";
+                    settings.numerics.p1Limiter = limiter;
+                    const C::FiniteVolume staged(mesh, settings, equation);
+                    auto referenceState = C::EquationDofs::Coupled(equation.Schema(), staged.Metrics().BuildField(components));
+                    referenceState.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned()).Wait();
+                    staged.BindHalo(referenceState.CoupledField()).Begin().Wait();
+                    auto referenceWork = staged.BuildWorkspace(referenceState);
                     const auto &incomingSlope = useWBAP ? wbapSlopes : unlimited;
                     referenceWork->fields.front().gradient->Owned().CopyFrom(incomingSlope).Wait();
-                    referenceWork->PrepareDirectGradientLimiter(referenceState, true);
+                    referenceWork->PrepareDirectGradientLimiter(referenceState, useBarth);
                     referenceWork->ApplyDirectGradientPositivity(referenceState);
                     const auto reference = referenceWork->directGradients.front().Owned().Read();
                     const auto original = incomingSlope.Read();
@@ -1004,8 +1014,8 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                         for (I j = 0; j < reference.View().Width(); ++j)
                             changed += std::abs(reference.View()(cell, j) - original.View()(cell, j)) > 1e-10;
                     MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_SUM, mpi.comm);
-                    CHECK(changed > 0);
-                    settings.numerics.p1Limiter = useWBAP ? "WBAP_Barth" : "Barth";
+                    if (useBarth)
+                        CHECK(changed > 0);
                     for (const bool overlap : {false, true})
                     {
                         settings.execution.overlap = overlap;
@@ -1022,9 +1032,10 @@ TEST_CASE("P1 Barth and WBAP_Barth preserve staged slopes and diagnostics across
                             state.CoupledField().Owned().CopyFrom(mean.CoupledField().Owned(), context).Wait();
                             auto rec = plan.BuildReconstructionState(state);
                             auto work = plan.BuildWorkspace(state);
-                            if (useWBAP && characteristicMode == C::GradientCharacteristics::MatrixFree)
+                            if (useWBAP && characteristicMode != C::GradientCharacteristics::Dense)
                             {
-                                CHECK(work->gradientFlowCompact.has_value());
+                                CHECK(work->gradientFlowCompact.has_value() == !cuda);
+                                CHECK(work->inlineGradientCharacteristics == cuda);
                                 CHECK_FALSE(work->gradientFlowCharacteristic.has_value());
                                 CHECK_FALSE(work->flowCharacteristic.has_value());
                             }

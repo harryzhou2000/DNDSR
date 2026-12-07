@@ -80,7 +80,7 @@ namespace DNDS::Cauchy::CUDA
                     const index iPoint = request.centers ? iFace : range.quadratureBegin + iLocal;
                     const auto sample = BoundaryTracePoint(stencil, range, iFace, iLocal, request.centers);
                     const auto &condition = [&]() -> const auto &
-                    { if constexpr (Mechanical) return request.acmBC(sample.condition,0); else return request.conditions(sample.condition,0); }();
+                    { if constexpr (Mechanical) return request.acmBC(sample.zoneSlot,0); else return request.conditions(sample.zoneSlot,0); }();
                     auto &status = request.status(iPoint, 0);
                     status = {};
                     if (condition.kind == BoundaryKind::Interface)
@@ -178,7 +178,7 @@ namespace DNDS::Cauchy::CUDA
             for (index iPoint = index(blockIdx.x) * blockDim.x + threadIdx.x; iPoint < request.output.RowCount(); iPoint += index(gridDim.x) * blockDim.x)
             {
                 const auto sample = BoundaryTracePoint(request.stencil(0, 0), request.faces(iPoint, 0), iPoint, 0, true);
-                const auto &condition = request.conditions(sample.condition, 0);
+                const auto &condition = request.conditions(sample.zoneSlot, 0);
                 auto &status = request.status(iPoint, 0);
                 status = {};
                 FlowState inside{}, state{};

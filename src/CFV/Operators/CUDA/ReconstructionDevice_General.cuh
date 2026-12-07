@@ -1,4 +1,5 @@
 #pragma once
+#include "CFV/Detail/LocalRows.hpp"
 
 #include "CFV/Detail/ReconstructionSweepArguments.hpp"
 #include "CFV/Math/ReconstructionMatrixAccess.hpp"
@@ -16,7 +17,7 @@ namespace DNDS::CFV::Detail
      * the inverse. At alpha=1 no neighbor, BC or inverse value may be read.
      * Index/placement checks belong to the wrapper; no host resource is used.
      */
-    __global__ void GeneralJacobi(RawReconstructionSweepView plan, Runtime::RowSelection selection,
+    __global__ void GeneralJacobi(RawReconstructionSweepView plan, LocalRowSelection selection,
                                   DevicePeriodicBlocks vectors, R::PairReadView<real> mean,
                                   R::PairReadView<real> input, R::ArrayView<const real> boundary,
                                   R::ArrayView<real> output, R::ArrayView<const int> status,

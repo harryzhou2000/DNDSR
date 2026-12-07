@@ -14,9 +14,23 @@ namespace DNDS::Direct::ScaledBlock
         NonfiniteOutput
     };
 
-    template <int N>
-    DNDS_DEVICE_CALLABLE InverseStatus InvertBlock(const double *block, double *output)
+    struct InverseDetails
     {
+        bool svd = false;
+        int truncatedModes = 0;
+    };
+
+    enum class RowNormalization
+    {
+        SignedDiagonal,
+        MaximumMagnitude
+    };
+
+    template <int N, RowNormalization Normalization = RowNormalization::SignedDiagonal>
+    DNDS_DEVICE_CALLABLE InverseStatus InvertBlock(const double *block, double *output, InverseDetails *details = nullptr)
+    {
+        if (details)
+            *details = {};
         Direct::SmallDenseMatrix<N> matrix, inverse;
         double divisor[N];
         bool any = false;
@@ -31,21 +45,34 @@ namespace DNDS::Direct::ScaledBlock
                 largest = std::fmax(largest, std::fabs(x));
             }
             any = any || largest > 0;
-            const double d = block[i * N + i];
-            divisor[i] = d != 0 && std::isfinite(1 / d) && std::isfinite(largest / d) ? d : (largest > 0 ? largest : 1);
+            if constexpr (Normalization == RowNormalization::SignedDiagonal)
+            {
+                const double d = block[i * N + i];
+                divisor[i] = d != 0 && std::isfinite(1 / d) && std::isfinite(largest / d) ? d : (largest > 0 ? largest : 1);
+            }
+            else
+                divisor[i] = largest > 0 ? largest : 1;
             for (int j = 0; j < N; ++j)
                 matrix(i, j) = block[i * N + j] / divisor[i];
         }
         if (!any)
         {
+            if (details)
+                details->truncatedModes = N;
             for (int k = 0; k < N * N; ++k)
                 output[k] = 0;
             return Success;
         }
         int truncated = 0;
-        if (!Direct::TrySmallLUInverse<N, false>(matrix, inverse) &&
-            !Direct::SmallSVDInverse<N, false>(matrix, inverse, truncated))
-            return SVDNoConvergence;
+        if (!Direct::TrySmallLUInverse<N, false>(matrix, inverse))
+        {
+            if (details)
+                details->svd = true;
+            if (!Direct::SmallSVDInverse<N, false>(matrix, inverse, truncated))
+                return SVDNoConvergence;
+            if (details)
+                details->truncatedModes = truncated;
+        }
         for (int i = 0; i < N; ++i)
             for (int j = 0; j < N; ++j)
             {

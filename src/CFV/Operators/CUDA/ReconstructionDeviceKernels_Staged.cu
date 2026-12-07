@@ -114,28 +114,28 @@ namespace DNDS::CFV::Detail
 #endif
         }
     }
-    void LaunchStagedJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection,
+    void LaunchStagedJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection,
                             DevicePeriodicBlocks vectors, R::PairReadView<real> mean, R::PairReadView<real> input,
                             R::ArrayView<const real> boundary, R::ArrayView<real> output, R::ArrayView<const int> status,
                             const ReconstructionSweepLaunch &options, ReconstructionSweepArithmetic arithmetic)
     {
         (void)Dispatch({context, plan, selection, vectors, mean, input, boundary, output, status, options, true}, arithmetic);
     }
-    void LaunchLimitedStagedJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection,
+    void LaunchLimitedStagedJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection,
                                    DevicePeriodicBlocks vectors, R::PairReadView<real> mean, R::PairReadView<real> input,
                                    R::ArrayView<const real> boundary, R::ArrayView<real> output, R::ArrayView<const int> status,
                                    R::ArrayView<const real> target, R::ArrayView<const real> alpha, const ReconstructionSweepLaunch &options, ReconstructionSweepArithmetic arithmetic)
     {
         (void)Dispatch({context, plan, selection, vectors, mean, input, boundary, output, status, options, true, target, alpha, true}, arithmetic);
     }
-    ReconstructionSweepResources InspectStagedJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection,
+    ReconstructionSweepResources InspectStagedJacobi(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection,
                                                      DevicePeriodicBlocks vectors, R::PairReadView<real> mean, R::PairReadView<real> input,
                                                      R::ArrayView<const real> boundary, R::ArrayView<real> output, R::ArrayView<const int> status,
                                                      const ReconstructionSweepLaunch &options, ReconstructionSweepArithmetic arithmetic)
     {
         return Dispatch({context, plan, selection, vectors, mean, input, boundary, output, status, options, false}, arithmetic);
     }
-    void LaunchJacobiTF32(R::ExecutionContext context, ReconstructionDeviceView plan, Runtime::RowSelection selection,
+    void LaunchJacobiTF32(R::ExecutionContext context, ReconstructionDeviceView plan, LocalRowSelection selection,
                           DevicePeriodicBlocks vectors, R::PairReadView<real> mean, R::PairReadView<real> input,
                           R::ArrayView<const real> boundary, R::ArrayView<real> output, R::ArrayView<const int> status)
     {

@@ -21,7 +21,7 @@ namespace DNDS::CFV::Math
             const index other = plan.topology.CellFaceOther(iCell, face, slot);
             const index boundaryRow = other == UnInitIndex ? index(plan.boundaryIds(entry, 0)) : index(UnInitIndex);
             // Pure extrapolation has no prescribed sample or weight in the fit.
-            if (other == UnInitIndex && boundaryRow == UnInitIndex)
+            if (other == UnInitIndex && boundaryRow < 0)
                 continue;
             const bool rotated = other != UnInitIndex && plan.periodic.Rotates(face);
             const int side = rotated && !plan.topology.CellIsFaceBack(iCell, face, slot) ? 1 : 0;

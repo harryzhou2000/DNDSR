@@ -25,7 +25,7 @@ namespace DNDS::Cauchy
         std::unordered_map<index, index> byFace;
         std::vector<R::RowRequest> requests;
         std::vector<int> zones;
-        std::vector<int> used(forceZones.size(), 0);
+        std::vector<int> used(zoneIds.size(), 0);
         bool remote = false;
         index ownedFaces = 0;
         MPI::LocalStage(mpi, [&]
@@ -63,7 +63,7 @@ namespace DNDS::Cauchy
                 requests.push_back({owner, faceSpace.OwnerLocalRow(global), iRow});
                 remote = remote || owner != mpi.rank;
                 zones.push_back(zone);
-                used.at(forceSlots.at(zone)) = 1;
+                used.at(zoneSlots.at(zone)) = 1;
             } });
         const bool routeRequired = MPI::AllreduceValue<MPI::Reduction::Max>(int(remote), mpi.comm) != 0;
         std::optional<R::RowTransferPlan> route;
@@ -105,7 +105,7 @@ namespace DNDS::Cauchy
         for (index iZone = 0; iZone < index(used.size()); ++iZone)
             if (used[iZone])
             {
-                const auto zone = forceZones[iZone];
+                const auto zone = zoneIds[iZone];
                 const auto begin = names.size();
                 for (const auto &[name, id] : settings.mesh.boundaryIds)
                     if (zone == id)

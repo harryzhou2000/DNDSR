@@ -1,4 +1,5 @@
 #include "CFV/Detail/ReconstructionData.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 
 namespace DNDS::CFV::Detail
 {
@@ -24,7 +25,8 @@ namespace DNDS::CFV::Detail
         // Only owned-cell incidences are consumers. The allocated quadrature
         // numbering also contains ghost-only faces; retain their zero rows so
         // cache indexing stays identical across all sampling consumers.
-        data.faceBasis = R::Array<real>(R::RowLayout::Dense(2 * points.RowCount(), data.cachedDerivatives * data.n));
+        const auto basisRows = IndexBounds::Multiply<LocalIndex>(points.RowCount(), 2, "CFV two-sided face basis rows");
+        data.faceBasis = R::Array<real>(R::RowLayout::Dense(basisRows, data.cachedDerivatives * data.n));
         data.faceBasis.SetName("CFV/quadrature/face/basis", DNDS_ALLOCATION_SITE());
         auto cacheWrite = data.faceBasis.Write();
         const auto cache = cacheWrite.View<R::TableRows>();

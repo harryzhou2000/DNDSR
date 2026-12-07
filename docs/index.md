@@ -32,8 +32,10 @@ describes independent layouts, raw VR sweeps, and allocation controls.
 
 Cauchy development starts at the [solver contracts and ledger](architecture/Cauchy.md).
 The [HTTP monitoring guide](guides/cauchy_monitor.md) covers remote history queries, the Python companion and hub refresh controls.
-The [finite-volume dispatch guide](architecture/CauchyDispatch.md) maps the
-CPU and CUDA flux, source and Jacobian routes.
+The [execution diagrams](architecture/CauchyIteration.md) trace a step through
+the nonlinear policies, spatial evaluation and mean update. The
+[kernel dispatch diagrams](architecture/CauchyDispatch.md) map their CPU and
+CUDA operators, reconstruction, fluxes, source terms and linear solvers.
 The [constant-density ACM guide](architecture/CauchyACM.md) covers mechanical
 state input, pressure constraints, turbulence transport and qualification cases.
 The [multidomain input and restart guide](guides/cauchy_multidomain.md) gives the
@@ -52,6 +54,8 @@ Euler exterior targets, conservative gradient traces, viscous wall laws,
 farfield switching and approximate implicit boundary derivatives.
 The [compact geometry and cell-local PP contract](architecture/CauchyCompactGeometry.md)
 describes canonical face incidence, center consumers, immutable placement and fused positivity.
+The [derived-data migration guide](architecture/DerivedDataMigration.md) defines
+FV geometry ownership, rebuild policies and live nonlinear-boundary redistribution.
 The [Cauchy positivity policy](architecture/CauchyPositivity.md) specifies
 thermal constraints, component scopes and preserved Euler repair ordering.
 The [Cauchy output contract](architecture/CauchyOutput.md) defines centralized

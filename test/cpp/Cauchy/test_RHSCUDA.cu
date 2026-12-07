@@ -46,8 +46,8 @@ namespace
         CauchyTest::CompactStencilFixture::Input geometry;
         R::Array<I> offsets = Rows<I>({0, 6, 10}), entries = Rows<I>({0, 2, 4, 8});
         R::Array<I> faceOffsets = Rows<I>({0, 2, 4, 6, 8});
-        R::Array<I> coreFaces = Rows<I>({3, 1, 0}), dependentFaces = Rows<I>({2});
-        R::Array<I> coreCells = Rows<I>({1}), dependentCells = Rows<I>({0});
+        R::Array<C::LocalIndex> coreFaces = Rows<C::LocalIndex>({3, 1, 0}), dependentFaces = Rows<C::LocalIndex>({2});
+        R::Array<C::LocalIndex> coreCells = Rows<C::LocalIndex>({1}), dependentCells = Rows<C::LocalIndex>({0});
         R::Array<real> cells, quadrature, wallMean = Rows<real>({.1, .2, .3});
         R::Array<real> wallFaces{R::RowLayout::Ragged({2, 2, 2, 2})};
         R::Array<C::PerfectGasBoundaryParameters> boundary;
@@ -84,11 +84,11 @@ namespace
                     s.face = s.auxiliaryFace = face;
                     s.point = face * 2 + iQ;
                     s.side = incidence == 3 ? 1 : 0;
-                    s.condition = incidence == 0 ? 1 : incidence == 4 ? 2
-                                                                      : 0;
+                    s.zoneSlot = incidence == 0 ? 1 : incidence == 4 ? 2
+                                                                     : 0;
                     s.boundaryPoint = incidence == 0 ? iQ : incidence == 4 ? 2 + iQ
                                                                            : DNDS::UnInitIndex;
-                    s.forceSlot = s.jacobianColumn = DNDS::UnInitIndex;
+                    s.jacobianColumn = DNDS::UnInitIndex;
                     s.rotation = periodic && face == 1 ? (s.side ? inverse : rotate) : identity;
                     s.changesFrame = periodic && face == 1;
                     s.normal = face == 0 ? C::Vector3{-1, 0, 0} : face == 1 ? C::Vector3{1, 0, 0}
@@ -142,10 +142,7 @@ namespace
             geometry.parameters.generators.rotation[1].map() << 0, -1, 0, 1, 0, 0, 0, 0, 1;
             geometry.parameters.generators.rotationCenter[1].map() = DNDS::Geom::tPoint{1, 0, 0};
             geometry.parameters.generators.translation[1].map().setZero();
-            geometry.routing = {{0, 1, 0, 0, DNDS::UnInitIndex},
-                                {1, 0, DNDS::UnInitIndex, DNDS::UnInitIndex, DNDS::UnInitIndex},
-                                {2, 0, DNDS::UnInitIndex, DNDS::UnInitIndex, DNDS::UnInitIndex},
-                                {3, 2, 1, 2, DNDS::UnInitIndex}};
+            geometry.routing = {{0, 1, 0, 0}, {1, 0}, {2, 0}, {3, 2, 1, 2}};
             geometry.coreCells = {1};
             geometry.dependentCells = {0};
             geometry.coreFaces = {3, 1, 0};
@@ -218,7 +215,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
     constexpr int rotatedCTA = rotatedThread + 1;
     constexpr int rotatedReducedDissipation = rotatedCTA + 1;
     constexpr int rotatedReducedFlux = rotatedCTA + 2;
-    const auto experiments = [&](const std::string &model, int reconstruction)
+    constexpr int sharedViscous = rotatedReducedFlux + 1;
+    const auto experiments = [&](int dimension, const std::string &model, int reconstruction)
     {
         std::vector<int> cases{0};
         if (model == "none" && reconstruction == 3)
@@ -244,12 +242,15 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
             cases.push_back(rotatedReducedDissipation);
             cases.push_back(rotatedReducedFlux);
         }
+        if (dimension == 3 && (model == "SA" || model == "KOmegaSST") &&
+            (reconstruction == 1 || reconstruction == 5))
+            cases.push_back(sharedViscous);
         return cases;
     };
     for (const int dimension : {2, 3})
         for (const std::string model : {"none", "SA", "KOmegaWilcox", "KOmegaSST"})
             for (const int reconstruction : {0, 1, 2, 3, 4, 5})
-                for (int experiment : experiments(model, reconstruction))
+                for (int experiment : experiments(dimension, model, reconstruction))
                 {
                     // Retain the canonical model/reconstruction matrix. Experimental
                     // policies add only one uncached P3 flow5 fixture per selection.
@@ -295,6 +296,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                     controls.firstOrder = reconstruction == 0;
                     controls.viscous = true;
                     controls.distinctViscous = reconstruction != 0;
+                    if (experiment == sharedViscous)
+                        controls.distinctViscous = false;
                     controls.produceLow = width == 5;
                     controls.positivity = true;
                     controls.ransMeanFaceValues = experiment == experimentalVariants || experiment == experimentalVariants + 2;
@@ -345,6 +348,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         controls.mapping = experiment == rotatedCTA ? K::RHSFaceMapping::CTASegments : K::RHSFaceMapping::Thread;
                     }
                     controls.fluxPolicy.noRsOnWall = reconstruction % 2;
+                    if (experiment == sharedViscous)
+                        controls.mapping = reconstruction == 1 ? K::RHSFaceMapping::Thread : K::RHSFaceMapping::CTASegments;
                     controls.fluxPolicy.noGRPOnWall = reconstruction == 2;
                     controls.useStencil = controls.fluxPolicy.transverseSignal = controls.fluxPolicy.pressureStencil = true;
                     controls.Validate();
@@ -363,7 +368,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                             for (int m = 0; m < modes; ++m)
                             {
                                 coef[(iCell * width + j) * modes + m] = .001 * (iCell + 1) * (j + 1) / (m + 1);
-                                viscous[(iCell * width + j) * modes + m] = -.3 * coef[(iCell * width + j) * modes + m];
+                                viscous[(iCell * width + j) * modes + m] =
+                                    (controls.distinctViscous ? -.3 : 1) * coef[(iCell * width + j) * modes + m];
                             }
                         }
                     }
@@ -463,7 +469,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         request.faceValues = face.View<R::UniformTableRows>();
                         request.lowFaceValues = lowFace.View<R::UniformTableRows>();
                         request.wallFlux = force.View<R::FixedRows<3>>();
-                        request.wall.faces = wall.View<R::CSRRows, false>();
+                        request.wall.faces = {wall.View().data, request.metric.faceOffsets.data, request.metric.faceOffsets.rows - 1, R::Device::Host()};
                         request.wall.cellMean = wm.View<R::FixedRows<1>, false>();
                         request.thermal = thermal.View();
                         request.frame = frame;
@@ -555,7 +561,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         geometry.quadrature = geometry.stencil.metric.quadrature;
                         geometry.conditions = conditions.View<R::FixedRows<1>>();
                         geometry.wallMean = wm.View<R::FixedRows<1>>();
-                        geometry.wallFaces = wall.View<R::CSRRows>();
+                        geometry.wallFaces = {wall.View().data, geometry.faceOffsets.data, geometry.faceOffsets.rows - 1, device};
                         geometry.hasWall = true;
                         geometry.hasBasis = reconstruction >= 2;
                         geometry.basis.cached = cached.View<R::TableRows, false>();
@@ -717,7 +723,7 @@ TEST_CASE("CUDA canonical ghost-left and self-periodic faces preserve owned sign
             for (size_t i = 0; i < moments.size(); i += modes + 1)
                 moments[i] = 1;
             auto cellMoments = Rows<real>(moments, modes + 1).To(context.device);
-            auto selected = Rows<I>({0}).To(context.device), noRows = Rows<I>({}).To(context.device);
+            auto selected = Rows<C::LocalIndex>({0}).To(context.device), noRows = Rows<C::LocalIndex>({}).To(context.device);
             C::PerfectGasBoundaryParameters interior;
             interior.kind = C::BoundaryKind::Interior;
             auto conditions = Rows<C::PerfectGasBoundaryParameters>({interior}).To(context.device);

@@ -125,10 +125,10 @@ namespace DNDS::Cauchy
         std::vector<std::vector<index>> Columns() const override { return geometryOwner->storage->CopyColumns(); }
         index RowNumber() const override { return geometry.columns.RowCount(); }
         index BlockNumber(index iRow) const override { return geometry.columns.RowSize(iRow); }
-        SpanView<const index> ColumnRow(index iRow) const override
+        LinearColumnsView::Row ColumnRow(index iRow) const override
         {
             const auto row = geometry.columns[iRow];
-            return {row.data(), row.size()};
+            return LinearColumnsView::Row::Borrow(row.data(), row.size());
         }
         void EvaluateBlock(index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output) const override
         {
@@ -307,8 +307,8 @@ namespace DNDS::Cauchy
             std::optional<WallDistanceRead> walls;
             if (nv > 4)
             {
-                DNDS_check_throw_info(_data->wallDistance, "ACM RANS Jacobian requires wall distances");
-                walls.emplace(_data->wallDistance->AcquireRead());
+                DNDS_check_throw_info(_data->metrics.WallDistance(), "ACM RANS Jacobian requires wall distances");
+                walls.emplace(_data->metrics.WallDistance()->AcquireRead());
             }
             auto diagonal = output.Diagonal().Write();
             std::optional<Algebra::BlockMatrixStorage::WriteAccess> off;
@@ -393,9 +393,9 @@ namespace DNDS::Cauchy
         if (rans && _data->equation.RANS().ComponentNumber() == 2)
         {
             DNDS_check_throw_info(
-                _data->wallDistance,
+                _data->metrics.WallDistance(),
                 "two-equation boundary Jacobian needs wall-distance samples");
-            wallRead.emplace(_data->wallDistance->AcquireRead());
+            wallRead.emplace(_data->metrics.WallDistance()->AcquireRead());
         }
         const auto wallValues = wallRead ? wallRead->HostView()
                                          : WallDistanceView{};

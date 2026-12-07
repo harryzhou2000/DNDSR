@@ -65,7 +65,8 @@ namespace DNDS::Cauchy
           _state(_problem, inputs.settings, setup.workers,
                  inputs.initialConservative, progress),
           _execution(_problem, _state, inputs.settings.execution,
-                     std::move(setup.workers), progress)
+                     std::move(setup.workers), progress),
+          _timeSettings(time)
     {
         auto setupStage = progress.Stage("implicit/setup");
         // All spatial operators, including coarse FAS and approximate

@@ -69,13 +69,14 @@ namespace
         const auto context = nonDefaultStream.Context();
         auto faceRows = Table<I>(cells, 0, [](I, I)
                                  { return I(0); });
-        auto offsets = Table<I>(cells + 1, 1, [](I i, I)
-                                { return 2 * i; });
+        auto offsets = Table<DNDS::CFV::LocalIndex>(cells + 1, 1, [](I i, I)
+                                                    { return 2 * i; });
         auto basis = Table<real>(2 * cells, old.modes, [](I q, I mode)
                                  { return (q % 2 ? -1. : 1.) / (mode + 1); });
         R::Array<real> points(R::RowLayout::Dense(0, 3)), empty(R::RowLayout::Dense(0, 0)),
             cellCent(R::RowLayout::Dense(0, 3)), cellScale(R::RowLayout::Dense(0, 1));
-        const auto faceRead = faceRows.Read(), offsetsRead = offsets.Read();
+        const auto faceRead = faceRows.Read();
+        const auto offsetsRead = offsets.Read();
         const auto basisRead = basis.Read(), pointRead = points.Read(), emptyRead = empty.Read(),
                    centRead = cellCent.Read(), scaleRead = cellScale.Read();
         C::FiniteVolumeStencilView stencil;
@@ -108,9 +109,11 @@ namespace
         policy.clippedPolicy = old.clippedPolicy;
         policy.modeEnd = {0, 2, 5, 9};
         auto dmeans = means.To(device), dbasis = basis.To(device);
-        auto dfaces = faceRows.To(device), doffsets = offsets.To(device);
+        auto dfaces = faceRows.To(device);
+        auto doffsets = offsets.To(device);
         auto dpoints = points.To(device), dempty = empty.To(device), dcent = cellCent.To(device), dscale = cellScale.To(device);
-        const auto deviceFaces = dfaces.Read(context), deviceOffsets = doffsets.Read(context);
+        const auto deviceFaces = dfaces.Read(context);
+        const auto deviceOffsets = doffsets.Read(context);
         const auto deviceBasis = dbasis.Read(context), devicePoints = dpoints.Read(context), deviceEmpty = dempty.Read(context),
                    deviceCent = dcent.Read(context), deviceScale = dscale.Read(context);
         auto deviceStencil = stencil;
@@ -153,6 +156,21 @@ namespace
             }
             Compare(cpuOutput, expected);
             Compare(cpuBeta, expectedBeta);
+            {
+                auto summaryOnly = initial.To(host);
+                {
+                    auto write = summaryOnly.Write();
+                    const auto output = Components(write.View<R::UniformTableRows>());
+                    std::vector<C::CPU::ModalPositivityWorkerScratch> workers;
+                    workers.emplace_back(components, old.modes, 2, meanBase);
+                    const C::CPU::ModalPositivityRequest request{geometry, policy, meanLayout.View(), {}, output.View(), {}, {}, false};
+                    const auto result = C::CPU::LimitPositiveModalCoefficients(request, {workers.data(), I(workers.size())});
+                    REQUIRE(bool(result));
+                    CHECK(result.value.limited == cpuStatistics.limited);
+                    CHECK(result.value.minimum == cpuStatistics.minimum);
+                }
+                Compare(summaryOnly, cpuOutput);
+            }
             for (const auto mapping : {K::ModalPositivityMapping::WarpPerCell, K::ModalPositivityMapping::BlockPerCell})
                 for (const int threads : {128, 256, 512})
                     for (const bool refresh : {false, true})
@@ -175,15 +193,18 @@ namespace
                             auto errors = status.Write(context), finalError = finalStatus.Write(context);
                             const K::ModalPositivitySummary partials{errors.View<R::FixedRows<1>>(), count.View<R::FixedRows<1>>(), minimum.View<R::FixedRows<1>>()};
                             const K::ModalPositivitySummary final{finalError.View<R::FixedRows<1>>(), finalN.View<R::FixedRows<1>>(), finalMin.View<R::FixedRows<1>>()};
+                            const bool diagnostics = threads != 128;
                             K::LimitPositiveModalCoefficients(context,
                                                               {resident, policy, deviceMean.View<R::TableRows>(), refresh ? initialRead.View<R::TableRows>() : K::ModalInput{}, coefficients.View<R::TableRows>(),
-                                                               b.View<R::FixedRows<1>>(), d.View<R::FixedRows<1>>(), refresh},
+                                                               diagnostics ? b.View<R::FixedRows<1>>() : K::ModalScalar{},
+                                                               diagnostics ? d.View<R::FixedRows<1>>() : K::ModalIndex{}, refresh},
                                                               partials, launch);
                             K::FinalizeModalPositivity(context, partials, final);
                             REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
                         }
                         Compare(output, cpuOutput);
-                        Compare(beta, cpuBeta);
+                        if (threads != 128)
+                            Compare(beta, cpuBeta);
                         const auto errors = finalStatus.To(host);
                         const auto count = finalCount.To(host);
                         const auto minimum = finalMinimum.To(host);

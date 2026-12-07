@@ -1,5 +1,5 @@
 #pragma once
-#include "DNDS/Runtime/Array/RowSelection.hpp"
+#include "Cauchy/Config/LocalRows.hpp"
 
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
@@ -24,7 +24,7 @@ namespace DNDS::Cauchy::CUDA
     /// Barth extrema, matching the current generic CPU operator.
     void LimitPhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
                                 GradientMeans, GradientInput source, GradientOutput destination,
-                                Runtime::RowSelection selected, int dimension, int vectorStart, bool barth, bool requireGhost = true);
+                                LocalRowSelection selected, int dimension, int vectorStart, bool barth, bool requireGhost = true);
 
     struct GradientPositivityParameters
     {
@@ -34,24 +34,29 @@ namespace DNDS::Cauchy::CUDA
         real betaCutoff = 0;
         ReconstructionClippedReferencePolicy clippedPolicy = ReconstructionClippedReferencePolicy::FallbackToBase;
     };
-    /// Already prepared five-wave transforms for the combined flow5+SA row.
-    /// Raw gradient halos remain an orchestrator dependency of this consumer.
+    /// Dense tables or inline perfect-gas preparation for a combined flow row.
+    /// Matrix-free consumers prepare from means without a face payload. Raw
+    /// gradient/mean halos remain orchestrator dependencies of this consumer.
     struct GradientCharacteristicInputs
     {
         GradientInput forward, inverse;
         real centerWeight = 0;
-        GradientInput compact;
+        PerfectGas gas{};
+        bool inlinePreparation = false, checkInverse = false;
+        GradientStatus preparationStatus;
+        Runtime::ArrayView<int, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> preparationFallbacks;
     };
     void LimitMatrixFreePhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
-                                          GradientMeans raw, GradientInput compact, GradientOutput destination,
-                                          Runtime::RowSelection, int dimension, real centerWeight);
-    /// Eight threads share one 3-D flow5+SA cell with at most eight faces.
+                                          GradientMeans raw, GradientOutput destination,
+                                          LocalRowSelection, int dimension, real centerWeight,
+                                          GradientMeans means, GradientCharacteristicInputs preparation);
+    /// Eight threads share one 3-D flow5/SA/2EQ cell with at most eight faces.
     /// WBAP, Barth and endpoint PP
     /// consume immutable raw rows and publish the same accepted field. Core
     /// and dependent selections write disjoint compact diagnostic windows.
     void LimitWBAPBarthPositivePhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
                                                  GradientMeans means, GradientMeans raw, GradientOutput accepted,
-                                                 Runtime::RowSelection, GradientPositivityParameters,
+                                                 LocalRowSelection, GradientPositivityParameters,
                                                  ModalPositivitySummary, GradientCharacteristicInputs);
     /** Cauchy physical-admissibility correction of already limited gradients.
      * PP POLICY -- common flow5 beta, independent RANS scalar correction, then
@@ -62,7 +67,7 @@ namespace DNDS::Cauchy::CUDA
      * finalizer merges summaries without rescanning cell fields.
      */
     void LimitPositivePhysicalGradients(Runtime::ExecutionContext, GradientLimiterGeometry,
-                                        GradientInput means, GradientOutput gradients, Runtime::RowSelection selected,
+                                        GradientInput means, GradientOutput gradients, LocalRowSelection selected,
                                         GradientPositivityParameters,
                                         ModalPositivitySummary partials);
     index GradientPositivitySummaryRows(index selectedCells);

@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 
 #include "Cauchy/Boundary/ACMBoundary.hpp"
@@ -42,5 +43,5 @@ namespace DNDS::Cauchy::CUDA
     using ACMJacobianStatusRows = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     /// One independent thread assembles one complete owned sparse row in its
     /// physical component frame. Every operand is resident through completion.
-    void PrepareACMFluxJacobian(Runtime::ExecutionContext, const ACMJacobianInput &, Runtime::RowSelection, ACMJacobianStatusRows);
+    void PrepareACMFluxJacobian(Runtime::ExecutionContext, const ACMJacobianInput &, LocalRowSelection, ACMJacobianStatusRows);
 }

@@ -4,21 +4,21 @@
 
 namespace DNDS::CFV::Detail
 {
-    void BuildLimitedVRSeeds(LimitedVRStencilView stencil, Runtime::RowSelection selection, LVRField scalars, LVRField gates,
+    void BuildLimitedVRSeeds(LimitedVRStencilView stencil, LocalRowSelection selection, LVRField scalars, LVRField gates,
                              LVRInput previous, LVROutput output, LimitedVRKernelParameters settings)
     {
         Runtime::ValidateViewDevices(Runtime::Device::Host(), stencil, selection, scalars, gates, previous, output);
         OMP::ForRows(0, selection.RowCount(), [&](index iWork) noexcept
                      { Math::BuildLimitedVRSeedCell(stencil, scalars, gates, previous, output, settings, selection.RowAt(iWork)); });
     }
-    void LimitedVRMaximum(LimitedVRStencilView stencil, Runtime::RowSelection selection, LVRField input, LVROutput output,
+    void LimitedVRMaximum(LimitedVRStencilView stencil, LocalRowSelection selection, LVRField input, LVROutput output,
                           std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps, LVRInput base, unsigned mergeMask)
     {
         Runtime::ValidateViewDevices(Runtime::Device::Host(), stencil, selection, input, output, base);
         OMP::ForRows(0, selection.RowCount(), [&](index iWork) noexcept
                      { Math::LimitedVRMaximumCell(stencil, input, output, selection.RowAt(iWork), active, excludeBoundary, saturatedOnly, caps, base, mergeMask); });
     }
-    void PublishLimitedVRMaximum(LimitedVRStencilView stencil, Runtime::RowSelection selection,
+    void PublishLimitedVRMaximum(LimitedVRStencilView stencil, LocalRowSelection selection,
                                  LVRField input, std::array<bool, 4> active,
                                  bool excludeBoundary, bool saturatedOnly, std::array<real, 4> caps,
                                  LVRInput base, unsigned mergeMask, LVRHistory history,

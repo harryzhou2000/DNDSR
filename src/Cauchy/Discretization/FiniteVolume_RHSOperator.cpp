@@ -67,7 +67,7 @@ namespace DNDS::Cauchy
             request.frame = data->motion.At(time);
             request.ownedCells = data->metrics.NumCell();
             request.allCells = data->metrics.NumCellProc();
-            request.forceSlots = index(data->forceZones.size());
+            request.forceSlots = index(data->zoneIds.size());
             request.dimension = data->metrics.Dimension();
             request.modes = data->reconstruction ? data->reconstruction->NRecDOF() : 0;
             const auto &settings = data->settings.numerics;

@@ -1,4 +1,5 @@
 #include "DNDS/Runtime/Communication/RowTransfer_Route.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/Runtime/Storage/BufferAlias.hpp"
 #include "DNDS/Runtime/Communication/DevicePacking.hpp"
 #include "DNDS/Runtime/Communication/TransferAccess.hpp"
@@ -67,12 +68,13 @@ namespace DNDS::Runtime
             // No payload staging is introduced for ordinary copies.
             auto append = [&](index offset, index count)
             {
+                // Bound the selected byte range, including the end used for merging.
+                if (count)
+                    IndexBounds::Multiply<MPI_Aint>(IndexBounds::Add<index>(offset, count, "MPI transfer segment end"),
+                                                    extent, "MPI transfer byte extent");
                 while (count)
                 {
                     const auto n = int(std::min(count, index(INT_MAX)));
-                    DNDS_check_throw_info(offset >= 0 && size_t(offset) <=
-                                                             size_t(std::numeric_limits<MPI_Aint>::max()) / extent,
-                                          "MPI displacement overflow");
                     const auto displacement = MPI_Aint(size_t(offset) * extent);
                     if (!lengths.empty() && n <= INT_MAX - lengths.back() &&
                         displacement - displacements.back() == MPI_Aint(lengths.back()) * MPI_Aint(extent))
@@ -92,14 +94,14 @@ namespace DNDS::Runtime
                 else
                     for (index iComp = 0; iComp < layout.RowSize(iRow); ++iComp)
                         append(layout.ElementOffset(iRow, iComp), 1);
-            DNDS_check_throw_info(lengths.size() <= INT_MAX, "MPI datatype has too many segments");
+            const int blockCount = IndexBounds::Cast<int>(lengths.size(), "MPI hindexed block count");
             segments += lengths.size();
             // Empty peers share one committed zero-payload type per plan. A
             // sparse halo must not compile three identical types per idle rank.
             if (lengths.empty() && emptyType)
                 return emptyType;
             auto type = std::make_shared<Datatype>();
-            MPI_Type_create_hindexed(int(lengths.size()), lengths.data(), displacements.data(), schema.Type(), &type->value);
+            MPI_Type_create_hindexed(blockCount, lengths.data(), displacements.data(), schema.Type(), &type->value);
             MPI_Type_commit(&type->value);
             if (lengths.empty())
                 emptyType = type;

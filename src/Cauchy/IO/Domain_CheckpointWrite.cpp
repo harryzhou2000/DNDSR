@@ -40,7 +40,7 @@ namespace DNDS::Cauchy
         return CaptureCheckpoint(std::move(communication), options, staging);
     }
     PreparedCheckpoint Domain::CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext> communication,
-                                                 CheckpointPreparation options, OutputStaging &staging) const
+                                                 CheckpointPreparation options, OutputStaging &staging, bool latestIterate) const
     {
         const MPIInfo mpi(_problem.finiteVolume.Metrics().Communicator());
         const bool includeReconstruction = options.includeReconstruction && bool(_problem.finiteVolume.PolynomialReconstruction());
@@ -51,7 +51,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(MPI_Comm_compare(mpi.comm, communication->Communicator(), &relation) == MPI_SUCCESS &&
                                       (relation == MPI_IDENT || relation == MPI_CONGRUENT),
                                   "checkpoint I/O communicator must preserve domain membership and rank order"); });
-        auto snapshot = CaptureStateSnapshot(includeReconstruction);
+        DomainStateSnapshot snapshot(*this, includeReconstruction, latestIterate);
         DNDS_check_throw_info(!includeReconstruction || snapshot.Reconstruction(), "accepted reconstruction unavailable during a trial without exactReconstructionRollback");
         const bool detached = options.detached || snapshot.Means().Device() != Runtime::Device::Host();
         const bool history = bool(snapshot.PreviousState());
@@ -61,11 +61,12 @@ namespace DNDS::Cauchy
             MPI::ContiguousView<int>{flags, 6}, mpi.comm);
         DNDS_check_throw_info(flags[0] == -flags[1] && flags[2] == -flags[3] && flags[4] == -flags[5], "checkpoint optional sections differ between ranks");
         Json metadata{{"schema_version", 1}, {"mesh_envelope", 3}, {"flow", EquationMetadata(_problem.equation)}, {"reconstruction", _problem.finiteVolume.ReconstructionMetadata()}, {"time_method", snapshot.TimeMethod()}, {"history", history}, {"limited_vr_history", limitedVRHistory}, {"limited_vr_history_schema", 1}, {"frame", FrameMetadata(_problem.finiteVolume, snapshot.Time())}};
-        metadata["restart_scope"] = "accepted_step";
+        metadata["restart_scope"] = latestIterate ? "latest_iterate" : "accepted_step";
         if (auto gauge = snapshot.PressureGauge())
             metadata["acm_pressure_mean"] = *gauge;
         metadata["update_policy"] = snapshot.UpdatePolicy();
-        metadata["nonlinear_state"] = snapshot.NonlinearState();
+        if (!latestIterate)
+            metadata["nonlinear_state"] = snapshot.NonlinearState();
         metadata["state_storage"] = DescribeEquationStorage(snapshot.Means());
         if (includeReconstruction)
             metadata["reconstruction_storage"] = DescribeEquationStorage(*snapshot.Reconstruction());
@@ -86,22 +87,29 @@ namespace DNDS::Cauchy
                                          const Json &outputController) const
     {
         OutputStaging staging;
-        CaptureInternalCheckpoint(_problem.finiteVolume.Metrics().Communication(), state, false, staging).Write(path, resolved, outputController);
+        const bool exact = resolved.value("output", OutputSettings{}).implicit.exactCheckpoint;
+        CaptureInternalCheckpoint(_problem.finiteVolume.Metrics().Communication(), state, false, exact, staging).Write(path, resolved, outputController);
     }
 
     PreparedCheckpoint Domain::CaptureInternalCheckpoint(std::shared_ptr<Runtime::CommunicationContext> communication,
-                                                         const NonlinearSolveState &state, bool detach, OutputStaging &staging) const
+                                                         const NonlinearSolveState &state, bool detach, bool exact, OutputStaging &staging) const
     {
         const MPIInfo mpi(_problem.finiteVolume.Metrics().Communicator());
+        DNDS_check_throw_info(_state.timeStepper && _state.trialEpoch.trial && state.stage >= 0 && state.iteration >= 0,
+                              "internal checkpoint needs an active implicit trial");
+        if (!exact)
+            return CaptureCheckpoint(std::move(communication), {false, detach}, staging, true);
         const bool polynomial = bool(_problem.finiteVolume.PolynomialReconstruction());
         auto acceptedSnapshot = CaptureStateSnapshot(polynomial);
         std::optional<EquationTimeStepper::ActiveCheckpoint> active;
         MPI::LocalStage(mpi, [&]
                         {
-            DNDS_check_throw_info(_state.timeStepper && (!polynomial || _state.restoreReconstruction) &&
-                                      _state.trialEpoch.trial && state.stage >= 0 && state.iteration >= 0,
-                                  "exact internal checkpoint has no active implicit trial");
-            active.emplace(_state.timeStepper->CaptureActive(_state.trial)); });
+            DNDS_check_throw_info(!polynomial || _state.restoreReconstruction,
+                                  "exact internal checkpoint has no active reconstruction");
+            // A Strang half-step changes the transport initial state. In all
+            // other cases the accepted field is already its exact archive.
+            active.emplace(_state.timeStepper->CaptureActive(_state.trial,
+                {_sourceStrang, !acceptedSnapshot.PreviousState(), state.terminal})); });
         // Method-owned snapshot copies use queued algebra, just like stepping.
         // Observe them before the host-only serializer acquires the payloads.
         _execution.Synchronize();
@@ -121,6 +129,7 @@ namespace DNDS::Cauchy
                        {"method", active->method},
                        {"pending_dt", active->pendingDt},
                        {"start_time", active->startTime},
+                       {"initial_from_accepted", !_sourceStrang},
                        {"pending_steady", active->pendingSteady},
                        {"stages_active", active->stagesActive},
                        {"stage_prepared", active->stagePrepared},
@@ -163,18 +172,8 @@ namespace DNDS::Cauchy
                       {"endpoint_limited_vr_history", endpointLimitedVR},
                       {"middle_limited_vr_history", middleLimitedVR},
                       {"source_integration", _sourceStrang ? "strang" : "coupled"}};
-        if (polynomial)
-        {
-            if (acceptedSnapshot.Reconstruction())
-                metadata["reconstruction_storage"] = DescribeEquationStorage(*acceptedSnapshot.Reconstruction());
-            metadata["endpoint_warm_storage"] = DescribeEquationStorage(_problem.finiteVolume.ReconstructionGuess(*_state.reconstruction));
-            metadata["endpoint_final_storage"] = DescribeEquationStorage(_problem.finiteVolume.FluxReconstruction(*_state.reconstruction, *_execution.workspace));
-        }
-        if (polynomial && ditr)
-        {
-            metadata["middle_warm_storage"] = DescribeEquationStorage(_problem.finiteVolume.ReconstructionGuess(*_coupledMiddle->state));
-            metadata["middle_final_storage"] = DescribeEquationStorage(_problem.finiteVolume.FluxReconstruction(*_coupledMiddle->state, *_execution.workspace));
-        }
+        if (acceptedSnapshot.Reconstruction())
+            metadata["reconstruction_storage"] = DescribeEquationStorage(*acceptedSnapshot.Reconstruction());
         if (auto gauge = acceptedSnapshot.PressureGauge())
             metadata["acm_pressure_mean"] = *gauge;
         const auto context = _execution.ComputeStream().Context();
@@ -202,15 +201,24 @@ namespace DNDS::Cauchy
                         addArray("internal_source_derivative_" + std::to_string(stage), *derivative);
             if (polynomial)
             {
-                const auto addReconstruction = [&](const auto &reconstruction, const std::string &prefix)
+                const auto addReconstruction = [&](const auto &reconstruction, const std::string &role)
                 {
-                    addField(prefix + "warm_field_", _problem.finiteVolume.ReconstructionGuess(reconstruction));
-                    addField(prefix + "final_field_", _problem.finiteVolume.FluxReconstruction(reconstruction, *_execution.workspace));
+                    const auto prefix = "internal_" + role;
+                    const auto &warm = _problem.finiteVolume.ReconstructionGuess(reconstruction);
+                    const auto &final = _problem.finiteVolume.FluxReconstruction(reconstruction, *_execution.workspace);
+                    metadata[role + "warm_storage"] = DescribeEquationStorage(warm);
+                    addField(prefix + "warm_field_", warm);
+                    metadata[role + "final_from_warm"] = &warm == &final;
+                    if (&warm != &final)
+                    {
+                        metadata[role + "final_storage"] = DescribeEquationStorage(final);
+                        addField(prefix + "final_field_", final);
+                    }
                     if (const auto history = _problem.finiteVolume.LimitedVRHistory(reconstruction))
                         addArray(prefix + "limited_vr_history", *history);
                 };
-                addReconstruction(*_state.reconstruction, "internal_endpoint_");
-                if (ditr) addReconstruction(*_coupledMiddle->state, "internal_middle_");
+                addReconstruction(*_state.reconstruction, "endpoint_");
+                if (ditr) addReconstruction(*_coupledMiddle->state, "middle_");
             }
             auto ids = CellIds(*this);
             auto envelope = DescribeMesh(*this);

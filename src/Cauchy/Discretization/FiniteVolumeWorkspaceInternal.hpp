@@ -173,6 +173,7 @@ namespace DNDS::Cauchy
             std::atomic<bool> completed{false};
             bool published = false;
             std::shared_ptr<CharacteristicDeviceStorage> device;
+            std::optional<R::Array<index>> inlineCount;
             uint64_t resultEpoch = 0;
         };
         std::optional<R::TransferBinding> primitiveGradientHalo;
@@ -266,7 +267,12 @@ namespace DNDS::Cauchy
         /// Compact perfect-gas face states for gradient WBAP, independent of
         /// optional dense modal transforms. Never aliases a dense matrix table.
         std::optional<R::Array<real>> gradientFlowCompact;
+        /// CUDA WBAP prepares its compact basis inside the consumer, without
+        /// a per-face characteristic payload. Dense modal consumers remain separate.
+        bool inlineGradientCharacteristics = false;
         R::Array<real> characteristicEmpty;
+        R::Array<int> characteristicFlagsEmpty;
+        R::Array<NumericalStatus> characteristicStatusEmpty;
         index flowCharacteristicField = -1;
         index characteristicFallbacks = 0;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
@@ -281,9 +287,15 @@ namespace DNDS::Cauchy
         R::MetadataBuffer<index> logicalFirst, vectorStarts;
         R::MetadataBuffer<index> logicalField, logicalComponent;
         index flowFirst = -1, speciesFirst = -1, ransFirst = -1;
-        R::Array<index> sourceOffsets{R::RowLayout::Dense(0, 1)};
-        R::Array<real> sourceWeights;
-        std::optional<CFV::PolynomialSamplingPlan> sourceSampling;
+        const CFV::CellPolynomialSampling *sourceSampling = nullptr;
+        const R::Array<CFV::LocalIndex> &SourceOffsets() const
+        {
+            return owner->metrics.VolumeQuadrature(owner->settings.numerics.RHSIntegrationOrder()).Offsets();
+        }
+        const R::Array<real> &SourceWeights() const
+        {
+            return owner->metrics.VolumeQuadrature(owner->settings.numerics.RHSIntegrationOrder()).Weights();
+        }
         /// Per-area viscous traction on a no-slip wall from the last full RHS.
         /// Its sign uses n outward from the fluid. Other boundary rows are zero.
         R::Array<real> boundaryMomentumFlux;
@@ -430,6 +442,14 @@ namespace DNDS::Cauchy
         /// this entry nor CFV hides halo communication or host observation.
         void SubmitPrimitiveGradients(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &, CFV::ReconstructionRegion);
         void BuildCharacteristicStorage();
+        struct InlineCharacteristicStorage
+        {
+            R::Array<NumericalStatus> status, partial, result, empty;
+            R::Array<int> flags;
+            R::Array<index> countPartial, count;
+        };
+        std::optional<InlineCharacteristicStorage> inlineCharacteristicStorage;
+        std::shared_ptr<CharacteristicSubmission> FinalizeInlineCharacteristics(R::EagerEngine &, const R::ExecutionStream &);
         /// Mean-based flow-five producer; scalar extension equations remain
         /// untouched. CPU consumes inline gas or declared cached mixture
         /// properties, CUDA evaluates perfect-gas thermodynamics inline.
