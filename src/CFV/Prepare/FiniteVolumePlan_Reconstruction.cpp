@@ -115,13 +115,14 @@ namespace DNDS::CFV
         geometry->communication->LocalStage([&]
                                             {
             metrics.Validate();
+            DNDS_check_throw_info(!metrics.IsCartesian(), "Cartesian VR template operators are not implemented yet");
             settings.Validate();
             const bool rawSweep = capabilities.sweeps && storage.Raw();
             DNDS_check_throw_info(!storage.Raw() || (!capabilities.linearSystem && !capabilities.localPreconditioner),
                                   "experimental raw VR storage requires a sweep-only capability profile");
             DNDS_check_throw_info(settings.intOrder == geometry->intOrder && settings.intOrder == geometry->faceIntOrder,
                                   "VR quadrature differs from prepared cell/face metrics");
-            auto meshRead = geometry->mesh->AcquireRead(MeshReadRequirements::CellFlux());
+            auto meshRead = geometry->Unstructured().mesh->AcquireRead(MeshReadRequirements::CellFlux());
             const auto mesh = meshRead.HostView();
             data = std::make_shared<Detail::ReconstructionData>(metrics, settings, capabilities);
             const bool needInverse = capabilities.sweeps || capabilities.localPreconditioner || capabilities.inverseDiagnostics;
@@ -132,22 +133,22 @@ namespace DNDS::CFV
             const Math::TaylorBasis polynomial(dim, degree);
             const FaceSystemLayout faceSystem(n, capabilities);
             const index nCell = mesh.NumCell(), nFace = mesh.NumFaceProc();
-            const auto parts = geometry->mesh->NLocalParts();
+            const auto parts = geometry->Unstructured().mesh->NLocalParts();
             std::vector<WorkerRowRanges> workers;
             for (int part = 0; part < parts; ++part)
-                workers.push_back(geometry->mesh->LocalPartRanges(part));
+                workers.push_back(geometry->Unstructured().mesh->LocalPartRanges(part));
             data->hostWorkers = R::MetadataBuffer<WorkerRowRanges>(std::move(workers));
             data->coreFirstPosition = DNDS::BuildPermutationFromRanges<LocalIndex>(
                                           nCell, data->workPartition->Core(), data->workPartition->HaloDependent(),
                                           "reconstruction work partition does not cover owned cells")
                                           .second;
-            auto centRead = geometry->cellCent.Read();
-            auto baryRead = geometry->cellBary.Read();
-            auto scaleRead = geometry->cellScale.Read();
-            auto maxLenRead = geometry->cellMaxLenScale.Read();
-            auto faceCentRead = geometry->faceCent.Read();
-            auto faceNormRead = geometry->faceMeanNorm.Read();
-            auto faceAreaRead = geometry->faceArea.Read();
+            auto centRead = geometry->Unstructured().cellCent.Read();
+            auto baryRead = geometry->Unstructured().cellBary.Read();
+            auto scaleRead = geometry->Unstructured().cellScale.Read();
+            auto maxLenRead = geometry->Unstructured().cellMaxLenScale.Read();
+            auto faceCentRead = geometry->Unstructured().faceCent.Read();
+            auto faceNormRead = geometry->Unstructured().faceMeanNorm.Read();
+            auto faceAreaRead = geometry->Unstructured().faceArea.Read();
             const auto cellCent = centRead.View<R::FixedRows<3>>();
             const auto cellBary = baryRead.View<R::FixedRows<3>>();
             const auto cellScale = scaleRead.View<R::FixedRows<1>>();
@@ -155,11 +156,11 @@ namespace DNDS::CFV
             const auto faceCent = faceCentRead.View<R::FixedRows<3>>();
             const auto faceMeanNorm = faceNormRead.View<R::FixedRows<3>>();
             const auto faceArea = faceAreaRead.View<R::FixedRows<1>>();
-            auto faceOffsetRead = geometry->faceOffsets.Read();
+            auto faceOffsetRead = geometry->Unstructured().faceOffsets.Read();
             const auto faceOffset = faceOffsetRead.View<R::FixedRows<1>>();
-            auto pointRead = geometry->faceQuadrature.Read();
+            auto pointRead = geometry->Unstructured().faceQuadrature.Read();
             const auto point = pointRead.View<R::FixedRows<7>>();
-            auto originalRead = geometry->mesh->CurrentNativeState()->ReadOriginalEntityIds(EntityKind::Cell);
+            auto originalRead = geometry->Unstructured().mesh->CurrentNativeState()->ReadOriginalEntityIds(EntityKind::Cell);
             const auto original = originalRead->View<R::FixedRows<1>>();
 
             // Count rows in parallel, then publish deterministic stable offsets.
@@ -715,16 +716,16 @@ namespace DNDS::CFV
         {
             auto &summary = data->inverseDiagnostics;
             index local[]{summary.cells, summary.filteredCells, summary.discardedModes, summary.rankZeroCells}, global[4]{};
-            MPI::Allreduce(local, global, 4, DNDS_MPI_INDEX, MPI_SUM, geometry->mesh->getMPI().comm);
+            MPI::Allreduce(local, global, 4, DNDS_MPI_INDEX, MPI_SUM, geometry->Unstructured().mesh->getMPI().comm);
             real condition = 0;
-            MPI::Allreduce(&summary.maxCondition, &condition, 1, DNDS_MPI_REAL, MPI_MAX, geometry->mesh->getMPI().comm);
+            MPI::Allreduce(&summary.maxCondition, &condition, 1, DNDS_MPI_REAL, MPI_MAX, geometry->Unstructured().mesh->getMPI().comm);
             const index localCell = summary.maxCondition == condition && summary.maxConditionCell != UnInitIndex ? summary.maxConditionCell : INT64_MAX;
             index globalCell = INT64_MAX;
-            MPI::Allreduce(&localCell, &globalCell, 1, DNDS_MPI_INDEX, MPI_MIN, geometry->mesh->getMPI().comm);
+            MPI::Allreduce(&localCell, &globalCell, 1, DNDS_MPI_INDEX, MPI_MIN, geometry->Unstructured().mesh->getMPI().comm);
             if (globalCell == INT64_MAX)
                 globalCell = UnInitIndex;
             std::array<index, 20> ranks{};
-            MPI::Allreduce(summary.rankCounts.data(), ranks.data(), int(ranks.size()), DNDS_MPI_INDEX, MPI_SUM, geometry->mesh->getMPI().comm);
+            MPI::Allreduce(summary.rankCounts.data(), ranks.data(), int(ranks.size()), DNDS_MPI_INDEX, MPI_SUM, geometry->Unstructured().mesh->getMPI().comm);
             summary = {global[0], global[1], global[2], global[3], condition, globalCell, ranks};
         }
         return VariationalReconstructionPlan(std::move(data));

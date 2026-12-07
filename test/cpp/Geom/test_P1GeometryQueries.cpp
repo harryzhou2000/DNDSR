@@ -21,6 +21,54 @@ static G::tSmallCoords Coordinates(std::initializer_list<G::tPoint> points)
     return result;
 }
 
+TEST_CASE("Exact boundary measures preserve translated and tiny represented geometry")
+{
+    auto edge = Coordinates({{0, 0, 3}, {0, 0, 5}});
+    auto triangle = Coordinates({{0, 0, 3}, {2, 0, 3}, {0, 2, 3}});
+    CHECK(Q::SurfaceSimplexMeasure(Q::P1GeometryView(E::Line2, edge.data(), 2)).lower == 2);
+    CHECK(Q::SurfaceSimplexMeasure(Q::P1GeometryView(E::Tri3, triangle.data(), 3)).upper == 2);
+    for (double offset : {0., 1e12})
+    {
+        const std::array<G::tPoint, 4> square{{{offset, offset, 0}, {offset + 2, offset, 0}, {offset + 2, offset + 2, 0}, {offset, offset + 2, 0}}};
+        for (int orientation : {-1, 1})
+        {
+            Q::OrientedBoundaryMeasure measure(2);
+            for (int i = 0; i < 4; ++i)
+            {
+                auto line = Coordinates({square[i], square[(i + 1) % 4]});
+                if (orientation < 0)
+                    line.col(0).swap(line.col(1));
+                measure.Add(Q::P1GeometryView(E::Line2, line.data(), 2));
+            }
+            CHECK(measure.Sign() == orientation);
+            CHECK(measure.Measure().lower == 4 * orientation);
+            CHECK(measure.Measure().upper == 4 * orientation);
+            CHECK(measure.AbsoluteMeasure().upper == 4);
+        }
+    }
+    triangle *= 1e-110;
+    const auto tiny = Q::SurfaceSimplexMeasure(Q::P1GeometryView(E::Tri3, triangle.data(), 3));
+    CHECK(tiny.lower >= 0);
+    CHECK(tiny.upper > 0);
+    using Rational = boost::multiprecision::cpp_rational;
+    const Rational edgeLength(triangle(0, 1));
+    const Rational exactArea = edgeLength * edgeLength / 2;
+    CHECK(Rational(tiny.lower) <= exactArea);
+    CHECK(Rational(tiny.upper) >= exactArea);
+    Q::OrientedBoundaryMeasure volume(3);
+    volume.Add(Q::P1GeometryView(E::Tri3, triangle.data(), 3));
+    CHECK(volume.Sign() == 1);
+    CHECK(volume.Measure().lower == 0);
+    CHECK(volume.Measure().upper == std::numeric_limits<double>::denorm_min());
+    triangle.col(0).swap(triangle.col(1));
+    volume.Add(Q::P1GeometryView(E::Tri3, triangle.data(), 3));
+    CHECK(volume.Sign() == 0);
+    CHECK(volume.AbsoluteMeasure().upper == 0);
+    CHECK_THROWS(Q::OrientedBoundaryMeasure(1));
+    CHECK_THROWS(Q::OrientedBoundaryMeasure(2, {0, 0, 1}));
+    CHECK_THROWS(Q::OrientedBoundaryMeasure(2).Add(Q::P1GeometryView(E::Tri3, triangle.data(), 3)));
+}
+
 TEST_CASE("Bilinear face fans have certified error and orientation-independent shared geometry")
 {
     // Independent analytic graph F(u,v)=(u,v,u*v). The center fan has

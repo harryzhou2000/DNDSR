@@ -1,5 +1,6 @@
 #include "BoundaryCGNS.hpp"
 #include "Geom/Boundary/BoundaryGeometryData.hpp"
+#include "Geom/Elements/Geometry/P1Queries.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include <cgnslib.h>
 #include <nlohmann/json.hpp>
@@ -19,19 +20,7 @@ namespace DNDS::Geom
     {
         using Json = nlohmann::json;
         using Point = std::array<real, 3>;
-        // The construction-error envelope below admits IEEE binary real and
-        // extended-exponent intermediates, not an arbitrary long-double ABI.
-        // Both source files must be compiled without fast-math/contraction.
-        static_assert(std::numeric_limits<real>::is_iec559 && std::numeric_limits<real>::radix == 2 &&
-                          std::numeric_limits<long double>::is_iec559 && std::numeric_limits<long double>::radix == 2 &&
-                          std::numeric_limits<long double>::digits >= std::numeric_limits<real>::digits &&
-                          std::numeric_limits<long double>::max_exponent > 4 * std::numeric_limits<real>::max_exponent &&
-                          std::numeric_limits<long double>::min_exponent < 4 * (std::numeric_limits<real>::min_exponent - std::numeric_limits<real>::digits),
-                      "boundary construction error requires IEEE binary real and an extended-exponent long double");
-        long double Up(long double value)
-        {
-            return std::nextafter(value, std::numeric_limits<long double>::infinity());
-        }
+        namespace Q = ElementsGeometry;
         struct PrimitiveRow
         {
             std::array<index, 7> record{};
@@ -91,33 +80,18 @@ namespace DNDS::Geom
             real error = 0;
             if (type == Elem::Quad4)
             {
-                // On every center-fan reference triangle the uv interpolation
-                // residual is at most 1/16. Include the error of storing the
-                // computed bilinear center, without changing source corners.
-                long double mixedBound = 0, centerBound = 0;
-                const long double eps = std::numeric_limits<long double>::epsilon();
-                const long double gamma = Up(4 * eps / (1 - 4 * eps));
+                tSmallCoords coordinates(3, 4);
+                for (int node = 0; node < 4; ++node)
+                    coordinates.col(node) = EigenPoint(points[size_t(node)]);
+                const Q::P1GeometryView face(type, coordinates.data(), 4);
+                // Reuse the exact represented bilinear map and its universal
+                // fan deviation bound. The separate projected-regularity status
+                // is not an inside/outside claim about this boundary surface.
+                const auto certificate = Q::CertifyBilinearFace(face, 0);
+                const auto midpoint = face.FacePoint(tPoint::Zero()).Approximate();
                 for (int axis = 0; axis < 3; ++axis)
-                {
-                    long double sum = 0, sumAbs = 0;
-                    for (const auto &point : points)
-                    {
-                        sum += static_cast<long double>(point[axis]);
-                        sumAbs = Up(sumAbs + std::abs(static_cast<long double>(point[axis])));
-                    }
-                    const long double exactApprox = sum / 4;
-                    center[axis] = real(exactApprox);
-                    const long double sumError = Up(gamma * sumAbs);
-                    const long double centerError = Up(Up(std::abs(static_cast<long double>(center[axis]) - exactApprox)) + Up(sumError / 4));
-                    const long double mixed = static_cast<long double>(points[0][axis]) - points[1][axis] + points[2][axis] - points[3][axis];
-                    mixedBound = Up(mixedBound + Up(std::abs(mixed) + sumError));
-                    centerBound = Up(centerBound + centerError);
-                }
-                // L1 dominates the Euclidean norm and avoids a square-root
-                // rounding assumption. Positive envelope arithmetic is rounded
-                // outward explicitly; nextafter handles the final real cast.
-                const long double bound = Up(Up(mixedBound / 16) + centerBound);
-                error = std::nextafter(real(bound), std::numeric_limits<real>::infinity());
+                    center[axis] = midpoint.value[axis];
+                error = Q::NonnegativeSumUpper(certificate.parameterDeviation.upper, midpoint.errorUpper);
                 DNDS_check_throw_info(std::isfinite(error), "Quad4 representation error overflow");
             }
             for (int piece = 0; piece < pieces; ++piece)
@@ -132,9 +106,9 @@ namespace DNDS::Geom
                                                                                                : points[size_t((piece + node) % 4)];
                     std::copy(point.begin(), point.end(), row.coordinates.begin() + node * 3);
                 }
-                const tPoint a = EigenPoint(GetPoint(row, 0)), b = EigenPoint(GetPoint(row, 1));
-                const real measure = nodes == 2 ? (b - a).norm() : (b - a).cross(EigenPoint(GetPoint(row, 2)) - a).norm();
-                DNDS_check_throw_info(std::isfinite(measure) && measure > 0, "degenerate bare-boundary primitive");
+                const auto measure = Q::SurfaceSimplexMeasure(Q::P1GeometryView(
+                    nodes == 2 ? Elem::Line2 : Elem::Tri3, row.coordinates.data(), nodes));
+                DNDS_check_throw_info(std::isfinite(measure.upper) && measure.upper > 0, "degenerate or unrepresentable bare-boundary primitive");
                 rows.push_back(row);
             }
         }
@@ -402,48 +376,26 @@ namespace DNDS::Geom
                     join(uses[0].first, uses[1].first);
                 }
             }
-            using LongPoint = Eigen::Matrix<long double, 3, 1>;
-            const LongPoint origin = result.lower.cast<long double>();
-            std::map<index, long double> measure;
-            std::map<index, long double> absoluteTerms;
-            std::map<index, size_t> componentFaces;
+            std::map<index, Q::OrientedBoundaryMeasure> measure;
             for (size_t face = 0; face < faces.size(); ++face)
             {
-                const LongPoint a = EigenPoint(GetPoint(*faces[face], 0)).cast<long double>() - origin;
-                const LongPoint b = EigenPoint(GetPoint(*faces[face], 1)).cast<long double>() - origin;
-                long double contribution = (a.x() * b.y() - a.y() * b.x()) / 2;
-                long double magnitude = (std::abs(a.x() * b.y()) + std::abs(a.y() * b.x())) / 2;
-                if (dimension == 3)
-                {
-                    const LongPoint c = EigenPoint(GetPoint(*faces[face], 2)).cast<long double>() - origin;
-                    contribution = a.dot(b.cross(c)) / 6;
-                    magnitude = (std::abs(a.x() * b.y() * c.z()) + std::abs(a.x() * b.z() * c.y()) +
-                                 std::abs(a.y() * b.z() * c.x()) + std::abs(a.y() * b.x() * c.z()) +
-                                 std::abs(a.z() * b.x() * c.y()) + std::abs(a.z() * b.y() * c.x())) /
-                                6;
-                }
                 const index component = root(index(face));
-                measure[component] += contribution;
-                absoluteTerms[component] += magnitude;
-                ++componentFaces[component];
+                auto entry = measure.try_emplace(component, dimension, result.lower);
+                entry.first->second.Add(Q::P1GeometryView(dimension == 2 ? Elem::Line2 : Elem::Tri3,
+                                                          faces[face]->coordinates.data(), dimension));
             }
             int firstSign = 0;
             bool matchingSign = true;
-            long double absoluteMeasure = 0;
+            real absoluteMeasure = 0;
             for (const auto &component : measure)
             {
-                const long double scale = (result.upper.cast<long double>() - result.lower.cast<long double>()).cwiseAbs().maxCoeff();
-                const long double scalePower = dimension == 2 ? scale * scale : scale * scale * scale;
-                const long double roundFactor = 128 * std::numeric_limits<long double>::epsilon() * componentFaces[component.first];
-                const long double uncertainty = roundFactor * (absoluteTerms[component.first] + scalePower);
-                DNDS_check_throw_info(roundFactor < 0.25 && std::isfinite(component.second) && std::isfinite(uncertainty) &&
-                                          std::abs(component.second) > uncertainty,
-                                      "wall component signed measure is zero, nonfinite or numerically unresolved; no inside/complement decision was made");
-                const int sign = component.second > 0 ? 1 : -1;
+                const int sign = component.second.Sign();
+                DNDS_check_throw_info(sign != 0,
+                                      "wall component has zero exact signed measure; no inside/complement decision was made");
                 if (!firstSign)
                     firstSign = sign;
                 matchingSign = matchingSign && sign == firstSign;
-                absoluteMeasure += std::abs(component.second);
+                absoluteMeasure = Q::NonnegativeSumUpper(absoluteMeasure, component.second.AbsoluteMeasure().upper);
             }
             result.components = index(measure.size());
             result.orientation = matchingSign ? firstSign : 0;

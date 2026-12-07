@@ -1,4 +1,5 @@
 #include "BoundaryGeometryData.hpp"
+#include "Geom/Elements/Geometry/P1Queries.hpp"
 #include <cmath>
 #include <set>
 
@@ -27,9 +28,11 @@ namespace DNDS::Geom
             DNDS_check_throw_info(records(row, 0) >= 0 && records(row, 0) < data->globalPrimitives && ids.insert(records(row, 0)).second,
                                   "duplicate or out-of-range boundary primitive ID");
             DNDS_check_throw_info(std::isfinite(errors(row, 0)) && errors(row, 0) >= 0, "invalid boundary representation error");
-            ElementGeometryView(data->dimension == 2 ? Elem::Line2 : Elem::Tri3,
-                                data->coordinateRead->View()[row].data(), data->dimension)
-                .Validate();
+            const auto measure = ElementsGeometry::SurfaceSimplexMeasure(
+                ElementsGeometry::P1GeometryView(data->dimension == 2 ? Elem::Line2 : Elem::Tri3,
+                                                 data->coordinateRead->View()[row].data(), data->dimension));
+            DNDS_check_throw_info(std::isfinite(measure.upper) && measure.upper > 0,
+                                  "degenerate or unrepresentable boundary primitive measure");
         }
         return BoundaryGeometry(std::move(data));
     }

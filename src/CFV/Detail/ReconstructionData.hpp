@@ -10,6 +10,8 @@
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "Geom/Access/EntityWorkPartition.hpp"
 #include "Geom/Access/CellFaceIncidence.hpp"
+#include "Geom/Cartesian/CartesianCellSpace.hpp"
+#include "Geom/Quadratures/QuadratureBase.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <mutex>
 
@@ -19,20 +21,12 @@ namespace DNDS::CFV::Detail
     struct ReconstructionIdentity
     {
     };
-    /// Implementation storage. Public plans expose no mutable aliases to it.
-    struct FiniteVolumeData
+    /// Array-backed geometry payload. Only the unstructured alternative owns these arrays.
+    struct UnstructuredFiniteVolumeData
     {
         ssp<Geom::UnstructuredMesh> mesh;
         Runtime::VersionStamp stamp;
-        Geom::EntitySpace cells;
-        std::shared_ptr<Runtime::CommunicationContext> communication;
-        Algebra::DofSpace dofs;
-        std::optional<Runtime::RowTransferPlan> halo;
-        mutable std::once_flag partitionOnce;
-        mutable std::optional<Geom::EntityWorkPartition> workPartition;
-        int dim, intOrder, faceIntOrder, geometryOrder;
-        bool axisymmetric;
-        FiniteVolumeMetricOptions options;
+        int faceIntOrder;
         // Separate semantic cell geometry arrays (no raw column packing).
         Runtime::Array<real> cellVolume;
         Runtime::Array<real> cellCent;
@@ -87,22 +81,17 @@ namespace DNDS::CFV::Detail
         /// and copies only the requested topology when placed on a device.
         /// Operator read scopes pin the source generation through queued use.
         std::optional<Geom::CellFaceIncidenceStorage> topology;
-        FiniteVolumeData(ssp<Geom::UnstructuredMesh> m, int order, int faceOrder, int geomOrder, bool axis, std::shared_ptr<Runtime::CommunicationContext> context)
+        UnstructuredFiniteVolumeData(ssp<Geom::UnstructuredMesh> m, int faceOrder)
             : mesh(std::move(m)), stamp(mesh->versions.Stamp(Runtime::Change::Topology | Runtime::Change::Geometry |
                                                              Runtime::Change::Distribution | Runtime::Change::Layout)),
-              cells(mesh->Entities(Geom::EntityKind::Cell)),
-              communication(std::move(context)), dofs(communication, cells.NumOwned(), cells.NumGhost(), "FV cells"),
-              dim(mesh->getDim()), intOrder(order), faceIntOrder(faceOrder), geometryOrder(geomOrder), axisymmetric(axis)
+              faceIntOrder(faceOrder)
         {
             topology.emplace(Geom::CellFaceIncidenceStorage::Capture(mesh));
         }
         // A new optional-attribute publication shares unchanged semantic
         // attributes. It never relabels or copies their numerical payloads.
-        FiniteVolumeData(const FiniteVolumeData &source)
-            : mesh(source.mesh), stamp(source.stamp), cells(source.cells), communication(source.communication),
-              dofs(source.dofs), halo(source.halo), workPartition(source.workPartition),
-              dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder), geometryOrder(source.geometryOrder),
-              axisymmetric(source.axisymmetric), options(source.options), cellVolume(source.cellVolume), cellCent(source.cellCent),
+        UnstructuredFiniteVolumeData(const UnstructuredFiniteVolumeData &source)
+            : mesh(source.mesh), stamp(source.stamp), faceIntOrder(source.faceIntOrder), cellVolume(source.cellVolume), cellCent(source.cellCent),
               cellBary(source.cellBary), cellScale(source.cellScale), cellMaxLenScale(source.cellMaxLenScale),
               cellSmoothScaleFactors(source.cellSmoothScaleFactors), cellFaceOffsets(source.cellFaceOffsets),
               wallDistance(source.wallDistance), cellQuadratures(source.cellQuadratures), facePenaltyDistances(source.facePenaltyDistances),
@@ -110,10 +99,8 @@ namespace DNDS::CFV::Detail
               faceMeanNorm(source.faceMeanNorm), faceArea(source.faceArea), faceOffsets(source.faceOffsets),
               facePeriodicCodes(source.facePeriodicCodes), periodicParameters(source.periodicParameters),
               boundaryFlags(source.boundaryFlags), topology(source.topology) {}
-        FiniteVolumeData(const FiniteVolumeData &source, Runtime::Device device, Runtime::ExecutionContext context)
-            : mesh(source.mesh), stamp(source.stamp), cells(source.cells), communication(source.communication),
-              dofs(source.dofs), halo(source.halo), workPartition(source.workPartition),
-              dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder), geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options),
+        UnstructuredFiniteVolumeData(const UnstructuredFiniteVolumeData &source, Runtime::Device device, Runtime::ExecutionContext context)
+            : mesh(source.mesh), stamp(source.stamp), faceIntOrder(source.faceIntOrder),
               cellVolume(source.cellVolume.To(device, context)),
               cellCent(source.cellCent.To(device, context)),
               cellBary(source.cellBary.To(device, context)),
@@ -160,6 +147,111 @@ namespace DNDS::CFV::Detail
             faceOffsets.SetName("CFV/metrics/faceOffsets", DNDS_ALLOCATION_SITE());
             facePeriodicCodes.SetName("CFV/metrics/facePeriodicCodes", DNDS_ALLOCATION_SITE());
             periodicParameters.SetName("CFV/metrics/periodicParameters", DNDS_ALLOCATION_SITE());
+        }
+    };
+    /// Compact Cartesian payload. Reference rules are shared by every cell and
+    /// face, and never expand to a per-entity metric or quadrature table.
+    template <int dim>
+    struct CartesianFiniteVolumeData
+    {
+        Geom::Cartesian::CartesianCellSpace<dim> space;
+        Runtime::Array<real> faceRule, cellRule;
+        index faces;
+        UniformQuadratureView<LocalIndex> facePoints, cellPoints;
+
+        CartesianFiniteVolumeData(Geom::Cartesian::CartesianCellSpace<dim> source,
+                                  Runtime::Array<real> face, Runtime::Array<real> cell, index faceCount)
+            : space(std::move(source)), faceRule(std::move(face)), cellRule(std::move(cell)), faces(faceCount),
+              facePoints(UniformQuadratureView<LocalIndex>::Create(faces, faceRule.RowCount(), space.Mesh().GetDevice())),
+              cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), space.Mesh().GetDevice())) {}
+        CartesianFiniteVolumeData(const CartesianFiniteVolumeData &source, Runtime::Device device, Runtime::ExecutionContext context)
+            : space(source.space.Placed(device, context)), faceRule(source.faceRule.To(device, context)),
+              cellRule(source.cellRule.To(device, context)), faces(source.faces),
+              facePoints(UniformQuadratureView<LocalIndex>::Create(faces, faceRule.RowCount(), device)),
+              cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), device)) {}
+    };
+
+    /// One immutable FV publication and one numerical field/halo identity.
+    /// Backend dispatch remains below the public FiniteVolumePlan facade.
+    struct FiniteVolumeData
+    {
+        using Payload = std::variant<UnstructuredFiniteVolumeData, CartesianFiniteVolumeData<2>, CartesianFiniteVolumeData<3>>;
+        using BoundaryFlags = UnstructuredFiniteVolumeData::BoundaryFlags;
+        Payload payload;
+        Geom::EntitySpace cells;
+        std::shared_ptr<Runtime::CommunicationContext> communication;
+        Algebra::DofSpace dofs;
+        std::optional<Runtime::RowTransferPlan> halo;
+        mutable std::once_flag partitionOnce;
+        mutable std::optional<Geom::EntityWorkPartition> workPartition;
+        int dim, intOrder, faceIntOrder, geometryOrder;
+        bool axisymmetric;
+        FiniteVolumeMetricOptions options;
+
+        FiniteVolumeData(ssp<Geom::UnstructuredMesh> mesh, int order, int faceOrder, int geomOrder, bool axis,
+                         std::shared_ptr<Runtime::CommunicationContext> context)
+            : payload(std::in_place_type<UnstructuredFiniteVolumeData>, mesh, faceOrder),
+              cells(mesh->Entities(Geom::EntityKind::Cell)), communication(std::move(context)),
+              dofs(communication, cells.NumOwned(), cells.NumGhost(), "FV cells"), dim(mesh->getDim()),
+              intOrder(order), faceIntOrder(faceOrder), geometryOrder(geomOrder), axisymmetric(axis) {}
+        template <int dimension>
+        FiniteVolumeData(Geom::Cartesian::CartesianCellSpace<dimension> space, FiniteVolumeMetricOptions settings,
+                         Runtime::Array<real> faceRule, Runtime::Array<real> cellRule, index faces,
+                         std::shared_ptr<Runtime::CommunicationContext> context)
+            : payload(std::in_place_type<CartesianFiniteVolumeData<dimension>>, space, std::move(faceRule), std::move(cellRule), faces),
+              cells(space.Cells()), communication(std::move(context)),
+              dofs(communication, cells.NumOwned(), cells.NumGhost(), "FV cells"), dim(dimension),
+              intOrder(settings.integrationOrder), faceIntOrder(settings.faceIntegrationOrder ? settings.faceIntegrationOrder : settings.integrationOrder),
+              geometryOrder(settings.geometryOrder ? settings.geometryOrder : Geom::Elem::INT_ORDER_MAX),
+              axisymmetric(false), options(std::move(settings)) {}
+        FiniteVolumeData(const FiniteVolumeData &source)
+            : payload(source.payload), cells(source.cells), communication(source.communication), dofs(source.dofs), halo(source.halo),
+              workPartition(source.workPartition), dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder),
+              geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options) {}
+        FiniteVolumeData(const FiniteVolumeData &source, Runtime::Device device, Runtime::ExecutionContext context)
+            : payload(std::visit([&](const auto &value) -> Payload
+                                 { return Payload(std::in_place_type<std::decay_t<decltype(value)>>, value, device, context); }, source.payload)),
+              cells(source.cells), communication(source.communication), dofs(source.dofs), halo(source.halo),
+              workPartition(source.workPartition), dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder),
+              geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options) {}
+        bool IsUnstructured() const { return std::holds_alternative<UnstructuredFiniteVolumeData>(payload); }
+        UnstructuredFiniteVolumeData &Unstructured()
+        {
+            DNDS_check_throw_info(IsUnstructured(), "array-backed FV geometry requires an unstructured mesh; use the typed metric read");
+            return std::get<UnstructuredFiniteVolumeData>(payload);
+        }
+        const UnstructuredFiniteVolumeData &Unstructured() const
+        {
+            DNDS_check_throw_info(IsUnstructured(), "array-backed FV geometry requires an unstructured mesh; use the typed metric read");
+            return std::get<UnstructuredFiniteVolumeData>(payload);
+        }
+        void Validate() const
+        {
+            cells.Validate();
+            std::visit([](const auto &value)
+                       {
+                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, UnstructuredFiniteVolumeData>)
+                    value.stamp.Validate();
+                else
+                    value.space.ValidateFor(value.space.Mesh()); }, payload);
+        }
+        Runtime::Device Device() const
+        {
+            return std::visit([](const auto &value)
+                              {
+                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, UnstructuredFiniteVolumeData>)
+                    return value.cellVolume.GetDevice();
+                else
+                    return value.space.Mesh().GetDevice(); }, payload);
+        }
+        index NumFaces() const
+        {
+            return std::visit([](const auto &value) -> index
+                              {
+                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, UnstructuredFiniteVolumeData>)
+                    return value.faceOffsets.RowCount() - 1;
+                else
+                    return value.faces; }, payload);
         }
     };
     struct ReconstructionData

@@ -3,6 +3,7 @@
 #include "CFV/Math/BoundaryFaceFlags.hpp"
 #include "CFV/Plans/WallDistanceSamples.hpp"
 #include "CFV/Plans/CellQuadrature.hpp"
+#include "CFV/Plans/CartesianFiniteVolumeView.hpp"
 
 #include "DNDS/Algebra/DofField.hpp"
 #include "DNDS/Config/ConfigParam.hpp"
@@ -23,12 +24,14 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <variant>
 
 namespace DNDS::Geom
 {
     class MeshReadAccess;
     class CellFaceIncidenceRead;
     class UnstructuredMeshSnapshot;
+    class MeshFacade;
 }
 namespace DNDS::Algebra
 {
@@ -98,6 +101,8 @@ namespace DNDS::CFV
     namespace Detail
     {
         struct FiniteVolumeData;
+        struct FiniteVolumeReadData;
+        struct FiniteVolumeTopologyReadData;
         struct ReconstructionMigration;
         struct ReconstructionIdentity;
         struct ReconstructionData;
@@ -182,7 +187,7 @@ namespace DNDS::CFV
     class FiniteVolumeTopologyRead
     {
         std::shared_ptr<const Detail::FiniteVolumeData> _data;
-        std::shared_ptr<Geom::CellFaceIncidenceRead> _source;
+        std::shared_ptr<Detail::FiniteVolumeTopologyReadData> _source;
         explicit FiniteVolumeTopologyRead(std::shared_ptr<const Detail::FiniteVolumeData> data);
         friend class FiniteVolumePlan;
 
@@ -193,21 +198,31 @@ namespace DNDS::CFV
     /// validates once; HostView() copies only borrowed pointers/scalars.
     class FiniteVolumeRead
     {
-        std::shared_ptr<const Detail::FiniteVolumeData> _data;
-        std::shared_ptr<Geom::MeshReadAccess> _meshRead;
-        Runtime::Array<real>::ReadLease _cellVolume, _cellCent, _cellBary, _cellScale, _cellMaxLenScale;
-        Runtime::Array<real>::ReadLease _quadrature, _radialMoment, _faceCent, _faceMeanNorm, _faceArea;
-        Runtime::Array<uint8_t>::ReadLease _periodicCodes;
-        Runtime::Array<FacePeriodicParameters>::ReadLease _periodicParameters;
-        Runtime::Array<LocalIndex>::ReadLease _offsets;
+        std::shared_ptr<Detail::FiniteVolumeReadData> _source;
+        std::variant<FiniteVolumeHostView, CartesianFiniteVolumeView<2>, CartesianFiniteVolumeView<3>> _view;
         explicit FiniteVolumeRead(std::shared_ptr<const Detail::FiniteVolumeData> data, Runtime::ExecutionContext context);
+        void CheckReadable() const;
         friend class FiniteVolumePlan;
 
     public:
+        FiniteVolumeRead(const FiniteVolumeRead &) = delete;
+        FiniteVolumeRead &operator=(const FiniteVolumeRead &) = delete;
+        FiniteVolumeRead(FiniteVolumeRead &&) noexcept = default;
+        FiniteVolumeRead &operator=(FiniteVolumeRead &&) noexcept = default;
         /// Borrowed numeric view in this scope's declared address space. The
         /// retained scope owns metric leases and protects the mesh generation.
         FiniteVolumeHostView View() const;
         FiniteVolumeHostView HostView() const;
+        /// Select a concrete CPU/CUDA metric provider once before submitting
+        /// the operator. The borrowed view and retained scope have one lifetime.
+        template <class F>
+        decltype(auto) VisitTyped(F &&fn) const
+        {
+            CheckReadable();
+            return std::visit(std::forward<F>(fn), _view);
+        }
+        void Complete(Runtime::Completion completion);
+        void Wait();
     };
 
     /// Setup-only metric options; frozen into the resulting publication.
@@ -259,8 +274,11 @@ namespace DNDS::CFV
         /// with the equation adapter; this option changes integration only.
         /// Named options avoid confusing face quadrature with validation policy.
         static FiniteVolumePlan ConstructMetrics(ssp<Geom::UnstructuredMesh> mesh, FiniteVolumeMetricOptions options);
+        static FiniteVolumePlan ConstructMetrics(const Geom::MeshFacade &mesh, FiniteVolumeMetricOptions options = {});
         FiniteVolumePlan Redistribute(DerivedDataTransfer &, DerivedDataPolicy) const;
         const ssp<Geom::UnstructuredMesh> &MeshOwner() const;
+        Geom::MeshFacade MeshOwnerFacade() const;
+        bool IsCartesian() const;
         /// Compatibility for the unambiguous historical three-argument API.
         static FiniteVolumePlan ConstructMetrics(ssp<Geom::UnstructuredMesh> mesh, int intOrder = 5, bool axisymmetric = false)
         {
@@ -329,10 +347,11 @@ namespace DNDS::CFV
         /// Preparation/transfer policy shared by this immutable plan's halos.
         /// Does not change mesh numbering, numerical collectives or access checks.
         std::shared_ptr<Runtime::CommunicationContext> Communication() const;
-        /// Lazily cached conservative cell-node-cell split, shared by copies
-        /// and gradient/reconstruction consumers. Purely rank-local; no halo
-        /// fetch or MPI is posted. Complete published node-star adjacency is
-        /// required. The returned shallow owner survives this plan handle.
+        /// Cached split from the backend's explicit dependency closure:
+        /// unstructured uses cell-node-cell; Cartesian currently uses face
+        /// neighbors only. Wider Cartesian VR/gradient stencils must publish
+        /// their actual dependency partition. No MPI is posted here; device
+        /// placement shares a partition prepared on the host.
         Geom::EntityWorkPartition CellWorkPartition() const;
         FVField BuildField(index width) const;
         /// Uniform physical prototype on this plan's device; derive owned/ghost

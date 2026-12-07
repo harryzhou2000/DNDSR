@@ -231,6 +231,13 @@ namespace DNDS::Geom
         }
         template <int dim>
         explicit MeshFacade(Cartesian::CartesianCellSpace<dim> space) : _source(std::move(space)) {}
+        /// Setup dispatch retains the concrete owner. Numerical loops use the
+        /// read visitor instead; no backend-erased geometry cache is created.
+        template <class F>
+        decltype(auto) VisitSource(F &&fn) const
+        {
+            return std::visit(std::forward<F>(fn), _source);
+        }
 
         class Read
         {

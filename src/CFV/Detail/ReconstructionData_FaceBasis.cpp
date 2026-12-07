@@ -8,12 +8,12 @@ namespace DNDS::CFV::Detail
         if (!data.settings.cacheDiffBase)
             return;
         namespace R = Runtime;
-        auto meshRead = geometry.mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto meshRead = geometry.Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         const auto mesh = meshRead.HostView();
-        auto centRead = geometry.cellCent.Read();
-        auto scaleRead = geometry.cellScale.Read();
-        auto offsetRead = geometry.faceOffsets.Read();
-        auto pointRead = geometry.faceQuadrature.Read();
+        auto centRead = geometry.Unstructured().cellCent.Read();
+        auto scaleRead = geometry.Unstructured().cellScale.Read();
+        auto offsetRead = geometry.Unstructured().faceOffsets.Read();
+        auto pointRead = geometry.Unstructured().faceQuadrature.Read();
         auto momentRead = data.moments.Read();
         const auto cellCent = centRead.View<R::FixedRows<3>>();
         const auto cellScale = scaleRead.View<R::FixedRows<1>>();

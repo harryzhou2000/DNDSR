@@ -71,6 +71,9 @@ snapping and nonlinear checkpoints.
 | Independent analytic size fields and conservative region queries | [Analytic sizing](architecture/AnalyticSizing.md) |
 | Bare-BC CGNS selection and distributed surface ownership | [Boundary geometry](architecture/BoundaryGeometry.md) |
 | Root-frame polynomial moments and derivative transforms | [Cartesian polynomial arithmetic](architecture/CartesianPolynomial.md) |
+| Shared FV plan, arithmetic Cartesian metrics and retained typed reads | [Cartesian finite-volume metric access](architecture/CartesianFiniteVolume.md) |
+| Uniform arithmetic and stored-prefix sampled-row layouts | [Quadrature layouts](architecture/QuadratureLayouts.md) |
+| Cartesian face signatures and signed-axis template transforms | [Cartesian stencil templates](architecture/CartesianStencilTemplates.md) |
 | Compact tree archives, BG holes and reusable posed VTKHDF | [Tree and posed mesh output](guides/tree_mesh_output.md) |
 | P1 simplex predicates, clipping and union-cover certificates | [P1 geometry queries](architecture/P1GeometryQueries.md) |
 | Original mapped P1 volume regularity and outer enclosures | [Mapped P1 geometry](architecture/MappedP1Geometry.md) |

@@ -1,0 +1,101 @@
+#pragma once
+
+#include "CFV/Plans/QuadratureLayout.hpp"
+#include "Geom/Cartesian/CartesianMeshView.hpp"
+
+namespace DNDS::CFV
+{
+    /// Arithmetic FV geometry over one retained Cartesian topology. The only
+    /// numerical tables are shared reference rules, independent of mesh size.
+    /// The enclosing FiniteVolumeRead owns all borrowed input through execution.
+    template <int dim>
+    struct CartesianFiniteVolumeView
+    {
+        Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
+        Runtime::ArrayView<const real, false, Runtime::FixedRows<4>> faceRule, cellRule;
+        UniformQuadratureView<LocalIndex> facePoints, cellPoints;
+
+        void ValidateDevice(Runtime::Device expected) const
+        {
+            mesh.ValidateDevice(expected);
+            Runtime::ValidateViewDevices(expected, faceRule, cellRule);
+            facePoints.ValidateDevice(expected);
+            cellPoints.ValidateDevice(expected);
+            DNDS_check_throw_info(facePoints.ParentCount() == mesh.localFaces && cellPoints.ParentCount() == mesh.localCells &&
+                                      faceRule.RowCount() > 0 && cellRule.RowCount() > 0 &&
+                                      facePoints.TotalSamples() == mesh.localFaces * faceRule.RowCount() &&
+                                      cellPoints.TotalSamples() == mesh.localCells * cellRule.RowCount(),
+                                  "Cartesian FV quadrature extent differs from geometry");
+        }
+        DNDS_DEVICE_CALLABLE index NumCellProc() const { return mesh.localCells; }
+        DNDS_DEVICE_CALLABLE real GetCellVol(index cell) const { return mesh.CellVolume(cell); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellCent(index cell) const
+        {
+            const auto point = mesh.CellCenter(cell);
+            Geom::tPoint result = Geom::tPoint::Zero();
+            for (int axis = 0; axis < dim; ++axis)
+                result[axis] = point[axis];
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellBary(index cell) const { return GetCellCent(cell); }
+        DNDS_DEVICE_CALLABLE real GetCellScale(index cell) const { return .5 * mesh.CellSide(cell); }
+        /// Root-frame maximum box extent. No principal-axis eigensolve is needed.
+        DNDS_DEVICE_CALLABLE real GetCellMaxLenScale(index cell) const { return mesh.CellSide(cell); }
+        DNDS_DEVICE_CALLABLE index FaceQuadratureBegin(index face) const { return facePoints.Begin(face); }
+        DNDS_DEVICE_CALLABLE index FaceQuadratureEnd(index face) const { return facePoints.End(face); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index point) const
+        {
+            const index count = faceRule.RowCount(), face = point / count, q = point % count;
+            Geom::Cartesian::Point<dim - 1> reference;
+            for (int axis = 0; axis < dim - 1; ++axis)
+                reference[axis] = faceRule(q, axis);
+            const auto coordinate = mesh.FacePoint(face, reference);
+            Geom::tPoint result = Geom::tPoint::Zero();
+            for (int axis = 0; axis < dim; ++axis)
+                result[axis] = coordinate[axis];
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index point) const { return GetFaceMeanNorm(point / faceRule.RowCount()); }
+        DNDS_DEVICE_CALLABLE real GetFaceWeight(index point) const
+        {
+            const index count = faceRule.RowCount();
+            return mesh.FaceJacobian(point / count) * faceRule(point % count, 3);
+        }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceCent(index face) const
+        {
+            const auto point = mesh.FaceGeometry(face).center;
+            Geom::tPoint result = Geom::tPoint::Zero();
+            for (int axis = 0; axis < dim; ++axis)
+                result[axis] = point[axis];
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceMeanNorm(index face) const
+        {
+            const auto normal = mesh.FaceGeometry(face).normal;
+            Geom::tPoint result = Geom::tPoint::Zero();
+            for (int axis = 0; axis < dim; ++axis)
+                result[axis] = normal[axis];
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE real GetFaceArea(index face) const { return mesh.FaceGeometry(face).measure; }
+        DNDS_DEVICE_CALLABLE index CellQuadratureBegin(index cell) const { return cellPoints.Begin(cell); }
+        DNDS_DEVICE_CALLABLE index CellQuadratureEnd(index cell) const { return cellPoints.End(cell); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellPoint(index point) const
+        {
+            const index count = cellRule.RowCount(), cell = point / count, q = point % count;
+            Geom::Cartesian::Point<dim> reference;
+            for (int axis = 0; axis < dim; ++axis)
+                reference[axis] = cellRule(q, axis);
+            const auto coordinate = mesh.CellPoint(cell, reference);
+            Geom::tPoint result = Geom::tPoint::Zero();
+            for (int axis = 0; axis < dim; ++axis)
+                result[axis] = coordinate[axis];
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE real GetCellWeight(index point) const
+        {
+            const index count = cellRule.RowCount();
+            return mesh.CellJacobian(point / count) * cellRule(point % count, 3);
+        }
+    };
+}

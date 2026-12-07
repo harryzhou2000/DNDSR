@@ -56,21 +56,19 @@ On the unit-square parameter domain a bilinear map is
 `p0 + (p1-p0)u + (p3-p0)v + D uv`, with
 `D=p0-p1+p2-p3`. Linear interpolation on each center-fan triangle has
 `|uv - interpolant(uv)| <= 1/16`. Thus the uniform parametric discrepancy is
-bounded by `norm(D)/16`; the implementation uses the conservative
-`sum(abs(D))/16` envelope, also including the midpoint's floating-point
-construction error. Positive envelope arithmetic and the final conversion
-round outward with `nextafter`. This
+bounded by `norm(D)/16`. The implementation reuses the exact P1 query backend's
+bilinear-face certificate and includes the exact midpoint-to-stored-point
+conversion error in the outward-rounded bound. This
 is a source-to-representation geometric discrepancy, not an interpolation
 error for arbitrary physical fields and not an error bound for later query
 arithmetic. Line2/Tri3 store zero because their source coordinates are unchanged.
 Planar non-parallelograms can have a nonzero conservative parametric bound.
-The implementation explicitly admits IEEE binary real with an extended-exponent
-`long double` (enforced by compile-time exponent/precision checks), round-to-nearest
-execution (checked at ingress), and strict source compilation
-`-fno-fast-math;-ffp-contract=off`. It does not claim the same bound on platforms
-where `long double` aliases binary64. Intermediate exponent headroom covers
-products of input coordinates and rounding envelopes. A portable exact backend
-is a future alternative, not silently assumed here.
+The implementation uses exact rational arithmetic on the represented binary
+coordinates through the existing P1 query backend, round-to-nearest execution
+(checked at ingress), and strict source compilation
+`-fno-fast-math;-ffp-contract=off`. There is no dependency on extended-precision
+`long double`. Surface measure validation also uses exact squared measures,
+avoiding rejection caused only by underflow of a floating-point squared norm.
 
 ## Input and sanity contract
 
@@ -91,9 +89,10 @@ not implemented by this adapter. See [CGNS boundary point-set semantics](https:/
 Selected wall bodies undergo reader-local incidence checks over exact physical
 coordinates. Every line vertex must have one incoming and one outgoing edge;
 every shell edge must occur twice with opposite orientation. Connected components
-must have a finite signed area/volume resolved above a conservative cancellation
-diagnostic based on absolute determinant terms, extent and component count.
-Numerically unresolved measures fail; this is not an exact orientation predicate.
+must have nonzero signed area/volume, accumulated and signed exactly from the
+represented line/triangle coordinates. Their absolute measures must admit finite
+outward bounds. A nonzero measure below the smallest positive binary64 value
+retains its exact orientation and has a positive subnormal upper bound.
 Reversing all component normals
 changes the reported orientation, never the bounded-interior solid convention.
 Open, nonmanifold and obviously inconsistent selections fail before distribution.
@@ -102,7 +101,7 @@ and a physically meaningful bounded solid remain input assumptions. These cheap
 checks are not exhaustive topology repair or a proof of embeddedness.
 
 The body summary reports bounds, primitive/component counts, orientation and
-the sum of absolute component measures for diagnosis. That last quantity is
+an upward bound on the sum of absolute component measures for diagnosis. That quantity is
 not a nested-solid volume calculation. This ingress slice does not itself
 classify a tree, build solid holes, assign staircase wall witnesses, or provide
 a distributed closest-point/sign service. Those consumers must preserve body

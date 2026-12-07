@@ -547,7 +547,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(!_device, "boundary quadrature geometry is a host setup query");
         auto indices = _data->boundaryPoints.Read();
         const auto entry = indices.View<R::FixedRows<4>, true>()[iPoint];
-        auto geometry = Metrics()._data->faceQuadrature.Read();
+        auto geometry = Metrics()._data->Unstructured().faceQuadrature.Read();
         const auto values = geometry.View<R::FixedRows<7>>()[entry[3]];
         return {entry[0], entry[1], int(entry[2]), {values[0], values[1], values[2]}, {values[3], values[4], values[5]}};
     }
@@ -656,7 +656,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == R::Device::Host(),
                               "CPU reconstruction submission needs a matching host stream");
         SubmitHostSweep(engine, stream, _data,
-                        Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
+                        Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
                         mean, input, work, boundary, region, nullptr, nullptr);
     }
     void VariationalReconstructionPlan::SubmitReconstructionIterLimitedTo(
@@ -675,7 +675,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == R::Device::Host(),
                               "CPU limited reconstruction submission needs a matching host stream");
         SubmitHostSweep(engine, stream, _data,
-                        Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
+                        Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
                         mean, input, work, boundary, region, &target, &alpha);
     }
     void VariationalReconstructionPlan::DoReconstructionIterImpl(const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
@@ -686,7 +686,7 @@ namespace DNDS::CFV
         Validate();
         CheckSweep(*_data, mean, input, work, boundary, region, target, alpha);
         HostReconstructionRead retained(_data,
-                                        Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
+                                        Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
                                         work, region, false);
         auto view = retained.Sweep(work.components);
         auto meanOwned = mean.Owned().Read(), recOwned = input.Owned().Read(), boundaryRead = boundary.values.Read();
@@ -746,7 +746,7 @@ namespace DNDS::CFV
             CheckStatus(work);
             return;
         }
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         CheckWorkspace(_data.get(), work, coefficients);
         auto source = work.temporary.Owned().Read();
         auto destination = coefficients.Owned().Write();
@@ -768,7 +768,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == R::Device::Host(),
                               "CPU reconstruction commit needs a matching host stream");
         auto mesh = std::make_shared<Geom::MeshReadAccess>(
-            Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()));
+            Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()));
         R::SubmitArrays(engine, stream, [plan = _data, mesh](R::ExecutionContext, auto source, auto destination)
                         { CPU::CommitReconstruction(source, destination); }, R::ReadAs<R::UniformTableRows>(work.temporary.Owned()), R::WriteAs<R::UniformTableRows>(coefficients.Owned()));
     }
@@ -791,7 +791,7 @@ namespace DNDS::CFV
         Validate();
         CheckLimiter(*_data, coefficients, work, order, transform, region, indicatorArray, threshold);
         HostReconstructionRead retained(_data,
-                                        Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
+                                        Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
                                         work, region, true);
         auto view = retained.Limiter(work.components, order);
         auto owned = coefficients.Owned().Read();
@@ -840,7 +840,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == R::Device::Host(),
                               "CPU WBAP submission needs a matching host stream");
         auto retained = std::make_shared<HostReconstructionContext>(_data,
-                                                                    Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()), work, region);
+                                                                    Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()), work, region);
         auto view = retained->LimiterPolicy(work.components, order);
         view.threshold = threshold;
         std::vector<ReadOperand> reads{R::ReadAs<R::UniformTableRows>(coefficients.Owned())};
@@ -913,7 +913,7 @@ namespace DNDS::CFV
                                                            const R::Array<index> &cells, const R::Array<real> &points,
                                                            R::Array<real> &values, int derivative) const
     {
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         const index nv = mean.Width(), n = NRecDOF();
         DNDS_check_throw_info(derivative >= 0 && derivative <= n, "polynomial derivative ordinal outside basis");
         Metrics().ValidateField(mean, nv), Metrics().ValidateField(coefficients, n * nv);
@@ -925,7 +925,7 @@ namespace DNDS::CFV
                           { DNDS_check_throw_info(ids(iPoint, 0) >= 0 && ids(iPoint, 0) < Metrics().NumCellProc(), "sampling cell outside prepared closure"); });
         auto mo = mean.Owned().Read(), mg = mean.Ghost().Read(), co = coefficients.Owned().Read(), cg = coefficients.Ghost().Read();
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> u{mo.View<R::UniformTableRows>(), mg.View<R::UniformTableRows>()}, rec{co.View<R::UniformTableRows>(), cg.View<R::UniformTableRows>()};
-        auto pRead = points.Read(), centRead = Metrics()._data->cellCent.Read(), scaleRead = Metrics()._data->cellScale.Read(), momentRead = _data->moments.Read();
+        auto pRead = points.Read(), centRead = Metrics()._data->Unstructured().cellCent.Read(), scaleRead = Metrics()._data->Unstructured().cellScale.Read(), momentRead = _data->moments.Read();
         auto output = values.Write();
         const auto p = pRead.View<R::FixedRows<3>>();
         const auto cellCent = centRead.View<R::FixedRows<3>>();
@@ -948,14 +948,14 @@ namespace DNDS::CFV
     }
     Eigen::MatrixXd VariationalReconstructionPlan::GetCachedFaceBasis(index iFace, int side, int iQuadrature) const
     {
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         DNDS_check_throw_info(Settings().cacheDiffBase && iFace >= 0 && iFace < Metrics().NumFaceProc() && (side == 0 || side == 1),
                               "basis cache disabled or face/side outside prepared data");
         DNDS_check_throw_info(meshRead.HostView().FaceCells(iFace)[side] != UnInitIndex, "exterior face parent has no basis cache");
         const auto parents = meshRead.HostView().FaceCells(iFace);
         DNDS_check_throw_info(parents[0] < Metrics().NumCell() || (parents[1] != UnInitIndex && parents[1] < Metrics().NumCell()),
                               "face basis outside owned cell stencils was not prepared");
-        auto offsets = Metrics()._data->faceOffsets.Read();
+        auto offsets = Metrics()._data->Unstructured().faceOffsets.Read();
         const auto offset = offsets.View<R::FixedRows<1>>();
         const index begin = offset(iFace, 0), end = offset(iFace + 1, 0);
         DNDS_check_throw_info(iQuadrature >= 0 && iQuadrature < end - begin, "basis cache quadrature outside face");
@@ -965,7 +965,7 @@ namespace DNDS::CFV
     }
     ReconstructionBasisRead::ReconstructionBasisRead(std::shared_ptr<const Detail::ReconstructionData> data)
         : _data(std::move(data)), _geometry(_data->metrics.AcquireRead()), _moments(_data->moments.Read()),
-          _meshRead(std::make_shared<Geom::MeshReadAccess>(_data->metrics._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux())))
+          _meshRead(std::make_shared<Geom::MeshReadAccess>(_data->metrics._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux())))
     {
         if (_data->settings.cacheDiffBase)
         {

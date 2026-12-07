@@ -511,6 +511,66 @@ namespace DNDS::Geom::ElementsGeometry
         return Elem::ShapeJacobianCoordD01Nj(Coordinates(), shape);
     }
 
+    ScalarInterval SurfaceSimplexMeasure(const P1GeometryView &face)
+    {
+        DNDS_check_throw_info(face.Type() == Elem::Line2 || face.Type() == Elem::Tri3,
+                              "surface measure supports Line2 and spatial Tri3");
+        const auto nodes = Nodes(face);
+        const auto edge = Subtract(nodes[1], nodes[0]);
+        if (face.Type() == Elem::Line2)
+            return SquareRoot(Dot(edge, edge));
+        const auto normal = Cross(edge, Subtract(nodes[2], nodes[0]));
+        return SquareRoot(Dot(normal, normal) / 4);
+    }
+
+    struct OrientedBoundaryMeasure::Data
+    {
+        int dimension;
+        ExactPoint origin;
+        Rational measure = 0;
+        Data(int dim, ExactPoint point) : dimension(dim), origin(std::move(point)) {}
+    };
+    OrientedBoundaryMeasure::OrientedBoundaryMeasure(int dimension, const tPoint &origin)
+    {
+        DNDS_check_throw_info((dimension == 2 || dimension == 3) && origin.allFinite() &&
+                                  (dimension == 3 || origin[2] == 0),
+                              "invalid oriented boundary measure frame");
+        _data = std::make_unique<Data>(dimension, Exact(origin));
+    }
+    OrientedBoundaryMeasure::~OrientedBoundaryMeasure() = default;
+    OrientedBoundaryMeasure::OrientedBoundaryMeasure(OrientedBoundaryMeasure &&) noexcept = default;
+    OrientedBoundaryMeasure &OrientedBoundaryMeasure::operator=(OrientedBoundaryMeasure &&) noexcept = default;
+    void OrientedBoundaryMeasure::Add(const P1GeometryView &face)
+    {
+        DNDS_check_throw_info(_data && face.Type() == (_data->dimension == 2 ? Elem::Line2 : Elem::Tri3),
+                              "oriented boundary simplex dimension differs");
+        const auto nodes = Nodes(face);
+        const auto a = Subtract(nodes[0], _data->origin), b = Subtract(nodes[1], _data->origin);
+        if (_data->dimension == 2)
+        {
+            DNDS_check_throw_info(a[2] == 0 && b[2] == 0, "2D oriented boundary must stay in XY");
+            _data->measure += (a[0] * b[1] - a[1] * b[0]) / 2;
+        }
+        else
+            _data->measure += Dot(a, Cross(b, Subtract(nodes[2], _data->origin))) / 6;
+    }
+    int OrientedBoundaryMeasure::Sign() const
+    {
+        DNDS_check_throw_info(_data, "oriented boundary measure was moved");
+        return _data->measure > 0 ? 1 : _data->measure < 0 ? -1
+                                                           : 0;
+    }
+    ScalarInterval OrientedBoundaryMeasure::Measure() const
+    {
+        DNDS_check_throw_info(_data, "oriented boundary measure was moved");
+        return Enclose(_data->measure);
+    }
+    ScalarInterval OrientedBoundaryMeasure::AbsoluteMeasure() const
+    {
+        DNDS_check_throw_info(_data, "oriented boundary measure was moved");
+        return Enclose(_data->measure < 0 ? -_data->measure : _data->measure);
+    }
+
     BilinearFaceCertificate CertifyBilinearFace(const P1GeometryView &face, unsigned level)
     {
         DNDS_check_throw_info(level <= 30, "bilinear face depth exceeds reference-coordinate contract");

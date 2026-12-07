@@ -23,6 +23,8 @@ Legacy/FiniteVolume.cpp
 Legacy/VariationalReconstruction.cpp
 Legacy/ModelEvaluator.cpp
 Prepare/FiniteVolumePlan.cpp
+Prepare/FiniteVolumePlan_Read.cpp
+Prepare/FiniteVolumePlan_Cartesian.cpp
 Prepare/WallDistanceSamples.cpp
 Prepare/CellQuadrature.cpp
 Prepare/CellPolynomialSampling.cpp

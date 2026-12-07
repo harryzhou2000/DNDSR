@@ -482,20 +482,20 @@ namespace DNDS::CFV
                 selection.indices = R::ProjectKernelView<R::FixedRows<1>>(result->Add(core ? "core" : "dependent", prepared.indices, context));
         }
         const auto &metric = *Metrics()._data;
-        result->geometryStamp = metric.stamp;
+        result->geometryStamp = metric.Unstructured().stamp;
         result->dofs = metric.dofs;
         result->communication = metric.communication;
         result->halo = metric.halo;
         result->dimension = metric.dim;
-        result->faces = metric.faceOffsets.RowCount() - 1;
+        result->faces = metric.Unstructured().faceOffsets.RowCount() - 1;
         if (options.metrics)
         {
             result->metricRead.emplace(result->metrics->AcquireRead(context));
             result->metricView = result->metricRead->View();
         }
-        if (host.capabilities.wbap && metric.boundaryFlags)
+        if (host.capabilities.wbap && metric.Unstructured().boundaryFlags)
         {
-            result->sharedBoundaryFlags = result->metrics->_data->boundaryFlags;
+            result->sharedBoundaryFlags = result->metrics->_data->Unstructured().boundaryFlags;
             view.boundaryFlags = result->sharedBoundaryFlags->View();
             result->metricView.boundaryFlags = view.boundaryFlags;
         }
@@ -517,7 +517,7 @@ namespace DNDS::CFV
                 result->samplingFaceBasis = result->realArrays.size() - 1;
                 pointBasis.cached = R::Detail::ProjectView<const real, false, R::TableRows>(basis, host.faceBasis.Layout());
                 const auto offsets = options.metrics ? result->metricView.faceOffsets
-                                                     : R::Detail::ProjectView<const LocalIndex, false, R::FixedRows<1>>(result->Borrow(result->metrics->FaceOffsets(), context), metric.faceOffsets.Layout());
+                                                     : R::Detail::ProjectView<const LocalIndex, false, R::FixedRows<1>>(result->Borrow(result->metrics->FaceOffsets(), context), metric.Unstructured().faceOffsets.Layout());
                 result->basisView = {pointBasis.cached, offsets, host.n, host.cachedDerivatives};
             }
             // A face-center trace can be off the cached quadrature rule even
@@ -542,7 +542,7 @@ namespace DNDS::CFV
         }
         if (options.mesh)
         {
-            result->mesh = std::make_shared<Geom::UnstructuredMeshSnapshot>(Geom::UnstructuredMeshSnapshot::Capture(*metric.mesh, Geom::MeshReadRequirements::CellFlux()).To(device, context));
+            result->mesh = std::make_shared<Geom::UnstructuredMeshSnapshot>(Geom::UnstructuredMeshSnapshot::Capture(*metric.Unstructured().mesh, Geom::MeshReadRequirements::CellFlux()).To(device, context));
             std::set<uint64_t> allocations;
             result->mesh->VisitAllocations([&](uint64_t identity, size_t capacity, R::Device placement)
                                            {
@@ -573,7 +573,7 @@ namespace DNDS::CFV
     {
         Validate();
         if (!_device)
-            return _data->metrics._data->cellCent;
+            return _data->metrics._data->Unstructured().cellCent;
         DNDS_check_throw_info(_device->metrics,
                               "resident cell centers require direct-basis, metric or arbitrary-point sampling placement");
         return _device->metrics->CellCenters();
@@ -582,7 +582,7 @@ namespace DNDS::CFV
     {
         Validate();
         if (!_device)
-            return _data->metrics._data->cellScale;
+            return _data->metrics._data->Unstructured().cellScale;
         DNDS_check_throw_info(_device->metrics,
                               "resident cell scales require direct-basis, metric or arbitrary-point sampling placement");
         return _device->metrics->CellScales();

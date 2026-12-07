@@ -49,8 +49,9 @@ namespace DNDS::Geom
         std::vector<index> selectedLabels;
         index primitives = 0, components = 0;
         tPoint lower = tPoint::Zero(), upper = tPoint::Zero();
-        /// Sum of absolute component signed measures (area in 2D, volume in
-        /// 3D), a sanity diagnostic, not a nested-body volume classifier.
+        /// Upward bound on the sum of absolute component signed measures
+        /// (area in 2D, volume in 3D), a sanity diagnostic, not a nested-body
+        /// volume classifier. Component orientation uses the exact sum.
         real componentMeasure = 0, maximumRepresentationError = 0;
         /// +1/-1 if all components share that signed orientation, otherwise 0.
         /// Reversing normals never changes the bounded-interior convention.

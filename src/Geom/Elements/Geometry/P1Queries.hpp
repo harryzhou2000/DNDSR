@@ -202,6 +202,32 @@ namespace DNDS::Geom::ElementsGeometry
     /// A level l uses 2^l by 2^l patches and four fan triangles per patch.
     BilinearFaceCertificate CertifyBilinearFace(const P1GeometryView &face, unsigned level);
 
+    /// Length of Line2 or area of a spatial Tri3, with exact squared arithmetic
+    /// and outward conversion. This does not use the XY volume-cell contract
+    /// of Tri3; all three physical coordinates participate in surface area.
+    ScalarInterval SurfaceSimplexMeasure(const P1GeometryView &face);
+
+    /// Exact oriented boundary integral about one represented origin. In 2D,
+    /// accepts XY Line2; in 3D, spatial Tri3. Sum gives signed enclosed measure
+    /// only when the caller has established a closed, consistently oriented
+    /// boundary. No closedness, inside/outside or non-self-intersection claim
+    /// is inferred from a nonzero integral. Storage is constant per component.
+    class OrientedBoundaryMeasure
+    {
+        struct Data;
+        std::unique_ptr<Data> _data;
+
+    public:
+        explicit OrientedBoundaryMeasure(int dimension, const tPoint &origin = tPoint::Zero());
+        ~OrientedBoundaryMeasure();
+        OrientedBoundaryMeasure(OrientedBoundaryMeasure &&) noexcept;
+        OrientedBoundaryMeasure &operator=(OrientedBoundaryMeasure &&) noexcept;
+        void Add(const P1GeometryView &face);
+        int Sign() const;
+        ScalarInterval Measure() const;
+        ScalarInterval AbsoluteMeasure() const;
+    };
+
     /// Exact rigid path in the represented real coefficients. q(lambda) is
     /// linear in [q0,q1]; R(q) is the rational Cayley rotation. Placement uses
     /// R(q(lambda))*R(q0)^T about center plus lambda*translation. No libm sine

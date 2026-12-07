@@ -23,7 +23,7 @@ namespace DNDS::CFV
     PolynomialSamplingPlan::PolynomialSamplingPlan(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction,
                                                    const R::Array<CellIndex> &cells, const R::Array<real> &points, bool cacheDerivatives,
                                                    R::ExecutionContext sourceContext, std::optional<SharedBasisInput> sharedBasis)
-        : _mesh(metrics._data->mesh), _stamp(metrics._data->stamp),
+        : _mesh(metrics._data->Unstructured().mesh), _stamp(metrics._data->Unstructured().stamp),
           _cellSpace(metrics.Cells()), _space(metrics.Space()),
           _basisRows(R::RowLayout::Dense(0, 1)), _outputRows(R::RowLayout::Dense(0, 1)),
           _points(R::RowLayout::Dense(0, 3)), _basis(R::RowLayout::Dense(0, 0)),
@@ -57,8 +57,8 @@ namespace DNDS::CFV
         {
             const auto &sourceMoments = reconstruction.SamplingMoments();
             hostMoments.emplace(sourceMoments.GetDevice() == R::Device::Host() ? sourceMoments : sourceMoments.To(R::Device::Host(), sourceContext));
-            hostCent.emplace(metrics.Device() == R::Device::Host() ? metrics._data->cellCent : metrics._data->cellCent.To(R::Device::Host(), sourceContext));
-            hostScale.emplace(metrics.Device() == R::Device::Host() ? metrics._data->cellScale : metrics._data->cellScale.To(R::Device::Host(), sourceContext));
+            hostCent.emplace(metrics.Device() == R::Device::Host() ? metrics._data->Unstructured().cellCent : metrics._data->Unstructured().cellCent.To(R::Device::Host(), sourceContext));
+            hostScale.emplace(metrics.Device() == R::Device::Host() ? metrics._data->Unstructured().cellScale : metrics._data->Unstructured().cellScale.To(R::Device::Host(), sourceContext));
         }
         IndexBounds::Add<LocalIndex>(_cellSpace.NumOwned(), _cellSpace.NumGhost(), "CFV sampling cells");
         _cells = R::Array<LocalIndex>(R::RowLayout::Dense(cells.RowCount(), 1));

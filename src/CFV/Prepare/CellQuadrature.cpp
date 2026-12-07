@@ -20,16 +20,16 @@ namespace DNDS::CFV
         }
         if (merged.empty())
             return;
-        const auto read = data.mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        const auto read = data.Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         const auto mesh = read.HostView();
-        const auto hostVolumes = data.cellVolume.GetDevice() == R::Device::Host() ? data.cellVolume : data.cellVolume.To(R::Device::Host());
+        const auto hostVolumes = data.Unstructured().cellVolume.GetDevice() == R::Device::Host() ? data.Unstructured().cellVolume : data.Unstructured().cellVolume.To(R::Device::Host());
         const auto volumeRead = hostVolumes.Read();
         const auto volumes = volumeRead.View<R::FixedRows<1>>();
         for (const auto &[order, wanted] : merged)
         {
             auto request = wanted;
-            const auto previous = data.cellQuadratures.find(order);
-            if (previous != data.cellQuadratures.end())
+            const auto previous = data.Unstructured().cellQuadratures.find(order);
+            if (previous != data.Unstructured().cellQuadratures.end())
             {
                 request.fullLocal |= previous->second._request.fullLocal;
                 request.coordinates |= previous->second._request.coordinates;
@@ -38,7 +38,7 @@ namespace DNDS::CFV
                     request.coordinates == previous->second._request.coordinates && request.weights == previous->second._request.weights)
                     continue;
             }
-            const bool sameRows = previous != data.cellQuadratures.end() && previous->second.FullLocal() == request.fullLocal;
+            const bool sameRows = previous != data.Unstructured().cellQuadratures.end() && previous->second.FullLocal() == request.fullLocal;
             const bool fillPoints = request.coordinates && !(sameRows && previous->second._request.coordinates);
             const bool fillWeights = request.weights && !(sameRows && previous->second._request.weights);
             CellQuadrature result;
@@ -102,7 +102,7 @@ namespace DNDS::CFV
                 if (!fillWeights)
                     result._weights = previous->second._weights;
             }
-            data.cellQuadratures.insert_or_assign(order, std::move(result));
+            data.Unstructured().cellQuadratures.insert_or_assign(order, std::move(result));
         }
     }
     CellQuadrature CellQuadrature::Placed(Runtime::Device device, Runtime::ExecutionContext context) const
@@ -119,7 +119,7 @@ namespace DNDS::CFV
     }
     const CellQuadrature &FiniteVolumePlan::VolumeQuadrature(int order) const
     {
-        return _data->cellQuadratures.at(order);
+        return _data->Unstructured().cellQuadratures.at(order);
     }
     FiniteVolumePlan FiniteVolumePlan::WithCellQuadratures(const std::vector<CellQuadratureRequest> &requests,
                                                            Runtime::ExecutionContext context) const
@@ -128,7 +128,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(context.device == Device(), "optional FV geometry context differs");
         auto data = std::make_shared<Detail::FiniteVolumeData>(*_data);
         PrepareCellQuadratures(*data, requests);
-        for (auto &[order, rule] : data->cellQuadratures)
+        for (auto &[order, rule] : data->Unstructured().cellQuadratures)
         {
             if (rule._offsets.Offsets().GetDevice() != Device())
                 rule._offsets = rule._offsets.To(Device(), context);

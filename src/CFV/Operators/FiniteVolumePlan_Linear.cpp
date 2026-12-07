@@ -9,7 +9,7 @@ namespace DNDS::CFV
                                                             const std::vector<index> &periodicVectorStarts) const
     {
         Require(ReconstructionOperation::LinearSystem);
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         Validate();
         const index n = NRecDOF();
         DNDS_check_throw_info(coefficients.Width() > 0 && coefficients.Width() % n == 0, "linear reconstruction width is not a mode multiple");
@@ -49,7 +49,7 @@ namespace DNDS::CFV
                                                            FVField &output, const std::vector<index> &periodicVectorStarts) const
     {
         Require(ReconstructionOperation::LinearSystem);
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         Validate();
         const index n = NRecDOF(), components = mean.Width();
         Detail::ValidateVectorBlocks(components, periodicVectorStarts);

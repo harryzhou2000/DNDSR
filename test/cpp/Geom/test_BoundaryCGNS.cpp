@@ -3,6 +3,8 @@
 #include "Geom/IO/BoundaryCGNS.hpp"
 #include <cgnslib.h>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <filesystem>
 #include <functional>
 #include <stdexcept>
@@ -37,14 +39,17 @@ namespace
         P2,
         InvalidNode,
         TriShell,
-        WarpedQuads
+        WarpedQuads,
+        RoundedQuad,
+        TinyShell
     };
 
     void WriteFixture(const std::string &path, Kind kind)
     {
         File file;
         CG(cg_open(path.c_str(), CG_MODE_WRITE, &file.value));
-        const bool shell = kind == Kind::TriShell || kind == Kind::WarpedQuads;
+        const bool shell = kind == Kind::TriShell || kind == Kind::WarpedQuads ||
+                           kind == Kind::RoundedQuad || kind == Kind::TinyShell;
         const int dimension = shell ? 3 : 2;
         int base;
         CG(cg_base_write(file.value, "Boundary", dimension - 1, dimension, &base));
@@ -80,10 +85,22 @@ namespace
                 CG(cg_boco_gridlocation_write(file.value, base, z, id, kind == Kind::VertexBC ? Vertex : CellCenter));
             }
         };
-        if (kind == Kind::TriShell)
+        if (kind == Kind::TriShell || kind == Kind::TinyShell)
         {
-            zone("Shell", {{0, 0, 3}, {1, 0, 3}, {0, 1, 3}, {0, 0, 4}}, TRI_3,
+            std::vector<Point> points{{0, 0, 3}, {1, 0, 3}, {0, 1, 3}, {0, 0, 4}};
+            if (kind == Kind::TinyShell)
+                for (auto &point : points)
+                    for (auto &coordinate : point)
+                        coordinate *= 1e-110;
+            zone("Shell", points, TRI_3,
                  {1, 3, 2, 1, 2, 4, 1, 4, 3, 2, 3, 4}, 3, {{"WallA", {1, 2}}, {"WallB", {3, 4}}});
+            return;
+        }
+        if (kind == Kind::RoundedQuad)
+        {
+            const double c = 1e6, next = std::nextafter(c, std::numeric_limits<double>::infinity());
+            zone("Patch", {{c, c, c}, {c + 1, c, c}, {c + 1, c + 1, next}, {c, c + 1, c}},
+                 QUAD_4, {1, 2, 3, 4}, 4, {});
             return;
         }
         if (kind == Kind::WarpedQuads)
@@ -285,6 +302,37 @@ TEST_CASE("Bare CGNS shell preserves nonzero Z and represents Quad4 with four ce
                         }
                 }
             }
+        }
+    }
+}
+
+TEST_CASE("Bare CGNS exact boundary arithmetic retains tiny orientation and midpoint error")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    {
+        Fixture fixture(mpi, Kind::TinyShell);
+        const auto geometry = G::ReadBoundaryCGNS(mpi, fixture.path, Options(mpi, 3));
+        REQUIRE(geometry.Bodies().size() == 1);
+        CHECK(geometry.Bodies()[0].orientation == 1);
+        CHECK(geometry.Bodies()[0].componentMeasure == std::numeric_limits<double>::denorm_min());
+        CHECK(geometry.GlobalPrimitiveCount() == 4);
+        for (I row = 0; row < geometry.Size(); ++row)
+            CHECK(geometry.RepresentationError(row) == 0);
+    }
+    {
+        Fixture fixture(mpi, Kind::RoundedQuad);
+        auto options = Options(mpi, 3);
+        options.walls.clear();
+        const auto geometry = G::ReadBoundaryCGNS(mpi, fixture.path, options);
+        CHECK(geometry.GlobalPrimitiveCount() == 4);
+        const double c = 1e6, ulp = std::nextafter(c, std::numeric_limits<double>::infinity()) - c;
+        // These dyadic quantities are exact: bilinear center rounds down by
+        // ulp/4, and the center-fan parametric discrepancy is ulp/16.
+        for (I row = 0; row < geometry.Size(); ++row)
+        {
+            CHECK(geometry.Geometry(row).Coordinates()(2, 2) == c);
+            CHECK(geometry.RepresentationError(row) >= 5 * ulp / 16);
+            CHECK(geometry.RepresentationError(row) <= std::nextafter(5 * ulp / 16, INFINITY));
         }
     }
 }

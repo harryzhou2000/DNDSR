@@ -8,7 +8,7 @@ namespace DNDS::CFV
     {
         LimitedVRPlan result(std::move(metrics));
         DNDS_check_throw_info(result.Device() == Runtime::Device::Host(), "LVR topology preparation requires host metrics");
-        auto read = result._metrics._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto read = result._metrics._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         const auto mesh = read.HostView();
         const auto offsets = result._metrics.CellFaceOffsets().Read();
         const auto o = offsets.View<Runtime::FixedRows<1>>();
