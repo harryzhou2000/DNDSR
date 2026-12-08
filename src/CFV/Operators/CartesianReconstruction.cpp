@@ -189,7 +189,8 @@ namespace DNDS::CFV::Detail
                           int derivative, R::Array<int> &status)
         {
             const auto &payload = *data->Cartesian();
-            const CartesianBasisPublication publication(data->metrics, payload.basis, data->settings.maxOrder, payload.identityAxes);
+            const CartesianBasisPublication publication(data->metrics, payload.basis, data->settings.maxOrder, payload.identityAxes,
+                                                        payload.referenceFaceBasis, payload.cachedDerivatives, payload.nq);
             auto retained = std::make_shared<CartesianBasisRead>(publication.AcquireRead(stream.Context()));
             CartesianReconstructionKernelView<dim> view;
             retained->VisitTyped([&](const auto &basis)

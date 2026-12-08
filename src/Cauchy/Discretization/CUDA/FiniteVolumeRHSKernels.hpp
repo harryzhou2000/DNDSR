@@ -14,6 +14,7 @@
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "DNDS/Math/ComputeScalar.hpp"
+#include "Cauchy/Discretization/StencilBasisTraits.hpp"
 
 namespace DNDS::Cauchy::CUDA
 {
@@ -35,7 +36,7 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellCent;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellBary;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<7>> quadrature;
-        CFV::ReconstructionPointBasisView basis;
+        typename StencilBasisTraits<Stencil>::PointBasis basis;
         Runtime::ArrayView<const PerfectGasBoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> wallMean;
         CFV::SampledScalarRows<const real> wallFaces;

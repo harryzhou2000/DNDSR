@@ -13,6 +13,7 @@
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePointKernels.hpp"
 #include "Cauchy/Physics/ViscousFlux.hpp"
+#include "Cauchy/Discretization/StencilBasisTraits.hpp"
 
 namespace DNDS::Cauchy::CPU
 {
@@ -23,7 +24,7 @@ namespace DNDS::Cauchy::CPU
     {
         Stencil stencil;
         decltype(std::declval<Stencil>().metric) metric;
-        std::optional<CFV::ReconstructionBasisEvaluationView> basis;
+        std::optional<typename StencilBasisTraits<Stencil>::HostFaceBasis> basis;
         SpanView<const BoundaryCondition> conditions;
         FiniteVolumeDetail::FluxKernelPolicy fluxPolicy;
         ThermalBounds thermalBounds;
@@ -60,7 +61,7 @@ namespace DNDS::Cauchy::CPU
     {
         Stencil stencil;
         decltype(std::declval<Stencil>().metric) metric;
-        std::optional<CFV::ReconstructionBasisEvaluationView> basis;
+        std::optional<typename StencilBasisTraits<Stencil>::HostFaceBasis> basis;
         SpanView<const BoundaryCondition> conditions;
         SpanView<const EquationBlockReadView> meanBlocks, recBlocks, viscousRecBlocks;
         SpanView<const EquationBlockLocation> directLocations;

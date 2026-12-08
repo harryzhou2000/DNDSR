@@ -41,16 +41,17 @@ namespace DNDS::Cauchy::CUDA
             if (request.polynomial && !primitive)
             {
                 R::ValidateViewDevices(context.device, request.basis, request.coefficients);
-                DNDS_check_throw_info(request.modes > 0 && request.modes <= 19 && request.basis.polynomial.size == request.modes + 1 &&
+                DNDS_check_throw_info(request.modes > 0 && request.modes <= 19 && PointBasisModeCount(request.basis) == request.modes &&
                                           request.basis.availableDerivatives > 0 && request.coefficients.RowCount() == request.means.RowCount() &&
                                           request.coefficients.Width() == request.components * request.modes && request.coefficients.kind == R::RowLayoutKind::Table,
                                       "CUDA boundary polynomial shape mismatch");
-                if (request.centers)
-                    DNDS_check_throw_info(request.basis.cellCent.RowCount() >= request.means.RowCount() &&
-                                              request.basis.cellScale.RowCount() >= request.means.RowCount() &&
-                                              request.basis.moments.RowCount() >= request.means.RowCount() &&
-                                              request.basis.moments.Width() == request.modes + 1,
-                                          "center polynomial boundary evaluation requires resident point geometry and moments");
+                if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                    if (request.centers)
+                        DNDS_check_throw_info(request.basis.cellCent.RowCount() >= request.means.RowCount() &&
+                                                  request.basis.cellScale.RowCount() >= request.means.RowCount() &&
+                                                  request.basis.moments.RowCount() >= request.means.RowCount() &&
+                                                  request.basis.moments.Width() == request.modes + 1,
+                                              "center polynomial boundary evaluation requires resident point geometry and moments");
             }
             if (request.components == (acm ? 6 : 7) && !primitive)
             {

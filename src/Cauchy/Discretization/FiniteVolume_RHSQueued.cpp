@@ -23,7 +23,7 @@ namespace DNDS::Cauchy
         CFV::FiniteVolumeRead metric;
         FiniteVolumeStencilStorage::ReadAccess stencil;
         std::optional<R::ReadAccess> conditions;
-        std::optional<CFV::ReconstructionResidentRead> basis;
+        std::optional<CFV::ReconstructionBasisRead> basis;
         std::optional<WallDistanceRead> walls;
         std::optional<CUDA::RHSGeometryPublication> geometry;
         R::MetadataBuffer<CUDA::RHSKernelParameters> parameters;
@@ -128,8 +128,8 @@ namespace DNDS::Cauchy
             }
             if (owner->reconstruction)
             {
-                basis.emplace(owner->reconstruction->AcquireResidentRead());
-                view.basis = basis->PointBasisView();
+                basis.emplace(owner->reconstruction->AcquireBasisRead(context));
+                view.basis = ReadStencilPointBasis<Stencil>(*basis);
                 view.hasBasis = true;
             }
             if (owner->metrics.WallDistance())

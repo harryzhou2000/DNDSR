@@ -188,8 +188,8 @@ namespace DNDS::Cauchy::CPU
                         else if (!direct && !input.meanOnly && !request.firstOrder)
                         {
                             CFV::Math::SmallMatrix basisScratch;
-                            const auto basis = CFV::CPU::EvaluateFaceBasis(*request.basis, sample.face, parent == 0 ? sample.side : 1 - sample.side,
-                                                                           sample.point, polynomialViscosity ? 1 : 0, basisScratch);
+                            const auto basis = EvaluateStencilFaceBasis(request.stencil, *request.basis, sample.face, parent == 0 ? sample.side : 1 - sample.side,
+                                                                        sample.point, polynomialViscosity ? 1 : 0, basisScratch);
                             const auto row = coefficient[cell];
                             const auto viscousRow = polynomialViscosity ? viscousCoefficient[cell] : decltype(viscousCoefficient[cell]){};
                             for (int component = 0; component < 5; ++component)

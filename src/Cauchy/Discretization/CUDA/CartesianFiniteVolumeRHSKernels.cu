@@ -44,8 +44,9 @@ namespace DNDS::Cauchy::CUDA::Detail
             parameters.ValidateDevice(context.device);
         DNDS_check_throw_info((controls.mechanical ? geometry.acm.RowCount() == 1 : parameters.RowCount() == 1 && !geometry.acm.RowCount()) &&
                                   controls.components == width && controls.dimension == dim,
-                              "Cartesian direct RHS operands differ from the active geometry");
+                              "Cartesian RHS operands differ from the active geometry");
         ValidateRHSFaceOperands(context.device, controls, fields, output, selected, owned, local, faces, requireGhost);
+        ValidateRHSBasis(geometry, controls);
         R::CheckKernelArgumentBudget<Geometry<dim>, Parameters, RHSKernelControls, RHSFields, RHSFaceOutputs, RHSIndices>();
         if (!selected.RowCount())
             return;
@@ -63,7 +64,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             CartesianFaceRows<dim, false><<<blocks, controls.blockSize, 0, stream>>>(publication.CartesianView<dim>(), parameters, controls, fields, output, selected);
 #endif
         }
-        DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian direct flux launch failed");
+        DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian flux launch failed");
     }
     void EvaluateCartesianFluxFaces(R::ExecutionContext context, const RHSGeometryPublication &geometry, Parameters parameters,
                                     RHSKernelControls controls, RHSFields fields, RHSFaceOutputs output, RHSIndices selected, bool requireGhost)
@@ -72,11 +73,11 @@ namespace DNDS::Cauchy::CUDA::Detail
         RequireBuiltEquation(controls.mechanical, controls.dimension);
         controls.Validate();
         using P = DNDS::Math::ComputePrecision;
-        DNDS_check_throw_info(controls.direct && !controls.frame.moving &&
+        DNDS_check_throw_info(!controls.frame.moving &&
                                   (!controls.mechanical || !controls.primitiveGradient) &&
                                   controls.mapping == RHSFaceMapping::Thread && !controls.doubleBuffer && !controls.hoistFaceRows &&
                                   controls.polynomialPrecision == P::FP64 && controls.dissipationPrecision == P::FP64 && controls.fluxPrecision == P::FP64,
-                              "Cartesian RHS requires stationary direct P0/P1 laminar flow and FP64 thread mapping");
+                              "Cartesian RHS requires stationary laminar flow and FP64 thread mapping");
         if (geometry.CartesianDimension() == 2)
             Faces<2>(context, geometry, parameters, controls, fields, output, selected, requireGhost);
         else

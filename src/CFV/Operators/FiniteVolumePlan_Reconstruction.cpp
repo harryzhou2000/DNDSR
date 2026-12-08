@@ -1049,6 +1049,33 @@ namespace DNDS::CFV
     }
     Eigen::MatrixXd VariationalReconstructionPlan::GetCachedFaceBasis(index iFace, int side, int iQuadrature) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            const auto source = _data->metrics.Device() == R::Device::Host() ? _data : _data->Cartesian()->hostSource;
+            DNDS_check_throw_info(source && source->settings.cacheDiffBase && iFace >= 0 &&
+                                      iFace < source->metrics.NumFaceProc() && (side == 0 || side == 1),
+                                  "Cartesian basis cache query requires retained host payloads and a valid face/side");
+            auto read = VariationalReconstructionPlan(source).AcquireBasisRead();
+            return read.VisitTyped([&](const auto &basis) -> Eigen::MatrixXd
+                                   {
+                if constexpr (std::is_same_v<std::decay_t<decltype(basis)>, ReconstructionPointBasisView>)
+                {
+                    DNDS_check_throw_info(false, "Cartesian basis query received a stored basis");
+                    return {};
+                }
+                else
+                {
+                    const index cell = basis.mesh.FaceCells(iFace)[side];
+                    DNDS_check_throw_info(cell != UnInitIndex && basis.IsActive(cell) &&
+                                              iQuadrature >= 0 && iQuadrature < basis.facePoints,
+                                          "Cartesian basis query requires an active face parent and valid quadrature ordinal");
+                    Eigen::MatrixXd result(basis.cachedDerivatives, basis.modes);
+                    for (int mode = 0; mode < basis.modes; ++mode)
+                        for (int derivative = 0; derivative < basis.cachedDerivatives; ++derivative)
+                            result(derivative, mode) = basis.CachedFaceDerivative(cell, iFace * basis.facePoints + iQuadrature, derivative, mode);
+                    return result;
+                } });
+        }
         auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         DNDS_check_throw_info(Settings().cacheDiffBase && iFace >= 0 && iFace < Metrics().NumFaceProc() && (side == 0 || side == 1),
                               "basis cache disabled or face/side outside prepared data");

@@ -6,6 +6,7 @@
 #include "Cauchy/Discretization/BoundaryTraceGeometry.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "Cauchy/Discretization/StencilBasisTraits.hpp"
 
 namespace DNDS::Cauchy::CUDA
 {
@@ -36,7 +37,7 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
         BoundaryInput means, coefficients, incoming;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> wallMean;
-        CFV::ReconstructionPointBasisView basis;
+        typename StencilBasisTraits<Stencil>::PointBasis basis;
         BoundaryOutput output;
         BoundaryStatus status;
         RigidFrameParameters frame;

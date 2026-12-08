@@ -10,11 +10,16 @@ namespace DNDS::CFV::Detail
     {
         FiniteVolumeRead geometry;
         R::Array<Math::CartesianTaylorBasisParameters>::ReadLease parameters;
+        std::optional<R::Array<real>::ReadLease> referenceFaceBasis;
         R::ExecutionContext context;
         R::Completion completion;
         bool completed = false;
         CartesianBasisReadData(const CartesianBasisPublication &source, R::ExecutionContext execution)
-            : geometry(source.metrics.AcquireRead(execution)), parameters(source.parameters.Read(execution)), context(execution) {}
+            : geometry(source.metrics.AcquireRead(execution)), parameters(source.parameters.Read(execution)), context(execution)
+        {
+            if (source.cachedDerivatives)
+                referenceFaceBasis.emplace(source.referenceFaceBasis.Read(execution));
+        }
         void Complete(R::Completion ready)
         {
             DNDS_check_throw_info(!completed && ready.Matches(context), "Cartesian basis completion mismatch or already attached");
@@ -22,6 +27,8 @@ namespace DNDS::CFV::Detail
             completed = true;
             geometry.Complete(completion);
             parameters.Complete(completion);
+            if (referenceFaceBasis)
+                referenceFaceBasis->Complete(completion);
         }
         void Wait()
         {
@@ -42,8 +49,9 @@ namespace DNDS::CFV::Detail
     };
     CartesianBasisPublication::CartesianBasisPublication(FiniteVolumePlan geometry,
                                                          R::Array<Math::CartesianTaylorBasisParameters> basis,
-                                                         int order, bool identity)
-        : metrics(std::move(geometry)), parameters(std::move(basis)), degree(order),
+                                                         int order, bool identity, R::Array<real> cache, int derivatives, index points)
+        : metrics(std::move(geometry)), parameters(std::move(basis)), referenceFaceBasis(std::move(cache)),
+          cachedDerivatives(derivatives), facePoints(points), degree(order),
           modes(Math::TaylorBasis(metrics.Dimension(), degree).Size() - 1), identityAxes(identity)
     {
         Validate();
@@ -55,6 +63,13 @@ namespace DNDS::CFV::Detail
                                   parameters.GetDevice() == metrics.Device() && parameters.RowCount() == 1 &&
                                   !parameters.Layout().IsVariable() && parameters.Layout().Width() == 1,
                               "invalid Cartesian arithmetic basis publication");
+        const int dim = metrics.Dimension();
+        DNDS_check_throw_info(cachedDerivatives >= 0 && cachedDerivatives <= modes + 1 &&
+                                  (cachedDerivatives ? referenceFaceBasis.GetDevice() == metrics.Device() && facePoints > 0 &&
+                                                           referenceFaceBasis.RowCount() == 2 * dim * (1 + (1 << (dim - 1))) * facePoints &&
+                                                           !referenceFaceBasis.Layout().IsVariable() && referenceFaceBasis.Layout().Width() == modes * cachedDerivatives
+                                                     : !referenceFaceBasis.RowCount()),
+                              "invalid Cartesian shared face-basis cache");
     }
     std::shared_ptr<const CartesianBasisPublication> CartesianBasisPublication::Placed(R::Device device, R::ExecutionContext context) const
     {
@@ -63,7 +78,8 @@ namespace DNDS::CFV::Detail
                               "Cartesian basis placement requires the transfer device context");
         if (device == Device())
             return std::make_shared<CartesianBasisPublication>(*this);
-        return std::make_shared<CartesianBasisPublication>(metrics.Placed(device, context), parameters.To(device, context), degree, identityAxes);
+        return std::make_shared<CartesianBasisPublication>(metrics.Placed(device, context), parameters.To(device, context), degree, identityAxes,
+                                                           referenceFaceBasis.To(device, context), cachedDerivatives, facePoints);
     }
     CartesianBasisRead CartesianBasisPublication::AcquireRead(R::ExecutionContext context) const
     {
@@ -86,6 +102,9 @@ namespace DNDS::CFV::Detail
                 view.modes = source.modes;
                 view.availableDerivatives = source.modes + 1;
                 view.identityAxes = source.identityAxes;
+                view.cachedDerivatives = source.cachedDerivatives;
+                view.facePoints = source.facePoints;
+                if (_source->referenceFaceBasis) view.referenceFaceBasis = _source->referenceFaceBasis->View();
                 view.ValidateDevice(context.device);
                 _view = view;
             } });
@@ -103,6 +122,22 @@ namespace DNDS::CFV::Detail
     {
         if (_source)
             _source->Wait();
+    }
+    Math::ReconstructionBasisView CartesianBasisRead::FaceBasis(index face, int side, index point,
+                                                                int derivativeOrder, Math::SmallMatrix &scratch) const
+    {
+        CheckReadable();
+        DNDS_check_throw_info(_source->context.device == R::Device::Host(), "host face-basis evaluation requires a host basis read");
+        Math::ReconstructionBasisView result;
+        VisitTyped([&](const auto &basis)
+                   {
+            constexpr int dim = std::is_same_v<std::decay_t<decltype(basis)>, CartesianPointBasisView<2>> ? 2 : 3;
+            _source->geometry.VisitTyped([&](const auto &geometry)
+            {
+                if constexpr (std::is_same_v<std::decay_t<decltype(geometry)>, CartesianFiniteVolumeView<dim>>)
+                    result = CPU::EvaluateFaceBasis(basis, geometry, face, side, point, derivativeOrder, scratch);
+            }); });
+        return result;
     }
 
     std::shared_ptr<const CartesianBasisPublication> CaptureCartesianBasis(
@@ -132,7 +167,9 @@ namespace DNDS::CFV::Detail
         }
         auto hostMetrics = metrics.Device() == R::Device::Host() ? metrics : metrics.Placed(R::Device::Host(), context);
         auto parameters = payload.basis.GetDevice() == R::Device::Host() ? payload.basis : payload.basis.To(R::Device::Host(), context);
-        return std::make_shared<CartesianBasisPublication>(std::move(hostMetrics), std::move(parameters), data->settings.maxOrder, payload.identityAxes);
+        auto cache = payload.referenceFaceBasis.GetDevice() == R::Device::Host() ? payload.referenceFaceBasis : payload.referenceFaceBasis.To(R::Device::Host(), context);
+        return std::make_shared<CartesianBasisPublication>(std::move(hostMetrics), std::move(parameters), data->settings.maxOrder, payload.identityAxes,
+                                                           std::move(cache), payload.cachedDerivatives, payload.nq);
     }
 
     struct UnstructuredBasisRead
@@ -218,7 +255,8 @@ namespace DNDS::CFV
         if (plan._data && plan._data->IsCartesian())
         {
             const auto &data = *plan._data->Cartesian();
-            const Detail::CartesianBasisPublication publication(plan._data->metrics, data.basis, plan._data->settings.maxOrder, data.identityAxes);
+            const Detail::CartesianBasisPublication publication(plan._data->metrics, data.basis, plan._data->settings.maxOrder, data.identityAxes,
+                                                                data.referenceFaceBasis, data.cachedDerivatives, data.nq);
             _source->cartesian.emplace(publication.AcquireRead(context));
             _source->cartesian->VisitTyped([&](const auto &view)
                                            { _view = view; });
@@ -266,6 +304,9 @@ namespace DNDS::CFV
     Math::ReconstructionBasisView ReconstructionBasisRead::FaceBasis(index face, int side, index point,
                                                                      int derivativeOrder, Math::SmallMatrix &scratch) const
     {
+        CheckReadable();
+        if (_source->cartesian)
+            return _source->cartesian->FaceBasis(face, side, point, derivativeOrder, scratch);
         return CPU::EvaluateFaceBasis(EvaluationView(), face, side, point, derivativeOrder, scratch);
     }
     ReconstructionBasisRead VariationalReconstructionPlan::AcquireBasisRead(R::ExecutionContext context) const

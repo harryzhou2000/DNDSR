@@ -236,7 +236,7 @@ namespace DNDS::Cauchy
         request.stencil = stencil;
         request.metric = stencil.metric;
         if (basisRead)
-            request.basis = basisRead->EvaluationView();
+                request.basis = ReadStencilHostBasis<std::decay_t<decltype(stencil)>>(*basisRead);
         request.conditions = {owner->boundaryConditions.data(), index(owner->boundaryConditions.size())};
         const R::MetadataBuffer<EquationBlockReadView> meanMetadata(meanBlocks), recMetadata(recBlocks), viscousMetadata(viscousRecBlocks);
         const R::MetadataBuffer<EquationBlockLocation> locationMetadata(directLocations);

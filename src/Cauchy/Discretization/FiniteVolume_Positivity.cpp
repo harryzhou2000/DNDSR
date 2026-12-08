@@ -75,10 +75,12 @@ namespace DNDS::Cauchy
         auto outputScope = flux.WriteOwned();
         const auto coefficients = outputScope.ComponentLayout();
         auto completion = data.hostCompletion.Write();
-        CPU::ModalPositivityRequest request{data.geometry, data.policy, means.View(), initial ? initial->View() : Algebra::DofComponentView<const real>{}, coefficients.View(), {}, {}, bool(initial)};
-        const auto result = RequireNumericalSuccess(CPU::LimitPositiveModalCoefficients(request,
+        const auto result = std::visit([&](const auto &geometry)
+                                       {
+        CPU::ModalPositivityRequestT<std::decay_t<decltype(geometry)>> request{geometry, data.policy, means.View(), initial ? initial->View() : Algebra::DofComponentView<const real>{}, coefficients.View(), {}, {}, bool(initial)};
+        return RequireNumericalSuccess(CPU::LimitPositiveModalCoefficients(request,
                                                                                         {data.cpuWorkers.data(), index(data.cpuWorkers.size())}),
-                                                    "cell-local modal PP");
+                                                    "cell-local modal PP"); }, data.geometry);
         data.limited = result.limited;
         data.minimum = result.minimum;
         completion.View()(0, 0) = result.limited;

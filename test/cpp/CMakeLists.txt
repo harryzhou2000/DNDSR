@@ -281,7 +281,9 @@ target_sources(dnds_test_cauchy_cartesian_rhs PRIVATE
     Cauchy/CartesianTreeFixture.cpp Cauchy/CartesianTreeRHSCases.cpp Cauchy/CartesianTreeBoundaryCases.cpp
     Cauchy/CartesianTreeStateCases.cpp Cauchy/CartesianTreeNonlinearCases.cpp
     Cauchy/CartesianTreeJacobianOracle.cpp Cauchy/CartesianTreeJacobianFixture.cpp Cauchy/CartesianTreeJacobianCases.cpp
-    Cauchy/CartesianTreeP1Fixture.cpp Cauchy/CartesianTreeP1Cases.cpp)
+    Cauchy/CartesianTreeP1Fixture.cpp Cauchy/CartesianTreeP1Cases.cpp
+    Cauchy/CartesianTreeModalOracle.cpp Cauchy/CartesianTreeModalFixture.cpp Cauchy/CartesianTreeModalCases.cpp
+    CFV/CartesianPolynomialFixture.cpp)
 target_compile_definitions(dnds_test_cauchy_cartesian_rhs PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
 if(TEST dnds_cauchy_finite_volume_np2)
     # Exercise opt-in communication execution without weakening the remaining
@@ -504,6 +506,8 @@ if(DNDS_USE_CUDA)
         Cauchy/CartesianTreeStateCases.cpp Cauchy/CartesianTreeNonlinearCases.cpp
         Cauchy/CartesianTreeJacobianOracle.cpp Cauchy/CartesianTreeJacobianFixture.cpp Cauchy/CartesianTreeJacobianCases.cpp
         Cauchy/CartesianTreeP1Fixture.cpp Cauchy/CartesianTreeP1Cases.cpp
+        Cauchy/CartesianTreeModalOracle.cpp Cauchy/CartesianTreeModalFixture.cpp Cauchy/CartesianTreeModalCases.cpp
+        CFV/CartesianPolynomialFixture.cpp
         Cauchy/CartesianTreeCUDAAdmission.cu Cauchy/CartesianTreeCellProjection.cu)
     target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_cartesian_rhs_cuda)

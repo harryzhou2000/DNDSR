@@ -61,7 +61,7 @@ namespace DNDS::Cauchy
             request.stencil = stencilView;
             request.metric = stencilView.metric;
             if (basis)
-                request.basis = basis->EvaluationView();
+                request.basis = ReadStencilHostBasis<Stencil>(*basis);
             request.conditions = {data->boundaryConditions.data(), index(data->boundaryConditions.size())};
             request.fluxPolicy = data->fluxPolicy;
             request.thermalBounds = data->FixedFlowThermalBounds();

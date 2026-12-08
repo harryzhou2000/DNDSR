@@ -17,10 +17,10 @@ namespace DNDS::CFV
             metrics.Validate();
             settings.Validate();
             DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
-            DNDS_check_throw_info(!packRaw && !settings.cacheDiffBase &&
+            DNDS_check_throw_info(!packRaw &&
                                       !settings.storage.Raw() && !settings.storage.PackedRawB() && !settings.storage.PackedInverse() &&
                                       settings.storage.aosRowPadding == 1 && settings.storage.allocationAlignmentBytes == 0,
-                                  "Cartesian shared reconstruction requires FP64 shared operators and on-demand arithmetic basis");
+                                  "Cartesian shared reconstruction requires FP64 shared operators");
             DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
                                   "Cartesian reconstruction requires matching cell/face quadrature orders"); });
         // Exact agreement precedes publication and every transfer; valid but
@@ -71,6 +71,40 @@ namespace DNDS::CFV
                     payload->identityAxes = parameters.identityAxes;
                     payload->basis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
                     { auto write = payload->basis.Write(); write.View()(0, 0) = parameters; }
+                    if (settings.cacheDiffBase)
+                    {
+                        payload->cachedDerivatives = Math::TaylorBasis(dim, settings.maxOrder).DerivativeNumber(settings.cacheDiffBaseOrder);
+                        constexpr int patches = 1 + (1 << (dim - 1));
+                        const int modes = parameters.basis.size - 1;
+                        payload->referenceFaceBasis = R::Array<real>(R::RowLayout::Dense(
+                            2 * dim * patches * payload->nq, modes * payload->cachedDerivatives));
+                        const auto ruleRead = geometry.faceRule.Read();
+                        const auto rule = ruleRead.View();
+                        auto write = payload->referenceFaceBasis.Write();
+                        const auto cache = write.View();
+                        for (int side = 0; side < 2 * dim; ++side)
+                            for (int patch = 0; patch < patches; ++patch)
+                                for (index q = 0; q < payload->nq; ++q)
+                                {
+                                    std::array<real, 3> coordinate{};
+                                    int tangent = 0;
+                                    for (int axis = 0; axis < dim; ++axis)
+                                        if (axis == side / 2) coordinate[axis] = side % 2 ? 1 : -1;
+                                        else
+                                        {
+                                            coordinate[axis] = patch ? .5 * (rule(q, tangent) + (((patch - 1) >> tangent) & 1 ? 1 : -1)) : rule(q, tangent);
+                                            ++tangent;
+                                        }
+                                    const auto point = Math::TaylorPointEvaluation::FromNormalizedWithInverseScale(coordinate, 1.);
+                                    const index row = (side * patches + patch) * payload->nq + q;
+                                    for (int mode = 0; mode < modes; ++mode)
+                                        for (int derivative = 0; derivative < payload->cachedDerivatives; ++derivative)
+                                            cache(row, mode * payload->cachedDerivatives + derivative) = parameters.identityAxes
+                                                ? parameters.template ReconstructionDerivative<true>(derivative, mode, point)
+                                                : parameters.template ReconstructionDerivative<false>(derivative, mode, point);
+                                }
+                        payload->referenceFaceBasis.SetName("CFV/Cartesian/referenceFaceBasis", DNDS_ALLOCATION_SITE());
+                    }
                     data = std::make_shared<Detail::ReconstructionData>(metrics, settings, capabilities, payload);
                     if (capabilities.inverseDiagnostics)
                     {
@@ -177,6 +211,8 @@ namespace DNDS::CFV::Detail
         add("Cartesian/coreRows", payload.core);
         add("Cartesian/dependentRows", payload.dependent);
         add("Cartesian/rootBasis", payload.basis);
+        if (payload.cachedDerivatives)
+            add("Cartesian/referenceFaceBasis", payload.referenceFaceBasis);
         if (data->settings.SORInstead)
         {
             add("Cartesian/sorWorkers", payload.sorWorkers);
@@ -311,6 +347,8 @@ namespace DNDS::CFV::Detail
             placed->core = source.core.To(device, context);
             placed->dependent = source.dependent.To(device, context);
             placed->basis = source.basis.To(device, context);
+            placed->referenceFaceBasis = source.referenceFaceBasis.To(device, context);
+            placed->cachedDerivatives = source.cachedDerivatives;
             placed->sorWorkers = source.sorWorkers.To(device, context);
             placed->sorPositions = source.sorPositions.To(device, context);
             placed->sorCoreCount = source.sorCoreCount;

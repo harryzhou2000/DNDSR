@@ -1105,6 +1105,14 @@ uncommitted destructor cancels untouched writers. `FiniteVolume` uses the same
 reservation, keeping its schema/finite-value rules in one implementation.
 The public reserved handle retains the workspace, source reads and destination
 writes; committing consumes it once and executes prevalidated scalar copies.
+A Cartesian reconstruction restore validates finite values and any component
+caps on active rows only, retaining that immutable activity publication through
+the transaction. Hole coefficients may contain arbitrary held payloads, which
+are copied without numerical interpretation. New warm and finalized fields
+start at zero; an explicitly supplied finalized field may hold different hole
+bytes from the warm field. Active-only commits and positivity preserve their
+destination hole bytes rather than importing temporary sweep rows. This is a
+library reconstruction contract, not admission of Cartesian checkpoint I/O.
 A held debug/Python reader on a later domain rejects the coordinated restore
 before any domain's means, history, warm guess or accepted version changes.
 Accepted allocations and `Domain` objects remain the same, preserving aliases.

@@ -12,6 +12,7 @@
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
+#include "Cauchy/Discretization/StencilBasisTraits.hpp"
 
 namespace DNDS::Cauchy::CPU
 {
@@ -23,7 +24,7 @@ namespace DNDS::Cauchy::CPU
         SpanView<const EquationBlockReadView> means, coefficients;
         SpanView<const EquationBlockArrayView<real>> output;
         SpanView<const index> logicalFirst;
-        CFV::ReconstructionBasisEvaluationView basis;
+        typename StencilBasisTraits<Stencil>::HostFaceBasis basis;
         index componentNumber = 0;
         bool polynomial = false, centers = false, repairRANS = true;
         /// Point-local repair of an unlimited VR iterate before physical BC

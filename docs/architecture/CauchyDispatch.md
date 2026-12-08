@@ -508,7 +508,8 @@ typed visitors select stored or arithmetic kernels before loops and launches;
 the existing `FiniteVolume::Execute` schedule remains shared.
 
 The Cartesian spatial library profile is stationary, source-free, laminar ACM
-or perfect gas with constant or direct-gradient reconstruction and
+or perfect gas with constant, direct-gradient or degree-one through degree-three
+variational reconstruction and
 `implicit.nIterCellSmoothScale=0`. CUDA currently admits FP64 thread
 mapping, including an automatic choice of that mapping; explicit unsupported
 CTA, precision, staging and row-hoisting requests reject before numerical
@@ -519,8 +520,25 @@ without reading their physical states. This Cauchy publication step leaves
 CFV's general preserve-inactive-output contract unchanged, and skips all-active
 plans using the existing owned-active count.
 
+Modal consumers retain a typed `ReconstructionBasisRead` through execution.
+CFV owns face-basis evaluation; Cauchy only associates the provider with its
+concrete stencil. Cartesian `cacheDiffBase` retains 12/30 shared reference
+face-patch classes in 2D/3D, with physical derivative scaling at evaluation.
+The cache is independent of cell count and levels and is reported as
+`Cartesian/referenceFaceBasis`. No per-cell basis or template IDs are stored.
+Uncached or arbitrary-point evaluation uses the same root-centered arithmetic.
+Automatic Cartesian CUDA reconstruction selects the FP64 arithmetic kernel;
+explicit unsupported precision and AMG/LVR requests still reject.
+
+Modal positivity combines typed face and volume sampling. It retains one
+geometry descriptor per workspace on CUDA, not one record per cell. Holes are
+excluded before physical-state or coefficient reads, contribute neutral
+statistics, and preserve the destination coefficients. Reconstruction stopping
+norms also exclude inactive rows before reading either coefficient field.
+The shared halo, sweep, limiter, positivity and commit schedule is unchanged.
+
 Cell/time/nonlinear library operators and P0 implicit preparation are available
-through the same facades. Modal reconstruction, sources/RANS/body forcing,
+through the same facades. Sources/RANS/body forcing, LVR/reconstruction AMG,
 remaining numerical profiles, disconnected gauges, pMG and production
 output/restart integration are separate unfinished capabilities.
 Cartesian `Domain` evolution therefore rejects before numerical state setup.

@@ -26,6 +26,7 @@ namespace DNDS::CFV::Detail
         }
         void Complete(Runtime::Completion);
         void Wait();
+        Math::ReconstructionBasisView FaceBasis(index face, int side, index point, int derivativeOrder, Math::SmallMatrix &scratch) const;
     };
 
     /// Independent immutable sampling operands. No reconstruction operator
@@ -34,9 +35,13 @@ namespace DNDS::CFV::Detail
     {
         FiniteVolumePlan metrics;
         Runtime::Array<Math::CartesianTaylorBasisParameters> parameters;
+        Runtime::Array<real> referenceFaceBasis;
+        int cachedDerivatives = 0;
+        index facePoints = 0;
         int degree, modes;
         bool identityAxes;
-        CartesianBasisPublication(FiniteVolumePlan, Runtime::Array<Math::CartesianTaylorBasisParameters>, int degree, bool identityAxes);
+        CartesianBasisPublication(FiniteVolumePlan, Runtime::Array<Math::CartesianTaylorBasisParameters>, int degree, bool identityAxes,
+                                  Runtime::Array<real> referenceFaceBasis = {}, int cachedDerivatives = 0, index facePoints = 0);
         void Validate() const;
         Runtime::Device Device() const { return metrics.Device(); }
         std::shared_ptr<const CartesianBasisPublication> Placed(Runtime::Device, Runtime::ExecutionContext) const;

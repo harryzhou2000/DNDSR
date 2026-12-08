@@ -40,6 +40,10 @@ namespace DNDS::Cauchy
                                   "Cartesian CUDA spatial evaluation currently requires FP64 thread mapping without staging or row hoisting");
             kernels.rhsMapping = "thread";
             kernels.rhsHoistFaceRows = false;
+            // Resolve automatic selection against the arithmetic geometry's
+            // available sweep kernels. Explicit selectors retain their checks.
+            if (placed->settings.execution.reconstructionKernel == "auto")
+                placed->settings.execution.reconstructionKernel = "fp64";
         }
         ResolveAutomaticCUDAKernels(placed->settings, GetCUDAKernelDeviceProfile(device), !_data->equation.HasRANS());
         placed->metrics = _data->metrics.Placed(device, context);

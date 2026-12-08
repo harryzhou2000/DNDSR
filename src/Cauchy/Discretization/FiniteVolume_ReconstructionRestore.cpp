@@ -51,8 +51,10 @@ namespace DNDS::Cauchy
         struct RestoreValidation
         {
             const RestoreExecution &execution;
+            std::shared_ptr<CFV::FiniteVolumeRead> geometry;
             R::Array<NumericalStatus> partial, result;
-            RestoreValidation(const RestoreExecution &run, index rows) : execution(run)
+            RestoreValidation(const RestoreExecution &run, index rows, std::shared_ptr<CFV::FiniteVolumeRead> read)
+                : execution(run), geometry(std::move(read))
             {
                 if (run.context.device == R::Device::Host())
                     return;
@@ -69,9 +71,10 @@ namespace DNDS::Cauchy
                 if (execution.context.device == R::Device::Host())
                 {
                     const auto status = std::make_shared<NumericalStatus>();
-                    execution.Run([values, capped, caps, status](auto)
-                                  { *status = capped ? CPU::RequireCappedRows(values, {caps.data(), index(caps.size())})
-                                                     : CPU::RequireFiniteRows(values, values.ComponentNumber()); });
+                    execution.Run([geometry = geometry, values, capped, caps, status](auto)
+                                  { geometry->VisitCells([&](const auto &cells)
+                                                         { *status = capped ? CPU::RequireCappedRows(cells, values, {caps.data(), index(caps.size())})
+                                                                            : CPU::RequireFiniteRows(cells, values, values.ComponentNumber()); }); });
                     RequireNumericalSuccess(*status, "reconstruction restore validation");
                 }
                 else
@@ -80,8 +83,9 @@ namespace DNDS::Cauchy
                     {
                         auto scratch = partial.Write(execution.context), output = result.Write(execution.context);
                         const auto p = scratch.View<R::FixedRows<1>>(), r = output.View<R::FixedRows<1>>();
-                        execution.Run([values, capped, caps, p, r](auto context)
-                                      { CUDA::CheckFieldRows(context, values, capped, caps, p, r); });
+                        execution.Run([geometry = geometry, values, capped, caps, p, r](auto context)
+                                      { geometry->VisitCells([&](const auto &cells)
+                                                             { CUDA::CheckFieldRows(context, cells, values, capped, caps, p, r); }); });
                         scratch.Complete(execution.Completed());
                         output.Complete(execution.Completed());
                     }
@@ -176,6 +180,8 @@ namespace DNDS::Cauchy
             // Declared first: scopes retire before their runtime/stream owner.
             std::shared_ptr<RestoreExecution> execution;
             std::shared_ptr<ReconstructionState> owner;
+            // Keep the checked activity publication through transactional copy.
+            std::shared_ptr<CFV::FiniteVolumeRead> geometry;
             R::SessionAccess::Lease session;
             std::optional<EquationDofs::ReadScope> source, fluxSource;
             std::optional<EquationDofs::WriteScope> destination, fluxDestination;
@@ -200,7 +206,8 @@ namespace DNDS::Cauchy
                 reservation = std::make_shared<Reservation>();
                 reservation->execution = std::make_shared<RestoreExecution>(stream, Device());
                 const auto context = reservation->execution->context;
-                RestoreValidation validation(*reservation->execution, Metrics().NumCell());
+                reservation->geometry = std::make_shared<CFV::FiniteVolumeRead>(Metrics().AcquireRead(context));
+                RestoreValidation validation(*reservation->execution, Metrics().NumCell(), reservation->geometry);
                 reservation->owner = std::move(retained);
                 reservation->session = state.session.Acquire();
                 DNDS_check_throw_info(state.owner == _data, "foreign equation reconstruction state");

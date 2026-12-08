@@ -42,10 +42,7 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(controls.mechanical ? g.acm.RowCount() == 1 : parameters.RowCount() == 1 && !g.acm.RowCount(),
                               "CUDA RHS face output/profile mismatch");
         Detail::ValidateRHSFaceOperands(context.device, controls, fields, output, faces, owned, g.cellCent.RowCount(), nFaces, requireGhost);
-        if (!controls.firstOrder && !controls.direct)
-            DNDS_check_throw_info(g.hasBasis && g.basis.polynomial.size == controls.modes + 1 &&
-                                      g.basis.availableDerivatives >= (controls.viscous && !controls.primitiveGradient ? controls.dimension + 1 : 1),
-                                  "CUDA RHS basis publication is incomplete");
+        Detail::ValidateRHSBasis(g, controls);
         if (controls.components > (controls.mechanical ? 4 : 5))
             DNDS_check_throw_info(g.hasWall && g.wallMean.RowCount() == g.cellCent.RowCount() && g.wallFaces.RowCount() + 1 == g.faceOffsets.RowCount(),
                                   "CUDA RANS RHS requires placed wall samples");

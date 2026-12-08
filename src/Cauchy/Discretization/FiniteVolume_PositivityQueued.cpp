@@ -90,10 +90,13 @@ namespace DNDS::Cauchy
                 std::optional<Algebra::DofComponentLayout<const real>> initial;
                 if (operands->refresh)
                     initial.emplace(ComponentLayout(operands->outputShape, reads, operands->fields, cells));
-                const CPU::ModalPositivityRequest request{pin->geometry, pin->policy, means.View(),
+                const auto result = std::visit([&](const auto &geometry)
+                {
+                const CPU::ModalPositivityRequestT<std::decay_t<decltype(geometry)>> request{geometry, pin->policy, means.View(),
                     initial ? initial->View() : Algebra::DofComponentView<const real>{}, output.View(), {}, {}, bool(initial)};
-                const auto result = RequireNumericalSuccess(CPU::LimitPositiveModalCoefficients(request,
+                return RequireNumericalSuccess(CPU::LimitPositiveModalCoefficients(request,
                     {pin->cpuWorkers.data(), index(pin->cpuWorkers.size())}), "queued cell-local modal PP");
+                }, pin->geometry);
                 pin->limited = result.limited;
                 pin->minimum = result.minimum;
                 completion(0, 0) = result.limited; }, std::move(reads), std::move(writes), std::make_tuple(R::WriteAs<R::FixedRows<1>>(data.hostCompletion)));
@@ -109,10 +112,11 @@ namespace DNDS::Cauchy
         data.device->producer = stream;
         auto &scratch = *data.device;
         R::SubmitArrays(engine, stream, [pin, useInitial](R::ExecutionContext context, auto mean, auto initial, auto coefficients, auto status, auto count, auto minimum)
-                        {
-            const CUDA::ModalPositivityRequest request{pin->geometry, pin->policy, AoS(mean), AoS(initial),
+                        { pin->VisitDeviceGeometry([&](const auto &geometry)
+                                                   {
+            const CUDA::ModalPositivityRequestT<std::decay_t<decltype(geometry)>> request{geometry, pin->policy, AoS(mean), AoS(initial),
                                                        AoS(coefficients), {}, {}, useInitial};
-            CUDA::LimitPositiveModalCoefficients(context, request, {status, count, minimum}, pin->launch); }, R::ReadAs<R::UniformTableRows>(input.CoupledField().Owned()), R::ReadAs<R::UniformTableRows>(useInitial ? unlimited.CoupledField().Owned() : data.owner->deviceEmpty), R::ReadWriteAs<R::UniformTableRows>(flux.CoupledField().Owned()), R::WriteAs<R::FixedRows<1>>(scratch.partialStatus), R::WriteAs<R::FixedRows<1>>(scratch.partialCount), R::WriteAs<R::FixedRows<1>>(scratch.partialMinimum));
+            CUDA::LimitPositiveModalCoefficients(context, request, {status, count, minimum}, pin->launch); }); }, R::ReadAs<R::UniformTableRows>(input.CoupledField().Owned()), R::ReadAs<R::UniformTableRows>(useInitial ? unlimited.CoupledField().Owned() : data.owner->deviceEmpty), R::ReadWriteAs<R::UniformTableRows>(flux.CoupledField().Owned()), R::WriteAs<R::FixedRows<1>>(scratch.partialStatus), R::WriteAs<R::FixedRows<1>>(scratch.partialCount), R::WriteAs<R::FixedRows<1>>(scratch.partialMinimum));
         R::SubmitArrays(engine, stream, [pin](R::ExecutionContext context, auto partialStatus, auto partialCount, auto partialMinimum, auto status, auto count, auto minimum)
                         {
             // Only compact per-CTA summaries are merged. No cell status/flag or

@@ -129,7 +129,7 @@ namespace DNDS::Cauchy::CPU
             }
             else if constexpr (Form == ReconstructionForm::Modal)
             {
-                const auto basis = CFV::CPU::EvaluateFaceBasis(*request.basis, sample.face, side, sample.point, viscous ? 1 : 0, basisScratch);
+                const auto basis = EvaluateStencilFaceBasis(request.stencil, *request.basis, sample.face, side, sample.point, viscous ? 1 : 0, basisScratch);
                 const auto modes = coefficients[iCell], viscousModes = viscousCoefficients[iCell];
                 for (int j = 0; j < C; ++j)
                     for (int mode = 0; mode < M; ++mode)
@@ -168,7 +168,7 @@ namespace DNDS::Cauchy::CPU
                     }
                     else
                     {
-                        const auto basis = CFV::CPU::EvaluateFaceBasis(*request.basis, sample.face, side, sample.point, viscous ? 1 : 0, basisScratch);
+                        const auto basis = EvaluateStencilFaceBasis(request.stencil, *request.basis, sample.face, side, sample.point, viscous ? 1 : 0, basisScratch);
                         for (index iBlock = 0; iBlock < index(request.meanBlocks.size()); ++iBlock)
                         {
                             const auto row = request.recBlocks[iBlock][iCell];

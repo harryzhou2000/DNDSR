@@ -4,6 +4,14 @@
 
 namespace DNDS::Cauchy::CUDA::Detail
 {
+    template <class Geometry>
+    void ValidateRHSBasis(const Geometry &geometry, const RHSKernelControls &controls)
+    {
+        if (!controls.firstOrder && !controls.direct)
+            DNDS_check_throw_info(geometry.hasBasis && PointBasisModeCount(geometry.basis) == controls.modes &&
+                                      geometry.basis.availableDerivatives >= (controls.viscous && !controls.primitiveGradient ? controls.dimension + 1 : 1),
+                                  "CUDA RHS basis publication is incomplete");
+    }
     /// One field admission contract for the stored and arithmetic geometry
     /// launchers. It inspects metadata only, before any numerical kernel runs.
     inline void ValidateRHSField(const RHSField &field, index owned, index ghost, index width, bool requireGhost)

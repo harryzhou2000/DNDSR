@@ -84,14 +84,14 @@ namespace DNDS::Cauchy
         {
             std::shared_ptr<const Data> owner;
             FiniteVolumeStencilStorage::ReadAccess stencil;
-            std::optional<CFV::ReconstructionResidentRead> basis;
+            std::optional<CFV::ReconstructionBasisRead> basis;
             bool hasWall;
             Inputs(std::shared_ptr<const Data> data, bool polynomial, bool primitive)
                 : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})),
                   hasWall(!primitive && owner->equation.HasRANS() && owner->equation.RANS().ComponentNumber() == 2)
             {
                 if (polynomial)
-                    basis.emplace(owner->reconstruction->AcquireResidentRead());
+                    basis.emplace(owner->reconstruction->AcquireBasisRead({owner->metrics.Device(), nullptr}));
                 if (hasWall)
                     DNDS_check_throw_info(owner->metrics.WallDistance(), "two-equation boundary requires wall distance");
             }
@@ -126,15 +126,13 @@ namespace DNDS::Cauchy
                 request.hasIncoming = hasIncoming; request.polynomial = bool(pin->basis);
                 if (pin->basis)
                 {
-                    request.basis = pin->basis->PointBasisView();
-                    request.modes = request.basis.polynomial.size - 1;
+                    request.basis = ReadStencilPointBasis<Stencil>(*pin->basis);
+                    request.modes = PointBasisModeCount(request.basis);
                 }
                 if (pin->hasWall)
                 {
                     request.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
                 }
-                if constexpr (!std::is_same_v<Stencil, FiniteVolumeStencilView>)
-                    DNDS_check_throw_info(!request.polynomial, "Cartesian modal boundary profile is not implemented");
                 if (primitive) CUDA::FillPrimitiveBoundary(context, request);
                 else CUDA::FillBoundaryTraces(context, request); }); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty));
 #else

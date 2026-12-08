@@ -148,7 +148,7 @@ namespace DNDS::Cauchy
             request.polynomial = bool(pin->basis);
             request.allowPointFallback = pin->owner->settings.numerics.positivity || pin->owner->settings.numerics.faceFallback;
             request.thermal = pin->thermal.View();
-            if (pin->basis) request.basis = pin->basis->EvaluationView();
+            if (pin->basis) request.basis = ReadStencilHostBasis<Stencil>(*pin->basis);
             if (pin->ransMean)
             {
                 const auto &rans = pin->owner->equation.RANS();

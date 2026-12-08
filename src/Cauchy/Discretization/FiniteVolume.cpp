@@ -78,11 +78,14 @@ namespace DNDS::Cauchy
             if (geometry.IsCartesian())
             {
                 DNDS_check_throw_info(settings.mesh.dimension == geometry.Dimension(), "domain dimension differs from prepared geometry");
-                DNDS_check_throw_info((settings.numerics.reconstruction == "constant" || settings.numerics.reconstruction == "gradient") &&
+                DNDS_check_throw_info((settings.numerics.reconstruction == "constant" || settings.numerics.reconstruction == "gradient" ||
+                                      settings.numerics.reconstruction == "variational") &&
                                       !equation.HasRANS() && !equation.HasMixture() &&
                                       settings.equation.source == "none" &&
                                       !RigidMotion(settings.motion, geometry.Dimension()).At(0).moving,
-                                      "Cartesian Cauchy currently supports stationary source-free laminar ACM/perfect-gas P0/P1 library operators");
+                                      "Cartesian Cauchy currently supports stationary source-free laminar ACM/perfect-gas library operators");
+                DNDS_check_throw_info(settings.numerics.limiter != "LVR" && !settings.numerics.reconstructionSolver.UsesAMG(),
+                                      "Cartesian Cauchy LVR and reconstruction AMG integration are not implemented");
                 for (const auto &[zone, condition] : settings.boundaries)
                     DNDS_check_throw_info(condition.kind != "interface", "Cartesian Cauchy currently supports a single domain without interface interpolation");
             }

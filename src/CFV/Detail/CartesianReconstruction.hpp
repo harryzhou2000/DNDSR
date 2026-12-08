@@ -21,6 +21,8 @@ namespace DNDS::CFV::Detail
         Runtime::Array<LocalIndex> sorPositions;
         index sorCoreCount = 0;
         Runtime::Array<Math::CartesianTaylorBasisParameters> basis;
+        Runtime::Array<real> referenceFaceBasis;
+        int cachedDerivatives = 0;
         index nq = 0;
         bool identityAxes = true;
         std::shared_ptr<const ReconstructionData> hostSource;

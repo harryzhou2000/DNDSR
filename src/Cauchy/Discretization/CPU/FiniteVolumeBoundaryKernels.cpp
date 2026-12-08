@@ -48,8 +48,8 @@ namespace DNDS::Cauchy::CPU
                 point = cellMean;
                 if (request.polynomial)
                 {
-                    const auto basis = CFV::CPU::EvaluateFaceBasis(
-                        request.basis, sample.face, sample.side, sample.point,
+                    const auto basis = EvaluateStencilFaceBasis(
+                        request.stencil, request.basis, sample.face, sample.side, sample.point,
                         0, scratch);
                     for (index iBlock = 0; iBlock < request.means.size(); ++iBlock)
                     {
