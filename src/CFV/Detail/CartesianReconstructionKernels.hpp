@@ -82,6 +82,7 @@ namespace DNDS::CFV::Detail
                 {
                     const index face = faces[slot], neighbor = topology.Other(cell, face, rowsize(slot));
                     const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+                    const real faceMeasure = bank.FaceMeasure(entry, ordinal);
                     if (neighbor != UnInitIndex)
                     {
                         bool completed = false;
@@ -89,9 +90,9 @@ namespace DNDS::CFV::Detail
                             completed = worker.Contains(neighbor) && Position(neighbor) < Position(cell);
                         for (int i = 0; i < bank.modes; ++i)
                         {
-                            rhs[i] += bank.Mean(entry, ordinal, i) * (mean(neighbor, component) - mean(cell, component));
+                            rhs[i] += bank.Mean(entry, ordinal, i, faceMeasure) * (mean(neighbor, component) - mean(cell, component));
                             for (int j = 0; j < bank.modes; ++j)
-                                rhs[i] += bank.Coupling(entry, ordinal, i, j) *
+                                rhs[i] += bank.Coupling(entry, ordinal, i, j, faceMeasure) *
                                           (completed ? output(neighbor, bank.modes * component + j)
                                                      : coefficients(neighbor, bank.modes * component + j));
                         }
@@ -111,7 +112,7 @@ namespace DNDS::CFV::Detail
                             return false;
                         for (index q = 0; q < geometry.faceRule.RowCount(); ++q)
                             for (int i = 0; i < bank.modes; ++i)
-                                rhs[i] += bank.Injection(entry, ordinal, q, i) *
+                                rhs[i] += bank.Injection(entry, ordinal, q, i, faceMeasure) *
                                           (boundary(first * geometry.faceRule.RowCount() + q, component) - mean(cell, component));
                     }
                 }

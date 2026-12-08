@@ -13,29 +13,31 @@ namespace DNDS::CFV::Detail
         template <int dim>
         struct SweepBankArguments
         {
-            R::ArrayView<const uint32_t> lookup;
+            R::ArrayView<const uint32_t> lookup, levelInteractions;
             R::ArrayView<const int32_t> boundaryZones;
-            R::ArrayView<const real> inverse, coupling, rule;
+            R::ArrayView<const real> inverse, coupling, rule, levelFactors;
             R::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
             int modes;
             unsigned height;
             const void *identity;
             const void *activityIdentity;
-            bool hasInverse, hasCoupling;
+            bool hasInverse, hasCoupling, levelWeighted, directLevels;
             explicit SweepBankArguments(const CartesianReconstructionBankView<dim> &v,
                                         R::ArrayView<const Math::CartesianTaylorBasisParameters> reference)
-                : lookup(v.lookup), boundaryZones(v.boundaryZones), inverse(v.inverse), coupling(v.coupling), rule(v.rule), parameters(reference),
+                : lookup(v.lookup), levelInteractions(v.levelInteractions), boundaryZones(v.boundaryZones), inverse(v.inverse), coupling(v.coupling), rule(v.rule), levelFactors(v.levelFactors), parameters(reference),
                   modes(v.modes), height(v.height), identity(v.publicationIdentity),
                   activityIdentity(v.activityIdentity),
-                  hasInverse(v.hasInverse), hasCoupling(v.hasCoupling) {}
+                  hasInverse(v.hasInverse), hasCoupling(v.hasCoupling), levelWeighted(v.levelWeighted), directLevels(v.directLevels) {}
             DNDS_DEVICE_CALLABLE CartesianReconstructionBankView<dim> Expand() const
             {
                 CartesianReconstructionBankView<dim> v;
                 v.lookup = lookup;
+                v.levelInteractions = levelInteractions;
                 v.boundaryZones = boundaryZones;
                 v.inverse = inverse;
                 v.coupling = coupling;
                 v.rule = rule;
+                v.levelFactors = levelFactors;
                 v.basis = parameters(0, 0).basis;
                 for (int mode = 0; mode < v.basis.size; ++mode)
                     v.moments[mode] = Math::CartesianTaylorBasisParameters::MonomialMean(v.basis.orders[mode]);
@@ -45,6 +47,8 @@ namespace DNDS::CFV::Detail
                 v.activityIdentity = activityIdentity;
                 v.hasInverse = hasInverse;
                 v.hasCoupling = hasCoupling;
+                v.levelWeighted = levelWeighted;
+                v.directLevels = directLevels;
                 return v;
             }
         };

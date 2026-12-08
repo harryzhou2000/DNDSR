@@ -103,9 +103,9 @@ assign its physical boundary condition.
 
 The admitted Cartesian profile currently uses ordinary Cartesian measures,
 the configured integration order and either the same face order or midpoint
-faces. Setup explicitly rejects axisymmetric weighting, cell-scale smoothing,
-wall-distance samples, stored penalty samples and optional
-`CellQuadrature` publications. Periodic faces require canonical periodic
+faces. Setup explicitly rejects axisymmetric weighting, cell-scale smoothing
+and wall-distance samples. Optional volume rules and requested penalty distances
+use arithmetic providers described below. Periodic faces require canonical periodic
 topology first. Physical-solid activity is a numerical input through the same
 FV plan; these library operators alone do not make a solver hole-aware.
 
@@ -124,17 +124,80 @@ contract, checked legacy access and CUDA placement/execution. Existing
 unstructured FV/VR tests remain the regression baseline. These checks qualify
 metric access; they do not establish complete Cartesian solver parity.
 
+## Optional volume and sampling reads
+
+`WithCellQuadratures` and metric setup merge requests by order, retaining the
+union of coordinate/weight flags and the larger owned/full-local range.
+Cartesian `CellQuadrature` owns one small reference rule and a uniform arithmetic
+layout. It stores no per-cell prefixes, points or weights. `PayloadBytes()`
+counts only that rule's numerical buffers, excluding the shared Geom owner.
+Its legacy array getters reject arithmetic storage; unstructured getters
+retain their existing arrays.
+
+Acquire `AcquireVolumeQuadratureRead(order, context)` from the FV plan and
+dispatch with `VisitTyped` before a loop or launch. The stored and arithmetic
+views expose `ParentCount`, `Begin/End`, `GetPoint`, `GetWeight` and
+`IsActive`. Inspect request flags before using optional point/weight access.
+Geometric quadrature remains defined inside hole cells; numerical consumers
+use `IsActive` rather than a zero-volume convention. Stored prefix values must
+be read on their execution device; host code can inspect layout metadata but
+cannot dereference a device prefix to obtain sample offsets.
+
+`CellPolynomialSampling::AcquireRead` composes the volume rule with the
+existing polynomial basis. Its typed view exposes `quadrature`,
+`PreparePoint(cell,q)` and `EvaluateAtPoint`. Cartesian sampling starts from
+reference coordinates directly, avoiding a world-coordinate round trip, and
+supports a layout-only rule. It transforms modal derivatives into physical
+coordinates using the shared root basis. The descriptor carries only cell keys,
+root parameters, activity, reference quadrature and shared basis parameters;
+it does not repeat the full face topology or cache a basis per cell/sample.
+
+Cached unstructured sampling exposes the owned prefix because its existing
+cache contains owned samples only. Uncached unstructured and Cartesian reads
+expose the requested full-local range. Consumers use the view's actual parent
+count. Uncached unstructured sampling requires requested point coordinates.
+The arithmetic sampler's array getters reject access instead of manufacturing
+compatibility buffers.
+
+Both read scopes retain geometry, activity, rules and basis through completion.
+Moving or sealing a read prevents further view acquisition. Placement validates
+the numerical domain and rule request; an optional-rule extension shares the
+same geometry and field identity. No rule owns a back-reference to its FV plan.
+
+## Arithmetic viscous penalty distance
+
+Request `facePenaltyDistances` and use the typed metric view's
+`GetFacePenaltyDistance(face,point)`. Unstructured views borrow the existing
+sample table; Cartesian views calculate the same clamp without a table.
+With patch area `A`, active-parent volumes `V0,V1` and normal centroid
+separation `delta`, the interior distance is
+`clamp(abs(delta dot n), 0.25*s, 2*s)`, where `s=2*min(V0,V1)/A`.
+At a physical wall, use the active cell's volume on both sides, reflect its
+centroid through the patch, then halve the clamped distance. An inactive raw
+neighbor supplies topology, not a fluid volume. A face with no active parent
+has no numerical penalty query.
+
+This preserves the existing split-face behavior: a coarse 3D active cell of
+side `h` against a half-side wall patch has penalty distance `h`, while the
+full-face wall distance is `h/2`. The request flag is a capability precondition,
+and hot-loop access follows the usual validated-view bounds contract.
+
 ## Shared reconstruction profile
 
 The existing `VariationalReconstructionPlan::ConstructRecCoeff` accepts the
 Cartesian metric publication for degree-one through degree-three, Euclidean
 Jacobi and ordered SOR reconstruction.
-The currently admitted functional is `GWNone`, `ManualDirWeight`, `BaryDiff`,
-with finite zone-specific derivative-weight and mirror-policy classes. The immutable `sweeps`, `wbap`,
+The Euclidean functional supports `Factorial`, `ManualDirWeight`,
+`HQM_OPT` and `TEST_OPT`; `GWNone`, `HQM_SD` and `SD_Power`; and
+`BaryDiff`, `MeanAACBB` and `CellMax` lengths. Effective HQM overrides and
+geometric weighting share the unstructured preparation law. Cubic `TEST_OPT`
+retains its special face-span rule and ignores geometric weighting as before.
+Finite zone-specific derivative-weight and mirror-policy classes remain shared.
+The immutable `sweeps`, `wbap`,
 `linearSystem`, `localPreconditioner` and `inverseDiagnostics` capabilities
 independently select their prepared shared tables. Cached basis,
 packed storage and degrees outside one through three fail explicitly. This is
-an initial numerical profile, not full Cartesian CFV/Cauchy coverage.
+the Euclidean nonperiodic profile, not full Cartesian CFV/Cauchy coverage.
 
 The internal owner is a checked backend variant. Cartesian storage consists
 of a shared signature bank, one root-frame Taylor adapter, boundary face IDs,
@@ -146,6 +209,26 @@ on the physical face measure. The storage report separates bank tables from
 boundary/work addressing. Repeating an existing geometric class does not
 allocate another numerical operator. Geometry, halo routes, workspaces and
 standard-library metadata retain their existing accounting boundaries.
+
+The polynomial scale stays `h/2` in the root frame. Rotated
+`MeanAACBB`/`CellMax` functional lengths use plan-wide world-box factors
+derived from the root axes, matching the unstructured length definitions
+without changing polynomial normalization. Geometric weights use barycenter
+distance independently of the selected derivative length.
+
+`SD_Power` can give different relative face weights at different logical
+levels. Its normal path keeps normalized shared face blocks, shared
+interaction/level scalars and signature/level raw systems and inverses.
+If separate factorization would lose a finite combined weight through
+overflow or underflow, a bounded shared face/level fallback evaluates the
+combined weights directly. Neither path stores a numerical record per cell.
+Capability selection still omits unused coupling, inverse and diagnostic tables.
+
+Relative and absolute SVD cutoffs act on the physical raw system in the
+required root basis. Raw equations and full-rank solutions can be compared
+to another polynomial representation through a change of basis. A truncated
+Euclidean pseudoinverse is not invariant under a general basis change;
+its cutoff reference must be evaluated in the chosen root basis.
 
 `ApplyLinearOperator`, `BuildRightHandSide`, `ComputeResidual`, and
 `ApplyLocalPreconditioner` use the same public APIs on CPU and CUDA. The first

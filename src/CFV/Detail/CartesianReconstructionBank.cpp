@@ -3,6 +3,7 @@
 #include "Geom/Quadratures/Quadrature.hpp"
 #include <map>
 #include <set>
+#include <limits>
 
 namespace DNDS::CFV::Detail
 {
@@ -42,10 +43,47 @@ namespace DNDS::CFV::Detail
             return face;
         }
 
+        template <int dim>
+        std::array<real, 20> FaceDiagonal(const Math::CartesianStencilFace &face,
+                                          const ReconstructionSettings &settings,
+                                          const std::vector<std::array<real, 4>> &boundaryWeights,
+                                          const ReconstructionFunctionalSettings &functional,
+                                          real boxRMS, real boxMaximum, real physicalSide)
+        {
+            const bool boundary = face.role != Math::CartesianFaceRole::Interior;
+            const real patch = std::ldexp(1., -int(face.patchLevel));
+            const real physicalPatch = physicalSide * patch;
+            const real area = dim == 2 ? physicalPatch : physicalPatch * physicalPatch;
+            Geom::tPoint offset = Geom::tPoint::Zero();
+            for (int axis = 0; axis < dim; ++axis)
+                offset[axis] = .25 * face.neighborCenter[axis];
+            const real distance = boundary ? 1. : offset.norm();
+            const real neighborRatio = std::ldexp(1., -int(face.neighborLevel));
+            // Surface principal spans, independent of the cell AABB policy.
+            const Geom::tPoint spans{physicalPatch, dim == 3 ? physicalPatch : 0., 0.};
+            auto weights = Math::ReconstructionOrderWeights(functional, dim, settings.maxOrder, area, physicalSide * distance, spans);
+            if (boundary)
+                for (int order = 0; order <= settings.maxOrder; ++order)
+                    weights[order] *= settings.bcWeight * boundaryWeights.at(face.boundaryClass - 1)[order];
+            real length = distance;
+            if (functional.scaleType == ReconstructionFunctionalSettings::LengthScale::MeanAACBB)
+                length = (boundary ? .5 : .25 * (1 + neighborRatio)) * boxRMS;
+            else if (functional.scaleType == ReconstructionFunctionalSettings::LengthScale::CellMax)
+                length = .5 * (boundary ? 1 : std::max(real(1), neighborRatio)) * boxMaximum;
+            // Derivatives use the unit receiver box; physical h cancels with
+            // derivative length. Physical geometry still enters order weights.
+            std::array<real, 20> diagonal{};
+            Math::FunctionalWeights(diagonal.data(), dim, settings.maxOrder, length * functional.scaleMultiplier,
+                                    weights.data(), functional.dirWeightCombPowV);
+            return diagonal;
+        }
+
         template <int dim, class Rule, class Coupling>
         Math::SmallMatrix AssembleFace(const Math::CartesianStencilFace &face,
                                        const ReconstructionSettings &settings, Rule rule, Coupling coupling, index target,
-                                       bool retainCoupling, const std::vector<std::array<real, 4>> &boundaryWeights)
+                                       bool retainCoupling, const std::vector<std::array<real, 4>> &boundaryWeights,
+                                       const ReconstructionFunctionalSettings &functional, real boxRMS, real boxMaximum,
+                                       real physicalSide = 1)
         {
             const Math::TaylorBasis basis(dim, settings.maxOrder);
             const int modes = basis.Size() - 1;
@@ -63,14 +101,7 @@ namespace DNDS::CFV::Detail
                 for (int axis = 0; axis < dim; ++axis)
                     neighborCenter[axis] = .25 * face.neighborCenter[axis];
                 const real neighborHalf = std::ldexp(.5, -int(face.neighborLevel));
-                const real distance = boundary ? 1. : neighborCenter.norm();
-                auto weights = Math::ReconstructionOrderWeights(settings.functional, dim, settings.maxOrder, area, distance, Geom::tPoint::Zero());
-                if (boundary)
-                    for (int order = 0; order <= settings.maxOrder; ++order)
-                        weights[order] *= settings.bcWeight * boundaryWeights.at(face.boundaryClass - 1)[order];
-                std::array<real, 20> diagonal{};
-                Math::FunctionalWeights(diagonal.data(), dim, settings.maxOrder, distance * settings.functional.scaleMultiplier,
-                                        weights.data(), settings.functional.dirWeightCombPowV);
+                const auto diagonal = FaceDiagonal<dim>(face, settings, boundaryWeights, functional, boxRMS, boxMaximum, physicalSide);
                 Math::SmallMatrix B(modes, modes);
                 B.setZero();
                 Eigen::VectorXd b = Eigen::VectorXd::Zero(modes);
@@ -155,14 +186,15 @@ namespace DNDS::CFV::Detail
     template <int dim>
     struct CartesianReconstructionBank<dim>::State
     {
-        R::Array<uint32_t> lookup;
+        R::Array<uint32_t> lookup, levelInteractions;
         R::Array<int32_t> boundaryZones;
-        R::Array<real> matrix, inverse, coupling, rule, secondary;
+        R::Array<real> matrix, inverse, coupling, rule, secondary, levelFactors;
         Math::TaylorBasisParameters basis;
         std::array<real, 20> moments{};
         int modes = 0, degree = 0;
         bool hasMatrix = false, hasInverse = false, hasCoupling = false, hasSecondary = false, hasDiagnostics = false;
-        index canonicalCount = 0, interactionCount = 0, spectrumCount = 0;
+        bool levelWeighted = false, directLevels = false;
+        index canonicalCount = 0, interactionCount = 0, spectrumCount = 0, levelCount = 0, couplingCount = 0;
         unsigned height = 0;
         real rootSide = 0;
         const void *publicationIdentity = nullptr;
@@ -205,11 +237,25 @@ namespace DNDS::CFV::Detail
         const bool needGeometry = needSystem || capabilities.wbap;
         topology.ValidateDevice(R::Device::Host());
         settings.Validate();
-        DNDS_check_throw_info(settings.maxOrder >= 1 && settings.maxOrder <= 3 && !settings.HQMWeights &&
-                                  settings.functional.geomWeightScheme == Functional::GeometricWeight::GWNone &&
-                                  settings.functional.dirWeightScheme == Functional::DirectionalWeight::ManualDirWeight &&
-                                  settings.functional.scaleType == Functional::LengthScale::BaryDiff,
-                              "Cartesian reconstruction bank requires degree1..3/GWNone/manual weights/BaryDiff");
+        const auto functional = Math::EffectiveReconstructionFunctional(settings.functional, settings.HQMWeights);
+        const bool levelWeighted = functional.geomWeightScheme == Functional::GeometricWeight::SD_Power &&
+                                   !(functional.dirWeightScheme == Functional::DirectionalWeight::TEST_OPT && settings.maxOrder == 3);
+        // Unstructured MeanAACBB/CellMax use world-axis boxes for isotropic
+        // inertia. These plan-wide factors do not change our root h/2 basis.
+        real boxRMS = 0, boxMaximum = 0;
+        for (int axis = 0; axis < dim; ++axis)
+        {
+            real span = 0;
+            for (int rootAxis = 0; rootAxis < dim; ++rootAxis)
+                span += std::abs(mesh.root.axes[axis][rootAxis]);
+            boxRMS += span * span;
+            boxMaximum = std::max(boxMaximum, span);
+        }
+        boxRMS = std::sqrt(boxRMS / dim);
+        auto baseFunctional = functional;
+        if (levelWeighted)
+            baseFunctional.geomWeightScheme = Functional::GeometricWeight::GWNone;
+        const bool needLevelRows = needSpectrum || (levelWeighted && capabilities.linearSystem);
         DNDS_check_throw_info(faceRule.GetDevice() == R::Device::Host() && faceRule.Layout().Kind() == R::RowLayoutKind::Table &&
                                   faceRule.Layout().Width() == 4,
                               "Cartesian bank requires the shared host face rule");
@@ -317,7 +363,7 @@ namespace DNDS::CFV::Detail
         std::vector<Signature> canonical;
         std::map<Signature, index> canonicalIds;
         std::set<std::pair<index, unsigned>> systemLevels;
-        std::map<std::pair<index, unsigned>, index> inverseIds;
+        std::map<std::pair<index, unsigned>, index> levelIds;
         std::map<Math::CartesianStencilFace, index> interactionIds;
         for (auto &[key, entry] : requested)
         {
@@ -330,9 +376,9 @@ namespace DNDS::CFV::Detail
             if (needSystem)
                 for (auto level : entry.levels)
                     systemLevels.emplace(entry.canonical, level);
-            if (needSpectrum)
+            if (needLevelRows)
                 for (auto level : entry.levels)
-                    inverseIds.emplace(std::make_pair(entry.canonical, level), -1);
+                    levelIds.emplace(std::make_pair(entry.canonical, level), -1);
         }
         for (const auto &signature : canonical)
             for (unsigned face = 0; face < signature.size; ++face)
@@ -340,10 +386,10 @@ namespace DNDS::CFV::Detail
         index interactionIndex = 0;
         for (auto &entry : interactionIds)
             entry.second = interactionIndex++;
-        index inverseIndex = 0;
-        for (auto &entry : inverseIds)
-            entry.second = inverseIndex++;
-        DNDS_check_throw_info(requested.size() < UINT32_MAX && canonical.size() < UINT32_MAX && inverseIds.size() < UINT32_MAX &&
+        index levelIndex = 0;
+        for (auto &entry : levelIds)
+            entry.second = levelIndex++;
+        DNDS_check_throw_info(requested.size() < UINT32_MAX && canonical.size() < UINT32_MAX && levelIds.size() < UINT32_MAX &&
                                   interactionIds.size() < UINT32_MAX,
                               "Cartesian shared bank index exceeds uint32");
         auto state = std::make_shared<State>();
@@ -361,9 +407,12 @@ namespace DNDS::CFV::Detail
         state->hasCoupling = needCoupling;
         state->hasSecondary = capabilities.wbap;
         state->hasDiagnostics = capabilities.inverseDiagnostics;
+        state->levelWeighted = levelWeighted;
         state->canonicalCount = index(canonical.size());
         state->interactionCount = index(interactionIds.size());
-        state->spectrumCount = index(inverseIds.size());
+        state->couplingCount = needCoupling ? state->interactionCount : 0;
+        state->levelCount = index(levelIds.size());
+        state->spectrumCount = needSpectrum ? state->levelCount : 0;
         const int modes = state->modes;
         for (int mode = 0; mode <= modes; ++mode)
             state->moments[mode] = Math::CartesianTaylorBasisParameters::MonomialMean(basis.MultiIndex(mode));
@@ -371,12 +420,13 @@ namespace DNDS::CFV::Detail
         layout.modes = modes;
         layout.hasInverse = needInverse;
         layout.hasDiagnostics = capabilities.inverseDiagnostics;
-        state->lookup = R::Array<uint32_t>(R::RowLayout::Dense(requested.size(), layout.InverseColumn() + (needSpectrum ? mesh.height + 1 : 0)));
-        state->matrix = R::Array<real>(R::RowLayout::Dense(state->hasMatrix ? canonical.size() : 0, modes * modes));
-        state->inverse = R::Array<real>(R::RowLayout::Dense(inverseIds.size(), layout.InverseWidth()));
-        state->coupling = R::Array<real>(R::RowLayout::Dense(needCoupling ? interactionIds.size() : 0, layout.CouplingWidth()));
+        state->lookup = R::Array<uint32_t>(R::RowLayout::Dense(requested.size(), layout.InverseColumn() + (needLevelRows ? mesh.height + 1 : 0)));
+        state->matrix = R::Array<real>(R::RowLayout::Dense(state->hasMatrix ? (levelWeighted ? state->levelCount : state->canonicalCount) : 0, modes * modes));
+        state->inverse = R::Array<real>(R::RowLayout::Dense(state->spectrumCount, layout.InverseWidth()));
         state->secondary = R::Array<real>(R::RowLayout::Dense(capabilities.wbap ? interactionIds.size() : 0, modes * modes));
         state->rule = R::Array<real>(R::RowLayout::Dense(needCoupling ? faceRule.RowCount() : 0, 4));
+        state->levelFactors = R::Array<real>(R::RowLayout::Dense(0, mesh.height + 1));
+        state->levelInteractions = R::Array<uint32_t>(R::RowLayout::Dense(0, mesh.height + 1));
         {
             auto write = state->rule.Write();
             const auto values = write.View();
@@ -411,40 +461,140 @@ namespace DNDS::CFV::Detail
                     DNDS_check_throw_info(canonicalFace < target.size, "Cartesian canonical face map is incomplete");
                     values(row, layout.FaceColumn() + ordinal) = uint32_t(interactionIds.at(transformed));
                 }
-                if (needSpectrum)
+                if (needLevelRows)
                     for (auto level : entry.levels)
-                        values(row, layout.InverseColumn() + level) = uint32_t(inverseIds.at({entry.canonical, level}) + 1);
+                        values(row, layout.InverseColumn() + level) = uint32_t(levelIds.at({entry.canonical, level}) + 1);
                 ++row;
             }
         }
+        // SD_Power with a bias is not homogeneous in h. Only the common
+        // geometric scalar varies by level; derivative/face blocks stay shared.
+        std::map<std::pair<index, unsigned>, real> levelFactors;
+        bool directLevels = false;
+        const real factorMinimum = std::sqrt(std::numeric_limits<real>::min());
+        const real factorMaximum = std::sqrt(std::numeric_limits<real>::max());
+        const auto needsJointEvaluation = [&](real value)
+        {
+            // Leave ample exponent headroom for finite-degree basis products
+            // and quadrature sums. This selects a representation, not an
+            // admission restriction on the jointly evaluated functional.
+            return !std::isfinite(value) || (value != 0 && (std::abs(value) < factorMinimum || std::abs(value) > factorMaximum));
+        };
+        if (levelWeighted && needSystem)
+            for (const auto &[canonicalRow, level] : systemLevels)
+                for (unsigned ordinal = 0; ordinal < canonical[size_t(canonicalRow)].size; ++ordinal)
+                {
+                    const auto &face = canonical[size_t(canonicalRow)].faces[ordinal];
+                    const index interaction = interactionIds.at(face);
+                    const auto key = std::make_pair(interaction, level);
+                    if (levelFactors.count(key))
+                        continue;
+                    const real side = std::ldexp(mesh.root.side, -int(level));
+                    const real patchSide = std::ldexp(side, -int(face.patchLevel));
+                    const real area = dim == 2 ? patchSide : patchSide * patchSide;
+                    Geom::tPoint offset = Geom::tPoint::Zero();
+                    for (int axis = 0; axis < dim; ++axis)
+                        offset[axis] = .25 * face.neighborCenter[axis];
+                    const real distance = side * (face.role == Math::CartesianFaceRole::Interior ? offset.norm() : 1.);
+                    const auto joint = FaceDiagonal<dim>(face, settings, boundaryWeights, functional, boxRMS, boxMaximum, side);
+                    const auto base = FaceDiagonal<dim>(face, settings, boundaryWeights, baseFunctional, boxRMS, boxMaximum, 1);
+                    const real factor = Math::ReconstructionGeometricWeight(functional, dim, settings.maxOrder, area, distance);
+                    const real measure = dim == 2 ? side : side * side;
+                    directLevels |= needsJointEvaluation(factor * factor) || !std::isfinite(measure * (factor * factor));
+                    for (int derivative = 0; derivative <= modes; ++derivative)
+                    {
+                        const real factored = base[size_t(derivative)] * (factor * factor);
+                        // Joint weight evaluation is the baseline order. In
+                        // particular g and manual weights may compensate by
+                        // hundreds of decades before either is squared.
+                        directLevels |= needsJointEvaluation(base[size_t(derivative)]) || !std::isfinite(factored) ||
+                                        ((factored == 0) != (joint[size_t(derivative)] == 0)) ||
+                                        (measure * (factor * factor) == 0 && measure * joint[size_t(derivative)] != 0);
+                    }
+                    levelFactors.emplace(key, factor * factor);
+                }
+        state->directLevels = directLevels;
+        std::map<std::pair<index, unsigned>, index> directIds;
+        if (directLevels)
+        {
+            for (const auto &[key, factor] : levelFactors)
+                directIds.emplace(key, index(directIds.size()));
+            DNDS_check_throw_info(directIds.size() < UINT32_MAX, "Cartesian direct level interaction index exceeds uint32");
+            state->couplingCount = needCoupling ? index(directIds.size()) : 0;
+            if (needCoupling)
+            {
+                state->levelInteractions = R::Array<uint32_t>(R::RowLayout::Dense(interactionIds.size(), mesh.height + 1));
+                auto write = state->levelInteractions.Write();
+                const auto values = write.View();
+                for (index row = 0; row < values.RowCount(); ++row)
+                    std::fill(values[row].begin(), values[row].end(), 0);
+                for (const auto &[key, row] : directIds)
+                    values(key.first, key.second) = uint32_t(row + 1);
+            }
+        }
+        else if (levelWeighted && needCoupling)
+        {
+            state->levelFactors = R::Array<real>(R::RowLayout::Dense(interactionIds.size(), mesh.height + 1));
+            auto write = state->levelFactors.Write();
+            const auto values = write.View();
+            for (index row = 0; row < values.RowCount(); ++row)
+                std::fill(values[row].begin(), values[row].end(), 0);
+            for (const auto &[key, factor] : levelFactors)
+                values(key.first, key.second) = factor;
+        }
+        state->coupling = R::Array<real>(R::RowLayout::Dense(state->couplingCount, layout.CouplingWidth()));
+        const auto faceFactor = [&](index face, unsigned level)
+        { return levelWeighted && !directLevels ? levelFactors.at({face, level}) : real(1); };
+        const auto interactionRow = [&](index face, unsigned level)
+        { return directLevels ? directIds.at({face, level}) : face; };
+        const auto matrixRow = [&](index canonicalRow, unsigned level)
+        { return levelWeighted ? levelIds.at({canonicalRow, level}) : canonicalRow; };
         // Only finite-class setup scratch contains A when the published
         // capability does not use it. WBAP/sampling do not assemble systems.
-        std::vector<Math::SmallMatrix> canonicalMatrices(needSystem ? canonical.size() : 0);
+        const index systemCount = needSystem ? (levelWeighted ? state->levelCount : state->canonicalCount) : 0;
+        std::vector<Math::SmallMatrix> systems(size_t(systemCount), Math::SmallMatrix{});
         {
             auto matrixWrite = state->matrix.Write(), couplingWrite = state->coupling.Write(), secondaryWrite = state->secondary.Write();
             const auto matrices = matrixWrite.View(), couplings = couplingWrite.View(), secondaries = secondaryWrite.View();
             // Setup scratch scales with the finite oriented interaction catalog,
-            // not local cell count. Assemble each interaction only once.
-            std::vector<Math::SmallMatrix> faceMatrices(needSystem ? interactionIds.size() : 0);
+            // not local cell count. Fallback adds its represented level key.
+            std::vector<Math::SmallMatrix> faceMatrices(needSystem ? (directLevels ? directIds.size() : interactionIds.size()) : 0);
+            std::vector<Math::CartesianStencilFace> interactions(interactionIds.size());
             for (const auto &[face, row] : interactionIds)
             {
-                if (needSystem)
-                    faceMatrices[size_t(row)] = AssembleFace<dim>(face, settings, inputRule, couplings, row, needCoupling, boundaryWeights);
+                interactions[size_t(row)] = face;
+                if (needSystem && !directLevels)
+                    faceMatrices[size_t(row)] = AssembleFace<dim>(face, settings, inputRule, couplings, row, needCoupling,
+                                                                  boundaryWeights, baseFunctional, boxRMS, boxMaximum);
                 if (capabilities.wbap)
                     AssembleSecondary<dim>(face, state->basis, secondaries, row);
             }
-            for (index row = 0; needSystem && row < index(canonical.size()); ++row)
+            for (const auto &[key, row] : directIds)
+                faceMatrices[size_t(row)] = AssembleFace<dim>(interactions[size_t(key.first)], settings, inputRule, couplings, row, needCoupling,
+                                                              boundaryWeights, functional, boxRMS, boxMaximum,
+                                                              std::ldexp(mesh.root.side, -int(key.second)));
+            const auto assemble = [&](index canonicalRow, unsigned level)
             {
+                const index row = matrixRow(canonicalRow, level);
                 Math::SmallMatrix A = Math::SmallMatrix::Zero(modes, modes);
-                const auto &signature = canonical[size_t(row)];
+                const auto &signature = canonical[size_t(canonicalRow)];
                 for (unsigned face = 0; face < signature.size; ++face)
-                    A += faceMatrices[size_t(interactionIds.at(signature.faces[face]))];
-                canonicalMatrices[size_t(row)] = A;
+                {
+                    const index interaction = interactionIds.at(signature.faces[face]);
+                    A += faceFactor(interaction, level) * faceMatrices[size_t(interactionRow(interaction, level))];
+                }
+                systems[size_t(row)] = A;
                 if (state->hasMatrix)
                     for (int j = 0; j < modes; ++j)
                         for (int i = 0; i < modes; ++i)
                             matrices(row, i + modes * j) = A(i, j);
-            }
+            };
+            if (levelWeighted)
+                for (const auto &[key, row] : levelIds)
+                    assemble(key.first, key.second);
+            else
+                for (index row = 0; needSystem && row < index(canonical.size()); ++row)
+                    assemble(row, 0);
         }
         if (needSystem)
         {
@@ -459,7 +609,7 @@ namespace DNDS::CFV::Detail
                 const real measure = dim == 2 ? side : side * side;
                 DNDS_check_throw_info(std::isfinite(measure) && measure > 0,
                                       "Cartesian reconstruction face scale is not representable");
-                DNDS_check_throw_info((measure * canonicalMatrices[size_t(canonicalRow)]).allFinite(),
+                DNDS_check_throw_info((measure * systems[size_t(matrixRow(canonicalRow, level))]).allFinite(),
                                       "Cartesian physical reconstruction system is not finite");
                 if (!needCoupling)
                     continue;
@@ -467,13 +617,16 @@ namespace DNDS::CFV::Detail
                 for (unsigned faceOrdinal = 0; faceOrdinal < signature.size; ++faceOrdinal)
                 {
                     const auto &face = signature.faces[faceOrdinal];
-                    const index row = interactionIds.at(face);
+                    const index interaction = interactionIds.at(face);
+                    const index row = interactionRow(interaction, level);
+                    const real weightedMeasure = measure * faceFactor(interaction, level);
+                    DNDS_check_throw_info(std::isfinite(weightedMeasure), "Cartesian physical face weight is not representable");
                     for (int column = 0; column < layout.CouplingWidth(); ++column)
-                        DNDS_check_throw_info(std::isfinite(measure * couplings(row, column)),
+                        DNDS_check_throw_info(std::isfinite(weightedMeasure * couplings(row, column)),
                                               "Cartesian physical face coupling is not finite");
                     if (face.role == Math::CartesianFaceRole::Interior)
                         continue;
-                    const real factor = measure * couplings(row, modes * modes + modes);
+                    const real factor = weightedMeasure * couplings(row, modes * modes + modes);
                     for (index q = 0; q < inputRule.RowCount(); ++q)
                     {
                         std::array<real, 3> coordinate{};
@@ -495,15 +648,16 @@ namespace DNDS::CFV::Detail
                 }
             }
         }
+        if (needSpectrum)
         {
             auto inverseWrite = state->inverse.Write();
             const auto inverses = inverseWrite.View();
-            for (const auto &[key, row] : inverseIds)
+            for (const auto &[key, row] : levelIds)
             {
                 const real side = std::ldexp(mesh.root.side, -int(key.second));
                 const real measure = dim == 2 ? side : side * side;
                 DNDS_check_throw_info(std::isfinite(measure) && measure > 0, "Cartesian reconstruction face scale is not representable");
-                const Math::SmallMatrix A = measure * canonicalMatrices[size_t(key.first)];
+                const Math::SmallMatrix A = measure * systems[size_t(matrixRow(key.first, key.second))];
                 Math::SmallMatrix inverse;
                 DNDS_check_throw_info(A.allFinite(), "Cartesian physical reconstruction system is not finite");
                 const auto diagnostics = HardEigen::EigenSVDInverse(A, inverse, settings.svdTolerance, settings.svdAbsoluteTolerance);
@@ -527,13 +681,17 @@ namespace DNDS::CFV::Detail
             state->boundaryZones.SetName("CFV/CartesianVR/boundaryPalette", DNDS_ALLOCATION_SITE());
         }
         if (state->hasMatrix)
-            state->matrix.SetName("CFV/CartesianVR/canonicalA", DNDS_ALLOCATION_SITE());
+            state->matrix.SetName(levelWeighted ? "CFV/CartesianVR/levelA" : "CFV/CartesianVR/canonicalA", DNDS_ALLOCATION_SITE());
         if (needSpectrum)
             state->inverse.SetName(needInverse ? "CFV/CartesianVR/levelInverse" : "CFV/CartesianVR/levelSpectrum", DNDS_ALLOCATION_SITE());
         if (needCoupling)
         {
             state->coupling.SetName("CFV/CartesianVR/faceCoupling", DNDS_ALLOCATION_SITE());
             state->rule.SetName("CFV/CartesianVR/referenceRule", DNDS_ALLOCATION_SITE());
+            if (directLevels)
+                state->levelInteractions.SetName("CFV/CartesianVR/directLevelInteractions", DNDS_ALLOCATION_SITE());
+            else if (levelWeighted)
+                state->levelFactors.SetName("CFV/CartesianVR/levelFactors", DNDS_ALLOCATION_SITE());
         }
         if (capabilities.wbap)
             state->secondary.SetName("CFV/CartesianVR/faceSecondary", DNDS_ALLOCATION_SITE());
@@ -542,17 +700,20 @@ namespace DNDS::CFV::Detail
 
     template <int dim>
     CartesianReconstructionBank<dim>::Read::Read(std::shared_ptr<const State> state, R::ExecutionContext context)
-        : _state(std::move(state)), _lookup(_state->lookup.Read(context)), _boundaryZones(_state->boundaryZones.Read(context)), _matrix(_state->matrix.Read(context)),
+        : _state(std::move(state)), _lookup(_state->lookup.Read(context)), _levelInteractions(_state->levelInteractions.Read(context)),
+          _boundaryZones(_state->boundaryZones.Read(context)), _matrix(_state->matrix.Read(context)),
           _inverse(_state->inverse.Read(context)), _coupling(_state->coupling.Read(context)), _rule(_state->rule.Read(context)),
-          _secondary(_state->secondary.Read(context))
+          _secondary(_state->secondary.Read(context)), _levelFactors(_state->levelFactors.Read(context))
     {
         _view.lookup = _lookup.View();
+        _view.levelInteractions = _levelInteractions.View();
         _view.boundaryZones = _boundaryZones.View();
         _view.matrix = _matrix.View();
         _view.inverse = _inverse.View();
         _view.coupling = _coupling.View();
         _view.rule = _rule.View();
         _view.secondary = _secondary.View();
+        _view.levelFactors = _levelFactors.View();
         _view.basis = _state->basis;
         _view.moments = _state->moments;
         _view.modes = _state->modes;
@@ -562,9 +723,13 @@ namespace DNDS::CFV::Detail
         _view.hasCoupling = _state->hasCoupling;
         _view.hasSecondary = _state->hasSecondary;
         _view.hasDiagnostics = _state->hasDiagnostics;
+        _view.levelWeighted = _state->levelWeighted;
+        _view.directLevels = _state->directLevels;
         _view.canonicalCount = _state->canonicalCount;
         _view.interactionCount = _state->interactionCount;
         _view.spectrumCount = _state->spectrumCount;
+        _view.levelCount = _state->levelCount;
+        _view.couplingCount = _state->couplingCount;
         _view.height = _state->height;
         _view.rootSide = _state->rootSide;
         _view.publicationIdentity = _state->publicationIdentity;
@@ -585,12 +750,14 @@ namespace DNDS::CFV::Detail
             return *this;
         auto target = std::make_shared<State>();
         target->lookup = _state->lookup.To(device, context);
+        target->levelInteractions = _state->levelInteractions.To(device, context);
         target->boundaryZones = _state->boundaryZones.To(device, context);
         target->matrix = _state->matrix.To(device, context);
         target->inverse = _state->inverse.To(device, context);
         target->coupling = _state->coupling.To(device, context);
         target->rule = _state->rule.To(device, context);
         target->secondary = _state->secondary.To(device, context);
+        target->levelFactors = _state->levelFactors.To(device, context);
         target->basis = _state->basis;
         target->moments = _state->moments;
         target->modes = _state->modes;
@@ -600,9 +767,13 @@ namespace DNDS::CFV::Detail
         target->hasCoupling = _state->hasCoupling;
         target->hasSecondary = _state->hasSecondary;
         target->hasDiagnostics = _state->hasDiagnostics;
+        target->levelWeighted = _state->levelWeighted;
+        target->directLevels = _state->directLevels;
         target->canonicalCount = _state->canonicalCount;
         target->interactionCount = _state->interactionCount;
         target->spectrumCount = _state->spectrumCount;
+        target->levelCount = _state->levelCount;
+        target->couplingCount = _state->couplingCount;
         target->height = _state->height;
         target->rootSide = _state->rootSide;
         target->publicationIdentity = _state->publicationIdentity;
@@ -660,13 +831,17 @@ namespace DNDS::CFV::Detail
                 add("Cartesian/boundaryPalette", _state->boundaryZones);
         }
         if (_state->hasMatrix)
-            add("Cartesian/canonicalA", _state->matrix);
+            add(_state->levelWeighted ? "Cartesian/levelA" : "Cartesian/canonicalA", _state->matrix);
         if (_state->hasInverse || _state->hasDiagnostics)
             add(_state->hasInverse ? "Cartesian/levelInverse" : "Cartesian/levelSpectrum", _state->inverse);
         if (_state->hasCoupling)
         {
             add("Cartesian/faceCoupling", _state->coupling);
             add("Cartesian/referenceRule", _state->rule);
+            if (_state->directLevels)
+                add("Cartesian/directLevelInteractions", _state->levelInteractions);
+            else if (_state->levelWeighted)
+                add("Cartesian/levelFactors", _state->levelFactors);
         }
         if (_state->hasSecondary)
             add("Cartesian/faceSecondary", _state->secondary);

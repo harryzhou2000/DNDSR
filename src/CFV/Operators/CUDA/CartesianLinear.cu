@@ -8,6 +8,50 @@ namespace DNDS::CFV::Detail
     namespace R = Runtime;
     namespace
     {
+        /// Raw operators borrow neither WBAP secondary maps nor diagnostics.
+        /// Keeping that metadata out leaves room for the level-weight table.
+        template <int dim>
+        struct LinearBankArguments
+        {
+            R::ArrayView<const uint32_t> lookup, levelInteractions;
+            R::ArrayView<const int32_t> boundaryZones;
+            R::ArrayView<const real> matrix, inverse, coupling, rule, levelFactors;
+            Math::TaylorBasisParameters basis;
+            std::array<real, 20> moments;
+            int modes;
+            unsigned height;
+            const void *identity, *activityIdentity;
+            bool hasMatrix, hasInverse, hasCoupling, levelWeighted, directLevels;
+            explicit LinearBankArguments(const CartesianReconstructionBankView<dim> &view)
+                : lookup(view.lookup), levelInteractions(view.levelInteractions), boundaryZones(view.boundaryZones), matrix(view.matrix), inverse(view.inverse),
+                  coupling(view.coupling), rule(view.rule), levelFactors(view.levelFactors), basis(view.basis), moments(view.moments),
+                  modes(view.modes), height(view.height), identity(view.publicationIdentity), activityIdentity(view.activityIdentity),
+                  hasMatrix(view.hasMatrix), hasInverse(view.hasInverse), hasCoupling(view.hasCoupling), levelWeighted(view.levelWeighted), directLevels(view.directLevels) {}
+            DNDS_DEVICE_CALLABLE CartesianReconstructionBankView<dim> Expand() const
+            {
+                CartesianReconstructionBankView<dim> view;
+                view.lookup = lookup;
+                view.levelInteractions = levelInteractions;
+                view.boundaryZones = boundaryZones;
+                view.matrix = matrix;
+                view.inverse = inverse;
+                view.coupling = coupling;
+                view.rule = rule;
+                view.levelFactors = levelFactors;
+                view.basis = basis;
+                view.moments = moments;
+                view.modes = modes;
+                view.height = height;
+                view.publicationIdentity = identity;
+                view.activityIdentity = activityIdentity;
+                view.hasMatrix = hasMatrix;
+                view.hasInverse = hasInverse;
+                view.hasCoupling = hasCoupling;
+                view.levelWeighted = levelWeighted;
+                view.directLevels = directLevels;
+                return view;
+            }
+        };
         /// Pass only key/incidence geometry used by these original operators.
         template <int dim>
         struct Arguments
@@ -21,7 +65,7 @@ namespace DNDS::CFV::Detail
             index owned, local;
             const void *identity;
             CartesianActiveFaceArguments activeFaces;
-            CartesianReconstructionBankView<dim> bank;
+            LinearBankArguments<dim> bank;
             R::ArrayView<const LocalIndex> boundaries;
             R::PairReadView<real> input;
             R::ArrayView<const real> rhs, boundary;
@@ -46,7 +90,7 @@ namespace DNDS::CFV::Detail
                 v.mesh.localCells = local;
                 v.mesh.publicationIdentity = identity;
                 v.activeFaces = activeFaces.Expand();
-                v.bank = bank;
+                v.bank = bank.Expand();
                 v.boundaryFaces = boundaries;
                 v.input = input;
                 v.rhs = rhs;

@@ -158,6 +158,11 @@ namespace DNDS::CFV::Detail
         Geom::Cartesian::CartesianCellSpace<dim> space;
         Geom::Cartesian::CartesianSolidMask<dim> solid;
         Runtime::Array<real> faceRule, cellRule;
+        std::map<int, CellQuadrature> cellQuadratures;
+        bool hasFacePenaltyDistances = false;
+        // Rank-local extrema validate later optional rules without scanning or
+        // downloading placed keys. This is constant-size setup metadata.
+        std::array<real, 2> cellJacobianRange{};
         index faces;
         UniformQuadratureView<LocalIndex> facePoints, cellPoints;
 
@@ -171,7 +176,13 @@ namespace DNDS::CFV::Detail
             : space(source.space.Placed(device, context)), solid(source.solid.Placed(device, context)), faceRule(source.faceRule.To(device, context)),
               cellRule(source.cellRule.To(device, context)), faces(source.faces),
               facePoints(UniformQuadratureView<LocalIndex>::Create(faces, faceRule.RowCount(), device)),
-              cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), device)) {}
+              cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), device))
+        {
+            hasFacePenaltyDistances = source.hasFacePenaltyDistances;
+            cellJacobianRange = source.cellJacobianRange;
+            for (const auto &[order, rule] : source.cellQuadratures)
+                cellQuadratures.emplace(order, rule.Placed(device, context));
+        }
     };
 
     /// One immutable FV publication and one numerical field/halo identity.

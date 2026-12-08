@@ -59,16 +59,18 @@ namespace DNDS::CFV::Detail
                             if (other == UnInitIndex)
                                 continue;
                             const index ordinal = bank.RawFaceOrdinal(selected, topology, cell, face, rowsize(slot));
+                            const real faceMeasure = bank.FaceMeasure(selected, ordinal);
                             for (index row = 0; row < modes; ++row)
                                 for (index column = 0; column < modes; ++column)
-                                    values[row] -= bank.Coupling(selected, ordinal, row, column) * input(other, component * modes + column);
+                                    values[row] -= bank.Coupling(selected, ordinal, row, column, faceMeasure) * input(other, component * modes + column);
                         }
                         else
                         {
                             const index ordinal = bank.RawFaceOrdinal(selected, topology, cell, face, rowsize(slot));
+                            const real faceMeasure = bank.FaceMeasure(selected, ordinal);
                             if (other != UnInitIndex)
                                 for (index row = 0; row < modes; ++row)
-                                    values[row] += bank.Mean(selected, ordinal, row) * (input(other, component) - input(cell, component));
+                                    values[row] += bank.Mean(selected, ordinal, row, faceMeasure) * (input(other, component) - input(cell, component));
                             else
                             {
                                 index first = 0, end = boundaryFaces.RowCount();
@@ -84,7 +86,7 @@ namespace DNDS::CFV::Detail
                                     return false;
                                 for (index q = 0; q < nq; ++q)
                                     for (index row = 0; row < modes; ++row)
-                                        values[row] += bank.Injection(selected, ordinal, q, row) * (boundary(first * nq + q, component) - input(cell, component));
+                                        values[row] += bank.Injection(selected, ordinal, q, row, faceMeasure) * (boundary(first * nq + q, component) - input(cell, component));
                             }
                         }
                     }

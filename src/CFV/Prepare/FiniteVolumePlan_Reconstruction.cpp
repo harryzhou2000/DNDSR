@@ -395,13 +395,7 @@ namespace DNDS::CFV
                         area += FacialJacobianToNormVec<2>(ShapeJacobianCoordD01Nj(coords, shape)).norm() * quadrature.GetWeight(iG);
                     }
                 }
-                auto functional = settings.functional;
-                if (settings.HQMWeights)
-                {
-                    functional.dirWeightScheme = ReconstructionFunctionalSettings::DirectionalWeight::HQM_OPT;
-                    functional.geomWeightScheme = ReconstructionFunctionalSettings::GeometricWeight::HQM_SD;
-                    functional.geomWeightBias = 1;
-                }
+                const auto functional = Math::EffectiveReconstructionFunctional(settings.functional, settings.HQMWeights);
                 // Tangential face spans for TEST_OPT; no cell-anisotropy policy
                 // is implied by these surface-only principal directions.
                 tPoint faceSpan = tPoint::Zero();

@@ -35,6 +35,8 @@ namespace DNDS::CFV::Detail
     {
         index raw = -1, canonical = -1, inverse = -1;
         real measure = 0;
+        index levelRow = -1;
+        unsigned level = 0;
     };
 
     template <int dim>
@@ -46,17 +48,18 @@ namespace DNDS::CFV::Detail
         static constexpr int CanonicalColumn = KeyWidth;
         static constexpr int ModeColumn = CanonicalColumn + 1;
         static constexpr int MaxModes = dim == 2 ? 9 : 19;
-        Runtime::ArrayView<const uint32_t> lookup;
+        Runtime::ArrayView<const uint32_t> lookup, levelInteractions;
         /// Sorted zone, finite class, mirror flag. Zone labels are not classes.
         Runtime::ArrayView<const int32_t> boundaryZones;
-        Runtime::ArrayView<const real> matrix, inverse, coupling, rule, secondary;
+        Runtime::ArrayView<const real> matrix, inverse, coupling, rule, secondary, levelFactors;
         /// Shared canonical total-degree order and exact cube means. These
         /// bounded values are plan metadata, never stored for each cell.
         Math::TaylorBasisParameters basis;
         std::array<real, 20> moments{};
         int modes = 0, degree = 0; // Nonconstant modes; derivative ordinals are 0..modes.
         bool hasMatrix = false, hasInverse = false, hasCoupling = false, hasSecondary = false, hasDiagnostics = false;
-        index canonicalCount = 0, interactionCount = 0, spectrumCount = 0;
+        bool levelWeighted = false, directLevels = false;
+        index canonicalCount = 0, interactionCount = 0, spectrumCount = 0, levelCount = 0, couplingCount = 0;
         unsigned height = 0;
         real rootSide = 0;
         const void *publicationIdentity = nullptr;
@@ -74,20 +77,23 @@ namespace DNDS::CFV::Detail
 
         void ValidateDevice(Runtime::Device expected) const
         {
-            Runtime::ValidateViewDevices(expected, lookup, boundaryZones, matrix, inverse, coupling, rule, secondary);
+            Runtime::ValidateViewDevices(expected, lookup, levelInteractions, boundaryZones, matrix, inverse, coupling, rule, secondary, levelFactors);
             DNDS_check_throw_info(publicationIdentity && degree >= 1 && degree <= 3 &&
                                       modes > 0 && modes <= MaxModes && basis.dimension == dim &&
                                       basis.degree == degree && basis.size == modes + 1 &&
-                                      lookup.Width() == InverseColumn() + (hasInverse || hasDiagnostics ? height + 1 : 0) &&
+                                      lookup.Width() == InverseColumn() + (hasInverse || hasDiagnostics || (levelWeighted && hasMatrix) ? height + 1 : 0) &&
                                       boundaryZones.Width() == 3 &&
                                       matrix.Width() == modes * modes && inverse.Width() == InverseWidth() &&
                                       coupling.Width() == CouplingWidth() && rule.Width() == 4 &&
                                       secondary.Width() == modes * modes &&
-                                      canonicalCount >= 0 && interactionCount >= 0 && spectrumCount >= 0 &&
-                                      matrix.RowCount() == (hasMatrix ? canonicalCount : 0) &&
+                                      canonicalCount >= 0 && interactionCount >= 0 && spectrumCount >= 0 && levelCount >= 0 && couplingCount >= 0 &&
+                                      (!directLevels || levelWeighted) &&
+                                      matrix.RowCount() == (hasMatrix ? (levelWeighted ? levelCount : canonicalCount) : 0) &&
                                       inverse.RowCount() == (hasInverse || hasDiagnostics ? spectrumCount : 0) &&
-                                      coupling.RowCount() == (hasCoupling ? interactionCount : 0) &&
+                                      coupling.RowCount() == couplingCount && (hasCoupling || couplingCount == 0) &&
                                       secondary.RowCount() == (hasSecondary ? interactionCount : 0) &&
+                                      levelFactors.Width() == height + 1 && levelFactors.RowCount() == (levelWeighted && !directLevels && hasCoupling ? interactionCount : 0) &&
+                                      levelInteractions.Width() == height + 1 && levelInteractions.RowCount() == (directLevels && hasCoupling ? interactionCount : 0) &&
                                       (hasCoupling ? rule.RowCount() > 0 : rule.RowCount() == 0),
                                   "invalid Cartesian reconstruction bank views");
         }
@@ -213,16 +219,17 @@ namespace DNDS::CFV::Detail
                 DNDS_HD_assert(lookup(first, column) == key[column]);
             const auto level = mesh.CellKey(cell).level;
             DNDS_HD_assert(level <= height);
-            // Geometry selection does not require an inverse. Raw operators
-            // and WBAP omit the entire level-index suffix and perform no SVD.
-            index spectrum = -1;
+            // The level-row suffix addresses spectra and, for SD_Power, raw
+            // systems. Geometry/WBAP alone still need neither suffix nor SVD.
+            index levelRow = -1;
             if (lookup.Width() > InverseColumn())
             {
                 DNDS_HD_assert(lookup(first, InverseColumn() + level) > 0);
-                spectrum = index(lookup(first, InverseColumn() + level)) - 1;
+                levelRow = index(lookup(first, InverseColumn() + level)) - 1;
             }
             const real side = mesh.CellSide(cell);
-            return {first, index(lookup(first, CanonicalColumn)), spectrum, dim == 2 ? side : side * side};
+            return {first, index(lookup(first, CanonicalColumn)), hasInverse || hasDiagnostics ? levelRow : -1,
+                    dim == 2 ? side : side * side, levelRow, unsigned(level)};
         }
 
         DNDS_DEVICE_CALLABLE CartesianReconstructionCellTemplate Select(
@@ -273,11 +280,20 @@ namespace DNDS::CFV::Detail
             // Oriented interaction rows are interned across entire stencils.
             return lookup(selected.raw, FaceColumn() + ordinal);
         }
+        DNDS_DEVICE_CALLABLE index CouplingRow(const CartesianReconstructionCellTemplate &selected, index ordinal) const
+        {
+            const index interaction = CanonicalFace(selected, ordinal);
+            if (!directLevels)
+                return interaction;
+            const auto row = levelInteractions(interaction, selected.level);
+            DNDS_HD_assert(row > 0);
+            return index(row) - 1;
+        }
         DNDS_DEVICE_CALLABLE real Matrix(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
             DNDS_HD_assert(hasMatrix);
             return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
-                   matrix(selected.canonical, CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
+                   matrix(levelWeighted ? selected.levelRow : selected.canonical, CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Inverse(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
@@ -287,14 +303,28 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
         {
+            return Coupling(selected, ordinal, row, column, FaceMeasure(selected, ordinal));
+        }
+        /// Transient per-face factor: callers cache it across component/mode
+        /// loops. The table is shared by interaction and logical level only.
+        DNDS_DEVICE_CALLABLE real FaceMeasure(const CartesianReconstructionCellTemplate &selected, index ordinal) const
+        {
+            return selected.measure * (levelWeighted && !directLevels ? levelFactors(CanonicalFace(selected, ordinal), selected.level) : real(1));
+        }
+        DNDS_DEVICE_CALLABLE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column, real faceMeasure) const
+        {
             DNDS_HD_assert(hasCoupling);
-            return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
-                   coupling(CanonicalFace(selected, ordinal), CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
+            return faceMeasure * ModeSign(selected, row) * ModeSign(selected, column) *
+                   coupling(CouplingRow(selected, ordinal), CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row) const
         {
+            return Mean(selected, ordinal, row, FaceMeasure(selected, ordinal));
+        }
+        DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, real faceMeasure) const
+        {
             DNDS_HD_assert(hasCoupling);
-            return selected.measure * ModeSign(selected, row) * coupling(CanonicalFace(selected, ordinal), modes * modes + CanonicalMode(selected, row));
+            return faceMeasure * ModeSign(selected, row) * coupling(CouplingRow(selected, ordinal), modes * modes + CanonicalMode(selected, row));
         }
         /// Nonconstant Taylor coefficients of the donor polynomial in the
         /// receiver's root frame. All donor modes participate before selecting
@@ -308,6 +338,10 @@ namespace DNDS::CFV::Detail
                    secondary(CanonicalFace(selected, ordinal), CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
         DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row) const
+        {
+            return Injection(selected, ordinal, q, row, FaceMeasure(selected, ordinal));
+        }
+        DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row, real faceMeasure) const
         {
             DNDS_HD_assert(hasCoupling);
             const auto token = lookup(selected.raw, 1 + ordinal);
@@ -330,7 +364,7 @@ namespace DNDS::CFV::Detail
             // retaining the shared boundary functional factor and cube moment.
             const auto point = Math::TaylorPointEvaluation::FromNormalized(coordinate, 1.);
             const real value = basis.Derivative(0, row + 1, point) - moments[row + 1];
-            return selected.measure * coupling(CanonicalFace(selected, ordinal), modes * modes + modes) * rule(q, 3) * value;
+            return faceMeasure * coupling(CouplingRow(selected, ordinal), modes * modes + modes) * rule(q, 3) * value;
         }
         DNDS_DEVICE_CALLABLE int Rank(const CartesianReconstructionCellTemplate &selected) const
         {
@@ -352,7 +386,11 @@ namespace DNDS::CFV::Detail
     /// replicas; the caller coordinates setup validation across ranks. The
     /// enclosing reconstruction owner retains the source mesh publication.
     /// Degrees 1..3 use analytic Euclidean cube means and Frobenius derivative
-    /// contractions. GWNone/manual/BaryDiff and a finite physical BC palette are admitted;
+    /// contractions for the shared isotropic functional and finite BC palette.
+    /// SD_Power adds shared interaction/level factors and class/level systems;
+    /// no per-cell matrix, metric, weight or cached template ID is retained.
+    /// If separate factors lose representability, direct shared face/level
+    /// blocks preserve jointly evaluated weights before squaring them.
     /// Optional secondary tables share oriented interactions across signatures;
     /// they contain no boundary value/vector policy. Other profiles are separate.
     template <int dim>
@@ -367,9 +405,9 @@ namespace DNDS::CFV::Detail
         {
             friend class CartesianReconstructionBank;
             std::shared_ptr<const State> _state;
-            Runtime::Array<uint32_t>::ReadLease _lookup;
+            Runtime::Array<uint32_t>::ReadLease _lookup, _levelInteractions;
             Runtime::Array<int32_t>::ReadLease _boundaryZones;
-            Runtime::Array<real>::ReadLease _matrix, _inverse, _coupling, _rule, _secondary;
+            Runtime::Array<real>::ReadLease _matrix, _inverse, _coupling, _rule, _secondary, _levelFactors;
             CartesianReconstructionBankView<dim> _view;
             Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context);
 
@@ -380,12 +418,14 @@ namespace DNDS::CFV::Detail
             void Complete(const Runtime::Completion &completion)
             {
                 _lookup.Complete(completion);
+                _levelInteractions.Complete(completion);
                 _boundaryZones.Complete(completion);
                 _matrix.Complete(completion);
                 _inverse.Complete(completion);
                 _coupling.Complete(completion);
                 _rule.Complete(completion);
                 _secondary.Complete(completion);
+                _levelFactors.Complete(completion);
             }
         };
         /// Compatibility profile retaining raw A, inverse, coupling, rule and

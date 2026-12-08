@@ -75,10 +75,9 @@ namespace DNDS::CFV
                                           options.geometryOrder <= INT_ORDER_MAX,
                                       "invalid Cartesian FV quadrature order");
                 DNDS_check_throw_info(!options.axisymmetric && options.nIterCellSmoothScale == 0 &&
-                                          !options.wallDistance &&
-                                          !options.facePenaltyDistances && options.cellQuadratures.empty(),
+                                          !options.wallDistance,
                                       "Cartesian FV foundation supports Cartesian measures and shared integration rules; "
-                                      "axisymmetry, scale smoothing, wall/penalty samples and optional volume-rule publications are not implemented");
+                                      "axisymmetry, scale smoothing and wall-distance samples are not implemented");
                 DNDS_check_throw_info(space.Mesh().GetDevice() == R::Device::Host(), "construct Cartesian FV metrics on the host, then place the plan");
                 space.ValidateFor(space.Mesh());
                 const auto read = space.Mesh().AcquireRead();
@@ -101,11 +100,16 @@ namespace DNDS::CFV
                     DNDS_check_throw_info(RepresentableWeights(mesh.FaceJacobian(face), faceWeights),
                                           "Cartesian FV face has unrepresentable mapped quadrature weights");
                 }
+                std::array<real, 2> cellJacobianRange{std::numeric_limits<real>::infinity(), 0};
                 for (index cell = 0; cell < mesh.localCells; ++cell)
+                {
                     DNDS_check_throw_info(std::isfinite(mesh.CellVolume(cell)) && mesh.CellVolume(cell) > 0 &&
                                               std::isfinite(mesh.CellSide(cell)) && mesh.CellSide(cell) > 0 &&
                                               RepresentableWeights(mesh.CellJacobian(cell), cellWeights),
                                           "Cartesian FV cell has nonpositive or unrepresentable measure/quadrature weights");
+                    cellJacobianRange[0] = std::min(cellJacobianRange[0], mesh.CellJacobian(cell));
+                    cellJacobianRange[1] = std::max(cellJacobianRange[1], mesh.CellJacobian(cell));
+                }
                 for (index cell = 0; cell < mesh.ownedCells; ++cell)
                 {
                     const auto incidences = numerical.activeFaces.CellFaces(cell);
@@ -130,6 +134,8 @@ namespace DNDS::CFV
                     }
                 }
                 data = std::make_shared<Detail::FiniteVolumeData>(space, solid, options, std::move(faceRule), std::move(cellRule), mesh.localFaces, communication);
+                std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).hasFacePenaltyDistances = options.facePenaltyDistances;
+                std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).cellJacobianRange = cellJacobianRange;
                 DNDS::SortUnique(data->options.wbapMirrorZones); });
             // Neighbor ranks must integrate a shared face using the same rule.
             // This is a numerical protocol requirement, not optional preflight.
@@ -178,14 +184,20 @@ namespace DNDS::CFV
             if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
                 return ConstructMetrics(source, options);
             else
-                return FiniteVolumePlan(CartesianMetrics(source, options)); });
+                return CartesianPlan(CartesianMetrics(source, options)); });
     }
     template <int dim>
     FiniteVolumePlan FiniteVolumePlan::ConstructMetrics(const Geom::Cartesian::CartesianCellSpace<dim> &space,
                                                         const Geom::Cartesian::CartesianSolidMask<dim> &solid,
                                                         FiniteVolumeMetricOptions options)
     {
-        return FiniteVolumePlan(CartesianMetrics(space, options, &solid));
+        return CartesianPlan(CartesianMetrics(space, options, &solid));
+    }
+    FiniteVolumePlan FiniteVolumePlan::CartesianPlan(std::shared_ptr<Detail::FiniteVolumeData> data)
+    {
+        data->communication->LocalStage([&]
+                                        { PrepareCellQuadratures(*data, data->options.cellQuadratures); });
+        return FiniteVolumePlan(std::move(data));
     }
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<2>(const Geom::Cartesian::CartesianCellSpace<2> &, const Geom::Cartesian::CartesianSolidMask<2> &, FiniteVolumeMetricOptions);
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<3>(const Geom::Cartesian::CartesianCellSpace<3> &, const Geom::Cartesian::CartesianSolidMask<3> &, FiniteVolumeMetricOptions);

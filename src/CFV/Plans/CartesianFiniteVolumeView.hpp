@@ -15,6 +15,7 @@ namespace DNDS::CFV
         Runtime::ArrayView<const real, false, Runtime::FixedRows<4>> faceRule, cellRule;
         UniformQuadratureView<LocalIndex> facePoints, cellPoints;
         Geom::TreeOverset::ActiveCellFacesView activeFaces;
+        bool hasFacePenaltyDistances = false;
 
         DNDS_DEVICE_CALLABLE CartesianNumericalTopologyView<dim> NumericalTopology() const { return {mesh, activeFaces, false}; }
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return NumericalTopology().IsActive(cell); }
@@ -82,6 +83,25 @@ namespace DNDS::CFV
             return result;
         }
         DNDS_DEVICE_CALLABLE real GetFaceArea(index face) const { return mesh.FaceGeometry(face).measure; }
+        /// Same volume/patch-area clamp as the stored FV baseline. A physical
+        /// solid boundary uses only its active cell, even for parent-one walls.
+        DNDS_DEVICE_CALLABLE real GetFacePenaltyDistance(index face, index point) const
+        {
+            DNDS_HD_assert(hasFacePenaltyDistances && face >= 0 && face < mesh.localFaces &&
+                           point >= FaceQuadratureBegin(face) && point < FaceQuadratureEnd(face));
+            const auto topology = NumericalTopology();
+            const int side = topology.ActiveParentSlot(face);
+            DNDS_HD_assert(side >= 0);
+            const auto parents = mesh.FaceCells(face);
+            const index own = parents[side], rawOther = parents[1 - side];
+            const bool boundary = rawOther == UnInitIndex || !topology.IsActive(rawOther);
+            const real ownVolume = GetCellVol(own);
+            const real scale = 2 * (boundary ? ownVolume : std::fmin(ownVolume, GetCellVol(rawOther))) / GetFaceArea(face);
+            const Geom::tPoint delta = boundary ? Geom::tPoint(2 * (GetFaceCent(face) - GetCellBary(own))) : Geom::tPoint(GetCellBary(rawOther) - GetCellBary(own));
+            const real projection = std::abs(delta.dot(GetFaceMeanNorm(face)));
+            const real distance = std::fmax(.25 * scale, std::fmin(2 * scale, projection));
+            return boundary ? .5 * distance : distance;
+        }
         DNDS_DEVICE_CALLABLE index CellQuadratureBegin(index cell) const { return cellPoints.Begin(cell); }
         DNDS_DEVICE_CALLABLE index CellQuadratureEnd(index cell) const { return cellPoints.End(cell); }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetCellPoint(index point) const

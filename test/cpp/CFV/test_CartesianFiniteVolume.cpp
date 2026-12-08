@@ -148,7 +148,7 @@ TEST_CASE("FV facade preserves unstructured typed reads and stored metric getter
     }
 }
 
-TEST_CASE("Cartesian FV admits mirror policies and rejects unsupported profiles collectively")
+TEST_CASE("Cartesian FV admits arithmetic facilities and rejects unsupported profiles collectively")
 {
     const auto space = T::Space<2>(T::D::SfcOrdering::Morton, false);
     for (int request = 0; request < 7; ++request)
@@ -177,6 +177,21 @@ TEST_CASE("Cartesian FV admits mirror policies and rejects unsupported profiles 
             options.wbapMirrorZones = {10};
             const auto other = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
             CHECK_FALSE(plan.SameBoundaryFlags(other));
+        }
+        else if (request == 3)
+        {
+            const auto plan = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
+            const auto read = plan.AcquireRead();
+            read.VisitTyped([](const auto &view)
+                            { CHECK(view.hasFacePenaltyDistances); });
+            CHECK_THROWS(plan.FacePenaltyDistances());
+        }
+        else if (request == 4)
+        {
+            const auto plan = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
+            CHECK(plan.VolumeQuadrature(3).IsArithmetic());
+            CHECK(plan.VolumeQuadrature(3).FullLocal());
+            CHECK_THROWS(plan.VolumeQuadrature(3).Points());
         }
         else
             CHECK_THROWS(F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options));

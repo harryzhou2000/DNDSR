@@ -10,15 +10,31 @@ namespace DNDS::CFV
         : _metrics(std::move(metrics)), _reconstruction(std::move(reconstruction)), _order(order), _cachedDerivatives(0)
     {
         namespace R = Runtime;
+        Validate();
+        DNDS_check_throw_info(_metrics.Device() == R::Device::Host(), "prepare cell polynomial sampling on the host, then place it");
         const auto &settings = _reconstruction.Settings();
+        DNDS_check_throw_info(order >= 1 && order <= Geom::Elem::INT_ORDER_MAX &&
+                                  derivativeOrder >= 0 && derivativeOrder <= settings.maxOrder,
+                              "invalid cell sampling quadrature or derivative order");
+        const Math::TaylorBasis polynomial(_metrics.Dimension(), settings.maxOrder);
+        _derivatives = polynomial.DerivativeNumber(derivativeOrder);
+        const auto &rule = _metrics.VolumeQuadrature(order);
+        if (_metrics.IsCartesian())
+        {
+            // Reference coordinates already coincide with the h/2-normalized
+            // root basis. No world-point roundtrip or cell cache is needed.
+            DNDS_check_throw_info(rule.IsArithmetic(), "Cartesian volume sampling requires an arithmetic rule");
+            return;
+        }
         // A partial cache would require direct geometry as well. Volume source
         // and PP consume a fixed derivative order: either retain that complete
         // cache or evaluate all requested derivatives directly.
         if (!settings.cacheDiffBase || settings.cacheDiffBaseOrder < derivativeOrder)
+        {
+            DNDS_check_throw_info(rule.HasCoordinates(), "uncached stored volume sampling requires requested coordinates");
             return;
-        const Math::TaylorBasis polynomial(_metrics.Dimension(), settings.maxOrder);
+        }
         _cachedDerivatives = polynomial.DerivativeNumber(derivativeOrder);
-        const auto &rule = _metrics.VolumeQuadrature(order);
         const auto offsetRead = rule.Offsets().Read();
         const auto pointRead = rule.Points().Read();
         const auto offsets = offsetRead.View<R::FixedRows<1>>();
@@ -69,12 +85,132 @@ namespace DNDS::CFV
     }
     CellPolynomialSampling CellPolynomialSampling::Placed(FiniteVolumePlan metrics, VariationalReconstructionPlan reconstruction, Runtime::ExecutionContext context) const
     {
+        Validate();
+        const bool cachedStored = !_metrics.IsCartesian() && _cachedDerivatives > 0;
+        DNDS_check_throw_info(metrics.SameNumericalDomain(_metrics) &&
+                                  metrics.SameNumericalDomain(reconstruction.MigrationMetrics()) &&
+                                  (cachedStored || metrics.Device() == reconstruction.Device()) &&
+                                  context.device == (metrics.Device() == Runtime::Device::Host() ? _metrics.Device() : metrics.Device()) &&
+                                  reconstruction.NRecDOF() == _reconstruction.NRecDOF() &&
+                                  reconstruction.Settings().maxOrder == _reconstruction.Settings().maxOrder,
+                              "volume sampling placement changed numerical domain, degree or execution context");
+        const auto &before = _metrics.VolumeQuadrature(_order), &after = metrics.VolumeQuadrature(_order);
+        DNDS_check_throw_info(before.FullLocal() == after.FullLocal() && before.HasCoordinates() == after.HasCoordinates() &&
+                                  before.HasWeights() == after.HasWeights(),
+                              "volume sampling placement changed its rule request");
         auto result = *this;
         result._metrics = std::move(metrics);
         result._reconstruction = std::move(reconstruction);
-        result._basis = _basis.To(context.device, context);
-        result._empty = _empty.To(context.device, context);
+        result._basis = _basis.To(result._metrics.Device(), context);
+        result._empty = _empty.To(result._metrics.Device(), context);
         result._basis.SetName("CFV/sampling/volumeQ" + std::to_string(_order) + "/basis", DNDS_ALLOCATION_SITE());
+        result.Validate();
         return result;
+    }
+
+    namespace Detail
+    {
+        struct CellPolynomialSamplingReadData
+        {
+            CellQuadratureRead quadrature;
+            std::optional<ReconstructionBasisRead> basis;
+            Runtime::Array<real>::ReadLease cached;
+            Runtime::ExecutionContext context;
+            Runtime::Completion completion;
+            bool completed = false;
+            CellPolynomialSamplingReadData(CellQuadratureRead rule, Runtime::Array<real>::ReadLease cache, Runtime::ExecutionContext execution)
+                : quadrature(std::move(rule)), cached(std::move(cache)), context(execution) {}
+            void Complete(Runtime::Completion ready)
+            {
+                DNDS_check_throw_info(!completed && ready.Matches(context), "cell sampling completion context mismatch or already attached");
+                completion = std::move(ready);
+                completed = true;
+                quadrature.Complete(completion);
+                if (basis)
+                    basis->Complete(completion);
+                cached.Complete(completion);
+            }
+            void Wait()
+            {
+                if (!completed)
+                    Complete(Runtime::Completion::Record(context));
+                completion.Wait();
+            }
+            ~CellPolynomialSamplingReadData()
+            {
+                try
+                {
+                    Wait();
+                }
+                catch (...)
+                {
+                }
+            }
+        };
+    }
+    CellPolynomialSamplingRead::CellPolynomialSamplingRead(const CellPolynomialSampling &source, Runtime::ExecutionContext context)
+        : _source(std::make_shared<Detail::CellPolynomialSamplingReadData>(
+              source._metrics.AcquireVolumeQuadratureRead(source._order, context), source._basis.Read(context), context))
+    {
+        if (!source._cachedDerivatives)
+            _source->basis.emplace(source._reconstruction.AcquireBasisRead(context));
+        _source->quadrature.VisitTyped([&](const auto &quadrature)
+                                       {
+            using Quadrature = std::decay_t<decltype(quadrature)>;
+            if constexpr (std::is_same_v<Quadrature, StoredCellQuadratureView>)
+            {
+                StoredCellPolynomialSamplingView view;
+                view.quadrature = quadrature;
+                if (source._cachedDerivatives)
+                    view.quadrature.layout = StoredPrefixQuadratureView<>::Create(quadrature.layout.Offsets(),
+                        source._metrics.NumCell() + 1, context.device);
+                view.cached = _source->cached.View<Runtime::TableRows, false>();
+                view.cachedDerivatives = source._cachedDerivatives;
+                view.modes = source._reconstruction.NRecDOF();
+                view.derivatives = source._derivatives;
+                if (_source->basis)
+                    _source->basis->VisitTyped([&](const auto &basis)
+                    {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(basis)>, ReconstructionPointBasisView>) view.basis = basis;
+                        else DNDS_check_throw_info(false, "stored volume sampling has a Cartesian basis");
+                    });
+                view.ValidateDevice(context.device);
+                _view = view;
+            }
+            else
+            {
+                constexpr int dim = std::is_same_v<Quadrature, CartesianCellQuadratureView<2>> ? 2 : 3;
+                _source->basis->VisitTyped([&](const auto &basis)
+                {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(basis)>, CartesianPointBasisView<dim>>)
+                    {
+                        CartesianCellPolynomialSamplingView<dim> view{quadrature, basis.parameters,
+                            source._reconstruction.NRecDOF(), source._derivatives, basis.identityAxes};
+                        view.ValidateDevice(context.device);
+                        _view = view;
+                    }
+                    else DNDS_check_throw_info(false, "arithmetic volume sampling basis dimension differs");
+                });
+            } });
+    }
+    void CellPolynomialSamplingRead::CheckReadable() const
+    {
+        DNDS_check_throw_info(_source && !_source->completed, "cell polynomial sampling read was moved or sealed");
+    }
+    void CellPolynomialSamplingRead::Complete(Runtime::Completion completion)
+    {
+        CheckReadable();
+        _source->Complete(std::move(completion));
+    }
+    void CellPolynomialSamplingRead::Wait()
+    {
+        if (_source)
+            _source->Wait();
+    }
+    CellPolynomialSamplingRead CellPolynomialSampling::AcquireRead(Runtime::ExecutionContext context) const
+    {
+        Validate();
+        DNDS_check_throw_info(context.device == _metrics.Device(), "cell sampling read requires its existing placement");
+        return CellPolynomialSamplingRead(*this, context);
     }
 }

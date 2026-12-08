@@ -378,7 +378,8 @@ namespace DNDS::CFV
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(false, "CUDA reconstruction is unavailable in this build");
 #endif
-        Require(ReconstructionOperation::Sweep);
+        if (options.sweeps)
+            Require(ReconstructionOperation::Sweep);
         Validate();
         DNDS_check_throw_info(device.space == R::MemorySpace::CUDA && context.device == device, "device reconstruction requires explicit CUDA placement/context");
         DNDS_check_throw_info(!options.sweeps || !Settings().SORInstead, "CUDA SOR requires a logical parallel sweep design and is unsupported");

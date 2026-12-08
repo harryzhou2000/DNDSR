@@ -85,22 +85,47 @@ namespace DNDS::CFV
 
     namespace Math
     {
-        /// Unsquared per-order weights, matching the legacy isotropic schemes.
-        /// TEST_OPT's span inputs are face-major lengths, not cell axes.
-        inline std::array<real, 4> ReconstructionOrderWeights(const ReconstructionFunctionalSettings &settings,
-                                                              int dim, int degree, real area, real distance, const Geom::tPoint &faceSpan)
+        /// Compatibility alias is resolved before either geometry or direction
+        /// weights are selected. It leaves the configured length policy intact.
+        inline ReconstructionFunctionalSettings EffectiveReconstructionFunctional(ReconstructionFunctionalSettings settings, bool hqm)
+        {
+            if (hqm)
+            {
+                settings.dirWeightScheme = ReconstructionFunctionalSettings::DirectionalWeight::HQM_OPT;
+                settings.geomWeightScheme = ReconstructionFunctionalSettings::GeometricWeight::HQM_SD;
+                settings.geomWeightBias = 1;
+            }
+            return settings;
+        }
+
+        /// Common scalar multiplying all unsquared derivative orders. Cubic
+        /// TEST_OPT supplies its own fitted geometric factor below, so this
+        /// external geometric policy has no effect on that scheme.
+        inline real ReconstructionGeometricWeight(const ReconstructionFunctionalSettings &settings,
+                                                  int dim, int degree, real area, real distance)
         {
             using S = ReconstructionFunctionalSettings;
             settings.Validate();
             DNDS_check_throw_info((dim == 2 || dim == 3) && degree >= 1 && degree <= 3 &&
                                       area > 0 && distance > 0 && std::isfinite(area) && std::isfinite(distance),
                                   "invalid functional face geometry");
-            std::array<real, 4> weights{1, 1, 0.5, 1. / 6};
-            real geometric = 1;
+            if (settings.dirWeightScheme == S::DirectionalWeight::TEST_OPT && degree == 3)
+                return 1;
             if (settings.geomWeightScheme == S::GeometricWeight::HQM_SD)
-                geometric = settings.geomWeightBias + std::pow(std::pow(area, 1. / (dim - 1)) / distance, 0.5 * settings.geomWeightPower);
-            else if (settings.geomWeightScheme == S::GeometricWeight::SD_Power)
-                geometric = settings.geomWeightBias + std::pow(area, 0.5 * settings.geomWeightPower1) * std::pow(distance, 0.5 * settings.geomWeightPower2);
+                return settings.geomWeightBias + std::pow(std::pow(area, 1. / (dim - 1)) / distance, 0.5 * settings.geomWeightPower);
+            if (settings.geomWeightScheme == S::GeometricWeight::SD_Power)
+                return settings.geomWeightBias + std::pow(area, 0.5 * settings.geomWeightPower1) * std::pow(distance, 0.5 * settings.geomWeightPower2);
+            return 1;
+        }
+
+        /// Unsquared per-order weights, matching the legacy isotropic schemes.
+        /// TEST_OPT's span inputs are face-major lengths, not cell axes.
+        inline std::array<real, 4> ReconstructionOrderWeights(const ReconstructionFunctionalSettings &settings,
+                                                              int dim, int degree, real area, real distance, const Geom::tPoint &faceSpan)
+        {
+            using S = ReconstructionFunctionalSettings;
+            std::array<real, 4> weights{1, 1, 0.5, 1. / 6};
+            const real geometric = ReconstructionGeometricWeight(settings, dim, degree, area, distance);
             if (settings.dirWeightScheme == S::DirectionalWeight::HQM_OPT)
             {
                 if (degree == 2)
@@ -113,7 +138,6 @@ namespace DNDS::CFV
                 weights = settings.manualDirWeights;
             else if (settings.dirWeightScheme == S::DirectionalWeight::TEST_OPT)
             {
-                geometric = 1; // Legacy TEST_OPT includes its own geometric fit.
                 if (dim == 2)
                 {
                     const real ratio = area / distance, logarithm = std::log10(ratio);

@@ -3,6 +3,7 @@
 #include "CFV/Math/BoundaryFaceFlags.hpp"
 #include "CFV/Plans/WallDistanceSamples.hpp"
 #include "CFV/Plans/CellQuadrature.hpp"
+#include "CFV/Plans/CellQuadratureRead.hpp"
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
 #include "CFV/Plans/CartesianPointBasisView.hpp"
 
@@ -155,11 +156,13 @@ namespace DNDS::CFV
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> faceArea;
         FacePeriodicView periodic{};
         BoundaryFaceFlagsView boundaryFlags;
+        Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> facePenaltyDistances;
+        bool hasFacePenaltyDistances = false;
         /// Host launcher validation, once before the numerical loop/launch.
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, cellVolume, cellCent, cellBary, cellScale, cellMaxLenScale,
-                                         faceOffsets, quadrature, radialMoment, faceCent, faceMeanNorm, faceArea);
+                                         faceOffsets, quadrature, radialMoment, faceCent, faceMeanNorm, faceArea, facePenaltyDistances);
             if (periodic.parameters.RowCount())
                 Runtime::ValidateViewDevices(device, periodic);
         }
@@ -197,6 +200,12 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceCent(index iFace) const { return {faceCent(iFace, 0), faceCent(iFace, 1), faceCent(iFace, 2)}; }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceMeanNorm(index iFace) const { return {faceMeanNorm(iFace, 0), faceMeanNorm(iFace, 1), faceMeanNorm(iFace, 2)}; }
         DNDS_DEVICE_CALLABLE real GetFaceArea(index iFace) const { return faceArea(iFace, 0); }
+        DNDS_DEVICE_CALLABLE real GetFacePenaltyDistance(index face, index point) const
+        {
+            DNDS_HD_assert(hasFacePenaltyDistances && face >= 0 && face + 1 < faceOffsets.RowCount() &&
+                           point >= FaceQuadratureBegin(face) && point < FaceQuadratureEnd(face));
+            return facePenaltyDistances(point, 0);
+        }
     };
     /** @brief Retain canonical topology without acquiring unrelated metric data.
      * @details Device topology is prepared once during placement. Acquisition
@@ -222,6 +231,7 @@ namespace DNDS::CFV
         explicit FiniteVolumeRead(std::shared_ptr<const Detail::FiniteVolumeData> data, Runtime::ExecutionContext context);
         void CheckReadable() const;
         friend class FiniteVolumePlan;
+        friend class CellQuadratureRead;
 
     public:
         FiniteVolumeRead(const FiniteVolumeRead &) = delete;
@@ -283,6 +293,7 @@ namespace DNDS::CFV
         friend class ReconstructionBasisRead;
         friend class PolynomialSamplingPlan;
         static void PrepareCellQuadratures(Detail::FiniteVolumeData &, const std::vector<CellQuadratureRequest> &, index firstCell = 0);
+        static FiniteVolumePlan CartesianPlan(std::shared_ptr<Detail::FiniteVolumeData>);
         static FiniteVolumePlan ConstructMetricsImpl(ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions,
                                                      const FiniteVolumePlan *, DerivedDataTransfer *);
         FiniteVolumePlan PlacedReconstructionGeometry(Runtime::Device, Runtime::ExecutionContext,
@@ -339,6 +350,7 @@ namespace DNDS::CFV
         const std::optional<WallDistanceSamples> &WallDistance() const;
         const Runtime::Array<real> &FacePenaltyDistances() const;
         const CellQuadrature &VolumeQuadrature(int order) const;
+        CellQuadratureRead AcquireVolumeQuadratureRead(int order, Runtime::ExecutionContext context = {}) const;
         /// Setup-only optional extension. Existing attributes retain their
         /// buffers; the returned publication owns missing rule columns. The
         /// caller rebinds its consumer at a quiescent boundary.
@@ -709,6 +721,7 @@ namespace DNDS::CFV
     class VariationalReconstructionPlan
     {
         friend class PolynomialSamplingPlan;
+        friend class CellPolynomialSampling;
         friend class ReconstructionAMGPlan;
         friend class ReconstructionBasisRead;
         friend class GradientPlan;

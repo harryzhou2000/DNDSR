@@ -10,6 +10,7 @@ namespace DNDS::CFV
             Geom::MeshReadAccess mesh;
             R::Array<real>::ReadLease volume, center, barycenter, scale, maxLength;
             R::Array<real>::ReadLease quadrature, radial, faceCenter, normal, area;
+            R::Array<real>::ReadLease penalty;
             R::Array<uint8_t>::ReadLease periodicCodes;
             R::Array<FacePeriodicParameters>::ReadLease periodicParameters;
             R::Array<LocalIndex>::ReadLease offsets;
@@ -19,18 +20,19 @@ namespace DNDS::CFV
                   scale(data.cellScale.Read(context)), maxLength(data.cellMaxLenScale.Read(context)),
                   quadrature(data.faceQuadrature.Read(context)), radial(data.radialMoment.Read(context)),
                   faceCenter(data.faceCent.Read(context)), normal(data.faceMeanNorm.Read(context)), area(data.faceArea.Read(context)),
+                  penalty(data.facePenaltyDistances.Read(context)),
                   periodicCodes(data.facePeriodicCodes.Read(context)), periodicParameters(data.periodicParameters.Read(context)),
                   offsets(data.faceOffsets.Read(context)) {}
-            FiniteVolumeHostView View(const UnstructuredFiniteVolumeData &data) const
+            FiniteVolumeHostView View(const UnstructuredFiniteVolumeData &data, bool hasPenalty) const
             {
-                return {volume.View<R::FixedRows<1>>(), center.View<R::FixedRows<3>>(), barycenter.View<R::FixedRows<3>>(), scale.View<R::FixedRows<1>>(), maxLength.View<R::FixedRows<1>>(), offsets.View<R::FixedRows<1>>(), quadrature.View<R::FixedRows<7>>(), radial.View<R::FixedRows<3>>(), faceCenter.View<R::FixedRows<3>>(), normal.View<R::FixedRows<3>>(), area.View<R::FixedRows<1>>(), {periodicCodes.View<R::FixedRows<1>>(), periodicParameters.View<R::FixedRows<1>>()}, data.boundaryFlags ? data.boundaryFlags->View() : BoundaryFaceFlagsView{}};
+                return {volume.View<R::FixedRows<1>>(), center.View<R::FixedRows<3>>(), barycenter.View<R::FixedRows<3>>(), scale.View<R::FixedRows<1>>(), maxLength.View<R::FixedRows<1>>(), offsets.View<R::FixedRows<1>>(), quadrature.View<R::FixedRows<7>>(), radial.View<R::FixedRows<3>>(), faceCenter.View<R::FixedRows<3>>(), normal.View<R::FixedRows<3>>(), area.View<R::FixedRows<1>>(), {periodicCodes.View<R::FixedRows<1>>(), periodicParameters.View<R::FixedRows<1>>()}, data.boundaryFlags ? data.boundaryFlags->View() : BoundaryFaceFlagsView{}, penalty.View<R::FixedRows<1>>(), hasPenalty};
             }
             void Complete(const R::Completion &completion)
             {
                 std::apply([&](auto &...lease)
                            { (lease.Complete(completion), ...); },
                            std::tie(volume, center, barycenter, scale, maxLength, quadrature, radial, faceCenter, normal, area,
-                                    periodicCodes, periodicParameters, offsets));
+                                    periodicCodes, periodicParameters, offsets, penalty));
             }
         };
         template <int dim>
@@ -44,7 +46,7 @@ namespace DNDS::CFV
                   faceRule(data.faceRule.Read(context)), cellRule(data.cellRule.Read(context)) {}
             CartesianFiniteVolumeView<dim> View(const CartesianFiniteVolumeData<dim> &data) const
             {
-                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, activity.View()};
+                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, activity.View(), data.hasFacePenaltyDistances};
             }
             void Complete(const R::Completion &completion)
             {
@@ -139,7 +141,7 @@ namespace DNDS::CFV
                    {
             using Payload = std::decay_t<decltype(payload)>;
             if constexpr (std::is_same_v<Payload, Detail::UnstructuredFiniteVolumeData>)
-                _view = std::get<std::shared_ptr<Detail::UnstructuredMetricRead>>(_source->leases)->View(payload);
+                _view = std::get<std::shared_ptr<Detail::UnstructuredMetricRead>>(_source->leases)->View(payload, _source->data->options.facePenaltyDistances);
             else if constexpr (std::is_same_v<Payload, Detail::CartesianFiniteVolumeData<2>>)
                 _view = std::get<std::shared_ptr<Detail::CartesianMetricRead<2>>>(_source->leases)->View(payload);
             else
