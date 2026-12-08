@@ -62,6 +62,11 @@ namespace DNDS::Cauchy::CUDA
     /// Physical faces evaluate the selected center trace with a temporary left
     /// state; interface rows use the independently sampled center packet.
     /// Polynomial input is unused.
-    void FillPrimitiveBoundary(Runtime::ExecutionContext context, const BoundaryTraceRequest &request);
+    template <class Stencil>
+    void FillPrimitiveBoundary(Runtime::ExecutionContext context, const BoundaryTraceRequestT<Stencil> &request);
+    inline void FillPrimitiveBoundary(Runtime::ExecutionContext context, const BoundaryTraceRequest &request)
+    {
+        FillPrimitiveBoundary<FiniteVolumeStencilView>(context, request);
+    }
     void CopyBoundaryRows(Runtime::ExecutionContext context, BoundaryInput source, BoundaryOutput output, BoundaryRows rows);
 }

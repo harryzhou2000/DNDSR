@@ -121,9 +121,12 @@ namespace DNDS::Cauchy
             auto &storage = *characteristicDevice;
             const auto &field = state.CoupledField();
             R::SubmitArrays(engine, stream, [pin, gas = owner->equation.Gas(), checkInverse = owner->settings.numerics.characteristicFallbackCheck](R::ExecutionContext context, auto owned, auto ghost, auto left, auto right, auto status, auto flags)
-                            { CUDA::PrepareFaceCharacteristicMatrices(context,
-                                                                      {pin->stencil.KernelDescriptor()},
-                                                                      {owned, ghost}, gas, left, right, status, flags, checkInverse); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(field.Ghost()), R::WriteAs<R::TableRows>(forward), R::WriteAs<R::TableRows>(inverse), R::WriteAs<R::FixedRows<1>>(storage.status), R::WriteAs<R::FixedRows<1>>(storage.flags));
+                            { pin->stencil.VisitKernelDescriptor([&](auto descriptor)
+                                                                 {
+                              using Stencil = std::remove_const_t<typename decltype(descriptor)::value_type>;
+                              CUDA::PrepareFaceCharacteristicMatrices(context,
+                                                                      CUDA::CharacteristicGeometryT<Stencil>{descriptor},
+                                                                      {owned, ghost}, gas, left, right, status, flags, checkInverse); }); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(field.Ghost()), R::WriteAs<R::TableRows>(forward), R::WriteAs<R::TableRows>(inverse), R::WriteAs<R::FixedRows<1>>(storage.status), R::WriteAs<R::FixedRows<1>>(storage.flags));
             R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto rows, auto empty, auto partial, auto result)
                             { CUDA::ReduceNumericalStatus(context, rows, empty, partial, result); }, R::ReadAs<R::FixedRows<1>>(storage.status), R::ReadAs<R::FixedRows<1>>(storage.empty), R::WriteAs<R::FixedRows<1>>(storage.partial), R::WriteAs<R::FixedRows<1>>(storage.result));
             R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto flags, auto partial, auto result)
@@ -220,9 +223,10 @@ namespace DNDS::Cauchy
             const auto left = table(outputs[0]), right = table(outputs[1]);
             R::ValidateViewDevices(context.device, means, left, right);
             if (thermal) thermal->values.ValidateDevice(context.device);
-            record->fallbacks = RequireNumericalSuccess(CPU::PrepareFaceCharacteristicMatrices(
-                pin->stencil.View(), means, first, left, right, pin->gas, thermal, table(outputs[2]),
-                pin->owner->settings.numerics.characteristicFallbackCheck), "queued characteristics");
+            pin->stencil.VisitTyped([&](const auto &stencil)
+            { record->fallbacks = RequireNumericalSuccess(CPU::PrepareFaceCharacteristicMatrices(
+                stencil, means, first, left, right, pin->gas, thermal, table(outputs[2]),
+                pin->owner->settings.numerics.characteristicFallbackCheck), "queued characteristics"); });
             if (pin->owner->settings.numerics.characteristicDiagnostics && left.RowCount())
                 RequireNumericalSuccess(CPU::ValidateFaceCharacteristicMatrices(left.ConstView(), right.ConstView()),
                                         "characteristic inverse diagnostic");

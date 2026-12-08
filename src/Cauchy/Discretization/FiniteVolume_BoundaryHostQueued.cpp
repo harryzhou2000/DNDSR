@@ -177,9 +177,7 @@ namespace DNDS::Cauchy
             fill();
             if (pin->primitiveOutput >= 0)
             {
-                if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
-                {
-                CPU::PrimitiveBoundaryRequest primitive;
+                CPU::PrimitiveBoundaryRequestT<Stencil> primitive;
                 primitive.stencil = request.stencil;
                 primitive.faces = request.faces;
                 primitive.means = request.means;
@@ -191,8 +189,6 @@ namespace DNDS::Cauchy
                 primitive.flowFirst = pin->flowFirst;
                 primitive.time = time;
                 RequireNumericalSuccess(CPU::FillPrimitiveBoundary(primitive, conditions), "queued primitive center boundary");
-                }
-                else DNDS_check_throw_info(false, "Cartesian primitive boundary operator is not implemented");
             }
             }); }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellMeans() : owner->deviceEmpty)));
         EndQueuedPhase(engine, stream, timing);

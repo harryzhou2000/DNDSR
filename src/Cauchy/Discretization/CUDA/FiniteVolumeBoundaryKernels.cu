@@ -36,7 +36,7 @@ namespace DNDS::Cauchy::CUDA
                                       request.output.kind == R::RowLayoutKind::Table,
                                   "CUDA boundary array/profile mismatch");
             DNDS_check_throw_info(request.stencil.RowCount() == 1 &&
-                                      (!request.centers || request.faces.RowCount() == request.output.RowCount()),
+                                      (!(primitive || request.centers) || request.faces.RowCount() == request.output.RowCount()),
                                   "CUDA boundary compact face/output rows differ");
             if (request.polynomial && !primitive)
             {
@@ -173,7 +173,8 @@ namespace DNDS::Cauchy::CUDA
                 }
             }
         }
-        __global__ void PrimitiveRows(BoundaryTraceRequest request)
+        template <class Stencil>
+        __global__ void PrimitiveRows(BoundaryTraceRequestT<Stencil> request)
         {
             const auto &parameters = request.parameters(0, 0);
             for (index iPoint = index(blockIdx.x) * blockDim.x + threadIdx.x; iPoint < request.output.RowCount(); iPoint += index(gridDim.x) * blockDim.x)
@@ -182,6 +183,12 @@ namespace DNDS::Cauchy::CUDA
                 const auto &condition = request.conditions(sample.zoneSlot, 0);
                 auto &status = request.status(iPoint, 0);
                 status = {};
+                if (!request.stencil(0, 0).IsActive(sample.cell))
+                {
+                    for (int j = 0; j < 5; ++j)
+                        request.output(iPoint, j) = 0;
+                    continue;
+                }
                 FlowState inside{}, state{};
                 for (int j = 0; j < 5; ++j)
                     inside[j] = request.means(sample.cell, j);
@@ -266,10 +273,11 @@ namespace DNDS::Cauchy::CUDA
         }
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA boundary trace launch failed");
     }
-    void FillPrimitiveBoundary(R::ExecutionContext context, const BoundaryTraceRequest &request)
+    template <class Stencil>
+    void FillPrimitiveBoundary(R::ExecutionContext context, const BoundaryTraceRequestT<Stencil> &request)
     {
         Validate(context, request, true);
-        R::CheckKernelArgumentBudget<BoundaryTraceRequest>();
+        R::CheckKernelArgumentBudget<BoundaryTraceRequestT<Stencil>>();
         if (!request.output.RowCount())
             return;
         const unsigned blocks = unsigned(std::min<index>((request.faces.RowCount() + 127) / 128, 1024));
@@ -288,6 +296,9 @@ namespace DNDS::Cauchy::CUDA
         CopyRows<<<blocks, 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(source, output, rows);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA boundary copy launch failed");
     }
+    template void FillPrimitiveBoundary(R::ExecutionContext, const BoundaryTraceRequestT<FiniteVolumeStencilView> &);
+    template void FillPrimitiveBoundary(R::ExecutionContext, const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<2>> &);
+    template void FillPrimitiveBoundary(R::ExecutionContext, const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<3>> &);
     template void FillBoundaryTraces(R::ExecutionContext, const BoundaryTraceRequestT<FiniteVolumeStencilView> &);
     template void FillBoundaryTraces(R::ExecutionContext, const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<2>> &);
     template void FillBoundaryTraces(R::ExecutionContext, const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<3>> &);

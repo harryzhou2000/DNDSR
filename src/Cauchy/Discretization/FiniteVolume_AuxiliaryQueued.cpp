@@ -246,8 +246,8 @@ namespace DNDS::Cauchy
         const FiniteVolume &owner, const EquationDofs &state, AuxiliaryValues &output, real time, AuxiliaryInputs inputs)
     {
         DNDS_check_throw_info(owner.Device().space == R::MemorySpace::CUDA, "queued auxiliary backend is unavailable");
-        DNDS_check_throw_info(!owner.Metrics().IsCartesian() || (!output.derivedOwned && !output.derivedGhost),
-                              "Cartesian auxiliary derived-field refresh is not yet activity aware; request direct mean thermodynamics");
+        DNDS_check_throw_info(!output.derivedOwned && !output.derivedGhost,
+                              "CUDA auxiliary derived-field cache is unavailable; request direct mean thermodynamics");
         const index means = (output.meanThermodynamics || output.cellTurbulentViscosity) ? owner.Metrics().NumCellProc() : 0;
         const bool needFaces = bool(output.faceSpectralRadius || output.faceWaveJump || output.facePressureMinimum ||
                                     output.cellSpectralSum || output.cellWaveJump || output.cellPressureMinimum);

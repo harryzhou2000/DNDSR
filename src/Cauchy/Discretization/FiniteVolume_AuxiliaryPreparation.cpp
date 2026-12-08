@@ -82,8 +82,9 @@ namespace DNDS::Cauchy
               independent(data->equation.HasMixture() ? data->equation.Mixture().SpeciesNumber() - 1 : 0),
               time(atTime), frame(data->motion.At(time)), boundaryPending(inputs.deferBoundary)
         {
-            DNDS_check_throw_info(!data->metrics.IsCartesian() || (!buffers.derivedOwned && !buffers.derivedGhost),
-                                  "Cartesian auxiliary derived-field refresh is not yet activity aware; request direct mean thermodynamics");
+            for (const auto *field : {&buffers.derivedOwned, &buffers.derivedGhost})
+                if (*field)
+                    (*field)->ValidateFor(data->metrics);
             if (inputs.meanGradients)
             {
                 gradients = *inputs.meanGradients;

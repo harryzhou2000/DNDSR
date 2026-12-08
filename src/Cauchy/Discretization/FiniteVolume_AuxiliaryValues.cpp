@@ -98,11 +98,16 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(state.PhysicalFieldNumber() == 1, "fused Barth needs a combined gradient field");
             _data->gradient.EvaluateBarth(engine, stream, state.PhysicalField(0), work.boundary[0],
                                           gradients.fields[0], *barthOutput, work.execution[0], region);
+            SubmitInactiveGradientRows(engine, stream, gradients.fields[0].Owned());
+            SubmitInactiveGradientRows(engine, stream, barthOutput->Owned());
             return;
         }
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
+        {
             _data->gradient.Evaluate(engine, stream, state.PhysicalField(iField), work.boundary[iField],
                                      gradients.fields[iField], work.execution[iField], region);
+            SubmitInactiveGradientRows(engine, stream, gradients.fields[iField].Owned());
+        }
     }
     void FiniteVolume::PrepareAuxValues(EquationDofs &state, AuxiliaryValues &output, MeanGradients &gradients,
                                         Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream, real time,
@@ -333,6 +338,7 @@ namespace DNDS::Cauchy
             if (derived)
             {
                 DNDS_check_throw_info(derived->GhostPart() == bool(part), "equation derived row part differs");
+                derived->ValidateFor(Metrics());
                 (void)derived->Current(state, _data->equation);
             }
         }

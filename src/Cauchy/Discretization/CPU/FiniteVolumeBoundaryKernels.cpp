@@ -163,12 +163,18 @@ namespace DNDS::Cauchy::CPU
                 destination(iPoint, j) = source(sourceRows(iPoint, 0), j); });
     }
 
-    NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequest &request,
+    template <class Stencil>
+    NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<Stencil> &request,
                                           SpanView<const BoundaryCondition> conditions) noexcept
     {
         return OMP::ForRowsStatus(0, request.output.RowCount(), [&](index iPoint) -> NumericalStatus
                                   {
             const auto sample = BoundaryTracePoint(request.stencil, request.faces(iPoint, 0), iPoint, 0, true);
+            if (!request.stencil.IsActive(sample.cell))
+            {
+                for (int j = 0; j < 5; ++j) request.output(iPoint, j) = 0;
+                return {};
+            }
             const auto &condition = conditions[sample.zoneSlot];
             FlowState inside{};
             index first = 0;
@@ -262,6 +268,9 @@ namespace DNDS::Cauchy::CPU
                 force[d] += workerSums[iWorker][d];
         return force;
     }
+    template NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<FiniteVolumeStencilView> &, SpanView<const BoundaryCondition>) noexcept;
+    template NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<CartesianFiniteVolumeStencilView<2>> &, SpanView<const BoundaryCondition>) noexcept;
+    template NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<CartesianFiniteVolumeStencilView<3>> &, SpanView<const BoundaryCondition>) noexcept;
     template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<FiniteVolumeStencilView> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, PointEvaluator &) noexcept;
     template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<FiniteVolumeStencilView> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, SpanView<BoundaryTraceWorkerScratch>) noexcept;
     template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<2>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, PointEvaluator &) noexcept;

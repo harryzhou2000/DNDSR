@@ -1,6 +1,7 @@
 // Included inside the gradient implementation's anonymous namespace.
 // Rare failures use the unchanged serial compressor and stored endpoint retry.
-__device__ __noinline__ NumericalStatus SlowFusedGradientPP(GradientLimiterGeometry geometry, GradientInput mean,
+template <class Stencil>
+__device__ __noinline__ NumericalStatus SlowFusedGradientPP(GradientLimiterGeometryT<Stencil> geometry, GradientInput mean,
                                                             GradientOutput output, index cell, GradientPositivityParameters p, real &beta)
 {
     return PositiveCell<6>(geometry, mean, output, cell, p, beta);
@@ -15,8 +16,8 @@ struct SharedFaceData
 };
 // Eight threads per cell: one component/thread, three directions in registers.
 // Independent subwarp masks permit different face counts in neighboring groups.
-template <int Group, int Threads>
-__global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimiterGeometry geometry,
+template <int Group, int Threads, class Stencil>
+__global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimiterGeometryT<Stencil> geometry,
                                                                   GradientMeans means, GradientMeans gradients, GradientOutput accepted, LocalRowSelection selected,
                                                                   GradientPositivityParameters p, ModalPositivitySummary partials, GradientCharacteristicInputs producer)
 {
@@ -34,6 +35,12 @@ __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimite
     for (index row = index(blockIdx.x) * Groups + group; row < selected.RowCount(); row += index(gridDim.x) * Groups)
     {
         const index cell = selected.RowAt(row);
+        if (!stencil.IsActive(cell))
+        {
+            for (int j = lane; j < 6 * 3; j += Group)
+                accepted(cell, j) = 0;
+            continue;
+        }
         real center[3]{}, up[3], down[3];
         bool valid[3]{true, true, true};
 #pragma unroll
@@ -65,8 +72,8 @@ __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimite
             if (mirror)
                 data.neighbor = cell;
             data.rotates = mirror || stencil.metric.periodic.Rotates(data.face);
-            const auto rotation = mirror ? stencil.metric.boundaryFlags.Reflection(data.face) : data.rotates ? stencil.metric.periodic.OtherRotation(data.face, data.side)
-                                                                                                             : Eigen::Matrix3d::Identity().eval();
+            const auto rotation = mirror ? GradientBoundaryReflection(stencil, data.face) : data.rotates ? stencil.metric.periodic.OtherRotation(data.face, data.side)
+                                                                                                         : Eigen::Matrix3d::Identity().eval();
             for (int d = 0; d < 3; ++d)
                 for (int k = 0; k < 3; ++k)
                     data.rotation[d * 3 + k] = rotation(d, k);

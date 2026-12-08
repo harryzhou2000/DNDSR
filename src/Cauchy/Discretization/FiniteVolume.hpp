@@ -980,6 +980,10 @@ namespace DNDS::Cauchy
         /// numerical CPU/CUDA dispatch does not alter the enclosing schedule.
         MeanGradients BuildMeanGradientsImpl(EquationDofs &, OptionalRef<Workspace>) const;
         void EnsureMeanGradientWorkspace(EquationDofs &, Workspace &) const;
+        /// CFV preserves inactive outputs. Cauchy publishes neutral auxiliary
+        /// gradient rows without reading solid states; all-active plans skip it.
+        void SubmitInactiveGradientRows(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                        Runtime::Array<real> &) const;
         void SubmitMeanGradientRows(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                     const EquationDofs &, MeanGradients &, CFV::ReconstructionRegion,
                                     OptionalRef<CFV::FVField> barthOutput = {}) const;

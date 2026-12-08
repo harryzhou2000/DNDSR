@@ -38,23 +38,14 @@ namespace DNDS::Cauchy::CUDA
         g.ValidateDevice(context.device);
         if (!controls.mechanical)
             parameters.ValidateDevice(context.device);
-        const index owned = g.stencil.jacobianOffsets.RowCount() - 1, ghost = g.cellCent.RowCount() - owned, nFaces = g.stencil.stencilFaces.RowCount();
+        const index owned = g.stencil.jacobianOffsets.RowCount() - 1, nFaces = g.stencil.stencilFaces.RowCount();
         DNDS_check_throw_info(controls.mechanical ? g.acm.RowCount() == 1 : parameters.RowCount() == 1 && !g.acm.RowCount(),
                               "CUDA RHS face output/profile mismatch");
         Detail::ValidateRHSFaceOperands(context.device, controls, fields, output, faces, owned, g.cellCent.RowCount(), nFaces, requireGhost);
-        const bool reconstruct = !controls.firstOrder && (!controls.direct || controls.linear);
-        if (reconstruct)
-        {
-            Detail::ValidateRHSField(fields.reconstruction, owned, ghost, controls.components * (controls.direct ? controls.dimension : controls.modes), requireGhost);
-            if (!controls.direct)
-                DNDS_check_throw_info(g.hasBasis && g.basis.polynomial.size == controls.modes + 1 &&
-                                          g.basis.availableDerivatives >= (controls.viscous && !controls.primitiveGradient ? controls.dimension + 1 : 1),
-                                      "CUDA RHS basis publication is incomplete");
-        }
-        if (controls.primitiveGradient)
-            Detail::ValidateRHSField(fields.viscousData, owned, ghost, 5 * controls.dimension, requireGhost);
-        else if (reconstruct && controls.viscous && controls.distinctViscous)
-            Detail::ValidateRHSField(fields.viscousData, owned, ghost, fields.reconstruction.owned.Width(), requireGhost);
+        if (!controls.firstOrder && !controls.direct)
+            DNDS_check_throw_info(g.hasBasis && g.basis.polynomial.size == controls.modes + 1 &&
+                                      g.basis.availableDerivatives >= (controls.viscous && !controls.primitiveGradient ? controls.dimension + 1 : 1),
+                                  "CUDA RHS basis publication is incomplete");
         if (controls.components > (controls.mechanical ? 4 : 5))
             DNDS_check_throw_info(g.hasWall && g.wallMean.RowCount() == g.cellCent.RowCount() && g.wallFaces.RowCount() + 1 == g.faceOffsets.RowCount(),
                                   "CUDA RANS RHS requires placed wall samples");

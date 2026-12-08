@@ -31,6 +31,13 @@ namespace DNDS::Cauchy::CUDA::Detail
                               "CUDA RHS face output/profile mismatch");
         const index ghost = local - owned;
         ValidateRHSField(fields.mean, owned, ghost, controls.components, requireGhost);
+        const bool reconstruct = !controls.firstOrder && (!controls.direct || controls.linear);
+        if (reconstruct)
+            ValidateRHSField(fields.reconstruction, owned, ghost, controls.components * (controls.direct ? controls.dimension : controls.modes), requireGhost);
+        if (controls.primitiveGradient)
+            ValidateRHSField(fields.viscousData, owned, ghost, 5 * controls.dimension, requireGhost);
+        else if (reconstruct && controls.viscous && controls.distinctViscous)
+            ValidateRHSField(fields.viscousData, owned, ghost, fields.reconstruction.owned.Width(), requireGhost);
         if (fields.centerViscosity.values.RowCount())
             DNDS_check_throw_info(fields.centerViscosity.values.RowCount() == local && controls.components > (controls.mechanical ? 4 : 5),
                                   "CUDA RHS cell turbulence requires a local table and a RANS model");

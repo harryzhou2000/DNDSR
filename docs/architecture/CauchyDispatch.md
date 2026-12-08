@@ -507,13 +507,22 @@ CFV metrics and gradient metadata, then publishes one numerical stencil. Its
 typed visitors select stored or arithmetic kernels before loops and launches;
 the existing `FiniteVolume::Execute` schedule remains shared.
 
-The first Cartesian spatial profile is stationary, source-free, inviscid ACM
-or perfect gas with constant reconstruction and
+The Cartesian spatial library profile is stationary, source-free, laminar ACM
+or perfect gas with constant or direct-gradient reconstruction and
 `implicit.nIterCellSmoothScale=0`. CUDA currently admits FP64 thread
 mapping, including an automatic choice of that mapping; explicit unsupported
 CTA, precision, staging and row-hoisting requests reject before numerical
-writes. Higher-order, viscous/source, implicit, gauge, timestep, pMG and
-production output/restart integration are separate unfinished capabilities.
+writes. Direct P1 uses the common physical-gradient, Barth/WBAP, characteristic
+and positivity stages; both conservative and primitive laminar gradients use
+the same flux implementation. Auxiliary gradients on inactive rows are zeroed
+without reading their physical states. This Cauchy publication step leaves
+CFV's general preserve-inactive-output contract unchanged, and skips all-active
+plans using the existing owned-active count.
+
+Cell/time/nonlinear library operators and P0 implicit preparation are available
+through the same facades. Modal reconstruction, sources/RANS/body forcing,
+remaining numerical profiles, disconnected gauges, pMG and production
+output/restart integration are separate unfinished capabilities.
 Cartesian `Domain` evolution therefore rejects before numerical state setup.
 This spatial profile does not establish a completed Cartesian solver.
 

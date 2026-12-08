@@ -84,9 +84,10 @@ namespace DNDS::Cauchy::CPU
                            Runtime::FixedRows<1>>
             sourceRows);
 
-    struct PrimitiveBoundaryRequest
+    template <class Stencil>
+    struct PrimitiveBoundaryRequestT
     {
-        FiniteVolumeStencilView stencil;
+        Stencil stencil;
         Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
         SpanView<const EquationBlockReadView> means;
         Runtime::ArrayView<real, Runtime::AccessBoundsChecks,
@@ -99,9 +100,16 @@ namespace DNDS::Cauchy::CPU
         index flowFirst = -1;
         real time = 0;
     };
+    using PrimitiveBoundaryRequest = PrimitiveBoundaryRequestT<FiniteVolumeStencilView>;
 
-    NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequest &request,
+    template <class Stencil>
+    NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequestT<Stencil> &request,
                                           SpanView<const BoundaryCondition> conditions) noexcept;
+    inline NumericalStatus FillPrimitiveBoundary(const PrimitiveBoundaryRequest &request,
+                                                 SpanView<const BoundaryCondition> conditions) noexcept
+    {
+        return FillPrimitiveBoundary<FiniteVolumeStencilView>(request, conditions);
+    }
 
     NumericalStatus ValidateInterfacePacketRanges(Algebra::DofComponentView<const real> rows,
                                                   Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,

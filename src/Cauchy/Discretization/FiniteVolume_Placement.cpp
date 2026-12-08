@@ -37,7 +37,7 @@ namespace DNDS::Cauchy
                                       kernels.polynomialArithmetic == "fp64" && kernels.dissipationArithmetic == "fp64" &&
                                       kernels.fluxArithmetic == "fp64" && !kernels.rhsDoubleBuffer &&
                                       !kernels.rhsHoistFaceRows.value_or(false),
-                                  "Cartesian P0 CUDA spatial evaluation currently requires FP64 thread mapping without staging or row hoisting");
+                                  "Cartesian CUDA spatial evaluation currently requires FP64 thread mapping without staging or row hoisting");
             kernels.rhsMapping = "thread";
             kernels.rhsHoistFaceRows = false;
         }

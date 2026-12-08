@@ -32,6 +32,18 @@ namespace DNDS::Cauchy::CPU
     NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real>, EquationBlockArrayView<const real>,
                                        Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>,
                                        std::array<int, DerivedQuantityNumber>, bool, SpanView<StatePropertiesWorker>) noexcept;
+    /// firstCell maps an owned/ghost field part into the complete metric
+    /// numbering. Hole outputs are zero and no state or old guess is read.
+    template <class Cells>
+    NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real>, EquationBlockArrayView<const real>,
+                                       Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>,
+                                       std::array<int, DerivedQuantityNumber>, bool, PointEvaluator &,
+                                       Cells, index firstCell, index begin = 0, index end = -1) noexcept;
+    template <class Cells>
+    NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real>, EquationBlockArrayView<const real>,
+                                       Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>,
+                                       std::array<int, DerivedQuantityNumber>, bool, SpanView<StatePropertiesWorker>,
+                                       Cells, index firstCell) noexcept;
     NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView flow, std::optional<EquationBlockReadView> species,
                                                Algebra::DofComponentView<const real> rhs, CFV::FiniteVolumeHostView metric,
                                                PointEvaluator &, SpanView<real> result, index begin = 0, index end = -1) noexcept;

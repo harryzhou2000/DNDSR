@@ -429,10 +429,11 @@ namespace DNDS::Cauchy
             R::ValidateViewDevices(R::Device::Host(), u, forward.View<R::TableRows>(), inverse.View<R::TableRows>());
             if (thermal)
                 thermal->values.ValidateDevice(R::Device::Host());
-            fallbacks = RequireNumericalSuccess(CPU::PrepareFaceCharacteristicMatrices(stencilRead.View(), u, flow.firstComponent,
-                                                                                       forward.View<R::TableRows>(), inverse.View<R::TableRows>(), gas, thermal, {},
-                                                                                       _data->settings.numerics.characteristicFallbackCheck),
-                                                "PrepareFaceCharacteristicMatrices");
+            stencilRead.VisitTyped([&](const auto &stencil)
+                                   { fallbacks = RequireNumericalSuccess(CPU::PrepareFaceCharacteristicMatrices(stencil, u, flow.firstComponent,
+                                                                                                                forward.View<R::TableRows>(), inverse.View<R::TableRows>(), gas, thermal, {},
+                                                                                                                _data->settings.numerics.characteristicFallbackCheck),
+                                                                         "PrepareFaceCharacteristicMatrices"); });
         }
         return fallbacks;
     }

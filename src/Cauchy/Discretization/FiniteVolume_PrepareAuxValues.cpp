@@ -25,8 +25,6 @@ namespace DNDS::Cauchy
         const index faces = _data->stencil.stencilFaces.RowCount();
         DNDS_check_throw_info(Device() == R::Device::Host() || request.derived.ComponentNumber() == 0,
                               "queued CUDA derived-field publication is not connected yet");
-        DNDS_check_throw_info(!Metrics().IsCartesian() || request.derived.ComponentNumber() == 0,
-                              "Cartesian derived-field auxiliary refresh is not yet activity aware");
         if (request.derived.ComponentNumber())
         {
             values._derivedThermodynamics = request.meanThermodynamics;
@@ -38,8 +36,8 @@ namespace DNDS::Cauchy
                     for (auto quantity : {DerivedQuantity::TotalEnthalpy, DerivedQuantity::PressureInternalEnergyDerivative})
                         request.derived.enabled[int(quantity)] = true;
             }
-            values.derivedOwned.emplace(Metrics().Space(), request.derived);
-            values.derivedGhost.emplace(Metrics().Space(), request.derived, true);
+            values.derivedOwned.emplace(Metrics(), request.derived);
+            values.derivedGhost.emplace(Metrics(), request.derived, true);
         }
         if (request.meanThermodynamics && !values._derivedThermodynamics)
             values.meanThermodynamics.emplace(R::RowLayout::Dense(Metrics().NumCellProc(), _data->equation.HasMixture() ? 5 : 3), Device());

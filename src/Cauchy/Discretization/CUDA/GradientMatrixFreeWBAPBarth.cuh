@@ -1,7 +1,7 @@
 // Included inside the gradient implementation's anonymous namespace.
 // Rare failures use the unchanged serial compressor and stored endpoint retry.
-template <int Components>
-__device__ __noinline__ NumericalStatus SlowCompactGradientPP(GradientLimiterGeometry geometry, GradientInput mean,
+template <int Components, class Stencil>
+__device__ __noinline__ NumericalStatus SlowCompactGradientPP(GradientLimiterGeometryT<Stencil> geometry, GradientInput mean,
                                                               GradientOutput output, index cell, GradientPositivityParameters p, real &beta)
 {
     return PositiveCell<Components>(geometry, mean, output, cell, p, beta);
@@ -29,8 +29,8 @@ __device__ void StageCompactFace(const CompactSharedFaceData &face, GradientMean
 
 // Eight threads per cell: one component/thread, three directions in registers.
 // Independent subwarp masks permit different face counts in neighboring groups.
-template <int Components, bool CheckInverse>
-__global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeometry geometry,
+template <int Components, bool CheckInverse, class Stencil>
+__global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeometryT<Stencil> geometry,
                                                             GradientMeans means, GradientMeans gradients, GradientOutput accepted, LocalRowSelection selected,
                                                             GradientPositivityParameters p, ModalPositivitySummary partials, GradientCharacteristicInputs producer)
 {
@@ -54,6 +54,12 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
     for (index row = index(blockIdx.x) * Groups + group; row < selected.RowCount(); row += index(gridDim.x) * Groups)
     {
         const index cell = selected.RowAt(row);
+        if (!stencil.IsActive(cell))
+        {
+            for (int j = lane; j < Components * 3; j += Group)
+                accepted(cell, j) = 0;
+            continue;
+        }
         real center[3]{}, up[3], down[3];
         bool valid[3]{true, true, true};
 #pragma unroll
@@ -85,8 +91,8 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
             if (mirror)
                 data.neighbor = cell;
             data.rotates = mirror || stencil.metric.periodic.Rotates(data.face);
-            const auto rotation = mirror ? stencil.metric.boundaryFlags.Reflection(data.face) : data.rotates ? stencil.metric.periodic.OtherRotation(data.face, data.side)
-                                                                                                             : Eigen::Matrix3d::Identity().eval();
+            const auto rotation = mirror ? GradientBoundaryReflection(stencil, data.face) : data.rotates ? stencil.metric.periodic.OtherRotation(data.face, data.side)
+                                                                                                         : Eigen::Matrix3d::Identity().eval();
             for (int d = 0; d < 3; ++d)
                 for (int k = 0; k < 3; ++k)
                     data.rotation[d * 3 + k] = rotation(d, k);
@@ -111,8 +117,7 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
                 const auto result = PrepareCompactGradientFace(stencil, means, 0, data.face, producer.gas, CheckInverse);
                 if (!result && characteristicStatus)
                     characteristicStatus = result.status.At(cell, data.face);
-                const auto parents = stencil.topology.FaceCells(data.face);
-                if (result && result.value.value[14] == 0 && (parents[0] == cell || parents[0] >= geometry.ownedCells))
+                if (result && result.value.value[14] == 0 && GradientCharacteristicCountOwner(stencil, data.face, cell, geometry.ownedCells))
                     ++characteristicFallbacks;
                 for (int k = 0; k < CompactGradientCharacteristics::Width; ++k)
                     prepared[s * BasisStride + k] = result.value.value[k];
