@@ -64,7 +64,8 @@ namespace DNDS::Cauchy::NonlinearDetail
         DNDS_check_throw_info(settings.linear.componentScaling == "meanState" && state.Width() == 5, "mean-state metric requires flow5");
         const auto read = state.Owned().Read();
         const auto metric = geometry.AcquireRead();
-        return MeanStateScales(read.View<Runtime::UniformTableRows>(), metric.HostView(), 5, 0, geometry.Communicator());
+        return metric.VisitCells([&](auto cells)
+                                 { return MeanStateScales(read.View<Runtime::UniformTableRows>(), cells, 5, 0, geometry.Communicator()); });
     }
 
     inline std::vector<real> LinearScales(const ImplicitSettings &settings, const EquationDofs &state,
@@ -79,6 +80,7 @@ namespace DNDS::Cauchy::NonlinearDetail
         const auto read = state.ReadOwned();
         const auto layout = read.ComponentLayout();
         const auto metric = geometry.AcquireRead();
-        return MeanStateScales(layout.View(), metric.HostView(), state.ComponentNumber(), first, geometry.Communicator());
+        return metric.VisitCells([&](auto cells)
+                                 { return MeanStateScales(layout.View(), cells, state.ComponentNumber(), first, geometry.Communicator()); });
     }
 }

@@ -51,6 +51,7 @@ namespace DNDS::Cauchy::CPU
     {
         (void)OMP::SumRows(values.RowCount(), sum, partials, [&](index iCell, SpanView<real> local) -> NumericalStatus
                            {
+            if (!metric.IsActive(iCell)) return {};
             const real volume = metric.GetCellVol(iCell);
             local[components] += volume;
             for (index j = 0; j < components; ++j)
@@ -74,13 +75,15 @@ namespace DNDS::Cauchy::CPU
         OMP::ForRows(0, input.RowCount(), [&](index iCell)
                      {
             for (index j = 0; j < components; ++j)
-                output(iCell, j) = input(iCell, j) / metric.GetCellVol(iCell); });
+                output(iCell, j) = metric.IsActive(iCell) ? input(iCell, j) / metric.GetCellVol(iCell) : 0; });
     }
     template <class Input, class Metric>
     NumericalStatus AccumulateVolumeNorm(Input values, const Metric &metric, index components, int normOrder, SpanView<real> sum) noexcept
     {
         for (index iCell = 0; iCell < values.RowCount(); ++iCell)
         {
+            if (!metric.IsActive(iCell))
+                continue;
             const real volume = metric.GetCellVol(iCell);
             sum[components] += volume;
             for (index j = 0; j < components; ++j)

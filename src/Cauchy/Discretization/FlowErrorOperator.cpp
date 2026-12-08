@@ -25,14 +25,15 @@ namespace DNDS::Cauchy
 #endif
         Data(FiniteVolume spatial, R::ExecutionContext where) : plan(std::move(spatial)), context(where)
         {
-            DNDS_check_throw_info(plan.Device() == context.device && !plan.Equation().HasMixture(), "flow error operator requires matching placement and perfect gas");
+            DNDS_check_throw_info(plan.Device() == context.device && !plan.Equation().HasMixture() && !plan.Equation().IsACM(), "flow error operator requires matching placement and compressible perfect gas");
+            constexpr int order = Geom::Elem::INT_ORDER_MAX;
+            if (plan.Metrics().IsCartesian() || context.device != R::Device::Host())
+                geometry.emplace(plan.Metrics().WithCellQuadratures({{order, false, true, true}}, context));
             if (context.device == R::Device::Host())
                 return;
 #ifdef DNDS_USE_CUDA
             DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "unsupported flow error backend");
             const index rows = plan.Metrics().NumCell();
-            constexpr int order = Geom::Elem::INT_ORDER_MAX;
-            geometry.emplace(plan.Metrics().WithCellQuadratures({{order, false, true, true}}, context));
             partial = R::Array<CUDA::FlowErrorReduction>(R::RowLayout::Dense(CUDA::StateReductionScratchRows(rows), 1), context.device);
             result = R::Array<CUDA::FlowErrorReduction>(R::RowLayout::Dense(1, 1), context.device);
             completed = R::Array<unsigned int>(R::RowLayout::Dense(1, 1), context.device);
@@ -65,11 +66,12 @@ namespace DNDS::Cauchy
             (retained->context.device == R::Device::Host() || stream.Context().stream == retained->context.stream) && state.Device() == retained->context.device &&
             state.Space().Same(retained->plan.Metrics().Space()) && std::isfinite(time), "flow error stream or state differs");
         const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(retained->plan.Metrics().AcquireRead(stream.Context()));
+        const auto quadrature = retained->geometry ? std::make_shared<CFV::CellQuadratureRead>(retained->geometry->AcquireVolumeQuadratureRead(Geom::Elem::INT_ORDER_MAX, stream.Context())) : nullptr;
         const auto gas = retained->plan.Equation().Gas();
         const auto frame = retained->plan.Motion().At(time);
         if (retained->context.device == R::Device::Host())
         {
-            const auto mesh = std::make_shared<Geom::MeshReadAccess>(retained->plan.AcquireMeshRead(Geom::MeshReadRequirements::CellFlux()));
+            const auto mesh = !retained->plan.Metrics().IsCartesian() ? std::make_shared<Geom::MeshReadAccess>(retained->plan.AcquireMeshRead(Geom::MeshReadRequirements::CellFlux())) : nullptr;
             retained->workers.resize(OMP::DistributedThreads(), NumericalResult<CPU::FlowErrorStatistics>{CPU::FlowErrorStatistics{}});
             const auto result = std::make_shared<NumericalResult<CPU::FlowErrorStatistics>>(CPU::FlowErrorStatistics{});
             EquationArrayOperands::Inputs inputs;
@@ -77,11 +79,21 @@ namespace DNDS::Cauchy
             index flowBlock = -1;
             for (index i = 0; i < state.BlockNumber(); ++i) if (state.Schema().blocks[i].name == "flow") flowBlock = i;
             DNDS_check_throw_info(flowBlock >= 0, "flow error needs a flow block");
-            R::SubmitArrayBatch(engine, stream, [retained, geometry, mesh, mean, flowBlock, result, profile, primitive, gas, frame, time](auto, auto input, auto)
+            R::SubmitArrayBatch(engine, stream, [retained, geometry, quadrature, mesh, mean, flowBlock, result, profile, primitive, gas, frame, time](auto, auto input, auto)
             {
                 const EquationArrayOperands::Binding::ReadBlocks blocks{mean, input};
-                *result = CPU::MeasureFlowError(mesh->HostView(), geometry->HostView(), blocks.Block(flowBlock).owned,
-                    profile, primitive, gas, time, frame, {retained->workers.data(), index(retained->workers.size())});
+                if (mesh)
+                    *result = CPU::MeasureFlowError(mesh->HostView(), geometry->HostView(), blocks.Block(flowBlock).owned,
+                        profile, primitive, gas, time, frame, {retained->workers.data(), index(retained->workers.size())});
+                else
+                    quadrature->VisitTyped([&](auto points) { geometry->VisitCells([&](auto cells) {
+                        using Q = decltype(points); using C = decltype(cells);
+                        if constexpr ((std::is_same_v<Q, CFV::StoredCellQuadratureView> && std::is_same_v<C, CFV::StoredFiniteVolumeCellView>) ||
+                                      (std::is_same_v<Q, CFV::CartesianCellQuadratureView<2>> && std::is_same_v<C, CFV::CartesianFiniteVolumeCellView<2>>) ||
+                                      (std::is_same_v<Q, CFV::CartesianCellQuadratureView<3>> && std::is_same_v<C, CFV::CartesianFiniteVolumeCellView<3>>))
+                            *result = CPU::MeasureFlowError(points, cells, blocks.Block(flowBlock).owned, profile, primitive, gas, time, frame,
+                                {retained->workers.data(), index(retained->workers.size())});
+                        else DNDS_check_throw_info(false, "flow error quadrature differs from cell geometry"); }); });
             }, std::move(inputs), EquationArrayOperands::Outputs{});
             engine.Synchronize();
             const auto value = RequireNumericalSuccess(*result, "flow error oracle");
@@ -91,13 +103,17 @@ namespace DNDS::Cauchy
         {
 #ifdef DNDS_USE_CUDA
             const auto parameters = PrepareFlowProfile(profile);
-            const auto &rule = retained->geometry->VolumeQuadrature(Geom::Elem::INT_ORDER_MAX);
-            R::SubmitArrays(engine, stream, [retained, geometry, parameters, primitive, gas, frame = frame.KernelParameters(), time](auto context, auto means, auto offsets, auto points, auto weights, auto partial, auto result, auto completed)
+            R::SubmitArrays(engine, stream, [retained, geometry, quadrature, parameters, primitive, gas, frame = frame.KernelParameters(), time](auto context, auto means, auto partial, auto result, auto completed)
             {
-                CUDA::MeasureFlowError(context, {offsets, points, weights, geometry->View().cellVolume}, means,
-                    parameters, primitive, gas, frame, time, partial, result, completed);
-            }, R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::FixedRows<1>>(rule.Offsets()),
-                R::ReadAs<R::FixedRows<3>>(rule.Points()), R::ReadAs<R::FixedRows<1>>(rule.Weights()), R::WriteAs<R::FixedRows<1>>(retained->partial),
+                quadrature->VisitTyped([&](auto points) {
+                    using Q = decltype(points);
+                    CUDA::TypedFlowProfileQuadrature<Q> sampling{points, {}};
+                    if constexpr (std::is_same_v<Q, CFV::StoredCellQuadratureView>)
+                        geometry->VisitCells([&](auto cells) {
+                            if constexpr (std::is_same_v<decltype(cells), CFV::StoredFiniteVolumeCellView>) sampling.storedVolumes = cells.volume;
+                            else DNDS_check_throw_info(false, "stored flow error quadrature differs from cell geometry"); });
+                    CUDA::MeasureFlowError(context, sampling, means, parameters, primitive, gas, frame, time, partial, result, completed); });
+            }, R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::WriteAs<R::FixedRows<1>>(retained->partial),
                 R::WriteAs<R::FixedRows<1>>(retained->result), R::WriteAs<R::FixedRows<1>>(retained->completed));
             for (const auto &reduction : retained->sums)
                 reduction->Submit(engine, stream);
@@ -119,6 +135,7 @@ namespace DNDS::Cauchy
             collectives.Reduce<R::Reduction::Sum>(SpanView<real>{errors[1].data(), 5});
             collectives.Reduce<R::Reduction::Max>(SpanView<real>{errors[2].data(), 5});
         }
+        DNDS_check_throw_info(std::isfinite(volume) && volume > 0, "flow error requires positive global active volume");
         for (int j = 0; j < 5; ++j)
         {
             errors[0][j] /= volume;

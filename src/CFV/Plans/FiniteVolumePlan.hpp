@@ -6,6 +6,7 @@
 #include "CFV/Plans/CellQuadratureRead.hpp"
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
 #include "CFV/Plans/CartesianPointBasisView.hpp"
+#include "CFV/Plans/FiniteVolumeCellView.hpp"
 
 #include "DNDS/Algebra/DofField.hpp"
 #include "DNDS/Config/ConfigParam.hpp"
@@ -228,6 +229,7 @@ namespace DNDS::CFV
     {
         std::shared_ptr<Detail::FiniteVolumeReadData> _source;
         std::variant<FiniteVolumeHostView, CartesianFiniteVolumeView<2>, CartesianFiniteVolumeView<3>> _view;
+        index _ownedCells = 0;
         explicit FiniteVolumeRead(std::shared_ptr<const Detail::FiniteVolumeData> data, Runtime::ExecutionContext context);
         void CheckReadable() const;
         friend class FiniteVolumePlan;
@@ -249,6 +251,25 @@ namespace DNDS::CFV
         {
             CheckReadable();
             return std::visit(std::forward<F>(fn), _view);
+        }
+        /// Project only cell measure and activity from this retained read.
+        /// No extra leases, allocations, transfers or per-cell metrics are
+        /// created. Complete/Wait seals this projection with all other views.
+        /// The callback receives a temporary descriptor; copy it when needed,
+        /// and retain this read through every use of its borrowed values.
+        template <class F>
+        decltype(auto) VisitCells(F &&fn) const
+        {
+            CheckReadable();
+            return std::visit([&](const auto &view) -> decltype(auto)
+                              {
+                using View = std::decay_t<decltype(view)>;
+                if constexpr (std::is_same_v<View, FiniteVolumeHostView>)
+                    return std::forward<F>(fn)(StoredFiniteVolumeCellView{view.cellVolume, _ownedCells});
+                else if constexpr (std::is_same_v<View, CartesianFiniteVolumeView<2>>)
+                    return std::forward<F>(fn)(CartesianFiniteVolumeCellView<2>{CartesianCellGeometryView<2>::From(view.mesh), view.activeFaces.active});
+                else
+                    return std::forward<F>(fn)(CartesianFiniteVolumeCellView<3>{CartesianCellGeometryView<3>::From(view.mesh), view.activeFaces.active}); }, _view);
         }
         void Complete(Runtime::Completion completion);
         void Wait();

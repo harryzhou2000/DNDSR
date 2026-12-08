@@ -117,7 +117,7 @@ namespace DNDS::Cauchy
             _problem.finiteVolume.Reductions().LocalStage([&]
                                                           {
                 if (!_execution.meanCheck)
-                    _execution.meanCheck.emplace(_problem.finiteVolume.Metrics().Space(), *_problem.admissibility,
+                    _execution.meanCheck.emplace(_problem.finiteVolume.Metrics(), *_problem.admissibility,
                                                  _execution.ComputeStream().Context());
                 valid = bool(_execution.meanCheck->Evaluate(_execution.Engine(), _execution.ComputeStream(), state)); });
             return _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(valid);

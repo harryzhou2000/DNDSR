@@ -2,6 +2,7 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Core/OperatorSchedule.hpp"
+#include "Cauchy/Core/TimeStageOperators.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeStateKernels.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Discretization/FiniteVolumeAuxiliaryInternal.hpp"
@@ -256,9 +257,16 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(std::isfinite(cfl) && cfl > 0, "positive CFL required");
             ValidateAuxValues(state, values, time);
             DNDS_check_throw_info(values.cellSpectralSum, "CFL selection requires prepared cell spectral sums");
-            const auto geometry = Metrics().AcquireRead(); const auto metric = geometry.HostView();
-            const auto read = values.cellSpectralSum->Owned().Read(); const auto sums = read.View<R::UniformTableRows>();
-            dt = RequireNumericalSuccess(CPU::MinimumStableStep(sums, metric, cfl), "MinimumStableStep"); });
+            R::EagerEngine engine;
+            R::ExecutionStream stream;
+            if (Device() == R::Device::Host()) stream = engine.CreateCPUStream();
+#ifdef DNDS_USE_CUDA
+            else stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+#else
+            else DNDS_check_throw_info(false, "CUDA stable-step selection is not compiled");
+#endif
+            const TimeStageOperators operation(Metrics(), stream.Context());
+            dt = operation.MinimumStableStep(engine, stream, values.cellSpectralSum->Owned(), cfl); });
         dt = Reductions().Value<Runtime::Reduction::Min>(dt);
         return dt;
     }

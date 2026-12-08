@@ -39,6 +39,7 @@ namespace DNDS::CFV
             return result;
         }
         DNDS_DEVICE_CALLABLE real CellSide(index cell) const { return Geometry().CellSide(cell); }
+        DNDS_DEVICE_CALLABLE real CellVolume(index cell) const { return Geometry().CellVolume(cell); }
         DNDS_DEVICE_CALLABLE real CellJacobian(index cell) const { return Geometry().CellJacobian(cell); }
         DNDS_DEVICE_CALLABLE Geom::Cartesian::Point<dim> CellPoint(index cell, const Geom::Cartesian::Point<dim> &reference) const
         {

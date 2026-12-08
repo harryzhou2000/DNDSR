@@ -54,6 +54,21 @@ with a checked exception instead of allocating a compatibility metric cache.
 `MeshOwnerFacade()` retains access to the concrete owner through its setup
 visitor. Explicit scalar cell getters work on either host backend.
 
+`FiniteVolumeRead::VisitCells` projects cell-only access from that same retained
+read. The stored projection borrows the existing volume array and owned-row
+count; the Cartesian projection borrows compact geometry and the existing
+solid activity flags. Both expose `NumCell`, `NumCellProc`, `IsActive` and
+`GetCellVol`. The callback receives a temporary descriptor, which may be copied
+for a kernel only while the enclosing read remains alive and unsealed. No
+additional owner, transfer, face descriptor or per-cell metric array is created.
+
+Cell numerical kernels must test activity before reading physical input. Hole
+volume remains its positive geometric volume. Reductions exclude holes; defect,
+rate and inverse-pseudo-time outputs are zero, and limiter alpha is one. A new
+stage/correction result copies the reference/mean hole state without physical
+arithmetic; an in-place pressure shift leaves hole bytes unchanged. These are
+cell eligibility rules, independent of an equation component-selection mask.
+
 ## Dependency and profile boundaries
 
 `CellWorkPartition()` preserves the existing unstructured node-star policy.
@@ -91,8 +106,9 @@ They do not read unused hole means, coefficients, targets or indicators.
 `SameNumericalDomain` checks the field identity and retained activity, including
 across placement. Borrowed reads pin geometry and activity until completion.
 Geom mask/incidence storage is distinct from the zero per-cell CFV metric and
-matrix payload. Solver active-only reductions, held states and identity
-implicit rows still require their Cauchy integration.
+matrix payload. Cauchy cell reductions, diagnostics, initialization and time
+operators use the borrowed cell projection. This does not admit Domain evolution:
+identity implicit rows and the remaining solver consumers need separate coverage.
 
 Root boundary label zero is allowed at the standalone CFV layer, where the
 caller supplies explicit boundary packets; it can also name a weight override

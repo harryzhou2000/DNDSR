@@ -85,14 +85,15 @@ namespace DNDS::Cauchy
         std::vector<real> bounds(size_t(width), 0);
         Inputs inputs;
         const auto means = AddInput(mean, inputs);
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(retained->metrics.AcquireRead(context));
         if (context.device == R::Device::Host())
         {
             const auto buffer = std::make_shared<std::vector<real>>(size_t(width + width * OMP::DistributedThreads()));
-            R::SubmitArrayBatch(engine, stream, [means, buffer, width](auto, auto input, auto)
+            R::SubmitArrayBatch(engine, stream, [geometry, means, buffer, width](auto, auto input, auto)
                                 {
                 const auto components = means.Components(input);
-                CPU::MeasureStateBounds(components.View(), {buffer->data(), width},
-                                        {buffer->data() + width, index(buffer->size()) - width}); }, std::move(inputs), Outputs{});
+                geometry->VisitCells([&](auto cells) { CPU::MeasureStateBounds(components.View(), cells, {buffer->data(), width},
+                                        {buffer->data() + width, index(buffer->size()) - width}); }); }, std::move(inputs), Outputs{});
             stream.Record().WaitHost();
             std::copy_n(buffer->begin(), width, bounds.begin());
         }
@@ -101,8 +102,9 @@ namespace DNDS::Cauchy
         {
             mean.CoupledField();
             PrepareBounds();
-            R::SubmitArrayBatch(engine, stream, [retained, means](auto launch, auto input, auto, auto partial, auto result, auto completed)
-                                { CUDA::MeasureStateBounds(launch, Table(input[means.firstSlot]), partial, result, completed); }, std::move(inputs), Outputs{}, std::make_tuple(R::WriteAs<R::TableRows>(*retained->boundsPartial), R::WriteAs<R::TableRows>(*retained->boundsResult), R::WriteAs<R::FixedRows<1>>(retained->completed)));
+            R::SubmitArrayBatch(engine, stream, [retained, geometry, means](auto launch, auto input, auto, auto partial, auto result, auto completed)
+                                { geometry->VisitCells([&](auto cells)
+                                                       { CUDA::MeasureStateBounds(launch, Table(input[means.firstSlot]), cells, partial, result, completed); }); }, std::move(inputs), Outputs{}, std::make_tuple(R::WriteAs<R::TableRows>(*retained->boundsPartial), R::WriteAs<R::TableRows>(*retained->boundsResult), R::WriteAs<R::FixedRows<1>>(retained->completed)));
             retained->boundsMaximum->Submit(engine, stream);
             stream.Record().WaitHost();
             const auto host = retained->boundsResult->To(R::Device::Host(), context);
@@ -153,9 +155,9 @@ namespace DNDS::Cauchy
                 for (index iBlock = 0; iBlock < means.state.BlockNumber(); ++iBlock)
                     if (means.state.Schema().blocks[iBlock].name == "species") species = blocks.Block(iBlock);
                 const auto components = rhs.Components(input);
-                result->status = CPU::AccumulateStateDiagnostics(blocks.Block(flowBlock), species, components.View(), geometry->HostView(),
+                result->status = geometry->VisitCells([&](auto cells) { return CPU::AccumulateStateDiagnostics(blocks.Block(flowBlock), species, components.View(), cells,
                     {workers.data(), index(workers.size())},
-                    {result->values.data(), index(result->values.size())}); }, std::move(inputs), Outputs{});
+                    {result->values.data(), index(result->values.size())}); }); }, std::move(inputs), Outputs{});
             engine.Synchronize();
             RequireNumericalSuccess(result->status, "AccumulateStateDiagnostics");
             if (retained->equation.IsACM())
@@ -166,8 +168,9 @@ namespace DNDS::Cauchy
         mean.CoupledField();
         residual.CoupledField();
         R::SubmitArrayBatch(engine, stream, [retained, geometry, means, rhs](auto context, auto input, auto, auto partial, auto result, auto completed)
-                            { CUDA::AccumulateStateDiagnostics(context, Table(input[means.firstSlot]), Table(input[rhs.firstSlot]),
-                                                               geometry->View().cellVolume, retained->equation.IsACM() ? std::nullopt : std::optional{retained->equation.Gas()}, partial, result, completed); }, std::move(inputs), Outputs{}, std::make_tuple(R::WriteAs<R::FixedRows<1>>(retained->partial), R::WriteAs<R::FixedRows<1>>(retained->result), R::WriteAs<R::FixedRows<1>>(retained->completed)));
+                            { geometry->VisitCells([&](auto cells)
+                                                   { CUDA::AccumulateStateDiagnostics(context, Table(input[means.firstSlot]), Table(input[rhs.firstSlot]),
+                                                                                      cells, retained->equation.IsACM() ? std::nullopt : std::optional{retained->equation.Gas()}, partial, result, completed); }); }, std::move(inputs), Outputs{}, std::make_tuple(R::WriteAs<R::FixedRows<1>>(retained->partial), R::WriteAs<R::FixedRows<1>>(retained->result), R::WriteAs<R::FixedRows<1>>(retained->completed)));
         engine.Synchronize();
         const auto host = retained->result.To(R::Device::Host(), stream.Context());
         const auto read = host.Read();

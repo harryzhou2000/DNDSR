@@ -218,17 +218,35 @@ namespace DNDS::Cauchy
     }
     void FiniteVolume::Initialize(EquationDofs &state, const FlowProfileSettings &profile, const FlowState &primitive) const
     {
-        state.RequireSchema(_data->equation.Schema());
-        DNDS_check_throw_info(!_data->equation.HasMixture() && !_data->equation.HasRANS() && state.ComponentNumber() == 5,
-                              "analytic flow-profile initialization currently requires a pure flow5 equation");
         Metrics().Communication()->LocalStage([&]
                                               {
-            auto meshRead = _data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-            const auto mesh = meshRead.HostView();
-            auto write = state.WriteOwned();
-            const auto flow = write.Block("flow");
+            state.RequireSchema(_data->equation.Schema());
+            DNDS_check_throw_info(!_data->equation.HasMixture() && !_data->equation.HasRANS() && state.ComponentNumber() == 5,
+                                  "analytic flow-profile initialization currently requires a pure flow5 equation");
+            DNDS_check_throw_info(Device() == R::Device::Host() && state.Device() == Device() &&
+                                      state.Space().Same(Metrics().Space()),
+                                  "flow profile initialization requires matching host geometry and state");
             const auto frame = _data->motion.At(0);
-            RequireNumericalSuccess(CPU::InitializeFlowProfile(mesh, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization"); });
+            if (_data->geometry.IsCartesian())
+            {
+                const auto baseline = frame.LocalState(_data->equation.Gas().Conservative(primitive));
+                DNDS_check_throw_info(_data->equation.Gas().Admissible(baseline), "flow profile baseline is not admissible");
+                constexpr int order = Geom::Elem::INT_ORDER_MAX;
+                const auto prepared = Metrics().WithCellQuadratures({{order, false, true, true}});
+                const auto quadrature = prepared.AcquireVolumeQuadratureRead(order);
+                auto write = state.WriteOwned();
+                const auto flow = write.Block("flow");
+                quadrature.VisitTyped([&](const auto &rule)
+                                      { RequireNumericalSuccess(CPU::InitializeFlowProfile(rule, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization"); });
+            }
+            else
+            {
+                auto meshRead = _data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+                const auto mesh = meshRead.HostView();
+                auto write = state.WriteOwned();
+                const auto flow = write.Block("flow");
+                RequireNumericalSuccess(CPU::InitializeFlowProfile(mesh, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization");
+            } });
     }
     std::array<FlowState, 3> FiniteVolume::Error(const EquationDofs &state, const FlowProfileSettings &profile, const FlowState &primitive, real time,
                                                  std::optional<R::ExecutionStream> stream) const
@@ -326,7 +344,7 @@ namespace DNDS::Cauchy
 #else
             else DNDS_check_throw_info(false, "CUDA admissibility is not compiled");
 #endif
-            MeanStateCheck check(state.Space(), policy, stream.Context());
+            MeanStateCheck check(Metrics(), policy, stream.Context());
             valid = bool(check.Evaluate(engine, stream, state)); });
         valid = Reductions().Value<R::Reduction::Min>(valid);
         return valid;

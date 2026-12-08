@@ -137,6 +137,7 @@ namespace DNDS::CFV
     FiniteVolumeRead::FiniteVolumeRead(std::shared_ptr<const Detail::FiniteVolumeData> data, R::ExecutionContext context)
         : _source(std::make_shared<Detail::FiniteVolumeReadData>(std::move(data), context))
     {
+        _ownedCells = _source->data->cells.NumOwned();
         std::visit([&](const auto &payload)
                    {
             using Payload = std::decay_t<decltype(payload)>;

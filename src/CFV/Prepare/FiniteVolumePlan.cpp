@@ -572,7 +572,11 @@ namespace DNDS::CFV
     const R::Array<real> &FiniteVolumePlan::CellBarycenters() const { return _data->Unstructured().cellBary; }
     const R::Array<real> &FiniteVolumePlan::CellScales() const { return _data->Unstructured().cellScale; }
     const R::Array<real> &FiniteVolumePlan::CellMaxLenScale() const { return _data->Unstructured().cellMaxLenScale; }
-    const R::Array<real> &FiniteVolumePlan::CellSmoothScaleFactors() const { return _data->Unstructured().cellSmoothScaleFactors; }
+    const R::Array<real> &FiniteVolumePlan::CellSmoothScaleFactors() const
+    {
+        static const R::Array<real> absent;
+        return _data->IsUnstructured() ? _data->Unstructured().cellSmoothScaleFactors : absent;
+    }
     const R::Array<real> &FiniteVolumePlan::FacePenaltyDistances() const { return _data->Unstructured().facePenaltyDistances; }
     const std::optional<WallDistanceSamples> &FiniteVolumePlan::WallDistance() const
     {

@@ -62,14 +62,15 @@ namespace DNDS::Cauchy
         AgreeStepControls(Reductions(), dt, relax, scale, compressionPower);
         PhysicalStepLimit result{dt};
         const auto geometry = Metrics().AcquireRead();
-        const auto metric = geometry.HostView();
         MPI::LocalStage(mpi, [&]
                         {
             const auto meanRead = state.ReadOwned(), rhsRead = residual.ReadOwned();
             const auto meanLayout = meanRead.ComponentLayout(), rhsLayout = rhsRead.ComponentLayout();
             const auto mean = meanLayout.View(), rhs = rhsLayout.View();
-            const auto resultLocal = RequireNumericalSuccess(CPU::LimitPhysicalStepRows(mean, rhs, metric, thermal, dt, relax, scale, compressionPower), "LimitPhysicalStepRows");
-            result.limitedCells = resultLocal.first; result.minimumAlpha = resultLocal.second; });
+            geometry.VisitCells([&](const auto &cells)
+                                {
+                const auto resultLocal = RequireNumericalSuccess(CPU::LimitPhysicalStepRows(mean, rhs, cells, thermal, dt, relax, scale, compressionPower), "LimitPhysicalStepRows");
+                result.limitedCells = resultLocal.first; result.minimumAlpha = resultLocal.second; }); });
         ReduceStepLimit(result, Reductions());
         return result;
     }

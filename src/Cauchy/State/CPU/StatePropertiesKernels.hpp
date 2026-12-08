@@ -6,6 +6,7 @@
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "DNDS/Algebra/DofComponentView.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "CFV/Plans/FiniteVolumeCellView.hpp"
 namespace DNDS::Cauchy::CPU
 {
     /// Point-sized private state; the operator reserves contexts before teams.
@@ -21,6 +22,8 @@ namespace DNDS::Cauchy::CPU
     /// unused rows (e.g. physical boundaries in an interface-only packet).
     NumericalStatus ValidateMeanState(EquationLayoutView<const real>, AdmissibilityView,
                                       Runtime::ArrayView<const uint8_t, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> activeRows = {}) noexcept;
+    template <class Cells>
+    NumericalStatus ValidateMeanState(EquationLayoutView<const real>, AdmissibilityView, Cells) noexcept;
     NumericalStatus RefreshDerivedRows(EquationBlockArrayView<const real> flow, EquationBlockArrayView<const real> species,
                                        Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> output,
                                        std::array<int, DerivedQuantityNumber> columns, bool useTemperatureGuess, PointEvaluator &,
@@ -38,4 +41,14 @@ namespace DNDS::Cauchy::CPU
                                                SpanView<StatePropertiesWorker>, SpanView<real>) noexcept;
     /// Rank-local interleaved (-min,max) pairs. One scratch row per worker.
     void MeasureStateBounds(Algebra::DofComponentView<const real>, SpanView<real> result, SpanView<real> scratch) noexcept;
+    template <class Cells>
+    void MeasureStateBounds(Algebra::DofComponentView<const real>, Cells, SpanView<real>, SpanView<real>) noexcept;
+    template <class Cells>
+    NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView, std::optional<EquationBlockReadView>,
+                                               Algebra::DofComponentView<const real>, Cells,
+                                               PointEvaluator &, SpanView<real>, index begin = 0, index end = -1) noexcept;
+    template <class Cells>
+    NumericalStatus AccumulateStateDiagnostics(EquationBlockReadView, std::optional<EquationBlockReadView>,
+                                               Algebra::DofComponentView<const real>, Cells,
+                                               SpanView<StatePropertiesWorker>, SpanView<real>) noexcept;
 }

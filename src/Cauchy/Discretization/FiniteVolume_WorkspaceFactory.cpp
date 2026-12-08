@@ -36,6 +36,8 @@ namespace DNDS::Cauchy
             for (auto &value : fractions) value *= primitive[0];
             auto evaluator = _data->equation.MakePointEvaluator(workers ? workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}, {});
             const auto value = _data->motion.At(0).LocalState(evaluator.FromPrimitive(primitive, {fractions.data(), int(fractions.size())}, temperature));
+            if (Metrics().IsCartesian())
+                DNDS_check_throw_info(PrepareAdmissibility(workers).View().Admissible(value), "Cartesian initialization baseline is inadmissible");
             // Resolve/validate EOS input before obtaining any state writer.
             auto output = state.WriteOwned();
             const auto flow = output.Block("flow");
