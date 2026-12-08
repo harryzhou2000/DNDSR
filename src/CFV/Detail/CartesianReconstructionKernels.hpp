@@ -29,6 +29,7 @@ namespace DNDS::CFV::Detail
         Runtime::ArrayView<const LocalIndex> boundaryFaces;
         Runtime::ArrayView<const index> selected;
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
+        Runtime::ArrayView<const uint8_t> sampleActive;
         Runtime::PairReadView<real> mean, coefficients;
         Runtime::ArrayView<const real> boundary, target, alpha;
         Runtime::ArrayView<real> output;
@@ -40,7 +41,7 @@ namespace DNDS::CFV::Detail
 
         DNDS_DEVICE_CALLABLE bool ValidPenalty(index cell) const
         {
-            return CartesianPenaltyValid(target, alpha, cell);
+            return !geometry.IsActive(cell) || CartesianPenaltyValid(target, alpha, cell);
         }
 
         DNDS_DEVICE_CALLABLE index Position(index cell) const
@@ -51,6 +52,9 @@ namespace DNDS::CFV::Detail
         template <bool Ordered, bool Limited>
         DNDS_DEVICE_CALLABLE bool SweepCell(index cell, WorkerRowRanges worker = {}) const
         {
+            if (!geometry.IsActive(cell))
+                return true;
+            const auto topology = geometry.NumericalTopology();
             const real penalty = Limited ? alpha(cell, 0) : 0;
             const real scale = Limited ? relaxation * (1 - penalty) : relaxation;
             if constexpr (Limited)
@@ -69,15 +73,15 @@ namespace DNDS::CFV::Detail
                     }
                     return true;
                 }
-            const auto entry = bank.Select(geometry.mesh, cell);
-            const auto faces = geometry.mesh.CellFaces(cell);
+            const auto entry = bank.Select(topology, cell);
+            const auto faces = topology.Faces(cell);
             for (index component = 0; component < components; ++component)
             {
                 real rhs[19]{};
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
-                    const index face = faces[slot], neighbor = geometry.mesh.OtherCell(cell, face);
-                    const index ordinal = bank.RawFaceOrdinal(entry, geometry.mesh, cell, face);
+                    const index face = faces[slot], neighbor = topology.Other(cell, face, rowsize(slot));
+                    const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
                     if (neighbor != UnInitIndex)
                     {
                         bool completed = false;
@@ -166,6 +170,8 @@ namespace DNDS::CFV::Detail
             const index cell = cells(row, 0);
             if (cell < 0 || cell >= geometry.mesh.localCells)
                 return false;
+            if (!sampleActive(cell, 0))
+                return false;
             for (int axis = 0; axis < 3; ++axis)
                 if (!std::isfinite(points(row, axis)))
                     return false;
@@ -188,6 +194,8 @@ namespace DNDS::CFV::Detail
 
     void LaunchCartesianSweep(Runtime::ExecutionContext, CartesianReconstructionKernelView<2>, Runtime::ArrayView<int>);
     void LaunchCartesianSweep(Runtime::ExecutionContext, CartesianReconstructionKernelView<3>, Runtime::ArrayView<int>);
+    void LaunchCartesianCommit(Runtime::ExecutionContext, Runtime::ArrayView<const uint8_t>, Runtime::ArrayView<const real>,
+                               Runtime::ArrayView<real>, Runtime::ArrayView<const int>);
     void LaunchCartesianSample(Runtime::ExecutionContext, CartesianReconstructionKernelView<2>, Runtime::ArrayView<const index>,
                                Runtime::ArrayView<const real>, int, bool, Runtime::ArrayView<int>);
     void LaunchCartesianSample(Runtime::ExecutionContext, CartesianReconstructionKernelView<3>, Runtime::ArrayView<const index>,

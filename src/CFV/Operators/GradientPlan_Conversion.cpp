@@ -15,7 +15,7 @@ namespace DNDS::CFV
         const index gradientWidth = toCoefficients ? source.Width() : destination.Width();
         const index coefficientWidth = toCoefficients ? destination.Width() : source.Width();
         DNDS_check_throw_info(gradientWidth > 0 && gradientWidth % dimension == 0 && modes >= dimension &&
-                                  coefficientWidth == (gradientWidth / dimension) * modes && reconstruction.Space().Same(_data->metrics.Space()) &&
+                                  coefficientWidth == (gradientWidth / dimension) * modes && reconstruction.MigrationMetrics().SameNumericalDomain(_data->metrics) &&
                                   (!toCoefficients || !ghost),
                               "linear gradient conversion has incompatible shape or row space");
         _data->metrics.ValidateField(source, source.Width());

@@ -2,19 +2,11 @@
 
 #include "Geom/Access/EntityField.hpp"
 #include "Geom/Access/MeshView.hpp"
+#include "ActiveCellFacesView.hpp"
 #include <functional>
 
 namespace DNDS::Geom::TreeOverset
 {
-    enum class ActiveFaceKind : uint8_t
-    {
-        Neighbor,
-        PhysicalBoundary,
-        OversetFar,
-        OversetHole,
-        PhysicalSolid
-    };
-
     /// Shared topology projection policy for an inactive interior neighbor.
     /// The callback reads preprepared local/ghost metadata only, never MPI.
     /// Overset remains the default for existing assembly callers.
@@ -28,49 +20,6 @@ namespace DNDS::Geom::TreeOverset
         Kind kind = Kind::Overset;
         uint64_t identity = 0;
         std::function<int32_t(index activeCell, index face, index inactiveCell)> physicalZone;
-    };
-
-    /// One incidence of a face on an active, owned cell. A hole is never an
-    /// ordinary neighbor: neighbor is present ONLY for Kind::Neighbor. slot and
-    /// back retain the original incidence, including self-periodic occurrences.
-    struct ActiveFaceIncidence
-    {
-        index face = UnInitIndex, neighbor = UnInitIndex;
-        rowsize slot = 0;
-        int32_t zone = 0;
-        ActiveFaceKind kind = ActiveFaceKind::PhysicalBoundary;
-        bool back = false;
-        DNDS_DEVICE_CALLABLE bool IsOverset() const { return kind == ActiveFaceKind::OversetFar || kind == ActiveFaceKind::OversetHole; }
-    };
-
-    struct ActiveFaceReceiver
-    {
-        index cell = UnInitIndex;
-        ActiveFaceIncidence incidence;
-    };
-
-    /// Borrowed CPU/device operator descriptor. Material cell/face numbering is
-    /// unchanged. Inactive owned rows have no operator incidences. The compact
-    /// owned list and every receiver are owned by the active CELL's rank, which
-    /// can differ from the original face owner. Retain Read through completion.
-    struct ActiveCellFacesView
-    {
-        Runtime::ArrayView<const uint8_t> active;
-        Runtime::ArrayView<const index> owned;
-        Runtime::ArrayView<const ActiveFaceIncidence> faces;
-        Runtime::ArrayView<const ActiveFaceReceiver> receivers;
-        index ownedCells = 0, localCells = 0;
-        const void *publicationIdentity = nullptr;
-        DNDS_DEVICE_CALLABLE bool IsActive(index localCell) const { return active(localCell, 0) != 0; }
-        DNDS_DEVICE_CALLABLE auto CellFaces(index ownedCell) const { return faces[ownedCell]; }
-        void ValidateDevice(Runtime::Device device) const
-        {
-            Runtime::ValidateViewDevices(device, active, owned, faces, receivers);
-            DNDS_check_throw_info(publicationIdentity && ownedCells >= 0 && localCells >= ownedCells &&
-                                      active.RowCount() == localCells && faces.RowCount() == ownedCells &&
-                                      active.Width() == 1 && owned.Width() == 1 && receivers.Width() == 1,
-                                  "invalid active-cell face read view");
-        }
     };
 
     /// Immutable topology/mask projection, with a native EntitySpace and one

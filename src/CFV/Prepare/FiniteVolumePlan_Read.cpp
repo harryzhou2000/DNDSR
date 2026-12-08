@@ -37,16 +37,19 @@ namespace DNDS::CFV
         struct CartesianMetricRead
         {
             typename Geom::Cartesian::CartesianTreeMesh<dim>::Read mesh;
+            Geom::TreeOverset::ActiveCellFaces::Read activity;
             R::Array<real>::ReadLease faceRule, cellRule;
             explicit CartesianMetricRead(const CartesianFiniteVolumeData<dim> &data, R::ExecutionContext context)
-                : mesh(data.space.Mesh().AcquireRead(context)), faceRule(data.faceRule.Read(context)), cellRule(data.cellRule.Read(context)) {}
+                : mesh(data.space.Mesh().AcquireRead(context)), activity(data.solid.Faces().AcquireRead(context)),
+                  faceRule(data.faceRule.Read(context)), cellRule(data.cellRule.Read(context)) {}
             CartesianFiniteVolumeView<dim> View(const CartesianFiniteVolumeData<dim> &data) const
             {
-                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints};
+                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, activity.View()};
             }
             void Complete(const R::Completion &completion)
             {
                 mesh.Complete(completion);
+                activity.Complete(completion);
                 faceRule.Complete(completion);
                 cellRule.Complete(completion);
             }

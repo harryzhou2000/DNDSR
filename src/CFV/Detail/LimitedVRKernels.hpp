@@ -2,6 +2,7 @@
 #include "CFV/Detail/LocalRows.hpp"
 #include "CFV/Detail/ReconstructionDeviceView.hpp"
 #include "CFV/Math/LimitedVR.hpp"
+#include "Geom/TreeOverset/ActiveCellFacesView.hpp"
 
 namespace DNDS::CFV::Detail
 {
@@ -23,23 +24,26 @@ namespace DNDS::CFV::Detail
                                   "LVR stored stencil extent differs from its boundary mask");
         }
         DNDS_DEVICE_CALLABLE index OwnedCells() const { return boundary.RowCount(); }
+        DNDS_DEVICE_CALLABLE bool IsActive(index) const { return true; }
         DNDS_DEVICE_CALLABLE index FaceCount(index cell) const { return offsets(cell + 1, 0) - offsets(cell, 0); }
         DNDS_DEVICE_CALLABLE index Neighbor(index cell, index slot) const { return neighbors(offsets(cell, 0) + slot, 0); }
         DNDS_DEVICE_CALLABLE bool BoundaryAdjacent(index cell) const { return boundary(cell, 0); }
     };
-    /// Borrow the canonical Cartesian topology directly. No offsets, packed
-    /// neighbors or boundary mask are materialized for the scalar operator.
+    /// Borrow the prepared fluid topology directly. No offsets, packed
+    /// neighbors or second activity mask are materialized for this operator.
     struct CartesianLimitedVRStencilView
     {
-        Runtime::ArrayView<const index> cellFaces, faceCells;
-        void ValidateDevice(Runtime::Device device) const { Runtime::ValidateViewDevices(device, cellFaces, faceCells); }
-        DNDS_DEVICE_CALLABLE index OwnedCells() const { return cellFaces.RowCount(); }
-        DNDS_DEVICE_CALLABLE index FaceCount(index cell) const { return cellFaces[cell].size(); }
+        Runtime::ArrayView<const uint8_t> active;
+        Runtime::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> faces;
+        void ValidateDevice(Runtime::Device device) const { Runtime::ValidateViewDevices(device, active, faces); }
+        DNDS_DEVICE_CALLABLE index OwnedCells() const { return faces.RowCount(); }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return active(cell, 0) != 0; }
+        DNDS_DEVICE_CALLABLE index FaceCount(index cell) const { return faces[cell].size(); }
         DNDS_DEVICE_CALLABLE index Neighbor(index cell, index slot) const
         {
-            const auto parents = faceCells[cellFaces(cell, slot)];
-            DNDS_HD_assert(parents[0] == cell || parents[1] == cell);
-            return parents[parents[0] == cell ? 1 : 0];
+            const auto other = faces(cell, slot).neighbor;
+            DNDS_HD_assert(other == UnInitIndex || IsActive(other));
+            return other;
         }
         DNDS_DEVICE_CALLABLE bool BoundaryAdjacent(index cell) const
         {

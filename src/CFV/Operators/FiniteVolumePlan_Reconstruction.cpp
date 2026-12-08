@@ -610,15 +610,20 @@ namespace DNDS::CFV
         CheckArray(transform.inverse, Metrics().NumFaceProc(), count * count);
         if (checkInverses)
         {
-            auto forward = transform.forward.Read(), inverse = transform.inverse.Read();
-            const auto left = forward.View<R::TableRows>(), right = inverse.View<R::TableRows>();
-            OMP::ForSetupRows(0, Metrics().NumFaceProc(), [&](index iFace)
-                              {
+            if (_data && _data->IsCartesian())
+                Detail::CartesianFinalizeCharacteristics(_data, transform);
+            else
+            {
+                auto forward = transform.forward.Read(), inverse = transform.inverse.Read();
+                const auto left = forward.View<R::TableRows>(), right = inverse.View<R::TableRows>();
+                OMP::ForSetupRows(0, Metrics().NumFaceProc(), [&](index iFace)
+                                  {
                 Matrix product(count, count);
                 const ConstMap L(left[iFace].data(), count, count), R(right[iFace].data(), count, count);
                 product.noalias() = L * R;
                 DNDS_check_throw_info(L.allFinite() && R.allFinite() && product.isApprox(Matrix::Identity(count, count), 1e-10),
                                       "face characteristic matrices must be finite mutual inverses"); });
+            }
         }
         transform.forwardVersion = transform.forward.Version();
         transform.inverseVersion = transform.inverse.Version();

@@ -13,6 +13,8 @@ namespace DNDS::CFV::Detail
                                                     GradientVectorRanges vectors, GradientField mean, GradientInput boundary,
                                                     GradientOutput raw, GradientOutput limited, bool barth, index cell)
     {
+        if (!plan.IsActive(cell))
+            return;
         Math::EvaluateGradientCell(plan, vectors, mean, boundary, raw, cell, mean.owned.Width());
         if (!barth)
             return;
@@ -51,6 +53,8 @@ namespace DNDS::CFV::Detail
                                                              GradientInput input, GradientOutput output, index row, index firstCell, index modes,
                                                              bool toCoefficients, index firstComponent, index componentCount)
     {
+        if (!plan.IsActive(firstCell + row))
+            return;
         const real half = .5 * plan.mesh.CellSide(firstCell + row);
         for (index component = firstComponent; component < firstComponent + componentCount; ++component)
         {

@@ -13,15 +13,22 @@ namespace DNDS::CFV
     {
         Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
+        Runtime::ArrayView<const uint8_t> active;
         int modes = 0, availableDerivatives = 0, cachedDerivatives = 0;
         bool identityAxes = true;
 
         void ValidateDevice(Runtime::Device device) const
         {
             mesh.ValidateDevice(device);
-            Runtime::ValidateViewDevices(device, parameters);
-            DNDS_check_throw_info(parameters.RowCount() == 1 && modes > 0 && availableDerivatives == modes + 1,
+            Runtime::ValidateViewDevices(device, parameters, active);
+            DNDS_check_throw_info(parameters.RowCount() == 1 && modes > 0 && availableDerivatives == modes + 1 &&
+                                      active.RowCount() == mesh.localCells && active.Width() == 1,
                                   "invalid Cartesian point-basis extent");
+        }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        {
+            DNDS_HD_assert(cell >= 0 && cell < mesh.localCells);
+            return active(cell, 0) != 0;
         }
         /// Select IdentityFrame outside the hot loop to eliminate the root
         /// rotation entirely for axis-aligned trees.
@@ -29,6 +36,7 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE Math::TaylorPointEvaluationT<Scalar> PreparePointInFrame(
             index cell, const std::array<real, 3> &point) const noexcept
         {
+            DNDS_HD_assert(IsActive(cell));
             const auto center = mesh.CellCenter(cell);
             std::array<real, 3> worldCenter{};
             for (int axis = 0; axis < dim; ++axis)

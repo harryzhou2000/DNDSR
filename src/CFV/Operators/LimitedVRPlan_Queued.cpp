@@ -19,6 +19,8 @@ namespace DNDS::CFV
 #endif
         auto topology = std::make_shared<Detail::LimitedVRTopologyRead>(_metrics, _neighbors, _boundary, stream.Context());
         const auto &selected = _regionRows.Get(region);
+        const auto outputOperand = _metrics.IsCartesian() ? R::ReadWriteAs<R::UniformTableRows>(output.Owned())
+                                                          : R::WriteAs<R::UniformTableRows>(output.Owned());
         topology->Visit([&](const auto &stencil)
                         { R::SubmitArrays(engine, stream, [topology, stencil, shape = selected.shape, parameters](R::ExecutionContext context, auto rows, auto scalar, auto scalarGhost, auto gate, auto gateGhost, auto prior, auto result)
                                           {
@@ -30,7 +32,7 @@ namespace DNDS::CFV
                             else
                                 Detail::LaunchLimitedVRSeeds(context, stencil, selection, scalars, gates, prior, result, parameters);
 #endif
-                            topology->Complete(R::Completion::Record(context)); }, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(meanScalars.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : meanScalars.Ghost()), R::ReadAs<R::UniformTableRows>(baseGates.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : baseGates.Ghost()), R::ReadAs<R::UniformTableRows>(previous), R::WriteAs<R::UniformTableRows>(output.Owned())); });
+                            topology->Complete(R::Completion::Record(context)); }, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::UniformTableRows>(meanScalars.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : meanScalars.Ghost()), R::ReadAs<R::UniformTableRows>(baseGates.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? _empty : baseGates.Ghost()), R::ReadAs<R::UniformTableRows>(previous), outputOperand); });
     }
     template <class Kernel, class... Writes>
     void LimitedVRPlan::QueueMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input,
@@ -71,7 +73,7 @@ namespace DNDS::CFV
                              Detail::LaunchLimitedVRMaximum(context, stencil, rows, source, result, active, excludeBoundary, saturatedOnly, caps, baseView, mergeMask);
 #endif
                      },
-                     R::WriteAs<R::UniformTableRows>(output.Owned()));
+                     _metrics.IsCartesian() ? R::ReadWriteAs<R::UniformTableRows>(output.Owned()) : R::WriteAs<R::UniformTableRows>(output.Owned()));
     }
     void LimitedVRPlan::PublishNeighborMaximum(R::EagerEngine &engine, const R::ExecutionStream &stream, const FVField &input,
                                                std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
@@ -99,6 +101,6 @@ namespace DNDS::CFV
                              Detail::LaunchPublishLimitedVRMaximum(context, stencil, rows, source, active, excludeBoundary, saturatedOnly, caps, baseView, mergeMask, prior, alpha, update);
 #endif
                      },
-                     R::ReadWriteAs<R::UniformTableRows>(history), R::WriteAs<R::FixedRows<1>>(penalty));
+                     R::ReadWriteAs<R::UniformTableRows>(history), _metrics.IsCartesian() ? R::ReadWriteAs<R::FixedRows<1>>(penalty) : R::WriteAs<R::FixedRows<1>>(penalty));
     }
 }

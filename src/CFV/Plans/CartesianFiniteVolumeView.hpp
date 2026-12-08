@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CFV/Plans/QuadratureLayout.hpp"
-#include "Geom/Cartesian/CartesianMeshView.hpp"
+#include "CFV/Plans/CartesianNumericalTopology.hpp"
 
 namespace DNDS::CFV
 {
@@ -14,10 +14,14 @@ namespace DNDS::CFV
         Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<4>> faceRule, cellRule;
         UniformQuadratureView<LocalIndex> facePoints, cellPoints;
+        Geom::TreeOverset::ActiveCellFacesView activeFaces;
+
+        DNDS_DEVICE_CALLABLE CartesianNumericalTopologyView<dim> NumericalTopology() const { return {mesh, activeFaces, false}; }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return NumericalTopology().IsActive(cell); }
 
         void ValidateDevice(Runtime::Device expected) const
         {
-            mesh.ValidateDevice(expected);
+            NumericalTopology().ValidateDevice(expected);
             Runtime::ValidateViewDevices(expected, faceRule, cellRule);
             facePoints.ValidateDevice(expected);
             cellPoints.ValidateDevice(expected);

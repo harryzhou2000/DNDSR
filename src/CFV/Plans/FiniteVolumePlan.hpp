@@ -33,6 +33,13 @@ namespace DNDS::Geom
     class CellFaceIncidenceRead;
     class UnstructuredMeshSnapshot;
     class MeshFacade;
+    namespace Cartesian
+    {
+        template <int dim>
+        class CartesianCellSpace;
+        template <int dim>
+        class CartesianSolidMask;
+    }
 }
 namespace DNDS::Algebra
 {
@@ -157,6 +164,11 @@ namespace DNDS::CFV
                 Runtime::ValidateViewDevices(device, periodic);
         }
         DNDS_DEVICE_CALLABLE index NumCellProc() const { return cellVolume.RowCount(); }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        {
+            DNDS_HD_assert(cell >= 0 && cell < NumCellProc());
+            return true;
+        }
         DNDS_DEVICE_CALLABLE real GetCellVol(index iCell) const { return cellVolume(iCell, 0); }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetCellCent(index iCell) const
         {
@@ -283,10 +295,19 @@ namespace DNDS::CFV
         /// Named options avoid confusing face quadrature with validation policy.
         static FiniteVolumePlan ConstructMetrics(ssp<Geom::UnstructuredMesh> mesh, FiniteVolumeMetricOptions options);
         static FiniteVolumePlan ConstructMetrics(const Geom::MeshFacade &mesh, FiniteVolumeMetricOptions options = {});
+        /// Retain physical-solid activity over unchanged Cartesian field rows.
+        /// The MeshFacade overload prepares an explicit all-active tree mask.
+        template <int dim>
+        static FiniteVolumePlan ConstructMetrics(const Geom::Cartesian::CartesianCellSpace<dim> &space,
+                                                 const Geom::Cartesian::CartesianSolidMask<dim> &solid,
+                                                 FiniteVolumeMetricOptions options = {});
         FiniteVolumePlan Redistribute(DerivedDataTransfer &, DerivedDataPolicy) const;
         const ssp<Geom::UnstructuredMesh> &MeshOwner() const;
         Geom::MeshFacade MeshOwnerFacade() const;
         bool IsCartesian() const;
+        /// Same field order and numerical activity publication. Placement does
+        /// not change this identity; another mask over the same rows does.
+        bool SameNumericalDomain(const FiniteVolumePlan &other) const;
         /// Compatibility for the unambiguous historical three-argument API.
         static FiniteVolumePlan ConstructMetrics(ssp<Geom::UnstructuredMesh> mesh, int intOrder = 5, bool axisymmetric = false)
         {

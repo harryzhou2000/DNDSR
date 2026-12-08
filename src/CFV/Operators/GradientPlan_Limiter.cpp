@@ -56,7 +56,7 @@ namespace DNDS::CFV
     GradientPlan::BuildSharedQueuedFaceTransforms(const VariationalReconstructionPlan &modalPlan, index first, index count) const
     {
         _data->metrics.Validate();
-        DNDS_check_throw_info(Device() == modalPlan.Device() && _data->metrics.Space().Same(modalPlan.Space()),
+        DNDS_check_throw_info(Device() == modalPlan.Device() && _data->metrics.SameNumericalDomain(modalPlan.MigrationMetrics()),
                               "shared WBAP characteristics require matching gradient and modal mesh spaces and devices");
         auto modal = modalPlan.BuildQueuedFaceTransform(first, count);
         GradientFaceCharacteristicTransform gradient{first, count, modal.forward, modal.inverse, _data->identity};
@@ -85,6 +85,11 @@ namespace DNDS::CFV
                               "gradient device validation status shape differs");
         for (const auto *array : {&transform.forward, &transform.inverse})
             DNDS_check_throw_info(!Algebra::Detail::Overlaps(array->Storage(), workspace.deviceStatus.Storage()), "characteristic matrices alias validation status");
+        if (IsCartesian())
+        {
+            Detail::SubmitCartesianGradientValidateCharacteristics(_data->Cartesian(), _data->metrics, engine, stream, transform, workspace);
+            return;
+        }
 #ifdef DNDS_USE_CUDA
         R::SubmitArrays(engine, stream, [first = transform.first, count = transform.count](R::ExecutionContext c, auto left, auto right, auto status)
                         { Detail::LaunchValidateCharacteristics(c, {left, right, first, count}, status); }, R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(workspace.deviceStatus));
@@ -183,7 +188,7 @@ namespace DNDS::CFV
         // Synchronous CPU convenience API preserves its input diagnostic.
         // Queued producers cannot be inspected on the controller. CPU leaves
         // assert this precondition; device validation reports through status.
-        if (indicator && Device() == R::Device::Host())
+        if (indicator && Device() == R::Device::Host() && !IsCartesian())
         {
             const auto read = indicator->get().Read();
             const auto values = read.View<R::FixedRows<1>>();

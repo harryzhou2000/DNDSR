@@ -1,4 +1,5 @@
 #include "CFV/Detail/CartesianGradientKernels.hpp"
+#include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Core/OMP.hpp"
 
@@ -15,23 +16,27 @@ namespace DNDS::CFV::Detail
             R::Array<uint32_t>::ReadLease signatures;
             R::Array<real>::ReadLease weights;
             R::Array<LocalIndex>::ReadLease boundaries;
+            R::Array<int32_t>::ReadLease policies;
             CartesianGradientView<dim> view;
             Read(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics, R::ExecutionContext context)
                 : owner(std::move(data)), geometry(metrics.AcquireRead(context)),
                   signatures(owner->signatures.Read(context)), weights(owner->weights.Read(context)),
-                  boundaries(owner->boundaryFaces.Read(context))
+                  boundaries(owner->boundaryFaces.Read(context)), policies(owner->boundaryPolicies.Read(context))
             {
                 geometry.VisitTyped([&](const auto &metric)
                                     {
                     if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>)
-                        view.mesh = metric.mesh; });
-                DNDS_check_throw_info(view.mesh.publicationIdentity == owner->publicationIdentity,
+                    {
+                        view.mesh = metric.mesh;
+                        view.activeFaces = metric.activeFaces;
+                    } });
+                DNDS_check_throw_info(view.mesh.publicationIdentity == owner->publicationIdentity &&
+                                          view.activeFaces.publicationIdentity == owner->activityIdentity,
                                       "Cartesian gradient geometry publication differs");
                 view.signatures = signatures.View();
                 view.weights = weights.View();
                 view.boundaryFaces = boundaries.View();
-                view.excludedSides = owner->excludedSides;
-                view.mirrorSides = owner->mirrorSides;
+                view.boundaryPolicies = policies.View();
                 view.inverseAxes = owner->inverseAxes;
                 view.identityAxes = owner->identityAxes;
             }
@@ -42,6 +47,7 @@ namespace DNDS::CFV::Detail
                 signatures.Complete(done);
                 weights.Complete(done);
                 boundaries.Complete(done);
+                policies.Complete(done);
             }
         };
         template <int dim>
@@ -69,11 +75,11 @@ namespace DNDS::CFV::Detail
             if (limited)
                 R::SubmitArrays(engine, stream, execute, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::FixedRows<1>>(work.periodicVectorStarts),
                                 R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? work.empty : mean.Ghost()),
-                                R::ReadAs<R::UniformTableRows>(boundary), R::WriteAs<R::UniformTableRows>(raw.Owned()),
-                                R::WriteAs<R::UniformTableRows>(limited->Owned()));
+                                R::ReadAs<R::UniformTableRows>(boundary), R::ReadWriteAs<R::UniformTableRows>(raw.Owned()),
+                                R::ReadWriteAs<R::UniformTableRows>(limited->Owned()));
             else
                 R::SubmitArrays(engine, stream, [execute](R::ExecutionContext context, auto rows, auto starts, auto owned, auto ghost, auto values, auto output)
-                                { execute(context, rows, starts, owned, ghost, values, output, GradientOutput{}); }, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::FixedRows<1>>(work.periodicVectorStarts), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? work.empty : mean.Ghost()), R::ReadAs<R::UniformTableRows>(boundary), R::WriteAs<R::UniformTableRows>(raw.Owned()));
+                                { execute(context, rows, starts, owned, ghost, values, output, GradientOutput{}); }, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::FixedRows<1>>(work.periodicVectorStarts), R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? work.empty : mean.Ghost()), R::ReadAs<R::UniformTableRows>(boundary), R::ReadWriteAs<R::UniformTableRows>(raw.Owned()));
         }
         template <int dim>
         void SubmitConversion(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
@@ -82,9 +88,7 @@ namespace DNDS::CFV::Detail
         {
             auto read = std::make_shared<Read<dim>>(std::move(data), metrics, stream.Context());
             auto &destination = ghost ? output.Ghost() : output.Owned();
-            const index components = (toCoefficients ? input.Width() : output.Width()) / dim;
-            const auto operand = count == components ? R::WriteAs<R::UniformTableRows>(destination)
-                                                     : R::ReadWriteAs<R::UniformTableRows>(destination);
+            const auto operand = R::ReadWriteAs<R::UniformTableRows>(destination);
             R::SubmitArrays(engine, stream, [read, firstCell = ghost ? metrics.NumCell() : 0, modes, toCoefficients, first, count](R::ExecutionContext context, auto source, auto destination)
                             {
                     if (context.device == R::Device::Host())
@@ -112,19 +116,20 @@ namespace DNDS::CFV::Detail
                     {
                         if (activated)
                             OMP::ForSetupRows(0, activation.RowCount(), [&](index row)
-                            { DNDS_check_throw_info(std::isfinite(activation(row, 0)), "gradient limiter indicator must be finite"); });
+                            { if (read->view.IsActive(row)) DNDS_check_throw_info(std::isfinite(activation(row, 0)), "gradient limiter indicator must be finite"); });
                         const index slots = std::min(scratch.RowCount(), selection.RowCount());
                         OMP::ForRows(0, slots, [&](index slot) noexcept
                         {
                             const auto row = scratch[slot];
                             for (index workRow = slot; workRow < selection.RowCount(); workRow += slots)
-                                Math::LimitGradientCell(read->view, vectors, values, output, selection.RowAt(workRow), {row.data(), row.size()});
+                                if (const auto cell = selection.RowAt(workRow); read->view.IsActive(cell))
+                                    Math::LimitGradientCell(read->view, vectors, values, output, cell, {row.data(), row.size()});
                         });
                     }
 #ifdef DNDS_USE_CUDA
                     else LaunchCartesianGradientLimiter(context, read->view, selection, vectors, values, output, scratch, status, false);
 #endif
-                    read->Complete(context); }, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::FixedRows<1>>(work.periodicVectorStarts), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? work.empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(count ? transform->get().forward : work.empty), R::ReadAs<R::UniformTableRows>(count ? transform->get().inverse : work.empty), R::ReadAs<R::UniformTableRows>(indicator ? indicator->get() : work.empty), R::WriteAs<R::UniformTableRows>(output.Owned()), R::WriteAs<R::UniformTableRows>(work.limiterScratch), R::ReadWrite(work.deviceStatus));
+                    read->Complete(context); }, R::ReadAs<R::FixedRows<1>>(selected.indices), R::ReadAs<R::FixedRows<1>>(work.periodicVectorStarts), R::ReadAs<R::UniformTableRows>(input.Owned()), R::ReadAs<R::UniformTableRows>(region == ReconstructionRegion::Core ? work.empty : input.Ghost()), R::ReadAs<R::UniformTableRows>(count ? transform->get().forward : work.empty), R::ReadAs<R::UniformTableRows>(count ? transform->get().inverse : work.empty), R::ReadAs<R::UniformTableRows>(indicator ? indicator->get() : work.empty), R::ReadWriteAs<R::UniformTableRows>(output.Owned()), R::WriteAs<R::UniformTableRows>(work.limiterScratch), R::ReadWrite(work.deviceStatus));
         }
     }
     void SubmitCartesianGradient(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
@@ -155,5 +160,25 @@ namespace DNDS::CFV::Detail
             SubmitLimiter<2>(std::move(data), metrics, selected, engine, stream, input, output, work, transform, region, indicator, threshold, centerWeight);
         else
             SubmitLimiter<3>(std::move(data), metrics, selected, engine, stream, input, output, work, transform, region, indicator, threshold, centerWeight);
+    }
+    void SubmitCartesianGradientValidateCharacteristics(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics,
+                                                        R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                        const GradientFaceCharacteristicTransform &transform, GradientWorkspace &work)
+    {
+        auto geometry = std::make_shared<FiniteVolumeRead>(metrics.AcquireRead(stream.Context()));
+        geometry->VisitTyped([&](const auto &metric)
+                             {
+            if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
+                R::SubmitArrays(engine, stream,
+                    [geometry, faces = metric.activeFaces.faces, first = transform.first, count = transform.count]
+                    (R::ExecutionContext context, auto policy, auto left, auto right, auto status)
+                    {
+#ifdef DNDS_USE_CUDA
+                        LaunchValidateCharacteristics(context, {left, right, first, count}, {faces, policy, 1, 2}, status);
+#else
+                        DNDS_check_throw_info(false, "queued CUDA characteristic validation unavailable");
+#endif
+                        geometry->Complete(R::Completion::Record(context));
+                    }, R::Read(data->boundaryPolicies), R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus)); });
     }
 }

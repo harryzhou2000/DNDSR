@@ -31,7 +31,7 @@ namespace DNDS::CFV::Detail
                         _neighbors->View<Runtime::FixedRows<1>>(), _boundary->View<Runtime::FixedRows<1>>()};
                 }
                 else
-                    _view = CartesianLimitedVRStencilView{metric.mesh.cellFaces, metric.mesh.faceCells}; });
+                    _view = CartesianLimitedVRStencilView{metric.activeFaces.active, metric.activeFaces.faces}; });
             std::visit([&](const auto &view)
                        { view.ValidateDevice(context.device); }, _view);
         }

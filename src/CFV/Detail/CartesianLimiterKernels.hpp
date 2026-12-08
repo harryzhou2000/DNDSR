@@ -22,6 +22,7 @@ namespace DNDS::CFV::Detail
     struct CartesianLimiterView
     {
         Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
+        Geom::TreeOverset::ActiveCellFacesView activeFaces;
         CartesianReconstructionBankView<dim> bank;
         Runtime::ArrayView<const index> selected;
         Runtime::PairReadView<real> input;
@@ -29,7 +30,6 @@ namespace DNDS::CFV::Detail
         DeviceCharacteristicView transform;
         DevicePeriodicBlocks vectors;
         Runtime::ArrayView<const real> indicator;
-        std::array<uint8_t, 6> mirrorSides{};
         index count = 0, components = 0, begin = 0, orderModes = 0;
         real threshold = 0, centerWeight = 1, epsilon = 0;
         bool all = true;
@@ -37,6 +37,9 @@ namespace DNDS::CFV::Detail
         DNDS_DEVICE_CALLABLE bool Limit(index work, index worker, CartesianLimiterTeam team) const
         {
             const index cell = all ? work : selected(work, 0), n = bank.modes;
+            const CartesianNumericalTopologyView<dim> topology{mesh, activeFaces};
+            if (!topology.IsActive(cell))
+                return true;
             const index row = 6 * worker, entries = orderModes * components;
             bool validResult = true;
             for (index i = team.lane; i < components * n; i += team.lanes)
@@ -68,7 +71,7 @@ namespace DNDS::CFV::Detail
             __shared__ real selectedMeasure;
             if (team.lane == 0)
             {
-                const auto selectedEntry = bank.Select(mesh, cell);
+                const auto selectedEntry = bank.Select(topology, cell);
                 selectedIndices[0] = selectedEntry.raw;
                 selectedIndices[1] = selectedEntry.canonical;
                 selectedIndices[2] = selectedEntry.inverse;
@@ -77,18 +80,18 @@ namespace DNDS::CFV::Detail
             team.Sync();
             entry = {selectedIndices[0], selectedIndices[1], selectedIndices[2], selectedMeasure};
 #else
-            entry = bank.Select(mesh, cell);
+            entry = bank.Select(topology, cell);
 #endif
-            const auto faces = mesh.CellFaces(cell);
+            const auto faces = topology.Faces(cell);
             for (index slot = 0; slot < faces.size(); ++slot)
             {
-                const index face = faces[slot], opposite = mesh.OtherCell(cell, face);
+                const index face = faces[slot], opposite = topology.Other(cell, face, rowsize(slot));
                 const bool mirror = opposite == UnInitIndex;
                 const auto parent = mesh.FaceInCell(cell, face);
-                if (mirror && !mirrorSides[parent.boxSide])
+                if (mirror && !bank.Mirror(topology.Zone(cell, face, rowsize(slot))))
                     continue;
                 const index neighbor = mirror ? cell : opposite;
-                const index ordinal = bank.RawFaceOrdinal(entry, mesh, cell, face);
+                const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
                 for (index i = team.lane; i < entries; i += team.lanes)
                 {
                     const index mode = i % orderModes, component = i / orderModes;

@@ -16,18 +16,22 @@ namespace DNDS::CFV::Detail
             R::ArrayView<const uint32_t> cells, faces, signatures;
             R::ArrayView<const index> cellFaces, faceCells;
             R::ArrayView<const uint8_t> maps;
+            R::ArrayView<const uint8_t> active;
+            R::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> incidences;
+            R::ArrayView<const int32_t> policies;
             R::ArrayView<const real> weights;
             R::ArrayView<const LocalIndex> boundaries;
             Geom::Cartesian::CartesianRoot<dim> root;
-            std::array<uint8_t, 6> excluded, mirrors;
             std::array<std::array<real, 3>, 3> inverse;
+            index ownedCells, localCells;
             unsigned height;
             bool identity;
             explicit Arguments(const CartesianGradientView<dim> &view)
                 : cells(view.mesh.cellKeys), faces(view.mesh.faceKeys), signatures(view.signatures),
                   cellFaces(view.mesh.cellFaces), faceCells(view.mesh.faceCells), maps(view.mesh.parentMaps),
+                  active(view.activeFaces.active), incidences(view.activeFaces.faces), policies(view.boundaryPolicies),
                   weights(view.weights), boundaries(view.boundaryFaces), root(view.mesh.root),
-                  excluded(view.excludedSides), mirrors(view.mirrorSides), inverse(view.inverseAxes),
+                  inverse(view.inverseAxes), ownedCells(view.mesh.ownedCells), localCells(view.mesh.localCells),
                   height(view.mesh.height), identity(view.identityAxes) {}
             DNDS_DEVICE_CALLABLE CartesianGradientView<dim> Expand() const
             {
@@ -39,11 +43,14 @@ namespace DNDS::CFV::Detail
                 result.mesh.parentMaps = maps;
                 result.mesh.root = root;
                 result.mesh.height = height;
+                result.mesh.ownedCells = ownedCells;
+                result.mesh.localCells = localCells;
+                result.activeFaces.active = active;
+                result.activeFaces.faces = incidences;
                 result.signatures = signatures;
                 result.weights = weights;
                 result.boundaryFaces = boundaries;
-                result.excludedSides = excluded;
-                result.mirrorSides = mirrors;
+                result.boundaryPolicies = policies;
                 result.inverseAxes = inverse;
                 result.identityAxes = identity;
                 return result;
@@ -65,10 +72,10 @@ namespace DNDS::CFV::Detail
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < output.RowCount(); row += index(gridDim.x) * blockDim.x)
                 CartesianGradientConversionRow(view, input, output, row, firstCell, modes, toCoefficients, first, count);
         }
-        __global__ void ValidateIndicator(GradientInput values, R::ArrayView<int> status)
+        __global__ void ValidateIndicator(GradientInput values, R::ArrayView<const uint8_t> active, R::ArrayView<int> status)
         {
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < values.RowCount(); row += index(gridDim.x) * blockDim.x)
-                if (!isfinite(values(row, 0)))
+                if (active(row, 0) && !isfinite(values(row, 0)))
                     atomicExch(&status(0, 0), 1);
         }
         template <int dim>
@@ -83,7 +90,8 @@ namespace DNDS::CFV::Detail
             const auto view = arguments.Expand();
             const auto temporary = scratch[worker];
             for (index row = worker; row < selection.RowCount(); row += index(gridDim.x) * blockDim.x)
-                Math::LimitGradientCell(view, vectors, values, output, selection.RowAt(row), {temporary.data(), temporary.size()});
+                if (const auto cell = selection.RowAt(row); view.IsActive(cell))
+                    Math::LimitGradientCell(view, vectors, values, output, cell, {temporary.data(), temporary.size()});
         }
         unsigned Blocks(index rows) { return unsigned(std::min<index>(256, (rows + 127) / 128)); }
     }
@@ -129,7 +137,7 @@ namespace DNDS::CFV::Detail
                               "Cartesian CUDA gradient worker scratch differs");
         const auto stream = R::CUDAStream(context);
         if (values.activated && values.indicator.RowCount())
-            ValidateIndicator<<<Blocks(values.indicator.RowCount()), 128, 0, stream>>>(values.indicator, status);
+            ValidateIndicator<<<Blocks(values.indicator.RowCount()), 128, 0, stream>>>(values.indicator, view.activeFaces.active, status);
         if (selection.RowCount())
             Limit<<<unsigned(scratch.RowCount() / CartesianGradientThreads), unsigned(CartesianGradientThreads), 0, stream>>>(Arguments<dim>(view), selection, vectors, values, output, scratch, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian gradient limiter CUDA launch failed");

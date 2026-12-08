@@ -11,6 +11,7 @@
 #include "Geom/Access/EntityWorkPartition.hpp"
 #include "Geom/Access/CellFaceIncidence.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
+#include "Geom/Cartesian/CartesianSolid.hpp"
 #include "Geom/Quadratures/QuadratureBase.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <mutex>
@@ -155,17 +156,19 @@ namespace DNDS::CFV::Detail
     struct CartesianFiniteVolumeData
     {
         Geom::Cartesian::CartesianCellSpace<dim> space;
+        Geom::Cartesian::CartesianSolidMask<dim> solid;
         Runtime::Array<real> faceRule, cellRule;
         index faces;
         UniformQuadratureView<LocalIndex> facePoints, cellPoints;
 
         CartesianFiniteVolumeData(Geom::Cartesian::CartesianCellSpace<dim> source,
+                                  Geom::Cartesian::CartesianSolidMask<dim> activity,
                                   Runtime::Array<real> face, Runtime::Array<real> cell, index faceCount)
-            : space(std::move(source)), faceRule(std::move(face)), cellRule(std::move(cell)), faces(faceCount),
+            : space(std::move(source)), solid(std::move(activity)), faceRule(std::move(face)), cellRule(std::move(cell)), faces(faceCount),
               facePoints(UniformQuadratureView<LocalIndex>::Create(faces, faceRule.RowCount(), space.Mesh().GetDevice())),
               cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), space.Mesh().GetDevice())) {}
         CartesianFiniteVolumeData(const CartesianFiniteVolumeData &source, Runtime::Device device, Runtime::ExecutionContext context)
-            : space(source.space.Placed(device, context)), faceRule(source.faceRule.To(device, context)),
+            : space(source.space.Placed(device, context)), solid(source.solid.Placed(device, context)), faceRule(source.faceRule.To(device, context)),
               cellRule(source.cellRule.To(device, context)), faces(source.faces),
               facePoints(UniformQuadratureView<LocalIndex>::Create(faces, faceRule.RowCount(), device)),
               cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), device)) {}
@@ -195,10 +198,11 @@ namespace DNDS::CFV::Detail
               dofs(communication, cells.NumOwned(), cells.NumGhost(), "FV cells"), dim(mesh->getDim()),
               intOrder(order), faceIntOrder(faceOrder), geometryOrder(geomOrder), axisymmetric(axis) {}
         template <int dimension>
-        FiniteVolumeData(Geom::Cartesian::CartesianCellSpace<dimension> space, FiniteVolumeMetricOptions settings,
+        FiniteVolumeData(Geom::Cartesian::CartesianCellSpace<dimension> space,
+                         Geom::Cartesian::CartesianSolidMask<dimension> solid, FiniteVolumeMetricOptions settings,
                          Runtime::Array<real> faceRule, Runtime::Array<real> cellRule, index faces,
                          std::shared_ptr<Runtime::CommunicationContext> context)
-            : payload(std::in_place_type<CartesianFiniteVolumeData<dimension>>, space, std::move(faceRule), std::move(cellRule), faces),
+            : payload(std::in_place_type<CartesianFiniteVolumeData<dimension>>, space, std::move(solid), std::move(faceRule), std::move(cellRule), faces),
               cells(space.Cells()), communication(std::move(context)),
               dofs(communication, cells.NumOwned(), cells.NumGhost(), "FV cells"), dim(dimension),
               intOrder(settings.integrationOrder), faceIntOrder(settings.faceIntegrationOrder ? settings.faceIntegrationOrder : settings.integrationOrder),
@@ -233,7 +237,11 @@ namespace DNDS::CFV::Detail
                 if constexpr (std::is_same_v<std::decay_t<decltype(value)>, UnstructuredFiniteVolumeData>)
                     value.stamp.Validate();
                 else
-                    value.space.ValidateFor(value.space.Mesh()); }, payload);
+                {
+                    value.space.ValidateFor(value.space.Mesh());
+                    value.solid.ValidateFor(value.space);
+                    DNDS_check_throw_info(value.solid.GetDevice() == value.space.Mesh().GetDevice(), "Cartesian FV activity placement differs");
+                } }, payload);
         }
         Runtime::Device Device() const
         {

@@ -82,6 +82,7 @@ namespace DNDS::CFV::Detail
                 CartesianPointBasisView<dim> view;
                 view.mesh = geometry.mesh;
                 view.parameters = _source->parameters.View();
+                view.active = geometry.activeFaces.active;
                 view.modes = source.modes;
                 view.availableDerivatives = source.modes + 1;
                 view.identityAxes = source.identityAxes;
@@ -107,7 +108,7 @@ namespace DNDS::CFV::Detail
     std::shared_ptr<const CartesianBasisPublication> CaptureCartesianBasis(
         const FiniteVolumePlan &metrics, const std::shared_ptr<const ReconstructionData> &data, R::ExecutionContext context)
     {
-        DNDS_check_throw_info(data && data->IsCartesian() && metrics.IsCartesian() && metrics.Space().Same(data->metrics.Space()) &&
+        DNDS_check_throw_info(data && data->IsCartesian() && metrics.IsCartesian() && metrics.SameNumericalDomain(data->metrics) &&
                                   metrics.IntegrationOrder() == data->metrics.IntegrationOrder() &&
                                   metrics.FaceIntegrationOrder() == data->metrics.FaceIntegrationOrder(),
                               "Cartesian sampling geometry differs from reconstruction");
@@ -126,7 +127,7 @@ namespace DNDS::CFV::Detail
                     constexpr int dim = std::is_same_v<Geometry, CartesianFiniteVolumeView<2>> ? 2 : 3;
                     const auto *bank = std::get_if<CartesianReconstructionBank<dim>>(&payload.bank);
                     DNDS_check_throw_info(bank, "Cartesian sampling dimension differs from reconstruction");
-                    bank->ValidateFor(geometry.mesh);
+                    bank->ValidateFor(geometry.mesh, geometry.activeFaces);
                 } });
         }
         auto hostMetrics = metrics.Device() == R::Device::Host() ? metrics : metrics.Placed(R::Device::Host(), context);

@@ -80,8 +80,8 @@ namespace DNDS::CFV::Detail
                   rows((region == ReconstructionRegion::Core ? owner->Cartesian()->core : owner->Cartesian()->dependent).Read(context))
             {
                 geometry.VisitTyped([&](const auto &metric)
-                                    { if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>) view.mesh = metric.mesh; });
-                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.mesh);
+                                    { if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>) { view.mesh = metric.mesh; view.activeFaces = metric.activeFaces; } });
+                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(CartesianNumericalTopologyView<dim>{view.mesh, view.activeFaces});
                 view.bank = bank.View();
                 DNDS_check_throw_info(view.bank.hasSecondary, "Cartesian WBAP secondary maps were not prepared");
                 view.selected = rows.View();
@@ -89,7 +89,6 @@ namespace DNDS::CFV::Detail
                 view.count = view.all ? owner->metrics.NumCell() : view.selected.RowCount();
                 view.begin = order == 1 ? 0 : Math::PolynomialSize(dim, order - 1) - 1;
                 view.orderModes = Math::PolynomialSize(dim, order) - 1 - view.begin;
-                view.mirrorSides = owner->Cartesian()->mirrorSides;
                 view.centerWeight = owner->settings.WBAP_nStd;
                 view.epsilon = std::pow(verySmallReal, .25);
             }
@@ -140,7 +139,7 @@ namespace DNDS::CFV::Detail
                     if (context.device == R::Device::Host())
                     {
                         const auto indicators = OMP::ForRowsStatus(0, view.indicator.RowCount(), [&](index row) -> NumericalStatus
-                        { return std::isfinite(view.indicator(row, 0)) ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, row}; });
+                        { return !view.activeFaces.IsActive(row) || std::isfinite(view.indicator(row, 0)) ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, row}; });
                         const auto result = OMP::ForRowsStatus(0, workers, [&](index worker) -> NumericalStatus
                         {
                             for (index row = worker; row < view.count; row += workers)
@@ -191,28 +190,58 @@ namespace DNDS::CFV::Detail
         DNDS_check_throw_info(transform.validation == CharacteristicValidation::Queued, "queued characteristic validation requires a queued transform");
         if (!transform.count)
             return;
-        R::SubmitArrays(engine, stream, [first = transform.first, count = transform.count](R::ExecutionContext context, auto left, auto right, auto status)
-                        {
+        const auto submit = [&](auto dimension)
+        {
+            constexpr int dim = decltype(dimension)::value;
+            auto retained = std::make_shared<Read<dim>>(data, stream.Context(), ReconstructionRegion::All, 1);
+            const CartesianCharacteristicFacesView selection{retained->view.activeFaces.faces, retained->view.bank.boundaryZones, 2, 1};
+            selection.ValidateDevice(stream.Context().device);
+            R::SubmitArrays(engine, stream, [retained, selection, first = transform.first, count = transform.count](R::ExecutionContext context, auto left, auto right, auto status)
+                            {
                 const DeviceCharacteristicView matrices{left, right, first, count};
-                if (context.device != R::Device::Host()) { LaunchValidateCharacteristics(context, matrices, status); return; }
-                const auto result = OMP::ForRowsStatus(0, left.RowCount(), [&](index face) -> NumericalStatus
+                if (context.device != R::Device::Host())
                 {
-                    real errorLR = 0, errorRL = 0, normLR = 0, normRL = 0;
-                    for (index i = 0; i < count * count; ++i)
-                        if (!std::isfinite(left(face, i)) || !std::isfinite(right(face, i))) return {NumericalError::InvalidInput, 0, face};
-                    for (index i = 0; i < count; ++i) for (index j = 0; j < count; ++j)
-                    {
-                        real lr = 0, rl = 0;
-                        for (index k = 0; k < count; ++k)
-                        { lr += left(face, i + count * k) * right(face, k + count * j); rl += right(face, i + count * k) * left(face, k + count * j); }
-                        normLR += lr * lr; normRL += rl * rl; lr -= i == j; rl -= i == j;
-                        errorLR += lr * lr; errorRL += rl * rl;
-                    }
-                    return std::isfinite(errorLR) && std::isfinite(errorRL) && std::isfinite(normLR) && std::isfinite(normRL) &&
-                           errorLR <= 1e-20 * std::min(normLR, real(count)) && errorRL <= 1e-20 * std::min(normRL, real(count))
-                        ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, face};
+#ifdef DNDS_USE_CUDA
+                    LaunchValidateCharacteristics(context, matrices, selection, status);
+#else
+                    DNDS_check_throw_info(false, "Cartesian CUDA characteristic validation is not built");
+#endif
+                    retained->Complete(context);
+                    return;
+                }
+                const auto result = OMP::ForRowsStatus(0, selection.faces.RowCount(), [&](index cell) -> NumericalStatus
+                {
+                    const auto invalid = selection.FirstInvalidFace(matrices, cell);
+                    return invalid == UnInitIndex ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, invalid};
                 });
-                status(0, 0) = status(0, 0) || !result; }, R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus));
+                status(0, 0) = status(0, 0) || !result;
+                retained->Complete(context); }, R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus));
+        };
+        if (data->metrics.Dimension() == 2)
+            submit(std::integral_constant<int, 2>{});
+        else
+            submit(std::integral_constant<int, 3>{});
+    }
+    void CartesianFinalizeCharacteristics(const std::shared_ptr<const ReconstructionData> &data, const FaceCharacteristicTransform &transform)
+    {
+        auto geometry = data->metrics.AcquireRead();
+        auto forward = transform.forward.Read(), inverse = transform.inverse.Read();
+        const DeviceCharacteristicView matrices{forward.View(), inverse.View(), transform.first, transform.count};
+        geometry.VisitTyped([&](const auto &metric)
+                            {
+            using View = std::decay_t<decltype(metric)>;
+            if constexpr (!std::is_same_v<View, FiniteVolumeHostView>)
+            {
+                constexpr int dim = std::is_same_v<View, CartesianFiniteVolumeView<2>> ? 2 : 3;
+                const auto bank = std::get<CartesianReconstructionBank<dim>>(data->Cartesian()->bank).AcquireRead();
+                const CartesianCharacteristicFacesView selection{metric.activeFaces.faces, bank.View().boundaryZones, 2, 1};
+                selection.ValidateDevice(R::Device::Host());
+                OMP::ForSetupRows(0, metric.mesh.ownedCells, [&](index cell)
+                    {
+                        DNDS_check_throw_info(selection.FirstInvalidFace(matrices, cell) == UnInitIndex,
+                                              "consumed Cartesian characteristic matrices must be finite mutual inverses");
+                    });
+            } });
     }
 #ifndef DNDS_USE_CUDA
     void LaunchCartesianLimiter(R::ExecutionContext, CartesianLimiterView<2>, R::ArrayView<int>, index)

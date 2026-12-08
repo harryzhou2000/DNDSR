@@ -34,6 +34,8 @@ namespace DNDS::CFV::Detail
             for (index iWork = index(blockIdx.x) * blockDim.x + threadIdx.x; iWork < selection.RowCount(); iWork += index(gridDim.x) * blockDim.x)
             {
                 const index cell = selection.RowAt(iWork);
+                if (!stencil.IsActive(cell))
+                    continue;
                 penalty(cell, 0) = Math::PublishLimitedVRMaximumCell(stencil, input, history, cell, active,
                                                                      excludeBoundary, saturatedOnly, caps, base, mergeMask, update);
             }

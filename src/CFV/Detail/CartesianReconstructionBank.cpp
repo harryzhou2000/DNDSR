@@ -45,7 +45,7 @@ namespace DNDS::CFV::Detail
         template <int dim, class Rule, class Coupling>
         Math::SmallMatrix AssembleFace(const Math::CartesianStencilFace &face,
                                        const ReconstructionSettings &settings, Rule rule, Coupling coupling, index target,
-                                       bool retainCoupling)
+                                       bool retainCoupling, const std::vector<std::array<real, 4>> &boundaryWeights)
         {
             const Math::TaylorBasis basis(dim, settings.maxOrder);
             const int modes = basis.Size() - 1;
@@ -55,7 +55,7 @@ namespace DNDS::CFV::Detail
             Math::SmallMatrix A(modes, modes), left, right, weighted;
             A.setZero();
             {
-                const bool boundary = face.role == Math::CartesianFaceRole::DomainBoundary;
+                const bool boundary = face.role != Math::CartesianFaceRole::Interior;
                 const real patchSide = std::ldexp(1., -int(face.patchLevel));
                 const real area = dim == 2 ? patchSide : patchSide * patchSide;
                 const real jacobian = std::ldexp(area, 1 - dim);
@@ -67,7 +67,7 @@ namespace DNDS::CFV::Detail
                 auto weights = Math::ReconstructionOrderWeights(settings.functional, dim, settings.maxOrder, area, distance, Geom::tPoint::Zero());
                 if (boundary)
                     for (int order = 0; order <= settings.maxOrder; ++order)
-                        weights[order] *= settings.bcWeight * settings.boundaryDerivativeWeights[order];
+                        weights[order] *= settings.bcWeight * boundaryWeights.at(face.boundaryClass - 1)[order];
                 std::array<real, 20> diagonal{};
                 Math::FunctionalWeights(diagonal.data(), dim, settings.maxOrder, distance * settings.functional.scaleMultiplier,
                                         weights.data(), settings.functional.dirWeightCombPowV);
@@ -122,7 +122,7 @@ namespace DNDS::CFV::Detail
             // c_alpha = (s_receiver^|alpha| / alpha!) D^alpha p(c_receiver).
             // Subtracted cell means affect only the constant term, not this map.
             std::array<real, 3> translation{}, scale{1, 1, 1};
-            const bool boundary = face.role == Math::CartesianFaceRole::DomainBoundary;
+            const bool boundary = face.role != Math::CartesianFaceRole::Interior;
             if (boundary)
             {
                 translation[face.axis] = 2 * face.side;
@@ -156,6 +156,7 @@ namespace DNDS::CFV::Detail
     struct CartesianReconstructionBank<dim>::State
     {
         R::Array<uint32_t> lookup;
+        R::Array<int32_t> boundaryZones;
         R::Array<real> matrix, inverse, coupling, rule, secondary;
         Math::TaylorBasisParameters basis;
         std::array<real, 20> moments{};
@@ -165,6 +166,7 @@ namespace DNDS::CFV::Detail
         unsigned height = 0;
         real rootSide = 0;
         const void *publicationIdentity = nullptr;
+        const void *activityIdentity = nullptr;
     };
 
     template <int dim>
@@ -182,6 +184,16 @@ namespace DNDS::CFV::Detail
         const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
         const ReconstructionSettings &settings, const R::Array<real> &faceRule, const ReconstructionCapabilities &capabilities)
     {
+        return Build(CartesianNumericalTopologyView<dim>::AllActiveGeometry(mesh), settings, faceRule, capabilities);
+    }
+
+    template <int dim>
+    CartesianReconstructionBank<dim> CartesianReconstructionBank<dim>::Build(
+        const CartesianNumericalTopologyView<dim> &topology,
+        const ReconstructionSettings &settings, const R::Array<real> &faceRule, const ReconstructionCapabilities &capabilities,
+        const std::vector<int> &mirrorZones)
+    {
+        const auto &mesh = topology.mesh;
         using View = CartesianReconstructionBankView<dim>;
         using Signature = typename View::Signature;
         using Key = std::array<uint32_t, View::KeyWidth>;
@@ -191,13 +203,13 @@ namespace DNDS::CFV::Detail
         const bool needCoupling = capabilities.sweeps || capabilities.linearSystem;
         const bool needSystem = capabilities.linearSystem || needSpectrum;
         const bool needGeometry = needSystem || capabilities.wbap;
-        mesh.ValidateDevice(R::Device::Host());
+        topology.ValidateDevice(R::Device::Host());
         settings.Validate();
-        DNDS_check_throw_info(settings.maxOrder >= 1 && settings.maxOrder <= 3 && !settings.HQMWeights && settings.boundaryZoneWeights.empty() &&
+        DNDS_check_throw_info(settings.maxOrder >= 1 && settings.maxOrder <= 3 && !settings.HQMWeights &&
                                   settings.functional.geomWeightScheme == Functional::GeometricWeight::GWNone &&
                                   settings.functional.dirWeightScheme == Functional::DirectionalWeight::ManualDirWeight &&
                                   settings.functional.scaleType == Functional::LengthScale::BaryDiff,
-                              "Cartesian reconstruction bank requires degree1..3/GWNone/manual weights/BaryDiff and one root BC class");
+                              "Cartesian reconstruction bank requires degree1..3/GWNone/manual weights/BaryDiff");
         DNDS_check_throw_info(faceRule.GetDevice() == R::Device::Host() && faceRule.Layout().Kind() == R::RowLayoutKind::Table &&
                                   faceRule.Layout().Width() == 4,
                               "Cartesian bank requires the shared host face rule");
@@ -213,6 +225,56 @@ namespace DNDS::CFV::Detail
             DNDS_check_throw_info(inputRule(q, 3) == weight && std::isfinite(weight), "Cartesian bank quadrature weight differs");
         }
 
+        std::set<int32_t> zones;
+        for (index cell = 0; needGeometry && cell < mesh.ownedCells; ++cell)
+            if (topology.IsActive(cell))
+            {
+                const auto faces = topology.Faces(cell);
+                for (rowsize slot = 0; slot < faces.size(); ++slot)
+                    if (topology.Other(cell, faces[slot], slot) == UnInitIndex)
+                    {
+                        const int32_t zone = topology.Zone(cell, faces[slot], slot);
+                        const auto role = topology.Role(cell, faces[slot], slot);
+                        using Kind = Geom::TreeOverset::ActiveFaceKind;
+                        // Root label zero is a valid CFV packet label. Solver
+                        // BC assignment is independent of this numerical plan.
+                        DNDS_check_throw_info(((role == Kind::PhysicalBoundary && zone >= 0) ||
+                                               (role == Kind::PhysicalSolid && zone > 0)) &&
+                                                  !Geom::FaceIDIsPeriodic(zone),
+                                              "Cartesian reconstruction requires nonnegative root labels and positive solid-wall labels");
+                        zones.insert(zone);
+                    }
+            }
+        std::map<std::pair<std::array<real, 4>, bool>, uint32_t> classes;
+        std::vector<std::array<real, 4>> boundaryWeights;
+        const bool defaultCompatibility = topology.implicitAllActive && settings.boundaryZoneWeights.empty() && mirrorZones.empty();
+        R::Array<int32_t> zoneTable(R::RowLayout::Dense(defaultCompatibility ? 0 : zones.size(), 3));
+        if (defaultCompatibility)
+            boundaryWeights.push_back(settings.boundaryDerivativeWeights);
+        else
+        {
+            auto write = zoneTable.Write();
+            index row = 0;
+            for (const auto zone : zones)
+            {
+                const auto override = settings.boundaryZoneWeights.find(zone);
+                const auto weights = override == settings.boundaryZoneWeights.end() ? settings.boundaryDerivativeWeights : override->second;
+                const bool mirror = std::find(mirrorZones.begin(), mirrorZones.end(), zone) != mirrorZones.end();
+                const auto inserted = classes.emplace(std::make_pair(weights, mirror), uint32_t(boundaryWeights.size() + 1));
+                if (inserted.second)
+                    boundaryWeights.push_back(weights);
+                DNDS_check_throw_info(boundaryWeights.size() <= Signature::MaxBoundaryClasses, "Cartesian reconstruction exceeds the finite BC palette");
+                write.View()(row, 0) = zone;
+                write.View()(row, 1) = int32_t(inserted.first->second);
+                write.View()(row, 2) = mirror;
+                ++row;
+            }
+        }
+        const auto zoneRead = zoneTable.Read();
+        View encoder;
+        encoder.boundaryZones = zoneRead.View();
+        encoder.activityIdentity = topology.implicitAllActive ? nullptr : topology.activeFaces.publicationIdentity;
+
         struct Requested
         {
             Signature signature;
@@ -223,27 +285,29 @@ namespace DNDS::CFV::Detail
         std::map<Key, Requested> requested;
         for (index cell = 0; needGeometry && cell < mesh.ownedCells; ++cell)
         {
+            if (!topology.IsActive(cell))
+                continue;
             const auto key = mesh.CellKey(cell);
-            const auto incidence = mesh.CellFaces(cell);
+            const auto incidence = topology.Faces(cell);
             DNDS_check_throw_info(incidence.size() <= Signature::Capacity, "Cartesian cell exceeds bounded face count");
             std::array<Math::CartesianStencilFace, Signature::Capacity> faces;
             Key encoded{};
             encoded[0] = uint32_t(incidence.size());
             for (index slot = 0; slot < incidence.size(); ++slot)
             {
-                const auto face = incidence[slot], other = mesh.OtherCell(cell, face);
+                const auto face = incidence[slot], other = topology.RawOther(cell, face, rowsize(slot));
                 DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.localCells), "Cartesian reconstruction lacks actual face closure");
-                const bool boundary = other == UnInitIndex;
-                if (boundary)
-                    DNDS_check_throw_info(mesh.Incidence().GetFaceZone(face) > 0 && !Geom::FaceIDIsPeriodic(mesh.Incidence().GetFaceZone(face)),
-                                          "Cartesian reconstruction requires physical root boundary zones");
-                const std::optional<Geom::DyadicTree::DyadicNodeKey<dim>> neighbor = boundary ? std::nullopt : std::make_optional(mesh.CellKey(other));
+                const bool rootBoundary = other == UnInitIndex;
+                const bool boundary = topology.Other(cell, face, rowsize(slot)) == UnInitIndex;
+                const auto role = rootBoundary ? Math::CartesianFaceRole::DomainBoundary : boundary ? Math::CartesianFaceRole::PhysicalSolid
+                                                                                                    : Math::CartesianFaceRole::Interior;
+                const std::optional<Geom::DyadicTree::DyadicNodeKey<dim>> neighbor = rootBoundary ? std::nullopt : std::make_optional(mesh.CellKey(other));
                 faces[size_t(slot)] = Signature::FaceFromKeys(key, mesh.IntegrationFaceKey(face), neighbor,
-                                                              boundary ? Math::CartesianFaceRole::DomainBoundary : Math::CartesianFaceRole::Interior, boundary ? 1 : 0, mesh.height);
+                                                              role, boundary ? uint8_t(encoder.BoundaryClass(topology.Zone(cell, face, rowsize(slot)))) : 0, mesh.height);
                 encoded[size_t(slot + 1)] = EncodeFace<dim>(faces[size_t(slot)]);
-                DNDS_check_throw_info(encoded[size_t(slot + 1)] == View::FaceToken(mesh, cell, face), "Cartesian runtime/setup key derivation differs");
+                DNDS_check_throw_info(encoded[size_t(slot + 1)] == encoder.FaceToken(topology, cell, face, rowsize(slot)), "Cartesian runtime/setup key derivation differs");
             }
-            const auto signature = Signature::FromFaces(faces.data(), size_t(incidence.size()), 1);
+            const auto signature = Signature::FromFaces(faces.data(), size_t(incidence.size()), unsigned(boundaryWeights.size()));
             std::sort(encoded.begin() + 1, encoded.begin() + 1 + incidence.size());
             auto inserted = requested.emplace(encoded, Requested{signature, {}, {}, -1});
             DNDS_check_throw_info(inserted.first->second.signature == signature, "Cartesian face-token encoding is not injective");
@@ -257,7 +321,7 @@ namespace DNDS::CFV::Detail
         std::map<Math::CartesianStencilFace, index> interactionIds;
         for (auto &[key, entry] : requested)
         {
-            const auto mapped = Math::CanonicalizeCartesianStencil(entry.signature, 1);
+            const auto mapped = Math::CanonicalizeCartesianStencil(entry.signature, unsigned(boundaryWeights.size()));
             auto inserted = canonicalIds.emplace(mapped.signature, index(canonical.size()));
             if (inserted.second)
                 canonical.push_back(mapped.signature);
@@ -286,6 +350,8 @@ namespace DNDS::CFV::Detail
         state->height = mesh.height;
         state->rootSide = mesh.root.side;
         state->publicationIdentity = mesh.publicationIdentity;
+        state->activityIdentity = encoder.activityIdentity;
+        state->boundaryZones = std::move(zoneTable);
         const Math::TaylorBasis basis(dim, settings.maxOrder);
         state->basis = basis.KernelParameters();
         state->modes = basis.Size() - 1;
@@ -363,7 +429,7 @@ namespace DNDS::CFV::Detail
             for (const auto &[face, row] : interactionIds)
             {
                 if (needSystem)
-                    faceMatrices[size_t(row)] = AssembleFace<dim>(face, settings, inputRule, couplings, row, needCoupling);
+                    faceMatrices[size_t(row)] = AssembleFace<dim>(face, settings, inputRule, couplings, row, needCoupling, boundaryWeights);
                 if (capabilities.wbap)
                     AssembleSecondary<dim>(face, state->basis, secondaries, row);
             }
@@ -405,7 +471,7 @@ namespace DNDS::CFV::Detail
                     for (int column = 0; column < layout.CouplingWidth(); ++column)
                         DNDS_check_throw_info(std::isfinite(measure * couplings(row, column)),
                                               "Cartesian physical face coupling is not finite");
-                    if (face.role != Math::CartesianFaceRole::DomainBoundary)
+                    if (face.role == Math::CartesianFaceRole::Interior)
                         continue;
                     const real factor = measure * couplings(row, modes * modes + modes);
                     for (index q = 0; q < inputRule.RowCount(); ++q)
@@ -413,7 +479,11 @@ namespace DNDS::CFV::Detail
                         std::array<real, 3> coordinate{};
                         int tangent = 0;
                         for (int axis = 0; axis < dim; ++axis)
-                            coordinate[axis] = axis == face.axis ? face.side : inputRule(q, tangent++);
+                        {
+                            coordinate[axis] = .5 * face.patchCenter[axis];
+                            if (axis != face.axis)
+                                coordinate[axis] += std::ldexp(1., -int(face.patchLevel)) * inputRule(q, tangent++);
+                        }
                         const auto point = Math::TaylorPointEvaluation::FromNormalized(coordinate, 1.);
                         for (int mode = 1; mode <= modes; ++mode)
                         {
@@ -452,7 +522,10 @@ namespace DNDS::CFV::Detail
             }
         }
         if (needGeometry)
+        {
             state->lookup.SetName("CFV/CartesianVR/rawLookup", DNDS_ALLOCATION_SITE());
+            state->boundaryZones.SetName("CFV/CartesianVR/boundaryPalette", DNDS_ALLOCATION_SITE());
+        }
         if (state->hasMatrix)
             state->matrix.SetName("CFV/CartesianVR/canonicalA", DNDS_ALLOCATION_SITE());
         if (needSpectrum)
@@ -469,11 +542,12 @@ namespace DNDS::CFV::Detail
 
     template <int dim>
     CartesianReconstructionBank<dim>::Read::Read(std::shared_ptr<const State> state, R::ExecutionContext context)
-        : _state(std::move(state)), _lookup(_state->lookup.Read(context)), _matrix(_state->matrix.Read(context)),
+        : _state(std::move(state)), _lookup(_state->lookup.Read(context)), _boundaryZones(_state->boundaryZones.Read(context)), _matrix(_state->matrix.Read(context)),
           _inverse(_state->inverse.Read(context)), _coupling(_state->coupling.Read(context)), _rule(_state->rule.Read(context)),
           _secondary(_state->secondary.Read(context))
     {
         _view.lookup = _lookup.View();
+        _view.boundaryZones = _boundaryZones.View();
         _view.matrix = _matrix.View();
         _view.inverse = _inverse.View();
         _view.coupling = _coupling.View();
@@ -494,6 +568,7 @@ namespace DNDS::CFV::Detail
         _view.height = _state->height;
         _view.rootSide = _state->rootSide;
         _view.publicationIdentity = _state->publicationIdentity;
+        _view.activityIdentity = _state->activityIdentity;
         _view.ValidateDevice(context.device);
     }
     template <int dim>
@@ -510,6 +585,7 @@ namespace DNDS::CFV::Detail
             return *this;
         auto target = std::make_shared<State>();
         target->lookup = _state->lookup.To(device, context);
+        target->boundaryZones = _state->boundaryZones.To(device, context);
         target->matrix = _state->matrix.To(device, context);
         target->inverse = _state->inverse.To(device, context);
         target->coupling = _state->coupling.To(device, context);
@@ -530,6 +606,7 @@ namespace DNDS::CFV::Detail
         target->height = _state->height;
         target->rootSide = _state->rootSide;
         target->publicationIdentity = _state->publicationIdentity;
+        target->activityIdentity = _state->activityIdentity;
         return CartesianReconstructionBank(std::move(target));
     }
     template <int dim>
@@ -538,6 +615,13 @@ namespace DNDS::CFV::Detail
         DNDS_check_throw_info(_state && mesh.publicationIdentity == _state->publicationIdentity && mesh.height == _state->height &&
                                   mesh.root.side == _state->rootSide,
                               "Cartesian reconstruction bank belongs to another mesh publication/root scale");
+    }
+    template <int dim>
+    void CartesianReconstructionBank<dim>::ValidateFor(const CartesianNumericalTopologyView<dim> &topology) const
+    {
+        ValidateFor(topology.mesh);
+        DNDS_check_throw_info((topology.implicitAllActive ? nullptr : topology.activeFaces.publicationIdentity) == _state->activityIdentity,
+                              "Cartesian reconstruction bank belongs to another active-domain publication");
     }
     template <int dim>
     R::Device CartesianReconstructionBank<dim>::Device() const { return _state->lookup.GetDevice(); }
@@ -570,7 +654,11 @@ namespace DNDS::CFV::Detail
             result.retainedPayloadBytes += payload;
         };
         if (_state->hasMatrix || _state->hasInverse || _state->hasCoupling || _state->hasSecondary || _state->hasDiagnostics)
+        {
             add("Cartesian/rawLookup", _state->lookup);
+            if (_state->boundaryZones.RowCount())
+                add("Cartesian/boundaryPalette", _state->boundaryZones);
+        }
         if (_state->hasMatrix)
             add("Cartesian/canonicalA", _state->matrix);
         if (_state->hasInverse || _state->hasDiagnostics)

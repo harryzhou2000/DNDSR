@@ -31,6 +31,8 @@ namespace DNDS::CFV::Detail
         OMP::ForRows(0, selection.RowCount(), [&](index iWork) noexcept
                      {
                          const index cell = selection.RowAt(iWork);
+                         if (!stencil.IsActive(cell))
+                             return;
                          penalty(cell, 0) = Math::PublishLimitedVRMaximumCell(stencil, input, history, cell, active,
                              excludeBoundary, saturatedOnly, caps, base, mergeMask, update); });
     }

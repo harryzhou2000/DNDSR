@@ -71,7 +71,7 @@ namespace DNDS::CFV::Detail
                     if constexpr (std::is_same_v<std::decay_t<decltype(values)>, CartesianFiniteVolumeView<dim>>)
                         view.geometry = values; });
                 view.bank = bank.View();
-                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.geometry.mesh);
+                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.geometry.NumericalTopology());
                 view.boundaryFaces = boundaries.View();
                 view.selected = selected.View();
                 view.basis = basis.View();
@@ -198,6 +198,7 @@ namespace DNDS::CFV::Detail
                 {
                     view.geometry.mesh = basis.mesh;
                     view.basis = basis.parameters;
+                    view.sampleActive = basis.active;
                 } });
             view.components = mean.Owned().Layout().Width();
             const bool identity = data->Cartesian()->identityAxes;
@@ -261,15 +262,20 @@ namespace DNDS::CFV::Detail
         data->metrics.ValidateField(coefficients, data->n * work.components);
         DNDS_check_throw_info(coefficients.Owned().GetDevice() == data->metrics.Device(), "Cartesian commit device mismatch");
         Disjoint(coefficients.Owned(), work.temporary.Owned());
-        R::SubmitArrays(engine, stream, [data](R::ExecutionContext context, auto input, auto output, auto status)
+        auto retained = std::make_shared<FiniteVolumeRead>(data->metrics.AcquireRead(stream.Context()));
+        R::ArrayView<const uint8_t> active;
+        retained->VisitTyped([&](const auto &view)
+                             { if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeHostView>) active = view.activeFaces.active; });
+        R::SubmitArrays(engine, stream, [data, retained, active](R::ExecutionContext context, auto input, auto output, auto status)
                         {
             if (context.device == R::Device::Host())
             {
                 if (!status(0, 0))
                     OMP::ForRows(0, output.RowCount(), [&](index row)
-                    { for (index column = 0; column < output.Width(); ++column) output(row, column) = input(row, column); });
+                    { if (active(row, 0)) for (index column = 0; column < output.Width(); ++column) output(row, column) = input(row, column); });
             }
-            else LaunchCommit(context, input, output, status); }, R::Read(work.temporary.Owned()), R::Write(coefficients.Owned()), R::Read(work.deviceStatus));
+            else LaunchCartesianCommit(context, active, input, output, status);
+            retained->Complete(R::Completion::Record(context)); }, R::Read(work.temporary.Owned()), R::Write(coefficients.Owned()), R::Read(work.deviceStatus));
     }
 
     void CartesianCheckStatus(const std::shared_ptr<const ReconstructionData> &data, const ReconstructionWorkspace &work)
@@ -307,6 +313,11 @@ namespace DNDS::CFV::Detail
     }
 
 #ifndef DNDS_USE_CUDA
+    void LaunchCartesianCommit(R::ExecutionContext, R::ArrayView<const uint8_t>, R::ArrayView<const real>,
+                               R::ArrayView<real>, R::ArrayView<const int>)
+    {
+        DNDS_check_throw_info(false, "Cartesian CUDA reconstruction commit unavailable");
+    }
     void LaunchCartesianSweep(R::ExecutionContext, CartesianReconstructionKernelView<2>, R::ArrayView<int>)
     {
         DNDS_check_throw_info(false, "Cartesian CUDA reconstruction unavailable");

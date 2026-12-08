@@ -18,6 +18,7 @@ namespace DNDS::CFV::Detail
     struct CartesianLinearView
     {
         Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
+        Geom::TreeOverset::ActiveCellFacesView activeFaces;
         CartesianReconstructionBankView<dim> bank;
         Runtime::ArrayView<const LocalIndex> boundaryFaces;
         Runtime::PairReadView<real> input;
@@ -28,7 +29,10 @@ namespace DNDS::CFV::Detail
         template <CartesianLinearOperation operation>
         DNDS_DEVICE_CALLABLE bool Evaluate(index cell) const
         {
-            const auto selected = bank.Select(mesh, cell);
+            const CartesianNumericalTopologyView<dim> topology{mesh, activeFaces};
+            if (!topology.IsActive(cell))
+                return true;
+            const auto selected = bank.Select(topology, cell);
             const index modes = bank.modes;
             bool finite = true;
             for (index component = 0; component < components; ++component)
@@ -46,22 +50,22 @@ namespace DNDS::CFV::Detail
                         for (index row = 0; row < modes; ++row)
                             for (index column = 0; column < modes; ++column)
                                 values[row] += bank.Matrix(selected, row, column) * input(cell, component * modes + column);
-                    const auto faces = mesh.CellFaces(cell);
+                    const auto faces = topology.Faces(cell);
                     for (index slot = 0; slot < faces.size(); ++slot)
                     {
-                        const index face = faces[slot], other = mesh.OtherCell(cell, face);
+                        const index face = faces[slot], other = topology.Other(cell, face, rowsize(slot));
                         if constexpr (operation != CartesianLinearOperation::RightHandSide)
                         {
                             if (other == UnInitIndex)
                                 continue;
-                            const index ordinal = bank.RawFaceOrdinal(selected, mesh, cell, face);
+                            const index ordinal = bank.RawFaceOrdinal(selected, topology, cell, face, rowsize(slot));
                             for (index row = 0; row < modes; ++row)
                                 for (index column = 0; column < modes; ++column)
                                     values[row] -= bank.Coupling(selected, ordinal, row, column) * input(other, component * modes + column);
                         }
                         else
                         {
-                            const index ordinal = bank.RawFaceOrdinal(selected, mesh, cell, face);
+                            const index ordinal = bank.RawFaceOrdinal(selected, topology, cell, face, rowsize(slot));
                             if (other != UnInitIndex)
                                 for (index row = 0; row < modes; ++row)
                                     values[row] += bank.Mean(selected, ordinal, row) * (input(other, component) - input(cell, component));

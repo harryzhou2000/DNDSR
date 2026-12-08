@@ -37,8 +37,8 @@ namespace DNDS::CFV::Detail
                   bank(std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).AcquireRead(context))
             {
                 geometry.VisitTyped([&](const auto &metric)
-                                    { if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>) view.mesh = metric.mesh; });
-                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.mesh);
+                                    { if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>) { view.mesh = metric.mesh; view.activeFaces = metric.activeFaces; } });
+                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(CartesianNumericalTopologyView<dim>{view.mesh, view.activeFaces});
                 view.bank = bank.View();
                 view.nq = owner->Cartesian()->nq;
                 if (rhs)
@@ -176,7 +176,8 @@ namespace DNDS::CFV::Detail
                 constexpr int dim = std::is_same_v<View, CartesianFiniteVolumeView<2>> ? 2 : 3;
                 const auto read = std::get<CartesianReconstructionBank<dim>>(source->Cartesian()->bank).AcquireRead();
                 const auto &bank = read.View();
-                result = bank.Diagnostics(bank.Select(metric.mesh, cell));
+                DNDS_check_throw_info(metric.IsActive(cell), "inverse diagnostic cell is a hole");
+                result = bank.Diagnostics(bank.Select(metric.NumericalTopology(), cell));
             } });
         return result;
     }

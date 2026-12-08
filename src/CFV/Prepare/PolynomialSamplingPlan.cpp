@@ -54,6 +54,13 @@ namespace DNDS::CFV
         {
             DNDS_check_throw_info(!sharedBasis, "Cartesian sampling uses arithmetic point evaluation, not a shared face-basis table");
             _backend = Detail::CaptureCartesianBasis(metrics, reconstruction._data, sourceContext);
+            // Query IDs are copied at setup and cannot change afterward. The
+            // captured publication has host geometry even for resident input
+            // plans, so reject solid donors before publishing any sampler.
+            auto hostBasis = std::get<CartesianPublication>(_backend)->AcquireRead(R::ExecutionContext::Host());
+            R::ArrayView<const uint8_t> active;
+            hostBasis.VisitTyped([&](const auto &basis)
+                                 { active = basis.active; });
             IndexBounds::Add<LocalIndex>(_cellSpace.NumOwned(), _cellSpace.NumGhost(), "CFV sampling cells");
             _cells = R::Array<LocalIndex>(R::RowLayout::Dense(cells.RowCount(), 1));
             _points = R::Array<real>(R::RowLayout::Dense(points.RowCount(), 3));
@@ -72,6 +79,7 @@ namespace DNDS::CFV
                                   {
                     const index cell = ids(query, 0);
                     DNDS_check_throw_info(cell >= 0 && cell < _cellSpace.NumLocal(), "sampling cell outside local Cartesian cells");
+                    DNDS_check_throw_info(active(cell, 0) != 0, "polynomial sampling donor is a Cartesian solid hole");
                     cellsOut(query, 0) = cell;
                     for (int d = 0; d < 3; ++d)
                     {

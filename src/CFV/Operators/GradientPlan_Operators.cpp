@@ -3,6 +3,7 @@
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
 #include "CFV/Detail/CartesianGradient.hpp"
+#include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 
@@ -22,12 +23,17 @@ namespace DNDS::CFV
         {
             const auto boundary = _data->Cartesian()->boundaryFaces.Read();
             const index face = boundary.View()(iPoint, 0);
+            const index cell = boundary.View()(iPoint, 1);
             const auto read = _data->metrics.AcquireRead();
             return read.VisitTyped([&](const auto &metric) -> BoundaryQuadraturePoint
                                    {
                 if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
-                    return {IndexBounds::Cast<LocalIndex>(metric.mesh.FaceCells(face)[0], "gradient boundary cell"),
-                        IndexBounds::Cast<LocalIndex>(face, "gradient boundary face"), -1, metric.GetFaceCent(face), metric.GetFaceMeanNorm(face)};
+                {
+                    auto normal = metric.GetFaceMeanNorm(face);
+                    if (metric.mesh.FaceCells(face)[0] != cell) normal = -normal;
+                    return {IndexBounds::Cast<LocalIndex>(cell, "gradient boundary cell"),
+                        IndexBounds::Cast<LocalIndex>(face, "gradient boundary face"), -1, metric.GetFaceCent(face), normal};
+                }
                 else { DNDS_check_throw_info(false, "gradient metric backend mismatch"); return {}; } });
         }
         return _data->Unstructured().boundary[iPoint];
@@ -91,8 +97,27 @@ namespace DNDS::CFV
         {
             const auto forward = transform.forward.Read(), inverse = transform.inverse.Read();
             const auto left = forward.View<R::TableRows>(), right = inverse.View<R::TableRows>();
-            OMP::ForSetupRows(0, _data->metrics.NumFaceProc(), [&](index iFace)
-                              {
+            if (IsCartesian())
+            {
+                const auto geometry = _data->metrics.AcquireRead();
+                const auto policies = _data->Cartesian()->boundaryPolicies.Read();
+                geometry.VisitTyped([&](const auto &metric)
+                                    {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
+                    {
+                        const Detail::CartesianCharacteristicFacesView selection{metric.activeFaces.faces, policies.View(), 1, 2};
+                        selection.ValidateDevice(R::Device::Host());
+                        const Detail::DeviceCharacteristicView matrices{forward.View(), inverse.View(), transform.first, count};
+                        OMP::ForSetupRows(0, metric.mesh.ownedCells, [&](index cell)
+                        {
+                            DNDS_check_throw_info(selection.FirstInvalidFace(matrices, cell) == UnInitIndex,
+                                                  "gradient characteristic matrices must be finite mutual inverses");
+                        });
+                    } });
+            }
+            else
+                OMP::ForSetupRows(0, _data->metrics.NumFaceProc(), [&](index iFace)
+                                  {
                 Eigen::MatrixXd product(count, count);
                 const Eigen::Map<const Eigen::Matrix<real, Eigen::Dynamic, Eigen::Dynamic>> L(left[iFace].data(), count, count);
                 const Eigen::Map<const Eigen::Matrix<real, Eigen::Dynamic, Eigen::Dynamic>> Rm(right[iFace].data(), count, count);

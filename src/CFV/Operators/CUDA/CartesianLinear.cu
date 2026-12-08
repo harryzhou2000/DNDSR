@@ -16,10 +16,11 @@ namespace DNDS::CFV::Detail
             decltype(Mesh::cellKeys) cells, faces;
             decltype(Mesh::cellFaces) cellFaces, faceCells;
             decltype(Mesh::parentMaps) parents;
-            decltype(Mesh::root) root;
+            real rootSide;
             unsigned height;
             index owned, local;
             const void *identity;
+            CartesianActiveFaceArguments activeFaces;
             CartesianReconstructionBankView<dim> bank;
             R::ArrayView<const LocalIndex> boundaries;
             R::PairReadView<real> input;
@@ -28,8 +29,8 @@ namespace DNDS::CFV::Detail
             index components, nq;
             explicit Arguments(const CartesianLinearView<dim> &v)
                 : cells(v.mesh.cellKeys), faces(v.mesh.faceKeys), cellFaces(v.mesh.cellFaces), faceCells(v.mesh.faceCells),
-                  parents(v.mesh.parentMaps), root(v.mesh.root), height(v.mesh.height), owned(v.mesh.ownedCells), local(v.mesh.localCells),
-                  identity(v.mesh.publicationIdentity), bank(v.bank), boundaries(v.boundaryFaces), input(v.input), rhs(v.rhs),
+                  parents(v.mesh.parentMaps), rootSide(v.mesh.root.side), height(v.mesh.height), owned(v.mesh.ownedCells), local(v.mesh.localCells),
+                  identity(v.mesh.publicationIdentity), activeFaces(v.activeFaces), bank(v.bank), boundaries(v.boundaryFaces), input(v.input), rhs(v.rhs),
                   boundary(v.boundary), output(v.output), components(v.components), nq(v.nq) {}
             DNDS_DEVICE_CALLABLE CartesianLinearView<dim> Expand() const
             {
@@ -39,11 +40,12 @@ namespace DNDS::CFV::Detail
                 v.mesh.cellFaces = cellFaces;
                 v.mesh.faceCells = faceCells;
                 v.mesh.parentMaps = parents;
-                v.mesh.root = root;
+                v.mesh.root.side = rootSide;
                 v.mesh.height = height;
                 v.mesh.ownedCells = owned;
                 v.mesh.localCells = local;
                 v.mesh.publicationIdentity = identity;
+                v.activeFaces = activeFaces.Expand();
                 v.bank = bank;
                 v.boundaryFaces = boundaries;
                 v.input = input;
@@ -68,6 +70,7 @@ namespace DNDS::CFV::Detail
         {
             DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "Cartesian linear operation requires a CUDA stream");
             view.mesh.ValidateDevice(context.device);
+            view.activeFaces.ValidateDevice(context.device);
             view.bank.ValidateDevice(context.device);
             R::ValidateViewDevices(context.device, view.boundaryFaces, view.input, view.rhs, view.boundary, view.output, status);
             R::CheckKernelArgumentBudget<Arguments<dim>, decltype(status)>();

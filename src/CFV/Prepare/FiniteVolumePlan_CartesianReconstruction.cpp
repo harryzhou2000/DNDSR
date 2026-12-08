@@ -36,25 +36,27 @@ namespace DNDS::CFV
                 if constexpr (!std::is_same_v<Geometry, Detail::UnstructuredFiniteVolumeData>)
                 {
                     constexpr int dim = std::is_same_v<Geometry, Detail::CartesianFiniteVolumeData<2>> ? 2 : 3;
-                    const auto read = geometry.space.Mesh().AcquireRead();
-                    const auto mesh = read.View();
+                    const auto read = metrics.AcquireRead();
+                    CartesianFiniteVolumeView<dim> metric;
+                    read.VisitTyped([&](const auto &view)
+                                    { if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CartesianFiniteVolumeView<dim>>) metric = view; });
+                    const auto mesh = metric.mesh;
+                    const auto topology = metric.NumericalTopology();
                     auto payload = std::make_shared<Detail::CartesianReconstructionData>(
-                        Detail::CartesianReconstructionBank<dim>::Build(mesh, settings, geometry.faceRule, capabilities));
-                    const auto &zones = geometry.space.Mesh().BoundaryZones();
-                    for (int side = 0; side < 2 * dim; ++side)
-                        payload->mirrorSides[side] = std::binary_search(metrics._data->options.wbapMirrorZones.begin(),
-                            metrics._data->options.wbapMirrorZones.end(), zones[side]);
-                    for (index face = 0; face < mesh.localFaces; ++face)
-                        if (mesh.FaceCells(face)[1] == UnInitIndex)
-                        {
-                            const auto side = mesh.parentMaps(face, 0);
-                            DNDS_check_throw_info(side < 2 * dim && mesh.Incidence().GetFaceZone(face) == zones[side],
-                                "Cartesian WBAP requires uniform root-side boundary labels");
-                        }
+                        Detail::CartesianReconstructionBank<dim>::Build(topology, settings, geometry.faceRule, capabilities,
+                                                                       metrics._data->options.wbapMirrorZones));
                     std::vector<LocalIndex> boundaries;
-                    for (index face = 0; face < mesh.localFaces; ++face)
-                        if (mesh.FaceCells(face)[1] == UnInitIndex && mesh.FaceCells(face)[0] < mesh.ownedCells)
-                            boundaries.push_back(IndexBounds::Cast<LocalIndex>(face, "Cartesian boundary face"));
+                    for (index cell = 0; cell < mesh.ownedCells; ++cell)
+                        if (topology.IsActive(cell))
+                        {
+                            const auto faces = topology.Faces(cell);
+                            for (rowsize slot = 0; slot < faces.size(); ++slot)
+                                if (topology.Other(cell, faces[slot], slot) == UnInitIndex)
+                                    boundaries.push_back(IndexBounds::Cast<LocalIndex>(faces[slot], "Cartesian boundary face"));
+                        }
+                    std::sort(boundaries.begin(), boundaries.end());
+                    DNDS_check_throw_info(std::adjacent_find(boundaries.begin(), boundaries.end()) == boundaries.end(),
+                                          "Cartesian physical boundary has multiple active owned parents");
                     payload->boundaryFaces = R::Array<LocalIndex>(R::RowLayout::Dense(boundaries.size(), 1));
                     {
                         auto write = payload->boundaryFaces.Write();
@@ -76,10 +78,12 @@ namespace DNDS::CFV
                         const auto &view = bank.View();
                         const auto numbering = metrics.Cells().ReadNumbering();
                         auto &summary = data->inverseDiagnostics;
-                        summary.cells = mesh.ownedCells;
+                        summary.cells = 0;
                         for (index cell = 0; cell < mesh.ownedCells; ++cell)
                         {
-                            const auto spectrum = view.Diagnostics(view.Select(mesh, cell));
+                            if (!topology.IsActive(cell)) continue;
+                            ++summary.cells;
+                            const auto spectrum = view.Diagnostics(view.Select(topology, cell));
                             const index rank = spectrum.rank, global = numbering.LocalToGlobal(cell);
                             summary.filteredCells += rank < data->n;
                             summary.discardedModes += data->n - rank;
@@ -224,9 +228,16 @@ namespace DNDS::CFV::Detail
         metrics.VisitTyped([&](const auto &view)
                            {
             if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeHostView>)
-                result = {IndexBounds::Cast<LocalIndex>(view.mesh.FaceCells(face)[0], "boundary cell"),
+            {
+                const auto topology = view.NumericalTopology();
+                const int side = topology.ActiveParentSlot(face);
+                DNDS_check_throw_info(side == 0 || side == 1, "Cartesian boundary has no unique active parent");
+                const auto cell = view.mesh.FaceCells(face)[side];
+                result = {IndexBounds::Cast<LocalIndex>(cell, "boundary cell"),
                           IndexBounds::Cast<LocalIndex>(face, "boundary face"), int(q),
-                          view.GetFacePoint(face * payload.nq + q), view.GetFaceNorm(face * payload.nq + q)}; });
+                          view.GetFacePoint(face * payload.nq + q),
+                          side == 0 ? view.GetFaceNorm(face * payload.nq + q) : Geom::tPoint(-view.GetFaceNorm(face * payload.nq + q))};
+            } });
         return result;
     }
 
@@ -252,6 +263,7 @@ namespace DNDS::CFV::Detail
         metrics.Validate();
         DNDS_check_throw_info(metrics.IsCartesian() && metrics.Device() == device && metrics.Space().Same(data->metrics.Space()),
                               "shared Cartesian metrics have a different placement or field identity");
+        DNDS_check_throw_info(metrics.SameNumericalDomain(data->metrics), "shared Cartesian metrics have another active-domain publication");
         DNDS_check_throw_info(metrics.IntegrationOrder() == data->metrics.IntegrationOrder() &&
                                   metrics.FaceIntegrationOrder() == data->metrics.FaceIntegrationOrder() && metrics.SameBoundaryFlags(data->metrics),
                               "shared Cartesian metrics use a different effective integration rule");
@@ -266,7 +278,7 @@ namespace DNDS::CFV::Detail
                     constexpr int dim = std::is_same_v<View, CartesianFiniteVolumeView<2>> ? 2 : 3;
                     const auto *bank = std::get_if<CartesianReconstructionBank<dim>>(&source.bank);
                     DNDS_check_throw_info(bank, "shared Cartesian metric dimension differs from reconstruction");
-                    bank->ValidateFor(view.mesh);
+                    bank->ValidateFor(view.NumericalTopology());
                     DNDS_check_throw_info(view.faceRule.RowCount() == source.nq,
                                           "shared Cartesian reference rule extent differs from reconstruction");
                 } });
@@ -304,7 +316,6 @@ namespace DNDS::CFV::Detail
             placed->sorCoreCount = source.sorCoreCount;
             placed->nq = source.nq;
             placed->identityAxes = source.identityAxes;
-            placed->mirrorSides = source.mirrorSides;
             if (options.retainHostPayloads)
                 placed->hostSource = data;
             payload = std::move(placed);

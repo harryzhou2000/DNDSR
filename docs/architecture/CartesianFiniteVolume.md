@@ -63,14 +63,51 @@ do not download topology. This partition does not certify a wider
 reconstruction/gradient stencil; such operators must supply their actual
 closure and dependency rows.
 
+### Physical solid activity
+
+`ConstructMetrics(space, solidMask, options)` retains the supplied
+`CartesianSolidMask` over the same geometry and cell order. The `MeshFacade`
+overload prepares an explicit all-active mask for a Cartesian source. Both
+paths use Geom's existing owned/ghost activity and physical active-face
+publication; CFV does not create another classification or hole mask.
+Unstructured retains its no-hole numerical path.
+
+`FiniteVolumeRead::VisitTyped` exposes arithmetic geometry and `activeFaces`.
+`NumericalTopology()` supplies active face IDs, numerical neighbors, zones and
+the original incidence slot/parent orientation. Raw geometric neighbors remain
+available for split-face measures and template signatures. Historical
+`CellIsFaceBack=true` means canonical parent zero. A physical wall can instead
+have its active cell in parent one; boundary normals and packets use that
+active side.
+
+`AcquireTopologyRead()` continues to expose material topology. Numerical
+consumers must use the active projection rather than treat its raw hole
+neighbors as fluid dependencies.
+
+Field numbering and geometric volumes retain all tree cells. Hole rows have
+no numerical dependencies and remain empty-dependency core rows in the common
+work partition; actual operators filter activity and preserve inactive outputs.
+They do not read unused hole means, coefficients, targets or indicators.
+`SameNumericalDomain` checks the field identity and retained activity, including
+across placement. Borrowed reads pin geometry and activity until completion.
+Geom mask/incidence storage is distinct from the zero per-cell CFV metric and
+matrix payload. Solver active-only reductions, held states and identity
+implicit rows still require their Cauchy integration.
+
+Root boundary label zero is allowed at the standalone CFV layer, where the
+caller supplies explicit boundary packets; it can also name a weight override
+or mirror policy. Numerical class IDs remain positive independently of that
+label. Physical solid zones remain positive. A solver still validates that
+each physical boundary has a configured BC; accepting a packet label does not
+assign its physical boundary condition.
+
 The admitted Cartesian profile currently uses ordinary Cartesian measures,
 the configured integration order and either the same face order or midpoint
 faces. Setup explicitly rejects axisymmetric weighting, cell-scale smoothing,
-WBAP mirror setup, wall-distance samples, stored penalty samples and optional
+wall-distance samples, stored penalty samples and optional
 `CellQuadrature` publications. Periodic faces require canonical periodic
-topology first. Physical-solid activity and
-device-readable active-face disposition are separate Geom/numerical input
-work; this metric foundation alone does not make a solver hole-aware.
+topology first. Physical-solid activity is a numerical input through the same
+FV plan; these library operators alone do not make a solver hole-aware.
 
 Raw `Geom::INTERNAL_ZONE` is not a boundary-condition or periodic code. It
 currently has the same numeric value as one periodic BC identifier. Cartesian
@@ -93,7 +130,7 @@ The existing `VariationalReconstructionPlan::ConstructRecCoeff` accepts the
 Cartesian metric publication for degree-one through degree-three, Euclidean
 Jacobi and ordered SOR reconstruction.
 The currently admitted functional is `GWNone`, `ManualDirWeight`, `BaryDiff`,
-with no zone-specific boundary override. The immutable `sweeps`, `wbap`,
+with finite zone-specific derivative-weight and mirror-policy classes. The immutable `sweeps`, `wbap`,
 `linearSystem`, `localPreconditioner` and `inverseDiagnostics` capabilities
 independently select their prepared shared tables. Cached basis,
 packed storage and degrees outside one through three fail explicitly. This is
@@ -180,9 +217,9 @@ no solver orchestration.
 
 `DoReconstructionIterLimitedTo` and `SubmitReconstructionIterLimitedTo` use
 the same Cartesian Jacobi/SOR order and shared inverse/coupling bank. For each
-owned cell, they blend the ordinary reconstruction target with a caller-supplied
+owned active cell, they blend the ordinary reconstruction target with a caller-supplied
 modal target using `alpha`, then apply the configured relaxation against the
-old coefficient. Every owned penalty must be finite in `[0,1]`, and every owned
+old coefficient. Every owned active penalty must be finite in `[0,1]`, and every owned active
 target coefficient must be finite even at `alpha=0`. These checks run before
 the selected numerical rows. Target ghosts are neither leased nor consumed.
 At `alpha=1`, the ordinary neighbor, mean, boundary and inverse arithmetic is
@@ -195,15 +232,15 @@ Repairing the input before `HaloDependent` does not clear an earlier failure;
 restart with `All` or `Core`. Queued inputs and shared geometry remain retained
 through completion. This contract adds no numerical bank or per-cell cache.
 
-`LimitedVRPlan` accepts the same all-active Cartesian FV publication. Its seed,
+`LimitedVRPlan` accepts the same physical-solid Cartesian FV publication. Its seed,
 neighbor-maximum and temporal-history operators share scalar CPU/CUDA arithmetic
 with the stored unstructured path. Typed topology supplies face counts,
-neighbors and boundary adjacency. Cartesian reads the canonical split-face
+neighbors and boundary adjacency. Cartesian reads Geom's active split-face
 incidence directly, including its coarse/fine multiplicity, and allocates no
 extra offsets, packed neighbors or boundary mask. Core execution reads owned
 fields only; full/dependent execution requires the caller-completed halos.
-Queued topology leases retire against the actual launch completion. Physical
-solid boundary routing and Cauchy integration have separate acceptance gates.
+Queued topology leases retire against the actual launch completion. Inactive
+outputs are preserved; Cauchy integration remains a separate acceptance gate.
 
 Boundary values use one row per owned physical boundary face and reference
 quadrature point, addressed by the sorted local face ID and quadrature
@@ -232,16 +269,16 @@ is unrestricted by the arithmetic kernel; a characteristic block retains the
 existing limit of 64 components. Uniform AoS and SoA field layouts use their
 actual row/component strides.
 
-`FiniteVolumeMetricOptions::wbapMirrorZones` selects reflected donors at root
-boundaries; other root boundaries are skipped by WBAP, matching the
-unstructured policy. The sorted zone list is collectively agreed, and the
-tree's agreed `BoundaryZones()` supplies the same fixed root-side mask on
-every rank, including ranks without owned boundary faces. Varying labels on
-a root side are rejected. The shared polynomial substitution reflects geometry;
+`FiniteVolumeMetricOptions::wbapMirrorZones` selects reflected donors at physical
+root or solid boundaries; other physical boundaries are skipped by WBAP,
+matching the unstructured policy. The sorted zone controls are collectively
+agreed and resolved through a finite shared boundary-policy palette. The
+shared polynomial substitution reflects geometry;
 vector triples declared in `BuildWorkspace` additionally apply physical
 reflection before characteristic limiting. No boundary normals or masks are
-expanded into per-cell numerical arrays. Periodic donors and interior solid
-boundary conditions are outside this admitted all-active profile.
+expanded into per-cell numerical arrays. A solid reflection uses the active
+cell's polynomial and reads no inactive donor coefficients. Periodic donors
+remain outside this admitted profile.
 
 Indicators activate limiting at or above the supplied threshold. Core work
 does not acquire coefficient ghost leases; dependent work uses the ordinary
@@ -286,6 +323,8 @@ the same public methods. Its Cartesian backend retains compact FV geometry
 and the shared root adapter independently of the reconstruction matrix bank.
 It never materializes cell moments, cell centers, cell scales or a per-query
 basis table; raw getters for those unstructured arrays reject Cartesian plans.
+Owned or ghost hole donors reject at setup, before a sampling publication can
+read their field values. Queries retain their activity identity through placement.
 Sampling remains available after the reconstruction owner is released. Setup
 from a device source explicitly transfers compact geometry when host geometry
 was not supplied, and transfers only the shared root adapter when matching
@@ -293,6 +332,6 @@ host metrics were supplied. Placement and capture are setup operations, not
 implicit work inside numerical kernels. The shared-table `FromSharedBasis`
 constructor remains unstructured-only.
 
-Periodic stencils, solid-face numerical
-conditions, the full operator family and Cauchy orchestration
+Periodic stencils, axisymmetric numerical conditions,
+the full operator family and Cauchy orchestration
 acceptance remain subsequent integration work.

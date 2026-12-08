@@ -10,17 +10,36 @@ namespace DNDS::CFV::Detail
 {
     namespace R = Runtime;
     template <int dim>
-    CartesianGradientData BuildCartesianGradient(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+    CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<dim> &topology,
                                                  GradientMethod method, real cutoff, LeastSquaresWeights weighting,
-                                                 std::array<uint8_t, 6> excluded, std::array<uint8_t, 6> mirrors)
+                                                 const std::vector<int> &excluded, const std::vector<int> &mirrors)
     {
+        const auto &mesh = topology.mesh;
         mesh.ValidateDevice(R::Device::Host());
+        topology.activeFaces.ValidateDevice(R::Device::Host());
         using View = CartesianGradientView<dim>;
         CartesianGradientData data;
         data.dimension = dim;
         data.publicationIdentity = mesh.publicationIdentity;
-        data.excludedSides = excluded;
-        data.mirrorSides = mirrors;
+        data.activityIdentity = topology.activeFaces.publicationIdentity;
+        std::map<int32_t, int32_t> policies;
+        if (method == GradientMethod::LeastSquares)
+            for (const auto zone : excluded)
+                policies[zone] |= 1;
+        for (const auto zone : mirrors)
+            policies[zone] |= 2;
+        data.boundaryPolicies = R::Array<int32_t>(R::RowLayout::Dense(policies.size(), 2));
+        {
+            auto write = data.boundaryPolicies.Write();
+            index row = 0;
+            for (const auto &[zone, flags] : policies)
+            {
+                write.View()(row, 0) = zone;
+                write.View()(row++, 1) = flags;
+            }
+        }
+        data.boundaryPolicies.SetName("CFV/gradient/Cartesian/boundaryPolicies", DNDS_ALLOCATION_SITE());
+        const auto policyRead = data.boundaryPolicies.Read();
         Geom::tGPoint axes = Geom::tGPoint::Identity();
         for (int i = 0; i < dim; ++i)
             for (int j = 0; j < dim; ++j)
@@ -30,15 +49,19 @@ namespace DNDS::CFV::Detail
         data.identityAxes = frame.identityAxes;
         View descriptor;
         descriptor.mesh = mesh;
-        descriptor.excludedSides = excluded;
+        descriptor.activeFaces = topology.activeFaces;
+        descriptor.boundaryPolicies = policyRead.View();
         std::map<typename View::Key, index> classes;
         for (index cell = 0; cell < mesh.ownedCells; ++cell)
         {
+            if (!topology.IsActive(cell))
+                continue;
             const real h = mesh.CellSide(cell);
             DNDS_check_throw_info(h > 0 && std::isfinite(1 / h), "Cartesian gradient scale is not representable");
-            for (const auto face : mesh.CellFaces(cell))
+            const auto faces = topology.Faces(cell);
+            for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
             {
-                const auto other = mesh.OtherCell(cell, face);
+                const auto other = topology.RawOther(cell, faces[slot], slot);
                 DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.localCells &&
                                                                std::abs(int(mesh.CellKey(other).level) - int(mesh.CellKey(cell).level)) <= 1),
                                       "Cartesian gradient requires complete 2:1 face closure");
@@ -65,16 +88,18 @@ namespace DNDS::CFV::Detail
                 Eigen::MatrixXd design(count, dim), initial(dim, count);
                 Eigen::VectorXd scales(count);
                 Eigen::MatrixXd correction = Eigen::MatrixXd::Identity(dim, dim);
-                for (const auto face : mesh.CellFaces(cell))
+                const auto faces = topology.Faces(cell);
+                for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
                 {
-                    const auto token = descriptor.Token(cell, face);
+                    const auto face = faces[slot];
+                    const auto token = descriptor.Token(cell, face, slot);
                     index ordinal = 0;
                     while (key[1 + ordinal] != token)
                         ++ordinal;
                     const int axis = token & 3u;
                     const real sign = token & 4u ? 1 : -1;
                     const int relation = int((token >> 3) & 3u);
-                    const bool boundary = relation == 3;
+                    const bool boundary = token & (1u << 7);
                     const real ratio = relation == 2 ? .5 : relation == 0 ? 2
                                                                           : 1;
                     Geom::tPoint point = Geom::tPoint::Zero(), delta = Geom::tPoint::Zero(), normal = Geom::tPoint::Zero();
@@ -149,27 +174,41 @@ namespace DNDS::CFV::Detail
             descriptor.weights = weightRead.View();
             for (index cell = 0; cell < mesh.ownedCells; ++cell)
             {
+                if (!topology.IsActive(cell))
+                    continue;
                 const auto selected = descriptor.Select(cell);
-                for (const auto face : mesh.CellFaces(cell))
+                const auto faces = topology.Faces(cell);
+                for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
                     for (int d = 0; d < dim; ++d)
-                        DNDS_check_throw_info(std::isfinite(descriptor.Weight(selected, cell, face, 0, d)),
+                        DNDS_check_throw_info(std::isfinite(descriptor.Weight(selected, cell, faces[slot], slot, d)),
                                               "physical Cartesian gradient weight is not representable");
             }
         }
-        std::vector<LocalIndex> boundaries;
-        for (index face = 0; face < mesh.localFaces; ++face)
-            if (mesh.FaceCells(face)[1] == UnInitIndex && mesh.FaceCells(face)[0] < mesh.ownedCells)
-                boundaries.push_back(IndexBounds::Cast<LocalIndex>(face, "Cartesian gradient boundary face"));
-        data.boundaryFaces = R::Array<LocalIndex>(R::RowLayout::Dense(boundaries.size(), 1));
+        std::vector<std::array<LocalIndex, 3>> boundaries;
+        for (index cell = 0; cell < mesh.ownedCells; ++cell)
+        {
+            const auto faces = topology.Faces(cell);
+            for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
+                if (topology.Other(cell, faces[slot], slot) == UnInitIndex)
+                    boundaries.push_back({IndexBounds::Cast<LocalIndex>(faces[slot], "Cartesian gradient boundary face"),
+                                          IndexBounds::Cast<LocalIndex>(cell, "Cartesian gradient boundary cell"),
+                                          IndexBounds::Cast<LocalIndex>(slot, "Cartesian gradient boundary slot")});
+        }
+        std::sort(boundaries.begin(), boundaries.end());
+        for (size_t row = 1; row < boundaries.size(); ++row)
+            DNDS_check_throw_info(boundaries[row - 1][0] != boundaries[row][0], "Cartesian gradient boundary face has multiple active parents");
+        data.boundaryFaces = R::Array<LocalIndex>(R::RowLayout::Dense(boundaries.size(), 3));
         {
             auto write = data.boundaryFaces.Write();
-            std::copy(boundaries.begin(), boundaries.end(), write.View().data);
+            for (index row = 0; row < index(boundaries.size()); ++row)
+                for (int column = 0; column < 3; ++column)
+                    write.View()(row, column) = boundaries[size_t(row)][column];
         }
         data.boundaryFaces.SetName("CFV/gradient/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
         return data;
     }
-    template CartesianGradientData BuildCartesianGradient(const Geom::Cartesian::CartesianMeshKernelView<2> &, GradientMethod, real, LeastSquaresWeights, std::array<uint8_t, 6>, std::array<uint8_t, 6>);
-    template CartesianGradientData BuildCartesianGradient(const Geom::Cartesian::CartesianMeshKernelView<3> &, GradientMethod, real, LeastSquaresWeights, std::array<uint8_t, 6>, std::array<uint8_t, 6>);
+    template CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<2> &, GradientMethod, real, LeastSquaresWeights, const std::vector<int> &, const std::vector<int> &);
+    template CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<3> &, GradientMethod, real, LeastSquaresWeights, const std::vector<int> &, const std::vector<int> &);
 
     CartesianGradientData CartesianGradientData::Placed(R::Device device, R::ExecutionContext context) const
     {
@@ -177,6 +216,7 @@ namespace DNDS::CFV::Detail
         result.signatures = signatures.To(device, context);
         result.weights = weights.To(device, context);
         result.boundaryFaces = boundaryFaces.To(device, context);
+        result.boundaryPolicies = boundaryPolicies.To(device, context);
         return result;
     }
     ReconstructionStorageReport CartesianGradientData::StorageReport() const
@@ -196,6 +236,7 @@ namespace DNDS::CFV::Detail
         add("Cartesian/gradient/signatures", signatures);
         add("Cartesian/gradient/weights", weights);
         add("Cartesian/gradient/boundaryFaces", boundaryFaces);
+        add("Cartesian/gradient/boundaryPolicies", boundaryPolicies);
         report.preparationRuntimePeakBytes = report.retainedAllocationBytes;
         return report;
     }
@@ -232,29 +273,18 @@ namespace DNDS::CFV
         communication->LocalStage([&]
                                   {
             data = std::make_shared<Data>(metrics);
-            std::visit([&](const auto &geometry)
+            const auto read = metrics.AcquireRead();
+            read.VisitTyped([&](const auto &geometry)
             {
                 using Geometry = std::decay_t<decltype(geometry)>;
-                if constexpr (!std::is_same_v<Geometry, Detail::UnstructuredFiniteVolumeData>)
+                if constexpr (!std::is_same_v<Geometry, FiniteVolumeHostView>)
                 {
-                    constexpr int dim = std::is_same_v<Geometry, Detail::CartesianFiniteVolumeData<2>> ? 2 : 3;
-                    const auto read = geometry.space.Mesh().AcquireRead();
-                    const auto mesh = read.View();
-                    std::array<uint8_t, 6> excluded{}, mirrors{};
-                    const auto &labels = geometry.space.Mesh().BoundaryZones();
-                    for (int side = 0; side < 2 * dim; ++side)
-                    {
-                        excluded[side] = method == GradientMethod::LeastSquares && std::binary_search(zones.begin(), zones.end(), labels[side]);
-                        mirrors[side] = std::binary_search(metrics._data->options.wbapMirrorZones.begin(), metrics._data->options.wbapMirrorZones.end(), labels[side]);
-                    }
-                    for (index face = 0; face < mesh.localFaces; ++face)
-                        if (mesh.FaceCells(face)[1] == UnInitIndex)
-                            DNDS_check_throw_info(mesh.parentMaps(face, 0) < 2 * dim && mesh.Incidence().GetFaceZone(face) == labels[mesh.parentMaps(face, 0)], "Cartesian gradient requires uniform nonperiodic root-side boundary labels");
-                    auto payload = std::make_shared<Detail::CartesianGradientData>(Detail::BuildCartesianGradient(mesh, method, cutoff, weighting, excluded, mirrors));
+                    auto payload = std::make_shared<Detail::CartesianGradientData>(Detail::BuildCartesianGradient(
+                        geometry.NumericalTopology(), method, cutoff, weighting, zones, metrics._data->options.wbapMirrorZones));
                     data->boundaryCount = payload->boundaryFaces.RowCount();
                     data->backend = std::move(payload);
                 }
-            }, metrics._data->payload); });
+            }); });
         return GradientPlan(std::move(data));
     }
     ReconstructionStorageReport GradientPlan::StorageReport() const

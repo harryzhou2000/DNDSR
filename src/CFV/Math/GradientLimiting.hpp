@@ -97,7 +97,7 @@ namespace DNDS::CFV::Math
             const bool mirror = neighbor == UnInitIndex;
             if (mirror)
             {
-                if (!plan.Mirror(iCell, iFace, boundaryOrdinal))
+                if (!plan.Mirror(iCell, iFace, slot, boundaryOrdinal))
                     continue;
                 neighbor = iCell;
             }

@@ -496,27 +496,43 @@ namespace
         // Optional matrix validation writes the same sticky status and must
         // precede the numerical leaf on its stream. Repairing matrix contents
         // alone must not re-enable that failed workspace.
-        auto transform = plan.BuildQueuedFaceTransform(2, 3);
-        FillTransform(transform, geometry);
-        auto invalidMatrix = transform.forward.To(R::Device::Host());
+        // Raw face numbering says nothing about numerical use. Select one
+        // interior and one mirrored face from the independent geometry oracle;
+        // unmirrored boundary matrices are deliberately not consumed.
+        I interior = DNDS::UnInitIndex, mirrored = DNDS::UnInitIndex;
+        for (const auto &faces : geometry.cells)
+            for (const auto &face : faces)
+                if (face.other != DNDS::UnInitIndex)
+                    interior = face.id;
+                else if (std::find(mirrors.begin(), mirrors.end(), face.zone) != mirrors.end())
+                    mirrored = face.id;
+        REQUIRE(interior != DNDS::UnInitIndex);
+        REQUIRE(mirrored != DNDS::UnInitIndex);
+        for (const I invalidFace : {interior, mirrored})
         {
-            auto write = invalidMatrix.Write();
-            write.View()(0, 0) = std::numeric_limits<double>::infinity();
+            INFO("invalid consumed characteristic face=", invalidFace);
+            auto transform = plan.BuildQueuedFaceTransform(2, 3);
+            FillTransform(transform, geometry);
+            auto invalidMatrix = transform.forward.To(R::Device::Host());
+            {
+                auto write = invalidMatrix.Write();
+                write.View()(invalidFace, 0) = std::numeric_limits<double>::infinity();
+            }
+            transform.forward.CopyFrom(invalidMatrix, Context()).Wait();
+            auto matrixWork = plan.BuildWorkspace(components, vectors, true);
+            Upload(output.Owned(), sentinel);
+            run(matrixWork, std::cref(transform), true);
+            CHECK_THROWS(plan.CheckStatus(matrixWork));
+            P::Check(output.Owned(), sentinel, 0);
+            FillTransform(transform, geometry);
+            run(matrixWork, std::cref(transform), true);
+            CHECK_THROWS(plan.CheckStatus(matrixWork));
+            P::Check(output.Owned(), sentinel, 0);
+            auto matrixRecovered = plan.BuildWorkspace(components, vectors, true);
+            run(matrixRecovered, std::cref(transform), true);
+            CHECK_NOTHROW(plan.CheckStatus(matrixRecovered));
+            P::Check(output.Owned(), P::WBAP(geometry, values, mirrors, true, true, selected), 8e-11);
         }
-        transform.forward.CopyFrom(invalidMatrix, Context()).Wait();
-        auto matrixWork = plan.BuildWorkspace(components, vectors, true);
-        Upload(output.Owned(), sentinel);
-        run(matrixWork, std::cref(transform), true);
-        CHECK_THROWS(plan.CheckStatus(matrixWork));
-        P::Check(output.Owned(), sentinel, 0);
-        FillTransform(transform, geometry);
-        run(matrixWork, std::cref(transform), true);
-        CHECK_THROWS(plan.CheckStatus(matrixWork));
-        P::Check(output.Owned(), sentinel, 0);
-        auto matrixRecovered = plan.BuildWorkspace(components, vectors, true);
-        run(matrixRecovered, std::cref(transform), true);
-        CHECK_NOTHROW(plan.CheckStatus(matrixRecovered));
-        P::Check(output.Owned(), P::WBAP(geometry, values, mirrors, true, true, selected), 8e-11);
         P::Check(input.Owned(), values.topRows(metrics.NumCell()), 0);
     }
 }

@@ -20,6 +20,7 @@ namespace DNDS::CFV::Detail
             unsigned height;
             index local;
             R::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
+            R::ArrayView<const uint8_t> active;
             SamplingIndices cells, outputRows;
             SamplingFixedInput<3> points;
             SamplingField mean, coefficients;
@@ -29,7 +30,7 @@ namespace DNDS::CFV::Detail
             SampleArguments(const CartesianPolynomialSamplingView<dim> &plan, SamplingField means,
                             SamplingField reconstruction, SamplingOutput result)
                 : keys(plan.basis.mesh.cellKeys), root(plan.basis.mesh.root), height(plan.basis.mesh.height),
-                  local(plan.basis.mesh.localCells), parameters(plan.basis.parameters), cells(plan.cells),
+                  local(plan.basis.mesh.localCells), parameters(plan.basis.parameters), active(plan.basis.active), cells(plan.cells),
                   outputRows(plan.outputRows), points(plan.points), mean(means), coefficients(reconstruction),
                   output(result), modes(plan.basis.modes), derivatives(plan.basis.availableDerivatives) {}
 
@@ -41,6 +42,7 @@ namespace DNDS::CFV::Detail
                 result.basis.mesh.height = height;
                 result.basis.mesh.localCells = local;
                 result.basis.parameters = parameters;
+                result.basis.active = active;
                 result.basis.modes = modes;
                 result.basis.availableDerivatives = derivatives;
                 result.cells = cells;

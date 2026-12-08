@@ -9,6 +9,8 @@ namespace DNDS::CFV::Math
     DNDS_DEVICE_CALLABLE void BuildLimitedVRSeedCell(Stencil stencil, Input scalar, Input gate, History previous,
                                                      Output output, LimitedVRKernelParameters settings, index iCell) noexcept
     {
+        if (!stencil.IsActive(iCell))
+            return;
         std::array<LimitedVRExtremumStencil, 2> extrema;
         for (auto &entry : extrema)
             entry.boundary = stencil.BoundaryAdjacent(iCell);
@@ -42,6 +44,8 @@ namespace DNDS::CFV::Math
                                                    std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
                                                    std::array<real, 4> caps, Base base, unsigned mergeMask) noexcept
     {
+        if (!stencil.IsActive(iCell))
+            return;
         for (int column = 0; column < output.Width(); ++column)
             output(iCell, column) = input(iCell, column);
         const bool excludeCorrection = excludeBoundary && stencil.BoundaryAdjacent(iCell);

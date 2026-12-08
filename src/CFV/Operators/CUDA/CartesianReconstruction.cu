@@ -14,29 +14,35 @@ namespace DNDS::CFV::Detail
         struct SweepBankArguments
         {
             R::ArrayView<const uint32_t> lookup;
+            R::ArrayView<const int32_t> boundaryZones;
             R::ArrayView<const real> inverse, coupling, rule;
-            Math::TaylorBasisParameters basis;
-            std::array<real, 20> moments;
+            R::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
             int modes;
             unsigned height;
             const void *identity;
+            const void *activityIdentity;
             bool hasInverse, hasCoupling;
-            explicit SweepBankArguments(const CartesianReconstructionBankView<dim> &v)
-                : lookup(v.lookup), inverse(v.inverse), coupling(v.coupling), rule(v.rule), basis(v.basis),
-                  moments(v.moments), modes(v.modes), height(v.height), identity(v.publicationIdentity),
+            explicit SweepBankArguments(const CartesianReconstructionBankView<dim> &v,
+                                        R::ArrayView<const Math::CartesianTaylorBasisParameters> reference)
+                : lookup(v.lookup), boundaryZones(v.boundaryZones), inverse(v.inverse), coupling(v.coupling), rule(v.rule), parameters(reference),
+                  modes(v.modes), height(v.height), identity(v.publicationIdentity),
+                  activityIdentity(v.activityIdentity),
                   hasInverse(v.hasInverse), hasCoupling(v.hasCoupling) {}
             DNDS_DEVICE_CALLABLE CartesianReconstructionBankView<dim> Expand() const
             {
                 CartesianReconstructionBankView<dim> v;
                 v.lookup = lookup;
+                v.boundaryZones = boundaryZones;
                 v.inverse = inverse;
                 v.coupling = coupling;
                 v.rule = rule;
-                v.basis = basis;
-                v.moments = moments;
+                v.basis = parameters(0, 0).basis;
+                for (int mode = 0; mode < v.basis.size; ++mode)
+                    v.moments[mode] = Math::CartesianTaylorBasisParameters::MonomialMean(v.basis.orders[mode]);
                 v.modes = modes;
                 v.height = height;
                 v.publicationIdentity = identity;
+                v.activityIdentity = activityIdentity;
                 v.hasInverse = hasInverse;
                 v.hasCoupling = hasCoupling;
                 return v;
@@ -53,10 +59,11 @@ namespace DNDS::CFV::Detail
             decltype(Mesh::cellFaces) cellFaces;
             decltype(Mesh::faceCells) faceCells;
             decltype(Mesh::parentMaps) parentMaps;
-            decltype(Mesh::root) root;
+            real rootSide;
             unsigned height;
             index owned, local;
             const void *identity;
+            CartesianActiveFaceArguments activeFaces;
             SweepBankArguments<dim> bank;
             R::ArrayView<const LocalIndex> boundaries;
             R::ArrayView<const index> selected;
@@ -72,8 +79,8 @@ namespace DNDS::CFV::Detail
             explicit SweepArguments(const CartesianReconstructionKernelView<dim> &v)
                 : cellKeys(v.geometry.mesh.cellKeys), faceKeys(v.geometry.mesh.faceKeys),
                   cellFaces(v.geometry.mesh.cellFaces), faceCells(v.geometry.mesh.faceCells), parentMaps(v.geometry.mesh.parentMaps),
-                  root(v.geometry.mesh.root), height(v.geometry.mesh.height), owned(v.geometry.mesh.ownedCells),
-                  local(v.geometry.mesh.localCells), identity(v.geometry.mesh.publicationIdentity), bank(v.bank),
+                  rootSide(v.geometry.mesh.root.side), height(v.geometry.mesh.height), owned(v.geometry.mesh.ownedCells),
+                  local(v.geometry.mesh.localCells), identity(v.geometry.mesh.publicationIdentity), activeFaces(v.geometry.activeFaces), bank(v.bank, v.basis),
                   boundaries(v.boundaryFaces), selected(v.selected), mean(v.mean), coefficients(v.coefficients),
                   boundary(v.boundary), target(v.target), alpha(v.alpha), output(v.output), workers(v.workers), coreFirstPosition(v.coreFirstPosition),
                   components(v.components), count(v.count), nq(v.geometry.faceRule.RowCount()), coreCount(v.coreCount),
@@ -87,11 +94,12 @@ namespace DNDS::CFV::Detail
                 v.geometry.mesh.cellFaces = cellFaces;
                 v.geometry.mesh.faceCells = faceCells;
                 v.geometry.mesh.parentMaps = parentMaps;
-                v.geometry.mesh.root = root;
+                v.geometry.mesh.root.side = rootSide;
                 v.geometry.mesh.height = height;
                 v.geometry.mesh.ownedCells = owned;
                 v.geometry.mesh.localCells = local;
                 v.geometry.mesh.publicationIdentity = identity;
+                v.geometry.activeFaces = activeFaces.Expand();
                 // Sweep uses only the shared rule count; Injection uses bank.rule.
                 v.geometry.faceRule.rows = nq;
                 v.bank = bank.Expand();
@@ -126,12 +134,13 @@ namespace DNDS::CFV::Detail
             unsigned height;
             index local;
             R::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
+            R::ArrayView<const uint8_t> active;
             R::PairReadView<real> mean, coefficients;
             R::ArrayView<real> output;
             index components;
             explicit SampleArguments(const CartesianReconstructionKernelView<dim> &v)
                 : keys(v.geometry.mesh.cellKeys), root(v.geometry.mesh.root), height(v.geometry.mesh.height),
-                  local(v.geometry.mesh.localCells), basis(v.basis), mean(v.mean), coefficients(v.coefficients),
+                  local(v.geometry.mesh.localCells), basis(v.basis), active(v.sampleActive), mean(v.mean), coefficients(v.coefficients),
                   output(v.output), components(v.components) {}
             DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
             {
@@ -141,6 +150,7 @@ namespace DNDS::CFV::Detail
                 v.geometry.mesh.height = height;
                 v.geometry.mesh.localCells = local;
                 v.basis = basis;
+                v.sampleActive = active;
                 v.mean = mean;
                 v.coefficients = coefficients;
                 v.output = output;
@@ -149,11 +159,21 @@ namespace DNDS::CFV::Detail
             }
         };
 
-        __global__ void ValidatePenalty(R::ArrayView<const real> target, R::ArrayView<const real> alpha, R::ArrayView<int> status)
+        __global__ void ValidatePenalty(R::ArrayView<const uint8_t> active, R::ArrayView<const real> target, R::ArrayView<const real> alpha, R::ArrayView<int> status)
         {
             for (index cell = index(blockIdx.x) * blockDim.x + threadIdx.x; cell < target.RowCount(); cell += index(gridDim.x) * blockDim.x)
-                if (!CartesianPenaltyValid(target, alpha, cell))
+                if (active(cell, 0) && !CartesianPenaltyValid(target, alpha, cell))
                     atomicExch(&status(0, 0), 1);
+        }
+        __global__ void CommitActive(R::ArrayView<const uint8_t> active, R::ArrayView<const real> input,
+                                     R::ArrayView<real> output, R::ArrayView<const int> status)
+        {
+            if (status(0, 0))
+                return;
+            for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < output.RowCount(); row += index(gridDim.x) * blockDim.x)
+                if (active(row, 0))
+                    for (index column = 0; column < output.Width(); ++column)
+                        output(row, column) = input(row, column);
         }
         template <int dim, bool Ordered, bool Limited>
         __global__ void Sweep(SweepArguments<dim> arguments, R::ArrayView<int> status)
@@ -188,8 +208,8 @@ namespace DNDS::CFV::Detail
                 DNDS_check_throw_info(cudaMemsetAsync(status.data, 0, sizeof(int), stream) == cudaSuccess, "Cartesian status initialization failed");
             if (view.limited && view.target.RowCount())
             {
-                R::CheckKernelArgumentBudget<decltype(view.target), decltype(view.alpha), decltype(status)>();
-                ValidatePenalty<<<unsigned(std::min<index>(256, (view.target.RowCount() + 127) / 128)), 128, 0, stream>>>(view.target, view.alpha, status);
+                R::CheckKernelArgumentBudget<decltype(view.geometry.activeFaces.active), decltype(view.target), decltype(view.alpha), decltype(status)>();
+                ValidatePenalty<<<unsigned(std::min<index>(256, (view.target.RowCount() + 127) / 128)), 128, 0, stream>>>(view.geometry.activeFaces.active, view.target, view.alpha, status);
             }
             if (view.count)
             {
@@ -234,6 +254,15 @@ namespace DNDS::CFV::Detail
     void LaunchCartesianSweep(R::ExecutionContext context, CartesianReconstructionKernelView<3> view, R::ArrayView<int> status)
     {
         LaunchSweep(context, view, status);
+    }
+    void LaunchCartesianCommit(R::ExecutionContext context, R::ArrayView<const uint8_t> active,
+                               R::ArrayView<const real> input, R::ArrayView<real> output, R::ArrayView<const int> status)
+    {
+        R::ValidateViewDevices(context.device, active, input, output, status);
+        R::CheckKernelArgumentBudget<decltype(active), decltype(input), decltype(output), decltype(status)>();
+        if (output.RowCount())
+            CommitActive<<<unsigned(std::min<index>(256, (output.RowCount() + 127) / 128)), 128, 0, R::CUDAStream(context)>>>(active, input, output, status);
+        DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian active reconstruction commit launch failed");
     }
     void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionKernelView<2> view,
                                R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative, bool identity, R::ArrayView<int> status)

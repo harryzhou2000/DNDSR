@@ -86,7 +86,7 @@ namespace DNDS::CFV::Detail
         DNDS_DEVICE_CALLABLE auto Faces(index cell) const { return topology.CellFaces(cell); }
         DNDS_DEVICE_CALLABLE index Other(index cell, index face, rowsize slot) const { return topology.CellFaceOther(cell, face, slot); }
         DNDS_DEVICE_CALLABLE bool Back(index cell, index face, rowsize slot) const { return topology.CellIsFaceBack(cell, face, slot); }
-        DNDS_DEVICE_CALLABLE bool Mirror(index cell, index, index &ordinal) const { return boundaryFlags.MirrorsNext(cell, ordinal); }
+        DNDS_DEVICE_CALLABLE bool Mirror(index cell, index, rowsize, index &ordinal) const { return boundaryFlags.MirrorsNext(cell, ordinal); }
         DNDS_DEVICE_CALLABLE Geom::tGPoint Reflection(index face) const { return boundaryFlags.Reflection(face); }
         void ValidateDevice(Runtime::Device device) const
         {

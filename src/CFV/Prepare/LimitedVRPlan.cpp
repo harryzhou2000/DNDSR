@@ -18,7 +18,7 @@ namespace DNDS::CFV
                             {
                 if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
                 {
-                    const Detail::CartesianLimitedVRStencilView stencil{metric.mesh.cellFaces, metric.mesh.faceCells};
+                    const Detail::CartesianLimitedVRStencilView stencil{metric.activeFaces.active, metric.activeFaces.faces};
                     OMP::ForSetupRows(0, result._metrics.NumCell(), [&](index cell)
                     {
                         for (index slot = 0; slot < stencil.FaceCount(cell); ++slot)

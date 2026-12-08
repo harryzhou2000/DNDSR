@@ -20,7 +20,7 @@ namespace DNDS::CFV
     {
         _data->metrics.Validate();
         metrics.Validate();
-        DNDS_check_throw_info(metrics.Space().Same(_data->metrics.Space()) && metrics.Device() == context.device &&
+        DNDS_check_throw_info(metrics.SameNumericalDomain(_data->metrics) && metrics.Device() == context.device &&
                                   metrics.SameBoundaryFlags(_data->metrics),
                               "gradient placement metrics differ in origin, device or WBAP boundary policy");
         if (metrics.Device() == Device())

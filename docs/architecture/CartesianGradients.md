@@ -7,11 +7,12 @@ an `UnstructuredMesh` remains available. Evaluation, physical/modal conversion,
 Barth limiting, WBAP, placement and queued submission use the existing public
 entrypoints. They do not introduce a separate solver schedule.
 
-The Cartesian profile uses Euclidean, all-active, nonperiodic two- or
-three-dimensional cells with complete face-neighbor closure and face 2:1
-balance. Periodic, axisymmetric and physical-solid numerical profiles require
-their own integration. Geometry can retain solid masks independently; that
-does not make them numerical gradient boundaries automatically.
+The Cartesian profile uses Euclidean, nonperiodic two- or three-dimensional
+cells with complete face-neighbor closure and face 2:1 balance. The FV owner
+retains an explicit all-active or physical-solid activity publication. Active
+cells see solid interfaces as physical boundaries; hole rows remain in field
+numbering but are not numerical inputs or outputs. Periodic, axisymmetric and
+Cauchy solver integration remain separate profiles.
 
 ## Shared operators and arithmetic geometry
 
@@ -45,14 +46,17 @@ inapplicable affine-exactness claim.
 
 Gradient boundary packets contain one physical face-center value per owned
 boundary incidence, independently of the FV quadrature degree. Cartesian
-packet addressing retains compact face IDs; query coordinates and outward
-normals are generated from geometry. Obtain host-only boundary queries before
-device placement.
+packet addressing retains compact face, active-cell and original-slot IDs;
+query coordinates and outward normals are generated from geometry. Physical
+solid boundaries may have their active cell in canonical parent slot one.
+The raw solid neighbor still supplies patch level/geometry, while the numerical
+neighbor is absent. Obtain host-only boundary queries before device placement.
 
 `extrapolatedZones` excludes prescribed samples from **LS only**. Excluded faces
 remain in the public packet layout, but LS neither reads their values nor
 includes them in its fit. GG and GGMP still consume those prescribed samples.
-This policy is independent of the FV plan's WBAP mirror zones.
+This policy is independent of the FV plan's WBAP mirror zones. A finite shared
+zone-policy table handles both root and physical-solid boundary labels.
 
 Barth bounds use neighboring means. Boundary faces still contribute evaluation
 locations, but prescribed boundary values do not enlarge those bounds. WBAP
@@ -60,6 +64,8 @@ uses physical-gradient vectors and the existing scalar or characteristic
 formulas. Spatial reflection and reflection of selected equation-vector
 components are separate operations. Characteristic matrices remain explicitly
 supplied numerical inputs, with the existing frozen/queued validation rules.
+On Cartesian meshes, only faces consumed by an owned active limiter incidence
+(an active neighbor or configured mirror) enter characteristic validation.
 
 ## Modal conversion and execution
 
@@ -70,11 +76,14 @@ bypasses the transform. Component-subset updates preserve other components;
 conversion into coefficients clears higher modes only for the selected
 components. Ghost extraction writes only ghost rows after their coefficient
 exchange is complete.
+Both conversion directions preserve inactive owned and ghost output rows.
 
 Conversion reads reconstruction shape/space metadata only. That metadata may
 remain on the host while gradient geometry and input/output fields are on
 CUDA; requiring reconstruction payload placement would change the existing
 conversion contract without serving a numerical dependency.
+The numerical domain identity still includes the activity publication, so
+matching row counts alone cannot substitute another solid mask.
 
 Typed geometry dispatch happens before numerical loops and launches. Core
 evaluation reads owned input only. Complete the halo before dependent or full

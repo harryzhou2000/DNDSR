@@ -6,7 +6,7 @@ namespace DNDS::CFV
     {
         _metrics.Validate();
         metrics.Validate();
-        DNDS_check_throw_info(metrics.Space().Same(_metrics.Space()) && metrics.IsCartesian() == _metrics.IsCartesian() &&
+        DNDS_check_throw_info(metrics.SameNumericalDomain(_metrics) &&
                                   metrics.Device() == context.device,
                               "LVR placement origin/device differs");
         if (metrics.Device() == Device())

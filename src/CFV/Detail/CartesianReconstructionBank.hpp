@@ -4,9 +4,31 @@
 #include "CFV/Math/CartesianStencilTemplate.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "Geom/Cartesian/CartesianMeshView.hpp"
+#include "CFV/Plans/CartesianNumericalTopology.hpp"
 
 namespace DNDS::CFV::Detail
 {
+    /// Launch-only projection. The enclosing retained FV read owns the full
+    /// validated activity publication; selection/receiver arrays are unused.
+    struct CartesianActiveFaceArguments
+    {
+        Runtime::ArrayView<const uint8_t> active;
+        Runtime::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> faces;
+        const void *identity;
+        explicit CartesianActiveFaceArguments(const Geom::TreeOverset::ActiveCellFacesView &view)
+            : active(view.active), faces(view.faces), identity(view.publicationIdentity) {}
+        DNDS_DEVICE_CALLABLE Geom::TreeOverset::ActiveCellFacesView Expand() const
+        {
+            Geom::TreeOverset::ActiveCellFacesView view;
+            view.active = active;
+            view.faces = faces;
+            view.ownedCells = faces.RowCount();
+            view.localCells = active.RowCount();
+            view.publicationIdentity = identity;
+            return view;
+        }
+    };
+
     /// Transient geometric lookup result, never a per-cell publication.
     /// measure=h^(d-1); inverse=-1 when no class/level spectrum was requested.
     struct CartesianReconstructionCellTemplate
@@ -25,6 +47,8 @@ namespace DNDS::CFV::Detail
         static constexpr int ModeColumn = CanonicalColumn + 1;
         static constexpr int MaxModes = dim == 2 ? 9 : 19;
         Runtime::ArrayView<const uint32_t> lookup;
+        /// Sorted zone, finite class, mirror flag. Zone labels are not classes.
+        Runtime::ArrayView<const int32_t> boundaryZones;
         Runtime::ArrayView<const real> matrix, inverse, coupling, rule, secondary;
         /// Shared canonical total-degree order and exact cube means. These
         /// bounded values are plan metadata, never stored for each cell.
@@ -36,6 +60,7 @@ namespace DNDS::CFV::Detail
         unsigned height = 0;
         real rootSide = 0;
         const void *publicationIdentity = nullptr;
+        const void *activityIdentity = nullptr;
 
         DNDS_DEVICE_CALLABLE int SignColumn() const { return ModeColumn + modes; }
         DNDS_DEVICE_CALLABLE int FaceColumn() const { return SignColumn() + modes; }
@@ -49,11 +74,12 @@ namespace DNDS::CFV::Detail
 
         void ValidateDevice(Runtime::Device expected) const
         {
-            Runtime::ValidateViewDevices(expected, lookup, matrix, inverse, coupling, rule, secondary);
+            Runtime::ValidateViewDevices(expected, lookup, boundaryZones, matrix, inverse, coupling, rule, secondary);
             DNDS_check_throw_info(publicationIdentity && degree >= 1 && degree <= 3 &&
                                       modes > 0 && modes <= MaxModes && basis.dimension == dim &&
                                       basis.degree == degree && basis.size == modes + 1 &&
                                       lookup.Width() == InverseColumn() + (hasInverse || hasDiagnostics ? height + 1 : 0) &&
+                                      boundaryZones.Width() == 3 &&
                                       matrix.Width() == modes * modes && inverse.Width() == InverseWidth() &&
                                       coupling.Width() == CouplingWidth() && rule.Width() == 4 &&
                                       secondary.Width() == modes * modes &&
@@ -66,28 +92,63 @@ namespace DNDS::CFV::Detail
                                   "invalid Cartesian reconstruction bank views");
         }
 
-        /// Integer token for one admitted all-active face. Boundary classes are
-        /// one prescribed-value class; original zone IDs remain in Geom.
-        DNDS_DEVICE_CALLABLE static uint32_t FaceToken(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
-                                                       index cell, index face)
+        DNDS_DEVICE_CALLABLE uint32_t BoundaryClass(int32_t zone) const
         {
+            // The direct-bank compatibility profile has one default class.
+            if (!activityIdentity && boundaryZones.RowCount() == 0)
+                return 1;
+            index first = 0, end = boundaryZones.RowCount();
+            while (first < end)
+            {
+                const index middle = first + (end - first) / 2;
+                if (boundaryZones(middle, 0) < zone)
+                    first = middle + 1;
+                else
+                    end = middle;
+            }
+            DNDS_HD_assert(first < boundaryZones.RowCount() && boundaryZones(first, 0) == zone);
+            return uint32_t(boundaryZones(first, 1));
+        }
+        DNDS_DEVICE_CALLABLE bool Mirror(int32_t zone) const
+        {
+            index first = 0, end = boundaryZones.RowCount();
+            while (first < end)
+            {
+                const index middle = first + (end - first) / 2;
+                if (boundaryZones(middle, 0) < zone)
+                    first = middle + 1;
+                else
+                    end = middle;
+            }
+            return first < boundaryZones.RowCount() && boundaryZones(first, 0) == zone && boundaryZones(first, 2);
+        }
+
+        /// Raw inactive-neighbor keys define patch geometry; the numerical
+        /// incidence alone determines whether a face supplies a donor or BC.
+        DNDS_DEVICE_CALLABLE uint32_t FaceToken(const CartesianNumericalTopologyView<dim> &topology,
+                                                index cell, index face, rowsize slot) const
+        {
+            const auto &mesh = topology.mesh;
             const auto key = mesh.CellKey(cell);
             const auto patch = mesh.IntegrationFaceKey(face);
             const auto parent = mesh.FaceInCell(cell, face);
-            const auto other = mesh.OtherCell(cell, face);
-            const bool boundary = other == UnInitIndex;
-            const auto neighbor = boundary ? key : mesh.CellKey(other);
+            const auto other = topology.RawOther(cell, face, slot);
+            const bool rootBoundary = other == UnInitIndex;
+            const bool boundary = topology.Other(cell, face, slot) == UnInitIndex;
+            const auto role = rootBoundary ? Math::CartesianFaceRole::DomainBoundary : boundary ? Math::CartesianFaceRole::PhysicalSolid
+                                                                                                : Math::CartesianFaceRole::Interior;
+            const auto neighbor = rootBoundary ? key : mesh.CellKey(other);
             const int difference = int(neighbor.level) - int(key.level);
-            const uint32_t relation = boundary ? 3u : uint32_t(difference + 1);
+            const uint32_t relation = rootBoundary ? 3u : uint32_t(difference + 1);
             uint32_t mask = 0;
             int tangent = 0;
             for (int axis = 0; axis < dim; ++axis)
                 if (axis != patch.axis)
                 {
                     bool positive = false;
-                    if (!boundary && difference == 1)
+                    if (!rootBoundary && difference == 1)
                         positive = patch.anchor[axis] > key.anchor[axis];
-                    if (!boundary && difference == -1)
+                    if (!rootBoundary && difference == -1)
                     {
                         const int64_t a = 2 * int64_t(key.anchor[axis]) + (int64_t(1) << (mesh.height - key.level));
                         const int64_t b = 2 * int64_t(neighbor.anchor[axis]) + (int64_t(1) << (mesh.height - neighbor.level));
@@ -98,20 +159,34 @@ namespace DNDS::CFV::Detail
                     ++tangent;
                 }
             return uint32_t(patch.axis) | (uint32_t(parent.boxSide % 2) << 2) | (relation << 3) | (mask << 5) |
-                   (boundary ? (uint32_t(Math::CartesianFaceRole::DomainBoundary) << 7) | (1u << 9) : 0);
+                   (uint32_t(role) << 7) | (boundary ? BoundaryClass(topology.Zone(cell, face, slot)) << 9 : 0);
+        }
+
+        DNDS_DEVICE_CALLABLE static uint32_t FaceToken(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                                       index cell, index face)
+        {
+            CartesianReconstructionBankView compatibility;
+            const auto faces = mesh.CellFaces(cell);
+            rowsize slot = 0;
+            while (slot < faces.size() && faces[slot] != face)
+                ++slot;
+            DNDS_HD_assert(slot < faces.size());
+            return compatibility.FaceToken(CartesianNumericalTopologyView<dim>::AllActiveGeometry(mesh), cell, face, slot);
         }
 
         DNDS_DEVICE_CALLABLE CartesianReconstructionCellTemplate Select(
-            const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, index cell) const
+            const CartesianNumericalTopologyView<dim> &topology, index cell) const
         {
+            const auto &mesh = topology.mesh;
             DNDS_HD_assert(mesh.publicationIdentity == publicationIdentity && cell >= 0 && cell < mesh.ownedCells);
+            DNDS_HD_assert(topology.IsActive(cell) && (topology.implicitAllActive ? activityIdentity == nullptr : topology.activeFaces.publicationIdentity == activityIdentity));
             std::array<uint32_t, KeyWidth> key{};
-            const auto faces = mesh.CellFaces(cell);
+            const auto faces = topology.Faces(cell);
             DNDS_HD_assert(faces.size() <= Capacity);
             key[0] = uint32_t(faces.size());
             for (index slot = 0; slot < faces.size(); ++slot)
             {
-                const uint32_t token = FaceToken(mesh, cell, faces[slot]);
+                const uint32_t token = FaceToken(topology, cell, faces[slot], rowsize(slot));
                 index position = slot;
                 while (position > 0 && key[size_t(position)] > token)
                 {
@@ -150,12 +225,18 @@ namespace DNDS::CFV::Detail
             return {first, index(lookup(first, CanonicalColumn)), spectrum, dim == 2 ? side : side * side};
         }
 
+        DNDS_DEVICE_CALLABLE CartesianReconstructionCellTemplate Select(
+            const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, index cell) const
+        {
+            return Select(CartesianNumericalTopologyView<dim>::AllActiveGeometry(mesh), cell);
+        }
+
         /// Sorted raw-key ordinal, not the mesh incidence slot or global face.
         DNDS_DEVICE_CALLABLE index RawFaceOrdinal(const CartesianReconstructionCellTemplate &selected,
-                                                  const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
-                                                  index cell, index face) const
+                                                  const CartesianNumericalTopologyView<dim> &topology,
+                                                  index cell, index face, rowsize slot) const
         {
-            const uint32_t token = FaceToken(mesh, cell, face);
+            const uint32_t token = FaceToken(topology, cell, face, slot);
             index first = 0, end = lookup(selected.raw, 0);
             while (first < end)
             {
@@ -167,6 +248,17 @@ namespace DNDS::CFV::Detail
             }
             DNDS_HD_assert(first < lookup(selected.raw, 0) && lookup(selected.raw, 1 + first) == token);
             return first;
+        }
+        DNDS_DEVICE_CALLABLE index RawFaceOrdinal(const CartesianReconstructionCellTemplate &selected,
+                                                  const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                                  index cell, index face) const
+        {
+            const auto faces = mesh.CellFaces(cell);
+            rowsize slot = 0;
+            while (slot < faces.size() && faces[slot] != face)
+                ++slot;
+            DNDS_HD_assert(slot < faces.size());
+            return RawFaceOrdinal(selected, CartesianNumericalTopologyView<dim>::AllActiveGeometry(mesh), cell, face, slot);
         }
         DNDS_DEVICE_CALLABLE real ModeSign(const CartesianReconstructionCellTemplate &selected, int mode) const
         {
@@ -219,11 +311,20 @@ namespace DNDS::CFV::Detail
         {
             DNDS_HD_assert(hasCoupling);
             const auto token = lookup(selected.raw, 1 + ordinal);
-            DNDS_HD_assert(((token >> 3) & 3u) == 3u && q >= 0 && q < rule.RowCount());
+            DNDS_HD_assert(((token >> 7) & 3u) != uint32_t(Math::CartesianFaceRole::Interior) && q >= 0 && q < rule.RowCount());
             const unsigned normal = token & 3u;
+            const bool halfPatch = ((token >> 3) & 3u) == 2u;
+            const uint32_t patch = (token >> 5) & 3u;
             std::array<real, 3> coordinate{};
+            unsigned tangent = 0;
             for (int axis = 0; axis < dim; ++axis)
-                coordinate[axis] = unsigned(axis) == normal ? ((token & 4u) ? 1 : -1) : rule(q, unsigned(axis) < normal ? axis : axis - 1);
+                if (unsigned(axis) == normal)
+                    coordinate[axis] = (token & 4u) ? 1 : -1;
+                else
+                {
+                    coordinate[axis] = halfPatch ? .5 * (((patch >> tangent) & 1u) ? 1 : -1) + .5 * rule(q, tangent) : rule(q, tangent);
+                    ++tangent;
+                }
             // Evaluate the original root-frame mode at the original rule q.
             // This avoids a reflected/permuted quadrature-index lookup, while
             // retaining the shared boundary functional factor and cube moment.
@@ -251,7 +352,7 @@ namespace DNDS::CFV::Detail
     /// replicas; the caller coordinates setup validation across ranks. The
     /// enclosing reconstruction owner retains the source mesh publication.
     /// Degrees 1..3 use analytic Euclidean cube means and Frobenius derivative
-    /// contractions. GWNone/manual/BaryDiff and one root BC class are admitted;
+    /// contractions. GWNone/manual/BaryDiff and a finite physical BC palette are admitted;
     /// Optional secondary tables share oriented interactions across signatures;
     /// they contain no boundary value/vector policy. Other profiles are separate.
     template <int dim>
@@ -267,6 +368,7 @@ namespace DNDS::CFV::Detail
             friend class CartesianReconstructionBank;
             std::shared_ptr<const State> _state;
             Runtime::Array<uint32_t>::ReadLease _lookup;
+            Runtime::Array<int32_t>::ReadLease _boundaryZones;
             Runtime::Array<real>::ReadLease _matrix, _inverse, _coupling, _rule, _secondary;
             CartesianReconstructionBankView<dim> _view;
             Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context);
@@ -278,6 +380,7 @@ namespace DNDS::CFV::Detail
             void Complete(const Runtime::Completion &completion)
             {
                 _lookup.Complete(completion);
+                _boundaryZones.Complete(completion);
                 _matrix.Complete(completion);
                 _inverse.Complete(completion);
                 _coupling.Complete(completion);
@@ -294,9 +397,19 @@ namespace DNDS::CFV::Detail
         static CartesianReconstructionBank Build(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
                                                  const ReconstructionSettings &settings, const Runtime::Array<real> &faceRule,
                                                  const ReconstructionCapabilities &capabilities);
+        static CartesianReconstructionBank Build(const CartesianNumericalTopologyView<dim> &topology,
+                                                 const ReconstructionSettings &settings, const Runtime::Array<real> &faceRule,
+                                                 const ReconstructionCapabilities &capabilities,
+                                                 const std::vector<int> &mirrorZones = {});
         CartesianReconstructionBank Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
         Read AcquireRead(Runtime::ExecutionContext context = {}) const;
         void ValidateFor(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh) const;
+        void ValidateFor(const CartesianNumericalTopologyView<dim> &topology) const;
+        void ValidateFor(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                         const Geom::TreeOverset::ActiveCellFacesView &activeFaces) const
+        {
+            ValidateFor(CartesianNumericalTopologyView<dim>{mesh, activeFaces});
+        }
         Runtime::Device Device() const;
         index RawCount() const;
         index CanonicalCount() const;
