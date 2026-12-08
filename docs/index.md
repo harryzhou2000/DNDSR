@@ -72,6 +72,7 @@ snapping and nonlinear checkpoints.
 | Bare-BC CGNS selection and distributed surface ownership | [Boundary geometry](architecture/BoundaryGeometry.md) |
 | Root-frame polynomial moments and derivative transforms | [Cartesian polynomial arithmetic](architecture/CartesianPolynomial.md) |
 | Shared FV plan, arithmetic Cartesian metrics and retained typed reads | [Cartesian finite-volume metric access](architecture/CartesianFiniteVolume.md) |
+| Shared Cartesian GG/LS/GGMP, modal conversion and gradient limiting | [Cartesian gradients](architecture/CartesianGradients.md) |
 | Uniform arithmetic and stored-prefix sampled-row layouts | [Quadrature layouts](architecture/QuadratureLayouts.md) |
 | Cartesian face signatures and signed-axis template transforms | [Cartesian stencil templates](architecture/CartesianStencilTemplates.md) |
 | Compact tree archives, BG holes and reusable posed VTKHDF | [Tree and posed mesh output](guides/tree_mesh_output.md) |
@@ -79,6 +80,7 @@ snapping and nonlinear checkpoints.
 | Original mapped P1 volume regularity and outer enclosures | [Mapped P1 geometry](architecture/MappedP1Geometry.md) |
 | Original P1 patch boundaries and box coverage | [P1 volume coverage](architecture/P1VolumeCoverage.md) |
 | Exact boundary parity and bounded distributed nearest queries | [Prepared boundary queries](architecture/PreparedBoundaryQueries.md) |
+| Distributed wall-proximity size caps and collective adaptation refresh | [Prepared wall sizing](architecture/PreparedWallSizing.md) |
 | Prepared wall contacts, whole-cell holes and selected patch support | [Prepared Cartesian wall](architecture/PreparedCartesianWall.md) |
 | Distributed FG material fields, BG moderation and certified hole masks | [CPU tree overset assembly](architecture/TreeOverset.md) |
 | Explicit communication policy in owned mesh preparation | [Mesh preparation policy](architecture/MeshPreparationPolicy.md) |

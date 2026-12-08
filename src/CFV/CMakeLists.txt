@@ -8,7 +8,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(Math/CartesianTaylorBasis.cpp Detail/CartesianReconstructionBank.cpp
         Prepare/FiniteVolumePlan_Cartesian.cpp Prepare/FiniteVolumePlan_CartesianReconstruction.cpp
         Operators/CartesianReconstruction.cpp Operators/CartesianLimiter.cpp Operators/CartesianLinear.cpp Prepare/ReconstructionBasisRead.cpp
-        Prepare/PolynomialSamplingPlan.cpp Operators/PolynomialSamplingPlan_Cartesian.cpp PROPERTIES
+        Prepare/PolynomialSamplingPlan.cpp Operators/PolynomialSamplingPlan_Cartesian.cpp
+        Prepare/GradientPlan_Cartesian.cpp Operators/CartesianGradient.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
 
@@ -40,6 +41,7 @@ Prepare/ReconstructionAMGPlan.cpp
 Detail/ReconstructionData_FaceBasis.cpp
 Prepare/FiniteVolumePlan_Placement.cpp
 Prepare/GradientPlan.cpp
+Prepare/GradientPlan_Cartesian.cpp
 Prepare/GradientPlan_Placement.cpp
 Prepare/LimitedVRPlan.cpp
 Prepare/LimitedVRPlan_Placement.cpp
@@ -47,6 +49,7 @@ Operators/GradientPlan_Operators.cpp
 Operators/GradientPlan_Queued.cpp
 Operators/GradientPlan_Conversion.cpp
 Operators/GradientPlan_Limiter.cpp
+Operators/CartesianGradient.cpp
 CPU/GradientKernels.cpp
 CPU/LimitedVRKernels.cpp
 Operators/PolynomialSamplingPlan.cpp
@@ -73,6 +76,7 @@ Operators/CartesianLinear.cpp
 Operators/FiniteVolumePlan_Linear.cpp
 )
 if (DNDS_USE_CUDA)
+list(APPEND CPPS Operators/CUDA/CartesianGradient.cu)
 list(APPEND CPPS Operators/CUDA/CharacteristicKernels_CUDA.cu Operators/CUDA/GradientKernels_CUDA.cu Operators/CUDA/LimitedVRKernels_CUDA.cu Operators/CUDA/PolynomialSamplingKernels_CUDA.cu Operators/CUDA/ReconstructionDevice.cu Operators/CUDA/ReconstructionTensorCore.cu Operators/CUDA/CartesianReconstruction.cu Operators/CUDA/CartesianPolynomialSampling.cu Operators/CUDA/CartesianLimiter.cu Operators/CUDA/CartesianLinear.cu)
 option(DNDS_CFV_CUDA_ENABLE_V1_KERNELS "Build historical CFV CUDA sweep comparison kernels" OFF)
 list(APPEND CPPS Operators/CUDA/ReconstructionDeviceKernels_Staged.cu Operators/CUDA/ReconstructionDevice_General_FP64.cu

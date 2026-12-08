@@ -13,6 +13,52 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     using SizeField = Sizing::SizeField<dim>;
 
+    enum class SizeEvaluationPhase : uint8_t
+    {
+        Leaves,
+        CandidateParents,
+        FinalLeaves
+    };
+
+    /// Matching collective preparation OUTSIDE the local provider callback.
+    /// Keys are the deduplicated, rank-local leaf/parent batch consumed by this
+    /// phase. Return an immutable pure-local field covering every supplied box.
+    /// The callback coordinates its own local failures through the context;
+    /// it must not publish mesh/controller state during preparation.
+    template <int dim>
+    using SizePreparation = std::function<SizeField<dim>(
+        const DyadicTree::DistributedDyadicTree<dim> &, const CartesianRoot<dim> &,
+        SizeEvaluationPhase, const std::vector<DyadicTree::DyadicNodeKey<dim>> &,
+        const SizeField<dim> &, uint64_t)>;
+
+    /// Optional final prepared field, bound to the post-balance tree/root and
+    /// mathematical provider version. The field retains its immutable support;
+    /// ValidateFor is local and must precede reuse on a proposed target.
+    template <int dim>
+    class SizeEvaluation
+    {
+        DyadicTree::DistributedDyadicTree<dim> _tree;
+        CartesianRoot<dim> _root;
+        uint64_t _version;
+        SizeField<dim> _field;
+
+    public:
+        SizeEvaluation(DyadicTree::DistributedDyadicTree<dim> tree, CartesianRoot<dim> root,
+                       uint64_t version, SizeField<dim> field)
+            : _tree(std::move(tree)), _root(root), _version(version), _field(std::move(field))
+        {
+            DNDS_check_throw_info(_field, "empty prepared size evaluation");
+        }
+        void ValidateFor(const DyadicTree::DistributedDyadicTree<dim> &tree, const CartesianRoot<dim> &root, uint64_t version) const
+        {
+            DNDS_check_throw_info(_tree.PublicationIdentity() == tree.PublicationIdentity() &&
+                                      _root.origin == root.origin && _root.axes == root.axes && _root.side == root.side && _version == version,
+                                  "prepared size evaluation belongs to another tree/root/provider revision");
+        }
+        const SizeField<dim> &Field() const { return _field; }
+        uint64_t Version() const { return _version; }
+    };
+
     /// Compatibility names: pure providers are independent of tree adaptation.
     template <int dim>
     SizeField<dim> ConstantSize(double size, uint64_t version = 1)
@@ -51,6 +97,7 @@ namespace DNDS::Geom::Cartesian
         Setup::ExchangeCounters coarseningExchange;
         Setup::ExchangeCounters migration;
         uint64_t peakLocalLeaves = 0;
+        uint64_t preparationBatches = 0, preparedKeys = 0;
     };
 
     namespace SizeDetail
@@ -162,11 +209,12 @@ namespace DNDS::Geom::Cartesian
         DyadicTree::DistributedDyadicTree<dim> tree, const CartesianRoot<dim> &root,
         const SizeField<dim> &field, uint64_t providerVersion, const SizeUpdateSettings &settings,
         const std::vector<Box<dim>> &dirty = {}, SizeUpdateCounters *counters = nullptr,
-        const std::function<bool(const DyadicTree::DyadicNodeKey<dim> &)> &coarseningAllowed = {})
+        const std::function<bool(const DyadicTree::DyadicNodeKey<dim> &)> &coarseningAllowed = {},
+        const SizePreparation<dim> &preparation = {}, std::optional<SizeEvaluation<dim>> *finalEvaluation = nullptr)
     {
         const auto context = tree.Context();
-        Setup::AgreeControl(context, std::array<uint64_t, 9>{dim, tree.Generation(), providerVersion,
-                                                             settings.maximumLevel, settings.allowCoarsening, settings.fullScan, settings.balanceRoundLimit, settings.redistributeRefinement, uint64_t(settings.balanceMode)});
+        Setup::AgreeControl(context, std::array<uint64_t, 10>{dim, tree.Generation(), providerVersion,
+                                                              settings.maximumLevel, settings.allowCoarsening, settings.fullScan, settings.balanceRoundLimit, settings.redistributeRefinement, uint64_t(settings.balanceMode), bool(preparation)});
         double floor = settings.minimumSide;
         const auto minFloor = MPI::AllreduceValue<MPI::Reduction::Min>(floor, context->Communicator());
         const auto maxFloor = MPI::AllreduceValue<MPI::Reduction::Max>(floor, context->Communicator());
@@ -196,14 +244,33 @@ namespace DNDS::Geom::Cartesian
             return std::any_of(dirty.begin(), dirty.end(), [&](const auto &region)
                                { return region.Intersects(box); });
         };
-        auto evaluate = [&](const Box<dim> &box)
+        auto evaluate = [&](const SizeField<dim> &prepared, const Box<dim> &box)
         {
             ++measured.localProviderCalls;
-            const auto result = field(box);
+            const auto result = prepared(box);
             DNDS_check_throw_info(result.version == providerVersion && result.lower >= floor &&
                                       result.upper >= result.lower && std::isfinite(result.upper),
                                   "size provider version/bounds/floor contract failed");
             return result;
+        };
+        auto prepare = [&](SizeEvaluationPhase phase, const std::vector<DyadicTree::DyadicNodeKey<dim>> &keys)
+        {
+            SizeField<dim> prepared;
+            if (preparation)
+            {
+                Setup::AgreeControl(context, std::array<uint64_t, 3>{uint64_t(phase), tree.Generation(), providerVersion});
+                prepared = preparation(tree, root, phase, keys, field, providerVersion);
+            }
+            context->LocalStage([&]
+                                {
+                if (!preparation) prepared = field;
+                DNDS_check_throw_info(prepared, "collective size preparation returned an empty local field");
+                if (preparation)
+                {
+                    ++measured.preparationBatches;
+                    measured.preparedKeys += keys.size();
+                } });
+            return prepared;
         };
         // First release obsolete refinement. Every sibling contributes an
         // eligibility vote; cross-rank families use the tree's bounded protocol.
@@ -211,9 +278,13 @@ namespace DNDS::Geom::Cartesian
             for (unsigned round = 0; round <= tree.Topology().Height(); ++round)
             {
                 std::vector<uint8_t> eligible;
+                std::vector<DyadicTree::DyadicNodeKey<dim>> keys;
+                std::vector<index> queries;
                 context->LocalStage([&]
                                     {
                     eligible.assign(size_t(tree.OwnedCount()), 0);
+                    queries.assign(eligible.size(), -1);
+                    std::map<DyadicTree::DyadicNodeKey<dim>, index> unique;
                     for (index row = 0; row < tree.OwnedCount(); ++row)
                     {
                         ++measured.localScannedLeaves;
@@ -221,8 +292,18 @@ namespace DNDS::Geom::Cartesian
                         if (!parent) continue;
                         const auto box = worldBounds(*parent);
                         if (!affected(box) || (coarseningAllowed && !coarseningAllowed(*parent))) continue;
-                        eligible[size_t(row)] = std::ldexp(root.side, -int(parent->level)) <= evaluate(box).lower;
+                        const auto inserted = unique.emplace(*parent, index(keys.size()));
+                        if (inserted.second) keys.push_back(*parent);
+                        queries[size_t(row)] = inserted.first->second;
                     } });
+                const auto prepared = prepare(SizeEvaluationPhase::CandidateParents, keys);
+                context->LocalStage([&]
+                                    {
+                    std::vector<uint8_t> admitted(keys.size());
+                    for (size_t query = 0; query < keys.size(); ++query)
+                        admitted[query] = std::ldexp(root.side, -int(keys[query].level)) <= evaluate(prepared, worldBounds(keys[query])).lower;
+                    for (size_t row = 0; row < queries.size(); ++row)
+                        if (queries[row] >= 0) eligible[row] = admitted[size_t(queries[row])]; });
                 auto next = SizeDetail::Coarsen(tree, eligible, settings, measured);
                 if (next.Generation() == tree.Generation())
                     break;
@@ -232,6 +313,8 @@ namespace DNDS::Geom::Cartesian
         for (unsigned round = 0; round <= tree.Topology().Height(); ++round)
         {
             std::vector<uint8_t> refine;
+            std::vector<DyadicTree::DyadicNodeKey<dim>> keys;
+            std::vector<index> rows;
             context->LocalStage([&]
                                 {
                 refine.assign(size_t(tree.OwnedCount()), 0);
@@ -241,10 +324,19 @@ namespace DNDS::Geom::Cartesian
                     const auto node = tree.OwnedNode(row);
                     const auto box = worldBounds(node);
                     if (!affected(box)) continue;
-                    if (std::ldexp(root.side, -int(node.level)) > evaluate(box).lower)
+                    rows.push_back(row);
+                    keys.push_back(node);
+                } });
+            const auto prepared = prepare(SizeEvaluationPhase::Leaves, keys);
+            context->LocalStage([&]
+                                {
+                for (size_t query = 0; query < keys.size(); ++query)
+                {
+                    const auto node = keys[query];
+                    if (std::ldexp(root.side, -int(node.level)) > evaluate(prepared, worldBounds(node)).lower)
                     {
                         DNDS_check_throw_info(node.level < settings.maximumLevel, "requested BG size cannot satisfy depth and floor simultaneously");
-                        refine[size_t(row)] = 1;
+                        refine[size_t(rows[query])] = 1;
                     }
                 } });
             auto next = tree.RefineOwned(refine);
@@ -255,6 +347,29 @@ namespace DNDS::Geom::Cartesian
             SizeDetail::AfterRefinement(tree, settings, measured);
         }
         SizeDetail::FinishBalance(tree, settings, measured);
+        SizeField<dim> finalField;
+        context->LocalStage([&]
+                            { finalField = field; });
+        if (preparation)
+        {
+            std::vector<DyadicTree::DyadicNodeKey<dim>> keys;
+            context->LocalStage([&]
+                                {
+                keys.reserve(size_t(tree.OwnedCount()));
+                for (index row = 0; row < tree.OwnedCount(); ++row) keys.push_back(tree.OwnedNode(row)); });
+            finalField = prepare(SizeEvaluationPhase::FinalLeaves, keys);
+            context->LocalStage([&]
+                                {
+                for (const auto &key : keys)
+                    DNDS_check_throw_info(std::ldexp(root.side, -int(key.level)) <= evaluate(finalField, worldBounds(key)).lower,
+                                          "final size support does not certify the balanced tree"); });
+        }
+        std::optional<SizeEvaluation<dim>> completed;
+        context->LocalStage([&]
+                            {
+            if (finalEvaluation) completed.emplace(tree, root, providerVersion, std::move(finalField)); });
+        if (finalEvaluation)
+            *finalEvaluation = std::move(completed);
         if (counters)
             *counters = measured;
         return tree;
@@ -273,12 +388,13 @@ namespace DNDS::Geom::Cartesian
         std::shared_ptr<Runtime::CommunicationContext> context, unsigned height,
         DyadicTree::SfcOrdering ordering, const CartesianRoot<dim> &root,
         const SizeField<dim> &field, uint64_t providerVersion, SizeUpdateSettings settings,
-        SizeUpdateCounters *counters = nullptr)
+        SizeUpdateCounters *counters = nullptr, const SizePreparation<dim> &preparation = {},
+        std::optional<SizeEvaluation<dim>> *finalEvaluation = nullptr)
     {
         settings.allowCoarsening = false;
         settings.fullScan = true;
         settings.redistributeRefinement = true;
         auto tree = DyadicTree::DistributedDyadicTree<dim>::Uniform(context, height, 0, ordering);
-        return PrepareSizeUpdate<dim>(std::move(tree), root, field, providerVersion, settings, {}, counters);
+        return PrepareSizeUpdate<dim>(std::move(tree), root, field, providerVersion, settings, {}, counters, {}, preparation, finalEvaluation);
     }
 }

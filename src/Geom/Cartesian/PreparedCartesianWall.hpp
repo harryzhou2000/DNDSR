@@ -31,6 +31,8 @@ namespace DNDS::Geom::Cartesian
     {
         uint64_t routedFacets = 0, servedFacets = 0, facetRounds = 0;
         uint64_t peakPendingFacets = 0, peakReceivedFacets = 0;
+        /// Gathered request-directory bytes including the local rank entry.
+        uint64_t rankRequestMetadataBytes = 0;
         uint64_t exactContactTests = 0, bodyLeafScans = 0, localComponents = 0;
         uint64_t contactIncidences = 0, insideIncidences = 0, preparedFaces = 0;
         uint64_t multiBodyContactCells = 0, overlappingInsideCells = 0;

@@ -138,6 +138,10 @@ most K are received per round, even for all-to-one placement. Received geometry
 is consumed immediately into reduced leaf/body contacts; there is no retained
 remote surface replica or global leaf list. Local exact contact preparation is
 additional O(owned facets) storage alongside the reused boundary query index.
+The contact traversal is shared with [prepared wall sizing](PreparedWallSizing.md).
+Its gathered rank request directory requires O(P) metadata and is reported by
+`rankRequestMetadataBytes`, including the local rank's entry. This is separate
+from logical facet payload bytes and per-route count metadata.
 
 Classification scans O(B N_r) local leaves and their bounded face incidences,
 processing one body at a time. Retained storage is proportional to local mesh

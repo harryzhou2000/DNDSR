@@ -2,6 +2,7 @@
 #include "CFV/Math/PolynomialReconstruction.hpp"
 #include "CFV/Math/PeriodicFrame.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
+#include "CFV/Detail/CartesianGradient.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 
@@ -17,7 +18,19 @@ namespace DNDS::CFV
         _data->metrics.Validate();
         DNDS_check_throw_info(Device() == Runtime::Device::Host(), "gradient boundary coordinates are CPU setup data");
         DNDS_check_throw_info(iPoint >= 0 && iPoint < NumBoundaryQuadrature(), "gradient boundary point out of range");
-        return _data->boundary[iPoint];
+        if (IsCartesian())
+        {
+            const auto boundary = _data->Cartesian()->boundaryFaces.Read();
+            const index face = boundary.View()(iPoint, 0);
+            const auto read = _data->metrics.AcquireRead();
+            return read.VisitTyped([&](const auto &metric) -> BoundaryQuadraturePoint
+                                   {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
+                    return {IndexBounds::Cast<LocalIndex>(metric.mesh.FaceCells(face)[0], "gradient boundary cell"),
+                        IndexBounds::Cast<LocalIndex>(face, "gradient boundary face"), -1, metric.GetFaceCent(face), metric.GetFaceMeanNorm(face)};
+                else { DNDS_check_throw_info(false, "gradient metric backend mismatch"); return {}; } });
+        }
+        return _data->Unstructured().boundary[iPoint];
     }
 
     Runtime::Array<real> GradientPlan::BuildBoundaryValues(index components) const
@@ -98,6 +111,16 @@ namespace DNDS::CFV
                                 const std::vector<index> &periodicVectorStarts, ReconstructionRegion region) const
     {
         namespace R = Runtime;
+        if (IsCartesian())
+        {
+            auto workspace = BuildWorkspace(mean.Width(), periodicVectorStarts);
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            Evaluate(engine, stream, mean, boundaryValues, gradient, workspace, region);
+            engine.Close();
+            return;
+        }
         if (Device() != R::Device::Host())
         {
 #ifndef DNDS_USE_CUDA
@@ -123,8 +146,8 @@ namespace DNDS::CFV
             u.ghost = ghost->View<R::UniformTableRows>();
         }
         auto outWrite = gradient.Owned().Write();
-        auto offsets = _data->metrics.CellFaceOffsets().Read(), boundaryIds = _data->boundaryIds.Read();
-        auto weights = _data->weights.Read();
+        auto offsets = _data->metrics.CellFaceOffsets().Read(), boundaryIds = _data->Unstructured().boundaryIds.Read();
+        auto weights = _data->Unstructured().weights.Read();
         auto codes = _data->metrics.FacePeriodicCodes().Read();
         auto parameters = _data->metrics.PeriodicParameters().Read();
         const auto topology = _data->metrics.AcquireTopologyRead();

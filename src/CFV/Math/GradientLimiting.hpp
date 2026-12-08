@@ -61,8 +61,8 @@ namespace DNDS::CFV::Math
      * validated CUDA wrappers supply them, while CPU callers use runtime bounds.
      * @pre scratch has at least six times the gradient row width elements.
      */
-    template <int StaticComponents = 0, int StaticDimension = 0, class Vectors, class Values, class Output, class Transform = DenseGradientCharacteristics>
-    DNDS_DEVICE_CALLABLE void LimitGradientCell(const Detail::GradientLimiterView &plan, Vectors vectors,
+    template <int StaticComponents = 0, int StaticDimension = 0, class Plan, class Vectors, class Values, class Output, class Transform = DenseGradientCharacteristics>
+    DNDS_DEVICE_CALLABLE void LimitGradientCell(const Plan &plan, Vectors vectors,
                                                 const Values &values, Output output,
                                                 index iCell, SpanView<real> scratch, Transform transform = {}) noexcept
     {
@@ -88,23 +88,23 @@ namespace DNDS::CFV::Math
             valid[j] = 1;
         }
         const real epsilon = std::pow(verySmallReal, .25);
-        const auto faces = plan.topology.CellFaces(iCell);
+        const auto faces = plan.Faces(iCell);
         index boundaryOrdinal = 0;
         for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
         {
             const index iFace = faces[slot];
-            index neighbor = plan.topology.CellFaceOther(iCell, iFace, slot);
+            index neighbor = plan.Other(iCell, iFace, slot);
             const bool mirror = neighbor == UnInitIndex;
             if (mirror)
             {
-                if (!plan.boundaryFlags.MirrorsNext(iCell, boundaryOrdinal))
+                if (!plan.Mirror(iCell, iFace, boundaryOrdinal))
                     continue;
                 neighbor = iCell;
             }
             const bool rotated = mirror || plan.periodic.Rotates(iFace);
-            const int side = rotated && !plan.topology.CellIsFaceBack(iCell, iFace, slot) ? 1 : 0;
-            const auto rotation = mirror ? plan.boundaryFlags.Reflection(iFace) : rotated ? plan.periodic.OtherRotation(iFace, side)
-                                                                                          : Geom::tGPoint::Identity().eval();
+            const int side = rotated && !plan.Back(iCell, iFace, slot) ? 1 : 0;
+            const auto rotation = mirror ? plan.Reflection(iFace) : rotated ? plan.periodic.OtherRotation(iFace, side)
+                                                                            : Geom::tGPoint::Identity().eval();
             if (!rotated)
                 for (index j = 0; j < width; ++j)
                     other[j] = values.input(neighbor, j);

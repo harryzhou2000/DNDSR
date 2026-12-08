@@ -591,6 +591,8 @@ geom_add_mpi_test(prepared_boundary_queries "Geom/test_PreparedBoundaryQueries.c
 add_dependencies(geom_unit_tests geom_test_prepared_boundary_queries)
 geom_add_mpi_test(prepared_cartesian_wall "Geom/test_PreparedCartesianWall.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_prepared_cartesian_wall)
+geom_add_mpi_test(prepared_wall_sizing "Geom/test_PreparedWallSizing.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_prepared_wall_sizing)
 geom_add_mpi_test(cartesian_solid "Geom/test_CartesianSolid.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_cartesian_solid)
 geom_add_mpi_test(foreground_snapshot "Geom/test_ForegroundSnapshot.cpp" "geom;dnds")
@@ -902,8 +904,11 @@ add_dependencies(cfv_unit_tests cfv_test_cartesian_limited_sweep)
 cfv_add_mpi_test(cartesian_lvr_scalar "CFV/test_CartesianLVRScalar.cpp" "cfv;geom;dnds")
 target_sources(cfv_test_cartesian_lvr_scalar PRIVATE CFV/CartesianLVRScalarCases.cpp)
 add_dependencies(cfv_unit_tests cfv_test_cartesian_lvr_scalar)
+cfv_add_mpi_test(cartesian_gradient "CFV/test_CartesianGradient.cpp" "cfv;geom;dnds")
+target_sources(cfv_test_cartesian_gradient PRIVATE CFV/CartesianGradientFixture.cpp CFV/CartesianGradientCases.cpp)
+add_dependencies(cfv_unit_tests cfv_test_cartesian_gradient)
 foreach(NP ${DNDS_TEST_NP_LIST})
-    set_tests_properties(cfv_cartesian_sor_np${NP} cfv_cartesian_limited_sweep_np${NP} cfv_cartesian_lvr_scalar_np${NP} PROPERTIES
+    set_tests_properties(cfv_cartesian_sor_np${NP} cfv_cartesian_limited_sweep_np${NP} cfv_cartesian_lvr_scalar_np${NP} cfv_cartesian_gradient_np${NP} PROPERTIES
         ENVIRONMENT "OMP_NUM_THREADS=2;DNDS_DIST_OMP_NUM_THREADS=2")
 endforeach()
 dnds_register_test(cfv_test_cartesian_sor cfv_cartesian_sor_serial_np2
@@ -1005,6 +1010,10 @@ if(DNDS_USE_CUDA)
     target_sources(cfv_test_cartesian_lvr_scalar_cuda PRIVATE CFV/CartesianLVRScalarCases.cpp)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_lvr_scalar_cuda)
     set_tests_properties(cfv_cartesian_lvr_scalar_cuda_np1 PROPERTIES LABELS "cuda;cfv")
+    cfv_add_cuda_mpi_test(cartesian_gradient_cuda "CFV/test_CartesianGradient_CUDA.cu" "cfv;geom;dnds")
+    target_sources(cfv_test_cartesian_gradient_cuda PRIVATE CFV/CartesianGradientFixture.cpp CFV/CartesianGradientCases.cpp)
+    add_dependencies(cfv_unit_tests cfv_test_cartesian_gradient_cuda)
+    set_tests_properties(cfv_cartesian_gradient_cuda_np1 PROPERTIES LABELS "cuda;cfv")
     dnds_register_test(cfv_test_cartesian_wbap_cuda cfv_cartesian_wbap_cuda_np2
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
             ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py

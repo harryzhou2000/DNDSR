@@ -267,6 +267,7 @@ namespace DNDS::CFV
         explicit FiniteVolumePlan(std::shared_ptr<const Detail::FiniteVolumeData> data) : _data(std::move(data)) {}
         friend class VariationalReconstructionPlan;
         friend class LimitedVRPlan;
+        friend class GradientPlan;
         friend class ReconstructionBasisRead;
         friend class PolynomialSamplingPlan;
         static void PrepareCellQuadratures(Detail::FiniteVolumeData &, const std::vector<CellQuadratureRequest> &, index firstCell = 0);
@@ -689,6 +690,7 @@ namespace DNDS::CFV
         friend class PolynomialSamplingPlan;
         friend class ReconstructionAMGPlan;
         friend class ReconstructionBasisRead;
+        friend class GradientPlan;
         std::shared_ptr<const Detail::ReconstructionData> _data;
         std::shared_ptr<const Detail::ReconstructionPlacementData> _device;
         std::shared_ptr<const Detail::ReconstructionIdentity> _identity;

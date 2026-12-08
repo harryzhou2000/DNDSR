@@ -58,14 +58,14 @@ namespace DNDS::CFV
             { return boundaryCounts[size_t(row)]; },
             [&](index row, index value) noexcept
             { boundaryStarts(row, 0) = value; }, "CFV gradient boundary rows");
-        data->boundaryIds = R::Array<LocalIndex>(R::RowLayout::Dense(entries, 1));
-        data->weights = R::Array<real>(R::RowLayout::Dense(entries, 3));
-        data->boundaryIds.SetName("CFV/gradient/boundaryIds", DNDS_ALLOCATION_SITE());
-        data->weights.SetName("CFV/gradient/weights", DNDS_ALLOCATION_SITE());
-        data->boundary.resize(size_t(boundaryCount));
+        data->Unstructured().boundaryIds = R::Array<LocalIndex>(R::RowLayout::Dense(entries, 1));
+        data->Unstructured().weights = R::Array<real>(R::RowLayout::Dense(entries, 3));
+        data->Unstructured().boundaryIds.SetName("CFV/gradient/boundaryIds", DNDS_ALLOCATION_SITE());
+        data->Unstructured().weights.SetName("CFV/gradient/weights", DNDS_ALLOCATION_SITE());
+        data->Unstructured().boundary.resize(size_t(boundaryCount));
         data->boundaryCount = boundaryCount;
-        auto boundaryWrite = data->boundaryIds.Write();
-        auto weightWrite = data->weights.Write();
+        auto boundaryWrite = data->Unstructured().boundaryIds.Write();
+        auto weightWrite = data->Unstructured().weights.Write();
         const auto boundaries = boundaryWrite.View<R::FixedRows<1>>();
         const auto weights = weightWrite.View<R::FixedRows<3>>();
         OMP::ForSetupRows(0, metrics.NumCell(), [&](index iCell)
@@ -120,7 +120,7 @@ namespace DNDS::CFV
                         // samples have a zero design row and no numeric input.
                         if (useSample)
                             boundaries(next, 0) = nextBoundary;
-                        data->boundary[nextBoundary++] = {static_cast<LocalIndex>(iCell), static_cast<LocalIndex>(face), -1, point, ownNormal};
+                        data->Unstructured().boundary[nextBoundary++] = {static_cast<LocalIndex>(iCell), static_cast<LocalIndex>(face), -1, point, ownNormal};
                     }
                     real fraction = 1;
                     if (other != UnInitIndex)

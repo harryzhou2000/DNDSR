@@ -26,6 +26,12 @@ namespace DNDS::CFV::Detail
         Geom::CellFaceIncidenceView topology;
         FacePeriodicView periodic;
         int dimension = 0;
+        DNDS_DEVICE_CALLABLE index Select(index cell) const { return cell; }
+        DNDS_DEVICE_CALLABLE auto Faces(index cell) const { return topology.CellFaces(cell); }
+        DNDS_DEVICE_CALLABLE index Other(index cell, index face, rowsize slot) const { return topology.CellFaceOther(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE bool Back(index cell, index face, rowsize slot) const { return topology.CellIsFaceBack(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE index BoundaryRow(index cell, index, rowsize slot) const { return boundaryIds(offsets(cell, 0) + slot, 0); }
+        DNDS_DEVICE_CALLABLE real Weight(index, index cell, index, rowsize slot, int direction) const { return weights(offsets(cell, 0) + slot, direction); }
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, offsets, boundaryIds, weights, topology, periodic);
@@ -77,6 +83,11 @@ namespace DNDS::CFV::Detail
         FacePeriodicView periodic;
         int dimension = 0;
         BoundaryFaceFlagsView boundaryFlags;
+        DNDS_DEVICE_CALLABLE auto Faces(index cell) const { return topology.CellFaces(cell); }
+        DNDS_DEVICE_CALLABLE index Other(index cell, index face, rowsize slot) const { return topology.CellFaceOther(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE bool Back(index cell, index face, rowsize slot) const { return topology.CellIsFaceBack(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE bool Mirror(index cell, index, index &ordinal) const { return boundaryFlags.MirrorsNext(cell, ordinal); }
+        DNDS_DEVICE_CALLABLE Geom::tGPoint Reflection(index face) const { return boundaryFlags.Reflection(face); }
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, offsets, topology, periodic);

@@ -1,5 +1,5 @@
 #include "PreparedCartesianWall.hpp"
-#include "Geom/Setup/ReceiverCredits.hpp"
+#include "BoundaryTreeContacts.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -24,19 +24,6 @@ namespace DNDS::Geom::Cartesian
         {
             return {body, Key(box), center.CanonicalEncoding()};
         }
-        template <class T>
-        R::Array<T> Transfer(const R::RowTransferPlan &route, const R::Array<T> &source)
-        {
-            const R::PayloadPlan payload(route, source.Layout(), R::ElementSchema::For<T>());
-            R::Array<T> result;
-            route.Context()->LocalStage([&]
-                                        { result = R::Array<T>(payload.DestinationLayout()); });
-            R::TransferOptions options;
-            options.mode = R::TransferMode::Transient;
-            auto binding = payload.Bind(source, result, R::TransferTransport::Direct, options);
-            binding.Begin().Wait();
-            return result;
-        }
         void Accumulate(BoundaryQueryCounters &to, const BoundaryQueryCounters &from)
         {
             for (auto member : {&BoundaryQueryCounters::localQueries, &BoundaryQueryCounters::rounds,
@@ -53,11 +40,6 @@ namespace DNDS::Geom::Cartesian
             to.controls += from.controls;
             to.headers += from.headers;
         }
-        struct Packet
-        {
-            index row;
-            int peer;
-        };
     }
 
     template <int dim>
@@ -152,7 +134,6 @@ namespace DNDS::Geom::Cartesian
         for (const auto &probe : fluidProbes)
             Setup::AgreeControl(context, SolidDetail::BoxControl({probe, probe}));
         const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
-        const auto latticeRoot = tree.Bounds(tree.Topology().Root());
         const size_t owned = size_t(tree.OwnedCount());
         std::shared_ptr<Data> data;
         std::vector<Q::QueryBox> boxes;
@@ -192,109 +173,21 @@ namespace DNDS::Geom::Cartesian
                 found->padding = std::max(found->padding, padding);
             }
         };
-        size_t nextFacet = 0, nextPeer = 0;
-        std::vector<int> peers;
-        std::vector<Packet> pending;
-        for (;;)
-        {
-            context->LocalStage([&]
-                                {
-                while (pending.size() < settings.maximumFacetsPerRound)
-                {
-                    if (nextPeer == peers.size())
-                    {
-                        while (nextFacet < facets.size() && !facets[nextFacet])
-                            ++nextFacet;
-                        if (nextFacet == facets.size())
-                            break;
-                        peers.clear();
-                        nextPeer = 0;
-                        const auto &facet = *facets[nextFacet];
-                        const real padding = source.RepresentationError(index(nextFacet));
-                        // The certificate concerns world AABBs, whose rotated
-                        // corners can lie outside the affine cell. Start from
-                        // the logical root so that preimage clipping cannot
-                        // discard those explicitly admitted box contacts.
-                        tree.VisitIntersectingRanks(latticeRoot, [&](const auto &node)
-                        {
-                            ++data->counters.exactContactTests;
-                            return facet.HasBoxContact(RootQueryGeometry<dim>::Expand(geometry.CellBounds(node), padding));
-                        }, [&](int rank) { peers.push_back(rank); }, &data->counters.tree);
-                        ++nextFacet;
-                    }
-                    if (nextPeer < peers.size())
-                    {
-                        pending.push_back({index(nextFacet - 1), peers[nextPeer++]});
-                        ++data->counters.routedFacets;
-                    }
-                }
-                data->counters.peakPendingFacets = std::max(data->counters.peakPendingFacets, uint64_t(pending.size())); });
-            if (!MPI::AllreduceValue<MPI::Reduction::Max>(uint64_t(!pending.empty()), mpi.comm))
-                break;
-            std::vector<size_t> proposals;
-            context->LocalStage([&]
-                                {
-                proposals.assign(size_t(mpi.size), 0);
-                for (const auto &packet : pending)
-                    ++proposals[size_t(packet.peer)]; });
-            auto credits = Setup::AllocateReceiverCredits(context, proposals, settings.maximumFacetsPerRound,
-                                                          data->counters.facetRounds++, data->counters.credits);
-            std::vector<std::vector<index>> destinations;
-            context->LocalStage([&]
-                                {
-                destinations.resize(size_t(mpi.size));
-                std::vector<Packet> waiting;
-                for (const auto &packet : pending)
-                    if (credits[size_t(packet.peer)])
-                    {
-                        --credits[size_t(packet.peer)];
-                        destinations[size_t(packet.peer)].push_back(packet.row);
-                        if (packet.peer != mpi.rank)
-                            ++data->counters.facets.sentRows;
-                        ++data->counters.facets.issuedRows;
-                    }
-                    else
-                        waiting.push_back(packet);
-                pending = std::move(waiting);
-                data->counters.facets.countMetadataBytes += 2 * uint64_t(mpi.size) * sizeof(index); });
-            const auto route = R::SparseBatchExchange::Build(context, source.Size(), std::move(destinations));
-            context->LocalStage([&]
-                                {
-                const uint64_t count = uint64_t(route.Route().DestinationRows());
-                DNDS_check_throw_info(count <= settings.maximumFacetsPerRound, "wall facet receiver credit bound failed");
-                data->counters.peakReceivedFacets = std::max(data->counters.peakReceivedFacets, count);
-                data->counters.servedFacets += count;
-                const auto &offsets = route.ReceiveOffsets();
-                data->counters.facets.receivedRows += count - uint64_t(offsets[size_t(mpi.rank) + 1] - offsets[size_t(mpi.rank)]); });
-            const auto records = Transfer(route.Route(), source.Records());
-            const auto coordinates = Transfer(route.Route(), source.Coordinates());
-            const auto errors = Transfer(route.Route(), source.RepresentationErrors());
-            context->LocalStage([&]
-                                {
-                const auto rec = records.Read();
-                const auto xyz = coordinates.Read();
-                const auto err = errors.Read();
-                for (index row = 0; row < records.RowCount(); ++row)
-                {
-                    const index body = rec.View()(row, 4);
-                    const real padding = err.View()(row, 0);
-                    const auto facet = Q::PreparedSimplex::Prepare(Q::P1GeometryView(dim == 2 ? Elem::Line2 : Elem::Tri3, xyz.View()[row].data(), dim));
-                    tree.VisitOwnedLeaves(latticeRoot, [&](const auto &node)
-                    {
-                        ++data->counters.exactContactTests;
-                        return facet.HasBoxContact(RootQueryGeometry<dim>::Expand(geometry.CellBounds(node), padding));
-                    }, [&](index leaf)
-                    {
-                        ++data->counters.exactContactTests;
-                        mark(size_t(leaf), body, facet.HasBoxContact(boxes[size_t(leaf)]), padding);
-                    }, &data->counters.tree);
-                } });
-        }
+        const auto routed = WallDetail::VisitBoundaryTreeContacts(tree, mesh.Root(), source, facets, false, settings.maximumFacetsPerRound, owned, true, [](index, real error) -> std::optional<real>
+                                                                  { return error; }, [&](index leaf, const auto &, index body, bool nominal, real padding)
+                                                                  { mark(size_t(leaf), body, nominal, padding); });
         context->LocalStage([&]
                             {
-            const uint64_t rowBytes = 7 * sizeof(index) + uint64_t(3 * dim + 1) * sizeof(real);
-            data->counters.facets.sentBytes = data->counters.facets.sentRows * rowBytes;
-            data->counters.facets.receivedBytes = data->counters.facets.receivedRows * rowBytes; });
+            data->counters.routedFacets = routed.routedFacets;
+            data->counters.servedFacets = routed.servedFacets;
+            data->counters.facetRounds = routed.rounds;
+            data->counters.peakPendingFacets = routed.peakPending;
+            data->counters.peakReceivedFacets = routed.peakReceived;
+            data->counters.rankRequestMetadataBytes = routed.rankRequestMetadataBytes;
+            data->counters.exactContactTests = routed.exactTests;
+            data->counters.tree = routed.tree;
+            data->counters.credits = routed.credits;
+            data->counters.facets = routed.facets; });
         const auto meshRead = mesh.AcquireRead();
         const auto view = meshRead.HostView();
         for (const auto &body : source.Bodies())

@@ -1,5 +1,6 @@
 #include "CFV/Plans/GradientPlan.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
+#include "CFV/Detail/CartesianGradient.hpp"
 #include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -170,7 +171,7 @@ namespace DNDS::CFV
                 disjoint(value.inverse);
             }
         }
-        if (Device().space == R::MemorySpace::CUDA)
+        if (Device().space == R::MemorySpace::CUDA && !IsCartesian())
             for (const auto *array : {&input.Owned(), &input.Ghost(), &output.Owned()})
                 DNDS_check_throw_info(array->Layout().Kind() == R::RowLayoutKind::Table, "CUDA gradient limiter requires combined AoS fields");
     }
@@ -230,6 +231,14 @@ namespace DNDS::CFV
             DNDS_check_throw_info(workspace.limiterScratch.Identity() != array->Identity() &&
                                       !Algebra::Detail::Overlaps(workspace.limiterScratch.Storage(), array->Storage()),
                                   "gradient limiter scratch aliases an operand");
+        if (IsCartesian())
+        {
+            DNDS_check_throw_info(workspace.limiterScratch.RowCount() > 0 && workspace.limiterScratch.Layout().Width() >= 6 * input.Width(),
+                                  "Cartesian gradient limiter worker scratch is incomplete");
+            Detail::SubmitCartesianGradientLimiter(_data->Cartesian(), _data->metrics, _data->regionRows.Get(region), engine, stream,
+                                                   input, output, workspace, transform, region, indicator, threshold, centerWeight);
+            return;
+        }
         auto geometry = std::make_shared<FiniteVolumeTopologyRead>(_data->metrics.AcquireTopologyRead());
         const auto &selected = _data->regionRows.Get(region);
         R::SubmitArrays(engine, stream, [geometry, flags = _data->metrics.BoundaryFlags(), shape = selected.shape, dimension, first, count, threshold, centerWeight, activated = bool(indicator)](R::ExecutionContext context, auto offsets, auto codes, auto parameters, auto rows, auto starts, auto owned, auto ghost, auto forward, auto inverse, auto activation, auto output, auto scratch, auto status)

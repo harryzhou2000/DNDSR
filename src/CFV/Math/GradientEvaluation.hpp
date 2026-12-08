@@ -7,25 +7,29 @@ namespace DNDS::CFV::Math
     /// One independent output cell, preserving the serial incidence summation
     /// order. Periodic momentum rotates on its equation axis; scalar means do
     /// not. Known identity faces bypass component transforms completely.
-    template <class Vectors, class Field, class Boundary, class Output>
-    DNDS_DEVICE_CALLABLE void EvaluateGradientCell(const Detail::GradientKernelView &plan, Vectors vectors,
+    template <class Plan, class Vectors, class Field, class Boundary, class Output>
+    DNDS_DEVICE_CALLABLE void EvaluateGradientCell(const Plan &plan, Vectors vectors,
                                                    Field mean, Boundary boundary, Output output, index iCell, index components) noexcept
     {
         const auto result = output[iCell];
         for (index j = 0; j < result.size(); ++j)
             result[j] = 0;
-        for (index entry = plan.offsets(iCell, 0); entry < plan.offsets(iCell + 1, 0); ++entry)
+        const auto selected = plan.Select(iCell);
+        const auto faces = plan.Faces(iCell);
+        for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
         {
-            const rowsize slot = rowsize(entry - plan.offsets(iCell, 0));
-            const index face = plan.topology.CellFaces(iCell)[slot];
-            const index other = plan.topology.CellFaceOther(iCell, face, slot);
-            const index boundaryRow = other == UnInitIndex ? index(plan.boundaryIds(entry, 0)) : index(UnInitIndex);
+            const index face = faces[slot];
+            const index other = plan.Other(iCell, face, slot);
+            const index boundaryRow = other == UnInitIndex ? plan.BoundaryRow(iCell, face, slot) : index(UnInitIndex);
             // Pure extrapolation has no prescribed sample or weight in the fit.
             if (other == UnInitIndex && boundaryRow < 0)
                 continue;
             const bool rotated = other != UnInitIndex && plan.periodic.Rotates(face);
-            const int side = rotated && !plan.topology.CellIsFaceBack(iCell, face, slot) ? 1 : 0;
+            const int side = rotated && !plan.Back(iCell, face, slot) ? 1 : 0;
             const auto rotation = rotated ? plan.periodic.OtherRotation(face, side) : Geom::tGPoint::Identity().eval();
+            real weights[3]{};
+            for (int d = 0; d < plan.dimension; ++d)
+                weights[d] = plan.Weight(selected, iCell, face, slot, d);
             for (index component = 0; component < components; ++component)
             {
                 real value = other == UnInitIndex ? boundary(boundaryRow, component) : mean(other, component);
@@ -38,7 +42,7 @@ namespace DNDS::CFV::Math
                 }
                 const real difference = value - mean(iCell, component);
                 for (int d = 0; d < plan.dimension; ++d)
-                    result[component * plan.dimension + d] += plan.weights(entry, d) * difference;
+                    result[component * plan.dimension + d] += weights[d] * difference;
             }
         }
     }
