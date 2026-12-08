@@ -16,10 +16,11 @@
 
 namespace DNDS::Cauchy::CPU
 {
-    struct ACMJacobianPreparation
+    template <class Stencil>
+    struct ACMJacobianPreparationT
     {
         ACM::Parameters physics;
-        FiniteVolumeStencilView stencil;
+        Stencil stencil;
         SpanView<const BoundaryCondition> conditions;
         Algebra::DofComponentView<const real> input;
         RHSScalarView tau, radius;
@@ -34,5 +35,11 @@ namespace DNDS::Cauchy::CPU
         RHSScalarView incoming;
         LocalRowSelection rows;
     };
-    NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparation &) noexcept;
+    using ACMJacobianPreparation = ACMJacobianPreparationT<FiniteVolumeStencilView>;
+    template <class Stencil>
+    NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparationT<Stencil> &) noexcept;
+    inline NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparation &request) noexcept
+    {
+        return PrepareACMFluxJacobian<FiniteVolumeStencilView>(request);
+    }
 }

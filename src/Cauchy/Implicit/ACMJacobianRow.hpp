@@ -106,11 +106,24 @@ namespace DNDS::Cauchy::ACM
     /// First-order matrix row in stored coordinates. The rank-local state view
     /// maps logical components; offsets and canonical incidence slots identify
     /// disjoint destination blocks. CPU rows and CUDA threads share the math.
-    template <int C, bool ScalarColumns = false, class Request>
-    DNDS_DEVICE_CALLABLE NumericalStatus AssembleRow(const Request &request, const FiniteVolumeStencilView &stencil, index cell)
+    /// Whole-cell holes get identity before state/tau/source reads; component
+    /// selection remains a separate projection of active physical rows.
+    template <int C, bool ScalarColumns = false, class Request, class Stencil>
+    DNDS_DEVICE_CALLABLE NumericalStatus AssembleRow(const Request &request, const Stencil &stencil, index cell)
     {
         using State = std::array<real, C>;
         const auto &metric = stencil.metric;
+        auto diagonal = DenseBlock<C>(request.diagonal[cell], request.offDiagonal.rowMajorBlocks);
+        if (!stencil.IsActive(cell))
+        {
+            for (int j = 0; j < C; ++j)
+                for (int i = 0; i < C; ++i)
+                    diagonal(i, j) = real(i == j);
+            for (index slot = 0; slot < request.offDiagonal.BlockNumber(cell); ++slot)
+                for (int k = 0; k < C * C; ++k)
+                    request.offDiagonal(cell, slot)[k] = 0;
+            return {};
+        }
         const auto read = [&](index row)
         {
             State state{};
@@ -121,7 +134,6 @@ namespace DNDS::Cauchy::ACM
         const real volume = metric.GetCellVol(cell), tau = request.tau(cell, 0);
         if (!(std::isfinite(tau) && tau >= 0 && volume > 0))
             return NumericalStatus{NumericalError::InvalidState}.At(cell);
-        auto diagonal = DenseBlock<C>(request.diagonal[cell], request.offDiagonal.rowMajorBlocks);
         const auto own = read(cell);
         // The source operator placed its contributions in this zeroed row
         // (diagonal-only for centered destruction, full block for rhsQuadrature).

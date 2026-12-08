@@ -183,7 +183,9 @@ namespace DNDS::Cauchy
         struct Data;
         struct LimitedVRGeometry;
         struct LimitedVRWorkspace;
+        template <class GeometryView>
         struct MatrixFreeJacobian;
+        template <class GeometryView>
         struct JacobianData;
         struct PositivityWorkspace;
         std::shared_ptr<const Data> _data;

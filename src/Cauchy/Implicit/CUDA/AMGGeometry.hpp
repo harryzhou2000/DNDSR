@@ -11,7 +11,9 @@ namespace DNDS::Cauchy::CUDA
     /** @brief Build the local geometric aggregation graph for flow AmgX.
      * @details Weights share the supplied CSR slot order. Each face contributes
      * area divided by center-to-center distance in its common periodic image.
-     * Physical boundaries and self-neighbors produce no edge. This completed
+     * Physical boundaries, solid neighbors and self-neighbors produce no edge.
+     * Cartesian patch areas and centers are arithmetic stencil queries; no
+     * per-cell metric arrays or alternative graph schedule are constructed. This completed
      * setup operation checks reciprocal strengths before returning the field.
      */
     Runtime::Array<real> BuildAMGGeometricWeights(Runtime::ExecutionContext context,

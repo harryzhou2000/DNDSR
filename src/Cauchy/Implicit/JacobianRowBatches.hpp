@@ -14,7 +14,8 @@ namespace DNDS::Cauchy
         unsigned _size = 1;
 
     public:
-        JacobianRowBatches(const FiniteVolumeStencilView &stencil, index owned, bool split)
+        template <class Stencil>
+        JacobianRowBatches(const Stencil &stencil, index owned, bool split)
         {
             using Region = CFV::ReconstructionRegion;
             if (split)

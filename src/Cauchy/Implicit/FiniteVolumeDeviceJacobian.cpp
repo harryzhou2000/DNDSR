@@ -22,13 +22,31 @@ namespace DNDS::Cauchy
                 inputOwned.emplace(R::RowLayout::Dense(owned, components), device, "Cauchy/Jacobian/tiledInput");
                 inputGhost.emplace(R::RowLayout::Dense(all - owned, components), device, "Cauchy/Jacobian/tiledGhost");
             }
-            // Symbolic setup borrows the authoritative CPU topology in the same
-            // local numbering. Only sparse integer incidence routes are uploaded;
-            // centered geometry/periodic maps remain in the shared device stencil.
-            const auto symbolic = owner->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-            geometry = std::make_shared<JacobianGeometryStorage>(
-                stencil, owner->jacobianColumns->CopyColumns(), symbolic.HostView().CellFaceIncidences(),
-                !owner->hasRotatedFrames, context);
+            // Borrow the actual host numerical topology retained by the prepared
+            // domain. The authoritative incidence prefix is the only download:
+            // no metric, coordinate or rotation array is materialized here.
+            const auto offsets = owner->stencil.incidenceOffsets.To(R::Device::Host(), context);
+            const auto offsetRead = offsets.Read();
+            const auto prefix = offsetRead.View<R::FixedRows<1>>();
+            const auto columns = owner->jacobianColumns->CopyColumns();
+            owner->geometry.VisitSource([&](const auto &source)
+                                        {
+                using Source = std::decay_t<decltype(source)>;
+                if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                {
+                    const auto symbolic = source->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+                    geometry = std::make_shared<JacobianGeometryStorage>(stencil, columns,
+                        symbolic.HostView().CellFaceIncidences(), prefix, !owner->hasRotatedFrames, context);
+                }
+                else
+                {
+                    constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
+                    const auto meshRead = source.space.Mesh().AcquireRead();
+                    const auto activeRead = source.solid.Faces().AcquireRead();
+                    const CartesianStencilTopologyView<dim> numerical{{meshRead.View(), activeRead.View()}};
+                    geometry = std::make_shared<JacobianGeometryStorage>(stencil, columns, numerical,
+                        prefix, !owner->hasRotatedFrames, context);
+                } });
             publicationGeometry = std::make_shared<FrozenJacobianOperator::Geometry>(owner->jacobianColumns, geometry, context);
             geometryRead.emplace(geometry->Read({device, nullptr}));
         }

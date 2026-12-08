@@ -3,8 +3,8 @@
 #include "DNDS/Core/OMP.hpp"
 namespace DNDS::Cauchy::CPU
 {
-    template <int C>
-    static NumericalStatus InitializeCompressibleFluxJacobianRows(const EquationJacobianPreparation &request) noexcept
+    template <int C, class Stencil>
+    static NumericalStatus InitializeCompressibleFluxJacobianRows(const EquationJacobianPreparationT<Stencil> &request) noexcept
     {
         const auto &snapshot = request.snapshot;
         const auto metric = request.metric;
@@ -26,6 +26,7 @@ namespace DNDS::Cauchy::CPU
             return faceStatus;
         const auto timeStatus = OMP::ForRowsStatus(0, owned, [&](index iCell) -> NumericalStatus
                                                    {
+            if (!request.stencil.IsActive(iCell)) return {};
             if (!std::isfinite(tau(iCell, 0)) || tau(iCell, 0) < 0)
                 return NumericalStatus{NumericalError::InvalidState}.At(iCell);
             return {}; });
@@ -36,6 +37,18 @@ namespace DNDS::Cauchy::CPU
         // borrowed mixture properties or adding a persistent field cache.
         OMP::ForRows(0, owned, [&](index iCell)
                      {
+            if (!request.stencil.IsActive(iCell))
+            {
+                for (index j = 0; j < (request.fullBlock ? nv * nv : nv); ++j)
+                    d(iCell, j) = request.fullBlock ? real(j / nv == j % nv) : real(1);
+                request.linearization.pressure(iCell, 0) = 0;
+                for (index j = 0; j < nv; ++j)
+                {
+                    request.linearization.pressureDerivative(iCell, j) = 0;
+                    if (request.linearization.means) (*request.linearization.means)(iCell, j) = 0;
+                }
+                return;
+            }
             const real mass = metric.GetCellVol(iCell) * (tau(iCell, 0) + request.physicalMass);
             // Write the strided row directly: no shared dense scratch, and no
             // per-cell allocation when OMP partitions the independent rows.
@@ -59,8 +72,8 @@ namespace DNDS::Cauchy::CPU
             } });
         return {};
     }
-    template <int C>
-    static NumericalStatus PrepareCompressibleFluxJacobianRows(const EquationJacobianPreparation &request, const BoundaryPointOperator &boundaryOperator,
+    template <int C, class Stencil>
+    static NumericalStatus PrepareCompressibleFluxJacobianRows(const EquationJacobianPreparationT<Stencil> &request, const BoundaryPointOperator &boundaryOperator,
                                                                SpanView<EquationJacobianWorker> workers, bool ownedPropertiesPrepared, const JacobianRowBatches &batches) noexcept
     {
         DNDS_assert(!workers.empty());
@@ -103,6 +116,16 @@ namespace DNDS::Cauchy::CPU
         const auto [begin, end] = rowRange(part, first, last);
         for (index iCell = begin; iCell < end; ++iCell)
         {
+            if (!request.stencil.IsActive(iCell))
+            {
+                linearization.pressure(iCell, 0) = 0;
+                for (index j = 0; j < nv; ++j)
+                {
+                    linearization.pressureDerivative(iCell, j) = 0;
+                    if (linearization.means) (*linearization.means)(iCell, j) = 0;
+                }
+                continue;
+            }
             EquationFVDetail::Gather(blocks, iCell, point, false);
             const bool source = request.directChemicalSource && iCell < owned && request.independent > 0;
             PointProperties properties;
@@ -242,6 +265,13 @@ namespace DNDS::Cauchy::CPU
         const auto [begin, end] = rowRange(part, 0, rows.RowCount());
         const auto assembleFaceRow = [&](index iCell, auto &own) -> NumericalStatus
         {
+            if (!request.stencil.IsActive(iCell))
+            {
+                own.setIdentity();
+                if (b)
+                    for (index j = 0; j < b->BlockNumber(iCell); ++j) (*b)(iCell, j).setZero();
+                return {};
+            }
             if (b)
                 for (index j = 0; j < b->BlockNumber(iCell); ++j)
                     (*b)(iCell, j).setZero();
@@ -346,8 +376,8 @@ namespace DNDS::Cauchy::CPU
     }
     // Static component counts are valid only for an exact compact table. A
     // segmented/strided or extended mixture uses the same row implementation.
-    template <class Kernel>
-    static NumericalStatus WithJacobianShape(const EquationJacobianPreparation &request, Kernel kernel) noexcept
+    template <class Stencil, class Kernel>
+    static NumericalStatus WithJacobianShape(const EquationJacobianPreparationT<Stencil> &request, Kernel kernel) noexcept
     {
         const index width = request.snapshot.components;
         const auto owned = Algebra::TryOwnedTable(request.input.OwnedPart());
@@ -367,17 +397,28 @@ namespace DNDS::Cauchy::CPU
         return kernel(std::integral_constant<int, 0>{});
     }
 
-    NumericalStatus InitializeCompressibleFluxJacobian(const EquationJacobianPreparation &request) noexcept
+    template <class Stencil>
+    NumericalStatus InitializeCompressibleFluxJacobian(const EquationJacobianPreparationT<Stencil> &request) noexcept
     {
         return WithJacobianShape(request, [&](auto width)
                                  { return InitializeCompressibleFluxJacobianRows<decltype(width)::value>(request); });
     }
 
-    NumericalStatus PrepareCompressibleFluxJacobian(const EquationJacobianPreparation &request, const BoundaryPointOperator &boundaryOperator,
+    template <class Stencil>
+    NumericalStatus PrepareCompressibleFluxJacobian(const EquationJacobianPreparationT<Stencil> &request, const BoundaryPointOperator &boundaryOperator,
                                                     SpanView<EquationJacobianWorker> workers, bool ownedPropertiesPrepared, const JacobianRowBatches &batches) noexcept
     {
         return WithJacobianShape(request, [&](auto width)
                                  { return PrepareCompressibleFluxJacobianRows<decltype(width)::value>(request, boundaryOperator, workers, ownedPropertiesPrepared, batches); });
     }
 
+    template NumericalStatus InitializeCompressibleFluxJacobian(const EquationJacobianPreparationT<FiniteVolumeStencilView> &request) noexcept;
+    template NumericalStatus InitializeCompressibleFluxJacobian(const EquationJacobianPreparationT<CartesianFiniteVolumeStencilView<2>> &request) noexcept;
+    template NumericalStatus InitializeCompressibleFluxJacobian(const EquationJacobianPreparationT<CartesianFiniteVolumeStencilView<3>> &request) noexcept;
+    template NumericalStatus PrepareCompressibleFluxJacobian(const EquationJacobianPreparationT<FiniteVolumeStencilView> &request, const BoundaryPointOperator &boundaryOperator,
+                                                             SpanView<EquationJacobianWorker> workers, bool ownedPropertiesPrepared, const JacobianRowBatches &batches) noexcept;
+    template NumericalStatus PrepareCompressibleFluxJacobian(const EquationJacobianPreparationT<CartesianFiniteVolumeStencilView<2>> &request, const BoundaryPointOperator &boundaryOperator,
+                                                             SpanView<EquationJacobianWorker> workers, bool ownedPropertiesPrepared, const JacobianRowBatches &batches) noexcept;
+    template NumericalStatus PrepareCompressibleFluxJacobian(const EquationJacobianPreparationT<CartesianFiniteVolumeStencilView<3>> &request, const BoundaryPointOperator &boundaryOperator,
+                                                             SpanView<EquationJacobianWorker> workers, bool ownedPropertiesPrepared, const JacobianRowBatches &batches) noexcept;
 }

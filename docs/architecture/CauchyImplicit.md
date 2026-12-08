@@ -2,6 +2,46 @@
 
 Historical case results and earlier capability limits are retained in the [implementation history](https://github.com/harryzhou2000/DNDSR/blob/cfab6865f30aa8ec21a31cbbdeada70e12d9d15b/docs/dev/cauchy_state_implicit_history.md).
 
+## Cartesian numerical geometry and solid rows
+
+The public FV preparation, sparse matrix, evaluated action and linear-solver
+entry points share one schedule. Their leaf requests use typed numerical
+stencils for stored unstructured geometry and arithmetic Cartesian geometry.
+Legacy unstructured aliases remain available. Cartesian field numbering still
+includes solid cells, while the numerical stencil has empty hole incidence
+rows and no active-to-hole neighbor columns.
+
+Every prepared hole diagonal is identity, independently of component selection,
+physical mass or pseudo-time. Preparation checks activity before reading those
+physical inputs. Frozen state/EOS/signal buffers initialize inactive owned and
+ghost entries neutrally without evaluating them. Thus a matrix action returns
+the supplied hole vector, and Jacobi with a zero hole RHS gives zero correction.
+This contract does not allow a hole state to enter a physical residual or norm.
+
+`JacobianGeometryViewT<Stencil>` borrows the canonical stencil descriptor and
+owns no expanded metrics. Its retained storage contains integer column and
+block-to-incidence routes. CPU evaluated publications select a concrete type
+once; block evaluation adds no variant dispatch. Device symbolic setup borrows
+the original guarded host geometry/activity and copies the authoritative integer
+incidence prefix to host once per workspace. Only sparse integer routes are
+then uploaded; centers, normals, rotations and metric arrays are not downloaded
+or retained in a duplicate host FV owner. The prefix uses the CFV local index
+width, with checked conversion to the independent Cauchy sparse-route width.
+
+Geometric AMG strengths sum active-neighbor patch area divided by center
+distance. Physical wall faces and empty hole rows contribute no graph edges.
+The same typed geometry supplies assembled and evaluated operators; sparse
+Apply/Jacobi/SGS orchestration remains shared. Geometry owners and immutable
+numerical snapshots stay alive through asynchronous completion and may outlive
+the FV owner that created them.
+
+The Cartesian library profile here is stationary, nonperiodic Euclidean P0
+ACM/perfect-gas flow with physical solids. These operators alone do not admit
+Cartesian Domain evolution. Higher reconstruction, viscous/RANS and source
+coupling, disconnected pressure components, pMG and output/restart require
+their separate integration. In particular, the existing unstructured RANS
+source-Jacobian path is not a Cartesian source adapter.
+
 ## Nonlinear submission and observation
 
 The finest single-stage spatial operator submits reconstruction, flux, source,

@@ -14,7 +14,8 @@ namespace DNDS::Cauchy::CUDA
         /// Each thread exclusively owns one CSR row, including the additions
         /// from duplicate physical connections. Evaluate each contribution in
         /// parent zero's frame on both traversals, also for rotated periodicity.
-        __global__ void FaceStrengths(Column<const FiniteVolumeStencilView> geometry,
+        template <class Stencil>
+        __global__ void FaceStrengths(Column<const Stencil> geometry,
                                       Column<const int> offsets, Column<const int> columns,
                                       Column<real> weights, Column<int> error)
         {
@@ -31,7 +32,7 @@ namespace DNDS::Cauchy::CUDA
                     const index face = faces[i];
                     const auto cells = s.topology.FaceCells(face);
                     const int side = s.topology.CellIsFaceBack(iCell, face, i) ? 0 : 1;
-                    const index other = cells[1 - side];
+                    const index other = s.topology.CellFaceOther(iCell, face, i);
                     if (other == UnInitIndex || other == iCell)
                         continue;
                     const index slot = s.columns(face, side);
@@ -109,11 +110,12 @@ namespace DNDS::Cauchy::CUDA
     R::Array<real> BuildAMGGeometricWeights(R::ExecutionContext context, const FiniteVolumeStencilStorage::ReadAccess &stencil,
                                             const LinearPatternStorage &pattern)
     {
-        const auto descriptor = stencil.KernelDescriptor();
         const auto &offsets = pattern.Offsets32(), &columns = pattern.Columns32();
-        DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && descriptor.GetDevice() == context.device &&
+        const auto stencilRows = stencil.VisitTyped([](const auto &view)
+                                                    { return view.jacobianOffsets.RowCount(); });
+        DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA &&
                                   offsets.GetDevice() == context.device && columns.GetDevice() == context.device &&
-                                  offsets.RowCount() == stencil.View().jacobianOffsets.RowCount(),
+                                  offsets.RowCount() == stencilRows,
                               "AmgX geometry and matrix row spaces differ");
         R::Array<real> weights(R::RowLayout::Dense(columns.RowCount(), 1), context.device);
         weights.SetName("Cauchy/linear/amgx/geometricWeights", DNDS_ALLOCATION_SITE());
@@ -131,7 +133,10 @@ namespace DNDS::Cauchy::CUDA
             const auto result = weightWrite.View<R::FixedRows<1>>();
             const auto flag = errorWrite.View<R::FixedRows<1>>();
             DNDS_check_throw_info(cudaMemsetAsync(flag.data, 0, sizeof(int), stream) == cudaSuccess, "AmgX geometry status initialization failed");
-            FaceStrengths<<<blocks, 128, 0, stream>>>(descriptor, off, col, result, flag);
+            stencil.VisitKernelDescriptor([&](auto descriptor)
+                                          {
+                descriptor.ValidateDevice(context.device);
+                FaceStrengths<<<blocks, 128, 0, stream>>>(descriptor, off, col, result, flag); });
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "AmgX face conductance kernel launch failed");
             CheckReciprocals<<<blocks, 128, 0, stream>>>(off, col, result.ConstView(), flag);
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "AmgX reciprocal conductance check launch failed");

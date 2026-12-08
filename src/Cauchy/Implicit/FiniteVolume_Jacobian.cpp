@@ -29,8 +29,24 @@ namespace DNDS::Cauchy
     /// Keep coupled diagonals as an option, but compressed ILU factors then
     /// generally need projection (not algebraically equivalent). See the
     /// large-species TODO in docs/architecture/CauchyImplicit.md.
-    struct FiniteVolume::JacobianData final : OffDiagonalEvaluator, CPU::EquationJacobianView
+    template <class GeometryView>
+    struct FiniteVolume::JacobianData final : OffDiagonalEvaluator, CPU::EquationJacobianViewT<GeometryView>
     {
+        using Base = CPU::EquationJacobianViewT<GeometryView>;
+        using Base::active;
+        using Base::allComponents;
+        using Base::components;
+        using Base::flowFirst;
+        using Base::frame;
+        using Base::geometry;
+        using Base::means;
+        using Base::pressure;
+        using Base::pressureDerivative;
+        using Base::radius;
+        using Base::sameComponentFrames;
+        using Base::scale;
+        using Base::sixComponentProduct;
+        using Base::speciesFirst;
         struct Geometry
         {
             std::weak_ptr<const Data> owner;
@@ -106,7 +122,12 @@ namespace DNDS::Cauchy
                 prepared->read.emplace(prepared->storage->Read());
                 geometryOwner = std::move(prepared);
             }
-            geometry = geometryOwner->read->View();
+            geometryOwner->read->VisitTyped([&](const auto &view)
+                                            {
+                if constexpr (std::is_same_v<std::decay_t<decltype(view)>, GeometryView>)
+                    this->geometry = view;
+                else
+                    DNDS_check_throw_info(false, "frozen equation Jacobian geometry kind differs"); });
             sameComponentFrames = geometryOwner->storage->sameComponentFrames;
         }
         void Publish()
@@ -132,11 +153,11 @@ namespace DNDS::Cauchy
         }
         void EvaluateBlock(index iRow, index iBlock, Eigen::Ref<Eigen::MatrixXd> output) const override
         {
-            CPU::EvaluateEquationJacobianBlock(*this, iRow, iBlock, output);
+            CPU::EvaluateEquationJacobianBlock(static_cast<const Base &>(*this), iRow, iBlock, output);
         }
         void ApplyBlock(index iRow, index iBlock, InputVector input, Eigen::Ref<Eigen::VectorXd> output) const override
         {
-            CPU::ApplyEquationJacobianBlock(*this, iRow, iBlock, input, output);
+            CPU::ApplyEquationJacobianBlock(static_cast<const Base &>(*this), iRow, iBlock, input, output);
         }
     };
 
@@ -155,7 +176,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(prototype.Space().Same(Metrics().Space()) && prototype.Device() == Device(),
                               "equation linear prototype row space or placement differs");
         LinearSweepPartitions partitions;
-        if (prototype.Device() == R::Device::Host() && Mesh().NLocalParts() > 0)
+        if (prototype.Device() == R::Device::Host() && !_data->geometry.IsCartesian() && Mesh().NLocalParts() > 0)
         {
             for (int part = 0; part < Mesh().NLocalParts(); ++part)
                 partitions.workers.push_back(Mesh().LocalPartRanges(part));
@@ -167,7 +188,6 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(prototype.Device() == R::Device::Host() && offDiagonal == OffDiagonalStorage::Assembled,
                                   "CPU AMG requires an assembled host matrix");
             const auto stencil = _data->stencil.Read(R::ExecutionContext::Host());
-            const auto &s = stencil.View();
             const auto patternRead = problem->HostPattern().Read();
             const auto columns = patternRead.View().columns;
             R::Array<real> weights(R::RowLayout::Dense(problem->OffDiagonal().Values().RowCount(), 1));
@@ -175,6 +195,8 @@ namespace DNDS::Cauchy
             {
                 auto write = weights.Write();
                 auto w = write.View();
+                stencil.VisitTyped([&](const auto &s)
+                                   {
                 index begin = 0;
                 for (index cell = 0; cell < columns.RowCount(); ++cell)
                 {
@@ -199,7 +221,7 @@ namespace DNDS::Cauchy
                         w(begin + slot, 0) += area / distance;
                     }
                     begin += columns.RowSize(cell);
-                }
+                } });
             }
             problem->SetGeometricWeights(std::move(weights));
         }
@@ -326,10 +348,12 @@ namespace DNDS::Cauchy
                     AddEquationSourceJacobian(state, *context, diagonal, output.DiagonalMode(),
                                               controls.residualScale, evaluator, {}, output.RowMajorBlocks());
                 }
-                for (const auto &rows : JacobianRowBatches(stencil.View(), owned, _data->settings.execution.overlap))
-                    if (!IterationChecks::CheckHost(checks, IterationPhase::Jacobian, CPU::PrepareACMFluxJacobian({physics, stencil.View(), {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, layout.View(), tau.View<R::UniformTableRows>(), radius.View<R::UniformTableRows>(), walls ? walls->HostView().cellMean : decltype(WallDistanceView::cellMean){}, diagonal.View<R::UniformTableRows>(), off->ArrayView(), controls.physicalMass, controls.residualScale, active, ResolveEquationPhysicsProfile(_data->equation), controls.scalarBoundaryDerivative, _data->motion.At(time).KernelParameters(), incomingFace, rows}),
+                stencil.VisitTyped([&](auto view)
+                                   {
+                for (const auto &rows : JacobianRowBatches(view, owned, _data->settings.execution.overlap))
+                    if (!IterationChecks::CheckHost(checks, IterationPhase::Jacobian, CPU::PrepareACMFluxJacobian(CPU::ACMJacobianPreparationT<decltype(view)>{physics, view, {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, layout.View(), tau.View<R::UniformTableRows>(), radius.View<R::UniformTableRows>(), walls ? walls->HostView().cellMean : decltype(WallDistanceView::cellMean){}, diagonal.View<R::UniformTableRows>(), off->ArrayView(), controls.physicalMass, controls.residualScale, active, ResolveEquationPhysicsProfile(_data->equation), controls.scalarBoundaryDerivative, _data->motion.At(time).KernelParameters(), incomingFace, rows}),
                                                     "assemble ACM Jacobian"))
-                        break;
+                        break; });
             }
             catch (...)
             {
@@ -358,14 +382,17 @@ namespace DNDS::Cauchy
         }
         auto pointWorkers = MakeCPUPointWorkers<CPU::EquationJacobianWorker>(_data->equation, workers,
                                                                              {rans, false, true, chemical, chemical}, nv);
-        auto snapshot = std::make_shared<JacobianData>(*this, state, output, controls, time);
-        std::optional<JacobianData::WriteAccess> snapshotWrite(std::in_place, *snapshot);
+        const auto stencilRead = _data->stencil.Read();
+        stencilRead.VisitTyped([&](auto stencil)
+                               {
+        using Stencil = decltype(stencil);
+        using Snapshot = JacobianData<JacobianGeometryViewT<Stencil>>;
+        auto snapshot = std::make_shared<Snapshot>(*this, state, output, controls, time);
+        std::optional<typename Snapshot::WriteAccess> snapshotWrite(std::in_place, *snapshot);
         const auto input = state.ReadWithGhost();
         const auto blocks = EquationFVDetail::BlockViews(state, input);
         const auto inputLayout = input.ComponentLayout();
         const auto inputValues = inputLayout.View();
-        auto geometry = Metrics().AcquireRead();
-        const auto metric = geometry.HostView();
         const auto faceRead = auxiliary.faceSpectralRadius->Read(), pseudo = inversePseudoTime.Read();
         const auto radius = faceRead.View<R::UniformTableRows>(), tau = pseudo.View<R::UniformTableRows>();
         std::optional<R::Array<real>::WriteLease> diagonal(output.Diagonal().Write());
@@ -387,7 +414,6 @@ namespace DNDS::Cauchy
             b.emplace(off->View());
         R::Array<real> boundaryMeans(R::RowLayout::Dense(_data->stencil.IncidenceNumber(), nv));
         auto boundaryMeansWrite = boundaryMeans.Write();
-        const auto stencilRead = _data->stencil.Read();
         const R::MetadataBuffer<EquationBlockReadView> blockMetadata(blocks);
         std::optional<WallDistanceRead> wallRead;
         if (rans && _data->equation.RANS().ComponentNumber() == 2)
@@ -399,8 +425,8 @@ namespace DNDS::Cauchy
         }
         const auto wallValues = wallRead ? wallRead->HostView()
                                          : WallDistanceView{};
-        CPU::EquationJacobianPreparation request{
-            *snapshot, stencilRead.View(), metric, {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, blockMetadata.HostView(), inputValues, radius, tau, incomingFace, d, snapshotWrite->radius.View<R::TableRows>(), boundaryMeansWrite.View<R::TableRows>(), b, {snapshot->flowFirst, snapshot->speciesFirst, snapshotWrite->derivative.View<R::TableRows>(), snapshotWrite->pressure.View<R::TableRows>(), output.HasAssembledOffDiagonal() ? std::nullopt : std::optional(snapshotWrite->means.View<R::TableRows>())}, wallValues, time, controls.residualScale, controls.physicalMass, owned, all, snapshot->independent, output.DiagonalMode() == DiagonalStorage::Block, chemical && !sourceWorkspace, bool(wallRead)};
+        CPU::EquationJacobianPreparationT<Stencil> request{
+            *snapshot, stencil, stencil.metric, {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, blockMetadata.HostView(), inputValues, radius, tau, incomingFace, d, snapshotWrite->radius.template View<R::TableRows>(), boundaryMeansWrite.View<R::TableRows>(), b, {snapshot->flowFirst, snapshot->speciesFirst, snapshotWrite->derivative.template View<R::TableRows>(), snapshotWrite->pressure.template View<R::TableRows>(), output.HasAssembledOffDiagonal() ? std::nullopt : std::optional(snapshotWrite->means.template View<R::TableRows>())}, wallValues, time, controls.residualScale, controls.physicalMass, owned, all, snapshot->independent, output.DiagonalMode() == DiagonalStorage::Block, chemical && !sourceWorkspace, bool(wallRead)};
         request.linearizeBoundary = controls.scalarBoundaryDerivative;
         request.rowMajorBlocks = output.RowMajorBlocks();
         try
@@ -429,6 +455,6 @@ namespace DNDS::Cauchy
         {
             snapshot->Publish();
             output.PublishOffDiagonalEvaluator(std::move(snapshot));
-        }
+        } });
     }
 }

@@ -11,8 +11,8 @@ namespace DNDS::Cauchy::CUDA
     namespace R = Runtime;
     namespace
     {
-        template <int N>
-        __device__ NumericalStatus AddPoint(const FrozenJacobianInput &s, index iCell,
+        template <int N, class Stencil>
+        __device__ NumericalStatus AddPoint(const FrozenJacobianInputT<Stencil> &s, index iCell,
                                             const JacobianPointRecord &point,
                                             const std::array<real, N> &input, std::array<real, N> &result)
         {
@@ -38,8 +38,8 @@ namespace DNDS::Cauchy::CUDA
         /// Load each single-incidence block's operands once, then write its
         /// analytic columns in their original order. General incidence sums,
         /// periodic frames and Roe dissipation retain the common action path.
-        template <int N>
-        __global__ void Assemble(FrozenJacobianInput s, LocalRowSelection selected,
+        template <int N, class Stencil>
+        __global__ void Assemble(FrozenJacobianInputT<Stencil> s, LocalRowSelection selected,
                                  Algebra::BlockMatrixArrayView<real> output, FrozenJacobianStatus status)
         {
             // Two private banks per thread overlap the next neighbor's fixed
@@ -54,6 +54,11 @@ namespace DNDS::Cauchy::CUDA
             {
                 const index cell = selected.RowAt(iRow);
                 NumericalStatus checked{};
+                if (!s.geometry.IsActive(cell))
+                {
+                    status(cell, 0) = checked;
+                    continue;
+                }
                 const index blockCount = s.geometry.columns.RowSize(cell);
                 const index firstIncidence = s.geometry.blockOffsets(cell, 0);
                 const auto stage = [&](index nextBlock, int slot)
@@ -194,8 +199,8 @@ namespace DNDS::Cauchy::CUDA
             }
         }
 
-        template <int N, bool Jacobi>
-        __global__ void Apply(FrozenJacobianInput s, LocalRowSelection selected, MatrixReadRows diagonal,
+        template <int N, bool Jacobi, class Stencil>
+        __global__ void Apply(FrozenJacobianInputT<Stencil> s, LocalRowSelection selected, MatrixReadRows diagonal,
                               bool fullDiagonal, VectorReadRows rhs, VectorReadRows owned,
                               VectorReadRows ghost, LinearWriteRows output, FrozenJacobianStatus status, bool rowMajorBlocks)
         {
@@ -209,6 +214,12 @@ namespace DNDS::Cauchy::CUDA
                 {
                     for (int i = 0; i < N; ++i)
                         output(iCell, i) = std::numeric_limits<real>::quiet_NaN();
+                    continue;
+                }
+                if (!s.geometry.IsActive(iCell))
+                {
+                    for (int i = 0; i < N; ++i)
+                        output(iCell, i) = Jacobi ? rhs(iCell, i) : owned(iCell, i);
                     continue;
                 }
                 for (int i = 0; i < N; ++i)
@@ -277,7 +288,8 @@ namespace DNDS::Cauchy::CUDA
                                        (view.kind == R::RowLayoutKind::TiledColMajorTable && view.stride == 32)),
                                   "frozen CUDA vector requires matching AoS or tiled32 input");
         }
-        void Check(R::ExecutionContext context, const FrozenJacobianInput &s, LocalRowSelection selected, FrozenJacobianStatus status)
+        template <class Stencil>
+        void Check(R::ExecutionContext context, const FrozenJacobianInputT<Stencil> &s, LocalRowSelection selected, FrozenJacobianStatus status)
         {
             const auto &p = s.parameters;
             DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && p.components >= 5 && p.components <= 7 &&
@@ -300,7 +312,8 @@ namespace DNDS::Cauchy::CUDA
             }
         }
     }
-    void AssembleFrozenJacobian(R::ExecutionContext context, const FrozenJacobianInput &s, LocalRowSelection selected,
+    template <class Stencil>
+    void AssembleFrozenJacobian(R::ExecutionContext context, const FrozenJacobianInputT<Stencil> &s, LocalRowSelection selected,
                                 Algebra::BlockMatrixArrayView<real> output, FrozenJacobianStatus status)
     {
         Check(context, s, selected, status);
@@ -312,7 +325,7 @@ namespace DNDS::Cauchy::CUDA
                                                       output.values.data != s.pressureDerivative.data && output.values.data != s.radius.data &&
                                                       output.values.data != s.magnitudes.data),
                               "frozen CUDA Jacobian blocks alias a snapshot input");
-        R::CheckKernelArgumentBudget<FrozenJacobianInput, LocalRowSelection, Algebra::BlockMatrixArrayView<real>, FrozenJacobianStatus>();
+        R::CheckKernelArgumentBudget<FrozenJacobianInputT<Stencil>, LocalRowSelection, Algebra::BlockMatrixArrayView<real>, FrozenJacobianStatus>();
         if (!selected.RowCount())
             return;
         const unsigned blocks = unsigned(std::min<index>(65535, (selected.RowCount() + 63) / 64));
@@ -326,7 +339,8 @@ namespace DNDS::Cauchy::CUDA
             Assemble<7><<<blocks, 64, sharedBytes, stream>>>(s, selected, output, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "frozen CUDA Jacobian assembly launch failed");
     }
-    void ApplyFrozenJacobian(R::ExecutionContext context, const FrozenJacobianInput &s, LocalRowSelection selected,
+    template <class Stencil>
+    void ApplyFrozenJacobian(R::ExecutionContext context, const FrozenJacobianInputT<Stencil> &s, LocalRowSelection selected,
                              MatrixReadRows diagonal, bool fullDiagonal, VectorReadRows rhs, VectorReadRows owned,
                              VectorReadRows ghost, LinearWriteRows output, FrozenJacobianStatus status, bool jacobi, bool rowMajorBlocks)
     {
@@ -351,7 +365,7 @@ namespace DNDS::Cauchy::CUDA
                                                output.data != s.pressure.data && output.data != s.pressureDerivative.data &&
                                                output.data != s.radius.data && output.data != s.magnitudes.data),
                               "frozen CUDA Jacobian output aliases an input");
-        R::CheckKernelArgumentBudget<FrozenJacobianInput, LocalRowSelection, MatrixReadRows, bool, VectorReadRows,
+        R::CheckKernelArgumentBudget<FrozenJacobianInputT<Stencil>, LocalRowSelection, MatrixReadRows, bool, VectorReadRows,
                                      VectorReadRows, VectorReadRows, LinearWriteRows, FrozenJacobianStatus, bool>();
         if (!selected.RowCount())
             return;
@@ -377,4 +391,11 @@ namespace DNDS::Cauchy::CUDA
         }
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "frozen CUDA Jacobian action launch failed");
     }
+#define DNDS_INSTANTIATE_FROZEN_JACOBIAN(Stencil)                                                                                                                                   \
+    template void AssembleFrozenJacobian(R::ExecutionContext, const FrozenJacobianInputT<Stencil> &, LocalRowSelection, Algebra::BlockMatrixArrayView<real>, FrozenJacobianStatus); \
+    template void ApplyFrozenJacobian(R::ExecutionContext, const FrozenJacobianInputT<Stencil> &, LocalRowSelection, MatrixReadRows, bool, VectorReadRows, VectorReadRows, VectorReadRows, LinearWriteRows, FrozenJacobianStatus, bool, bool);
+    DNDS_INSTANTIATE_FROZEN_JACOBIAN(FiniteVolumeStencilView)
+    DNDS_INSTANTIATE_FROZEN_JACOBIAN(CartesianFiniteVolumeStencilView<2>)
+    DNDS_INSTANTIATE_FROZEN_JACOBIAN(CartesianFiniteVolumeStencilView<3>)
+#undef DNDS_INSTANTIATE_FROZEN_JACOBIAN
 }

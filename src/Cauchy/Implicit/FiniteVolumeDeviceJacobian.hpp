@@ -27,6 +27,8 @@ namespace DNDS::Cauchy
             std::weak_ptr<const OffDiagonalEvaluator> publication;
             bool roe = false;
         };
+        /// Retains the prepared U/Cartesian source, including the physical-solid
+        /// publication, independently of numerical placement and FV facade life.
         std::shared_ptr<const Data> owner;
         CFV::FiniteVolumeRead metric;
         FiniteVolumeStencilStorage::ReadAccess stencil;
