@@ -1,4 +1,12 @@
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(Geometry/PreparedDomainGeometry.cpp
+        Geometry/PrepareCartesianDomainGeometry.cpp Config/CartesianMeshSettings.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
 set(CPPS
+    Geometry/PreparedDomainGeometry.cpp
+    Geometry/PrepareCartesianDomainGeometry.cpp
     Core/DomainMesh.cpp
     Core/DomainPlacement.cpp
     Core/DomainExecutionContext.cpp
@@ -19,6 +27,7 @@ set(CPPS
     Core/Simulation_Migration.cpp
 
     Config/SimulationConfig.cpp
+    Config/CartesianMeshSettings.cpp
     Config/RestartConfiguration.cpp
     Config/SimulationConfig_Validation.cpp
     Config/SimulationConfig_Schema.cpp
@@ -205,6 +214,7 @@ if(DNDS_USE_CUDA)
     list(APPEND CPPS Multigrid/CUDA/PolynomialMultigridKernels.cu)
     list(APPEND CPPS Discretization/CUDA/FiniteVolumeAuxiliaryKernels.cu Discretization/CUDA/FiniteVolumeBoundaryKernels.cu)
     list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSKernels.cu Discretization/CUDA/FiniteVolumeRHSKernels_Placement.cpp)
+    list(APPEND CPPS Discretization/CUDA/CartesianFiniteVolumeRHSKernels.cu)
     # One manifest owns the valid C/M/D catalog. Generate one specialization
     # per CUDA TU in the build tree, shared by static and Python libraries.
     dnds_generate_cauchy_rhs(_rhs_sources _rhs_include _rhs_codegen cauchy_rhs)

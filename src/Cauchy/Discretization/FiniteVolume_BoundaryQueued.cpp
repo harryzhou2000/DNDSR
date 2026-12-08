@@ -101,8 +101,10 @@ namespace DNDS::Cauchy
         const int components = int(state.ComponentNumber());
         const bool hasIncoming = bool(incoming);
         R::SubmitArrays(engine, stream, [pin, options, frame, components, mapped, primitive, hasIncoming](R::ExecutionContext context, auto mean, auto rec, auto incoming, auto target, auto status, auto faces, auto wall)
-                        {
-                CUDA::BoundaryTraceRequest request;
+                        { pin->stencil.VisitKernelDescriptor([&](const auto &descriptor)
+                                                             {
+                using Stencil = std::remove_cv_t<std::remove_reference_t<decltype(descriptor(0, 0))>>;
+                CUDA::BoundaryTraceRequestT<Stencil> request;
                 if (pin->owner->equation.IsACM())
                 {
                     request.acm = R::MetadataArrayView(pin->owner->deviceACMPhysics, context.device);
@@ -113,7 +115,7 @@ namespace DNDS::Cauchy
                     request.parameters = R::MetadataArrayView(pin->owner->deviceBoundaryPolicy, context.device);
                     request.conditions = R::MetadataArrayView(pin->owner->deviceBoundaryConditions, context.device);
                 }
-                request.stencil = pin->stencil.KernelDescriptor();
+                request.stencil = descriptor;
                 request.faces = faces;
                 request.means = mean; request.coefficients = rec; request.incoming = incoming;
                 request.output = target; request.status = status;
@@ -131,8 +133,16 @@ namespace DNDS::Cauchy
                 {
                     request.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
                 }
-                if (primitive) CUDA::FillPrimitiveBoundary(context, request);
-                else CUDA::FillBoundaryTraces(context, request); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty));
+                if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                {
+                    if (primitive) CUDA::FillPrimitiveBoundary(context, request);
+                    else CUDA::FillBoundaryTraces(context, request);
+                }
+                else
+                {
+                    DNDS_check_throw_info(!primitive && !request.polynomial, "Cartesian boundary profile is not implemented");
+                    CUDA::FillBoundaryTraces(context, request);
+                } }); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty));
 #else
         DNDS_check_throw_info(false, "CUDA boundary execution is not built");
 #endif

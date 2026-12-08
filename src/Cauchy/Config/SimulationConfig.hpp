@@ -12,6 +12,7 @@
 #include "Physics/Chemistry/ReactorStepSettings.hpp"
 #include "Cauchy/Config/RestartSettings.hpp"
 #include "Cauchy/Config/RedistributionSettings.hpp"
+#include "Cauchy/Config/CartesianMeshSettings.hpp"
 #include <map>
 #include <optional>
 
@@ -159,6 +160,8 @@ namespace DNDS::Cauchy
     };
     struct MeshSettings
     {
+        std::string kind = "unstructured";
+        CartesianMeshSettings cartesian;
         std::string file, partitionOutput;
         Geom::PartitionOptions partition;
         bool partitionWallDistance = false, repartition = false;
@@ -174,6 +177,8 @@ namespace DNDS::Cauchy
         std::map<std::string, int> boundaryIds;
         DNDS_DECLARE_CONFIG(MeshSettings)
         {
+            DNDS_FIELD(kind, "Concrete domain geometry source", Config::enum_values({"unstructured", "cartesian"}));
+            config.field_section(&T::cartesian, "cartesian", "Cartesian root, analytical sizing and closed solid ingress");
             DNDS_FIELD(file, "CGNS file or distributed .dnds.h5 mesh archive; an injected mesh needs no file");
             DNDS_FIELD(partition, "Cell graph partitioning options for CGNS import and distributed mesh repartition");
             DNDS_FIELD(partitionOutput, "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming");

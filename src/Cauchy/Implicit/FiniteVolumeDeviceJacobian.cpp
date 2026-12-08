@@ -25,7 +25,7 @@ namespace DNDS::Cauchy
             // Symbolic setup borrows the authoritative CPU topology in the same
             // local numbering. Only sparse integer incidence routes are uploaded;
             // centered geometry/periodic maps remain in the shared device stencil.
-            const auto symbolic = owner->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+            const auto symbolic = owner->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
             geometry = std::make_shared<JacobianGeometryStorage>(
                 stencil, owner->jacobianColumns->CopyColumns(), symbolic.HostView().CellFaceIncidences(),
                 !owner->hasRotatedFrames, context);

@@ -25,8 +25,8 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
     /// Physical displacement from a cell average's barycenter, in that cell's
     /// own axes. The neighbor center already carries the periodic coordinate
     /// image; only vectors need the inverse frame map. No Taylor basis here.
-    template <class Sample>
-    inline Geom::tPoint DirectFVDisplacement(const CFV::FiniteVolumeHostView &metric, const Sample &sample, bool other)
+    template <class Metric, class Sample>
+    inline Geom::tPoint DirectFVDisplacement(const Metric &metric, const Sample &sample, bool other)
     {
         if (!other)
             return sample.ownPoint - metric.GetCellBary(sample.cell);

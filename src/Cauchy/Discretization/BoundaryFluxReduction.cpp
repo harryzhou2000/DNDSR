@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/BoundaryFluxReduction.hpp"
+#include "Cauchy/Discretization/BoundaryNormalView.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Runtime/Storage/Metadata.hpp"
@@ -33,7 +34,7 @@ namespace DNDS::Cauchy
         const std::vector<BoundaryOutputRow> &allBoundaryRows,
         const R::Array<real> &faceFlux,
         const R::Array<real> &boundaryMomentum,
-        const R::Array<real> &faceQuadrature,
+        const CFV::FiniteVolumePlan &metrics,
         const std::vector<int> &zones)
     {
         const auto retained = _data;
@@ -48,9 +49,10 @@ namespace DNDS::Cauchy
                                    stream.Context().stream == retained->context.stream) &&
                                   faceFlux.GetDevice() == retained->context.device &&
                                   boundaryMomentum.GetDevice() == retained->context.device &&
-                                  faceQuadrature.GetDevice() == retained->context.device &&
+                                  metrics.Device() == retained->context.device &&
                                   boundaryMomentum.Layout().Width() == 3,
                               "boundary flux reduction context or shape differs");
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(metrics.AcquireRead({retained->context.device, nullptr}));
 
         if (retained->selectedZones != zones ||
             retained->selectedRows.GetDevice() != retained->context.device)
@@ -93,9 +95,12 @@ namespace DNDS::Cauchy
 
         if (retained->context.device == R::Device::Host())
         {
+            geometry->VisitTyped([&](const auto &metric)
+                                 {
+            const auto normals = BoundaryNormals(metric);
             R::SubmitArrays(
                 engine, stream,
-                [retained, nZones, components, stride](auto, auto rows, auto flux, auto momentum, auto quadrature)
+                [retained, geometry, normals, nZones, components, stride](auto, auto rows, auto flux, auto momentum)
                 {
                     const auto slots = retained->rowSlots.HostView();
                     const index count = rows.RowCount();
@@ -113,8 +118,11 @@ namespace DNDS::Cauchy
                         {
                             Vector3 n = row.normal;
                             if (!row.centerNormal)
+                            {
+                                const auto normal = normals.Normal(row.face, row.quadratureBegin + iPoint);
                                 for (int d = 0; d < 3; ++d)
-                                    n[d] = quadrature(row.quadratureBegin + iPoint, 3 + d);
+                                    n[d] = normal[d];
+                            }
                             const auto weighted = momentum[row.boundaryBegin + iPoint];
                             real normalMomentum = 0;
                             for (int d = 0; d < 3; ++d)
@@ -149,8 +157,7 @@ namespace DNDS::Cauchy
                 },
                 R::ReadAs<R::FixedRows<1>>(retained->selectedRows),
                 R::ReadAs<R::TableRows>(faceFlux),
-                R::ReadAs<R::FixedRows<3>>(boundaryMomentum),
-                R::ReadAs<R::TableRows>(faceQuadrature));
+                R::ReadAs<R::FixedRows<3>>(boundaryMomentum)); });
             engine.Synchronize();
             return retained->hostResult;
         }
@@ -162,18 +169,20 @@ namespace DNDS::Cauchy
             retained->deviceTotals = R::Array<real>(R::RowLayout::Dense(nZones, stride), retained->context.device);
             retained->deviceTotals.SetName("boundaryFlux/deviceTotals", DNDS_ALLOCATION_SITE());
         }
+        geometry->VisitTyped([&](const auto &metric)
+                             {
+        const auto normals = BoundaryNormals(metric);
         R::SubmitArrays(
             engine, stream,
-            [retained](auto context, auto rows, auto flux, auto momentum, auto quadrature, auto totals)
+            [retained, geometry, normals](auto context, auto rows, auto flux, auto momentum, auto totals)
             {
                 CUDA::AccumulateBoundaryFluxes(context, rows, retained->rowSlots.View(context.device),
-                                               flux, momentum, quadrature, totals);
+                                               flux, momentum, normals, totals);
             },
             R::ReadAs<R::FixedRows<1>>(retained->selectedRows),
             R::ReadAs<R::TableRows>(faceFlux),
             R::ReadAs<R::FixedRows<3>>(boundaryMomentum),
-            R::ReadAs<R::TableRows>(faceQuadrature),
-            R::WriteAs<R::TableRows>(retained->deviceTotals));
+            R::WriteAs<R::TableRows>(retained->deviceTotals)); });
         engine.Synchronize();
         const auto host = retained->deviceTotals.To(R::Device::Host(), stream.Context());
         const auto read = host.Read();

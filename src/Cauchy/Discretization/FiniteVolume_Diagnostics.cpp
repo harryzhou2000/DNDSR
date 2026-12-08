@@ -85,7 +85,7 @@ namespace DNDS::Cauchy
                 work.boundaryFluxReduction.emplace(lane.Context());
             sums = work.boundaryFluxReduction->EvaluateLocal(
                 engine, lane, _data->boundaryOutputRows,
-                work.faceFlux, work.boundaryMomentumFlux, Metrics().FaceQuadrature(), zones); });
+                work.faceFlux, work.boundaryMomentumFlux, Metrics(), zones); });
 
         Reductions().Reduce<Runtime::Reduction::Sum>(SpanView<real>{sums.data(), index(sums.size())});
 

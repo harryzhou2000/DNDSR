@@ -19,6 +19,7 @@ namespace DNDS::Cauchy
         std::lock_guard<std::mutex> lock(boundaryOutputMutex.mutex);
         if (boundaryOutputGeometry)
             return boundaryOutputGeometry;
+        const auto &mesh = geometry.UnstructuredOwner();
         auto extracted = mesh->ExtractBoundary();
         const MPIInfo mpi(metrics.Communicator());
         R::Array<BoundaryOutputRow> rows;
@@ -222,7 +223,7 @@ namespace DNDS::Cauchy
         const int compressionLevel = _data->settings.visualizationCompressionLevel;
         if (chunkRows == 0 && (hdfDeflateLevel > 0 || bitshuffleLZ4 || (compression != "none" && compression != "auto")))
             chunkRows = Serializer::HDF5Compression::defaultChunkSize;
-        return PreparedVisualization(_data->mesh, std::move(hostFields), std::move(names), std::move(boundary),
+        return PreparedVisualization(_data->geometry.UnstructuredOwner(), std::move(hostFields), std::move(names), std::move(boundary),
                                      std::move(boundaryFluxes), std::move(fluxNames), time, hdfDeflateLevel, _data->settings.visualizationSharedMesh,
                                      chunkRows, bitshuffleLZ4, compression, compressionLevel);
     }

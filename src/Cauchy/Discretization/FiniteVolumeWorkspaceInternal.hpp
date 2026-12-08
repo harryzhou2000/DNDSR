@@ -113,7 +113,7 @@ namespace DNDS::Cauchy
                 if (!work)
                     return;
                 work->profileSeconds[phase] += std::chrono::duration<real>(Clock::now() - start).count();
-                const int rank = work->owner->mesh->getMPI().rank;
+                const int rank = MPIInfo(work->owner->metrics.Communicator()).rank;
                 if (++work->profileCalls[phase] % 32 == 0 && phase == TotalPhase && (!rank || work->profileAllRanks))
                 {
                     const auto record = Json{{"rank", rank}, {"owned_cells", work->owner->metrics.NumCell()}, {"meanOnly", work->meanOnly}, {"reconstruction", work->owner->settings.numerics.reconstruction}, {"firstOrderConvection", work->owner->settings.numerics.firstOrderConvection}, {"phase_timing", work->owner->metrics.Device() == Runtime::Device::Host() ? "cpu_lane_intervals" : "host_total_only"}, {"phases", {"boundary", "gradient", "vr", "pp", "rhs", "sampling", "source", "evaluate"}}, {"seconds", work->profileSeconds}, {"calls", work->profileCalls}}.dump();
@@ -199,7 +199,8 @@ namespace DNDS::Cauchy
         struct DirectGradientPublication
         {
             std::optional<ArrayPublication> mean, input, output;
-            R::VersionStamp geometry;
+            std::optional<PreparedDomainGeometry> geometry;
+            std::optional<CFV::FiniteVolumePlan> numericalDomain;
             std::optional<PacketPublication> boundary;
             real time = std::numeric_limits<real>::quiet_NaN();
             std::string reconstruction, gradient, limiter;

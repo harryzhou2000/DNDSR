@@ -24,8 +24,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         CellCenterViscosityView centerViscosity;
     };
 
-    template <int C, class Fields, class Output>
-    __device__ NumericalStatus ACMFacePoint(const RHSGeometry &geometry, const RHSKernelControls &controls,
+    template <int C, class Fields, class Output, class Geometry>
+    __device__ NumericalStatus ACMFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
                                             const Fields &fields, const Output &output,
                                             index iFace, index first, index entry, std::array<real, C> &value)
     {
@@ -120,7 +120,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             for (int d = 0; d < 3; ++d)
                 flux[d] -= traction[d];
         }
-        const real weight = geometry.quadrature(entry, 6);
+        const real weight = geometry.FaceWeight(entry);
         if (output.wallForce.RowCount() && sample.boundaryPoint != UnInitIndex)
             for (int d = 0; d < 3; ++d)
                 output.wallForce(sample.boundaryPoint, d) =
@@ -134,12 +134,12 @@ namespace DNDS::Cauchy::CUDA::Detail
         return {};
     }
 
-    template <int C, class Fields, class Output>
-    __device__ NumericalStatus ACMFace(const RHSGeometry &geometry, const RHSKernelControls &controls,
+    template <int C, class Fields, class Output, class Geometry>
+    __device__ NumericalStatus ACMFace(const Geometry &geometry, const RHSKernelControls &controls,
                                        const Fields &fields, const Output &output, index iFace)
     {
         const auto anchor = geometry.FaceAnchor(iFace);
-        const index first = geometry.faceOffsets(anchor.face, 0), end = geometry.faceOffsets(anchor.face + 1, 0);
+        const index first = geometry.FaceBegin(anchor.face), end = geometry.FaceEnd(anchor.face);
         std::array<real, C> integrated{};
         for (index entry = first; entry < end; ++entry)
         {
@@ -212,7 +212,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             index first = 0;
             if (lane >= 0)
-                first = geometry.faceOffsets(geometry.FaceAnchor(segment.auxiliaryFace).face, 0);
+                first = geometry.FaceBegin(geometry.FaceAnchor(segment.auxiliaryFace).face);
             std::array<real, C> total{};
             NumericalStatus faceStatus;
             for (int tile = 0; tile < package.tiles; ++tile)

@@ -4,6 +4,7 @@
 #include "Cauchy/IO/ProgressOutput.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
 #include <fmt/format.h>
 
@@ -12,6 +13,15 @@ namespace DNDS::Cauchy
 
     Simulation::Simulation(SimulationConfig config, MPI_Comm comm,
                            const MeshFactory &factory)
+        : Simulation(std::move(config), comm, factory ? GeometryFactory([factory](index id, const DomainConfig &domain, const MPIInfo &mpi)
+                                                                        {
+            auto mesh = factory(id, domain, mpi);
+            return PrepareUnstructuredDomainGeometry(std::move(mesh), mpi.comm, domain.settings.implicit.collectiveChecks); })
+                                                      : GeometryFactory{},
+                     GeometryFactoryTag{}) {}
+
+    Simulation::Simulation(SimulationConfig config, MPI_Comm comm,
+                           const GeometryFactory &factory, GeometryFactoryTag)
         : _config(std::move(config)),
           _placement(comm, _config.RankGroups()),
           _domains(size_t(_placement.DomainNumber())), _setupTimings(_domains.size())
@@ -96,14 +106,25 @@ namespace DNDS::Cauchy
             const real started = MPI_Wtime();
             if (factory)
                 OMP::set_full_parallel_OMP();
-            auto mesh = factory ? factory(iDomain, domain, mpi)
-                                : ReadDomainMesh(domain, mpi,
-                                                 _placement.Context(iDomain), _setupTimings[iDomain], progress);
+            auto geometry = factory ? factory(iDomain, domain, mpi)
+                                    : ReadDomainGeometry(domain, mpi,
+                                                         _placement.Context(iDomain), _setupTimings[iDomain], progress);
+            // Factories own any collectives they perform. Only their returned
+            // local source is admitted here, before entering Domain setup.
+            Runtime::CommunicationDetail::AgreePolicy(mpi.comm, domain.settings.implicit.collectiveChecks);
+            Runtime::CommunicationDetail::LocalStage(mpi.comm, domain.settings.implicit.collectiveChecks, [&]
+                                                     {
+                geometry.Validate();
+                int relation = MPI_UNEQUAL;
+                DNDS_check_throw_info(geometry.Communicator() != MPI_COMM_NULL &&
+                    MPI_Comm_compare(mpi.comm, geometry.Communicator(), &relation) == MPI_SUCCESS &&
+                    (relation == MPI_IDENT || relation == MPI_CONGRUENT),
+                    "factory geometry communicator differs from its assigned domain"); }, "invalid domain factory geometry on another rank");
             if (factory)
                 _setupTimings[iDomain].meshIngress = MPI_Wtime() - started;
             const real domainStarted = MPI_Wtime();
             _domains[iDomain] = std::make_unique<Domain>(
-                domain.placement.name, std::move(mesh), domain.settings,
+                domain.placement.name, std::move(geometry), domain.settings,
                 _config.Time(), progress);
             _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted;
         }

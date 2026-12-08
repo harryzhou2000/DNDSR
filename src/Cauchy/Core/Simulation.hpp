@@ -3,6 +3,7 @@
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -22,6 +23,19 @@ namespace DNDS::Cauchy
     /// A rejected StepResult certifies a collectively agreed numerical retry.
     class Simulation
     {
+    public:
+        /// A factory may perform collective mesh preparation and is responsible
+        /// for coordinating failures within that work. The shared setup loop
+        /// collectively validates its returned source before domain setup;
+        /// it does not wrap an MPI-containing callback in a local-only stage.
+        using MeshFactory = std::function<ssp<Geom::UnstructuredMesh>(index, const DomainConfig &, const MPIInfo &)>;
+        using GeometryFactory = std::function<PreparedDomainGeometry(index, const DomainConfig &, const MPIInfo &)>;
+
+    private:
+        struct GeometryFactoryTag
+        {
+        };
+        Simulation(SimulationConfig config, MPI_Comm comm, const GeometryFactory &factory, GeometryFactoryTag);
         friend class OutputCoordinator;
         SimulationConfig _config;
         DomainPlacement _placement;
@@ -58,8 +72,15 @@ namespace DNDS::Cauchy
         const auto &RedistributionRecords() const { return _redistributionRecords; }
         void ApplyLiveImplicitSettings(index domain, const ImplicitSettings &settings, bool updatePseudoCFL = false);
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
-        using MeshFactory = std::function<ssp<Geom::UnstructuredMesh>(index, const DomainConfig &, const MPIInfo &)>;
         Simulation(SimulationConfig config, MPI_Comm comm, const MeshFactory &factory = {});
+        /// The constrained overload keeps legacy return-UnstructuredMesh
+        /// lambdas and an explicit empty third argument unambiguous. Both
+        /// factories feed the same setup and evolution schedule.
+        template <class Factory, std::enable_if_t<std::is_same_v<
+                                                      std::decay_t<std::invoke_result_t<Factory, index, const DomainConfig &, const MPIInfo &>>, PreparedDomainGeometry>,
+                                                  int> = 0>
+        Simulation(SimulationConfig config, MPI_Comm comm, const Factory &factory)
+            : Simulation(std::move(config), comm, GeometryFactory(factory), GeometryFactoryTag{}) {}
         /// Read only checkpoint metadata and select controls before setup.
         /// Collective on comm; supports direct archives and simulation manifests.
         static SimulationConfig ResolveRestartConfiguration(const SimulationConfig &config,

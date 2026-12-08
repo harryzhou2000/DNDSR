@@ -29,7 +29,8 @@ namespace DNDS::Cauchy::CUDA::Detail
     }
     /// The sample's other center is already a periodic coordinate image in
     /// the anchor frame. Undo only the vector map, then add the native center.
-    DNDS_DEVICE_CALLABLE inline Vector3 ParentPoint(const RHSGeometry &geometry, const FiniteVolumeDetail::SampleRecord &sample, bool other) noexcept
+    template <class Geometry>
+    DNDS_DEVICE_CALLABLE inline Vector3 ParentPoint(const Geometry &geometry, const FiniteVolumeDetail::SampleRecord &sample, bool other) noexcept
     {
         if (!other)
             return sample.ownPoint;
@@ -43,12 +44,12 @@ namespace DNDS::Cauchy::CUDA::Detail
                     result[d] += sample.rotation[k + 3 * d] * delta[k];
             else
                 result[d] = delta[d];
-            result[d] += geometry.cellCent(sample.other, d);
+            result[d] += geometry.CellCenter(sample.other)[d];
         }
         return result;
     }
-    template <int Components, class PolynomialScalar = real, class Fields, class Params, class Point>
-    DNDS_DEVICE_CALLABLE void ReconstructPoint(const RHSGeometry &geometry, const Params &parameters,
+    template <int Components, class PolynomialScalar = real, class Fields, class Params, class Point, class Geometry>
+    DNDS_DEVICE_CALLABLE void ReconstructPoint(const Geometry &geometry, const Params &parameters,
                                                const RHSKernelControls &controls, const Fields &fields,
                                                const FiniteVolumeDetail::SampleRecord &sample, bool other,
                                                Point &point, index &fallbacks,
@@ -107,7 +108,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                 for (int j = 0; j < Components; ++j)
                     for (int d = 0; d < dimension; ++d)
                     {
-                        const S dx = DNDS::Math::ScalarCast<S>(position[d]) - DNDS::Math::ScalarCast<S>(geometry.cellBary(iCell, d));
+                        const S dx = DNDS::Math::ScalarCast<S>(position[d]) - DNDS::Math::ScalarCast<S>(geometry.CellBarycenter(iCell)[d]);
                         const S sharedCoefficient = DNDS::Math::ScalarCast<S>(coefficient(j * dimension + d));
                         values[j] += sharedCoefficient * dx;
                         if (separateViscousValues)
@@ -121,7 +122,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                 const int derivatives = controls.viscous && !controls.primitiveGradient ? dimension + 1 : 1;
                 CFV::Math::TaylorPointEvaluationT<S> prepared;
                 if (derivatives > geometry.basis.cachedDerivatives)
-                    prepared = geometry.basis.PreparePoint<S>(iCell, position);
+                    prepared = geometry.basis.template PreparePoint<S>(iCell, position);
                 // Consume one modal basis across all equations before advancing.
                 // This keeps the original per-equation summation order while
                 // avoiding a 4x19 thread-local table in the hot face kernel.
@@ -223,8 +224,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
         return result;
     }
-    template <class Fields>
-    DNDS_DEVICE_CALLABLE inline NumericalResult<FlowState> BoundaryFlow(const RHSGeometry &geometry, const RHSKernelParameters &parameters,
+    template <class Fields, class Geometry>
+    DNDS_DEVICE_CALLABLE inline NumericalResult<FlowState> BoundaryFlow(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                                         const RHSKernelControls &controls,
                                                                         const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                                         const FlowState &inside, bool exterior) noexcept
@@ -242,8 +243,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         return TryPerfectGasBoundaryValue(condition, parameters.physics.gas, inside, sample.normal, sample.ownPoint,
                                           controls.time, controls.frame, exterior);
     }
-    template <int Components, class Fields>
-    DNDS_DEVICE_CALLABLE NumericalStatus BoundaryPointValues(const RHSGeometry &geometry, const RHSKernelParameters &parameters,
+    template <int Components, class Fields, class Geometry>
+    DNDS_DEVICE_CALLABLE NumericalStatus BoundaryPointValues(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                              const RHSKernelControls &controls,
                                                              const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                              std::array<real, Components> &values, bool exterior) noexcept

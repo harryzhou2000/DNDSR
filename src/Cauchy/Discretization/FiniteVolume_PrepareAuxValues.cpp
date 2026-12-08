@@ -25,6 +25,8 @@ namespace DNDS::Cauchy
         const index faces = _data->stencil.stencilFaces.RowCount();
         DNDS_check_throw_info(Device() == R::Device::Host() || request.derived.ComponentNumber() == 0,
                               "queued CUDA derived-field publication is not connected yet");
+        DNDS_check_throw_info(!Metrics().IsCartesian() || request.derived.ComponentNumber() == 0,
+                              "Cartesian derived-field auxiliary refresh is not yet activity aware");
         if (request.derived.ComponentNumber())
         {
             values._derivedThermodynamics = request.meanThermodynamics;

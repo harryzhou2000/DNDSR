@@ -39,6 +39,13 @@ namespace DNDS::Cauchy
         /// subsequent levels use mean convection with the same gradients for
         /// diffusion and sources. No mesh/state ownership is changed.
         static DomainSettings CoarseSettings(const DomainSettings &fine, index level);
+        /// Use the fine plan's retained geometry and exact solid publication
+        /// at every polynomial level. No separate mesh owner can drift from it.
+        PolynomialMultigrid(const FiniteVolume &fine, EquationDofs &state,
+                            NonlinearSolver &fineSolver, Runtime::EagerEngine &engine, Runtime::ExecutionStream stream,
+                            const DomainSettings &settings, std::optional<Physics::Chemistry::ChemicalWorkerPool> workers = std::nullopt);
+        PolynomialMultigrid(const FiniteVolume &fine, EquationDofs &state, NonlinearSolver &fineSolver,
+                            DomainExecutionContext context, const DomainSettings &settings);
         /// Preserve each physical allocation's layout and every block's
         /// component map on all levels; no packing. Coarse operators retain
         /// the same immutable equation and worker pool.

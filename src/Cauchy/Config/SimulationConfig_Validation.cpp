@@ -46,6 +46,16 @@ namespace DNDS::Cauchy
         else
             settings.implicit.ValidateControls(std::nullopt);
         DNDS_check_throw_info(settings.mesh.dimension == 2 || settings.mesh.dimension == 3, "Cauchy geometric dimension must be 2 or 3");
+        DNDS_check_throw_info(settings.mesh.kind == "unstructured" || settings.mesh.kind == "cartesian", "unknown domain mesh kind");
+        if (settings.mesh.kind == "cartesian")
+        {
+            settings.mesh.cartesian.Validate(settings.mesh.dimension);
+            DNDS_check_throw_info(settings.mesh.file.empty() && settings.mesh.boundaryIds.empty() &&
+                                      settings.mesh.elevation == 0 && settings.mesh.bisect == 0 && !settings.mesh.repartition &&
+                                      settings.mesh.scale == 1 && settings.mesh.rotationZDegrees == 0 &&
+                                      settings.mesh.periodicLengths == (std::array<real, 3>{0, 0, 0}),
+                                  "Cartesian ingress uses cartesian root/size/wall controls; unstructured import, transform and periodic controls are unsupported");
+        }
         const auto meshCompression = ConfiguredHDFCompression(settings.mesh.hdfDeflateLevel, settings.mesh.hdfBitshuffleLZ4,
                                                               settings.mesh.hdfCompression, settings.mesh.hdfCompressionLevel);
         DNDS_check_throw_info(meshCompression.Valid() && settings.mesh.hdfChunkSize >= 0 &&

@@ -8,12 +8,13 @@ namespace DNDS::Cauchy::CUDA
 {
     namespace
     {
+        template <class Normals>
         __global__ void AccumulateRows(
             R::ArrayView<const BoundaryOutputRow, R::AccessBoundsChecks, R::FixedRows<1>> rows,
             SpanView<const int> rowSlots,
             R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows> faceFlux,
             R::ArrayView<const real, R::AccessBoundsChecks, R::FixedRows<3>> boundaryMomentum,
-            R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows> faceQuadrature,
+            Normals normals,
             R::ArrayView<real, R::AccessBoundsChecks, R::TableRows> zoneTotals)
         {
             const index components = faceFlux.Width();
@@ -33,8 +34,11 @@ namespace DNDS::Cauchy::CUDA
                 {
                     Vector3 n = row.normal;
                     if (!row.centerNormal)
+                    {
+                        const auto normal = normals.Normal(row.face, row.quadratureBegin + iPoint);
                         for (int d = 0; d < 3; ++d)
-                            n[d] = faceQuadrature(row.quadratureBegin + iPoint, 3 + d);
+                            n[d] = normal[d];
+                    }
                     const auto weighted = boundaryMomentum[row.boundaryBegin + iPoint];
                     real normalMomentum = 0;
                     for (int d = 0; d < 3; ++d)
@@ -48,16 +52,17 @@ namespace DNDS::Cauchy::CUDA
         }
     }
 
+    template <class Normals>
     void AccumulateBoundaryFluxes(
         R::ExecutionContext context,
         R::ArrayView<const BoundaryOutputRow, R::AccessBoundsChecks, R::FixedRows<1>> rows,
         SpanView<const int> rowSlots,
         R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows> faceFlux,
         R::ArrayView<const real, R::AccessBoundsChecks, R::FixedRows<3>> boundaryMomentum,
-        R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows> faceQuadrature,
+        Normals normals,
         R::ArrayView<real, R::AccessBoundsChecks, R::TableRows> zoneTotals)
     {
-        R::ValidateViewDevices(context.device, rows, faceFlux, boundaryMomentum, faceQuadrature, zoneTotals);
+        R::ValidateViewDevices(context.device, rows, faceFlux, boundaryMomentum, normals, zoneTotals);
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA &&
                                   rows.RowCount() == rowSlots.size() &&
                                   zoneTotals.Width() == faceFlux.Width() + 4,
@@ -72,11 +77,24 @@ namespace DNDS::Cauchy::CUDA
         if (!rows.RowCount())
             return;
         R::CheckKernelArgumentBudget<decltype(rows), decltype(rowSlots), decltype(faceFlux),
-                                     decltype(boundaryMomentum), decltype(faceQuadrature), decltype(zoneTotals)>();
+                                     decltype(boundaryMomentum), decltype(normals), decltype(zoneTotals)>();
         constexpr int threads = 128;
         const auto blocks = unsigned(std::min<index>((rows.RowCount() - 1) / threads + 1, INT_MAX));
-        AccumulateRows<<<blocks, threads, 0, stream>>>(rows, rowSlots, faceFlux, boundaryMomentum, faceQuadrature, zoneTotals);
+        AccumulateRows<<<blocks, threads, 0, stream>>>(rows, rowSlots, faceFlux, boundaryMomentum, normals, zoneTotals);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess,
                               "CUDA boundary flux integration launch failed");
     }
+
+#define DNDS_BOUNDARY_FLUX_INSTANTIATE(Normals)                                        \
+    template void AccumulateBoundaryFluxes<Normals>(                                   \
+        R::ExecutionContext,                                                           \
+        R::ArrayView<const BoundaryOutputRow, R::AccessBoundsChecks, R::FixedRows<1>>, \
+        SpanView<const int>,                                                           \
+        R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows>,                 \
+        R::ArrayView<const real, R::AccessBoundsChecks, R::FixedRows<3>>,              \
+        Normals, R::ArrayView<real, R::AccessBoundsChecks, R::TableRows>);
+    DNDS_BOUNDARY_FLUX_INSTANTIATE(StoredBoundaryNormalView)
+    DNDS_BOUNDARY_FLUX_INSTANTIATE(CartesianBoundaryNormalView<2>)
+    DNDS_BOUNDARY_FLUX_INSTANTIATE(CartesianBoundaryNormalView<3>)
+#undef DNDS_BOUNDARY_FLUX_INSTANTIATE
 }

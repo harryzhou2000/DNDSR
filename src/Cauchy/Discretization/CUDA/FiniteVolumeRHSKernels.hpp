@@ -27,9 +27,10 @@ namespace DNDS::Cauchy::CUDA
     /// or callback registry. Optional basis/wall views are absent when unused.
     /// The publishing operator retains the underlying metric, stencil and
     /// cache read scopes through every launch using this descriptor.
-    struct RHSGeometry
+    template <class Stencil>
+    struct RHSGeometryT
     {
-        FiniteVolumeStencilView stencil;
+        Stencil stencil;
         Runtime::ArrayView<const CFV::LocalIndex, false, Runtime::FixedRows<1>> faceOffsets;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellCent;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> cellBary;
@@ -42,16 +43,26 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const ACM::SpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acm;
         Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acmBC;
         void ValidateDevice(Runtime::Device device) const;
+        DNDS_DEVICE_CALLABLE index FaceBegin(index face) const { return stencil.metric.FaceQuadratureBegin(face); }
+        DNDS_DEVICE_CALLABLE index FaceEnd(index face) const { return stencil.metric.FaceQuadratureEnd(face); }
+        DNDS_DEVICE_CALLABLE real FaceWeight(index point) const { return stencil.metric.GetFaceWeight(point); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint CellCenter(index cell) const { return stencil.metric.GetCellCent(cell); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint CellBarycenter(index cell) const { return stencil.metric.GetCellBary(cell); }
+        DNDS_DEVICE_CALLABLE index LocalCells() const { return stencil.metric.NumCellProc(); }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint) const
         {
-            return stencil.RHSFaceSample(stencil.stencilFaces(iAux, 0), 0, iPoint);
+            const index face = stencil.stencilFaces(iAux, 0);
+            return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint);
         }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
         {
             const index face = stencil.stencilFaces(iAux, 0);
-            return FaceSample(iAux, faceOffsets(face, 0));
+            return FaceSample(iAux, FaceBegin(face));
         }
     };
+    using RHSGeometry = RHSGeometryT<FiniteVolumeStencilView>;
+    template <int dim>
+    using CartesianRHSGeometry = RHSGeometryT<CartesianFiniteVolumeStencilView<dim>>;
 
     /** Small immutable device publication of a large borrowed descriptor.
      * Construct during workspace setup, after all referenced arrays are placed.
@@ -67,10 +78,17 @@ namespace DNDS::Cauchy::CUDA
 
     public:
         RHSGeometryPublication(RHSGeometry geometry, Runtime::ExecutionContext context);
+        template <int dim>
+        RHSGeometryPublication(CartesianRHSGeometry<dim> geometry, Runtime::ExecutionContext context);
         const RHSGeometry &HostDescriptor() const;
         Runtime::ArrayView<const RHSGeometry, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> View() const;
         Runtime::Device Device() const;
         int MultiprocessorCount() const;
+        int CartesianDimension() const;
+        template <int dim>
+        const CartesianRHSGeometry<dim> &CartesianHostDescriptor() const;
+        template <int dim>
+        Runtime::ArrayView<const CartesianRHSGeometry<dim>, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> CartesianView() const;
     };
 
     struct RHSKernelParameters

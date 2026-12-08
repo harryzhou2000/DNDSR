@@ -174,7 +174,7 @@ namespace DNDS::Cauchy
             state.RequireSchema(_data->equation.Schema());
             _data->equation.ResolveKernelProfile(state.Device());
             DNDS_check_throw_info(state.Space().Same(Metrics().Space()), "initial field row space differs from mesh");
-            const auto geometry = _data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+            const auto geometry = _data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
             const auto mesh = geometry.HostView();
             const auto frame = _data->motion.At(0);
             auto output = state.WriteOwned();

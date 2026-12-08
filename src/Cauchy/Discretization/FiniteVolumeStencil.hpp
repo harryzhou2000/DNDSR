@@ -7,6 +7,7 @@
 #include "Cauchy/Boundary/BoundarySystem.hpp"
 #include "Geom/Geometry/Geometric.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "Cauchy/Discretization/CartesianStencilGeometry.hpp"
 
 namespace DNDS::Cauchy::FiniteVolumeDetail
 {
@@ -89,9 +90,10 @@ namespace DNDS::Cauchy
         std::int32_t zoneSlot = 0;
         LocalIndex boundaryFace = Absent;
         LocalIndex boundaryBegin = Absent;
+        int zone = 0;
+        bool mirror = false;
     };
     static_assert(std::is_trivially_copyable_v<FaceRouting>);
-    static_assert(sizeof(FaceRouting) == 4 * sizeof(LocalIndex));
 
     struct RHSRegionShapes
     {
@@ -114,14 +116,15 @@ namespace DNDS::Cauchy
     /** @brief Compact borrowed mesh/CFV stencil shared by RHS and Jacobians.
      * @details A SampleRecord is transient point arithmetic only. No expanded
      * cell-pair, geometry, rotation or query-to-face table is owned here.
-     * Face-rooted work always uses canonical parent zero, including a ghost.
+     * Face-rooted work uses the first active parent, including a ghost.
      * Cell-rooted work passes its actual incidence slot for self periodicity.
      */
-    struct FiniteVolumeStencilView
+    template <class Topology, class Metric>
+    struct FiniteVolumeStencilViewT
     {
         using Indices = Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
-        Geom::CellFaceIncidenceView topology;
-        CFV::FiniteVolumeHostView metric;
+        Topology topology;
+        Metric metric;
         Runtime::ArrayView<const FaceRouting, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> routing;
         Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> columns;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> viscousDistance;
@@ -134,6 +137,38 @@ namespace DNDS::Cauchy
         RHSRegionShapes rhsRegions;
         bool quadratureBoundaryValues = true;
         bool mirrorBarthBounds = false;
+
+        DNDS_DEVICE_CALLABLE const Topology &NumericalTopology() const { return topology; }
+        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        {
+            if constexpr (std::is_same_v<Topology, Geom::CellFaceIncidenceView>)
+                return true;
+            else
+                return topology.IsActive(cell);
+        }
+        DNDS_DEVICE_CALLABLE int EvaluationSide(index face) const
+        {
+            const auto parents = topology.FaceCells(face);
+            return parents[0] != UnInitIndex ? 0 : parents[1] != UnInitIndex ? 1
+                                                                             : -1;
+        }
+        DNDS_DEVICE_CALLABLE bool IsOppositeEvaluation(index face, int side) const { return side != EvaluationSide(face); }
+        DNDS_DEVICE_CALLABLE index BoundaryCenterRow(index face) const { return routing(face, 0).boundaryFace; }
+        DNDS_DEVICE_CALLABLE index BoundaryQuadratureBegin(index face) const { return routing(face, 0).boundaryBegin; }
+        DNDS_DEVICE_CALLABLE int FaceZone(index face) const
+        {
+            if constexpr (std::is_same_v<Topology, Geom::CellFaceIncidenceView>)
+                return topology.GetFaceZone(face);
+            else
+                return routing(face, 0).zone;
+        }
+        DNDS_DEVICE_CALLABLE real PenaltyDistance(index face, index point) const
+        {
+            if constexpr (std::is_same_v<Metric, CFV::FiniteVolumeHostView>)
+                return viscousDistance(point, 0);
+            else
+                return metric.GetFacePenaltyDistance(face, point);
+        }
 
         /// Face selections address active stencil slots; cell selections address owned rows.
         LocalRowSelection RHSRows(CFV::ReconstructionRegion region, bool face, index owned) const
@@ -161,8 +196,11 @@ namespace DNDS::Cauchy
         }
         DNDS_DEVICE_CALLABLE bool MirrorsBoundary(index face) const
         {
-            return metric.boundaryFlags.flags && routing(face, 0).boundaryFace >= 0 &&
-                   metric.boundaryFlags.Has(routing(face, 0).boundaryFace, CFV::BoundaryFaceFlag::WBAPMirror);
+            if constexpr (std::is_same_v<Metric, CFV::FiniteVolumeHostView>)
+                return metric.boundaryFlags.flags && routing(face, 0).boundaryFace >= 0 &&
+                       metric.boundaryFlags.Has(routing(face, 0).boundaryFace, CFV::BoundaryFaceFlag::WBAPMirror);
+            else
+                return routing(face, 0).mirror;
         }
         DNDS_DEVICE_CALLABLE Vector3 FluxFaceNormal(index iFace, int side) const
         {
@@ -190,7 +228,7 @@ namespace DNDS::Cauchy
             result.point = iPoint;
             result.zoneSlot = route.zoneSlot;
             result.side = side;
-            result.zoneId = topology.GetFaceZone(iFace);
+            result.zoneId = FaceZone(iFace);
             for (int d = 0; d < 3; ++d)
             {
                 result.normal[d] = normal[d];
@@ -204,14 +242,21 @@ namespace DNDS::Cauchy
             result.jacobianColumn = columns(iFace, side);
             result.boundaryPoint = result.other != UnInitIndex ? UnInitIndex : location == FaceEvaluationLocation::Center || !quadratureBoundaryValues ? route.boundaryFace
                                                                                                                                                        : route.boundaryBegin + iPoint - metric.FaceQuadratureBegin(iFace);
-            result.viscousDistance = location == FaceEvaluationLocation::Quadrature ? viscousDistance(iPoint, 0) : 0;
+            result.viscousDistance = location == FaceEvaluationLocation::Quadrature ? PenaltyDistance(iFace, iPoint) : 0;
             result.changesFrame = metric.periodic.Rotates(iFace);
             return result;
         }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord CanonicalFaceSample(index iFace, index iPoint,
                                                                                   FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
         {
-            return FaceSample(iFace, 0, iPoint, location);
+            return EvaluationFaceSample(iFace, iPoint, location);
+        }
+        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord EvaluationFaceSample(index face, index point,
+                                                                                   FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
+        {
+            const int side = EvaluationSide(face);
+            DNDS_HD_assert(side >= 0);
+            return FaceSample(face, side, point, location);
         }
         /// Direct FV is a midpoint consumer, sharing the independently prepared
         /// center packet. Its scalar viscous distance remains the prepared
@@ -219,7 +264,7 @@ namespace DNDS::Cauchy
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint) const
         {
             auto sample = FaceSample(iFace, side, iPoint, quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center);
-            sample.viscousDistance = viscousDistance(iPoint, 0);
+            sample.viscousDistance = PenaltyDistance(iFace, iPoint);
             return sample;
         }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord CellSample(index iCell, rowsize slot, index iPoint,
@@ -247,6 +292,14 @@ namespace DNDS::Cauchy
         }
     };
 
+    using FiniteVolumeStencilView = FiniteVolumeStencilViewT<Geom::CellFaceIncidenceView, CFV::FiniteVolumeHostView>;
+    template <int dim>
+    using CartesianFiniteVolumeStencilView = FiniteVolumeStencilViewT<CartesianStencilTopologyView<dim>, CartesianStencilMetricView<dim>>;
+
+    static_assert(std::is_standard_layout_v<FiniteVolumeStencilView> && std::is_trivially_copyable_v<FiniteVolumeStencilView>);
+    static_assert(std::is_standard_layout_v<CartesianFiniteVolumeStencilView<2>> && std::is_trivially_copyable_v<CartesianFiniteVolumeStencilView<2>>);
+    static_assert(std::is_standard_layout_v<CartesianFiniteVolumeStencilView<3>> && std::is_trivially_copyable_v<CartesianFiniteVolumeStencilView<3>>);
+
     /** @brief Immutable routing fields over retained canonical mesh/CFV data.
      * @details Freeze after setup. Its publication owns read leases, topology
      * and metric owners once; queued operators capture a ReadAccess handle.
@@ -257,6 +310,7 @@ namespace DNDS::Cauchy
     {
         Runtime::Array<FaceRouting> routing{Runtime::RowLayout::Dense(0, 1)};
         Runtime::Array<LocalIndex> columns{Runtime::RowLayout::Dense(0, 2)};
+        Runtime::Array<CFV::LocalIndex> incidenceOffsets{Runtime::RowLayout::Dense(0, 1)};
         Runtime::Array<LocalIndex> stencilFaces{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryCoreFaces{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryDependentFaces{Runtime::RowLayout::Dense(0, 1)},
@@ -279,58 +333,89 @@ namespace DNDS::Cauchy
     private:
         struct Publication
         {
-            CFV::FiniteVolumeTopologyRead topology;
+            std::optional<CFV::FiniteVolumeTopologyRead> topology;
             CFV::FiniteVolumeRead metric;
             Runtime::Array<FaceRouting>::ReadLease routing;
             Runtime::Array<LocalIndex>::ReadLease columns;
-            Runtime::Array<real>::ReadLease distance;
+            std::optional<Runtime::Array<real>::ReadLease> distance;
             Runtime::Array<CFV::LocalIndex>::ReadLease incidence;
             std::vector<Runtime::Array<LocalIndex>::ReadLease> indices;
-            FiniteVolumeStencilView view;
-            Runtime::MetadataBuffer<FiniteVolumeStencilView> descriptor;
+            using Views = std::variant<FiniteVolumeStencilView, CartesianFiniteVolumeStencilView<2>, CartesianFiniteVolumeStencilView<3>>;
+            using Descriptors = std::variant<Runtime::MetadataBuffer<FiniteVolumeStencilView>,
+                                             Runtime::MetadataBuffer<CartesianFiniteVolumeStencilView<2>>, Runtime::MetadataBuffer<CartesianFiniteVolumeStencilView<3>>>;
+            Views view;
+            Descriptors descriptor;
+            Runtime::Device device;
             Publication(const FiniteVolumeStencilStorage &s, const CFV::FiniteVolumePlan &geometry)
-                : topology(geometry.AcquireTopologyRead()), metric(geometry.AcquireRead({geometry.Device(), nullptr})),
+                : metric(geometry.AcquireRead({geometry.Device(), nullptr})),
                   routing(s.routing.Read({geometry.Device(), nullptr})),
                   columns(s.columns.Read({geometry.Device(), nullptr})),
-                  distance(geometry.FacePenaltyDistances().Read({geometry.Device(), nullptr})),
-                  incidence(geometry.CellFaceOffsets().Read({geometry.Device(), nullptr}))
+                  incidence((s.incidenceOffsets.RowCount() ? s.incidenceOffsets : geometry.CellFaceOffsets()).Read({geometry.Device(), nullptr})),
+                  device(geometry.Device())
             {
-                view.topology = topology.View();
-                view.metric = metric.View();
-                view.routing = routing.View<Runtime::FixedRows<1>>();
-                view.columns = columns.View<Runtime::FixedRows<2>>();
-                view.viscousDistance = distance.View<Runtime::FixedRows<1>>();
-                view.quadratureBoundaryValues = s.quadratureBoundaryValues;
-                view.mirrorBarthBounds = s.mirrorBarthBounds;
-                const auto capture = [&](const Runtime::Array<LocalIndex> &array)
+                if (!geometry.IsCartesian())
                 {
-                    indices.push_back(array.Read({geometry.Device(), nullptr}));
-                    return indices.back().View<Runtime::FixedRows<1>>();
+                    topology.emplace(geometry.AcquireTopologyRead());
+                    distance.emplace(geometry.FacePenaltyDistances().Read({device, nullptr}));
+                }
+                const auto fill = [&](auto &view)
+                {
+                    view.routing = routing.View<Runtime::FixedRows<1>>();
+                    view.columns = columns.View<Runtime::FixedRows<2>>();
+                    if (distance)
+                        view.viscousDistance = distance->View<Runtime::FixedRows<1>>();
+                    view.quadratureBoundaryValues = s.quadratureBoundaryValues;
+                    view.mirrorBarthBounds = s.mirrorBarthBounds;
+                    const auto capture = [&](const Runtime::Array<LocalIndex> &array)
+                    {
+                        indices.push_back(array.Read({geometry.Device(), nullptr}));
+                        return indices.back().View<Runtime::FixedRows<1>>();
+                    };
+                    view.jacobianOffsets = incidence.View<Runtime::FixedRows<1>>();
+                    view.stencilFaces = capture(s.stencilFaces);
+                    view.auxiliaryCoreFaces = capture(s.auxiliaryCoreFaces);
+                    view.auxiliaryDependentFaces = capture(s.auxiliaryDependentFaces);
+                    view.rhsCoreFaces = capture(s.rhsCoreFaces);
+                    view.rhsDependentFaces = capture(s.rhsDependentFaces);
+                    view.auxiliaryCellOffsets = view.jacobianOffsets;
+                    view.auxiliaryCellFaces = capture(s.auxiliaryCellFaces);
+                    view.rhsRegions = s.rhsRegions;
+                    view.coreCells = capture(s.coreCells);
+                    view.dependentCells = capture(s.dependentCells);
+                    view.auxiliaryInterfaceIndependentFaces = capture(s.auxiliaryInterfaceIndependentFaces);
+                    view.auxiliaryInterfaceFaces = capture(s.auxiliaryInterfaceFaces);
+                    view.interfaceIndependentCells = capture(s.interfaceIndependentCells);
+                    view.interfaceCoreCells = capture(s.interfaceCoreCells);
+                    view.ValidateDevice(geometry.Device());
+                    // The complete bundle is larger than many kernels need in
+                    // their parameter block. Publish its POD descriptor once;
+                    // device wrappers pass this whole-array view, never upload it
+                    // per invocation or add untracked pointer/count arguments.
+                    using View = std::decay_t<decltype(view)>;
+                    auto published = Runtime::MetadataBuffer<View>({view});
+                    if (device != Runtime::Device::Host())
+                        published = published.CopyTo(device, {device, nullptr});
+                    published.SetDiagnosticName("Cauchy/stencil/kernelDescriptor", DNDS_ALLOCATION_SITE());
+                    descriptor = std::move(published);
+                    this->view = view;
                 };
-                view.jacobianOffsets = incidence.View<Runtime::FixedRows<1>>();
-                view.stencilFaces = capture(s.stencilFaces);
-                view.auxiliaryCoreFaces = capture(s.auxiliaryCoreFaces);
-                view.auxiliaryDependentFaces = capture(s.auxiliaryDependentFaces);
-                view.rhsCoreFaces = capture(s.rhsCoreFaces);
-                view.rhsDependentFaces = capture(s.rhsDependentFaces);
-                view.auxiliaryCellOffsets = view.jacobianOffsets;
-                view.auxiliaryCellFaces = capture(s.auxiliaryCellFaces);
-                view.rhsRegions = s.rhsRegions;
-                view.coreCells = capture(s.coreCells);
-                view.dependentCells = capture(s.dependentCells);
-                view.auxiliaryInterfaceIndependentFaces = capture(s.auxiliaryInterfaceIndependentFaces);
-                view.auxiliaryInterfaceFaces = capture(s.auxiliaryInterfaceFaces);
-                view.interfaceIndependentCells = capture(s.interfaceIndependentCells);
-                view.interfaceCoreCells = capture(s.interfaceCoreCells);
-                view.ValidateDevice(geometry.Device());
-                // The complete bundle is larger than many kernels need in
-                // their parameter block. Publish its POD descriptor once;
-                // device wrappers pass this whole-array view, never upload it
-                // per invocation or add untracked pointer/count arguments.
-                descriptor = Runtime::MetadataBuffer<FiniteVolumeStencilView>({view});
-                if (geometry.Device() != Runtime::Device::Host())
-                    descriptor = descriptor.CopyTo(geometry.Device(), {geometry.Device(), nullptr});
-                descriptor.SetDiagnosticName("Cauchy/stencil/kernelDescriptor", DNDS_ALLOCATION_SITE());
+                metric.VisitTyped([&](const auto &metricView)
+                                  {
+                    using Metric = std::decay_t<decltype(metricView)>;
+                    if constexpr (std::is_same_v<Metric, CFV::FiniteVolumeHostView>)
+                    {
+                        FiniteVolumeStencilView result;
+                        result.topology = topology->View(); result.metric = metricView;
+                        fill(result);
+                    }
+                    else
+                    {
+                        constexpr int dim = std::is_same_v<Metric, CFV::CartesianFiniteVolumeView<2>> ? 2 : 3;
+                        CartesianFiniteVolumeStencilView<dim> result;
+                        result.topology.numerical = metricView.NumericalTopology();
+                        result.metric = CartesianStencilMetricView<dim>::From(metricView);
+                        fill(result);
+                    } });
             }
         };
         std::shared_ptr<const Publication> _publication;
@@ -343,11 +428,31 @@ namespace DNDS::Cauchy
             friend struct FiniteVolumeStencilStorage;
 
         public:
-            FiniteVolumeStencilView View() const { return _owner->view; }
+            FiniteVolumeStencilView View() const
+            {
+                DNDS_check_throw_info(std::holds_alternative<FiniteVolumeStencilView>(_owner->view), "stored stencil access requires unstructured geometry; use typed visitation");
+                return std::get<FiniteVolumeStencilView>(_owner->view);
+            }
+            template <class F>
+            decltype(auto) VisitTyped(F &&fn) const { return std::visit(std::forward<F>(fn), _owner->view); }
+            template <class F>
+            decltype(auto) VisitKernelDescriptor(F &&fn) const
+            {
+                return std::visit([&](const auto &descriptor) -> decltype(auto)
+                                  {
+                    const auto device = descriptor.GetDevice();
+                    const auto values = descriptor.View(device);
+                    using View = std::remove_const_t<std::remove_reference_t<decltype(values[0])>>;
+                    const Runtime::ArrayView<const View, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> view{
+                        values.data(), nullptr, index(values.size()), 1, 1, nullptr, Runtime::RowLayoutKind::Table, device};
+                    return fn(view); }, _owner->descriptor);
+            }
             Runtime::ArrayView<const FiniteVolumeStencilView, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> KernelDescriptor() const
             {
-                const auto device = _owner->descriptor.GetDevice();
-                const auto values = _owner->descriptor.View(device);
+                (void)View();
+                const auto &descriptor = std::get<Runtime::MetadataBuffer<FiniteVolumeStencilView>>(_owner->descriptor);
+                const auto device = descriptor.GetDevice();
+                const auto values = descriptor.View(device);
                 return {values.data(), nullptr, index(values.size()), 1, 1, nullptr, Runtime::RowLayoutKind::Table, device};
             }
         };
@@ -358,7 +463,7 @@ namespace DNDS::Cauchy
         }
         ReadAccess Read(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const
         {
-            DNDS_check_throw_info(_publication && _publication->view.routing.GetDevice() == context.device,
+            DNDS_check_throw_info(_publication && _publication->device == context.device,
                                   "stencil must be frozen on the requested device before use");
             return ReadAccess(_publication);
         }
@@ -370,6 +475,7 @@ namespace DNDS::Cauchy
             result.auxiliaryRegions = auxiliaryRegions;
             result.routing = routing.To(device, context);
             result.columns = columns.To(device, context);
+            result.incidenceOffsets = incidenceOffsets.To(device, context);
             result.quadratureBoundaryValues = quadratureBoundaryValues;
             result.mirrorBarthBounds = mirrorBarthBounds;
             result.incidenceCount = incidenceCount;

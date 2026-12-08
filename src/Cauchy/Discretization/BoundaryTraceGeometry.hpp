@@ -22,8 +22,9 @@ namespace DNDS::Cauchy
 
     /// Materialize one requested location. Centers are independently evaluated
     /// and use the center packet row, never the first quadrature packet row.
+    template <class Stencil>
     DNDS_DEVICE_CALLABLE inline BoundaryTraceGeometry BoundaryTracePoint(
-        const FiniteVolumeStencilView &stencil, const BoundaryFaceRange &range,
+        const Stencil &stencil, const BoundaryFaceRange &range,
         index iBoundaryFace, index iLocalPoint, bool centers)
     {
         const index iPoint = stencil.metric.FaceQuadratureBegin(range.face) + iLocalPoint;
@@ -35,7 +36,7 @@ namespace DNDS::Cauchy
         result.point = centers ? -1 : iPoint;
         result.zoneSlot = sample.zoneSlot;
         result.interfaceRow = centers ? iBoundaryFace : range.quadratureBegin + iLocalPoint;
-        result.side = 0;
+        result.side = sample.side;
         result.normal = sample.normal;
         result.location = sample.ownPoint;
         result.weight = centers ? stencil.metric.GetFaceArea(range.face) : stencil.metric.GetFaceWeight(iPoint);

@@ -1,4 +1,5 @@
 #include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
@@ -102,6 +103,7 @@ namespace DNDS::Cauchy
                                                const std::shared_ptr<Runtime::CommunicationContext> &communication, DomainSetupTimings &timings,
                                                Diagnostics::SetupProgress progress)
     {
+        DNDS_check_throw_info(domain.settings.mesh.kind == "unstructured", "ReadDomainMesh requires unstructured input; use ReadDomainGeometry for Cartesian input");
         auto mesh = ReadPartition(domain, mpi, communication, timings, progress);
         const real started = MPI_Wtime();
         const auto &settings = domain.settings.mesh;
@@ -119,6 +121,23 @@ namespace DNDS::Cauchy
         }
         timings.meshPreparation += MPI_Wtime() - started;
         return mesh;
+    }
+
+    PreparedDomainGeometry ReadDomainGeometry(const DomainConfig &domain, const MPIInfo &mpi,
+                                              const std::shared_ptr<Runtime::CommunicationContext> &communication, DomainSetupTimings &timings,
+                                              Diagnostics::SetupProgress progress)
+    {
+        if (domain.settings.mesh.kind == "unstructured")
+        {
+            auto mesh = ReadDomainMesh(domain, mpi, communication, timings, progress);
+            return PrepareUnstructuredDomainGeometry(std::move(mesh), mpi.comm, domain.settings.implicit.collectiveChecks);
+        }
+        DNDS_check_throw_info(domain.settings.mesh.kind == "cartesian", "unknown domain geometry kind");
+        const real started = MPI_Wtime();
+        auto result = PrepareCartesianDomainGeometry(domain.settings.mesh.dimension, domain.settings.mesh.cartesian,
+                                                     communication->WithPreflight(domain.settings.implicit.collectiveChecks), progress);
+        timings.meshPreparation = MPI_Wtime() - started;
+        return result;
     }
 
     ssp<Geom::UnstructuredMesh> EnsureDomainWallDistance(
@@ -154,6 +173,7 @@ namespace DNDS::Cauchy
         for (const auto &domain : config.Domains())
         {
             const auto &mesh = domain.settings.mesh;
+            DNDS_check_throw_info(mesh.kind == "unstructured", "partitionMeshOnly currently requires unstructured CGNS input");
             DNDS_check_throw_info(!mesh.file.empty() && !IsArchive(mesh.file),
                                   "partitionMeshOnly requires a CGNS input mesh for each domain");
             const auto base = mesh.partitionOutput.empty()

@@ -155,6 +155,13 @@ namespace DNDS::Cauchy
             result.cellLength = cellLength;
             if (result.hasWall)
                 result.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
+            stencil.VisitTyped([&](const auto &view)
+                               {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeStencilView>)
+                {
+                    result.activity = view.metric.Geometry().activeFaces.active;
+                    result.hasActivity = true;
+                } });
             return result;
         }
         void PinInput(bool ghost)
@@ -186,10 +193,12 @@ namespace DNDS::Cauchy
             if (boundary)
                 inputs.emplace_back(incoming);
             R::SubmitArrays(engine, stream, [pin, selection](R::ExecutionContext context, auto u, auto ug, auto g, auto gg, auto prepared, auto incoming, auto spectral, auto wave, auto pressure, auto scratchValues, auto status, auto selected, auto wall, auto wallFaces)
-                            {
-                    CUDA::AuxiliaryFaceRequest request;
+                            { pin->stencil.VisitKernelDescriptor([&](auto descriptor)
+                                                                 {
+                    using Stencil = std::remove_const_t<typename decltype(descriptor)::value_type>;
+                    CUDA::AuxiliaryFaceRequestT<Stencil> request;
                     request.state = pin->StateInput(u, ug, g, gg, wall);
-                    request.stencil = pin->stencil.KernelDescriptor();
+                    request.stencil = descriptor;
                     request.faceNumber = pin->data->stencil.stencilFaces.RowCount();
                     request.allCells = pin->data->metrics.NumCellProc();
                     request.conditions = R::MetadataArrayView(pin->data->deviceBoundaryKinds, context.device);
@@ -205,20 +214,22 @@ namespace DNDS::Cauchy
                     request.needSpectral = bool(pin->buffers.faceSpectralRadius || pin->buffers.cellSpectralSum);
                     request.needWave = bool(pin->buffers.faceWaveJump || pin->buffers.cellWaveJump);
                     request.needPressure = bool(pin->buffers.facePressureMinimum || pin->buffers.cellPressureMinimum);
-                    CUDA::PrepareAuxiliaryFaces(context, request, {selection.faces, selected}); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(uGhost), R::ReadAs<R::TableRows>(gOwned), R::ReadAs<R::TableRows>(gGhost), R::ReadAs<R::TableRows>(Output(0)), R::ReadAs<R::TableRows>(incoming), R::WriteAs<R::TableRows>(Output(1)), R::WriteAs<R::TableRows>(Output(2)), R::WriteAs<R::TableRows>(Output(3)), R::WriteAs<R::TableRows>(Output(8)), R::WriteAs<R::FixedRows<1>>(scratch->faceStatus), R::ReadAs<R::FixedRows<1>>(faces), R::ReadAs<R::TableRows>(hasWall ? data->metrics.WallDistance()->CellMeans() : scratch->empty), R::Read(hasWall ? data->metrics.WallDistance()->FaceValues() : scratch->empty));
+                    CUDA::PrepareAuxiliaryFaces(context, request, {selection.faces, selected}); }); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(uGhost), R::ReadAs<R::TableRows>(gOwned), R::ReadAs<R::TableRows>(gGhost), R::ReadAs<R::TableRows>(Output(0)), R::ReadAs<R::TableRows>(incoming), R::WriteAs<R::TableRows>(Output(1)), R::WriteAs<R::TableRows>(Output(2)), R::WriteAs<R::TableRows>(Output(3)), R::WriteAs<R::TableRows>(Output(8)), R::WriteAs<R::FixedRows<1>>(scratch->faceStatus), R::ReadAs<R::FixedRows<1>>(faces), R::ReadAs<R::TableRows>(hasWall ? data->metrics.WallDistance()->CellMeans() : scratch->empty), R::Read(hasWall ? data->metrics.WallDistance()->FaceValues() : scratch->empty));
             if (!buffers.cellSpectralSum && !buffers.cellWaveJump && !buffers.cellPressureMinimum)
                 return;
             R::SubmitArrays(engine, stream, [pin, selection](R::ExecutionContext context, auto spectral, auto wave, auto pressure, auto scratchValues, auto sum, auto jump, auto minimum, auto selected)
-                            {
-                    CUDA::AuxiliaryCellRequest request;
-                    request.stencil = pin->stencil.KernelDescriptor();
+                            { pin->stencil.VisitKernelDescriptor([&](auto descriptor)
+                                                                 {
+                    using Stencil = std::remove_const_t<typename decltype(descriptor)::value_type>;
+                    CUDA::AuxiliaryCellRequestT<Stencil> request;
+                    request.stencil = descriptor;
                     request.ownedCells = pin->data->metrics.NumCell();
                     request.faceNumber = pin->data->stencil.stencilFaces.RowCount();
                     request.spectral = spectral; request.wave = wave; request.pressure = pressure; request.scratch = scratchValues;
                     request.spectralSum = sum; request.waveMaximum = jump; request.pressureMinimum = minimum;
                     const auto &w = pin->frame.angularVelocity;
                     request.angularSpeed = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
-                    CUDA::ReduceAuxiliaryCells(context, request, {selection.cells, selected}); }, R::ReadAs<R::TableRows>(Output(1)), R::ReadAs<R::TableRows>(Output(2)), R::ReadAs<R::TableRows>(Output(3)), R::ReadAs<R::TableRows>(Output(8)), R::WriteAs<R::TableRows>(Output(4)), R::WriteAs<R::TableRows>(Output(5)), R::WriteAs<R::TableRows>(Output(6)), R::ReadAs<R::FixedRows<1>>(cells));
+                    CUDA::ReduceAuxiliaryCells(context, request, {selection.cells, selected}); }); }, R::ReadAs<R::TableRows>(Output(1)), R::ReadAs<R::TableRows>(Output(2)), R::ReadAs<R::TableRows>(Output(3)), R::ReadAs<R::TableRows>(Output(8)), R::WriteAs<R::TableRows>(Output(4)), R::WriteAs<R::TableRows>(Output(5)), R::WriteAs<R::TableRows>(Output(6)), R::ReadAs<R::FixedRows<1>>(cells));
         }
         void ReduceStatus(R::EagerEngine &engine, const R::ExecutionStream &stream)
         {
@@ -235,6 +246,8 @@ namespace DNDS::Cauchy
         const FiniteVolume &owner, const EquationDofs &state, AuxiliaryValues &output, real time, AuxiliaryInputs inputs)
     {
         DNDS_check_throw_info(owner.Device().space == R::MemorySpace::CUDA, "queued auxiliary backend is unavailable");
+        DNDS_check_throw_info(!owner.Metrics().IsCartesian() || (!output.derivedOwned && !output.derivedGhost),
+                              "Cartesian auxiliary derived-field refresh is not yet activity aware; request direct mean thermodynamics");
         const index means = (output.meanThermodynamics || output.cellTurbulentViscosity) ? owner.Metrics().NumCellProc() : 0;
         const bool needFaces = bool(output.faceSpectralRadius || output.faceWaveJump || output.facePressureMinimum ||
                                     output.cellSpectralSum || output.cellWaveJump || output.cellPressureMinimum);

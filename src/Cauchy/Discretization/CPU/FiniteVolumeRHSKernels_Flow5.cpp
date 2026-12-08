@@ -31,7 +31,8 @@ namespace DNDS::Cauchy::CPU
 
     }
 
-    NumericalStatus EvaluateFlowFlux(const FlowRHSRequest &request, const EquationSystem &equation,
+    template <class Stencil>
+    NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<Stencil> &request, const EquationSystem &equation,
                                      const Riemann::RiemannFlux &fluxOperator, const RHSReadViews &input,
                                      const RHSWriteViews &output, CFV::ReconstructionRegion region,
                                      FlowRHSWorkerBuffers workers) noexcept
@@ -397,8 +398,8 @@ namespace DNDS::Cauchy::CPU
                     FlowState canonical{};
                     if (recordFace)
                     {
-                        canonical = sample.side == 0 || !sample.changesFrame ? flux : RotateState(flux, sample.rotation.transpose());
-                        if (sample.side != 0)
+                        canonical = !request.stencil.IsOppositeEvaluation(sample.face, sample.side) || !sample.changesFrame ? flux : RotateState(flux, sample.rotation.transpose());
+                        if (request.stencil.IsOppositeEvaluation(sample.face, sample.side))
                             for (auto &value : canonical)
                                 value = -value;
                     }
@@ -460,7 +461,8 @@ namespace DNDS::Cauchy::CPU
             return {}; });
     }
 
-    NumericalStatus AddFlowRotationSource(const FlowRHSRequest &request, const RHSReadViews &input,
+    template <class Stencil>
+    NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<Stencil> &request, const RHSReadViews &input,
                                           const RHSWriteViews &output, CFV::ReconstructionRegion region) noexcept
     {
         if (!(std::isfinite(request.time)))
@@ -495,4 +497,11 @@ namespace DNDS::Cauchy::CPU
                                   { compute(cellAt(iRow)); }); });
         return {};
     }
+    template NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<FiniteVolumeStencilView> &, const EquationSystem &, const Riemann::RiemannFlux &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion, FlowRHSWorkerBuffers) noexcept;
+    template NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<FiniteVolumeStencilView> &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion) noexcept;
+    template NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<CartesianFiniteVolumeStencilView<2>> &, const EquationSystem &, const Riemann::RiemannFlux &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion, FlowRHSWorkerBuffers) noexcept;
+    template NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<CartesianFiniteVolumeStencilView<2>> &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion) noexcept;
+    template NumericalStatus EvaluateFlowFlux(const FlowRHSRequestT<CartesianFiniteVolumeStencilView<3>> &, const EquationSystem &, const Riemann::RiemannFlux &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion, FlowRHSWorkerBuffers) noexcept;
+    template NumericalStatus AddFlowRotationSource(const FlowRHSRequestT<CartesianFiniteVolumeStencilView<3>> &, const RHSReadViews &, const RHSWriteViews &, CFV::ReconstructionRegion) noexcept;
+
 }

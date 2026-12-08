@@ -30,6 +30,17 @@ namespace DNDS::Cauchy
         // source plan stays usable. Runtime topology/control metadata remain
         // host-owned; replaced numerical payloads do not retain CPU duplicates.
         auto placed = std::make_shared<Data>(*_data);
+        if (placed->metrics.IsCartesian())
+        {
+            auto &kernels = placed->settings.execution.kernels;
+            DNDS_check_throw_info((kernels.rhsMapping == "auto" || kernels.rhsMapping == "thread") &&
+                                      kernels.polynomialArithmetic == "fp64" && kernels.dissipationArithmetic == "fp64" &&
+                                      kernels.fluxArithmetic == "fp64" && !kernels.rhsDoubleBuffer &&
+                                      !kernels.rhsHoistFaceRows.value_or(false),
+                                  "Cartesian P0 CUDA spatial evaluation currently requires FP64 thread mapping without staging or row hoisting");
+            kernels.rhsMapping = "thread";
+            kernels.rhsHoistFaceRows = false;
+        }
         ResolveAutomaticCUDAKernels(placed->settings, GetCUDAKernelDeviceProfile(device), !_data->equation.HasRANS());
         placed->metrics = _data->metrics.Placed(device, context);
         if (placed->settings.execution.nonlinearReduction == "nccl")

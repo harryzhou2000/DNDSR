@@ -2,6 +2,7 @@
 #include "Cauchy/IO/BoundaryName.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
+#include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -96,6 +97,23 @@ namespace DNDS::Cauchy
             auto setupStage = progress.Stage(std::move(phase));
             return build();
         }
+        PreparedDomainGeometry WithWallDistance(PreparedDomainGeometry geometry,
+                                                const EquationSystem &equation, const DomainSettings &settings,
+                                                Diagnostics::SetupProgress progress)
+        {
+            if (!equation.HasRANS())
+                return geometry;
+            const auto comm = geometry.Communicator();
+            R::CommunicationDetail::AgreePolicy(comm, settings.implicit.collectiveChecks);
+            ssp<Geom::UnstructuredMesh> mesh;
+            R::CommunicationDetail::LocalStage(comm, settings.implicit.collectiveChecks, [&]
+                                               {
+                geometry.Validate();
+                DNDS_check_throw_info(!geometry.IsCartesian(), "Cartesian RANS wall-distance integration is not yet supported");
+                mesh = geometry.UnstructuredOwner(); }, "invalid wall-distance source on another rank");
+            mesh = EnsureDomainWallDistance(std::move(mesh), settings, progress);
+            return PrepareUnstructuredDomainGeometry(std::move(mesh), comm, settings.implicit.collectiveChecks);
+        }
     }
 
     DomainProblem::DomainProblem(std::string domainName,
@@ -104,8 +122,14 @@ namespace DNDS::Cauchy
                                  const TimeSettings &time,
                                  EquationSystem domainEquation,
                                  Diagnostics::SetupProgress progress)
+        : DomainProblem(std::move(domainName), PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL, settings.implicit.collectiveChecks), settings, time,
+                        std::move(domainEquation), std::move(progress)) {}
+
+    DomainProblem::DomainProblem(std::string domainName, PreparedDomainGeometry geometry,
+                                 const DomainSettings &settings, const TimeSettings &time,
+                                 EquationSystem domainEquation, Diagnostics::SetupProgress progress)
         : name(std::move(domainName)), equation(std::move(domainEquation)),
-          finiteVolume(equation.HasRANS() ? EnsureDomainWallDistance(mesh, settings, progress) : mesh,
+          finiteVolume(WithWallDistance(std::move(geometry), equation, settings, progress),
                        SpatialSettings(settings, time), equation, progress)
     {
     }

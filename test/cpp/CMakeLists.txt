@@ -274,6 +274,12 @@ dnds_add_mpi_test(cauchy_equation_dofs "Cauchy/test_EquationDofs.cpp" "cauchy;cf
 dnds_add_unit_test(cauchy_riemann "Cauchy/test_Riemann.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_unit_test(cauchy_riemann_legacy "Cauchy/test_RiemannLegacy.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_finite_volume "Cauchy/test_FiniteVolume.cpp" "cauchy;cfv;geom;dnds")
+dnds_add_mpi_test(cauchy_cartesian_rhs "Cauchy/test_CartesianTreeRHS.cpp" "cauchy;physics;cfv;geom;dnds")
+dnds_add_mpi_test(cauchy_cartesian_geometry "Cauchy/test_CartesianGeometry.cpp" "cauchy;cfv;geom;dnds")
+target_compile_definitions(dnds_test_cauchy_cartesian_geometry PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
+target_sources(dnds_test_cauchy_cartesian_rhs PRIVATE
+    Cauchy/CartesianTreeFixture.cpp Cauchy/CartesianTreeRHSCases.cpp Cauchy/CartesianTreeBoundaryCases.cpp)
+target_compile_definitions(dnds_test_cauchy_cartesian_rhs PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
 if(TEST dnds_cauchy_finite_volume_np2)
     # Exercise opt-in communication execution without weakening the remaining
     # FUNNELED test placements or relying on an MPI-vendor environment override.
@@ -359,6 +365,7 @@ if(DNDS_USE_CANTERA)
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_equation_source)
 endif()
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_equation_dofs dnds_test_cauchy_finite_volume_physics)
+add_dependencies(cauchy_unit_tests dnds_test_cauchy_cartesian_rhs dnds_test_cauchy_cartesian_geometry)
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_wall_distance)
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_rans_state dnds_test_cauchy_state_input dnds_test_cauchy_rans_reconstruction_reduced)
 add_dependencies(cauchy_unit_tests dnds_test_cauchy_rans_fv)
@@ -488,6 +495,12 @@ if(DNDS_USE_CUDA)
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_point_physics_cuda)
 
     dnds_add_unit_test(cauchy_rhs_cuda "Cauchy/test_RHSCUDA.cu" "cauchy;physics;cfv;geom;dnds")
+    dnds_add_unit_test(cauchy_cartesian_rhs_cuda "Cauchy/test_CartesianTreeRHS_CUDA.cu" "cauchy;physics;cfv;geom;dnds")
+    target_sources(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE
+        Cauchy/CartesianTreeFixture.cpp Cauchy/CartesianTreeRHSCases.cpp Cauchy/CartesianTreeBoundaryCases.cpp
+        Cauchy/CartesianTreeCUDAAdmission.cu)
+    target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
+    add_dependencies(cauchy_unit_tests dnds_test_cauchy_cartesian_rhs_cuda)
     target_sources(dnds_test_cauchy_rhs_cuda PRIVATE
         Cauchy/test_RHSFacePackagesCUDA.cu
         Cauchy/test_StateCUDA.cu)

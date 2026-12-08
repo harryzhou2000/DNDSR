@@ -498,6 +498,42 @@ level-specific reconstruction, FV workspace and smoother controls. Each mean
 linear solve used by a smoother follows its own linear provider settings.
 [Hierarchy and callbacks](../../src/Cauchy/Multigrid/PolynomialMultigrid.cpp) · [FAS operations](../../src/Cauchy/Multigrid/PolynomialMultigridOperations.cpp).
 
+## Cartesian spatial geometry
+
+`PreparedDomainGeometry` retains either the existing unstructured owner or a
+Cartesian cell space with its explicit physical-solid mask. The unstructured
+specialization has no hole path. The common `FiniteVolume` constructor prepares
+CFV metrics and gradient metadata, then publishes one numerical stencil. Its
+typed visitors select stored or arithmetic kernels before loops and launches;
+the existing `FiniteVolume::Execute` schedule remains shared.
+
+The first Cartesian spatial profile is stationary, source-free, inviscid ACM
+or perfect gas with constant reconstruction and
+`implicit.nIterCellSmoothScale=0`. CUDA currently admits FP64 thread
+mapping, including an automatic choice of that mapping; explicit unsupported
+CTA, precision, staging and row-hoisting requests reject before numerical
+writes. Higher-order, viscous/source, implicit, gauge, timestep, pMG and
+production output/restart integration are separate unfinished capabilities.
+Cartesian `Domain` evolution therefore rejects before numerical state setup.
+This spatial profile does not establish a completed Cartesian solver.
+
+Cartesian numerical parents preserve raw parent slots and remove solid
+neighbors from numerical field access. A physical wall evaluates from its
+active fluid side, including parent1. Cached-flux gather signs are relative
+to that evaluation side. Only faces incident to active owned cells require
+local flux work. A face with a ghost fluid parent and an owned hole parent
+has no local residual consumer. Hole residual and auxiliary reduction rows
+are zero; their geometric volumes stay positive.
+
+Boundary-center rows use the CFV gradient packet order. Packet provenance
+retains the current source mesh and solid publication, independently of
+reconstruction degree or numerical placement. Replacing a solid mask invalidates
+aliases even when field numbering is unchanged. Requested face order, rules and
+packet rows are checked separately. The layout retains no second metrics plan.
+Requested diagnostic snapshots are detached
+caller-owned arrays, derived from compact source geometry. Optional boundary
+integrals consume shared normal views without a Cartesian quadrature cache.
+
 ## Halo and reduction backends
 
 ```mermaid

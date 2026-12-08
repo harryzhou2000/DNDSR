@@ -10,8 +10,8 @@
 
 namespace DNDS::Cauchy::CUDA::Detail
 {
-    template <int Components, class Fields>
-    DNDS_DEVICE_CALLABLE NumericalStatus WallPoint(const RHSGeometry &geometry, const RHSKernelParameters &parameters,
+    template <int Components, class Fields, class Geometry>
+    DNDS_DEVICE_CALLABLE NumericalStatus WallPoint(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                    const RHSKernelControls &controls,
                                                    const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                    const PerfectGasKernelPoint<Components> &left, PerfectGasKernelPoint<Components> &face) noexcept
@@ -26,8 +26,8 @@ namespace DNDS::Cauchy::CUDA::Detail
             face.values[j] *= wall.value[0] / left.values[0];
         return {};
     }
-    template <int Components, class Fields>
-    DNDS_DEVICE_CALLABLE NumericalResult<FlowState> PrimitiveDiffusion(const RHSGeometry &geometry, const RHSKernelParameters &parameters,
+    template <int Components, class Fields, class Geometry>
+    DNDS_DEVICE_CALLABLE NumericalResult<FlowState> PrimitiveDiffusion(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                                        const RHSKernelControls &controls,
                                                                        const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
                                                                        const PerfectGasKernelPoint<Components> &left,
@@ -67,7 +67,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         real lengthSquared = 0;
         for (int d = 0; d < 3; ++d)
         {
-            distance[d] = (internal ? sample.otherPoint[d] : sample.ownPoint[d]) - geometry.cellBary(sample.cell, d);
+            distance[d] = (internal ? sample.otherPoint[d] : sample.ownPoint[d]) - geometry.CellBarycenter(sample.cell)[d];
             lengthSquared += sqr(distance[d]);
         }
         if (!(lengthSquared > 0))
@@ -114,9 +114,9 @@ namespace DNDS::Cauchy::CUDA::Detail
      * leaf common prevents mapping experiments from changing flux/PP/BC policy.
      */
     template <int Components, class PolynomialScalar = real, class FluxScalar = real,
-              class DissipationScalar = real, class Fields, class Outputs>
+              class DissipationScalar = real, class Fields, class Outputs, class Geometry>
     DNDS_DEVICE_CALLABLE NumericalStatus EvaluateFacePoint(
-        const RHSGeometry &geometry, const RHSKernelParameters &parameters,
+        const Geometry &geometry, const RHSKernelParameters &parameters,
         const RHSKernelControls &controls, const Fields &fields,
         const Outputs &output, index iFace, index iPoint,
         std::array<real, Components> &integrated, std::array<real, Components> &integratedLow,
@@ -331,7 +331,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                     if (!status)
                         return status.At(sample.cell, sample.point);
                 }
-                const real distance = geometry.hasWall ? geometry.wallFaces(sample.face, sample.point - geometry.faceOffsets(sample.face, 0)) : 0;
+                const real distance = geometry.hasWall ? geometry.wallFaces(sample.face, sample.point - geometry.FaceBegin(sample.face)) : 0;
                 const auto diffusion = [&]() -> NumericalResult<std::array<real, Components>>
                 {
                     if constexpr (std::is_same_v<FluxScalar, real>)
@@ -370,7 +370,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(flux[j]) || (controls.produceLow && !std::isfinite(low[j])))
                     return NumericalStatus{NumericalError::InvalidState, 15}.At(sample.cell, sample.point);
-        const real weight = geometry.quadrature(sample.point, 6);
+        const real weight = geometry.FaceWeight(sample.point);
         if constexpr (!std::is_same_v<PolynomialScalar, real> || !std::is_same_v<FluxScalar, real> || !std::is_same_v<DissipationScalar, real>)
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(weight * flux[j]) || (controls.produceLow && !std::isfinite(weight * low[j])))
@@ -393,14 +393,14 @@ namespace DNDS::Cauchy::CUDA::Detail
      * Residuals keep the CPU sign convention: -weight*normalFlux.
      */
     template <int Components, class PolynomialScalar = real, class FluxScalar = real, class DissipationScalar = real,
-              class Fields, class Outputs>
-    DNDS_DEVICE_CALLABLE NumericalStatus EvaluateFace(const RHSGeometry &geometry, const RHSKernelParameters &parameters,
+              class Fields, class Outputs, class Geometry>
+    DNDS_DEVICE_CALLABLE NumericalStatus EvaluateFace(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                       const RHSKernelControls &controls, const Fields &fields,
                                                       const Outputs &output, index iFace, index &fallbacks) noexcept
     {
         const auto anchor = geometry.FaceAnchor(iFace);
-        const index first = geometry.faceOffsets(anchor.face, 0);
-        const index end = first + geometry.faceOffsets(anchor.face + 1, 0) - geometry.faceOffsets(anchor.face, 0);
+        const index first = geometry.FaceBegin(anchor.face);
+        const index end = first + geometry.FaceEnd(anchor.face) - geometry.FaceBegin(anchor.face);
         std::array<real, Components> integrated{}, integratedLow{};
         // Reduced-precision comparison leaves retain a serial point sum.
         // The production FP64 path uses the separate CTA-segment shell above

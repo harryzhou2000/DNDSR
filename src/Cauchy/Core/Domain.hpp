@@ -66,7 +66,7 @@ namespace DNDS::Cauchy
         void ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt);
         [[nodiscard]] StepResult FinishChemicalStep();
         void PublishTrial(real time, StateEpoch epoch);
-        void InitializeImplicit(const DomainSettings &settings, const TimeSettings &time, const ssp<Geom::UnstructuredMesh> &mesh);
+        void InitializeImplicit(const DomainSettings &settings, const TimeSettings &time);
         void ConfigureTimeStep(const TimeSettings &time, int compressionPower);
         void PrepareGroupOperators(bool resume);
         NonlinearSession CreateCoupledNonlinearSession(
@@ -78,9 +78,9 @@ namespace DNDS::Cauchy
         bool RecordImplicitStage(NonlinearIterationReport report);
         Json UpdatePolicyMetadata() const;
         bool Admissible(const EquationDofs &state) const;
-        Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
+        Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
                Diagnostics::SetupProgress progress);
-        Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
+        Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
                Diagnostics::SetupProgress progress);
         void BeginTrial(real dt);
         struct MigrationTag
@@ -203,6 +203,11 @@ namespace DNDS::Cauchy
         void CommitInternalCheckpoint(InternalCheckpointCandidate &candidate);
 
         Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time = {},
+               Diagnostics::SetupProgress progress = {});
+        /// Geometry ownership adapter. Cartesian time/state/implicit consumers
+        /// remain a separate acceptance gate from public FiniteVolume Execute;
+        /// unsupported profiles reject before allocating numerical state.
+        Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time = {},
                Diagnostics::SetupProgress progress = {});
         /// Pin one accepted generation for synchronous or asynchronous output.
         /// The returned zero-copy snapshot blocks accepted-state publication

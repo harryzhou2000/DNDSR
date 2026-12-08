@@ -6,7 +6,8 @@ namespace DNDS::Cauchy::CPU
 {
     namespace
     {
-        NumericalResult<index> GenericFluxRows(const FluxRowsRequest &a) noexcept
+        template <class Stencil>
+        NumericalResult<index> GenericFluxRows(const FluxRowsRequestT<Stencil> &a) noexcept
         {
             return DispatchCPUEquationLayouts([&](auto owned, auto remote, auto output, auto low)
                                               { return EvaluateEquationFluxRows<EquationPhysicsProfile::Generic, ReconstructionForm::Generic, -1, -1, -1>(
@@ -14,22 +15,25 @@ namespace DNDS::Cauchy::CPU
                                                     a.region, a.scratch, a.first, a.last, a.faces); }, a.owned, a.remote, a.destination, a.low);
         }
 
-        FluxRowsKernel SelectFlux(const EquationRHSRequest &r, const EquationSystem &equation,
-                                  EquationLayoutView<const real> owned, EquationLayoutView<const real> remote,
-                                  EquationLayoutView<real> dest, EquationLayoutView<real> low)
+        template <class Stencil>
+        FluxRowsKernelT<Stencil> SelectFlux(const EquationRHSRequestT<Stencil> &r, const EquationSystem &equation,
+                                            EquationLayoutView<const real> owned, EquationLayoutView<const real> remote,
+                                            EquationLayoutView<real> dest, EquationLayoutView<real> low)
         {
             const auto form = r.firstOrder || (r.direct && !r.linear) ? ReconstructionForm::MeanOnly : r.direct ? ReconstructionForm::DirectGradient
                                                                                                                 : ReconstructionForm::Modal;
-            if (!r.genericFluxOracle && owned.CompactHostTable(r.width) && remote.CompactHostTable(r.width) &&
-                dest.CompactHostTable(r.width) && low.CompactHostTable(r.width) && CompactFluxOperands(r, form))
-                if (const auto run = FindCPUFluxShape(ResolveEquationPhysicsProfile(equation), form, r.width, r.dimension,
-                                                      form == ReconstructionForm::Modal ? r.modes : 0))
-                    return run;
-            return GenericFluxRows;
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                if (!r.genericFluxOracle && owned.CompactHostTable(r.width) && remote.CompactHostTable(r.width) &&
+                    dest.CompactHostTable(r.width) && low.CompactHostTable(r.width) && CompactFluxOperands(r, form))
+                    if (const auto run = FindCPUFluxShape(ResolveEquationPhysicsProfile(equation), form, r.width, r.dimension,
+                                                          form == ReconstructionForm::Modal ? r.modes : 0))
+                        return run;
+            return GenericFluxRows<Stencil>;
         }
 
     }
-    NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequest &request, const EquationSystem &equation,
+    template <class Stencil>
+    NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<Stencil> &request, const EquationSystem &equation,
                                                 const BoundaryPointOperator &boundary, const Riemann::RiemannFlux &flux,
                                                 PointEvaluator &worker, EquationLayoutView<const real> owned,
                                                 EquationLayoutView<const real> remote, EquationLayoutView<real> destination,
@@ -50,7 +54,8 @@ namespace DNDS::Cauchy::CPU
         const auto cells = phase(false);
         return cells ? face : cells;
     }
-    NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequest &request, const EquationSystem &equation,
+    template <class Stencil>
+    NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<Stencil> &request, const EquationSystem &equation,
                                                 const BoundaryPointOperator &boundary, const Riemann::RiemannFlux &flux,
                                                 SpanView<EquationRHSWorkerScratch> workers, EquationLayoutView<const real> owned,
                                                 EquationLayoutView<const real> remote, EquationLayoutView<real> destination,
@@ -86,5 +91,12 @@ namespace DNDS::Cauchy::CPU
         }
         return fallbacks;
     }
+
+    template NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<FiniteVolumeStencilView> &, const EquationSystem &, const BoundaryPointOperator &, const Riemann::RiemannFlux &, PointEvaluator &, EquationLayoutView<const real>, EquationLayoutView<const real>, EquationLayoutView<real>, EquationLayoutView<real>, CFV::ReconstructionRegion) noexcept;
+    template NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<FiniteVolumeStencilView> &, const EquationSystem &, const BoundaryPointOperator &, const Riemann::RiemannFlux &, SpanView<EquationRHSWorkerScratch>, EquationLayoutView<const real>, EquationLayoutView<const real>, EquationLayoutView<real>, EquationLayoutView<real>, CFV::ReconstructionRegion) noexcept;
+    template NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<CartesianFiniteVolumeStencilView<2>> &, const EquationSystem &, const BoundaryPointOperator &, const Riemann::RiemannFlux &, PointEvaluator &, EquationLayoutView<const real>, EquationLayoutView<const real>, EquationLayoutView<real>, EquationLayoutView<real>, CFV::ReconstructionRegion) noexcept;
+    template NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<CartesianFiniteVolumeStencilView<2>> &, const EquationSystem &, const BoundaryPointOperator &, const Riemann::RiemannFlux &, SpanView<EquationRHSWorkerScratch>, EquationLayoutView<const real>, EquationLayoutView<const real>, EquationLayoutView<real>, EquationLayoutView<real>, CFV::ReconstructionRegion) noexcept;
+    template NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<CartesianFiniteVolumeStencilView<3>> &, const EquationSystem &, const BoundaryPointOperator &, const Riemann::RiemannFlux &, PointEvaluator &, EquationLayoutView<const real>, EquationLayoutView<const real>, EquationLayoutView<real>, EquationLayoutView<real>, CFV::ReconstructionRegion) noexcept;
+    template NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<CartesianFiniteVolumeStencilView<3>> &, const EquationSystem &, const BoundaryPointOperator &, const Riemann::RiemannFlux &, SpanView<EquationRHSWorkerScratch>, EquationLayoutView<const real>, EquationLayoutView<const real>, EquationLayoutView<real>, EquationLayoutView<real>, CFV::ReconstructionRegion) noexcept;
 
 }

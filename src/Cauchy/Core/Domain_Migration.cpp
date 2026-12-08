@@ -82,7 +82,7 @@ namespace DNDS::Cauchy
             _state.limitedVRBackup.emplace(fields.Move(*source._state.limitedVRBackup, _problem.name + "/limitedVRBackup"));
         auto settings = _problem.finiteVolume.Settings();
         settings.implicit = source._implicitControls;
-        InitializeImplicit(settings, _timeSettings, transfer.Mesh().DestinationMesh());
+        InitializeImplicit(settings, _timeSettings);
         UpdateImplicitSettings(source._implicitControls);
         if (_state.timeStepper)
         {

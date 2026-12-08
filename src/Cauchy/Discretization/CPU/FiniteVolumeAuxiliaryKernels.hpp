@@ -13,10 +13,10 @@ namespace DNDS::Cauchy::CPU
 {
     /// Explicit numeric operands for one auxiliary phase. All field views are
     /// pinned by AuxiliaryPreparation, which also owns the worker lease.
-    struct AuxiliaryKernelRequest
+    template <class Stencil>
+    struct AuxiliaryKernelRequestT
     {
-        FiniteVolumeStencilView stencil;
-        CFV::FiniteVolumeHostView metric;
+        Stencil stencil;
         SpanView<const EquationBlockReadView> blocks;
         SpanView<const RHSFieldView> gradients;
         SpanView<const EquationBlockLocation> locations;
@@ -36,6 +36,7 @@ namespace DNDS::Cauchy::CPU
         int dimension = 0, independentSpecies = 0;
         real time = 0;
     };
+    using AuxiliaryKernelRequest = AuxiliaryKernelRequestT<FiniteVolumeStencilView>;
     /// Operator-allocated point scratch. Each worker has an exclusive evaluator;
     /// no chemistry state or dynamic point storage is shared across OMP rows.
     struct AuxiliaryWorkerScratch
@@ -46,13 +47,16 @@ namespace DNDS::Cauchy::CPU
         AuxiliaryWorkerScratch(PointEvaluator value, index components)
             : evaluator(std::move(value)), left(components), right(components), face(components) {}
     };
-    NumericalStatus PrepareAuxiliaryMeans(const AuxiliaryKernelRequest &request,
+    template <class Stencil>
+    NumericalStatus PrepareAuxiliaryMeans(const AuxiliaryKernelRequestT<Stencil> &request,
                                           const EquationSystem &equation, SpanView<AuxiliaryWorkerScratch> workers,
                                           index first, index end) noexcept;
-    NumericalStatus PrepareAuxiliaryFaces(const AuxiliaryKernelRequest &request,
+    template <class Stencil>
+    NumericalStatus PrepareAuxiliaryFaces(const AuxiliaryKernelRequestT<Stencil> &request,
                                           const EquationSystem &equation, const BoundaryPointOperator &boundary,
                                           SpanView<AuxiliaryWorkerScratch> workers,
                                           LocalRowSelection faces) noexcept;
-    void ReduceAuxiliaryCells(const AuxiliaryKernelRequest &request,
+    template <class Stencil>
+    void ReduceAuxiliaryCells(const AuxiliaryKernelRequestT<Stencil> &request,
                               LocalRowSelection cells);
 }

@@ -17,6 +17,7 @@
 
 namespace DNDS::Cauchy
 {
+    class PreparedDomainGeometry;
     /// Long-lived physical/discretization definition of one domain. Mutable
     /// solution history and backend scratch deliberately do not live here.
     struct DomainProblem
@@ -27,6 +28,9 @@ namespace DNDS::Cauchy
         std::optional<AdmissibilityPolicy> admissibility;
 
         DomainProblem(std::string name, ssp<Geom::UnstructuredMesh> mesh,
+                      const DomainSettings &settings, const TimeSettings &time,
+                      EquationSystem equation, Diagnostics::SetupProgress progress = {});
+        DomainProblem(std::string name, PreparedDomainGeometry geometry,
                       const DomainSettings &settings, const TimeSettings &time,
                       EquationSystem equation, Diagnostics::SetupProgress progress = {});
         DomainProblem(std::string domainName, EquationSystem physics, FiniteVolume spatial)
