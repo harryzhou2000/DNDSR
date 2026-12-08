@@ -86,12 +86,12 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(cells.NumCell() == values.RowCount(), "field-check activity extent differs");
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && values.first >= 0 &&
                                   values.ComponentNumber() > 0 && values.first + values.ComponentNumber() <= values.parent.Width() &&
-                                  (!capped || values.ComponentNumber() == 2) && partial.RowCount() == FieldCheckScratchRows(values.RowCount()) &&
+                                  (!capped || values.ComponentNumber() <= index(caps.size())) && partial.RowCount() == FieldCheckScratchRows(values.RowCount()) &&
                                   result.RowCount() == 1 && partial.data != result.data,
                               "invalid CUDA field-check shape or backend");
         if (capped)
-            for (real cap : caps)
-                DNDS_check_throw_info(std::isfinite(cap) && cap >= 0, "invalid field-check cap");
+            for (index j = 0; j < values.ComponentNumber(); ++j)
+                DNDS_check_throw_info(std::isfinite(caps[j]) && caps[j] >= 0, "invalid field-check cap");
         R::CheckKernelArgumentBudget<Cells, EquationBlockArrayView<const real>, bool, std::array<real, 2>, FieldCheckOutput, FieldCheckOutput>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         Check<true><<<unsigned(partial.RowCount()), Threads, 0, stream>>>(cells, values, capped, caps, partial, result);

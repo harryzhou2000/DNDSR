@@ -102,7 +102,7 @@ namespace DNDS::Cauchy
                     : rate(Operations::NewVector(input)), derivative(solver.BuildSourceDerivative(input)) {}
             };
             static void IdentityTransfer(const State &input, State &output, const MPIInfo &mpi,
-                                         const Operations &operations, bool collectiveChecks = true)
+                                         const Operations &operations, bool collectiveChecks = true, bool neutralHoles = false)
             {
                 // Only construction-validated equal cell orders may use this
                 // explicit cross-space copy. Ordinary algebra stays strict.
@@ -110,7 +110,10 @@ namespace DNDS::Cauchy
                 {
                     Profile::CheckTransfer(input, output);
                     Operations::RequireDistinct(input, output);
-                    operations.CopyIdentityRows(input, output);
+                    if (neutralHoles)
+                        operations.CopyActiveIdentityRows(input, output);
+                    else
+                        operations.CopyIdentityRows(input, output);
                     // Explicit level-edge publication: synchronous FAS
                     // callbacks return ready values and release pool borrows.
                     operations.Synchronize();
@@ -134,15 +137,17 @@ namespace DNDS::Cauchy
                 Coarse(DomainSettings settings, const FiniteVolume &fine,
                        const State &prototype, R::EagerEngine &engine, const R::ExecutionStream &stream,
                        const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                       const std::optional<DomainExecutionContext> &context, std::shared_ptr<const real> pressureGauge)
+                       const std::optional<DomainExecutionContext> &context, std::shared_ptr<const real> pressureGauge,
+                       const Operations &operations)
                     : discrete(PrepareLevel(settings, fine, stream.Context())), state(Profile::NewState(discrete, prototype))
                 {
                     DNDS_check_throw_info(discrete.Metrics().Cells().SameOrder(fine.Metrics().Cells()),
                                           "polynomial FAS levels changed cell identity/order");
+                    operations.BindLevel(discrete.Metrics());
                     // A level solver validates its physical background at
                     // construction. Restriction has not run yet: seed the
                     // owned state explicitly instead of exposing zero means.
-                    IdentityTransfer(prototype, state, MPIInfo(discrete.Metrics().Communicator()), Operations(stream));
+                    IdentityTransfer(prototype, state, MPIInfo(discrete.Metrics().Communicator()), operations);
                     reconstruction = discrete.BuildReconstructionState(state);
                     workspace = Profile::BuildWorkspace(discrete, state, workers);
                     if (context)
@@ -340,7 +345,7 @@ namespace DNDS::Cauchy
             void Build(R::EagerEngine &engine, const R::ExecutionStream &stream,
                        const DomainSettings &controls, const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers = std::nullopt)
             {
-                operations = Operations(stream);
+                operations = Operations(stream, fine.Metrics());
                 smootherCFL.assign(size_t(settings.multigrid.levels + 1), settings.pseudoCFL);
                 smootherProfiles.resize(smootherCFL.size());
                 operatorSeconds.resize(smootherCFL.size());
@@ -353,18 +358,25 @@ namespace DNDS::Cauchy
                 {
                     IdentityTransfer(input, output, mpi, operations, checks);
                 };
+                const auto activeIdentity = [mpi = mpi, checks = settings.collectiveChecks, operations = operations](const State &input, State &output)
+                {
+                    IdentityTransfer(input, output, mpi, operations, checks, true);
+                };
                 for (int level = 0; level < settings.multigrid.levels; ++level)
                 {
                     auto lower = PolynomialMultigrid::CoarseSettings(controls, level);
                     smootherBaseCFL.push_back(lower.implicit.pseudoCFL);
                     smootherMaxCFL.push_back(lower.implicit.maxPseudoCFL);
-                    coarse.push_back(std::make_unique<Coarse>(lower, fine, state, engine, stream, workers, executionOwner, fineSolver.PressureGauge()));
+                    coarse.push_back(std::make_unique<Coarse>(lower, fine, state, engine, stream, workers, executionOwner, fineSolver.PressureGauge(), operations));
                     levelDefinitions.push_back(MakeLevel(coarse.back()->state, *coarse.back()->solver, level + 1));
                     // These equations use cell-volume-normalized rates. Every
                     // level has the same schema and cell order. Identity
                     // restriction thus commutes with M for both I and the
                     // constant ACM pressure projection, even on curved cells.
-                    transferDefinitions.push_back({identity, identity, identity, true});
+                    // State restriction preserves the fixed hole reference.
+                    // Residual/correction edges publish zeros before reading
+                    // hole inputs, including full-component FAS cycles.
+                    transferDefinitions.push_back({identity, activeIdentity, activeIdentity, true});
                 }
                 BuildCycle();
             }
@@ -608,9 +620,7 @@ namespace DNDS::Cauchy
                                              std::optional<Physics::Chemistry::ChemicalWorkerPool> workers)
     {
         MPI::LocalStage(MPIInfo(fine.Metrics().Communicator()), [&]
-                        {
-            DNDS_check_throw_info(!fine.PreparedGeometry().IsCartesian(), "Cartesian polynomial multigrid numerical consumers are not yet supported");
-            _data = std::make_shared<Data>(fine, state, solver, settings); });
+                        { _data = std::make_shared<Data>(fine, state, solver, settings); });
         _data->Build(engine, stream, settings, workers);
     }
     PolynomialMultigrid::PolynomialMultigrid(
@@ -619,9 +629,7 @@ namespace DNDS::Cauchy
         DomainExecutionContext context, const DomainSettings &settings)
     {
         MPI::LocalStage(MPIInfo(fine.Metrics().Communicator()), [&]
-                        {
-            DNDS_check_throw_info(!fine.PreparedGeometry().IsCartesian(), "Cartesian polynomial multigrid numerical consumers are not yet supported");
-            _data = std::make_shared<Data>(fine, state, solver, settings); });
+                        { _data = std::make_shared<Data>(fine, state, solver, settings); });
         _data->executionOwner.emplace(context);
         _data->Build(context.Engine(), context.ComputeStream(), settings, context.ChemicalWorkers());
     }

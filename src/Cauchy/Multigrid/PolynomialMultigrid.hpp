@@ -18,6 +18,9 @@ namespace DNDS::Cauchy
     /// Logical equation states support full or selected-component principal-
     /// system cycles through the same hierarchy and FAS recursion.
     /// Unselected means remain frozen; all finest residuals stay observable.
+    /// Static Cartesian holes retain their state/reference bytes at every
+    /// level. Their residuals and prolonged corrections are neutral and never
+    /// participate in arithmetic or frozen-component checks.
     /// Fine state/workspace remain bound. The hierarchy retains a copy of the
     /// finest solver's shared implementation; its original facade may move or
     /// expire. Each cycle reserves that session explicitly; original solver

@@ -7,6 +7,7 @@
 #ifdef DNDS_USE_CUDA
 #    include "Cauchy/State/CUDA/FieldKernels.hpp"
 #endif
+#include <cmath>
 
 namespace DNDS::Cauchy
 {
@@ -68,12 +69,20 @@ namespace DNDS::Cauchy
             void Check(EquationBlockArrayView<const real> values, bool capped = false, std::array<real, 2> caps = {})
             {
                 values.ValidateDevice(execution.context.device);
+                if (capped)
+                {
+                    DNDS_check_throw_info(values.ComponentNumber() > 0 && values.ComponentNumber() <= index(caps.size()),
+                                          "reconstruction restore cap count differs from its field slice");
+                    for (index column = 0; column < values.ComponentNumber(); ++column)
+                        DNDS_check_throw_info(std::isfinite(caps[column]) && caps[column] >= 0,
+                                              "reconstruction restore cap must be finite and nonnegative");
+                }
                 if (execution.context.device == R::Device::Host())
                 {
                     const auto status = std::make_shared<NumericalStatus>();
                     execution.Run([geometry = geometry, values, capped, caps, status](auto)
                                   { geometry->VisitCells([&](const auto &cells)
-                                                         { *status = capped ? CPU::RequireCappedRows(cells, values, {caps.data(), index(caps.size())})
+                                                         { *status = capped ? CPU::RequireCappedRows(cells, values, {caps.data(), values.ComponentNumber()})
                                                                             : CPU::RequireFiniteRows(cells, values, values.ComponentNumber()); }); });
                     RequireNumericalSuccess(*status, "reconstruction restore validation");
                 }

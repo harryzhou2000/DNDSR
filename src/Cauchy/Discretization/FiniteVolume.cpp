@@ -84,8 +84,8 @@ namespace DNDS::Cauchy
                                       settings.equation.source == "none" &&
                                       !RigidMotion(settings.motion, geometry.Dimension()).At(0).moving,
                                       "Cartesian Cauchy currently supports stationary source-free laminar ACM/perfect-gas library operators");
-                DNDS_check_throw_info(settings.numerics.limiter != "LVR" && !settings.numerics.reconstructionSolver.UsesAMG(),
-                                      "Cartesian Cauchy LVR and reconstruction AMG integration are not implemented");
+                DNDS_check_throw_info(!settings.numerics.reconstructionSolver.UsesAMG(),
+                                      "Cartesian Cauchy reconstruction AMG integration is not implemented");
                 for (const auto &[zone, condition] : settings.boundaries)
                     DNDS_check_throw_info(condition.kind != "interface", "Cartesian Cauchy currently supports a single domain without interface interpolation");
             }
@@ -134,6 +134,8 @@ namespace DNDS::Cauchy
                                   "WBAP needs gradient or variational reconstruction");
             DNDS_check_throw_info(!equation.HasMixture() || settings.numerics.limiter != "LVR",
                                   "mixture LVR policy is not connected yet");
+            DNDS_check_throw_info(!equation.IsACM() || settings.numerics.limiter != "LVR" || !settings.numerics.limitedVR.Active(),
+                                  "the active Cauchy LVR physical policy requires a compressible equation");
             DNDS_check_throw_info(settings.numerics.limiter != "LVR" || (settings.numerics.reconstruction == "variational" && settings.numerics.cfv.maxOrder >= 2),
                                   "LVR requires degree2/3 variational reconstruction");
             DNDS_check_throw_info(settings.numerics.viscousGradient == "primitive" || settings.numerics.viscousGradient == "polynomial",

@@ -8,9 +8,9 @@
 
 namespace DNDS::Cauchy
 {
-    template <class Means, class Gradients>
+    template <class Stencil, class Means, class Gradients>
     DNDS_DEVICE_CALLABLE FlowState EvaluateLVRFaceTrace(
-        const FiniteVolumeStencilView &stencil, Means means, Gradients gradients,
+        const Stencil &stencil, Means means, Gradients gradients,
         index cell, const Geom::tPoint &point, int dimension, index flowFirst) noexcept
     {
         FlowState value{};
@@ -25,15 +25,18 @@ namespace DNDS::Cauchy
         return value;
     }
 
-    template <class Means, class Gradients, class Output>
+    template <class Stencil, class Means, class Gradients, class Output>
     DNDS_DEVICE_CALLABLE NumericalStatus EvaluateLVRFaceSignals(
-        const FiniteVolumeStencilView &stencil, Means means, Gradients gradients, Gradients raw, Output signals,
+        const Stencil &stencil, Means means, Gradients gradients, Gradients raw, Output signals,
         index slot, int dimension, index flowFirst, const PerfectGas &gas,
         const ThermalBounds &bounds, const CFV::LimitedVRKernelParameters &settings) noexcept
     {
         const index face = stencil.stencilFaces(slot, 0);
         const auto parents = stencil.topology.FaceCells(face);
-        if (parents[1] == UnInitIndex)
+        // A physical-solid face may retain only canonical parent one. Neither
+        // boundary side supplies a two-cell jump or permits reading the hole.
+        if (parents[0] == UnInitIndex || parents[1] == UnInitIndex ||
+            !stencil.IsActive(parents[0]) || !stencil.IsActive(parents[1]))
         {
             for (int j = 0; j < signals.Width(); ++j)
                 signals(slot, j) = 0;

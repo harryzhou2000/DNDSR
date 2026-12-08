@@ -121,7 +121,7 @@ implementation for direct verification.
 
 ```mermaid
 flowchart TD
-    G["LimitedVRWorkspace::Build with finalized P1 gradients"] --> P["PrepareLVRScalarsAndTarget<br/>cell sensors and full-width modal target"]
+    G["LimitedVRWorkspace::Build with finalized P1 gradients"] --> P["PrepareLVRScalars + GradientPlan::ConvertToCoefficients<br/>cell sensors and full-width modal target"]
     P --> F["BuildLVRFaceSensors<br/>core then dependent when overlap is enabled"]
     F --> B["GatherLVRBranches into cell base and branch rows"]
     B --> S["BuildExtremumSeeds<br/>exchange branch data if pressure/contact correction needs it"]
@@ -137,6 +137,12 @@ The CPU/CUDA adapter selects the backend for scalar/target preparation, face
 sensors, cell gather and penalty publication. CFV owns the stencil operations.
 Zero configured layers bypass their propagation passes. The temporal settings
 control which weak-gate data are recomputed or retained at an implicit stage.
+Typed providers supply cell activity and either-parent boundary topology.
+Targets use CFV's existing physical-gradient conversion, including the Cartesian
+root transform and h/2 scaling. Inactive private targets and layer scratch are
+initialized once when holes exist and then preserved; current scalars and gates
+are neutral, while temporal history retains its held hole bytes. The physical
+Cauchy LVR policy is compressible-only; active ACM requests reject explicitly.
 [Gate build](../../src/Cauchy/Discretization/FiniteVolume_LimitedVRExecution.cpp) · [LVR definitions](CauchyLimitedVR.md).
 
 ## Variational reconstruction sweep
@@ -496,6 +502,13 @@ This illustrates the default descent/ascent. An explicit FAS operation schedule
 supplies the visit order instead. Levels share the physical mesh and have
 level-specific reconstruction, FV workspace and smoother controls. Each mean
 linear solve used by a smoother follows its own linear provider settings.
+The operations facade retains numerical activity and explicitly admits each
+level's field space after checking cell order, placement and solid publication.
+State/reference identity copies preserve hole bytes. Residual restriction and
+correction prolongation instead write zero at holes before reading their
+inputs. Correction combinations are neutral at holes; state additions preserve
+them. These rules apply with selected components and with all components,
+without changing the hierarchy or FAS controller.
 [Hierarchy and callbacks](../../src/Cauchy/Multigrid/PolynomialMultigrid.cpp) · [FAS operations](../../src/Cauchy/Multigrid/PolynomialMultigridOperations.cpp).
 
 ## Cartesian spatial geometry
@@ -528,7 +541,7 @@ The cache is independent of cell count and levels and is reported as
 `Cartesian/referenceFaceBasis`. No per-cell basis or template IDs are stored.
 Uncached or arbitrary-point evaluation uses the same root-centered arithmetic.
 Automatic Cartesian CUDA reconstruction selects the FP64 arithmetic kernel;
-explicit unsupported precision and AMG/LVR requests still reject.
+explicit unsupported precision and reconstruction AMG requests still reject.
 
 Modal positivity combines typed face and volume sampling. It retains one
 geometry descriptor per workspace on CUDA, not one record per cell. Holes are
@@ -538,8 +551,9 @@ norms also exclude inactive rows before reading either coefficient field.
 The shared halo, sweep, limiter, positivity and commit schedule is unchanged.
 
 Cell/time/nonlinear library operators and P0 implicit preparation are available
-through the same facades. Sources/RANS/body forcing, LVR/reconstruction AMG,
-remaining numerical profiles, disconnected gauges, pMG and production
+through the same facades, along with compressible LVR and activity-aware
+polynomial multigrid. Sources/RANS/body forcing, reconstruction AMG,
+remaining numerical profiles, disconnected gauges and production
 output/restart integration are separate unfinished capabilities.
 Cartesian `Domain` evolution therefore rejects before numerical state setup.
 This spatial profile does not establish a completed Cartesian solver.

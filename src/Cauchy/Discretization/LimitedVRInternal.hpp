@@ -29,6 +29,9 @@ namespace DNDS::Cauchy
         std::optional<Runtime::Array<real>> cpuSensors;
         Runtime::Array<NumericalStatus> emptyStatus{Runtime::RowLayout::Dense(0, 1)};
         Runtime::TransferBinding branchHalo, seedHalo, temporaryHalo;
+        /// Private inactive rows are initialized once, then held by CFV
+        /// conversion/neighborhood operations for this immutable publication.
+        bool inactiveInitialized = false;
         explicit LimitedVRWorkspace(const Data &data, const EquationDofs &state);
         /// Means have a current halo. Gradients and BC values are queued before
         /// this call on compute; target,alpha are frozen until the next Build. History

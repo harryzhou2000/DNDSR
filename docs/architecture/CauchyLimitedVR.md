@@ -68,7 +68,7 @@ new = (1-r)*old + r*((1-alpha)*unlimited_VR_update + alpha*O2_target).
 
 Alpha zero follows the unlimited arithmetic exactly; alpha one omits neighbor
 reconstruction terms. Inputs and outputs must not alias. Validation precedes
-writer acquisition, and input/target values must be finite. The generic CFV
+writer acquisition, and required active input/target values must be finite. The generic CFV
 operation does not interpret density, pressure, sound speed or equation width.
 
 Cauchy's private `Discretization/LimitedVRInternal.hpp` and `FiniteVolume_LimitedVR*`
@@ -90,6 +90,23 @@ native halo binding. Core rows read owned input only, then dependent rows run
 after transfer completion. There is no global-sized local scratch or special
 single-rank algorithm. The public mean/reconstruction DOFs support AoS, SoA
 and AoSoA through row views; the small private gate/history buffers use tables.
+
+Cartesian LVR uses the same physical adapter and schedule with typed geometry.
+The current Cartesian Cauchy profile is source-free perfect gas; RANS admission
+is separate, and active ACM LVR has no physical policy. The P1 target is formed
+by `GradientPlan::ConvertToCoefficients`, so root rotation and h/2 scaling are
+shared with the other CFV consumers. A face needs two active numerical parents
+to produce a jump sensor; this check precedes means or gradients, including
+walls whose active cell is parent one. Scalar preparation uses the owned/ghost
+offset when querying activity.
+
+Inactive current scalars, branch/base rows and alpha are neutral. Private
+target and layer scratch holes are initialized once per immutable workspace,
+and the subsequent CFV operations preserve them. All-active plans skip that
+initialization using existing metadata. Temporal history preserves its held
+hole values; restoration validates finite values and caps only on active rows.
+Zero-neighbor-layer publication follows the same activity rule as propagated
+gates. No per-cell metric or basis arrays are introduced by this adapter.
 
 ## Configuration and gate order
 
