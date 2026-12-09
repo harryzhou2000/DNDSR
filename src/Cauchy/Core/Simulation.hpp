@@ -35,7 +35,7 @@ namespace DNDS::Cauchy
         real _time = 0;
         uint64_t _step = 0;
         std::optional<Json> _restoredOutputController;
-        std::function<bool()> _stopAfterCorrection;
+        std::function<bool(index stage, index completedIteration)> _stopAfterCorrection;
         std::vector<std::optional<NonlinearSession>> *_activeSessions = nullptr;
         struct PendingRedistribution
         {

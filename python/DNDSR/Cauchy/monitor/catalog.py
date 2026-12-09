@@ -701,7 +701,8 @@ class RunCatalog:
         return (502 if code == 0 else code), data
 
     def send_snapshot(
-        self, run_id: str, checkpoint: bool = True, visualization: bool = True, apply_at: str = "step"
+        self, run_id: str, checkpoint: bool = True, visualization: bool = True, apply_at: str = "step",
+        memory: bool = False,
     ) -> tuple[int, Any]:
         with self._lock:
             if run_id not in self._runs:
@@ -712,7 +713,7 @@ class RunCatalog:
             "POST",
             "/api/v1/snapshot",
             body={"checkpoint": checkpoint,
-                  "visualization": visualization, "applyAt": apply_at},
+                  "visualization": visualization, "memory": memory, "applyAt": apply_at},
         )
         return (502 if code == 0 else code), data
 

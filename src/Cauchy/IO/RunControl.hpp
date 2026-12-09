@@ -48,6 +48,7 @@ namespace DNDS::Cauchy
         ControlBoundary applyAt = ControlBoundary::Step;
         bool checkpoint = true;
         bool visualization = true;
+        bool memory = false;
     };
 
     struct ControlUpdateRecord
@@ -56,7 +57,7 @@ namespace DNDS::Cauchy
         std::string kind;     // "config", "stop", "snapshot"
         std::string category; // "output", "steering"
         std::string applyAt;  // "auto", "step", "iteration"
-        std::string state;    // "pending", "applied", "rejected"
+        std::string state;    // "pending", "coalesced", "applied", "rejected"
         std::string message;
         Json patch = Json::object();
         uint64_t appliedStep = 0;
@@ -141,9 +142,9 @@ namespace DNDS::Cauchy
         std::pair<bool, ControlUpdateRecord> EnqueueConfigPatch(
             const Json &patch, ControlBoundary applyAt = ControlBoundary::Step);
 
-        /// Enqueue an on-demand checkpoint and/or visualization snapshot.
+        /// Enqueue field output and/or a rank-local allocation report.
         ControlUpdateRecord EnqueueSnapshot(bool checkpoint, bool visualization,
-                                            ControlBoundary applyAt = ControlBoundary::Step);
+                                            ControlBoundary applyAt = ControlBoundary::Step, bool memory = false);
 
         /// Solver-thread drains for collective broadcast and application.
         std::vector<LiveConfigRequest> TakePendingConfigPatches(ControlBoundary boundary);

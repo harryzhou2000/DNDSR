@@ -10,10 +10,18 @@ Explicit stepping writes the working-set report at the first accepted step.
 Zero selects output initialization and positive values select an accepted step,
 using `memory/prefix-memory-R<rank>-S<step>.txt`. Final output also writes
 `memory/prefix-memory-R<rank>-final.txt`. Set `output.diagnostics.allocations=false`
-to disable these files. Reports use existing host output boundaries without a
+to disable these files. Automatic reports use existing host output boundaries without a
 new collective. These are process-local totals, so colocated domains share the
 same accounting. Injected meshes allocated before enabling tracking are not
 retroactively discovered; enable tracking before constructing them.
+
+To capture the live working set, select **Memory** in the hub's **On-Demand
+Snapshot** controls and choose **Iteration End** or **Step End**. Clear the two
+field-output checkboxes for a memory-only request. The equivalent authenticated
+solver request is `POST /api/v1/snapshot` with
+`{"memory":true,"applyAt":"iteration"}`. Each rank writes its own report with
+the boundary token and a `-live<request-id>.txt` suffix. Tracking must be
+enabled at startup. A live request leaves the automatic report schedule intact.
 
 For polynomial reconstruction, `Cauchy/reconstruction/warm` holds the
 iterative coefficient guess and `Cauchy/reconstruction/workspace` holds

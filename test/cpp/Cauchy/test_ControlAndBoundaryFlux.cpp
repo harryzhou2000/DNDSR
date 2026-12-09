@@ -237,6 +237,17 @@ TEST_CASE("ControlServer scans from 53000, handles bind failure non-fatally, and
             CHECK(wrongAuth->status == 401);
 
         httplib::Headers goodHeaders{{"Authorization", "Bearer " + serverA.Token()}};
+        for (bool memory : {false, true})
+        {
+            const auto body = memory ? R"({"memory":true,"applyAt":"iteration"})" : "{}";
+            auto response = client.Post("/api/v1/snapshot", goodHeaders, body, "application/json");
+            REQUIRE(response);
+            CHECK(response->status == 202);
+            const auto patch = C::Json::parse(response->body).at("patch");
+            CHECK(patch.at("memory") == memory);
+            CHECK(patch.at("checkpoint") == !memory);
+            CHECK(patch.at("visualization") == !memory);
+        }
         {
             const auto history = dir + "/runA-history.csv";
             {
@@ -389,6 +400,58 @@ TEST_CASE("Collective live steering and iteration-vs-step stop work across MPI r
         CHECK(summary.at("status") == "graceful-stop");
         CHECK(summary.at("stopBoundary") == "iteration");
         CHECK(std::filesystem::exists(summary.at("checkpoint").get<std::string>()));
+    }
+    RemoveDir(dir);
+}
+
+TEST_CASE("Live memory-only snapshots write one allocation report per rank at each requested boundary")
+{
+    const auto dir = UniqueTempDir("live-memory");
+    const auto prefix = dir + "/run";
+    C::Json input{
+        {"defaults", {{"mesh", {{"dimension", 2}}}, {"implicit", {{"iterations", 4}, {"minIterations", 4}}}}},
+        {"time", {{"method", "bdf1"}, {"dt", 0.002}, {"steps", 2}}},
+        {"output", {{"prefix", prefix}, {"finalSnapshot", false}, {"diagnostics", {{"allocations", false}}}}}};
+    {
+        const auto disabled = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::RunControl control(disabled, mpi.rank);
+        CHECK(control.EnqueueSnapshot(false, false, C::ControlBoundary::Step, true).state == "rejected");
+    }
+    input["output"]["diagnostics"]["allocations"] = true;
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &domainMPI)
+    { return CauchyTest::PeriodicQuads(domainMPI, 4); };
+    {
+        C::Simulation simulation(config, mpi.comm, factory);
+        InitializeVortexLike(simulation.GetDomain(0));
+        C::RunControl control(config, mpi.rank);
+        C::OutputCoordinator outputs(simulation, config, mpi, MPI_Wtime(), &control);
+        if (mpi.rank == 0)
+            CHECK(control.EnqueueSnapshot(false, false, C::ControlBoundary::Step, true).state == "pending");
+        outputs.PollStop();
+        if (mpi.rank == 0)
+            CHECK(control.EnqueueSnapshot(false, false, C::ControlBoundary::Iteration, true).state == "pending");
+        outputs.BeginAttempt(0.002, 0, 0.002);
+        CHECK_FALSE(simulation.Advance(0.002).interrupted);
+        outputs.FlushPending();
+        for (const auto *token : {"-S0-live1", "-S1_0_1-live2"})
+        {
+            std::ifstream report(dir + "/memory/run-memory-R" + std::to_string(mpi.rank) + token + ".txt");
+            std::string header;
+            CHECK(bool(std::getline(report, header)));
+            CHECK(header.find("Runtime allocation ownership: live_bytes=") == 0);
+        }
+        if (mpi.rank == 0)
+        {
+            const auto updates = control.RecentUpdates();
+            REQUIRE(updates.size() == 2);
+            CHECK(updates[0].at("state") == "applied");
+            CHECK(updates[1].at("state") == "applied");
+            CHECK(updates[1].at("appliedIteration") == 1);
+            for (const auto &entry : std::filesystem::recursive_directory_iterator(dir))
+                if (entry.path().filename().string().find("-live") != std::string::npos)
+                    CHECK(entry.path().parent_path() == std::filesystem::path(dir) / "memory");
+        }
     }
     RemoveDir(dir);
 }

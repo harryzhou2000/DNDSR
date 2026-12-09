@@ -373,6 +373,7 @@ namespace DNDS::Cauchy
                     return;
                 bool checkpoint = true;
                 bool visualization = true;
+                bool memory = false;
                 ControlBoundary boundary = ControlBoundary::Step;
                 if (!req.body.empty())
                 {
@@ -384,10 +385,9 @@ namespace DNDS::Cauchy
                             SendJson(res, 400, {{"error", "invalid_json"}, {"message", "body must be a JSON object"}});
                             return;
                         }
-                        if (body.contains("checkpoint"))
-                            checkpoint = body.at("checkpoint").get<bool>();
-                        if (body.contains("visualization"))
-                            visualization = body.at("visualization").get<bool>();
+                        memory = body.value("memory", false);
+                        checkpoint = body.value("checkpoint", !memory);
+                        visualization = body.value("visualization", !memory);
                         if (body.contains("applyAt"))
                         {
                             const auto parsed = ParseControlBoundary(body.at("applyAt").get<std::string>());
@@ -405,7 +405,7 @@ namespace DNDS::Cauchy
                         return;
                     }
                 }
-                const auto record = control.EnqueueSnapshot(checkpoint, visualization, boundary);
+                const auto record = control.EnqueueSnapshot(checkpoint, visualization, boundary, memory);
                 SendJson(res, record.state == "rejected" ? 400 : 202, record.ToJson()); });
 
             const auto handleConfigPatch = [this](const httplib::Request &req, httplib::Response &res)
