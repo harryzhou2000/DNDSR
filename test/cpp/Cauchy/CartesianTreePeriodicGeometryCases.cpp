@@ -62,9 +62,10 @@ namespace
     void LabeledSeamWall()
     {
         const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
-        // Morton splits the highest axis first, so opposite sides include a
-        // remote inactive parent even in the two-rank maintained test.
-        constexpr int axis = dim - 1;
+        // Axis zero is the most significant Morton bit. Its opposite root
+        // sides occupy different contiguous rank intervals at np=2/4/8, so
+        // every active seam face queries a remote wholly interior hole.
+        constexpr int axis = 0;
         for (int holeSide = 0; holeSide < 2; ++holeSide)
         {
             P::Fixture<dim> grid(P::D::SfcOrdering::Morton, 2);
@@ -142,11 +143,15 @@ namespace
                         CHECK(otherLow == doctest::Approx(holeSide == 0 ? 0. : .75));
                         remote += other >= mesh.ownedCells;
                     }
-            CHECK(P::Global(seam) == (I(1) << (2 * (dim - 1))));
+            const I globalSeam = P::Global(seam);
+            CHECK(globalSeam == (I(1) << (2 * (dim - 1))));
             CHECK(P::Global(ordinary) == (I(1) << (2 * (dim - 1))));
             const I globalRemote = P::Global(remote);
             if (mpi.size > 1)
+            {
                 CHECK(globalRemote > 0);
+                CHECK(globalRemote == globalSeam);
+            }
             else
                 CHECK(globalRemote == 0);
             CHECK(prepared.Counters().nearest.peakReceivedRequests <= 2);

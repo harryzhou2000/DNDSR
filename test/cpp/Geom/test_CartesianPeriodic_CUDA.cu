@@ -93,7 +93,7 @@ namespace
                 for (int axis = 0; axis < dim; ++axis)
                     shift += mesh.Root().side * contact.image[axis] * axes.col(axis);
                 const auto point = contact.PointAt(mesh.Root(), eta);
-                const auto displacement = T::Center(mesh.Root(), contact.other) + shift - T::Center(mesh.Root(), key);
+                const T::Point displacement = T::Center(mesh.Root(), contact.other) + shift - T::Center(mesh.Root(), key);
                 const T::Point normal = (contact.side % 2 ? 1 : -1) * axes.col(contact.side / 2);
                 CHECK(face.area == doctest::Approx(contact.Area(mesh.Root())).epsilon(4e-13));
                 CHECK(face.distance == doctest::Approx(.5 * mesh.Root().side * (std::ldexp(1., -int(key.level)) + std::ldexp(1., -int(contact.other.level)))).epsilon(4e-13));

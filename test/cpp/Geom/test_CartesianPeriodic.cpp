@@ -97,7 +97,7 @@ namespace
                 T::Point shift = T::Point::Zero();
                 for (int axis = 0; axis < dim; ++axis)
                     shift += mesh.Root().side * contact.image[axis] * axes.col(axis);
-                const auto expectedDelta = T::Center(mesh.Root(), contact.other, view.height) + shift - T::Center(mesh.Root(), view.CellKey(cell), view.height);
+                const T::Point expectedDelta = T::Center(mesh.Root(), contact.other, view.height) + shift - T::Center(mesh.Root(), view.CellKey(cell), view.height);
                 for (int axis = 0; axis < dim; ++axis)
                 {
                     CHECK(point[axis] == doctest::Approx(reference[axis]).epsilon(4e-13).scale(1));
@@ -274,32 +274,32 @@ namespace
                                                 { return 1; }, [&](size_t row, auto out)
                                                 { out[0] = mesh.Topology().OwnedNode(I(row)).anchor[0] == 0; }, 1);
         auto json = std::make_shared<DNDS::Serializer::SerializerJSON>();
-        mesh.WriteArchive(json, "tree", holes, D::BalanceMode::Full);
+        mesh.WriteArchive(json, "/tree", holes, D::BalanceMode::Full);
         R::Array<uint8_t> restoredHoles;
-        const auto restored = C::CartesianTreeMesh<dim>::ReadArchive(context, json, "tree", restoredHoles);
+        const auto restored = C::CartesianTreeMesh<dim>::ReadArchive(context, json, "/tree", restoredHoles);
         CHECK(restored.Periodic() == mesh.Periodic());
         CHECK(T::Keys(restored.Topology()) == fixture.keys);
         Topology(C::CartesianCellSpace<dim>::Build(restored));
         // Legacy v1 means bounded topology; no periodic policy is inferred.
-        json->GoToPath("tree");
+        json->GoToPath("/tree");
         std::string text;
         json->ReadString("metadata_json", text);
         auto metadata = nlohmann::json::parse(text);
         metadata["version"] = 1;
         metadata.erase("periodic_mask");
         json->WriteString("metadata_json", metadata.dump());
-        const auto legacy = C::CartesianTreeMesh<dim>::ReadArchive(context, json, "tree", restoredHoles);
+        const auto legacy = C::CartesianTreeMesh<dim>::ReadArchive(context, json, "/tree", restoredHoles);
         CHECK(legacy.Periodic().Mask() == 0);
         CHECK(T::Keys(legacy.Topology()) == fixture.keys);
         metadata["version"] = 2;
         metadata["periodic_mask"] = 1u << dim;
-        json->GoToPath("tree");
+        json->GoToPath("/tree");
         json->WriteString("metadata_json", metadata.dump());
-        CHECK_THROWS(C::CartesianTreeMesh<dim>::ReadArchive(context, json, "tree", restoredHoles));
+        CHECK_THROWS(C::CartesianTreeMesh<dim>::ReadArchive(context, json, "/tree", restoredHoles));
         metadata["periodic_mask"] = mesh.Periodic().Mask();
-        json->GoToPath("tree");
+        json->GoToPath("/tree");
         json->WriteString("metadata_json", metadata.dump());
-        CHECK_NOTHROW(C::CartesianTreeMesh<dim>::ReadArchive(context, json, "tree", restoredHoles));
+        CHECK_NOTHROW(C::CartesianTreeMesh<dim>::ReadArchive(context, json, "/tree", restoredHoles));
         const auto redistributed = mesh.Rebuilt(mesh.Topology().Repartition(mesh.Topology().WeightedCuts(
             std::vector<double>(size_t(mesh.Topology().OwnedCount()), 1.))));
         CHECK(redistributed.Periodic() == mesh.Periodic());

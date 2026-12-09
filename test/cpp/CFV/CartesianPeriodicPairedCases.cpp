@@ -80,7 +80,9 @@ namespace
             for (I row = 0; row < x.rows(); ++row)
                 for (I c = 0; c < N::Q::Components; ++c)
                 {
-                    const Matrix transform = coefficient ? transforms[size_t(row)].inverse().transpose().eval() : transforms[size_t(row)];
+                    Matrix transform = transforms[size_t(row)];
+                    if (coefficient)
+                        transform = transforms[size_t(row)].inverse().transpose();
                     const Eigen::RowVectorXd expected = y.row(row).segment(c * modes, modes) * transform;
                     CHECK((x.row(row).segment(c * modes, modes) - expected).norm() <= 3e-8 * std::max(1., expected.norm()));
                 }
