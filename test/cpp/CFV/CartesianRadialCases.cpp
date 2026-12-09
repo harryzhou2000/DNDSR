@@ -41,7 +41,7 @@ namespace
     }
     Matrix Read(const R::Array<double> &array)
     {
-        const auto host = array.To(R::Device::Host(), Context());
+        const auto host = array.To(R::Device::Host(), {array.GetDevice(), nullptr});
         const auto read = host.Read();
         Matrix result(array.RowCount(), array.Layout().Width());
         for (I row = 0; row < result.rows(); ++row)
@@ -59,7 +59,7 @@ namespace
                 for (I column = 0; column < values.cols(); ++column)
                     write.View()(row, column) = values(row, column);
         }
-        array.CopyFrom(host, Context()).Wait();
+        array.CopyFrom(host, {array.GetDevice(), nullptr}).Wait();
     }
     void Upload(F::FVField &field, const Matrix &values)
     {
@@ -408,7 +408,7 @@ namespace
         Check(fixture, output.Owned(), inverse);
         auto workspace = plan.BuildWorkspace(Components);
         for (auto kernel : {F::ReconstructionDeviceKernel::FP64, F::ReconstructionDeviceKernel::FP64Pipelined,
-                            F::ReconstructionDeviceKernel::FP64V2SIMT, F::ReconstructionDeviceKernel::FP64V2MMA})
+                            F::ReconstructionDeviceKernel::FP64V2, F::ReconstructionDeviceKernel::FP64V2SIMT, F::ReconstructionDeviceKernel::FP64V2MMA})
         {
             if (!plan.SupportsKernel(kernel))
                 continue;
@@ -418,6 +418,7 @@ namespace
             const auto stream = Stream(engine);
             plan.SubmitReconstructionIterTo(engine, stream, mean, input, workspace, boundary, F::ReconstructionRegion::All, kernel);
             engine.Synchronize();
+            plan.CheckStatus(workspace);
             Check(fixture, workspace.temporary.Owned(), sweep, packed ? 2e-5 : 5e-9);
             // alpha=1 must bypass radial factorization and every poisoned neighbor.
             R::Array<double> alpha(R::RowLayout::Dense(owned, 1), device);
@@ -426,8 +427,20 @@ namespace
             Matrix desired = Matrix::Constant(local, modes * Components, .17);
             Upload(target, desired);
             Upload(workspace.temporary.Owned(), Matrix::Constant(owned, modes * Components, Sentinel));
-            plan.SubmitReconstructionIterLimitedTo(engine, stream, mean, input, workspace, boundary, target, alpha, F::ReconstructionRegion::All, kernel);
-            engine.Synchronize();
+            const auto submitLimited = [&]
+            {
+                plan.SubmitReconstructionIterLimitedTo(engine, stream, mean, input, workspace, boundary, target, alpha, F::ReconstructionRegion::All, kernel);
+                engine.Synchronize();
+            };
+            if (kernel == F::ReconstructionDeviceKernel::FP64V2SIMT && modes < 5)
+            {
+                // Forced V2 supports the ordinary P1 sweep. The limited P1
+                // sweep requires the automatic V2 or generic FP64 selector.
+                CHECK_THROWS(submitLimited());
+                continue;
+            }
+            submitLimited();
+            plan.CheckStatus(workspace);
             const Matrix limited = (1 - settings.jacobiRelax) * coefficients.topRows(owned) + settings.jacobiRelax * desired.topRows(owned);
             Check(fixture, workspace.temporary.Owned(), limited, packed ? 2e-5 : 5e-9);
         }

@@ -229,6 +229,7 @@ namespace
         settings.execution.layout = "aos";
         settings.execution.redistributionSetup = DNDS::CFV::DerivedDataPolicy::Migrate;
         settings.numerics.positivity = settings.numerics.faceFallback = false;
+        settings.numerics.viscousGradient = "polynomial";
         settings.numerics.reconstruction = profile ? "variational" : "constant";
         settings.numerics.reconstructionIterations = 3;
         settings.numerics.reconstructionTolerance = 0;

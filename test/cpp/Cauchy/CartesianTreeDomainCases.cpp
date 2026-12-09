@@ -38,6 +38,8 @@ namespace
         auto settings = X::Settings(geometry, acm);
         settings.mesh.kind = "cartesian";
         settings.checkpointFullMesh = true;
+        settings.implicit.linear.preconditioner = "jacobi";
+        settings.numerics.viscousGradient = "polynomial";
         settings.implicit.rejectUnconvergedStages = true;
         if (acm)
         {

@@ -81,8 +81,11 @@ namespace DNDS::CFV::Detail
             nq = int(metric.faceRule.RowCount());
             if (!metric.axisymmetric || !metric.IsActive(cell) || modes < 1 || modes > MaxModes || nq < 1 || nq > MaxQuadrature)
                 return false;
-            matrix.fill(0);
-            inverse.fill(0);
+            // C++17 std::array::fill is host-only on the supported CUDA toolchain.
+            for (auto &value : matrix)
+                value = 0;
+            for (auto &value : inverse)
+                value = 0;
             const auto topology = metric.NumericalTopology();
             for (rowsize slot = 0; slot < topology.Faces(cell).size(); ++slot)
                 if (!PrepareFace(slot, true))
@@ -110,9 +113,12 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE bool PrepareFace(rowsize slot, bool accumulateMatrix = false)
         {
-            coupling.fill(0);
-            mean.fill(0);
-            injection.fill(0);
+            for (auto &value : coupling)
+                value = 0;
+            for (auto &value : mean)
+                value = 0;
+            for (auto &value : injection)
+                value = 0;
             const auto &mesh = geometry->mesh;
             const auto topology = geometry->NumericalTopology();
             const index face = topology.Faces(cell)[slot], other = topology.Other(cell, face, slot);
@@ -228,8 +234,10 @@ namespace DNDS::CFV::Detail
                 if (accumulateMatrix)
                     for (int entry = 0; entry < modes * modes; ++entry)
                         matrix[entry] -= coupling[entry];
-                coupling.fill(0);
-                mean.fill(0);
+                for (auto &value : coupling)
+                    value = 0;
+                for (auto &value : mean)
+                    value = 0;
             }
             for (int entry = 0; entry < modes * modes; ++entry)
             {

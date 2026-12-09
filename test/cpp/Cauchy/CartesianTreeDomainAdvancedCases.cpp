@@ -32,6 +32,8 @@ namespace
         s.numerics.metricOrder = s.numerics.cfv.intOrder = s.numerics.cfv.maxOrder = 1;
         s.implicit.nIterCellSmoothScale = 0;
         s.implicit.diagonal = "block";
+        s.implicit.linear.preconditioner = "jacobi";
+        s.numerics.viscousGradient = "polynomial";
         s.implicit.iterations = 100;
         s.implicit.relativeTolerance = 1e-10;
         s.implicit.absoluteTolerance = 1e-12;
@@ -353,7 +355,9 @@ TEST_CASE("Released Cartesian vortex and cylinder inputs resolve with bounded sc
         }
         else
         {
-            CHECK(settings.mesh.cartesian.sizeRegions.size() == 2);
+            CHECK(settings.mesh.cartesian.side == 128);
+            CHECK(settings.mesh.cartesian.sizeRegions.size() == 5);
+            CHECK(settings.mesh.cartesian.minimumSide == .0625);
             CHECK(settings.mesh.cartesian.solids.size() == 1);
             CHECK(settings.bodyForcing.enabled);
             CHECK(settings.bodyForcing.relaxationTime == .1);
@@ -362,11 +366,12 @@ TEST_CASE("Released Cartesian vortex and cylinder inputs resolve with bounded sc
         // Small geometry-ingress smoke only. The original case is resolved
         // unchanged above; this explicit coarse copy is not CFD evidence.
         auto mesh = settings.mesh.cartesian;
+        // Keep a resolved wall and both fluid probes when the outer box grows.
         mesh.baseSize = mesh.side / 8;
-        mesh.minimumSide = mesh.side / 32;
-        mesh.maximumLevel = 5;
+        mesh.minimumSide = mesh.solids.empty() ? mesh.side / 32 : .25;
+        mesh.maximumLevel = mesh.solids.empty() ? 5 : 9;
         for (auto &region : mesh.sizeRegions)
-            region.size = mesh.side / 32;
+            region.size = std::max(region.size, mesh.minimumSide);
         const auto geometry = C::PrepareCartesianDomainGeometry(2, mesh, G::Communication());
         CHECK(geometry.IsCurrent());
         CHECK(geometry.IsCartesian());

@@ -92,7 +92,7 @@ namespace
             for (const char *model : {"SA", "KOmegaWilcox", "KOmegaSST", "RealizableKE"})
                 for (bool modal : {false, true})
                 {
-                    INFO("dimension=", dim, ", acm=", acm, ", model=", model, ", modal=", modal);
+                    INFO("dimension=", dim, ", acm=", acm, ", model=", std::string(model), ", modal=", modal);
                     auto settings = T::Settings(fixture.geometry, acm);
                     settings.equation.transport = acm ? "Newtonian" : "NewtonianFourier";
                     settings.equation.viscosity = .002;
@@ -119,6 +119,14 @@ namespace
                     Compare(Run(tree, fixture.geometry, 1), cpu, fixture.geometry, fixture.geometry);
                     if (T::TestDevice() != T::R::Device::Host())
                     {
+                        if (settings.equation.rans.model == "RealizableKE")
+                        {
+                            // This closure is CPU-only on both geometries.
+                            const T::R::ExecutionContext copy{T::TestDevice(), nullptr};
+                            CHECK_THROWS(tree.Placed(T::TestDevice(), copy));
+                            CHECK_THROWS(stored.Placed(T::TestDevice(), copy));
+                            continue;
+                        }
                         Compare(Run(tree, fixture.geometry, 2), cpu, fixture.geometry, fixture.geometry);
                         Compare(Run(stored, u, 2), oracle, u, u);
                         if (modal)

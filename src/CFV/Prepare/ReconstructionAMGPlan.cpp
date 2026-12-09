@@ -188,13 +188,14 @@ namespace DNDS::CFV
         if (sharedResident)
         {
             sharedResident->Validate();
-            DNDS_check_throw_info(sharedResident->_data && sharedResident->_data->identity == host.identity &&
-                                      sharedResident->_data->IsCartesian() == host.IsCartesian() &&
+            // A device-only unstructured plan releases its host reconstruction.
+            // Identity and the placed geometry still belong to the publication.
+            DNDS_check_throw_info(sharedResident->_identity == host.identity &&
                                       sharedResident->Device() == context.device &&
-                                      sharedResident->_data->metrics.SameNumericalDomain(host.metrics),
+                                      sharedResident->MigrationMetrics().SameNumericalDomain(host.metrics),
                                   "VR AMG resident reconstruction belongs to another publication or placement");
         }
-        const auto residentMetrics = sharedMetrics ? *sharedMetrics : sharedResident && host.IsCartesian() ? sharedResident->_data->metrics
+        const auto residentMetrics = sharedMetrics ? *sharedMetrics : sharedResident && host.IsCartesian() ? sharedResident->MigrationMetrics()
                                                                                                            : host.metrics.Placed(context.device, context);
         residentMetrics.Validate();
         DNDS_check_throw_info(residentMetrics.SameNumericalDomain(host.metrics) && residentMetrics.Device() == context.device &&

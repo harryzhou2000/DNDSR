@@ -23,8 +23,8 @@ namespace DNDS::Cauchy
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(false, "CUDA spatial placement is unavailable in this build");
 #endif
-        // Resolve physics and every physical boundary before allocating any
-        // resident publication. This is not a permissive capability fallback.
+        DNDS_check_throw_info(!_data->equation.HasRANS() || _data->equation.RANS().KernelParameters().Supported(),
+                              "the RANS closure has no CUDA point kernel");
         // Copy the semantic facade, then replace numerical owners. No second
         // backend-specific public plan/workspace class is introduced. This
         // source plan stays usable. Runtime topology/control metadata remain

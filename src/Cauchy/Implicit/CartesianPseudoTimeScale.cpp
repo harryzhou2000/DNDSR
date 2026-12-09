@@ -67,7 +67,7 @@ namespace DNDS::Cauchy
         {
             auto &input = pass % 2 ? second : first;
             auto &output = pass % 2 ? first : second;
-            (pass % 2 ? secondHalo : firstHalo).Begin().Wait();
+            (pass % 2 ? secondHalo : firstHalo).Begin(context).Wait();
             run(Operation::Filter, &input, output.Owned());
         }
         run(Operation::Normalize, passes % 2 ? &second : &first, factors);

@@ -8,6 +8,23 @@
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 
 namespace C = DNDS::Cauchy;
+TEST_CASE("Boundary map overrides complete new zones and preserve existing provenance")
+{
+    C::Json input;
+    input["defaults"]["boundaries"]["3"]["kind"] = "farfield";
+    const std::string path = "/domains/0/settings/boundaries";
+    const C::Json patch{{"5", {{"kind", "slipWall"}, {"integrateFlux", true}}}};
+    const auto config = C::SimulationConfig::Resolve(input, 1, {{path, patch}});
+    const auto &conditions = config.Domains()[0].settings.boundaries;
+    CHECK(conditions.at("3").kind == "farfield");
+    CHECK(conditions.at("5").kind == "slipWall");
+    CHECK(conditions.at("5").integrateFlux);
+    CHECK(conditions.at("5").thermal == C::BoundarySettings{}.thermal);
+    CHECK(config.Provenance().at(path + "/3/kind") == "solver defaults");
+    CHECK(config.Provenance().at(path + "/5/kind") == "CLI " + path);
+    CHECK(config.Provenance().at(path + "/5/profile/period") == "schema default");
+}
+
 TEST_CASE("Cartesian dynamic config entries expand nested typed defaults with CLI provenance")
 {
     C::Json input{{"defaults", {{"mesh", {{"kind", "cartesian"}, {"dimension", 2}}}}}};

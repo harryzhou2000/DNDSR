@@ -60,8 +60,10 @@ namespace DNDS::Cauchy
             for (size_t i = 0; i < value.size(); ++i)
                 CompleteObjectDefaults(value[i], elementDefaults, path + "/" + std::to_string(i), origins);
         }
-        void CompleteCartesianArrayDefaults(Json &settings, const std::string &path, Origins &origins)
+        void CompleteDomainEntryDefaults(Json &settings, const std::string &path, Origins &origins)
         {
+            for (auto &[zone, condition] : settings.at("boundaries").items())
+                CompleteObjectDefaults(condition, BoundarySettings{}, path + "/boundaries/" + Escape(zone), origins);
             auto &cartesian = settings.at("mesh").at("cartesian");
             const auto base = path + "/mesh/cartesian";
             CompleteArrayDefaults(cartesian.at("sizeRegions"), CartesianSizeRegionSettings{}, base + "/sizeRegions", origins);
@@ -208,29 +210,7 @@ namespace DNDS::Cauchy
             const auto patch = source.value("overrides", Json::object());
             Config::ValidatePartialJsonSchema(patch, schema, path + "/overrides");
             Merge(settings, patch, path + "/settings", "domain override", data->provenance);
-            // Map entries are partial conditions too. Fill defaults without
-            // overwriting the per-leaf origin of explicitly supplied values.
-            for (auto &[zone, condition] : settings["boundaries"].items())
-            {
-                const Json original = condition;
-                condition = BoundarySettings{};
-                for (const auto &[key, value] : condition.items())
-                    if (!original.contains(key))
-                        Origin(value, path + "/settings/boundaries/" + Escape(zone) + "/" + key, "schema default", data->provenance);
-                condition.update(original);
-                // A map value is a partial object, including nested profile
-                // sections. Resolve their defaults just like root sections.
-                if (original.contains("profile"))
-                {
-                    Json profile = FlowProfileSettings{};
-                    for (const auto &[key, value] : profile.items())
-                        if (!original["profile"].contains(key))
-                            Origin(value, path + "/settings/boundaries/" + Escape(zone) + "/profile/" + key, "schema default", data->provenance);
-                    profile.update(original["profile"]);
-                    condition["profile"] = std::move(profile);
-                }
-            }
-            CompleteCartesianArrayDefaults(settings, path + "/settings", data->provenance);
+            CompleteDomainEntryDefaults(settings, path + "/settings", data->provenance);
             Json resolved{{"name", source.at("name")}, {"ranks", source.value("ranks", allRanks)}, {"settings", std::move(settings)}};
             Origin(resolved["name"], path + "/name", "domain descriptor", data->provenance);
             Origin(resolved["ranks"], path + "/ranks", "domain descriptor", data->provenance);
@@ -293,8 +273,8 @@ namespace DNDS::Cauchy
             auto &resolved = data->root["domains"][iDomain];
             Allowed(resolved, {"name", "ranks", "settings"}, "/domains");
             Config::ValidatePartialJsonSchema(resolved.at("settings"), schema, "/domains/settings");
-            // A CLI array replacement can introduce fresh partial entries.
-            CompleteCartesianArrayDefaults(resolved["settings"], "/domains/" + std::to_string(iDomain) + "/settings", data->provenance);
+            // CLI map merges and array replacements can introduce partial entries.
+            CompleteDomainEntryDefaults(resolved["settings"], "/domains/" + std::to_string(iDomain) + "/settings", data->provenance);
             auto &numerics = resolved["settings"]["numerics"];
             const auto p1Path = "/domains/" + std::to_string(iDomain) + "/settings/numerics/p1Limiter";
             const auto limiterPath = "/domains/" + std::to_string(iDomain) + "/settings/numerics/limiter";
