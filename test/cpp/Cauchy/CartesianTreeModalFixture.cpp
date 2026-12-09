@@ -1,4 +1,5 @@
 #include "CartesianTreeModalFixture.hpp"
+#include "Cauchy/Config/CUDAKernelDefaults.hpp"
 #include "CFV/Plans/CartesianPointBasisView.hpp"
 #include <tuple>
 
@@ -203,6 +204,11 @@ namespace CartesianTreeModalTest
         {
             sampling = sampling.Placed(TestDevice(), lane.Context());
             plan = plan.Placed(TestDevice(), lane.Context());
+            if (settings.execution.reconstructionKernel == "auto")
+            {
+                const auto expected = C::UsesA100KernelDefaults(TestDevice()) ? "fp64V2" : "fp64";
+                CHECK(plan.Settings().execution.reconstructionKernel == expected);
+            }
         }
         auto state = Field(plan, backend), output = C::EquationDofOperations::NewVector(state);
         auto reconstruction = plan.BuildReconstructionState(state);

@@ -19,6 +19,14 @@ namespace
             mode.viscous = true;
             auto settings = M::Settings(fixture.geometry, acm, mode);
             settings.numerics.viscousGradient = "polynomial";
+            auto sweepMode = mode;
+            sweepMode.sweeps = 1;
+            auto automatic = M::Settings(fixture.geometry, acm, sweepMode);
+            automatic.numerics.viscousGradient = "polynomial";
+            automatic.execution.reconstructionKernel = "auto";
+            automatic.execution.fieldGrouping = "coupled";
+            const auto hostSweep = M::Run(source, fixture.geometry, automatic, acm, sweepMode, 0, M::Seed::Analytic);
+            M::Compare(M::Run(source, fixture.geometry, automatic, acm, sweepMode, 2, M::Seed::Analytic), hostSweep, true, 2e-8);
             const auto expected = M::Run(source, fixture.geometry, settings, acm, mode, 0, M::Seed::Analytic);
             for (const char *mapping : {"thread", "ctaSegments"})
                 for (const char *reduction : {"serial", "segmented", "boundedTree", "warpTree"})

@@ -39,7 +39,8 @@ message(STATUS "DNDS_TEST_OMP_THREADS: ${DNDS_TEST_OMP_THREADS}")
 # strict singular-value cutoffs and tiny representable singular modes.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(
-        CFV/test_SmallFilteredInverse.cpp CFV/CartesianSweepStorageCases.cpp CFV/CartesianRadialCases.cpp
+        CFV/test_SmallFilteredInverse.cpp CFV/SmallFilteredInverseFixture.cpp
+        CFV/CartesianSweepStorageCases.cpp CFV/CartesianRadialCases.cpp
         CFV/CartesianReconstructionAMGFixture.cpp CFV/CartesianReconstructionAMGExportCases.cpp
         CFV/CartesianReconstructionAMGProviderCases.cpp
         Geom/test_CartesianSolidSnapshot.cpp
@@ -946,7 +947,7 @@ add_dependencies(cfv_unit_tests cfv_test_reconstruction_overlap)
 add_dependencies(cfv_unit_tests cfv_test_distributed_interface_sampling)
 cfv_add_unit_test(limiters "CFV/test_Limiters.cpp" "cfv;geom;dnds")
 cfv_add_unit_test(reconstruction_math "CFV/test_ReconstructionMath.cpp" "dnds")
-target_sources(cfv_test_reconstruction_math PRIVATE CFV/test_SmallFilteredInverse.cpp)
+target_sources(cfv_test_reconstruction_math PRIVATE CFV/test_SmallFilteredInverse.cpp CFV/SmallFilteredInverseFixture.cpp)
 add_dependencies(cfv_unit_tests cfv_test_reconstruction_math)
 cfv_add_unit_test(cartesian_taylor_basis "CFV/test_CartesianTaylorBasis.cpp" "cfv;geom;dnds")
 add_dependencies(cfv_unit_tests cfv_test_cartesian_taylor_basis)
@@ -1023,7 +1024,7 @@ if(DNDS_USE_CUDA)
     add_dependencies(cfv_unit_tests cfv_test_quadrature_layout_cuda)
     set_tests_properties(cfv_quadrature_layout_cuda PROPERTIES LABELS "cuda;cfv")
     cfv_add_unit_test(cartesian_taylor_basis_cuda "CFV/test_CartesianTaylorBasis_CUDA.cu" "cfv;geom;dnds")
-    target_sources(cfv_test_cartesian_taylor_basis_cuda PRIVATE CFV/test_SmallFilteredInverse_CUDA.cu)
+    target_sources(cfv_test_cartesian_taylor_basis_cuda PRIVATE CFV/test_SmallFilteredInverse_CUDA.cu CFV/SmallFilteredInverseFixture.cpp)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_taylor_basis_cuda)
     set_tests_properties(cfv_cartesian_taylor_basis_cuda PROPERTIES LABELS "cuda;cfv")
 endif()

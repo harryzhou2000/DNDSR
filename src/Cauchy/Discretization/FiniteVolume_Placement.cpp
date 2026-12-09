@@ -30,13 +30,6 @@ namespace DNDS::Cauchy
         // source plan stays usable. Runtime topology/control metadata remain
         // host-owned; replaced numerical payloads do not retain CPU duplicates.
         auto placed = std::make_shared<Data>(*_data);
-        if (placed->metrics.IsCartesian())
-        {
-            // Resolve automatic selection against the arithmetic geometry's
-            // available sweep kernels. Explicit selectors retain their checks.
-            if (placed->settings.execution.reconstructionKernel == "auto")
-                placed->settings.execution.reconstructionKernel = "fp64";
-        }
         ResolveAutomaticCUDAKernels(placed->settings, GetCUDAKernelDeviceProfile(device), !_data->equation.HasRANS());
         placed->metrics = _data->metrics.Placed(device, context);
         if (placed->settings.execution.nonlinearReduction == "nccl")
