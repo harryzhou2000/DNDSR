@@ -27,8 +27,8 @@ namespace DNDS::Cauchy::NonlinearDetail
         for (index level = 0; level < index(step.levelCorrections.size()); ++level)
             total.levelCorrections[level] += step.levelCorrections[level];
     }
-    /// Resolve storage before allocating the canonical matrix. Selecting a
-    /// AmgX borrows primary storage; CPU AMG extracts its local principal matrix.
+    /// Resolve storage before allocating the canonical matrix. The
+    /// native AMG layout shares the local principal matrix with its provider.
     inline LinearMatrixOptions ResolveMatrixStorage(const ImplicitLinearSettings &settings)
     {
         const auto table = [](const ImplicitMatrixTableSettings &input)
@@ -41,18 +41,17 @@ namespace DNDS::Cauchy::NonlinearDetail
         DNDS_check_throw_info(settings.matrixStorage.indices == "auto" || settings.matrixStorage.indices == "int32" ||
                                   settings.matrixStorage.indices == "int64",
                               "invalid matrix index storage");
-        const bool amg = EffectiveLinearProvider(settings) == "amgx";
+        const auto provider = EffectiveLinearProvider(settings);
         LinearMatrixOptions result;
         result.diagonal = table(settings.matrixStorage.diagonal);
         result.inverse = table(settings.matrixStorage.inverse);
         result.offDiagonal = table(settings.matrixStorage.offDiagonal);
         result.indices = ResolveLinearIndices(settings.matrixStorage.indices);
-        result.rowMajorBlocks = amg;
-        result.cpuAMG = EffectiveLinearProvider(settings) == "amg";
-        DNDS_check_throw_info(settings.matrixStorage.amgxStorage == "upload" ||
-                                  (amg && settings.matrixStorage.amgxStorage == "native"),
-                              "invalid AmgX numeric storage mode");
-        result.amgxNativeStorage = settings.matrixStorage.amgxStorage == "native";
+        result.cpuAMG = provider == "amg";
+        DNDS_check_throw_info(settings.matrixStorage.amgxStorage == "upload" || settings.matrixStorage.amgxStorage == "native",
+                              "unknown AMG fine-matrix storage mode");
+        result.amgxNativeStorage = (result.cpuAMG || provider == "amgx") && settings.matrixStorage.amgxStorage == "native";
+        result.rowMajorBlocks = provider == "amgx" || result.amgxNativeStorage;
         return result;
     }
     inline LinearSolveSettings ResolveLinear(const ImplicitSettings &settings)

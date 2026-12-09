@@ -55,8 +55,6 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(problem.Device().space == R::MemorySpace::CUDA && problem.HasAssembledOffDiagonal() &&
                                   problem.DiagonalMode() == DiagonalStorage::Block && problem.RowMajorBlocks() && problem.OffDiagonal().RowMajorBlocks() && problem.Components() >= 4 && problem.Components() <= 7,
                               "local AmgX requires native row-major assembled CUDA full 4/5/6/7 blocks");
-        DNDS_check_throw_info(!problem.HasNativeAMGXValues() || !problem.Space().Distributed() || MPIInfo(problem.Space().Communicator()).size == 1,
-                              "multi-rank local AmgX requires upload storage");
         const index rows = index(problem.Space().OwnedRows()), n = problem.Components();
         DNDS_check_throw_info(rows <= INT_MAX / n, "AmgX vector extent exceeds int32");
         const auto &pattern = problem.HostPattern();
@@ -68,9 +66,8 @@ namespace DNDS::Cauchy
         data.components = n;
         data.diagonalIdentity = problem.Diagonal().SharedStorage();
         data.offDiagonalIdentity = problem.OffDiagonal().Values().SharedStorage();
-        // AmgX's public ROW_MAJOR + separate-diagonal upload consumes the exact
-        // native DNDS blocks. It copies into its private provider storage; DNDS
-        // neither assembles another matrix nor transposes, filters or converts.
+        // Both modes use the owned principal graph and row-major blocks.
+        // Native attachment borrows this numeric range from the outer matrix.
         settings.blockFormat = Algebra::AmgXBlockFormat::RowMajor;
         const auto &weights = problem.GeometricWeights();
         settings.geometricAggregation = true;
@@ -107,12 +104,16 @@ namespace DNDS::Cauchy
                     cols.View()(i, 0) = columns(selected[i], 0);
                 }
             }
-            data.ownedSlots = hostSlots.To(problem.Device(), context);
-            data.ownedBlocks.emplace(R::RowLayout::Dense(index(selected.size()), n * n), problem.Device());
-            data.ownedBlocks->SetName("Cauchy/linear/amgx/localBlocks", DNDS_ALLOCATION_SITE());
-            data.ownedSlots->SetName("Cauchy/linear/amgx/localSlots", DNDS_ALLOCATION_SITE());
+            auto slots = hostSlots.To(problem.Device(), context);
             R::Array<real> localWeights(layout, problem.Device());
-            CUDA::GatherAMGSlots(context, *data.ownedSlots, weights, localWeights);
+            CUDA::GatherAMGSlots(context, slots, weights, localWeights);
+            if (!problem.HasNativeAMGXValues())
+            {
+                data.ownedSlots = std::move(slots);
+                data.ownedBlocks.emplace(R::RowLayout::Dense(index(selected.size()), n * n), problem.Device());
+                data.ownedBlocks->SetName("Cauchy/linear/amgx/localBlocks", DNDS_ALLOCATION_SITE());
+                data.ownedSlots->SetName("Cauchy/linear/amgx/localSlots", DNDS_ALLOCATION_SITE());
+            }
             data.provider->SetPattern(localOffsets, localColumns, int(n), true);
             data.provider->SetGeometricWeights(localWeights);
         }
@@ -140,16 +141,18 @@ namespace DNDS::Cauchy
         // AmgX is an explicit host-visible boundary. Drain host-progressed MPI
         // before its device-wide join; this provider has no stream API.
         engine.Synchronize();
-        const auto diagonal = problem.Diagonal().Read(stream.Context());
-#ifdef DNDS_USE_CUDA
-        if (data.ownedSlots)
-            CUDA::GatherAMGSlots(stream.Context(), *data.ownedSlots, problem.OffDiagonal().Values(), *data.ownedBlocks);
-#endif
-        const auto blocks = (data.ownedBlocks ? *data.ownedBlocks : problem.OffDiagonal().Values()).Read(stream.Context());
         if (problem.HasNativeAMGXValues())
             data.provider->AttachValues(stream.Context(), problem.NativeAMGXValues());
         else
+        {
+#ifdef DNDS_USE_CUDA
+            if (data.ownedSlots)
+                CUDA::GatherAMGSlots(stream.Context(), *data.ownedSlots, problem.OffDiagonal().Values(), *data.ownedBlocks);
+#endif
+            const auto diagonal = problem.Diagonal().Read(stream.Context());
+            const auto blocks = (data.ownedBlocks ? *data.ownedBlocks : problem.OffDiagonal().Values()).Read(stream.Context());
             data.provider->UpdateValuesBorrowed(stream.Context(), ScalarView(blocks.View()), ScalarView(diagonal.View()));
+        }
         data.diagonalEpoch = diagonalEpoch;
         data.offDiagonalEpoch = offEpoch;
         data.current = true;

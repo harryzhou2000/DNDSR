@@ -41,7 +41,53 @@ namespace CartesianTreeJacobianTest
                         CHECK(actual(i, j) == doctest::Approx(expected(i, j)).epsilon(tolerance).scale(1));
                 }
         }
-        void CheckBlocks(const C::LinearProblemContext &problem, const Oracle &oracle, double tolerance, bool projectionOnly, bool acm)
+        bool CheckNativeStorage(const C::LinearProblemContext &problem, R::ExecutionContext context)
+        {
+            const auto columns = problem.Columns();
+            const I owned = I(columns.size());
+            std::vector<int> ownedOffsets{0};
+            I ownedBlocks = 0, ghostBlocks = 0;
+            for (const auto &row : columns)
+            {
+                for (const I column : row)
+                    column < owned ? ++ownedBlocks : ++ghostBlocks;
+                ownedOffsets.push_back(int(ownedBlocks));
+            }
+            const auto &offDiagonal = problem.OffDiagonal();
+            const auto &partition = offDiagonal.Partition();
+            const bool mixed = ownedBlocks > 0 && ghostBlocks > 0;
+            CHECK(partition.ownedOffsets.empty() == !mixed);
+            if (mixed)
+            {
+                const auto offsets = partition.ownedOffsets.CopyTo(R::Device::Host(), context);
+                REQUIRE(offsets.size() == ownedOffsets.size());
+                for (size_t row = 0; row < ownedOffsets.size(); ++row)
+                    CHECK(offsets[row] == ownedOffsets[row]);
+                CHECK(partition.ghostBlocks == ghostBlocks);
+            }
+            CHECK(offDiagonal.Values().RowCount() == ownedBlocks + ghostBlocks);
+            const size_t blockBytes = size_t(problem.Components() * problem.Components()) * sizeof(double);
+            if (problem.Device() == R::Device::Host())
+            {
+                REQUIRE(problem.NativeCPUAMGOffDiagonal());
+                const auto &principal = *problem.NativeCPUAMGOffDiagonal();
+                CHECK(principal.RowCount() == ownedBlocks);
+                if (ownedBlocks)
+                    CHECK(principal.Storage().SameRange(offDiagonal.Values().Storage().Subspan(size_t(ghostBlocks) * blockBytes, size_t(ownedBlocks) * blockBytes)));
+            }
+            else
+            {
+                REQUIRE(problem.HasNativeAMGXValues());
+                const auto &principal = problem.NativeAMGXValues();
+                CHECK(principal.RowCount() == ownedBlocks + owned);
+                if (ownedBlocks)
+                    CHECK(principal.Storage().Subspan(0, size_t(ownedBlocks) * blockBytes).SameRange(offDiagonal.Values().Storage().Subspan(size_t(ghostBlocks) * blockBytes, size_t(ownedBlocks) * blockBytes)));
+                if (owned)
+                    CHECK(principal.Storage().Subspan(size_t(ownedBlocks) * blockBytes, size_t(owned) * blockBytes).SameRange(problem.Diagonal().Storage()));
+            }
+            return mixed;
+        }
+        void CheckBlocks(const C::LinearProblemContext &problem, const Oracle &oracle, double tolerance, bool projectionOnly, bool acm, bool native)
         {
             const auto columns = problem.Columns();
             const I width = problem.Components();
@@ -60,14 +106,22 @@ namespace CartesianTreeJacobianTest
             if (problem.HasAssembledOffDiagonal())
             {
                 const auto values = Read(problem.OffDiagonal().Values());
-                I flat = 0;
+                I ghostBlocks = 0;
+                for (const auto &row : columns)
+                    for (const I column : row)
+                        ghostBlocks += column >= I(columns.size());
+                I flat = 0, ownedOrdinal = 0, ghostOrdinal = 0;
                 for (I row = 0; row < I(columns.size()); ++row)
                     for (I slot = 0; slot < I(columns[size_t(row)].size()); ++slot, ++flat)
                     {
+                        // Decode the declared physical layout independently of
+                        // BlockColumnPartition::Slot and its borrowed views.
+                        const I physical = !native ? flat : columns[size_t(row)][size_t(slot)] < I(columns.size()) ? ghostBlocks + ownedOrdinal++
+                                                                                                                   : ghostOrdinal++;
                         Matrix block(width, width);
                         for (I i = 0; i < width; ++i)
                             for (I j = 0; j < width; ++j)
-                                block(i, j) = values(flat, problem.RowMajorBlocks() ? i * width + j : j * width + i);
+                                block(i, j) = values(physical, problem.RowMajorBlocks() ? i * width + j : j * width + i);
                         compare(row, slot, block);
                     }
             }
@@ -89,7 +143,7 @@ namespace CartesianTreeJacobianTest
         const bool device = backend == 2 && TestDevice() != R::Device::Host();
         INFO("implicit backend=", backend, ", CUDA=", device, ", ACM=", acm,
              ", block=", mode.full, ", evaluated=", mode.evaluated, ", row major=", mode.rowMajor,
-             ", physical BC derivative=", mode.physicalBoundary, ", Roe=", mode.roe, ", component subset=", mode.selected);
+             ", physical BC derivative=", mode.physicalBoundary, ", Roe=", mode.roe, ", component subset=", mode.selected, ", native AMG storage=", mode.native);
         auto settings = inputSettings;
         if (mode.roe)
         {
@@ -145,6 +199,7 @@ namespace CartesianTreeJacobianTest
         if (mode.rowMajor)
             storage.indices = C::LinearIndexStorage::Int32;
         storage.cpuAMG = mode.rowMajor && !device;
+        storage.amgxNativeStorage = mode.native;
         auto matrix = plan->BuildLinearProblem(state, mode.full ? C::DiagonalStorage::Block : C::DiagonalStorage::Entries,
                                                mode.evaluated ? C::OffDiagonalStorage::DirectEvaluated : C::OffDiagonalStorage::Assembled, storage);
         {
@@ -186,6 +241,15 @@ namespace CartesianTreeJacobianTest
         const double tolerance = acm ? 2e-7 : 4e-11;
         const auto columns = matrix->Columns();
         REQUIRE(I(columns.size()) == owned);
+        if (mode.native)
+        {
+            const I mixed = CheckNativeStorage(*matrix, lane.Context());
+            const I globalMixed = Global(mixed);
+            // The rotated 3D fixtures retain several active children on some
+            // ranks and remote neighbors, including the adaptive split walls.
+            if (geometry && geometry->physical.dim == 3 && !geometry->physical.axes.isApprox(Eigen::Matrix3d::Identity()) && DNDS::MPIInfo(MPI_COMM_WORLD).size > 1)
+                CHECK(globalMixed > 0);
+        }
         for (I row = 0; row < owned; ++row)
             if (!active[size_t(row)])
                 CHECK(columns[size_t(row)].empty());
@@ -221,7 +285,7 @@ namespace CartesianTreeJacobianTest
                     }
             }
             if (!mode.roe || mode.selected)
-                CheckBlocks(*matrix, oracle, tolerance, mode.roe, acm);
+                CheckBlocks(*matrix, oracle, tolerance, mode.roe, acm, mode.native);
         }
         if (mode.rowMajor)
         {

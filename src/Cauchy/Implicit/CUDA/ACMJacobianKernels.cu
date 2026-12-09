@@ -20,8 +20,9 @@ namespace DNDS::Cauchy::CUDA
             R::ArrayView<real, R::AccessBoundsChecks, R::FixedRows<C * C, C * C>> values;
             R::ArrayView<const index, R::AccessBoundsChecks, R::FixedRows<1>> offsets;
             bool rowMajorBlocks;
+            Algebra::BlockColumnPartitionView partition;
             __device__ index BlockNumber(index row) const { return offsets(row + 1, 0) - offsets(row, 0); }
-            __device__ auto operator()(index row, index slot) const { return values[offsets(row, 0) + slot]; }
+            __device__ auto operator()(index row, index slot) const { return values[partition.Slot(row, offsets(row, 0), slot)]; }
             __device__ real &Element(index row, index slot, index i, index j) const
             {
                 return (*this)(row, slot)[Algebra::DenseBlockEntry(i, j, C, rowMajorBlocks)];
@@ -36,7 +37,7 @@ namespace DNDS::Cauchy::CUDA
             __device__ explicit FixedRequest(const ACMJacobianInputT<Stencil> &source)
                 : ACMJacobianInputT<Stencil>(source), input{TightRows<C>(source.input.owned), TightRows<C>(source.input.ghost)},
                   diagonal(TightRows<C * C>(source.diagonal)),
-                  offDiagonal{TightRows<C * C>(source.offDiagonal.values), source.offDiagonal.offsets, source.offDiagonal.rowMajorBlocks} {}
+                  offDiagonal{TightRows<C * C>(source.offDiagonal.values), source.offDiagonal.offsets, source.offDiagonal.rowMajorBlocks, source.offDiagonal.partition} {}
         };
         template <int C, bool ScalarColumns = false, class Stencil>
         __global__ void AssembleACMFluxJacobianRows(ACMJacobianInputT<Stencil> request, LocalRowSelection rows, ACMJacobianStatusRows status, bool tight)

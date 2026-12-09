@@ -271,7 +271,7 @@ namespace DNDS::Cauchy
         const bool fullDiagonal = _diagonalStorage == DiagonalStorage::Block;
         const auto submit = [&](auto symbolic, const auto &blockOffsets)
         {
-            R::SubmitArrayBatch(engine, stream, [evaluator, right, source, destination, components, fullDiagonal, region, diagonalSlot, blocksSlot, jacobi, zero, options, rowMajorBlocks = _rowMajorBlocks, ownedRows = _space.OwnedRows(), selections = patternArrays.Selections()](R::ExecutionContext context, SpanView<const ReadRows> values, SpanView<const WriteRows> outputs, auto order, auto position, auto core, auto dependent, auto offsets, auto... symbolicViews)
+            R::SubmitArrayBatch(engine, stream, [evaluator, right, source, destination, components, fullDiagonal, region, diagonalSlot, blocksSlot, jacobi, zero, options, rowMajorBlocks = _rowMajorBlocks, partition = _offDiagonal ? _offDiagonal->Partition() : A::BlockColumnPartition{}, ownedRows = _space.OwnedRows(), selections = patternArrays.Selections()](R::ExecutionContext context, SpanView<const ReadRows> values, SpanView<const WriteRows> outputs, auto order, auto position, auto core, auto dependent, auto offsets, auto... symbolicViews)
                                 {
             const auto symbolicColumns = SymbolicColumns(symbolicViews...);
             const LinearPatternView pattern{symbolicColumns, order, position, core, dependent, index(ownedRows), selections};
@@ -279,7 +279,7 @@ namespace DNDS::Cauchy
             A::BlockMatrixArrayView<const real> blocks;
             if constexpr (std::is_same_v<std::remove_const_t<typename decltype(offsets)::value_type>, index>)
                 if (blocksSlot >= 0)
-                    blocks = {values[blocksSlot], offsets, components, rowMajorBlocks};
+                    blocks = {values[blocksSlot], offsets, components, rowMajorBlocks, partition.View(context.device)};
             if (context.device != R::Device::Host())
             {
 #ifdef DNDS_USE_CUDA

@@ -413,7 +413,7 @@ TEST_CASE("Spatial residual uses one managed schedule for inline worker and CUDA
             auto evaluated = plan.BuildLinearProblem(state, C::DiagonalStorage::Block, C::OffDiagonalStorage::DirectEvaluated);
             std::shared_ptr<C::LinearProblemContext> nativeAMG, uploadedAMG;
             std::unique_ptr<C::LocalAMGPreconditioner> nativePreconditioner, uploadedPreconditioner;
-            if (backend == 2 && mpi.size == 1 && scenario != 1 && DNDS::Algebra::AmgXPreconditioner::Available())
+            if (backend == 2 && scenario != 1 && DNDS::Algebra::AmgXPreconditioner::Available())
             {
                 C::LinearMatrixOptions storage;
                 storage.indices = C::LinearIndexStorage::Int32;

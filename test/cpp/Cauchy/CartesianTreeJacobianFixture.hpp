@@ -10,13 +10,13 @@ namespace CartesianTreeJacobianTest
     using namespace CartesianTreeCellTest;
     struct Mode
     {
-        bool full = true, evaluated = false, rowMajor = false, physicalBoundary = true, roe = false, selected = false;
+        bool full = true, evaluated = false, rowMajor = false, physicalBoundary = true, roe = false, selected = false, native = false;
     };
     inline std::vector<Mode> Modes(bool acm)
     {
         if (acm)
-            return {{true, false, false, true}, {true, false, true, false}, {true, false, false, true, false, true}};
-        return {{false, false, false, true}, {false, true, false, false}, {true, false, false, true}, {true, true, false, true}, {true, false, true, false}, {true, false, false, true, true, false}, {true, true, false, true, true, false}, {true, false, false, true, false, true}, {true, true, false, true, false, true}, {true, false, false, true, true, true}, {true, true, false, true, true, true}};
+            return {{true, false, false, true}, {true, false, true, false}, {true, false, false, true, false, true}, {true, false, true, false, false, false, true}};
+        return {{false, false, false, true}, {false, true, false, false}, {true, false, false, true}, {true, true, false, true}, {true, false, true, false}, {true, false, false, true, true, false}, {true, true, false, true, true, false}, {true, false, false, true, false, true}, {true, true, false, true, false, true}, {true, false, false, true, true, true}, {true, true, false, true, true, true}, {true, false, true, false, false, false, true}};
     }
     inline bool Selected(I column, bool acm) { return column != 1 && (acm || column != 3); }
     struct OracleRow

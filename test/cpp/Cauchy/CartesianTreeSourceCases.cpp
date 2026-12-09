@@ -124,12 +124,13 @@ namespace
     };
     Record Run(const T::C::PreparedDomainGeometry &source, const T::Geometry &g, T::C::DomainSettings settings,
                bool acm, int path, int backend, int matrixStyle = -1, bool zeroPolynomial = false,
-               bool roe = false, bool selected = false)
+               bool roe = false, bool selected = false, bool native = false)
     {
         const bool cuda = backend == 2 && T::TestDevice() != T::R::Device::Host();
         INFO("body force dim=", g.physical.dim, ", ACM=", acm, ", path=", path, ", backend=", backend,
              ", enabled=", settings.bodyForcing.enabled, ", Jacobian=", settings.implicit.sourceJacobianMode, ", matrix=", matrixStyle,
-             ", Roe=", roe, ", selected=", selected);
+             ", Roe=", roe, ", selected=", selected, ", native AMG storage=", native);
+        REQUIRE((!native || matrixStyle == 1));
         if (roe)
         {
             settings.numerics.flux = "Roe";
@@ -211,6 +212,7 @@ namespace
             T::C::LinearMatrixOptions options;
             options.rowMajorBlocks = rowMajor;
             options.indices = rowMajor ? T::C::LinearIndexStorage::Int32 : T::C::LinearIndexStorage::Int64;
+            options.amgxNativeStorage = native;
             auto matrix = plan.BuildLinearProblem(state, full ? T::C::DiagonalStorage::Block : T::C::DiagonalStorage::Entries,
                                                   evaluated ? T::C::OffDiagonalStorage::DirectEvaluated : T::C::OffDiagonalStorage::Assembled, options);
             T::R::Array<double> inverseTau(T::R::RowLayout::Dense(owned, 1), lane.Context().device);
@@ -357,6 +359,21 @@ namespace
                     const auto off = Run(source, g, Settings(g, acm, path, false, false), acm, path, backend, matrixStyle);
                     const auto on = Run(source, g, Settings(g, acm, path, true, record), acm, path, backend, matrixStyle);
                     CheckDifference(off, on, g, band, acm, matrixStyle);
+                    if (matrixStyle == 1)
+                    {
+                        const auto nativeOff = Run(source, g, Settings(g, acm, path, false, false), acm, path, backend,
+                                                   matrixStyle, false, false, false, true);
+                        const auto nativeOn = Run(source, g, Settings(g, acm, path, true, record), acm, path, backend,
+                                                  matrixStyle, false, false, false, true);
+                        CheckDifference(nativeOff, nativeOn, g, band, acm, matrixStyle);
+                        // Compare complete actions as well as source differences:
+                        // an identical off-diagonal packing error must not cancel.
+                        T::Check(nativeOff.diagonal, off.diagonal, 3e-11);
+                        T::Check(nativeOff.action, off.action, 3e-11);
+                        T::Check(nativeOn.diagonal, on.diagonal, 3e-11);
+                        T::Check(nativeOn.action, on.action, 3e-11);
+                        T::Check(nativeOn.derivative, on.derivative, 3e-12);
+                    }
                 }
             }
         if constexpr (dim == 2)
@@ -369,6 +386,18 @@ namespace
                     const auto on = Run(source, g, Settings(g, false, 0, true, selected), false, 0, backend,
                                         matrixStyle, false, true, selected);
                     CheckDifference(off, on, g, band, false, matrixStyle, selected);
+                    if (matrixStyle == 0)
+                    {
+                        const auto nativeOff = Run(source, g, Settings(g, false, 0, false, false), false, 0, backend,
+                                                   1, false, true, false, true);
+                        const auto nativeOn = Run(source, g, Settings(g, false, 0, true, false), false, 0, backend,
+                                                  1, false, true, false, true);
+                        CheckDifference(nativeOff, nativeOn, g, band, false, 1);
+                        T::Check(nativeOff.diagonal, off.diagonal, 3e-11);
+                        T::Check(nativeOff.action, off.action, 3e-11);
+                        T::Check(nativeOn.diagonal, on.diagonal, 3e-11);
+                        T::Check(nativeOn.action, on.action, 3e-11);
+                    }
                 }
     }
     template <int dim>

@@ -103,7 +103,7 @@ namespace DNDS::Cauchy
                     scratch->SubmitSource(work, engine, lane, state, output.Diagonal(), full, controls.residualScale, output.RowMajorBlocks());
             }
             auto blocks = output.OffDiagonal().Values();
-            R::SubmitArrays(engine, lane, [scratch, physics, active, profile = ResolveEquationPhysicsProfile(_data->equation), scale = controls.residualScale, mass = controls.physicalMass, rowMajor = output.RowMajorBlocks(), frame = _data->motion.At(time).KernelParameters(), physicalBoundary = controls.scalarBoundaryDerivative](auto where, auto owned, auto ghost, auto tau, auto radius, auto incoming, auto offsets, auto diagonal, auto blocks, auto status)
+            R::SubmitArrays(engine, lane, [scratch, physics, active, partition = output.OffDiagonal().Partition(), profile = ResolveEquationPhysicsProfile(_data->equation), scale = controls.residualScale, mass = controls.physicalMass, rowMajor = output.RowMajorBlocks(), frame = _data->motion.At(time).KernelParameters(), physicalBoundary = controls.scalarBoundaryDerivative](auto where, auto owned, auto ghost, auto tau, auto radius, auto incoming, auto offsets, auto diagonal, auto blocks, auto status)
                             {
                 const auto batches = scratch->stencil.VisitTyped([&](const auto &view)
                     { return JacobianRowBatches(view, owned.RowCount(), scratch->owner->settings.execution.overlap); });
@@ -121,7 +121,7 @@ namespace DNDS::Cauchy
                 q.incoming = incoming;
                 if (scratch->walls) q.wallMean = scratch->walls->View().cellMean;
                 q.diagonal = diagonal;
-                q.offDiagonal = {blocks,offsets,owned.Width(),rowMajor};
+                q.offDiagonal = {blocks,offsets,owned.Width(),rowMajor,partition.View(where.device)};
                 q.physicalInverseDt = mass;
                 q.profile = profile;
                 q.residualScale = scale;
@@ -263,7 +263,7 @@ namespace DNDS::Cauchy
         {
             // Array handles share storage; submission owns the write reservation.
             auto blocks = output.OffDiagonal().Values();
-            R::SubmitArrays(engine, stream, [scratch, owned, parameters, rowMajorBlocks = output.RowMajorBlocks()](R::ExecutionContext context, auto means, auto p, auto dp, auto radius, auto magnitudes, auto blocks, auto offsets, auto status)
+            R::SubmitArrays(engine, stream, [scratch, owned, parameters, partition = output.OffDiagonal().Partition(), rowMajorBlocks = output.RowMajorBlocks()](R::ExecutionContext context, auto means, auto p, auto dp, auto radius, auto magnitudes, auto blocks, auto offsets, auto status)
                             {
                 const auto batches = scratch->stencil.VisitTyped([&](const auto &view)
                     { return JacobianRowBatches(view, owned, scratch->owner->settings.execution.overlap); });
@@ -271,7 +271,7 @@ namespace DNDS::Cauchy
                 {
                 const CUDA::FrozenJacobianInputT<typename decltype(geometry)::StencilType> request{geometry, means, p, dp, radius, magnitudes, parameters};
                 for (const auto &rows : batches)
-                    CUDA::AssembleFrozenJacobian(context, request, rows, {blocks, offsets, parameters.components, rowMajorBlocks}, status);
+                    CUDA::AssembleFrozenJacobian(context, request, rows, {blocks, offsets, parameters.components, rowMajorBlocks, partition.View(context.device)}, status);
                 }); }, R::ReadAs<R::UniformTableRows>(values.means), R::ReadAs<R::TableRows>(values.pressure), R::ReadAs<R::TableRows>(values.pressureDerivative), R::ReadAs<R::TableRows>(values.radius), R::ReadAs<R::TableRows>(values.magnitudes), R::WriteAs<R::UniformTableRows>(blocks), R::ReadAs<R::FixedRows<1>>(output.OffDiagonal().OffsetArray()), R::WriteAs<R::FixedRows<1>>(scratch->assemblyStatus));
             scratch->AppendStatus(engine, stream, scratch->assemblyStatus);
         }

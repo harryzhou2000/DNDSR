@@ -1738,8 +1738,8 @@
                       },
                       "amgxStorage": {
                         "type": "string",
-                        "default": "upload",
-                        "description": "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies"
+                        "default": "native",
+                        "description": "Fine-grid storage for CPU AMG and CUDA AmgX. Native shares compact row-major owned blocks with the rank-local hierarchy. Upload packs or copies coefficients."
                       },
                       "indices": {
                         "type": "string",
@@ -2100,8 +2100,8 @@
                                     },
                                     "amgxStorage": {
                                       "type": "string",
-                                      "default": "upload",
-                                      "description": "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies"
+                                      "default": "native",
+                                      "description": "Fine-grid storage for CPU AMG and CUDA AmgX. Native shares compact row-major owned blocks with the rank-local hierarchy. Upload packs or copies coefficients."
                                     },
                                     "indices": {
                                       "type": "string",
@@ -4596,8 +4596,8 @@
                     },
                     "amgxStorage": {
                       "type": "string",
-                      "default": "upload",
-                      "description": "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies"
+                      "default": "native",
+                      "description": "Fine-grid storage for CPU AMG and CUDA AmgX. Native shares compact row-major owned blocks with the rank-local hierarchy. Upload packs or copies coefficients."
                     },
                     "indices": {
                       "type": "string",
@@ -4958,8 +4958,8 @@
                                   },
                                   "amgxStorage": {
                                     "type": "string",
-                                    "default": "upload",
-                                    "description": "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies"
+                                    "default": "native",
+                                    "description": "Fine-grid storage for CPU AMG and CUDA AmgX. Native shares compact row-major owned blocks with the rank-local hierarchy. Upload packs or copies coefficients."
                                   },
                                   "indices": {
                                     "type": "string",
@@ -7479,8 +7479,8 @@
                           },
                           "amgxStorage": {
                             "type": "string",
-                            "default": "upload",
-                            "description": "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies"
+                            "default": "native",
+                            "description": "Fine-grid storage for CPU AMG and CUDA AmgX. Native shares compact row-major owned blocks with the rank-local hierarchy. Upload packs or copies coefficients."
                           },
                           "indices": {
                             "type": "string",
@@ -7841,8 +7841,8 @@
                                         },
                                         "amgxStorage": {
                                           "type": "string",
-                                          "default": "upload",
-                                          "description": "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies"
+                                          "default": "native",
+                                          "description": "Fine-grid storage for CPU AMG and CUDA AmgX. Native shares compact row-major owned blocks with the rank-local hierarchy. Upload packs or copies coefficients."
                                         },
                                         "indices": {
                                           "type": "string",

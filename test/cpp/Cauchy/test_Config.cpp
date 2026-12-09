@@ -363,7 +363,7 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     settings.implicit.linear.amgxAggregateSize = 8;
     settings.implicit.linear.amgMaxLevels = 10;
     settings.implicit.linear.stopping = "fixedCount";
-    settings.implicit.linear.matrixStorage.amgxStorage = "native";
+    CHECK(C::NonlinearDetail::ResolveMatrixStorage(settings.implicit.linear).amgxNativeStorage);
     const auto restored = C::Json(settings).get<C::DomainSettings>();
     CHECK(restored.numerics.reconstructionSolver.UsesAMG());
     CHECK(restored.numerics.reconstructionSolver.amgxStorage == "native");
@@ -391,6 +391,21 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     settings.numerics.limiter = "none";
     domain.placement.ranks = {0, 1};
     CHECK_THROWS_WITH(C::ResolvedExecutionPlan::Resolve(domain), doctest::Contains("one CUDA rank"));
+    settings.numerics.reconstructionSolver.method = "relaxation";
+    if (DNDS::Algebra::AmgXPreconditioner::Available())
+        CHECK_NOTHROW(C::ResolvedExecutionPlan::Resolve(domain));
+    settings.execution = C::ExecutionSettings{};
+    settings.implicit.linear.method = "amg";
+    CHECK_NOTHROW(C::ResolvedExecutionPlan::Resolve(domain));
+    const auto storage = C::NonlinearDetail::ResolveMatrixStorage(settings.implicit.linear);
+    CHECK(storage.cpuAMG);
+    CHECK(storage.amgxNativeStorage);
+    CHECK(storage.rowMajorBlocks);
+    settings.implicit.linear.method = "gmres";
+    settings.implicit.linear.preconditioner = "amg";
+    CHECK(C::NonlinearDetail::ResolveMatrixStorage(settings.implicit.linear).amgxNativeStorage);
+    settings.implicit.linear.matrixStorage.amgxStorage = "upload";
+    CHECK_FALSE(C::NonlinearDetail::ResolveMatrixStorage(settings.implicit.linear).amgxNativeStorage);
 }
 TEST_CASE("Diagonal inverse refinement is opt-in and rejects unrelated inverse providers")
 {
@@ -462,6 +477,9 @@ TEST_CASE("Linear matrix storage round-trips independently and rejects hidden Am
     CHECK(restored.implicit.linear.matrixStorage.inverse.layout == "aosoa32");
     CHECK(restored.implicit.linear.matrixStorage.offDiagonal.layout == "aos");
     CHECK_NOTHROW(settings.implicit.Validate());
+    const auto jacobi = C::NonlinearDetail::ResolveMatrixStorage(linear);
+    CHECK_FALSE(jacobi.amgxNativeStorage);
+    CHECK_FALSE(jacobi.rowMajorBlocks);
     linear.method = "amgx";
     CHECK_THROWS_WITH(settings.implicit.Validate(), doctest::Contains("copy-free AmgX"));
     linear.matrixStorage.diagonal.layout = "aos";
