@@ -655,6 +655,8 @@ namespace DNDS::CFV::Detail
             // each requested class/level, not one numerical record per cell.
             const auto couplingRead = state->coupling.Read();
             const auto couplings = couplingRead.View();
+            const auto basisRead = state->faceBasis.Read();
+            const auto rows = basisRead.View();
             for (const auto &[canonicalRow, level] : systemLevels)
             {
                 const real side = std::ldexp(mesh.root.side, -int(level));
