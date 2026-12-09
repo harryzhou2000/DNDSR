@@ -246,6 +246,7 @@ namespace DNDS::Cauchy
         }
         return {
             {"categories", {{"output", outputFields}, {"steering", steeringFields}}},
+            {"snapshotOutputs", {"checkpoint", "visualization", "memory"}},
             {"boundaries", Json::array({"iteration", "step"})}};
     }
 
@@ -463,7 +464,7 @@ namespace DNDS::Cauchy
     }
 
     ControlUpdateRecord RunControl::EnqueueSnapshot(bool checkpoint, bool visualization,
-                                                    ControlBoundary applyAt)
+                                                    ControlBoundary applyAt, bool memory)
     {
         if (applyAt == ControlBoundary::Auto)
             applyAt = ControlBoundary::Step;
@@ -473,17 +474,19 @@ namespace DNDS::Cauchy
         record.kind = "snapshot";
         record.category = ToString(LiveConfigCategory::Output);
         record.applyAt = ToString(applyAt);
-        record.patch = {{"checkpoint", checkpoint}, {"visualization", visualization}};
-        if (!checkpoint && !visualization)
+        record.patch = {{"checkpoint", checkpoint}, {"visualization", visualization}, {"memory", memory}};
+        if ((!checkpoint && !visualization && !memory) ||
+            (memory && !_configuration.at("output").at("diagnostics").at("allocations").get<bool>()))
         {
             record.state = "rejected";
-            record.message = "snapshot request must enable checkpoint and/or visualization";
+            record.message = memory ? "memory snapshots require output.diagnostics.allocations at startup"
+                                    : "snapshot request must enable checkpoint, visualization, or memory";
             RecordUpdateLocked(record);
             return record;
         }
         record.state = "pending";
         record.message = "queued snapshot";
-        _pendingSnapshots.push_back({record.revision, applyAt, checkpoint, visualization});
+        _pendingSnapshots.push_back({record.revision, applyAt, checkpoint, visualization, memory});
         RecordUpdateLocked(record);
         return record;
     }
@@ -525,9 +528,11 @@ namespace DNDS::Cauchy
                     merged = req;
                 else
                 {
+                    TransitionUpdateLocked(merged->id, "snapshot", "coalesced", "included in snapshot " + std::to_string(req.id), 0, -1, -1);
                     merged->id = req.id;
                     merged->checkpoint = merged->checkpoint || req.checkpoint;
                     merged->visualization = merged->visualization || req.visualization;
+                    merged->memory = merged->memory || req.memory;
                 }
             }
             else

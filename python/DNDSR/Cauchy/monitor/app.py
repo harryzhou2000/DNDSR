@@ -235,11 +235,15 @@ def create_app(
         body = request.get_json(silent=True) or {}
         if not isinstance(body, dict):
             return jsonify({"error": "invalid_json"}), 400
+        if any(not isinstance(body[key], bool) for key in ("memory", "checkpoint", "visualization") if key in body):
+            return jsonify({"error": "invalid_json", "message": "snapshot selections must be booleans"}), 400
+        memory = body.get("memory", False)
         code, data = hub_catalog.send_snapshot(
             run_id,
-            checkpoint=bool(body.get("checkpoint", True)),
-            visualization=bool(body.get("visualization", True)),
+            checkpoint=body.get("checkpoint", not memory),
+            visualization=body.get("visualization", not memory),
             apply_at=str(body.get("applyAt", "step")),
+            memory=memory,
         )
         return jsonify(data), code
 

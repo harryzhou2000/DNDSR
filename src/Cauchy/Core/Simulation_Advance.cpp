@@ -204,7 +204,12 @@ namespace DNDS::Cauchy
                 group.reductions = &_controlReductions;
                 group.policy = _updatePolicy;
                 group.collectiveChecks = _nonlinearCollectiveChecks;
-                group.stopAfterCorrection = _stopAfterCorrection;
+                if (_stopAfterCorrection)
+                    group.stopAfterCorrection = [&]
+                    {
+                        const bool beforeUpdate = _updatePolicy->Descriptor().observation == NonlinearDetail::ResidualObservation::BeforeUpdate;
+                        return _stopAfterCorrection(description.stage, group.Iteration() + index(beforeUpdate));
+                    };
                 for (auto &session : sessions)
                     if (session)
                         group.domains.emplace_back(*session);

@@ -111,6 +111,7 @@ namespace DNDS::Cauchy
         bool AgreeTerminal() const;
         bool PublishIteration(bool terminal);
         bool FinishIteration();
+        index Iteration() const { return _iteration; }
         bool Interrupted() const { return _interrupted; }
         void RefreshInterfaces(int coupledStage, index iteration) const;
         void FinishInterfaces() const;

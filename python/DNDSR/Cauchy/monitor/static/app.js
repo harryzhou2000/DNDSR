@@ -545,6 +545,9 @@
 
     const schema = d.mutableSchema;
     const cfg = d.configuration;
+    const memory = $("chk-snap-memory");
+    memory.disabled = !online || !schema?.snapshotOutputs?.includes("memory") || !cfg?.output?.diagnostics?.allocations;
+    if (memory.disabled) memory.checked = false;
     const schemaKey = `${d.summary.runId}:${d.summary.appliedConfigRevision}:${online}`;
     if (schema && schemaKey !== state.renderedSchemaKey) {
       state.renderedSchemaKey = schemaKey;
@@ -917,6 +920,7 @@
           body: JSON.stringify({
             checkpoint: $("chk-snap-ckpt").checked,
             visualization: $("chk-snap-vis").checked,
+            memory: $("chk-snap-memory").checked,
             applyAt: $("sel-output-boundary").value,
           }),
         });

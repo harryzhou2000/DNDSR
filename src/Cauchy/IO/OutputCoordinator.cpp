@@ -189,9 +189,9 @@ namespace DNDS::Cauchy
             // A failed constructor has no Data destructor to withdraw them.
             InstallObservers();
             if (control)
-                simulation._stopAfterCorrection = [this]
+                simulation._stopAfterCorrection = [this](index stage, index completedIteration)
                 {
-                    iterationStop = PollControl(ControlBoundary::Iteration, false) == RunStop::Requested;
+                    iterationStop = PollControl(ControlBoundary::Iteration, false, stage, completedIteration) == RunStop::Requested;
                     return iterationStop;
                 };
             PublishStatus("running");
@@ -347,7 +347,7 @@ namespace DNDS::Cauchy
             PublishStatus("running");
         }
 
-        RunStop PollControl(ControlBoundary boundary, bool wallLimitReached)
+        RunStop PollControl(ControlBoundary boundary, bool wallLimitReached, index stage = -1, index completedIteration = -1)
         {
             if (pollInput)
                 pollInput();
@@ -411,21 +411,28 @@ namespace DNDS::Cauchy
 
             if (flags[2] != 0)
             {
-                int64_t snapEncoded[3]{};
+                int64_t snapEncoded[4]{};
                 if (mpi.rank == 0 && localSnapshot)
                 {
                     snapEncoded[0] = int64_t(localSnapshot->id);
                     snapEncoded[1] = int64_t(localSnapshot->checkpoint);
                     snapEncoded[2] = int64_t(localSnapshot->visualization);
+                    snapEncoded[3] = int64_t(localSnapshot->memory);
                 }
-                MPI_Bcast(snapEncoded, 3, MPI_INT64_T, 0, mpi.comm);
+                MPI_Bcast(snapEncoded, 4, MPI_INT64_T, 0, mpi.comm);
                 LiveSnapshotRequest agreedSnap{uint64_t(snapEncoded[0]), boundary,
-                                               snapEncoded[1] != 0, snapEncoded[2] != 0};
-                if (boundary == ControlBoundary::Step)
+                                               snapEncoded[1] != 0, snapEncoded[2] != 0, snapEncoded[3] != 0};
+                const bool atStep = boundary == ControlBoundary::Step;
+                const auto step = simulation.Step() + (atStep ? 0 : 1);
+                const auto token = (atStep ? OutputPlan::StepToken(step) : OutputPlan::InternalToken(step, stage, completedIteration)) +
+                                   "-live" + std::to_string(agreedSnap.id);
+                if (agreedSnap.memory)
+                    MPI::LocalStage(mpi, [&]
+                                    { ReportAllocations(token); });
+                if (atStep)
                 {
-                    const auto token = OutputPlan::StepToken(simulation.Step()) +
-                                       "-live" + std::to_string(agreedSnap.id);
-                    WriteSnapshot(token, agreedSnap.checkpoint, agreedSnap.visualization);
+                    if (agreedSnap.checkpoint || agreedSnap.visualization)
+                        WriteSnapshot(token, agreedSnap.checkpoint, agreedSnap.visualization);
                     if (control && mpi.rank == 0)
                         control->RecordAppliedSnapshot(agreedSnap.id, simulation.Step(), -1, -1);
                 }
@@ -434,11 +441,13 @@ namespace DNDS::Cauchy
                     if (agreedSnap.checkpoint && domains > 1)
                     {
                         if (mpi.rank == 0)
-                            logger->Warn("Internal iteration checkpoint requires a single domain; emitting visualization only");
+                            logger->Warn("Skipping requested internal checkpoint because it requires a single domain");
                         agreedSnap.checkpoint = false;
                     }
                     if (agreedSnap.checkpoint || agreedSnap.visualization)
                         pendingInternalSnapshot = agreedSnap;
+                    else if (agreedSnap.memory && control && mpi.rank == 0)
+                        control->RecordAppliedSnapshot(agreedSnap.id, step, stage, completedIteration);
                 }
             }
 
