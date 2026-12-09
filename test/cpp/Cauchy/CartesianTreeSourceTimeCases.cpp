@@ -32,7 +32,7 @@ namespace
             for (I col = 0; col < actual.cols(); ++col)
                 CHECK(std::memcmp(&actual(row, col), &expected(row, col), sizeof(double)) == 0);
     }
-    C::DomainSettings Settings(const T::Geometry &g, bool acm, bool enabled, int backend)
+    C::DomainSettings SourceTimeSettings(const T::Geometry &g, bool acm, bool enabled, int backend)
     {
         auto settings = T::Settings(g, acm);
         const bool device = backend == 2 && T::TestDevice() != T::R::Device::Host();
@@ -155,7 +155,7 @@ namespace
     };
     Spectrum SpectralRun(const C::PreparedDomainGeometry &source, const T::Geometry &g, bool acm, bool enabled, int backend)
     {
-        const auto settings = Settings(g, acm, enabled, backend);
+        const auto settings = SourceTimeSettings(g, acm, enabled, backend);
         C::DomainExecutionContext execution(settings.execution);
         auto &engine = execution.Engine();
         const auto &lane = execution.ComputeStream();
@@ -287,7 +287,7 @@ namespace
     {
         INFO("time dim=", dim, ", ACM=", acm, ", method=", method, ", steps=", steps, ", backend=", backend);
         const auto &g = fixture.geometry;
-        auto settings = Settings(g, acm, true, backend);
+        auto settings = SourceTimeSettings(g, acm, true, backend);
         settings.implicit.sourceJacobianMode = method == "trapz" ? "rhsQuadrature" : "center";
         C::DomainExecutionContext execution(settings.execution);
         auto &engine = execution.Engine();
@@ -431,7 +431,7 @@ namespace
         const auto &g = fixture.geometry;
         for (int backend : {0, 2})
         {
-            const auto settings = Settings(g, false, true, backend);
+            const auto settings = SourceTimeSettings(g, false, true, backend);
             C::DomainExecutionContext execution(settings.execution);
             auto &engine = execution.Engine();
             const auto &lane = execution.ComputeStream();
