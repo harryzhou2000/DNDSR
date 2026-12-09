@@ -7,6 +7,8 @@
 
 namespace DNDS::Physics::RANS
 {
+    NLOHMANN_JSON_SERIALIZE_ENUM(SADensityCorrection,
+                                 {{SADensityCorrection::Unknown, nullptr}, {SADensityCorrection::None, "None"}, {SADensityCorrection::CatrisAupoixCons, "CatrisAupoixCons"}})
     NLOHMANN_JSON_SERIALIZE_ENUM(SAHybridMode,
                                  {{SAHybridMode::Unknown, nullptr}, {SAHybridMode::DDES, "DDES"}, {SAHybridMode::IDDES, "IDDES"}, {SAHybridMode::WMLES, "WMLES"}, {SAHybridMode::DES97, "DES97"}, {SAHybridMode::DDES, 0}, {SAHybridMode::IDDES, 1}, {SAHybridMode::WMLES, 2}, {SAHybridMode::DES97, 3}})
 
@@ -20,6 +22,7 @@ namespace DNDS::Physics::RANS
         SAHybridMode desMode = SAHybridMode::IDDES;
         int saVersion = 0;
         bool saRotationCorrection = true, useQCR = false;
+        SADensityCorrection saDensityCorrection = SADensityCorrection::None;
         SAConfig sa;
         KOmegaConfig kOmega;
         KOmegaSSTConfig sst;
@@ -39,6 +42,10 @@ namespace DNDS::Physics::RANS
                                 });
             DNDS_FIELD(saVersion, "Euler SA variant: 0 current, 1 oldest legacy, 9001 historical sign-error reproduction");
             DNDS_FIELD(saRotationCorrection, "Euler SA-R production correction; supplied velocity is absolute");
+            config.field_schema(&T::saDensityCorrection, "saDensityCorrection",
+                                "SA density correction: None retains the original equations; CatrisAupoixCons applies conservative Catris–Aupoix diffusion on the nonnegative branch",
+                                []() -> nlohmann::ordered_json
+                                { return {{"type", "string"}, {"enum", {"None", "CatrisAupoixCons"}}, {"default", "None"}}; });
             DNDS_FIELD(useQCR, "Euler QCR correction of turbulent stress; disabled by default");
             config.field_section(&T::sa, "sa", "Spalart-Allmaras kernel controls");
             config.field_section(&T::kOmega, "kOmega", "Wilcox kernel controls");

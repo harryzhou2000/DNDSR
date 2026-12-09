@@ -16,6 +16,9 @@ namespace DNDS::Physics::RANS
             _kind = ModelKind::RealizableKE;
         else
             DNDS_check_throw_info(_settings.model == "none", "unknown RANS model: " + _settings.model);
+        DNDS_check_throw_info(_settings.saDensityCorrection == SADensityCorrection::None ||
+                                  (_kind == ModelKind::SA && _settings.saDensityCorrection == SADensityCorrection::CatrisAupoixCons),
+                              "CatrisAupoixCons requires SA and a valid saDensityCorrection selector");
         DNDS_check_throw_info(_kind != ModelKind::None || !_settings.useQCR, "QCR requires a RANS closure");
         const auto positive = [](real value)
         { return std::isfinite(value) && value > 0; };
@@ -33,7 +36,7 @@ namespace DNDS::Physics::RANS
                               "invalid RANS kernel limit");
         _parameters = {_kind, _settings.viscosityReference, _settings.turbulentPrandtl, _settings.turbulentSchmidt,
                        _settings.desScale, _settings.desMode, _settings.saVersion, _settings.saRotationCorrection,
-                       _settings.sa, _settings.kOmega, _settings.sst, sstProduction};
+                       _settings.sa, _settings.kOmega, _settings.sst, sstProduction, _settings.saDensityCorrection};
     }
     std::array<const char *, 2> Model::ComponentNames() const
     {
@@ -156,7 +159,8 @@ namespace DNDS::Physics::RANS
         switch (_kind)
         {
         case ModelKind::SA:
-            GetVisFlux_SA<3>(point.state, gradient, normal, _settings.viscosityReference, point.molecularViscosity, flux);
+            GetVisFlux_SA<3>(point.state, gradient, normal, _settings.viscosityReference, point.molecularViscosity, flux,
+                             _settings.saDensityCorrection);
             break;
         case ModelKind::KOmegaWilcox:
             GetVisFlux_KOWilcox<3>(point.state, gradient, normal, turbulentViscosity, point.wallDistance, point.molecularViscosity, flux, _settings.kOmega);
@@ -183,7 +187,7 @@ namespace DNDS::Physics::RANS
         case ModelKind::SA:
             GetSource_SA<3>(point.state, point.gradient, _settings.viscosityReference, point.molecularViscosity, point.gamma,
                             std::min(point.wallDistance, std::pow(veryLargeReal, 1. / 6.)), _settings.desScale, point.cellLength, _settings.desMode,
-                            source, _settings.saRotationCorrection, mode, _settings.sa, _settings.saVersion);
+                            source, _settings.saRotationCorrection, mode, _settings.sa, _settings.saVersion, _settings.saDensityCorrection);
             break;
         case ModelKind::KOmegaWilcox:
             GetSource_KOWilcox<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance, source, mode, _settings.kOmega);

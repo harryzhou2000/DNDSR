@@ -62,6 +62,19 @@ namespace DNDS::Physics::RANS
         DES97 = 3
     };
 
+    enum class SADensityCorrection
+    {
+        Unknown = -1,
+        None,
+        CatrisAupoixCons
+    };
+
+    DNDS_DEVICE_CALLABLE inline bool UseSACatrisAupoix(SADensityCorrection correction, real saState) noexcept
+    {
+        // Retain the existing recovery equations for negative SA iterates.
+        return correction == SADensityCorrection::CatrisAupoixCons && saState >= 0;
+    }
+
     /** @brief Spalart-Allmaras kernel configuration. */
     struct SAConfig
     {
@@ -238,7 +251,8 @@ namespace DNDS::Physics::RANS
     /// Other flux components are untouched; SA adds no isotropic normal stress.
     template <int dim, class TU, class TGradient, class TNormal, class TFlux>
     DNDS_DEVICE_CALLABLE void GetVisFlux_SA(const TU &state, const TGradient &primitiveGradient, const TNormal &normal,
-                                            real muRef, real molecularViscosity, TFlux &flux)
+                                            real muRef, real molecularViscosity, TFlux &flux,
+                                            SADensityCorrection densityCorrection = SADensityCorrection::None)
     {
         real fn = 1;
 #ifdef USE_NS_SA_NEGATIVE_MODEL
@@ -250,6 +264,13 @@ namespace DNDS::Physics::RANS
 #endif
         flux(dim + 2) = primitiveGradient.template block<dim, 1>(0, dim + 2).dot(normal) *
                         (molecularViscosity + state(dim + 2) * muRef * fn) / SA::sigma;
+        if (UseSACatrisAupoix(densityCorrection, state(dim + 2)))
+        {
+            // The solver transports rho*nuTilde/muRef. The physical face
+            // diffusion adds (nuTilde^2/2) grad(rho) before dividing by muRef.
+            const real scaledNu = state(dim + 2) / state(0);
+            flux(dim + 2) += (.5 * muRef * sqr(scaledNu) / SA::sigma) * primitiveGradient.template block<dim, 1>(0, 0).dot(normal);
+        }
     }
 
     /** @brief Wall-omega boundary condition coefficient for k-omega family models.
@@ -1107,6 +1128,7 @@ namespace DNDS::Physics::RANS
      *        0.5*(gradU.transpose()-gradU), in the caller's component frame.
      *        Null means the supplied gradients already use absolute velocity.
      *        Frame policy belongs to the caller, not this constitutive kernel.
+     * @param densityCorrection Optional conservative Catris–Aupoix density correction to diffusion.
      */
     template <int dim, class TU, class TDiffU, class TSource, bool Diagnose = true>
     DNDS_DEVICE_CALLABLE void GetSource_SAWithVorticity(TU &&UMeanXy, TDiffU &&DiffUxy, real muRef, real mufPhy, real gamma,
@@ -1116,7 +1138,8 @@ namespace DNDS::Physics::RANS
                                                         SAHybridMode DESMode,
                                                         TSource &source, int rotCor, int mode,
                                                         const SAConfig &saConfig,
-                                                        int SAVersion, const Eigen::Matrix<real, dim, dim> *vorticityCorrection)
+                                                        int SAVersion, const Eigen::Matrix<real, dim, dim> *vorticityCorrection,
+                                                        SADensityCorrection densityCorrection = SADensityCorrection::None)
     {
         const auto I4 = dim + 1;
 
@@ -1249,8 +1272,19 @@ namespace DNDS::Physics::RANS
         P = std::min(P, saConfig.productionLimit * std::abs(D));
 
         if (mode == 0)
-            source(I4 + 1) = UMeanXy(0) * (P - D + diffNu.squaredNorm() * cb2 / sigma) / muRef -
-                             (UMeanXy(I4 + 1) * fn * muRef + mufPhy) / (UMeanXy(0) * sigma) * diffRho.dot(diffNu) / muRef;
+        {
+            if (UseSACatrisAupoix(densityCorrection, UMeanXy(I4 + 1)))
+            {
+                // The nonlinear diffusion is |grad(sqrt(rho)*nuTilde)|^2.
+                // Its conservative form replaces the legacy density-gradient source.
+                const real rho = UMeanXy(0);
+                const Eigen::Matrix<real, dim, 1> correctedGradient = diffNu + (.5 * nuh / rho) * diffRho;
+                source(I4 + 1) = rho * (P - D + correctedGradient.squaredNorm() * cb2 / sigma) / muRef;
+            }
+            else
+                source(I4 + 1) = UMeanXy(0) * (P - D + diffNu.squaredNorm() * cb2 / sigma) / muRef -
+                                 (UMeanXy(I4 + 1) * fn * muRef + mufPhy) / (UMeanXy(0) * sigma) * diffRho.dot(diffNu) / muRef;
+        }
         else
             source(I4 + 1) = currentSAVersion
                                  ? -std::min(UMeanXy(0) * (std::min(P, 0.0) * 1 - D * 2) / muRef / (std::abs(UMeanXy(I4 + 1)) + verySmallReal), -verySmallReal)
@@ -1284,11 +1318,12 @@ namespace DNDS::Physics::RANS
     DNDS_DEVICE_CALLABLE void GetSource_SA(TU &&state, TDiffU &&gradient, real muRef, real viscosity, real gamma,
                                            real wallDistance, real cDES, real hMax, DESSelection desMode,
                                            TSource &source, int rotationCorrection, int mode,
-                                           const SAConfig &config, int version = 0)
+                                           const SAConfig &config, int version = 0,
+                                           SADensityCorrection densityCorrection = SADensityCorrection::None)
     {
         static_assert(std::is_same_v<DESSelection, SAHybridMode> || std::is_same_v<DESSelection, int>);
         GetSource_SAWithVorticity<dim, TU, TDiffU, TSource, Diagnose>(std::forward<TU>(state), std::forward<TDiffU>(gradient),
                                                                       muRef, viscosity, gamma, wallDistance, cDES, hMax, static_cast<SAHybridMode>(desMode),
-                                                                      source, rotationCorrection, mode, config, version, nullptr);
+                                                                      source, rotationCorrection, mode, config, version, nullptr, densityCorrection);
     }
 }

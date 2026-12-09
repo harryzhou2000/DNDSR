@@ -61,6 +61,7 @@ namespace DNDS::Physics::RANS
             return kind == ModelKind::None ? 0 : kind == ModelKind::SA ? 1
                                                                        : 2;
         }
+        SADensityCorrection saDensityCorrection = SADensityCorrection::None;
     };
     static_assert(std::is_trivially_copyable_v<PointParameters>);
 }

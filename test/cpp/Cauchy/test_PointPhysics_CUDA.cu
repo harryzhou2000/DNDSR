@@ -284,14 +284,23 @@ TEST_CASE("SA and k-omega CUDA point closures agree with canonical CPU source tr
         for (I iRow = 0; iRow < rows; ++iRow)
             write.View()(iRow, 0) = -1;
     }
-    for (const char *name : {"SA", "KOmegaWilcox", "KOmegaSST"})
+    const std::pair<const char *, P::SADensityCorrection> closures[]{
+        {"SA", P::SADensityCorrection::None},
+        {"SA", P::SADensityCorrection::CatrisAupoixCons},
+        {"KOmegaWilcox", P::SADensityCorrection::None},
+        {"KOmegaSST", P::SADensityCorrection::None},
+    };
+    for (const auto &[name, densityCorrection] : closures)
         for (int desMode = 0; desMode < 4; ++desMode)
         {
             CAPTURE(name);
             CAPTURE(desMode);
+            CAPTURE(int(densityCorrection));
             P::ModelSettings settings;
             settings.model = name;
             settings.viscosityReference = .004;
+            settings.saDensityCorrection = densityCorrection;
+            settings.sa.useFt2 = densityCorrection == P::SADensityCorrection::None;
             settings.desScale = desMode == 0 ? DNDS::veryLargeReal : .65;
             settings.desMode = static_cast<DNDS::Physics::RANS::SAHybridMode>(desMode);
             settings.sst.implicitAdditionalSinks = true;

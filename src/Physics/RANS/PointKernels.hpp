@@ -156,7 +156,8 @@ namespace DNDS::Physics::RANS
         switch (parameters.kind)
         {
         case ModelKind::SA:
-            GetVisFlux_SA<3>(point.state, gradient, normal, parameters.viscosityReference, point.molecularViscosity, flux);
+            GetVisFlux_SA<3>(point.state, gradient, normal, parameters.viscosityReference, point.molecularViscosity, flux,
+                             parameters.saDensityCorrection);
             break;
         case ModelKind::KOmegaWilcox:
             GetVisFlux_KOWilcox<3>(point.state, gradient, normal, turbulentViscosity, point.wallDistance, point.molecularViscosity, flux, parameters.kOmega);
@@ -197,7 +198,8 @@ namespace DNDS::Physics::RANS
         case ModelKind::SA:
             GetSource_SA<3, State, Gradient, Source, false>(point.state, point.gradient, parameters.viscosityReference, point.molecularViscosity, point.gamma,
                                                             std::min(point.wallDistance, std::pow(veryLargeReal, 1. / 6.)), parameters.desScale, point.cellLength, parameters.desMode,
-                                                            source, parameters.saRotationCorrection, mode, parameters.sa, parameters.saVersion);
+                                                            source, parameters.saRotationCorrection, mode, parameters.sa, parameters.saVersion,
+                                                            parameters.saDensityCorrection);
             break;
         case ModelKind::KOmegaWilcox:
             GetSource_KOWilcox<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance, source, mode, parameters.kOmega);

@@ -59,6 +59,66 @@ TEST_CASE("Shared SA property and diffusion extraction preserves the Euler formu
     }
 }
 
+TEST_CASE("Conservative Catris-Aupoix SA diffusion uses the density-weighted gradient")
+{
+    auto point = Fixture();
+    R::ModelSettings settings;
+    settings.model = "SA";
+    settings.viscosityReference = .004;
+    settings.sa.useFt2 = false;
+    const R::Model standard(settings);
+    settings.saDensityCorrection = R::SADensityCorrection::CatrisAupoixCons;
+    const nlohmann::ordered_json encoded = settings;
+    CHECK(encoded.at("saDensityCorrection") == "CatrisAupoixCons");
+    const R::Model corrected(encoded.get<R::ModelSettings>());
+    const auto parameters = corrected.KernelParameters();
+    const Eigen::Vector3d normal = Eigen::Vector3d(1, 2, -1).normalized();
+    const double muRef = settings.viscosityReference;
+    constexpr double sigma = 2. / 3., cb2 = .622;
+    const double rho = point.state[0], nu = point.state[5] * muRef / rho, rootRho = std::sqrt(rho);
+    for (bool varyingNu : {true, false})
+    {
+        if (!varyingNu)
+            point.gradient.col(5) = (point.state[5] / rho) * point.gradient.col(0);
+        const Eigen::Vector3d gRho = point.gradient.col(0);
+        const Eigen::Vector3d gNu = (muRef * point.gradient.col(5) - nu * gRho) / rho;
+        const Eigen::Vector3d gWeighted = rootRho * gNu + (nu / (2 * rootRho)) * gRho;
+        const double mu = point.molecularViscosity;
+        const double expectedFlux = (mu * gNu + rootRho * nu * gWeighted).dot(normal) / (sigma * muRef);
+        const double expectedSourceChange = (cb2 * (gWeighted.squaredNorm() - rho * gNu.squaredNorm()) +
+                                             (mu / rho + nu) * gRho.dot(gNu)) /
+                                            (sigma * muRef);
+        const double mut = standard.Transport(point).viscosity;
+        CHECK(corrected.Transport(point).viscosity == mut);
+        const auto flux = R::TryDiffusionFlux(parameters, point, normal, mut);
+        const auto source = R::TrySource(parameters, point, 0);
+        REQUIRE(bool(flux));
+        REQUIRE(bool(source));
+        Near(flux.value[0], expectedFlux);
+        Near(corrected.DiffusionFlux(point, normal, mut)[0], expectedFlux);
+        Near(source.value[0], standard.Source(point)[0] + expectedSourceChange);
+        Near(corrected.Source(point)[0], source.value[0]);
+        CHECK(corrected.ImplicitSourceDiagonal(point)[0] == standard.ImplicitSourceDiagonal(point)[0]);
+    }
+    auto checkUnchanged = [&]
+    {
+        const double mut = standard.Transport(point).viscosity;
+        Near(corrected.DiffusionFlux(point, normal, mut)[0], standard.DiffusionFlux(point, normal, mut)[0]);
+        Near(corrected.Source(point)[0], standard.Source(point)[0]);
+    };
+    point = Fixture();
+    point.gradient.col(0).setZero();
+    checkUnchanged();
+    point = Fixture();
+    point.state[5] *= -1;
+    checkUnchanged();
+    settings.model = "KOmegaSST";
+    CHECK_THROWS(R::Model{settings});
+    settings.model = "SA";
+    settings.saDensityCorrection = nlohmann::ordered_json("invalid").get<R::SADensityCorrection>();
+    CHECK_THROWS(R::Model{settings});
+}
+
 TEST_CASE("RANS adapter dispatch retains source and destruction diagonal conventions")
 {
     const auto point = Fixture();

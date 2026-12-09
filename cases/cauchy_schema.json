@@ -237,6 +237,15 @@
                     "default": true,
                     "description": "Euler SA-R production correction; supplied velocity is absolute"
                   },
+                  "saDensityCorrection": {
+                    "type": "string",
+                    "enum": [
+                      "None",
+                      "CatrisAupoixCons"
+                    ],
+                    "default": "None",
+                    "description": "SA density correction: None retains the original equations; CatrisAupoixCons applies conservative Catris–Aupoix diffusion on the nonnegative branch"
+                  },
                   "useQCR": {
                     "type": "boolean",
                     "default": false,
@@ -3094,6 +3103,15 @@
                   "type": "boolean",
                   "default": true,
                   "description": "Euler SA-R production correction; supplied velocity is absolute"
+                },
+                "saDensityCorrection": {
+                  "type": "string",
+                  "enum": [
+                    "None",
+                    "CatrisAupoixCons"
+                  ],
+                  "default": "None",
+                  "description": "SA density correction: None retains the original equations; CatrisAupoixCons applies conservative Catris–Aupoix diffusion on the nonnegative branch"
                 },
                 "useQCR": {
                   "type": "boolean",
@@ -5977,6 +5995,15 @@
                         "type": "boolean",
                         "default": true,
                         "description": "Euler SA-R production correction; supplied velocity is absolute"
+                      },
+                      "saDensityCorrection": {
+                        "type": "string",
+                        "enum": [
+                          "None",
+                          "CatrisAupoixCons"
+                        ],
+                        "default": "None",
+                        "description": "SA density correction: None retains the original equations; CatrisAupoixCons applies conservative Catris–Aupoix diffusion on the nonnegative branch"
                       },
                       "useQCR": {
                         "type": "boolean",

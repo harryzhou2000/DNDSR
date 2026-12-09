@@ -12,6 +12,8 @@ namespace DNDS::Cauchy::CheckpointMetadata
         // Only the inactive default normalizes away; true remains physical.
         if (model.is_object() && !model.value("useQCR", false))
             model.erase("useQCR");
+        if (model.is_object() && model.value("saDensityCorrection", std::string{"None"}) == "None")
+            model.erase("saDensityCorrection");
         if (model.contains("desMode"))
             model["desMode"] = model["desMode"].get<Physics::RANS::SAHybridMode>();
     }
