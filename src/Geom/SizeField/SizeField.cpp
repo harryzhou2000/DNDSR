@@ -19,6 +19,17 @@ namespace DNDS::Geom::Sizing
                                           box.lower[axis] <= box.upper[axis],
                                       "invalid size query/region box");
         }
+        template <int dim>
+        struct ConstantProvider
+        {
+            SizeEnvelope value;
+
+            SizeEnvelope operator()(const AxisAlignedBox<dim> &query) const
+            {
+                ValidateBox(query);
+                return value;
+            }
+        };
     }
 
     template <int dim>
@@ -26,11 +37,15 @@ namespace DNDS::Geom::Sizing
     {
         static_assert(dim == 2 || dim == 3);
         ValidateSize(size);
-        return [size, version](const AxisAlignedBox<dim> &query)
-        {
-            ValidateBox(query);
-            return SizeEnvelope{size, size, version};
-        };
+        return ConstantProvider<dim>{{size, size, version}};
+    }
+
+    template <int dim>
+    std::optional<SizeEnvelope> ConstantEnvelope(const SizeField<dim> &field)
+    {
+        if (const auto *provider = field.template target<ConstantProvider<dim>>())
+            return provider->value;
+        return std::nullopt;
     }
 
     template <int dim>
@@ -84,8 +99,18 @@ namespace DNDS::Geom::Sizing
     {
         static_assert(dim == 2 || dim == 3);
         DNDS_check_throw_info(!providers.empty(), "minimum size field has no providers");
+        double minimum = std::numeric_limits<double>::infinity();
+        bool constant = true;
         for (const auto &provider : providers)
+        {
             DNDS_check_throw_info(provider, "empty size provider");
+            if (const auto value = ConstantEnvelope<dim>(provider))
+                minimum = std::min(minimum, value->lower);
+            else
+                constant = false;
+        }
+        if (constant)
+            return ConstantSize<dim>(minimum, version);
         return [providers = std::move(providers), version](const AxisAlignedBox<dim> &query)
         {
             ValidateBox(query);
@@ -104,6 +129,8 @@ namespace DNDS::Geom::Sizing
 
     template SizeField<2> ConstantSize<2>(double, uint64_t);
     template SizeField<3> ConstantSize<3>(double, uint64_t);
+    template std::optional<SizeEnvelope> ConstantEnvelope<2>(const SizeField<2> &);
+    template std::optional<SizeEnvelope> ConstantEnvelope<3>(const SizeField<3> &);
     template SizeField<2> BoxSize<2>(AxisAlignedBox<2>, double, double, uint64_t);
     template SizeField<3> BoxSize<3>(AxisAlignedBox<3>, double, double, uint64_t);
     template SizeField<2> RegionSize<2>(AnalyticRegion, double, double, uint64_t);

@@ -3,6 +3,7 @@
 #include "Geom/Geometry/AxisAlignedBox.hpp"
 #include "Geom/Geometry/AnalyticRegion.hpp"
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace DNDS::Geom::Sizing
@@ -23,6 +24,9 @@ namespace DNDS::Geom::Sizing
     // so caller-selected numerical fast-math cannot erase NaN admission checks.
     template <int dim>
     SizeField<dim> ConstantSize(double size, uint64_t version = 1);
+    /// Present only for factory-certified, spatially constant fields.
+    template <int dim>
+    std::optional<SizeEnvelope> ConstantEnvelope(const SizeField<dim> &field);
     template <int dim>
     SizeField<dim> BoxSize(AxisAlignedBox<dim> region, double inside, double outside, uint64_t version = 1);
     template <int dim>

@@ -345,20 +345,23 @@ namespace DNDS::Geom::Cartesian
                 for (index row = 0; row < space.Cells().NumOwned(); ++row)
                 {
                     const auto key = tree.OwnedNode(row);
-                    const auto box = geometry.CellBounds(key);
                     auto &record = records[size_t(row)];
                     // Lowest ID wins within each certificate class; any whole
                     // Inside certificate wins over a lower-ID Uncertain one.
-                    for (const auto &body : bodies)
+                    if (!bodies.empty())
                     {
-                        const auto relation = SolidDetail::Query(body, box);
-                        if (relation == RegionBoxRelation::Inside)
+                        const auto box = geometry.CellBounds(key);
+                        for (const auto &body : bodies)
                         {
-                            record = {body.id, body.zone, SolidCellKind::Hole};
-                            break;
+                            const auto relation = SolidDetail::Query(body, box);
+                            if (relation == RegionBoxRelation::Inside)
+                            {
+                                record = {body.id, body.zone, SolidCellKind::Hole};
+                                break;
+                            }
+                            if (relation == RegionBoxRelation::Uncertain && record.kind == SolidCellKind::Fluid)
+                                record = {body.id, body.zone, SolidCellKind::ForcingBand};
                         }
-                        if (relation == RegionBoxRelation::Uncertain && record.kind == SolidCellKind::Fluid)
-                            record = {body.id, body.zone, SolidCellKind::ForcingBand};
                     }
                     active[size_t(row)] = record.IsActive();
                     if (!record.IsActive())

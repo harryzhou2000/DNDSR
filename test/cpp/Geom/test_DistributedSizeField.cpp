@@ -31,6 +31,42 @@ static void Compare(const D::DistributedDyadicTree<dim> &a, const D::Distributed
         CHECK(ra.View()(row, 0).key == rb.View()(row, 0).key);
 }
 
+TEST_CASE("Certified constant sizing preserves opaque provider placement and avoids world boxes")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    C::CartesianRoot<2> root;
+    root.side = 10;
+    root.origin = {-5., -5.};
+    root.axes = {{{.8, -.6}, {.6, .8}}};
+    C::SizeUpdateSettings settings{.625, 4, false, true, 4};
+    const auto field = C::MinimumSizeField<2>({C::ConstantSize<2>(2.), C::ConstantSize<2>(1.25)}, 7);
+    C::SizeField<2> opaque = [field](const auto &box)
+    { return field(box); };
+    REQUIRE(G::Sizing::ConstantEnvelope<2>(field).has_value());
+    CHECK_FALSE(G::Sizing::ConstantEnvelope<2>(C::MinimumSizeField<2>({field, opaque}, 7)).has_value());
+    for (auto order : {D::SfcOrdering::Hilbert, D::SfcOrdering::Morton})
+    {
+        C::SizeUpdateCounters known, general, dirty;
+        std::optional<C::SizeEvaluation<2>> final;
+        const auto a = C::InitializeTree<2>(context, 6, order, root, field, 7, settings, &known, {}, &final);
+        const auto b = C::InitializeTree<2>(context, 6, order, root, opaque, 7, settings, &general);
+        REQUIRE(final.has_value());
+        CHECK_NOTHROW(final->ValidateFor(a, root, 7));
+        CHECK(known.localWorldBoxes == 0);
+        CHECK(known.localConstantEvaluations == general.localProviderCalls);
+        CHECK(general.localWorldBoxes == general.localProviderCalls);
+        CHECK(a.Generation() == b.Generation());
+        CHECK(a.Directory().Cuts() == b.Directory().Cuts());
+        REQUIRE(a.OwnedCount() == b.OwnedCount());
+        for (DNDS::index row = 0; row < a.OwnedCount(); ++row)
+            CHECK(a.OwnedNode(row) == b.OwnedNode(row));
+        settings.fullScan = false;
+        C::PrepareSizeUpdate<2>(a, root, opaque, 7, settings, {{{-1., -1.}, {1., 1.}}}, &dirty);
+        CHECK(dirty.localWorldBoxes == uint64_t(a.OwnedCount()));
+        CHECK_THROWS(C::InitializeTree<2>(context, 6, order, root, field, 8, settings));
+    }
+}
+
 TEST_CASE("Cartesian mesh and size providers agree on signed zero in root coordinates")
 {
     const auto context = R::CommunicationContext::Duplicate(mpi.comm);
