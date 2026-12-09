@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CFV/Math/CartesianTaylorBasis.hpp"
-#include "Geom/Cartesian/CartesianMeshView.hpp"
+#include "CFV/Plans/CartesianPointGeometryView.hpp"
 
 namespace DNDS::CFV
 {
@@ -11,7 +11,7 @@ namespace DNDS::CFV
     template <int dim>
     struct CartesianPointBasisView
     {
-        Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
+        CartesianPointGeometryView<dim> mesh;
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
         Runtime::ArrayView<const uint8_t> active;
         /// One normalized table for each box-side/full-or-half patch, shared

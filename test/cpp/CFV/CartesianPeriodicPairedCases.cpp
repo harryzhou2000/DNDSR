@@ -52,8 +52,12 @@ namespace
         storedGeometry.expanded.physical.dim = dim;
         auto meanA = residentA.BuildField(N::Q::Components), meanB = residentB.BuildField(N::Q::Components);
         auto inputA = a.BuildCoefficients(N::Q::Components), inputB = b.BuildCoefficients(N::Q::Components);
-        auto outputA = a.BuildCoefficients(N::Q::Components), outputB = b.BuildCoefficients(N::Q::Components);
-        auto rhsA = a.BuildCoefficients(N::Q::Components), rhsB = b.BuildCoefficients(N::Q::Components);
+        // The unstructured raw linear/RHS/inverse wrappers are CPU-only.
+        // Compare the Cartesian resident path to that host reference; keep
+        // supported sweeps, WBAP and gradients paired on the selected device.
+        auto rawMeanB = stored.BuildField(N::Q::Components), rawInputB = storedHost.BuildCoefficients(N::Q::Components);
+        auto outputA = a.BuildCoefficients(N::Q::Components), outputB = storedHost.BuildCoefficients(N::Q::Components);
+        auto rhsA = a.BuildCoefficients(N::Q::Components), rhsB = storedHost.BuildCoefficients(N::Q::Components);
         const auto coefficients = N::Coefficients(geometry, degree);
         auto storedCoefficients = N::Coefficients(storedGeometry, degree);
         for (I row = 0; row < storedCoefficients.rows(); ++row)
@@ -64,7 +68,10 @@ namespace
         S::Upload(meanB, N::Means(storedGeometry));
         S::Upload(inputA, coefficients.topRows(geometry.materialCells));
         S::Upload(inputB, storedCoefficients);
+        S::Upload(rawMeanB, N::Means(storedGeometry));
+        S::Upload(rawInputB, storedCoefficients);
         const auto boundaryA = a.BuildBoundaryValues(N::Q::Components), boundaryB = b.BuildBoundaryValues(N::Q::Components);
+        const auto rawBoundaryB = storedHost.BuildBoundaryValues(N::Q::Components);
         const auto compare = [&](const auto &left, const auto &right, bool coefficient)
         {
             const auto x = S::P::Read(left), y = S::P::Read(right);
@@ -79,13 +86,13 @@ namespace
                 }
         };
         a.ApplyLinearOperator(inputA, outputA);
-        b.ApplyLinearOperator(inputB, outputB);
+        storedHost.ApplyLinearOperator(rawInputB, outputB);
         compare(outputA.Owned(), outputB.Owned(), false);
         a.BuildRightHandSide(meanA, boundaryA, rhsA);
-        b.BuildRightHandSide(meanB, boundaryB, rhsB);
+        storedHost.BuildRightHandSide(rawMeanB, rawBoundaryB, rhsB);
         compare(rhsA.Owned(), rhsB.Owned(), false);
         a.ApplyLocalPreconditioner(rhsA, outputA);
-        b.ApplyLocalPreconditioner(rhsB, outputB);
+        storedHost.ApplyLocalPreconditioner(rhsB, outputB);
         compare(outputA.Owned(), outputB.Owned(), true);
         auto workA = a.BuildWorkspace(N::Q::Components), workB = b.BuildWorkspace(N::Q::Components);
         a.DoReconstructionIterTo(meanA, inputA, workA, boundaryA);

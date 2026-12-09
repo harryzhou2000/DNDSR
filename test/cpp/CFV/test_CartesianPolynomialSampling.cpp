@@ -18,6 +18,71 @@ namespace
     using I = DNDS::index;
     constexpr double Sentinel = 17;
 
+    template <int dim>
+    void CheckPointGeometry(const F::CartesianPointGeometryView<dim> &point,
+                            const P::G::Cartesian::CartesianMeshKernelView<dim> &mesh)
+    {
+        CHECK_NOTHROW(point.ValidateDevice(R::Device::Host()));
+        CHECK(point.publicationIdentity == mesh.publicationIdentity);
+        CHECK(point.cellKeys.data == mesh.cellKeys.data);
+        CHECK(point.faceCells.data == mesh.faceCells.data);
+        CHECK(point.parentMaps.data == mesh.parentMaps.data);
+        CHECK(point.ownedCells == mesh.ownedCells);
+        CHECK(point.ownedFaces == mesh.ownedFaces);
+        CHECK(point.Geometry().publicationIdentity == mesh.publicationIdentity);
+        for (I cell = 0; cell < mesh.localCells; ++cell)
+        {
+            CHECK(point.CellCenter(cell) == mesh.CellCenter(cell));
+            CHECK(point.CellSide(cell) == mesh.CellSide(cell));
+        }
+        for (I face = 0; face < mesh.localFaces; ++face)
+            for (unsigned side = 0; side < 2; ++side)
+            {
+                CHECK(point.FaceCells(face)[side] == mesh.FaceCells(face)[side]);
+                if (mesh.FaceCells(face)[side] != DNDS::UnInitIndex)
+                {
+                    const auto expected = mesh.FaceInParent(face, side), actual = point.FaceInParent(face, side);
+                    CHECK(actual.boxSide == expected.boxSide);
+                    CHECK(actual.subface == expected.subface);
+                    CHECK(actual.orientation == expected.orientation);
+                }
+            }
+        // Point/basis readers retain only three borrowed arrays. Unrelated
+        // incidence placement cannot become an implicit admission dependency.
+        auto unrelated = mesh;
+        unrelated.cellFaces.device = R::Device::CUDA(0);
+        unrelated.cellFaceBits.device = R::Device::CUDA(0);
+        unrelated.faceKeys.device = R::Device::CUDA(0);
+        CHECK_NOTHROW(F::CartesianPointGeometryView<dim>::From(unrelated).ValidateDevice(R::Device::Host()));
+        for (int defect = 0; defect < 10; ++defect)
+        {
+            INFO("point geometry admission defect=", defect);
+            auto invalid = point;
+            if (defect == 0)
+                invalid.publicationIdentity = nullptr;
+            if (defect == 1)
+                invalid.ownedCells = invalid.localCells + 1;
+            if (defect == 2)
+                invalid.ownedFaces = invalid.localFaces + 1;
+            if (defect == 3)
+                invalid.cellKeys.width = dim;
+            if (defect == 4)
+                invalid.faceCells.width = 1;
+            if (defect == 5)
+                invalid.parentMaps.width = 2;
+            if (defect == 6)
+                invalid.cellKeys.device = R::Device::CUDA(0);
+            if (defect == 7)
+                ++invalid.cellKeys.rows;
+            if (defect == 8)
+                ++invalid.faceCells.rows;
+            if (defect == 9)
+                ++invalid.parentMaps.rows;
+            CHECK_THROWS(invalid.ValidateDevice(R::Device::Host()));
+        }
+        CHECK_NOTHROW(point.ValidateDevice(R::Device::Host()));
+    }
+
     std::set<uint64_t> ReconstructionAllocations()
     {
         std::set<uint64_t> result;
@@ -151,6 +216,8 @@ namespace
                         cartesian = true;
                         CHECK(view.modes == polynomial.Modes());
                         CHECK(view.availableDerivatives == polynomial.Modes() + 1);
+                        const auto geometry = space.Mesh().AcquireRead();
+                        CheckPointGeometry(view.mesh, geometry.View());
                     } });
                 CHECK(cartesian);
                 CHECK_THROWS(read.HostView());

@@ -230,7 +230,7 @@ namespace CartesianPeriodicTest
             return result;
         };
         const std::array<std::array<I, 3>, 8> vertices{{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}}};
-        G::Elem::Element element(dim == 2 ? G::Elem::Quad4 : G::Elem::Hex8);
+        G::Elem::Element element{dim == 2 ? G::Elem::Quad4 : G::Elem::Hex8};
         std::vector<std::vector<I>> cones, boundaries;
         std::vector<std::vector<G::NodePeriodicBits>> bits, boundaryBits;
         std::vector<int> zones;

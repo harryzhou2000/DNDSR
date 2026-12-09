@@ -14,7 +14,7 @@ namespace DNDS::CFV::Detail
         template <int dim>
         struct SampleArguments
         {
-            using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
+            using Mesh = CartesianPointGeometryView<dim>;
             decltype(Mesh::cellKeys) keys;
             decltype(Mesh::root) root;
             unsigned height;

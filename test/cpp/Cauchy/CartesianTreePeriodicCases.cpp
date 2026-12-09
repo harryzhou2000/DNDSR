@@ -173,7 +173,7 @@ namespace
                 {
                     right = left;
                     const int first = acm ? 0 : 1;
-                    right.segment<3>(first) -= 2 * left.segment<3>(first).dot(normal) * normal;
+                    right.template segment<3>(first) -= 2 * left.template segment<3>(first).dot(normal) * normal;
                 }
                 result.row(row) -= face.Area(root) * X::Flux(left, right, normal, acm).transpose();
             }

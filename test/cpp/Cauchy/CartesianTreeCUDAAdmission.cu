@@ -1,6 +1,8 @@
 #include "CartesianTreeFixture.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels.hpp"
+#include "Cauchy/Discretization/CUDA/FiniteVolumeBoundaryKernels.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
+#include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
 
 namespace
@@ -8,6 +10,14 @@ namespace
     namespace T = CartesianTreeCauchyTest;
     namespace K = DNDS::Cauchy::CUDA;
     namespace F = DNDS::CFV;
+    // Boundary requests embed their point basis by value. This guard covers
+    // both Cartesian dimensions without raising the shared launch budget or
+    // adding a device metadata upload to each boundary update.
+    static_assert([]
+                  {
+        T::R::CheckKernelArgumentBudget<K::BoundaryTraceRequestT<T::C::CartesianFiniteVolumeStencilView<2>>>();
+        T::R::CheckKernelArgumentBudget<K::BoundaryTraceRequestT<T::C::CartesianFiniteVolumeStencilView<3>>>();
+        return true; }());
     template <class Value>
     T::R::Array<Value> Filled(T::I rows, T::I width, const Value &value, T::R::ExecutionContext context)
     {
