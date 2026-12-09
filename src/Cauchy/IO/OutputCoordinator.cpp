@@ -121,6 +121,7 @@ namespace DNDS::Cauchy
         OutputControllerState state;
         std::shared_ptr<OperationalLogger> logger;
         std::vector<std::unique_ptr<ProgressOutputController>> progress;
+        std::vector<index> allocationWarmup;
         std::vector<std::vector<BoundaryIntegrationSpec>> boundarySpecs;
         std::vector<std::vector<int>> boundaryZones;
         std::vector<real> baselines;
@@ -143,7 +144,8 @@ namespace DNDS::Cauchy
               output(config.Output()), time(config.Time()),
               currentConfigJson(config.Root()),
               domains(index(config.Domains().size())), plan(output, domains),
-              progress(size_t(domains)), boundarySpecs(size_t(domains)),
+              progress(size_t(domains)), allocationWarmup(size_t(domains), output.diagnostics.allocationWarmupSteps),
+              boundarySpecs(size_t(domains)),
               boundaryZones(size_t(domains)), baselines(size_t(domains), 0),
               internalCheckpointInterval(output.implicit.checkpointInterval),
               internalVisualizationInterval(
@@ -491,9 +493,10 @@ namespace DNDS::Cauchy
         }
         void MaybeReportAllocations()
         {
+            const index warmup = output.diagnostics.allocationWarmupSteps;
             if (output.diagnostics.allocations && !allocationReportWritten &&
-                (output.diagnostics.allocationWarmupSteps < 0 ||
-                 simulation.Step() >= uint64_t(output.diagnostics.allocationWarmupSteps)))
+                (warmup < 0 ? (!time.steady && time.method == "ssprk3")
+                            : simulation.Step() >= uint64_t(warmup)))
             {
                 ReportAllocations(OutputPlan::StepToken(simulation.Step()));
                 allocationReportWritten = true;
@@ -738,8 +741,11 @@ namespace DNDS::Cauchy
             // Emit progress at the existing quiescent nonlinear boundary
             // before staging any output or entering file I/O.
             progress[size_t(iDomain)]->FlushIterations(checkpoint || visualization);
+            // Before-update policies observe the terminal residual again at
+            // the preceding correction; DITR observes after its update.
             if (output.diagnostics.allocations && !allocationReportWritten &&
-                output.diagnostics.allocationWarmupSteps < 0 && completedIteration > 0)
+                output.diagnostics.allocationWarmupSteps < 0 && completedIteration > 0 &&
+                (ditr || !nonlinear.terminal) && ++allocationWarmup[size_t(iDomain)] == 0)
             {
                 ReportAllocations(OutputPlan::InternalToken(step, nonlinear.stage, completedIteration));
                 allocationReportWritten = true;

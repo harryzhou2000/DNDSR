@@ -3,8 +3,11 @@
 The Cauchy frontend enables tracking before mesh construction by default.
 Reports share a `memory/` subdirectory next to the other output files.
 For example, the output prefix `out/run` writes `out/memory/run-memory-R0-final.txt`.
-With the default `output.diagnostics.allocationWarmupSteps=-1`, the first
+With the default `output.diagnostics.allocationWarmupSteps=-5`, the fifth
 completed nonlinear update writes `memory/prefix-memory-R<rank>-S<step>_<stage>_<iteration>.txt`.
+The count starts with the current run and carries across stages and steps.
+On ranks with multiple local domains, the first domain that reaches the count triggers the report.
+Use `-N` to select a different update count, including `-1` for the first update.
 This captures lazy reconstruction and linear-solver workspaces during long steady solves.
 Explicit stepping writes the working-set report at the first accepted step.
 Zero selects output initialization and positive values select an accepted step,

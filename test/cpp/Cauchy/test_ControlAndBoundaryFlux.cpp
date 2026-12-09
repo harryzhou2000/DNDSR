@@ -434,9 +434,19 @@ TEST_CASE("Live memory-only snapshots write one allocation report per rank at ea
         outputs.BeginAttempt(0.002, 0, 0.002);
         CHECK_FALSE(simulation.Advance(0.002).interrupted);
         outputs.FlushPending();
+        const auto memoryPrefix = dir + "/memory/run-memory-R" + std::to_string(mpi.rank);
+        outputs.CompleteAcceptedStep(0.002, 0, {}, false, false);
+        CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S1.txt"));
+        for (int iteration = 1; iteration <= 4; ++iteration)
+            CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S1_0_" + std::to_string(iteration) + ".txt"));
+        outputs.BeginAttempt(0.002, 0, 0.004);
+        CHECK_FALSE(simulation.Advance(0.002).interrupted);
+        outputs.FlushPending();
+        CHECK(std::filesystem::exists(memoryPrefix + "-S2_0_1.txt"));
+        CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S2_0_2.txt"));
         for (const auto *token : {"-S0-live1", "-S1_0_1-live2"})
         {
-            std::ifstream report(dir + "/memory/run-memory-R" + std::to_string(mpi.rank) + token + ".txt");
+            std::ifstream report(memoryPrefix + token + ".txt");
             std::string header;
             CHECK(bool(std::getline(report, header)));
             CHECK(header.find("Runtime allocation ownership: live_bytes=") == 0);

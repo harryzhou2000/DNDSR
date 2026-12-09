@@ -928,7 +928,7 @@ namespace DNDS::Cauchy
     struct DiagnosticOutputSettings
     {
         bool allocations = true;
-        index allocationWarmupSteps = -1;
+        index allocationWarmupSteps = -5;
         bool perRank = false;
         std::string level = "info";
         index maxBytes = 64 * 1024 * 1024;
@@ -936,7 +936,7 @@ namespace DNDS::Cauchy
         DNDS_DECLARE_CONFIG(DiagnosticOutputSettings)
         {
             DNDS_FIELD(allocations, "Track Runtime allocations from simulation setup and write rank-local memory reports after warm-up and at final output");
-            DNDS_FIELD(allocationWarmupSteps, "Default -1 reports after the first completed nonlinear update or explicit step; zero reports at output initialization; positive values select an accepted step");
+            DNDS_FIELD(allocationWarmupSteps, "Negative -N reports after N completed nonlinear updates (default -5) or the first explicit step; zero reports at output initialization; positive values select an accepted step");
             DNDS_FIELD(perRank, "Write one rotating operational diagnostic file per global rank");
             DNDS_FIELD(level, "Operational diagnostic level: trace, debug, info, warn, error, critical or off");
             DNDS_FIELD(maxBytes, "Per-rank diagnostic rotation size in bytes");

@@ -9105,8 +9105,8 @@
             },
             "allocationWarmupSteps": {
               "type": "integer",
-              "default": -1,
-              "description": "Default -1 reports after the first completed nonlinear update or explicit step; zero reports at output initialization; positive values select an accepted step"
+              "default": -5,
+              "description": "Negative -N reports after N completed nonlinear updates (default -5) or the first explicit step; zero reports at output initialization; positive values select an accepted step"
             },
             "perRank": {
               "type": "boolean",
