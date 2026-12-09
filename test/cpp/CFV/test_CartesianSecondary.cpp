@@ -165,7 +165,7 @@ namespace
         // Per side: one root boundary, one same-level neighbor, and one
         // fine/coarse interaction per half-face tangential position.
         CHECK(bank.InteractionCount() <= 2 * dim * (2 + 2 * (I(1) << (dim - 1))));
-        CHECK(bank.StorageReport().tables.size() == 6);
+        CHECK(bank.StorageReport().tables.size() == 8);
         Eigen::VectorXd donor(view.modes);
         for (int mode = 0; mode < view.modes; ++mode)
             donor[mode] = .13 + .07 * std::sin(mode + 1.);
@@ -248,7 +248,9 @@ namespace
         {
             CHECK(bank.RawCount() == 0);
             CHECK(bank.InteractionCount() == 0);
-            CHECK(bank.StorageReport().retainedPayloadBytes == uint64_t(rule.RowCount()) * 4 * sizeof(double));
+            const auto fixedBytes = sizeof(F::Math::CartesianTaylorBasisParameters) +
+                                    uint64_t(rule.RowCount()) * (4 + view.FaceTemplates * view.modes * (view.modes + 1)) * sizeof(double);
+            CHECK(bank.StorageReport().retainedPayloadBytes == fixedBytes);
         }
     }
 
@@ -270,8 +272,8 @@ namespace
             const auto read = bank.AcquireRead();
             CHECK_FALSE(plainRead.View().hasSecondary);
             CHECK(plainRead.View().secondary.RowCount() == 0);
-            CHECK(plain.StorageReport().tables.size() == 5);
-            CHECK(bank.StorageReport().tables.size() == 6);
+            CHECK(plain.StorageReport().tables.size() == 7);
+            CHECK(bank.StorageReport().tables.size() == 8);
             std::map<I, I> signatureFaces;
             for (I row = 0; row < bank.RawCount(); ++row)
                 signatureFaces.emplace(read.View().lookup(row, F::Detail::CartesianReconstructionBankView<dim>::CanonicalColumn),

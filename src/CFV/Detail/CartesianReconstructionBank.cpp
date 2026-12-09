@@ -763,7 +763,7 @@ namespace DNDS::CFV::Detail
           _boundaryZones(_state->boundaryZones.Read(context)), _matrix(_state->matrix.Read(context)),
           _inverse(_state->inverse.Read(context)), _coupling(_state->coupling.Read(context)), _rule(_state->rule.Read(context)),
           _secondary(_state->secondary.Read(context)), _levelFactors(_state->levelFactors.Read(context)),
-          _faceBasis((_state->radialRootBasis.IsValid() ? _state->radialRootBasis : _state->faceBasis).Read(context))
+          _faceBasis((_state->radialRootBasis.RowCount() ? _state->radialRootBasis : _state->faceBasis).Read(context))
     {
         _view.lookup = _lookup.View();
         _view.levelInteractions = _levelInteractions.View();
@@ -821,7 +821,7 @@ namespace DNDS::CFV::Detail
         target->basis = _state->basis;
         target->rootBasis = _state->rootBasis.To(device, context);
         target->faceBasis = _state->faceBasis.To(device, context);
-        if (_state->radialRootBasis.IsValid())
+        if (_state->radialRootBasis.RowCount())
             target->radialRootBasis = _state->radialRootBasis.To(device, context);
         target->modes = _state->modes;
         target->degree = _state->degree;
@@ -893,7 +893,7 @@ namespace DNDS::CFV::Detail
         };
         add("Cartesian/rootBasis", _state->rootBasis);
         add("Cartesian/referenceFaceBasis", _state->faceBasis);
-        if (_state->radialRootBasis.IsValid())
+        if (_state->radialRootBasis.RowCount())
             add("Cartesian/radialRootBasis", _state->radialRootBasis);
         if (_state->hasMatrix || _state->hasInverse || _state->hasCoupling || _state->hasSecondary || _state->hasDiagnostics)
         {

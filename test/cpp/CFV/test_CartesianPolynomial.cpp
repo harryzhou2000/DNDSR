@@ -261,7 +261,10 @@ namespace
                 REQUIRE(table.allocated);
                 bytes.emplace(table.name, table.payloadBytes);
             }
-            REQUIRE(bytes.size() == 5);
+            REQUIRE(bytes.size() == 7);
+            CHECK(bytes.at("Cartesian/rootBasis") == sizeof(F::Math::CartesianTaylorBasisParameters));
+            CHECK(bytes.at("Cartesian/referenceFaceBasis") ==
+                  uint64_t(view.FaceTemplates) * rule.RowCount() * view.modes * (view.modes + 1) * sizeof(double));
             if (level == 2)
                 coarseBytes = bytes;
             else
