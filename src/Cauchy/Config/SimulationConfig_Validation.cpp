@@ -26,6 +26,9 @@ namespace DNDS::Cauchy
         const auto &settings = domain.settings;
         RequireBuiltEquation(settings.equation.system == "incompressibleACM", settings.mesh.dimension);
         settings.motion.Validate(settings.mesh.dimension);
+        settings.bodyForcing.Validate();
+        DNDS_check_throw_info(!settings.bodyForcing.enabled || settings.mesh.kind == "cartesian",
+                              "body forcing requires Cartesian solid classification");
         DNDS_check_throw_info(!settings.implicit.requireConvergedReconstruction || settings.numerics.reconstruction != "variational" || settings.numerics.reconstructionTolerance > 0,
                               "strict implicit VR acceptance requires a positive reconstructionTolerance");
         DNDS_check_throw_info(!domain.placement.name.empty() && !domain.placement.ranks.empty(), "Cauchy domain needs a name and ranks");
@@ -494,7 +497,9 @@ namespace DNDS::Cauchy
             require(s.numerics.limiter == "none" || s.numerics.limiter == "Barth",
                     "ACM supports unlimited reconstruction or Barth limiting of P1 gradients");
             require(!s.numerics.positivity, "ACM has relative pressure and no thermodynamic positivity limiter");
-            require(s.implicit.sourceJacobianMode == "center", "ACM source Jacobian uses the cell mean");
+            require(s.implicit.sourceJacobianMode == "center" ||
+                        (s.bodyForcing.enabled && s.equation.rans.model == "none"),
+                    "ACM source records currently require laminar body forcing; RANS uses the cell mean");
             require(s.numerics.flux == "Roe" || s.numerics.flux == "rusanov", "ACM Roe or rusanov flux");
             require(s.equation.rans.model != "RealizableKE", "ACM RANS requires SA, Wilcox or SST");
             require(!s.equation.rans.useQCR, "ACM RANS uses linear eddy-viscosity stress");
@@ -621,8 +626,10 @@ namespace DNDS::Cauchy
                 "RANS P1 overlay requires RANS and variational reconstruction");
         require(!s.numerics.ransCellCenterViscosity || rans, "cell-center turbulent viscosity requires RANS");
         require(s.implicit.sourceJacobianMode == "center" || s.implicit.sourceJacobianMode == "rhsQuadrature", "source Jacobian mode " + s.implicit.sourceJacobianMode);
-        require(s.implicit.sourceJacobianMode != "rhsQuadrature" || s.numerics.reconstruction == "variational", "rhsQuadrature source Jacobian requires variational reconstruction");
-        require(s.implicit.sourceJacobianMode != "rhsQuadrature" || s.equation.source != "none" || rans, "rhsQuadrature source Jacobian requires an active volume source");
+        require(s.implicit.sourceJacobianMode != "rhsQuadrature" || s.numerics.reconstruction == "variational" || s.bodyForcing.enabled,
+                "rhsQuadrature source Jacobian requires variational reconstruction or mean body forcing");
+        require(s.implicit.sourceJacobianMode != "rhsQuadrature" || s.equation.source != "none" || rans || s.bodyForcing.enabled,
+                "rhsQuadrature source Jacobian requires an active volume source");
         require(s.numerics.gradient == "leastSquares" || s.numerics.gradient == "greenGauss" || s.numerics.gradient == "ggmp", "gradient " + s.numerics.gradient);
         require(s.numerics.viscousGradient == "primitive" || s.numerics.viscousGradient == "polynomial", "viscous gradient " + s.numerics.viscousGradient);
         require(NumericsSettings::IsP1Limiter(s.numerics.limiter) || s.numerics.limiter == "LVR",

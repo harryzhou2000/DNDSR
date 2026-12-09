@@ -34,6 +34,9 @@ namespace DNDS::Cauchy::CPU
         RigidFrameParameters frame;
         RHSScalarView incoming;
         LocalRowSelection rows;
+        /// The additive source entrance initialized this diagonal row.
+        /// Laminar source-free requests may leave it uninitialized.
+        bool sourcePrepared = false;
     };
     using ACMJacobianPreparation = ACMJacobianPreparationT<FiniteVolumeStencilView>;
     template <class Stencil>

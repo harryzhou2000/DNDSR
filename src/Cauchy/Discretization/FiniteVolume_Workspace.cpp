@@ -78,7 +78,7 @@ namespace DNDS::Cauchy
     }
     void FiniteVolume::Workspace::BuildSourceSampling()
     {
-        if (!owner->quadrature.source)
+        if (!owner->quadrature.constitutive)
             return;
         if (!meanOnly && owner->quadrature.volumeSampling)
             sourceSampling = &*owner->quadrature.volumeSampling;

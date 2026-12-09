@@ -46,6 +46,8 @@ The [physical state input guide](architecture/CauchyStateInput.md) specifies
 Euler-compatible tagged inputs, unit scales and physical reference states.
 The [native LVR guide](architecture/CauchyLimitedVR.md) documents penalty
 ownership, sensor ordering, halo phases and warm-state restart semantics.
+The [static-solid body-forcing contract](architecture/CauchyBodyForcing.md)
+defines cell-mean relaxation, derivative records and thermal integration limits.
 Native linear operators, Jacobian assembly, staged SGS and local ILU are described
 in [Cauchy implicit operator contracts](architecture/CauchyImplicit.md).
 The [Cauchy timing and Caliper guide](guides/cauchy_implicit_benchmarks.md) gives canonical CLI profiling usage and timeline conventions.

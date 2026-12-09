@@ -39,19 +39,19 @@ namespace DNDS::CFV
         struct CartesianMetricRead
         {
             typename Geom::Cartesian::CartesianTreeMesh<dim>::Read mesh;
-            Geom::TreeOverset::ActiveCellFaces::Read activity;
+            typename Geom::Cartesian::CartesianSolidMask<dim>::Read solid;
             R::Array<real>::ReadLease faceRule, cellRule;
             explicit CartesianMetricRead(const CartesianFiniteVolumeData<dim> &data, R::ExecutionContext context)
-                : mesh(data.space.Mesh().AcquireRead(context)), activity(data.solid.Faces().AcquireRead(context)),
+                : mesh(data.space.Mesh().AcquireRead(context)), solid(data.solid.AcquireRead(context)),
                   faceRule(data.faceRule.Read(context)), cellRule(data.cellRule.Read(context)) {}
             CartesianFiniteVolumeView<dim> View(const CartesianFiniteVolumeData<dim> &data) const
             {
-                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, activity.View(), data.hasFacePenaltyDistances};
+                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, solid.View().faces, data.hasFacePenaltyDistances};
             }
             void Complete(const R::Completion &completion)
             {
                 mesh.Complete(completion);
-                activity.Complete(completion);
+                solid.Complete(completion);
                 faceRule.Complete(completion);
                 cellRule.Complete(completion);
             }
@@ -163,6 +163,17 @@ namespace DNDS::CFV
         CheckReadable();
         DNDS_check_throw_info(_source->context.device == R::Device::Host(), "HostView requested from device FV metrics");
         return View();
+    }
+    Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> FiniteVolumeRead::SolidRecords() const
+    {
+        CheckReadable();
+        return std::visit([](const auto &read) -> Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord>
+                          {
+            using Read = typename std::decay_t<decltype(read)>::element_type;
+            if constexpr (std::is_same_v<Read, Detail::UnstructuredMetricRead>)
+                return {};
+            else
+                return read->solid.View().records; }, _source->leases);
     }
     void FiniteVolumeRead::Complete(R::Completion completion)
     {

@@ -324,6 +324,10 @@ flowchart TD
 ```
 
 The boolean template arguments select residual and derivative output.
+Typed source geometry supplies arithmetic Cartesian metrics or existing stored
+metrics below this schedule. Optional [solid body forcing](CauchyBodyForcing.md)
+uses the cell mean and the borrowed Geom band record, independently of the
+constitutive source quadrature. It also contributes to the low-order residual.
 `rhsQuadrature` pairs the caller-owned integrated derivative with the
 spatial rate that produced it. The centered chemistry derivative uses the
 cell mean. The centered RANS derivative uses the physical mean gradient.
@@ -340,10 +344,10 @@ flowchart TD
     A["Workspace::SubmitDeviceVolumeSource"] --> R["AddRotationSource if the frame moves"]
     R --> Q{"Volume-source rows requested?"}
     Q -->|no| X["Return with flux and any frame term"]
-    Q -->|RANS| P["CUDA::AddRANSSources"]
+    Q -->|constitutive or body forcing| P["Typed CUDA volume-source dispatch"]
     P --> M{"R · physics and equation width"}
-    M -->|ACM SA or two-equation| C["S · LaunchCells〈ACM,5 or 6〉"]
-    M -->|perfect-gas SA or two-equation| G["S · LaunchCells〈PerfectGas,6 or 7〉"]
+    M -->|ACM| C["S · LaunchCells〈ACM,4–6〉"]
+    M -->|perfect-gas| G["S · LaunchCells〈PerfectGas,5–7〉"]
     C & G --> D["S · LaunchCells〈Model,C,D〉"]
     D --> L["S · LaunchVolumeSourceCells〈Model,C,D,M〉"]
     L --> K["S · EvaluateVolumeSourceCells〈Model,C,D,M〉"]
@@ -520,7 +524,7 @@ CFV metrics and gradient metadata, then publishes one numerical stencil. Its
 typed visitors select stored or arithmetic kernels before loops and launches;
 the existing `FiniteVolume::Execute` schedule remains shared.
 
-The Cartesian spatial library profile is stationary, source-free, laminar ACM
+The Cartesian spatial library profile is stationary, laminar ACM
 or perfect gas with constant, direct-gradient or degree-one through degree-three
 variational reconstruction and
 `implicit.nIterCellSmoothScale=0`. CUDA currently admits FP64 thread
@@ -552,7 +556,8 @@ The shared halo, sweep, limiter, positivity and commit schedule is unchanged.
 
 Cell/time/nonlinear library operators and P0 implicit preparation are available
 through the same facades, along with compressible LVR and activity-aware
-polynomial multigrid. Sources/RANS/body forcing, reconstruction AMG,
+polynomial multigrid and optional cell-mean static-solid body forcing.
+Cartesian RANS/chemistry sources, reconstruction AMG,
 remaining numerical profiles, disconnected gauges and production
 output/restart integration are separate unfinished capabilities.
 Cartesian `Domain` evolution therefore rejects before numerical state setup.

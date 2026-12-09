@@ -255,7 +255,7 @@ namespace DNDS::Cauchy
         {
             DNDS_check_throw_info(!workers && state.ComponentNumber() == 5 && state.PhysicalFieldNumber() == 1,
                                   "flow5 Roe Jacobian specialization received an extended physical state");
-            PrepareFlow5Jacobian(state.CoupledField(), auxiliary, inversePseudoTime, output, controls, time, checks);
+            PrepareFlow5Jacobian(state, auxiliary, inversePseudoTime, output, controls, time, *context);
             return;
         }
         output.Validate();
@@ -311,9 +311,9 @@ namespace DNDS::Cauchy
                                   "ACM matrix requires full diagonal and off-diagonal blocks");
             DNDS_check_throw_info(nv >= 4 && nv <= 6,
                                   "ACM Jacobian requires flow4, flow4+SA or flow4+2EQ");
-            if (nv > 4)
+            if (_data->quadrature.source)
             {
-                DNDS_check_throw_info(context, "ACM RANS matrix requires the centered source gradient workspace");
+                DNDS_check_throw_info(context, "ACM source matrix requires its source workspace");
                 ValidateEquationSourceJacobian(state, *context, time);
             }
             const auto input = state.ReadWithGhost();
@@ -337,7 +337,7 @@ namespace DNDS::Cauchy
             try
             {
                 off.emplace(output.OffDiagonal().Write());
-                if (nv > 4)
+                if (_data->quadrature.source)
                 {
                     auto dView = diagonal.View<R::UniformTableRows>();
                     OMP::ForRows(0, dView.RowCount(), [&](index cell)
@@ -351,7 +351,7 @@ namespace DNDS::Cauchy
                 stencil.VisitTyped([&](auto view)
                                    {
                 for (const auto &rows : JacobianRowBatches(view, owned, _data->settings.execution.overlap))
-                    if (!IterationChecks::CheckHost(checks, IterationPhase::Jacobian, CPU::PrepareACMFluxJacobian(CPU::ACMJacobianPreparationT<decltype(view)>{physics, view, {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, layout.View(), tau.View<R::UniformTableRows>(), radius.View<R::UniformTableRows>(), walls ? walls->HostView().cellMean : decltype(WallDistanceView::cellMean){}, diagonal.View<R::UniformTableRows>(), off->ArrayView(), controls.physicalMass, controls.residualScale, active, ResolveEquationPhysicsProfile(_data->equation), controls.scalarBoundaryDerivative, _data->motion.At(time).KernelParameters(), incomingFace, rows}),
+                    if (!IterationChecks::CheckHost(checks, IterationPhase::Jacobian, CPU::PrepareACMFluxJacobian(CPU::ACMJacobianPreparationT<decltype(view)>{physics, view, {_data->boundaryConditions.data(), index(_data->boundaryConditions.size())}, layout.View(), tau.View<R::UniformTableRows>(), radius.View<R::UniformTableRows>(), walls ? walls->HostView().cellMean : decltype(WallDistanceView::cellMean){}, diagonal.View<R::UniformTableRows>(), off->ArrayView(), controls.physicalMass, controls.residualScale, active, ResolveEquationPhysicsProfile(_data->equation), controls.scalarBoundaryDerivative, _data->motion.At(time).KernelParameters(), incomingFace, rows, _data->quadrature.source}),
                                                     "assemble ACM Jacobian"))
                         break; });
             }
@@ -372,9 +372,9 @@ namespace DNDS::Cauchy
         const bool chemical = _data->settings.equation.source == "chemical";
         const bool rans = _data->equation.HasRANS();
         DNDS_check_throw_info(_data->settings.equation.source == "none" || (chemical && _data->equation.HasMixture()), "unsupported equation Jacobian source");
-        if (chemical || rans)
+        if (_data->quadrature.source)
         {
-            DNDS_check_throw_info(sourceWorkspace || (_data->settings.implicit.sourceJacobianMode == "center" && !rans &&
+            DNDS_check_throw_info(sourceWorkspace || (chemical && _data->settings.implicit.sourceJacobianMode == "center" && !rans &&
                                                       (_data->settings.numerics.reconstruction == "constant" || _data->equation.Mixture().SpeciesNumber() == 1)),
                                   "source Jacobian requires its workspace and the derivative paired with the rate for rhsQuadrature");
             if (sourceWorkspace)
@@ -433,7 +433,7 @@ namespace DNDS::Cauchy
         {
             const bool initialized = IterationChecks::CheckHost(checks, IterationPhase::Jacobian, CPU::InitializeCompressibleFluxJacobian(request), "initialize equation Jacobian");
             bool ownedPropertiesPrepared = false;
-            if (initialized && (chemical || rans) && sourceWorkspace)
+            if (initialized && _data->quadrature.source && sourceWorkspace)
                 ownedPropertiesPrepared = AddEquationSourceJacobian(state, *context, *diagonal,
                                                                     output.DiagonalMode(), controls.residualScale, pointWorkers.front().evaluator, std::cref(request.linearization), output.RowMajorBlocks());
             if (initialized)

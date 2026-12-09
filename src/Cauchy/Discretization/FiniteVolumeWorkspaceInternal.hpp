@@ -289,14 +289,6 @@ namespace DNDS::Cauchy
         R::MetadataBuffer<index> logicalField, logicalComponent;
         index flowFirst = -1, speciesFirst = -1, ransFirst = -1;
         const CFV::CellPolynomialSampling *sourceSampling = nullptr;
-        const R::Array<CFV::LocalIndex> &SourceOffsets() const
-        {
-            return owner->metrics.VolumeQuadrature(owner->settings.numerics.RHSIntegrationOrder()).Offsets();
-        }
-        const R::Array<real> &SourceWeights() const
-        {
-            return owner->metrics.VolumeQuadrature(owner->settings.numerics.RHSIntegrationOrder()).Weights();
-        }
         /// Per-area viscous traction on a no-slip wall from the last full RHS.
         /// Its sign uses n outward from the fluid. Other boundary rows are zero.
         R::Array<real> boundaryMomentumFlux;

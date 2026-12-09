@@ -128,6 +128,20 @@ namespace DNDS::CFV
                                       (cachedStored ? _basis.GetDevice() == _metrics.Device() : _metrics.Device() == _reconstruction.Device()),
                                   "volume sampling geometry/activity or placement differs from reconstruction");
         }
+        /// Admit a borrowed source sampler only against its original numerical
+        /// domain, placed rule request and integration order.
+        void ValidateFor(const FiniteVolumePlan &metrics, int order) const
+        {
+            Validate();
+            metrics.Validate();
+            DNDS_check_throw_info(order == _order && metrics.Device() == _metrics.Device() &&
+                                      metrics.SameNumericalDomain(_metrics),
+                                  "volume sampling differs from the requested numerical domain, order or placement");
+            const auto &before = _metrics.VolumeQuadrature(_order), &after = metrics.VolumeQuadrature(order);
+            DNDS_check_throw_info(before.FullLocal() == after.FullLocal() && before.HasCoordinates() == after.HasCoordinates() &&
+                                      before.HasWeights() == after.HasWeights(),
+                                  "volume sampling differs from the requested point layout");
+        }
         int CachedDerivativeNumber() const { return _cachedDerivatives; }
         CellPolynomialSamplingRead AcquireRead(Runtime::ExecutionContext context = {}) const;
         Math::TaylorBasisParameters BasisParameters() const

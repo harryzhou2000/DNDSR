@@ -4,6 +4,7 @@
 #include "Cauchy/Implicit/FrozenJacobianOperator.hpp"
 #include "Cauchy/Implicit/CUDA/FiniteVolumeJacobianKernels.hpp"
 #include "DNDS/Algebra/ArrayInputCache.hpp"
+#include "Cauchy/Discretization/VolumeSourceGeometry.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -34,6 +35,7 @@ namespace DNDS::Cauchy
         FiniteVolumeStencilStorage::ReadAccess stencil;
         Runtime::ReadAccess physics, conditions;
         std::optional<WallDistanceRead> walls;
+        std::optional<VolumeSourceGeometryRead> sourceGeometry;
         std::shared_ptr<const JacobianGeometryStorage> geometry;
         std::shared_ptr<const FrozenJacobianOperator::Geometry> publicationGeometry;
         std::optional<JacobianGeometryStorage::ReadAccess> geometryRead;
@@ -47,6 +49,6 @@ namespace DNDS::Cauchy
         std::shared_ptr<Slot> Acquire(bool roe);
         void AppendStatus(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const Runtime::Array<NumericalStatus> &);
         void SubmitSource(Workspace &, Runtime::EagerEngine &, const Runtime::ExecutionStream &,
-                          const EquationDofs &, Runtime::Array<real> &diagonal, bool fullBlock, real scale);
+                          const EquationDofs &, Runtime::Array<real> &diagonal, bool fullBlock, real scale, bool rowMajorBlocks = false);
     };
 }

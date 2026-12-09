@@ -19,7 +19,8 @@ namespace DNDS::Cauchy
 
     namespace
     {
-        NumericalStatus PrepareSourceJacobianCPU(const CPU::SourceKernelRequest &request,
+        template <class Geometry>
+        NumericalStatus PrepareSourceJacobianCPU(const CPU::SourceKernelRequestT<Geometry> &request,
                                                  const EquationSystem &equation, PointEvaluator &evaluator)
         {
             // The caller already holds the mixture lease. Reuse it rather than
@@ -61,8 +62,7 @@ namespace DNDS::Cauchy
         }
         const auto means = state.ReadOwned();
         const auto blocks = BlockViews(state, means);
-        const auto geometry = owner->metrics.AcquireRead();
-        const auto metric = geometry.HostView();
+        const VolumeSourceGeometryRead geometry(owner->metrics, nullptr, owner->settings.numerics.RHSIntegrationOrder(), false, {R::Device::Host(), nullptr});
         std::optional<WallDistanceRead> wallRead;
         std::optional<R::Array<real>::ReadLease> lengthRead;
         if (ransFirst >= 0)
@@ -78,9 +78,7 @@ namespace DNDS::Cauchy
         std::vector<EquationBlockLocation> locations;
         for (index iBlock = 0; iBlock < state.BlockNumber(); ++iBlock)
             locations.push_back(state.LocateBlock(iBlock));
-        const auto offsetRead = SourceOffsets().Read();
         CPU::SourceKernelRequest request;
-        request.offsets = offsetRead.View<R::FixedRows<1>>();
         request.rows = R::RowSelectionShape::AllRows(owner->metrics.NumCell());
         request.components = state.ComponentNumber();
         request.dimension = owner->metrics.Dimension();
@@ -96,7 +94,6 @@ namespace DNDS::Cauchy
         request.logicalFirst = logicalFirst.HostView();
         const R::MetadataBuffer<std::array<CPU::SourceGradientView, 3>> gradientMetadata(gradients);
         request.gradients = gradientMetadata.HostView();
-        request.metric = metric;
         request.matrix = matrix;
         request.rowMajorBlocks = rowMajorBlocks;
         request.scale = scale;
@@ -105,7 +102,19 @@ namespace DNDS::Cauchy
             request.linearization = *linearization;
         const R::MetadataBuffer<EquationBlockReadView> blockMetadata(blocks);
         request.blocks = blockMetadata.HostView();
-        return IterationChecks::CheckHost(checks, IterationPhase::Jacobian, PrepareSourceJacobianCPU(request, owner->equation, evaluator), "mean source Jacobian");
+        const auto status = geometry.VisitTyped([&](const auto &source)
+                                                {
+            CPU::SourceKernelRequestT<std::decay_t<decltype(source)>> typed;
+            static_cast<CPU::SourceKernelRequest &>(typed) = request;
+            typed.geometry = source;
+            typed.forcing = owner->settings.bodyForcing.KernelParameters();
+            typed.constitutive = owner->quadrature.constitutive;
+            typed.flowMean = means.Block("flow");
+            return PrepareSourceJacobianCPU(typed, owner->equation, evaluator); });
+        const bool success = IterationChecks::CheckHost(checks, IterationPhase::Jacobian, status, "mean source Jacobian");
+        // Only constitutive evaluation prepares thermodynamic packets for the
+        // following flux assembly. Cell-mean forcing has no such side effect.
+        return success && owner->quadrature.constitutive;
     }
 
     void FiniteVolume::Workspace::PrepareVolumeSource(const EquationDofs &state,
@@ -143,7 +152,7 @@ namespace DNDS::Cauchy
         if (!result)
             return;
         CPU::SourceKernelRequest request;
-        std::vector<R::Array<real>::ReadLease> sources, coefficientReads, gradientReads, basisReads;
+        std::vector<R::Array<real>::ReadLease> sources, coefficientReads, gradientReads;
         std::vector<RHSScalarView> samples, coefficientViews;
         std::vector<std::array<CPU::SourceGradientView, 3>> gradients;
         for (index f = 0; f < state.PhysicalFieldNumber(); ++f)
@@ -163,26 +172,13 @@ namespace DNDS::Cauchy
                     gradients.back()[d] = {gradientReads.back().View<R::UniformTableRows>(), owner->metrics.Dimension(), d};
             }
         }
-        if (sourceSampling)
-        {
-            sourceSampling->Validate();
-            auto bind = [&](const R::Array<real> &array)
-            {
-                basisReads.push_back(array.Read());
-                return basisReads.back().View<R::UniformTableRows>();
-            };
-            request.basis = {bind(sourceSampling->PointStorage()), bind(sourceSampling->BasisStorage()),
-                             bind(sourceSampling->MomentStorage()), bind(sourceSampling->CellCenterStorage()),
-                             bind(sourceSampling->CellScaleStorage()),
-                             sourceSampling->BasisParameters(), sourceSampling->CachedDerivativeNumber()};
-            request.coefficients = {coefficientViews.data(), index(coefficientViews.size())};
-        }
+        const VolumeSourceGeometryRead geometry(owner->metrics, sourceSampling, owner->settings.numerics.RHSIntegrationOrder(),
+                                                owner->quadrature.constitutive, {R::Device::Host(), nullptr});
+        request.coefficients = {coefficientViews.data(), index(coefficientViews.size())};
         std::optional<WallDistanceRead> wallRead;
         if (owner->metrics.WallDistance())
             wallRead.emplace(owner->metrics.WallDistance()->AcquireRead());
         const auto walls = wallRead ? wallRead->HostView() : WallDistanceView{};
-        const auto weightRead = SourceWeights().Read();
-        const auto weights = weightRead.View<R::FixedRows<1>>();
         std::optional<R::Array<real>::ReadLease> lengthRead;
         if (ransFirst >= 0)
             lengthRead.emplace(owner->metrics.CellMaxLenScale().Read());
@@ -190,6 +186,13 @@ namespace DNDS::Cauchy
         std::optional<EquationDofs::WriteScope> output;
         if (result)
             output.emplace(result->WriteOwned());
+        std::optional<EquationDofs::WriteScope> lowWrite;
+        if (lowOrder)
+        {
+            state.RequireCompatible(*lowOrder);
+            EquationDofOperations::RequireDistinct(*result, *lowOrder);
+            lowWrite.emplace(lowOrder->WriteOwned());
+        }
         const auto speciesOutput = result && speciesFirst >= 0 ? output->Block("species") : EquationBlockArrayView<real>{};
         const auto ransOutput = result && ransFirst >= 0 ? output->Block("rans") : EquationBlockArrayView<real>{};
         const int independent = owner->equation.HasMixture() ? owner->equation.Mixture().SpeciesNumber() - 1 : 0;
@@ -198,8 +201,6 @@ namespace DNDS::Cauchy
         std::vector<EquationBlockLocation> locations;
         for (index iBlock = 0; iBlock < state.BlockNumber(); ++iBlock)
             locations.push_back(state.LocateBlock(iBlock));
-        const auto offsetRead = SourceOffsets().Read();
-        request.offsets = offsetRead.View<R::FixedRows<1>>();
         request.rows = R::RowSelectionShape::AllRows(owner->metrics.NumCell());
         request.components = state.ComponentNumber();
         request.dimension = owner->metrics.Dimension();
@@ -216,12 +217,22 @@ namespace DNDS::Cauchy
         request.logicalFirst = logicalFirst.HostView();
         const R::MetadataBuffer<std::array<CPU::SourceGradientView, 3>> gradientMetadata(gradients);
         request.gradients = gradientMetadata.HostView();
-        request.weights = weights;
         request.ransMean = ransMean;
         const R::MetadataBuffer<RHSScalarView> sampleMetadata(samples);
         request.samples = sampleMetadata.HostView();
         request.speciesOutput = speciesOutput;
         request.ransOutput = ransOutput;
-        RequireNumericalSuccess(CPU::EvaluateVolumeSource(request, owner->equation, evaluator), "volume source");
+        const auto status = geometry.VisitTyped([&](const auto &source)
+                                                {
+            CPU::SourceKernelRequestT<std::decay_t<decltype(source)>> typed;
+            static_cast<CPU::SourceKernelRequest &>(typed) = request;
+            typed.geometry = source;
+            typed.forcing = owner->settings.bodyForcing.KernelParameters();
+            typed.constitutive = owner->quadrature.constitutive;
+            typed.flowMean = mean.Block("flow");
+            typed.flowOutput = output->Block("flow");
+            if (lowWrite) typed.lowFlowOutput = lowWrite->Block("flow");
+            return CPU::EvaluateVolumeSource(typed, owner->equation, evaluator); });
+        RequireNumericalSuccess(status, "volume source");
     }
 }

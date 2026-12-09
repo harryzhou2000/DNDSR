@@ -71,8 +71,10 @@ namespace DNDS::Cauchy
         if (_data->settings.implicit.sourceJacobianMode == "rhsQuadrature")
         {
             const auto read = context.sourceDerivative->Read();
-            CPU::ApplyVolumeSourceDerivative(read.View<R::TableRows>(), diagonal.View<R::UniformTableRows>(),
-                                             state.ComponentNumber(), storage == DiagonalStorage::Block, rowMajorBlocks, scale);
+            const auto geometry = _data->metrics.AcquireRead();
+            geometry.VisitCells([&](auto cells)
+                                { CPU::ApplyVolumeSourceDerivative(cells, read.View<R::TableRows>(), diagonal.View<R::UniformTableRows>(),
+                                                                   state.ComponentNumber(), storage == DiagonalStorage::Block, rowMajorBlocks, scale); });
             return false; // The flux assembler prepares its own mean pressure and derivatives.
         }
         auto &work = context.workspace.get();

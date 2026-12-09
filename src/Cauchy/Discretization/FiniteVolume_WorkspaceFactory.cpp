@@ -137,7 +137,7 @@ namespace DNDS::Cauchy
             }
             else DNDS_check_throw_info(!workers, "perfect-gas FV does not require chemistry workers");
             operationControls = Json{{"meanOnly", meanOnly}, {"rhsKernel", int(options.rhsKernel)}, {"boundaryFlux", options.captureBoundaryFlux},
-                {"numerics", _data->settings.numerics}, {"equation", _data->settings.equation},
+                {"numerics", _data->settings.numerics}, {"equation", _data->settings.equation}, {"bodyForcing", _data->settings.bodyForcing},
                 {"motion", _data->settings.motion}, {"boundaries", _data->settings.boundaries}, {"overlap", _data->settings.execution.overlap},
                 {"collectiveChecks", _data->settings.implicit.collectiveChecks}, {"properties", _data->equation.PropertyKey().parameters},
                 {"rans", _data->equation.HasRANS() ? Json(_data->equation.RANS().Settings()) : Json()}}.dump(); });

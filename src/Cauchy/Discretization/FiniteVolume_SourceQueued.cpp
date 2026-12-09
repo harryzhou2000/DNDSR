@@ -1,7 +1,6 @@
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
-#include "Cauchy/Discretization/CPU/FiniteVolumeSourceKernels.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeSourceKernels.hpp"
-#include "DNDS/Runtime/Execution/EagerArray.hpp"
+#include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -21,18 +20,23 @@ namespace DNDS::Cauchy
         {
             std::shared_ptr<const Data> owner;
             FiniteVolumeStencilStorage::ReadAccess stencil;
-            Geom::MeshReadAccess mesh;
-            explicit Inputs(std::shared_ptr<const Data> data)
-                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})), mesh(owner->metrics.AcquireMeshRead(bool(owner->metrics.WallDistance())))
+            VolumeSourceGeometryRead geometry;
+            std::optional<WallDistanceRead> walls;
+            Inputs(std::shared_ptr<const Data> data, const CFV::CellPolynomialSampling *sampling)
+                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})),
+                  geometry(owner->metrics, sampling, owner->settings.numerics.RHSIntegrationOrder(),
+                           owner->quadrature.constitutive, {owner->metrics.Device(), nullptr})
             {
                 if (owner->equation.HasRANS())
                 {
                     DNDS_check_throw_info(owner->metrics.WallDistance(), "RANS source requires prepared wall distance");
+                    walls.emplace(owner->metrics.WallDistance()->AcquireRead({owner->metrics.Device(), nullptr}));
                 }
             }
         };
-        const auto pin = std::make_shared<Inputs>(owner);
-        const auto rows = pin->stencil.View().RHSRows(region, false, owner->metrics.NumCell());
+        const auto pin = std::make_shared<Inputs>(owner, sourceSampling);
+        const auto rows = pin->stencil.VisitTyped([&](const auto &view)
+                                                  { return view.RHSRows(region, false, owner->metrics.NumCell()); });
         const auto frame = owner->motion.At(time).KernelParameters();
         if (frame.moving)
         {
@@ -47,53 +51,54 @@ namespace DNDS::Cauchy
         }
         if (!owner->quadrature.source)
             return;
-        DNDS_check_throw_info(owner->equation.HasRANS() && state.PhysicalFieldNumber() == 1,
-                              "device volume source requires one combined RANS field");
+        DNDS_check_throw_info(!owner->quadrature.constitutive || owner->equation.HasRANS(),
+                              "device constitutive volume source requires RANS");
         if (sourceSampling)
             sourceSampling->Validate();
         DNDS_check_throw_info(preparationStatus && preparationStatus->pending, "device source requires an active preparation status segment");
         const int dimension = owner->metrics.Dimension(), components = int(state.ComponentNumber());
         const auto &empty = owner->deviceEmpty;
-        const auto &grad = sourceSampling ? empty : directGradients.front().Owned();
-        VolumeSourceBasis basis;
-        if (sourceSampling)
+        const auto &gradient = owner->equation.HasRANS() && !sourceSampling ? directGradients.front().Owned() : empty;
+        using Input = R::ArrayOperand<real, false, R::TableRows>;
+        using Output = R::ArrayOperand<real, true, R::UniformTableRows>;
+        std::vector<Output> outputs{R::ReadWriteAs<R::UniformTableRows>(result.CoupledField().Owned())};
+        std::optional<size_t> lowSlot, derivativeSlot;
+        if (lowOrder)
         {
-            basis.polynomial = sourceSampling->BasisParameters();
-            basis.cachedDerivatives = sourceSampling->CachedDerivativeNumber();
+            lowSlot = outputs.size();
+            outputs.push_back(R::ReadWriteAs<R::UniformTableRows>(lowOrder->CoupledField().Owned()));
         }
-        auto evaluate = [pin, dimension, components, basis, rows](R::ExecutionContext context, auto means, auto coefficients, auto grad, auto points, auto cached, auto moments, auto cellCent, auto cellScale, auto offsets, auto weights, auto lengths, auto output, auto status, auto wallPoints, auto... derivative)
-        {
-            CUDA::SourceRequest request;
-            ((request.preparedDerivative = derivative), ...);
-            if (pin->owner->equation.IsACM())
-                request.acm = R::MetadataArrayView(pin->owner->deviceACMPhysics, context.device);
-            else
-                request.parameters = R::MetadataArrayView(pin->owner->devicePhysics, context.device);
-            request.means = means; request.cellInputs=basis.polynomial.size==0;
-            request.coefficients=coefficients;
-            request.basis=basis;
-            request.basis.points=points; request.basis.cached=cached; request.basis.moments=moments;
-            request.basis.cellCent=cellCent; request.basis.cellScale=cellScale;
-            for(int d=0; d<dimension; ++d) request.gradients[d]={grad,dimension,d};
-            request.offsets = offsets; request.weights = weights; request.lengths = lengths;
-            request.wallPoints = {wallPoints.data, offsets.data, offsets.rows - 1, wallPoints.device};
-            request.output = output; request.status = status;
-            request.components = components; request.dimension = dimension;
-            CUDA::AddRANSSources(context, request, rows); };
-        const auto submit = [&](auto... record)
-        {
-            R::SubmitArrays(engine, stream, evaluate, R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::TableRows>(sourceSampling ? FluxCoefficients().CoupledField().Owned() : empty), R::ReadAs<R::TableRows>(grad),
-                            R::ReadAs<R::UniformTableRows>(sourceSampling ? sourceSampling->PointStorage() : empty),
-                            R::ReadAs<R::UniformTableRows>(sourceSampling ? sourceSampling->BasisStorage() : empty),
-                            R::ReadAs<R::UniformTableRows>(sourceSampling ? sourceSampling->MomentStorage() : empty),
-                            R::ReadAs<R::UniformTableRows>(sourceSampling ? sourceSampling->CellCenterStorage() : empty),
-                            R::ReadAs<R::UniformTableRows>(sourceSampling ? sourceSampling->CellScaleStorage() : empty),
-                            R::ReadAs<R::FixedRows<1>>(SourceOffsets()), R::ReadAs<R::FixedRows<1>>(SourceWeights()), R::ReadAs<R::FixedRows<1>>(owner->metrics.CellMaxLenScale()), R::ReadWriteAs<R::UniformTableRows>(result.CoupledField().Owned()), R::WriteAs<R::FixedRows<1>>(preparationStatus->meanOwned), R::ReadAs<R::FixedRows<1>>(owner->metrics.WallDistance()->CellValues()), record...);
-        };
         if (sourceDerivative)
-            submit(R::WriteAs<R::UniformTableRows>(*sourceDerivative));
-        else
-            submit();
+        {
+            derivativeSlot = outputs.size();
+            outputs.push_back(R::WriteAs<R::UniformTableRows>(*sourceDerivative));
+        }
+        R::SubmitArrayBatch(engine, stream, [pin, dimension, components, rows, lowSlot, derivativeSlot](R::ExecutionContext context, auto inputs, auto outputs, auto lengths, auto status)
+                            { pin->geometry.VisitTyped([&](const auto &geometry)
+                                                       {
+                    CUDA::SourceRequestT<std::decay_t<decltype(geometry)>> request;
+                    request.geometry = geometry;
+                    request.constitutive = pin->owner->quadrature.constitutive;
+                    request.forcing = pin->owner->settings.bodyForcing.KernelParameters();
+                    if (pin->owner->equation.IsACM())
+                        request.acm = R::MetadataArrayView(pin->owner->deviceACMPhysics, context.device);
+                    else
+                        request.parameters = R::MetadataArrayView(pin->owner->devicePhysics, context.device);
+                    request.means = inputs[0];
+                    request.coefficients = inputs[1];
+                    request.cellInputs = true;
+                    for (int d = 0; d < dimension; ++d)
+                        request.gradients[d] = {inputs[2], dimension, d};
+                    request.lengths = lengths;
+                    if (pin->walls)
+                        request.wallPoints = pin->walls->View().cells;
+                    request.output = outputs[0];
+                    if (lowSlot) request.lowOutput = outputs[*lowSlot];
+                    if (derivativeSlot) request.preparedDerivative = outputs[*derivativeSlot];
+                    request.status = status;
+                    request.components = components;
+                    request.dimension = dimension;
+                    CUDA::AddVolumeSources(context, request, rows); }); }, std::vector<Input>{R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::TableRows>(sourceSampling ? FluxCoefficients().CoupledField().Owned() : empty), R::ReadAs<R::TableRows>(gradient)}, std::move(outputs), std::make_tuple(R::ReadAs<R::FixedRows<1>>(owner->equation.HasRANS() ? owner->metrics.CellMaxLenScale() : empty), R::WriteAs<R::FixedRows<1>>(preparationStatus->meanOwned)));
         // The core and dependent submissions fill disjoint owned slots. The
         // intermediate direct-gradient publication writes only ghost status.
         if (region != CFV::ReconstructionRegion::Core)

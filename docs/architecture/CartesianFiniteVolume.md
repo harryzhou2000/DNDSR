@@ -62,6 +62,12 @@ solid activity flags. Both expose `NumCell`, `NumCellProc`, `IsActive` and
 for a kernel only while the enclosing read remains alive and unsealed. No
 additional owner, transfer, face descriptor or per-cell metric array is created.
 
+`FiniteVolumeRead::SolidRecords()` separately borrows Geom's existing Cartesian
+solid records in the read's address space. It is empty for unstructured data.
+The enclosing read retains their publication and leases. Numerical consumers
+such as body forcing can access body/zone/classification without adding a second
+mask or widening every general cell-metric kernel descriptor.
+
 Cell numerical kernels must test activity before reading physical input. Hole
 volume remains its positive geometric volume. Reductions exclude holes; defect,
 rate and inverse-pseudo-time outputs are zero, and limiter alpha is one. A new

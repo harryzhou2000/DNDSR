@@ -1,6 +1,8 @@
 #pragma once
 #include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/VolumeSourceBasis.hpp"
+#include "Cauchy/Discretization/VolumeSourceGeometry.hpp"
+#include "Cauchy/Physics/BodyForcing.hpp"
 #include "Cauchy/Discretization/FiniteVolumeViews.hpp"
 #include "Cauchy/Motion/RigidMotion.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
@@ -45,6 +47,15 @@ namespace DNDS::Cauchy::CPU
         real scale = 1;
         bool rowMajorBlocks = false;
     };
+    template <class Geometry>
+    struct SourceKernelRequestT : SourceKernelRequest
+    {
+        Geometry geometry;
+        BodyForcingParameters forcing;
+        bool constitutive = true;
+        EquationBlockReadView flowMean;
+        EquationBlockArrayView<real> flowOutput, lowFlowOutput;
+    };
     /// Scratch is private to a worker. No partial row is published on point failure.
     struct SourceRowScratch
     {
@@ -72,8 +83,23 @@ namespace DNDS::Cauchy::CPU
     NumericalStatus AssembleCenterSourceJacobian(const SourceKernelRequest &, const EquationSystem &, PointEvaluator &) noexcept;
     NumericalStatus AddQuadratureSourceJacobian(const SourceKernelRequest &, const EquationSystem &, PointEvaluator &) noexcept;
     NumericalStatus EvaluateVolumeSource(const SourceKernelRequest &, const EquationSystem &, PointEvaluator &) noexcept;
+    template <class Geometry>
+    NumericalStatus AssembleCenterSourceJacobian(const SourceKernelRequestT<Geometry> &, const EquationSystem &, SpanView<SourceWorkerScratch>) noexcept;
+    template <class Geometry>
+    NumericalStatus AssembleCenterSourceJacobian(const SourceKernelRequestT<Geometry> &, const EquationSystem &, PointEvaluator &) noexcept;
+    template <class Geometry>
+    NumericalStatus AddQuadratureSourceJacobian(const SourceKernelRequestT<Geometry> &, const EquationSystem &, SpanView<SourceWorkerScratch>) noexcept;
+    template <class Geometry>
+    NumericalStatus AddQuadratureSourceJacobian(const SourceKernelRequestT<Geometry> &, const EquationSystem &, PointEvaluator &) noexcept;
+    template <class Geometry>
+    NumericalStatus EvaluateVolumeSource(const SourceKernelRequestT<Geometry> &, const EquationSystem &, SpanView<SourceWorkerScratch>) noexcept;
+    template <class Geometry>
+    NumericalStatus EvaluateVolumeSource(const SourceKernelRequestT<Geometry> &, const EquationSystem &, PointEvaluator &) noexcept;
     /// Accumulate a canonical row-major source record in the selected diagonal layout.
     void ApplyVolumeSourceDerivative(Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows> source, RHSOutputView diagonal,
+                                     index components, bool fullBlock, bool rowMajor, real scale);
+    template <class Cells>
+    void ApplyVolumeSourceDerivative(Cells, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::TableRows>, RHSOutputView,
                                      index components, bool fullBlock, bool rowMajor, real scale);
     void AddEquationRotationSource(CFV::FiniteVolumeHostView metric, const RigidFrame &frame,
                                    EquationBlockReadView flow, EquationBlockArrayView<real> output,

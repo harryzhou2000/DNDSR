@@ -86,6 +86,7 @@ set(CPPS
     Discretization/FiniteVolume_GradientHostQueued.cpp
     Discretization/FiniteVolume_DirectGradientQueued.cpp
     Discretization/FiniteVolume_SourcePreparation.cpp
+    Discretization/VolumeSourceGeometry.cpp
     Discretization/FiniteVolume_SourceQueued.cpp
     Discretization/FiniteVolume_SourceHostQueued.cpp
     Discretization/FiniteVolume_Positivity.cpp
@@ -265,16 +266,25 @@ if(DNDS_USE_CUDA)
     file(READ "${_source_shape_file}" _source_shapes)
     foreach(source_model IN LISTS _cauchy_families)
         if(source_model STREQUAL ACM)
-            set(_rans_widths 5 6)
+            set(_source_widths 4 5 6)
+            set(_source_flow_width 4)
         else()
-            set(_rans_widths 6 7)
+            set(_source_widths 5 6 7)
+            set(_source_flow_width 5)
         endif()
-        foreach(source_width IN LISTS _rans_widths)
+        foreach(source_width IN LISTS _source_widths)
             foreach(source_dim IN LISTS _cauchy_dimensions)
                 string(JSON _mode_count LENGTH "${_source_shapes}" modes_by_dimension ${source_dim})
                 math(EXPR _last_mode "${_mode_count} - 1")
                 foreach(_mode_index RANGE 0 ${_last_mode})
                     string(JSON source_modes GET "${_source_shapes}" modes_by_dimension ${source_dim} ${_mode_index})
+                    if(source_width EQUAL _source_flow_width AND NOT source_modes EQUAL 0)
+                        continue() # Laminar body forcing is cell-mean only.
+                    endif()
+                    set(source_body_only 0)
+                    if(source_width EQUAL _source_flow_width)
+                        set(source_body_only 1)
+                    endif()
                     set(_source_tu "${_rhs_include}/FiniteVolumeSourceKernels_${source_model}_C${source_width}_D${source_dim}_M${source_modes}.cu")
                     configure_file(Discretization/CUDA/FiniteVolumeSourceKernels_Shape.cu.in "${_source_tu}" @ONLY)
                     list(APPEND CPPS "${_source_tu}")

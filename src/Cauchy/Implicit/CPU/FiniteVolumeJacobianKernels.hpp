@@ -230,6 +230,7 @@ namespace DNDS::Cauchy::CPU
         bool fullBlock = true, roe = false, evaluated = false, selected = false;
         std::array<bool, 5> active{};
         bool rowMajorBlocks = false;
+        bool sourcePrepared = false;
     };
     using FlowJacobianPreparation = FlowJacobianPreparationT<FiniteVolumeStencilView>;
     template <class Geometry>

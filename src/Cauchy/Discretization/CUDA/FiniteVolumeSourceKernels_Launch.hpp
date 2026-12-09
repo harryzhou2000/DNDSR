@@ -10,6 +10,6 @@ namespace DNDS::Cauchy::CUDA::Detail
         PerfectGas
     };
     /// M=0 consumes a physical gradient. M>0 samples the finalized modal row.
-    template <VolumeSourceModel Model, int C, int D, int M>
-    void LaunchVolumeSourceCells(cudaStream_t, SourceRequest, LocalRowSelection, unsigned blocks);
+    template <VolumeSourceModel Model, int C, int D, int M, class Request>
+    void LaunchVolumeSourceCells(cudaStream_t, Request, LocalRowSelection, unsigned blocks);
 }

@@ -2,6 +2,7 @@
 #include "DNDS/Core/OMP.hpp"
 #include "Cauchy/Physics/PerfectGasCharacteristics.hpp"
 #include "Cauchy/Physics/PerfectGasCompute.hpp"
+#include "DNDS/Algebra/BlockIndex.hpp"
 namespace DNDS::Cauchy::CPU
 {
     using Matrix = Eigen::Matrix<real, 5, 5>;
@@ -166,6 +167,11 @@ namespace DNDS::Cauchy::CPU
             if (!(std::isfinite(inverseStep) && inverseStep >= 0))
                 return NumericalStatus{NumericalError::InvalidState, 1, iCell};
             Matrix own = Matrix::Identity() * (metric.GetCellVol(iCell) * (inverseStep + request.physicalMass));
+            if (request.sourcePrepared)
+                for (int row = 0; row < 5; ++row)
+                    for (int column = 0; column < 5; ++column)
+                        if (request.fullBlock || row == column)
+                            own(row, column) += d(iCell, request.fullBlock ? Algebra::DenseBlockEntry(row, column, 5, request.rowMajorBlocks) : row);
             if (frame.moving)
             {
                 if (request.fullBlock)

@@ -138,7 +138,7 @@ namespace DNDS::Cauchy::ACM
         // The source operator placed its contributions in this zeroed row
         // (diagonal-only for centered destruction, full block for rhsQuadrature).
         std::array<real, C * C> sourceBlock{};
-        if constexpr (C > 4)
+        if (C > 4 || request.sourcePrepared)
             for (int i = 0; i < C; ++i)
                 for (int j = 0; j < C; ++j)
                     sourceBlock[i * C + j] = diagonal(i, j);
@@ -264,7 +264,7 @@ namespace DNDS::Cauchy::ACM
                     return status.At(cell, sample.face);
             }
         }
-        if constexpr (C > 4)
+        if (C > 4 || request.sourcePrepared)
             for (int i = 0; i < C; ++i)
                 for (int j = 0; j < C; ++j)
                     diagonal(i, j) += sourceBlock[i * C + j];

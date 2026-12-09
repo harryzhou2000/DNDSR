@@ -74,6 +74,9 @@ namespace DNDS::Cauchy
         R::CommunicationDetail::LocalStage(geometry.Communicator(), settings.implicit.collectiveChecks, [&]
                                            {
             geometry.Validate();
+            settings.bodyForcing.Validate();
+            DNDS_check_throw_info(!settings.bodyForcing.enabled || geometry.IsCartesian(),
+                                  "body forcing requires Cartesian solid classification");
             RequireBuiltEquation(equation.IsACM(), geometry.Dimension());
             if (geometry.IsCartesian())
             {
@@ -83,7 +86,7 @@ namespace DNDS::Cauchy
                                       !equation.HasRANS() && !equation.HasMixture() &&
                                       settings.equation.source == "none" &&
                                       !RigidMotion(settings.motion, geometry.Dimension()).At(0).moving,
-                                      "Cartesian Cauchy currently supports stationary source-free laminar ACM/perfect-gas library operators");
+                                      "Cartesian Cauchy currently supports stationary laminar ACM/perfect-gas library operators with optional solid forcing");
                 DNDS_check_throw_info(!settings.numerics.reconstructionSolver.UsesAMG(),
                                       "Cartesian Cauchy reconstruction AMG integration is not implemented");
                 for (const auto &[zone, condition] : settings.boundaries)

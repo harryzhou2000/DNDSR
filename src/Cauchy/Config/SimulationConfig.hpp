@@ -13,6 +13,7 @@
 #include "Cauchy/Config/RestartSettings.hpp"
 #include "Cauchy/Config/RedistributionSettings.hpp"
 #include "Cauchy/Config/CartesianMeshSettings.hpp"
+#include "Cauchy/Config/BodyForcingSettings.hpp"
 #include <map>
 #include <optional>
 
@@ -781,6 +782,7 @@ namespace DNDS::Cauchy
     struct DomainSettings
     {
         EquationSettings equation;
+        BodyForcingSettings bodyForcing;
         ExecutionSettings execution;
         MeshSettings mesh;
         RigidMotionSettings motion;
@@ -813,6 +815,7 @@ namespace DNDS::Cauchy
         DNDS_DECLARE_CONFIG(DomainSettings)
         {
             config.field_section(&T::equation, "equation", "Equation and constitutive laws");
+            config.field_section(&T::bodyForcing, "bodyForcing", "Optional static-solid cell-mean mechanical relaxation");
             config.field_section(&T::execution, "execution", "Explicit execution capabilities");
             config.field_section(&T::mesh, "mesh", "Mesh input");
             config.field_section(&T::motion, "motion", "Prescribed rigid frame and mesh velocity; absolute flow state in mesh axes");

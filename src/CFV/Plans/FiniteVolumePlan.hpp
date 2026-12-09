@@ -41,6 +41,7 @@ namespace DNDS::Geom
         class CartesianCellSpace;
         template <int dim>
         class CartesianSolidMask;
+        struct SolidCellRecord;
     }
 }
 namespace DNDS::Algebra
@@ -244,6 +245,10 @@ namespace DNDS::CFV
         /// retained scope owns metric leases and protects the mesh generation.
         FiniteVolumeHostView View() const;
         FiniteVolumeHostView HostView() const;
+        /// Borrow the existing Cartesian solid classification in this read's
+        /// address space. Empty for unstructured geometry. These records are
+        /// separate from numerical metric descriptors and owned by Geom.
+        Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> SolidRecords() const;
         /// Select a concrete CPU/CUDA metric provider once before submitting
         /// the operator. The borrowed view and retained scope have one lifetime.
         template <class F>
