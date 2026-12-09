@@ -187,7 +187,7 @@ namespace DNDS::Cauchy::CUDA
         void CheckRows(R::ExecutionContext context, View view, index rows, index width)
         {
             view.ValidateDevice(context.device);
-            DNDS_check_throw_info(view.kind == R::RowLayoutKind::Table && view.RowCount() == rows && view.Width() == width,
+            DNDS_check_throw_info(view.kind == R::RowLayoutKind::Table && view.RowCount() == rows && view.Width() == width && (!rows || view.data),
                                   "explicit CUDA stage requires matching combined AoS rows");
         }
         template <class Cells>
@@ -202,6 +202,15 @@ namespace DNDS::Cauchy::CUDA
             CheckRows(context, rhs, initial.RowCount(), initial.Width());
             cells.ValidateDevice(context.device);
             DNDS_check_throw_info(cells.NumCell() >= initial.RowCount(), "explicit CUDA geometry lacks owned rows");
+        }
+        template <class Cells>
+        void CheckStage(R::ExecutionContext context, Cells cells, TimeStageInput initial, TimeStageInput rhs, TimeStageOutput stage)
+        {
+            CheckRows(context, stage, initial.RowCount(), initial.Width());
+            // Empty ranks may have null pointers for every operand.
+            DNDS_check_throw_info(!stage.RowCount() || (!CellKernelDetail::Aliases(cells, stage.data) &&
+                                                        stage.data != initial.data && stage.data != rhs.data),
+                                  "explicit CUDA stage aliases an input");
         }
         void CheckSummary(R::ExecutionContext context, index rows, TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
         {
@@ -250,13 +259,12 @@ namespace DNDS::Cauchy::CUDA
                             TimeStageInput rhs, TimeStageInput low, TimeStageOutput stage, real alpha, ExplicitStageCoefficients c)
     {
         Check(context, cells, initial, rhs, c);
-        CheckRows(context, stage, initial.RowCount(), 5);
-        DNDS_check_throw_info(initial.Width() == 5 && alpha >= 0 && alpha <= 1 && !CellKernelDetail::Aliases(cells, stage.data) && stage.data != initial.data && stage.data != rhs.data,
-                              "invalid explicit flow blend or aliased state");
+        CheckStage(context, cells, initial, rhs, stage);
+        DNDS_check_throw_info(initial.Width() == 5 && alpha >= 0 && alpha <= 1, "invalid explicit flow blend");
         if (alpha != 1)
         {
             CheckRows(context, low, initial.RowCount(), 5);
-            DNDS_check_throw_info(stage.data != low.data, "explicit low residual aliases stage");
+            DNDS_check_throw_info(!stage.RowCount() || stage.data != low.data, "explicit low residual aliases stage");
         }
         R::CheckKernelArgumentBudget<Cells, TimeStageInput, TimeStageInput, TimeStageInput, TimeStageOutput, real, ExplicitStageCoefficients>();
         if (stage.RowCount())
@@ -270,11 +278,10 @@ namespace DNDS::Cauchy::CUDA
                                 TimeStageSummaryOutput partial, TimeStageSummaryOutput result)
     {
         Check(context, cells, initial, rhs, c);
-        CheckRows(context, stage, initial.RowCount(), initial.Width());
+        CheckStage(context, cells, initial, rhs, stage);
         CheckSummary(context, initial.RowCount(), partial, result);
-        DNDS_check_throw_info((initial.Width() == 6 || initial.Width() == 7) && rans.components == initial.Width() - 5 &&
-                                  !CellKernelDetail::Aliases(cells, stage.data) && stage.data != initial.data && stage.data != rhs.data,
-                              "explicit extended CUDA profile or alias differs");
+        DNDS_check_throw_info((initial.Width() == 6 || initial.Width() == 7) && rans.components == initial.Width() - 5,
+                              "explicit extended CUDA profile differs");
         R::CheckKernelArgumentBudget<Cells, TimeStageInput, TimeStageInput, TimeStageOutput, RANSStateView, ExplicitStageCoefficients, TimeStageSummaryOutput>();
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         if (initial.Width() == 6)

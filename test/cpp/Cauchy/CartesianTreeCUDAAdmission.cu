@@ -84,6 +84,7 @@ TEST_CASE("Cartesian CUDA face admission validates optional operands even for an
     auto incoming = Filled<double>(faces, 5, 1, context), badIncoming = Filled<double>(faces, 4, 1, context);
     auto status = Filled<DNDS::NumericalStatus>(faces, 1, {}, context);
     auto counts = Filled<T::I>(faces, 1, 0, context);
+    auto badCounts = Filled<T::I>(faces + 1, 1, 0, context);
     const auto meanRead = mean.Read(context), ghostRead = ghost.Read(context);
     const auto preparedRead = prepared.Read(context), badPreparedRead = badPrepared.Read(context);
     const auto waveRead = wave.Read(context), ghostWaveRead = ghostWave.Read(context), badWaveRead = badWave.Read(context);
@@ -102,7 +103,7 @@ TEST_CASE("Cartesian CUDA face admission validates optional operands even for an
     {
         auto highWrite = high.Write(context), lowWrite = low.Write(context), badLowWrite = badLow.Write(context);
         auto statusWrite = status.Write(context);
-        auto countsWrite = counts.Write(context);
+        auto countsWrite = counts.Write(context), badCountsWrite = badCounts.Write(context);
         K::RHSFaceOutputs output{highWrite.View<T::R::TableRows>(), {}, {}, statusWrite.View<T::R::FixedRows<1>>(), countsWrite.View<T::R::FixedRows<1>>()};
         const auto evaluate = [&](const auto &choice, const auto &input, const auto &result)
         {
@@ -155,10 +156,17 @@ TEST_CASE("Cartesian CUDA face admission validates optional operands even for an
                 input.incoming = badIncomingRead.View<T::R::TableRows>();
             }
             if (defect == 10)
-                result.fallbackCounts = {};
+                result.fallbackCounts = badCountsWrite.View<T::R::FixedRows<1>>();
             CHECK_THROWS(evaluate(choice, input, result));
             CHECK_NOTHROW(evaluate(controls, fields, output));
         }
+        // A missing count array has exactly the required extent on empty ranks.
+        auto missingCounts = output;
+        missingCounts.fallbackCounts = {};
+        if (faces)
+            CHECK_THROWS(evaluate(controls, fields, missingCounts));
+        else
+            CHECK_NOTHROW(evaluate(controls, fields, missingCounts));
         // Matching optional operands are admitted after every rejected call;
         // presence flags and fields must agree even with no selected work.
         controls.produceLow = controls.useStencil = true;

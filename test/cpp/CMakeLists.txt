@@ -105,7 +105,7 @@ endfunction()
 
 # --- helper: add a serial unit test executable (DNDS) ---
 function(dnds_add_unit_test TEST_NAME SRC_FILE LIBS)
-    cmake_parse_arguments(PARSE_ARGV 3 test "TARGET_LINK_ONLY" "" "")
+    cmake_parse_arguments(PARSE_ARGV 3 test "TARGET_LINK_ONLY" "" "TEST_ARGS")
     set(TARGET_NAME "dnds_test_${TEST_NAME}")
     add_executable(${TARGET_NAME} ${SRC_FILE})
     set_property(GLOBAL APPEND PROPERTY DNDS_CPP_TEST_TARGETS ${TARGET_NAME})
@@ -123,7 +123,7 @@ function(dnds_add_unit_test TEST_NAME SRC_FILE LIBS)
     set_target_properties(${TARGET_NAME} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         EXCLUDE_FROM_ALL ON)
-    dnds_register_test(${TARGET_NAME} dnds_${TEST_NAME} COMMAND ${TARGET_NAME})
+    dnds_register_test(${TARGET_NAME} dnds_${TEST_NAME} COMMAND ${TARGET_NAME} ${test_TEST_ARGS})
     _dnds_maybe_set_timeout(dnds_${TEST_NAME} ${DNDS_TEST_TIMEOUT})
     set_tests_properties(dnds_${TEST_NAME} PROPERTIES
         ENVIRONMENT "OMP_NUM_THREADS=${DNDS_TEST_OMP_THREADS}")
@@ -530,7 +530,17 @@ if(DNDS_USE_CUDA)
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_point_physics_cuda)
 
     dnds_add_unit_test(cauchy_rhs_cuda "Cauchy/test_RHSCUDA.cu" "cauchy;physics;cfv;geom;dnds")
-    dnds_add_unit_test(cauchy_cartesian_rhs_cuda "Cauchy/test_CartesianTreeRHS_CUDA.cu" "cauchy;physics;cfv;geom;dnds")
+    # Bound the duration of the two expensive Cartesian CUDA groups. Keep
+    # complementary filters so new files run in the main group by default.
+    set(_cartesian_physics "*CartesianTreeJacobianCases.cpp,*CartesianTreeRANSCases.cpp,*CartesianTreeRHSProfileCases.cpp")
+    set(_cartesian_main_args "--source-file-exclude=${_cartesian_physics}")
+    set(_cartesian_physics_args "--source-file=${_cartesian_physics}")
+    dnds_add_unit_test(cauchy_cartesian_rhs_cuda "Cauchy/test_CartesianTreeRHS_CUDA.cu" "cauchy;physics;cfv;geom;dnds"
+        TEST_ARGS "${_cartesian_main_args}")
+    dnds_register_test(dnds_test_cauchy_cartesian_rhs_cuda dnds_cauchy_cartesian_rhs_cuda_physics
+        COMMAND dnds_test_cauchy_cartesian_rhs_cuda "${_cartesian_physics_args}")
+    _dnds_maybe_set_timeout(dnds_cauchy_cartesian_rhs_cuda_physics ${DNDS_TEST_TIMEOUT})
+    set_tests_properties(dnds_cauchy_cartesian_rhs_cuda_physics PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=${DNDS_TEST_OMP_THREADS}")
     target_sources(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE
         Cauchy/CartesianTreeFixture.cpp Cauchy/CartesianTreeRHSCases.cpp Cauchy/CartesianTreeBoundaryCases.cpp
         Cauchy/CartesianTreeStateCases.cpp Cauchy/CartesianTreeNonlinearCases.cpp
@@ -556,12 +566,18 @@ if(DNDS_USE_CUDA)
         target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE DNDS_USE_AMGX)
     else()
         # The optional reconstruction provider has a single-rank contract.
-        dnds_register_test(dnds_test_cauchy_cartesian_rhs_cuda dnds_cauchy_cartesian_rhs_cuda_np2
-            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
-                ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py
-                $<TARGET_FILE:dnds_test_cauchy_cartesian_rhs_cuda> ${MPIEXEC_POSTFLAGS})
-        set_tests_properties(dnds_cauchy_cartesian_rhs_cuda_np2 PROPERTIES
-            PROCESSORS 2 TIMEOUT 600 LABELS "cuda;cauchy;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
+        foreach(_group IN ITEMS main physics)
+            set(_test dnds_cauchy_cartesian_rhs_cuda_np2)
+            if(_group STREQUAL "physics")
+                set(_test dnds_cauchy_cartesian_rhs_cuda_physics_np2)
+            endif()
+            dnds_register_test(dnds_test_cauchy_cartesian_rhs_cuda ${_test}
+                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                    ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py
+                    $<TARGET_FILE:dnds_test_cauchy_cartesian_rhs_cuda> "${_cartesian_${_group}_args}" ${MPIEXEC_POSTFLAGS})
+            set_tests_properties(${_test} PROPERTIES
+                PROCESSORS 2 TIMEOUT 600 LABELS "cuda;cauchy;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
+        endforeach()
     endif()
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_cartesian_rhs_cuda)
     target_sources(dnds_test_cauchy_rhs_cuda PRIVATE

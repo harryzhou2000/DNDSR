@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CartesianPolynomialFixture.hpp"
+#include "CartesianSplitPatchFixture.hpp"
 #include "CFV/Detail/CartesianReconstructionBank.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include <Eigen/Eigenvalues>
@@ -139,12 +140,8 @@ namespace
     }
 
     template <int dim>
-    void CheckPlan(int degree, P::T::D::SfcOrdering ordering, bool adaptive, bool rotated,
-                   int integrationOrder = -1, unsigned level = 1)
+    void CheckPlan(const P::T::C::CartesianCellSpace<dim> &space, int degree, int integrationOrder)
     {
-        INFO("dimension=", dim, ", degree=", degree, ", ordering=", int(ordering),
-             ", adaptive=", adaptive, ", rotated=", rotated, ", rule=", integrationOrder, ", level=", level);
-        const auto space = P::T::Space<dim>(ordering, adaptive, rotated, level);
         const auto settings = P::Settings(degree, integrationOrder);
         F::FiniteVolumeMetricOptions options;
         options.integrationOrder = settings.intOrder;
@@ -189,6 +186,15 @@ namespace
                     CHECK(actual.View()(cell, column) == doctest::Approx(want.View()(cell, column)).epsilon(3e-10).scale(1));
         }
         CheckSampling(space, plan, polynomial, means, coefficients);
+    }
+
+    template <int dim>
+    void CheckPlan(int degree, P::T::D::SfcOrdering ordering, bool adaptive, bool rotated,
+                   int integrationOrder = -1, unsigned level = 1)
+    {
+        INFO("dimension=", dim, ", degree=", degree, ", ordering=", int(ordering),
+             ", adaptive=", adaptive, ", rotated=", rotated, ", rule=", integrationOrder, ", level=", level);
+        CheckPlan(P::T::Space<dim>(ordering, adaptive, rotated, level), degree, integrationOrder);
     }
 
     template <int dim>
@@ -382,6 +388,11 @@ TEST_CASE("Cartesian P2 P3 shared operators match independent physical assembly 
                     CheckPlan<2>(degree, ordering, adaptive, rotated);
                     CheckPlan<3>(degree, ordering, adaptive, rotated);
                 }
+}
+
+TEST_CASE("Cartesian cubic sweeps include all 24 patches of a fully split cell")
+{
+    CheckPlan(P::T::FullySplitSpace(), 3, 6);
 }
 
 TEST_CASE("Cartesian higher-degree underintegrated operators retain the declared discrete functional")

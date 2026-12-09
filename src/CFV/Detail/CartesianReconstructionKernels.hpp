@@ -104,15 +104,25 @@ namespace DNDS::CFV::Detail
                         bool completed = false;
                         if constexpr (Ordered)
                             completed = worker.Contains(neighbor) && Position(neighbor) < Position(cell);
+                        const auto delta = DNDS::Math::ScalarCast<Compute>(mean(neighbor, component)) -
+                                           DNDS::Math::ScalarCast<Compute>(mean(cell, component));
                         for (int i = 0; i < bank.modes; ++i)
+                            rhs[i] += DNDS::Math::ScalarCast<Compute>(sweep.Mean(entry, ordinal, i)) * delta;
+                        const auto matrixRow = sweep.FaceRow(entry, ordinal);
+                        auto apply = [&](const auto &matrix)
                         {
-                            rhs[i] += DNDS::Math::ScalarCast<Compute>(sweep.Mean(entry, ordinal, i)) *
-                                      (DNDS::Math::ScalarCast<Compute>(mean(neighbor, component)) - DNDS::Math::ScalarCast<Compute>(mean(cell, component)));
                             for (int j = 0; j < bank.modes; ++j)
-                                rhs[i] += DNDS::Math::ScalarCast<Compute>(sweep.Coupling(entry, ordinal, i, j)) *
-                                          DNDS::Math::ScalarCast<Compute>(completed ? output(neighbor, bank.modes * component + j)
-                                                                                    : coefficients(neighbor, bank.modes * component + j));
-                        }
+                            {
+                                const auto col = bank.modes * component + j;
+                                const auto value = DNDS::Math::ScalarCast<Compute>(completed ? output(neighbor, col) : coefficients(neighbor, col));
+                                for (int i = 0; i < bank.modes; ++i)
+                                    rhs[i] += DNDS::Math::ScalarCast<Compute>(real(matrix[j * bank.modes + i])) * value;
+                            }
+                        };
+                        if (sweep.matrices32.data)
+                            apply(sweep.matrices32[matrixRow]);
+                        else
+                            apply(sweep.matrices[matrixRow]);
                     }
                     else
                     {

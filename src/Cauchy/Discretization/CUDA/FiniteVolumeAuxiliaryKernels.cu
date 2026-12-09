@@ -401,9 +401,12 @@ namespace DNDS::Cauchy::CUDA
             CheckRows(output, rows, 1, false);
         CheckRows(request.pressureMinimum, rows, 2, false);
         const auto faceRows = request.faceNumber;
-        CheckRows(request.spectral, faceRows, 2, bool(request.spectralSum.RowCount()) && !request.scratch.RowCount());
-        CheckRows(request.wave, faceRows, 1, bool(request.waveMaximum.RowCount()) && !request.scratch.RowCount());
-        CheckRows(request.pressure, faceRows, 2, bool(request.pressureMinimum.RowCount()) && !request.scratch.RowCount());
+        // A solid-only rank still writes neutral cell outputs. It has no
+        // numerical faces from which to read either scratch or face fields.
+        const bool needFaceFields = faceRows > 0 && !request.scratch.RowCount();
+        CheckRows(request.spectral, faceRows, 2, needFaceFields && request.spectralSum.RowCount());
+        CheckRows(request.wave, faceRows, 1, needFaceFields && request.waveMaximum.RowCount());
+        CheckRows(request.pressure, faceRows, 2, needFaceFields && request.pressureMinimum.RowCount());
         CheckRows(request.scratch, faceRows, request.pressureMinimum.RowCount() && !request.pressure.RowCount() ? 4 : (request.scratch.Width() == 4 ? 4 : 3), false);
         if (!cells.RowCount())
             return;

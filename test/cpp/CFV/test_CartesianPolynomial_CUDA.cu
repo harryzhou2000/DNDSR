@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "CartesianPolynomialFixture.hpp"
+#include "CartesianSplitPatchFixture.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include <cuda_runtime.h>
 
@@ -13,11 +14,8 @@ namespace
     int deviceOrdinal = 0;
 
     template <int dim>
-    void CheckPolynomial(int degree, P::T::D::SfcOrdering ordering, bool adaptive, bool rotated, int ordinal,
-                         bool derivativePenalty = false)
+    void CheckPolynomial(const P::T::C::CartesianCellSpace<dim> &space, int degree, int ordinal, bool derivativePenalty)
     {
-        INFO("degree=", degree, ", dim=", dim, ", ordering=", int(ordering), ", adaptive=", adaptive, ", rotated=", rotated);
-        const auto space = P::T::Space<dim>(ordering, adaptive, rotated);
         auto settings = P::Settings(degree);
         if (derivativePenalty)
         {
@@ -112,6 +110,19 @@ namespace
         }
         REQUIRE(cudaGetLastError() == cudaSuccess);
     }
+
+    template <int dim>
+    void CheckPolynomial(int degree, P::T::D::SfcOrdering ordering, bool adaptive, bool rotated, int ordinal,
+                         bool derivativePenalty = false)
+    {
+        INFO("degree=", degree, ", dim=", dim, ", ordering=", int(ordering), ", adaptive=", adaptive, ", rotated=", rotated);
+        CheckPolynomial(P::T::Space<dim>(ordering, adaptive, rotated), degree, ordinal, derivativePenalty);
+    }
+}
+
+TEST_CASE("Cartesian cubic CUDA sweeps include all 24 patches of a fully split cell")
+{
+    CheckPolynomial(P::T::FullySplitSpace(), 3, deviceOrdinal, false);
 }
 
 TEST_CASE("Cartesian quadratic and cubic CUDA sweeps and all physical derivatives match independent polynomials")
