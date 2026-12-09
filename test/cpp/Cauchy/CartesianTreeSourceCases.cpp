@@ -1,6 +1,7 @@
 #include "CartesianTreeModalFixture.hpp"
 #include "Cauchy/Physics/BodyForcing.hpp"
 #include "Cauchy/Implicit/LinearProblem.hpp"
+#include <type_traits>
 
 namespace
 {
@@ -513,7 +514,7 @@ TEST_CASE("Body forcing configuration is explicit Cartesian-only and rejects inv
         invalid.bodyForcing.relaxationTime = 0;
     CHECK_THROWS(T::C::FiniteVolume(source, invalid, T::C::EquationSystem::Resolve(invalid.equation)));
     CHECK_NOTHROW(T::C::FiniteVolume(source, settings, T::C::EquationSystem::Resolve(settings.equation)));
-    CHECK_THROWS(T::C::PreparedDomainGeometry(fixture.space, DNDS::Geom::Cartesian::CartesianSolidMask<2>{}));
+    static_assert(!std::is_default_constructible_v<DNDS::Geom::Cartesian::CartesianSolidMask<2>>);
     const auto mesh = T::ActiveBoxes(fixture);
     CHECK_THROWS(T::C::FiniteVolume(mesh, settings, T::C::EquationSystem::Resolve(settings.equation)));
     settings.bodyForcing.enabled = false;

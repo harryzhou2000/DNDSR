@@ -217,8 +217,9 @@ retains its special face-span rule and ignores geometric weighting as before.
 Finite zone-specific derivative-weight and mirror-policy classes remain shared.
 The immutable `sweeps`, `wbap`,
 `linearSystem`, `localPreconditioner` and `inverseDiagnostics` capabilities
-independently select their prepared shared tables. Cached basis,
-packed storage and degrees outside one through three fail explicitly. This is
+independently select their prepared shared tables. Cached face basis uses
+12/30 shared reference classes in 2D/3D; it does not create a cell-sized cache.
+Packed storage and degrees outside one through three fail explicitly. This is
 the Euclidean nonperiodic profile, not full Cartesian CFV/Cauchy coverage.
 
 The internal owner is a checked backend variant. Cartesian storage consists
