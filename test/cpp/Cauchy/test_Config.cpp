@@ -391,6 +391,16 @@ TEST_CASE("Native AMG is selected independently for reconstruction and flow")
     settings.numerics.limiter = "none";
     domain.placement.ranks = {0, 1};
     CHECK_THROWS_WITH(C::ResolvedExecutionPlan::Resolve(domain), doctest::Contains("one CUDA rank"));
+    settings.numerics.reconstructionSolver.method = "relaxation";
+    if (DNDS::Algebra::AmgXPreconditioner::Available())
+        CHECK_NOTHROW(C::ResolvedExecutionPlan::Resolve(domain));
+    settings.execution = C::ExecutionSettings{};
+    settings.implicit.linear.method = "amg";
+    CHECK_NOTHROW(C::ResolvedExecutionPlan::Resolve(domain));
+    const auto storage = C::NonlinearDetail::ResolveMatrixStorage(settings.implicit.linear);
+    CHECK(storage.cpuAMG);
+    CHECK(storage.amgxNativeStorage);
+    CHECK(storage.rowMajorBlocks);
 }
 TEST_CASE("Diagonal inverse refinement is opt-in and rejects unrelated inverse providers")
 {

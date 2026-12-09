@@ -507,7 +507,7 @@ namespace DNDS::Cauchy
             config.field_section(&T::diagonal, "diagonal", "Assembled diagonal blocks");
             config.field_section(&T::inverse, "inverse", "Prepared local diagonal inverses");
             config.field_section(&T::offDiagonal, "offDiagonal", "Assembled off-diagonal blocks");
-            DNDS_FIELD(amgxStorage, "upload: public provider copies; native: one compatible shared device matrix allocation without numeric upload copies");
+            DNDS_FIELD(amgxStorage, "Fine-grid storage for CPU AMG and CUDA AmgX. Native shares compact row-major owned blocks with the rank-local hierarchy. Upload packs or copies coefficients.");
             DNDS_FIELD(indices, "Primary sparse columns and CSR offsets. auto uses the DNDS_CAUCHY_LINEAR_IDX_WIDTH build default (normally 32); int32 and int64 override it. AmgX requires int32 and compatible aos blocks.");
         }
     };

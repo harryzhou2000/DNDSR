@@ -63,12 +63,12 @@ namespace DNDS::Cauchy
         Algebra::MatrixTableOptions diagonal, inverse, offDiagonal;
         LinearIndexStorage indices = DefaultLinearStorage;
         /// Dense component order, independent of physical table layout. The
-        /// default remains column-major; AmgX chooses primary row-major blocks
+        /// default remains column-major; native AMG chooses primary row-major blocks
         /// for diagonal, inverse and off-diagonal together, without shadows.
         bool rowMajorBlocks = false;
         bool cpuAMG = false;
-        /// Allocate [off-diagonal][diagonal] in one native buffer, with disjoint
-        /// Array aliases. Only the compatible single-device AmgX route uses it.
+        /// Split ghost and owned off-diagonal blocks so rank-local AMG can borrow the owned range.
+        /// CUDA AmgX also needs the diagonal contiguous with that range.
         bool amgxNativeStorage = false;
     };
     /// Integrated residual convention: A=V Gamma/dTau+physicalMass V M-residualScale J_R.
@@ -132,7 +132,7 @@ namespace DNDS::Cauchy
         DiagonalStorage _diagonalStorage;
         bool _rowMajorBlocks;
         Runtime::Array<real> _diagonal, _inverse;
-        std::optional<Runtime::Array<real>> _nativeAMGXValues;
+        std::optional<Runtime::Array<real>> _nativeAMGXValues, _nativeCPUAMGOffDiagonal;
         std::optional<Runtime::Array<real>> _geometricWeights;
         OffDiagonalStorage _offDiagonalStorage;
         std::optional<Algebra::BlockMatrixStorage> _offDiagonal;
@@ -192,6 +192,8 @@ namespace DNDS::Cauchy
         index Components() const { return _components; }
         bool RowMajorBlocks() const { return _rowMajorBlocks; }
         bool HasNativeAMGXValues() const { return bool(_nativeAMGXValues); }
+        /// Borrowed host principal off-diagonal. The CPU provider takes Diagonal() separately.
+        const std::optional<Runtime::Array<real>> &NativeCPUAMGOffDiagonal() const { return _nativeCPUAMGOffDiagonal; }
         /// Publish one immutable strength per off-diagonal CSR slot at setup.
         /// Synthetic operators without an FV mesh must supply their graph weights explicitly.
         void SetGeometricWeights(Runtime::Array<real> weights);
@@ -200,6 +202,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(_geometricWeights, "flow AMG requires geometric strengths matching its native CSR pattern");
             return *_geometricWeights;
         }
+        /// Local principal blocks followed by the owned diagonal, excluding off-rank couplings.
         const Runtime::Array<real> &NativeAMGXValues() const
         {
             DNDS_check_throw_info(_nativeAMGXValues, "linear matrix has no native AmgX packed allocation");

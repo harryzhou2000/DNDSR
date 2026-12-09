@@ -65,15 +65,12 @@ order. Although public upload supports `COL_MAJOR` for some other algorithms,
 the selected `BLOCK_JACOBI` hierarchy explicitly requires `ROW_MAJOR`; this
 adapter rejects another format before entering the provider. The public provider upload performs its own internal copies.
 
-Use `implicit.linear.matrixStorage.amgxStorage="upload"` for distributed flow
-solves. On partitions with ghosts, setup builds a principal CSR from owned
-columns and selects the corresponding geometric weights. On each matrix
-refresh a device gather copies the selected off-diagonal blocks into a
-compact upload buffer. The full separate diagonal is borrowed directly.
-Each rank applies AmgX to its owned vector, while Cauchy uses the original
-distributed matrix for the next residual. The shared `native` storage mode
-requires one rank. Select index precision `auto` or `int32` and compact
-row-major AoS matrix blocks for both modes.
+For distributed flow, each rank builds a principal CSR from its owned
+columns and their geometric weights. It applies AmgX to its owned vector.
+Cauchy uses the full distributed matrix for the next residual. Both
+`upload` and `native` support this operation with compact row-major AoS
+blocks and 32-bit CSR indices. With `upload`, ranks with ghost columns
+gather the selected off-diagonal blocks again at each numerical refresh.
 
 `UpdateValuesBorrowed` takes FP64 device values and optional separate diagonal;
 `ApplyBorrowed` takes device residual/correction views. Both wrappers check
@@ -205,15 +202,19 @@ Historical results therefore also differ in effective smoother damping.
 
 ## Native attached storage and diagnostics (Plan 61-6)
 
-The ordinary `upload` path passes native numeric pointers directly to public
-AmgX upload, which makes its own device copy. Explicit
-`implicit.linear.matrixStorage.amgxStorage="native"` instead allocates the
-canonical matrix once as `[off-diagonal blocks][diagonal blocks]`.
-`LinearProblemContext` exposes the usual diagonal and off-diagonal Arrays as
-disjoint shared-allocation subranges. There is no second DNDS numeric matrix.
-The fork's restricted attachment API gives AmgX a non-owning numeric view of
-that allocation; CSR indices, coarse operators and smoother inverses are still
-provider-owned. Matrix-vector action uses the same native blocks.
+Set `implicit.linear.matrixStorage.amgxStorage="native"` to share the fine-grid
+coefficients with rank-local CPU AMG (`amg`) or CUDA AmgX (`amgx`). This works
+with one or multiple MPI ranks. Each rank stores the off-diagonal coefficients
+in the order `[ghost-column blocks][owned-column blocks]`. The outer operator
+uses both ranges. The rank-local hierarchy borrows the owned-column range and
+the diagonal directly through numerical refresh. On CUDA the diagonal follows
+the owned columns in memory for AmgX attachment. On CPU the diagonal has its
+own allocation so host assembly can write both tables concurrently.
+The hierarchy owns its symbolic graph, coarse operators and smoother inverses.
+
+Native sharing requires compact row-major dense blocks. CUDA AmgX also
+requires 32-bit CSR indices. The default `upload` mode packs owned principal
+blocks when needed and AmgX makes a provider-owned device copy.
 
 `AmgXPreconditioner::AttachValues(context, array)` is the reusable managed
 boundary. For inline diagonals the allocation includes all CSR blocks plus
