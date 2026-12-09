@@ -256,9 +256,12 @@ namespace DNDS::Cauchy::CUDA
                 request.acm.ValidateDevice(context.device);
             else
                 request.parameters.ValidateDevice(context.device);
-            DNDS_check_throw_info((acm ? request.acm.RowCount() : request.parameters.RowCount()) == 1 &&
-                                      request.status.RowCount() == cells && request.means.kind == R::RowLayoutKind::Table && request.means.stride == flow,
-                                  "Cartesian source physics or row shape differs");
+            DNDS_check_throw_info((acm ? request.acm.RowCount() : request.parameters.RowCount()) == 1,
+                                  "Cartesian source requires exactly one physics parameter record");
+            DNDS_check_throw_info(request.status.RowCount() == cells,
+                                  "Cartesian source status extent differs from owned means");
+            DNDS_check_throw_info(request.means.kind == R::RowLayoutKind::Table && request.means.stride == flow,
+                                  "Cartesian source requires compact AoS means with component-sized row stride");
             for (const auto velocity : request.forcing.wallVelocity)
                 DNDS_check_throw_info(std::isfinite(velocity), "invalid body-forcing wall velocity");
             CheckTable(request.means, cells, flow);
