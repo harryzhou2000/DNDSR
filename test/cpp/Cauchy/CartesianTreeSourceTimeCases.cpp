@@ -447,8 +447,8 @@ namespace
             C::QueuedEquationOperations(lane).Copy(low, rhs);
             C::TimeStageOperators stages(plan.Metrics(), lane.Context());
             const auto blend = stages.MeasureBlend(engine, lane, initial, trial, rhs, low, plan.ThermalConstraints(), {Tau, 0, 1});
-            CHECK(blend.safe[0] == 0 || T::ActiveCount(g) == 0);
-            CHECK(blend.safe[1] == 0 || T::ActiveCount(g) == 0);
+            CHECK((blend.safe[0] == 0 || T::ActiveCount(g) == 0));
+            CHECK((blend.safe[1] == 0 || T::ActiveCount(g) == 0));
             const auto limited = stages.LimitPhysicalStep(engine, lane, initial, rhs, plan.PrepareAdmissibility(), Tau, .9, 1, 2);
             CHECK(T::Global(limited.limitedCells) > 0);
             CHECK(GlobalMin(limited.minimumAlpha) > 0);
