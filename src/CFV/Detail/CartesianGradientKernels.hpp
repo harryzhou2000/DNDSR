@@ -32,7 +32,7 @@ namespace DNDS::CFV::Detail
                     lower = std::min(lower, value);
                     upper = std::max(upper, value);
                 }
-                const auto displacement = plan.Displacement(cell, face);
+                const auto displacement = plan.Displacement(cell, face, slot);
                 real delta = 0;
                 for (int direction = 0; direction < dim; ++direction)
                     delta += raw(cell, component * dim + direction) * displacement[direction];

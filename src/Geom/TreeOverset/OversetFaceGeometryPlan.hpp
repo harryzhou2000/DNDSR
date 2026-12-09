@@ -99,7 +99,7 @@ namespace DNDS::Geom::TreeOverset
                                 // Construct in the exact dyadic root frame;
                                 // the physical affine transform is applied only
                                 // after the sample has been formed exactly.
-                                const auto face=bg.IntegrationFaceKey(receiver.incidence.face);
+                                const auto face=bg.IntegrationFaceKeyInParent(receiver.incidence.face,receiver.incidence.back ? 0u : 1u);
                                 tPoint reference=point.center ? tPoint::Zero().eval() : point.reference;
                                 return root.ExactFacePoint(face,reference);
                             }();

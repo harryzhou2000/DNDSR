@@ -2,11 +2,13 @@
 
 #include "RootAgreement.hpp"
 #include "CartesianMeshView.hpp"
+#include "PeriodicAxes.hpp"
 #include "Geom/DyadicTree/DistributedDyadicTree.hpp"
 #include "Geom/Access/MeshView.hpp"
 #include "DNDS/Serializer/SerializerBase.hpp"
 #include "Geom/IO/VTKHDFTypes.hpp"
 #include <numeric>
+#include <optional>
 #include <tuple>
 
 namespace DNDS::Geom::Cartesian
@@ -22,6 +24,7 @@ namespace DNDS::Geom::Cartesian
             std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
             Tree tree;
             CartesianRoot<dim> root;
+            PeriodicAxes<dim> periodic;
             std::array<int32_t, 2 * dim> boundaryZones{};
             index ownedFaces = 0;
             Runtime::Array<uint32_t> cells, faces;
@@ -30,6 +33,7 @@ namespace DNDS::Geom::Cartesian
             Runtime::Array<int32_t> faceOwners;
             Runtime::Array<int8_t> normalSigns;
             Runtime::Array<ElemInfo> faceInfo;
+            Runtime::Array<NodePeriodicBits> cellFaceBits;
             explicit State(Tree input, CartesianRoot<dim> placement) : tree(std::move(input)), root(placement) {}
         };
         std::shared_ptr<const State> _state;
@@ -46,6 +50,7 @@ namespace DNDS::Geom::Cartesian
             Runtime::Array<int32_t>::ReadLease _faceOwners;
             Runtime::Array<int8_t>::ReadLease _normalSigns;
             Runtime::Array<ElemInfo>::ReadLease _faceInfo;
+            std::optional<Runtime::Array<NodePeriodicBits>::ReadLease> _cellFaceBits;
             Runtime::ExecutionContext _context;
             Runtime::Completion _completion;
             bool _completed = false;
@@ -56,6 +61,8 @@ namespace DNDS::Geom::Cartesian
                   _faceOwners(_state->faceOwners.Read(context)), _normalSigns(_state->normalSigns.Read(context)), _faceInfo(_state->faceInfo.Read(context)),
                   _context(context)
             {
+                if (_state->periodic.Mask())
+                    _cellFaceBits.emplace(_state->cellFaceBits.Read(context));
                 View().ValidateDevice(context.device);
             }
 
@@ -82,7 +89,8 @@ namespace DNDS::Geom::Cartesian
                 return {_cells.View(), _faces.View(), _cellFaces.View(), _faceCells.View(), _cellOwners.View(),
                         _sideOffsets.View(), _parentMaps.View(), _faceOwners.View(), _normalSigns.View(), _faceInfo.View(),
                         _state->root, _state->tree.Topology().Height(), _state->tree.OwnedCount(),
-                        _state->cells.RowCount(), _state->ownedFaces, _state->faces.RowCount(), _state->tree.Generation(), _state->identity.get()};
+                        _state->cells.RowCount(), _state->ownedFaces, _state->faces.RowCount(), _state->tree.Generation(), _state->identity.get(),
+                        _cellFaceBits ? _cellFaceBits->View() : Runtime::ArrayView<const NodePeriodicBits>{}, _state->periodic};
             }
             CartesianMeshView<dim> HostView() const
             {
@@ -107,6 +115,8 @@ namespace DNDS::Geom::Cartesian
                            { (lease.Complete(_completion), ...); },
                            std::tie(_cells, _faces, _cellFaces, _faceCells, _cellOwners,
                                     _sideOffsets, _parentMaps, _faceOwners, _normalSigns, _faceInfo));
+                if (_cellFaceBits)
+                    _cellFaceBits->Complete(_completion);
             }
             void Wait()
             {
@@ -120,10 +130,12 @@ namespace DNDS::Geom::Cartesian
 
         static CartesianTreeMesh Build(Tree tree, CartesianRoot<dim> root,
                                        DyadicTree::TreeQueryCounters *queries = nullptr,
-                                       std::array<int32_t, 2 * dim> boundaryZones = {})
+                                       std::array<int32_t, 2 * dim> boundaryZones = {},
+                                       PeriodicAxes<dim> periodic = {})
         {
             const auto context = tree.Context();
             root = AgreeRoot(context, root);
+            Setup::AgreeControl(context, std::array<uint64_t, 1>{periodic.Mask()});
             context->LocalStage([&]
                                 {
                 for (auto zone : boundaryZones)
@@ -140,11 +152,29 @@ namespace DNDS::Geom::Cartesian
                     for (unsigned side = 0; side < 2u * dim; ++side)
                         faces.push_back({tree.OwnedNode(row), side / 2, bool(side % 2)}); });
             const auto adjacent = tree.FaceLeafNeighbors(faces);
+            std::vector<std::vector<DyadicTree::LeafLocation<dim>>> seams;
+            std::vector<Key> nodes;
+            context->LocalStage([&]
+                                {
+                if (periodic.Mask())
+                {
+                    seams.resize(faces.size());
+                    nodes.reserve(size_t(tree.OwnedCount()));
+                    for (index row = 0; row < tree.OwnedCount(); ++row) nodes.push_back(tree.OwnedNode(row));
+                } });
+            const auto seamQueries = periodic.Contacts(tree, nodes, DyadicTree::BalanceMode::Face,
+                                                       [&](size_t row, const auto &neighbor, const typename PeriodicAxes<dim>::Image &image, unsigned)
+                                                       {
+                                                           for (unsigned axis = 0; axis < unsigned(dim); ++axis)
+                                                               if (image[axis])
+                                                                   seams[row * (2 * dim) + 2 * axis + (image[axis] > 0)].push_back(neighbor);
+                                                       });
             std::shared_ptr<State> state;
             context->LocalStage([&]
                                 {
                 state = std::make_shared<State>(tree, root);
                 state->boundaryZones = boundaryZones;
+                state->periodic = periodic;
                 const auto neighbors = adjacent.leaves.Read();
                 std::map<Key, index> cellIndex;
                 std::vector<DyadicTree::LeafLocation<dim>> cells;
@@ -154,14 +184,20 @@ namespace DNDS::Geom::Cartesian
                     const auto key = tree.OwnedNode(row);
                     cellIndex.emplace(key, row); cells.push_back({key, tree.Rank(), row});
                 }
+                const auto insertNeighbor = [&](const auto &neighbor)
+                {
+                    const auto inserted = cellIndex.emplace(neighbor.key, index(cells.size()));
+                    if (inserted.second) cells.push_back(neighbor);
+                    else DNDS_check_throw_info(cells[size_t(inserted.first->second)].owner == neighbor.owner &&
+                        cells[size_t(inserted.first->second)].local == neighbor.local, "inconsistent Cartesian ghost identity");
+                };
                 for (index row = 0; row < adjacent.leaves.RowCount(); ++row)
-                    for (const auto &neighbor : neighbors.View()[row])
-                    {
-                        const auto inserted = cellIndex.emplace(neighbor.key, index(cells.size()));
-                        if (inserted.second) cells.push_back(neighbor);
-                        else DNDS_check_throw_info(cells[size_t(inserted.first->second)].owner == neighbor.owner &&
-                            cells[size_t(inserted.first->second)].local == neighbor.local, "inconsistent Cartesian ghost identity");
-                    }
+                    for (const auto &neighbor : neighbors.View()[row]) insertNeighbor(neighbor);
+                for (auto &row : seams)
+                {
+                    std::sort(row.begin(), row.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+                    for (const auto &neighbor : row) insertNeighbor(neighbor);
+                }
                 // Canonical ghost order agrees with EntitySpace's ascending
                 // rank-offset IDs. Owned rows remain the tree's curve order.
                 std::sort(cells.begin() + tree.OwnedCount(), cells.end(), [](const auto &a, const auto &b)
@@ -179,6 +215,7 @@ namespace DNDS::Geom::Cartesian
                 std::map<FaceKey<dim>, index> faceIndex;
                 std::vector<DraftFace> patches;
                 std::vector<std::vector<index>> incidence(size_t(tree.OwnedCount()));
+                std::vector<std::vector<NodePeriodicBits>> incidenceBits(periodic.Mask() ? size_t(tree.OwnedCount()) : 0);
                 std::vector<std::array<uint8_t, 2 * dim + 1>> offsets(size_t(tree.OwnedCount()));
                 auto parentMap = [&](const Key &cell, unsigned side, const FaceKey<dim> &patch)
                 {
@@ -202,19 +239,22 @@ namespace DNDS::Geom::Cartesian
                     const index cell = index(query / (2 * dim));
                     const unsigned side = unsigned(query % (2 * dim));
                     const auto box = tree.Bounds(request.node);
-                    const bool boundary = request.upper ? box.upper[request.axis] == tree.Topology().LatticeSize() : box.lower[request.axis] == 0;
+                    const bool rootSide = request.upper ? box.upper[request.axis] == tree.Topology().LatticeSize() : box.lower[request.axis] == 0;
+                    const bool paired = rootSide && periodic.enabled[request.axis];
+                    const bool boundary = rootSide && !paired;
                     const auto row = neighbors.View()[index(query)];
-                    DNDS_check_throw_info(boundary ? row.size() == 0 : (row.size() == 1 || row.size() == (1u << (dim - 1))),
+                    const size_t neighborCount = paired ? seams[query].size() : row.size();
+                    DNDS_check_throw_info(boundary ? neighborCount == 0 : (neighborCount == 1 || neighborCount == (1u << (dim - 1))),
                         "Cartesian face has missing or unbalanced neighbors");
                     offsets[size_t(cell)][side] = uint8_t(incidence[size_t(cell)].size());
-                    const size_t count = boundary ? 1 : row.size();
+                    const size_t count = boundary ? 1 : neighborCount;
                     for (size_t slot = 0; slot < count; ++slot)
                     {
                         DraftFace patch;
                         patch.key.anchor = request.node.anchor;
                         patch.key.axis = uint8_t(request.axis);
                         patch.key.level = request.node.level;
-                        patch.key.anchor[request.axis] = uint32_t(request.upper ? box.upper[request.axis] : box.lower[request.axis]);
+                        patch.key.anchor[request.axis] = paired ? 0 : uint32_t(request.upper ? box.upper[request.axis] : box.lower[request.axis]);
                         if (boundary)
                         {
                             patch.cells[0] = cell;
@@ -225,7 +265,7 @@ namespace DNDS::Geom::Cartesian
                         }
                         else
                         {
-                            const auto &other = row[index(slot)];
+                            const auto &other = paired ? seams[query][slot] : row[index(slot)];
                             DNDS_check_throw_info(std::abs(int(other.key.level) - int(request.node.level)) <= 1, "unbalanced Cartesian face");
                             patch.key.level = std::max(request.node.level, other.key.level);
                             for (unsigned axis = 0; axis < unsigned(dim); ++axis)
@@ -248,6 +288,8 @@ namespace DNDS::Geom::Cartesian
                                 "nonreciprocal Cartesian face publication");
                         }
                         incidence[size_t(cell)].push_back(inserted.first->second);
+                        if (periodic.Mask())
+                            incidenceBits[size_t(cell)].push_back(NodePeriodicBits{uint8_t(paired && !request.upper ? (1u << request.axis) : 0)});
                     }
                     DNDS_check_throw_info(incidence[size_t(cell)].size() <= 2 * dim * (1u << (dim - 1)), "Cartesian face incidence exceeds 2:1 bound");
                     offsets[size_t(cell)][side + 1] = uint8_t(incidence[size_t(cell)].size());
@@ -270,6 +312,10 @@ namespace DNDS::Geom::Cartesian
                     [&](size_t row, auto out) { out[0] = cells[row].owner; out[1] = cells[row].local; }, 2);
                 state->cellFaces = Runtime::BuildArrayRows<index>(incidence.size(), [&](size_t row) { return incidence[row].size(); },
                     [&](size_t row, auto out) { for (size_t slot = 0; slot < incidence[row].size(); ++slot) out[index(slot)] = inverse[size_t(incidence[row][slot])]; });
+                if (periodic.Mask())
+                    state->cellFaceBits = Runtime::BuildArrayRows<NodePeriodicBits>(incidenceBits.size(),
+                        [&](size_t row) { return incidenceBits[row].size(); },
+                        [&](size_t row, auto out) { std::copy(incidenceBits[row].begin(), incidenceBits[row].end(), out.begin()); });
                 state->sideOffsets = Runtime::BuildArrayRows<uint8_t>(offsets.size(), [](size_t) { return 2 * dim + 1; },
                     [&](size_t row, auto out) { std::copy(offsets[row].begin(), offsets[row].end(), out.begin()); }, 2 * dim + 1);
                 state->faces = Runtime::BuildArrayRows<uint32_t>(patches.size(), [](size_t) { return dim + 2; },
@@ -296,7 +342,10 @@ namespace DNDS::Geom::Cartesian
                         out[0] = info;
                     }, 1); });
             if (queries)
+            {
                 *queries = adjacent.counters;
+                PeriodicDetail::Accumulate(*queries, seamQueries);
+            }
             return CartesianTreeMesh(std::move(state));
         }
         /// Explicit immutable setup placement. Only compact topology is copied;
@@ -323,6 +372,8 @@ namespace DNDS::Geom::Cartesian
             place(&State::faceOwners);
             place(&State::normalSigns);
             place(&State::faceInfo);
+            if (_state->periodic.Mask())
+                place(&State::cellFaceBits);
             return CartesianTreeMesh(std::move(state));
         }
         Runtime::Device GetDevice() const { return _state->cells.GetDevice(); }
@@ -334,6 +385,19 @@ namespace DNDS::Geom::Cartesian
         const Tree &Topology() const { return _state->tree; }
         const CartesianRoot<dim> &Root() const { return _state->root; }
         const auto &BoundaryZones() const { return _state->boundaryZones; }
+        const PeriodicAxes<dim> &Periodic() const { return _state->periodic; }
+        /// Rebuild after adaptation/repartition without dropping root policy.
+        /// Cell masks and fields still require their explicit transition route.
+        CartesianTreeMesh Rebuilt(Tree replacement, DyadicTree::TreeQueryCounters *queries = nullptr) const
+        {
+            const auto context = Topology().Context();
+            context->LocalStage([&]
+                                { DNDS_check_throw_info(replacement.Context() == context &&
+                                                            replacement.Topology().Height() == Topology().Topology().Height() &&
+                                                            replacement.Codec().Ordering() == Topology().Codec().Ordering(),
+                                                        "Cartesian topology replacement changes context, lattice or curve ordering"); });
+            return Build(std::move(replacement), Root(), queries, BoundaryZones(), Periodic());
+        }
         /// Collective compact owned-leaf checkpoint; holes are 0 active / 1 hole.
         /// Ghosts and conforming faces are reconstructed on read. No geometry is expanded.
         void WriteArchive(Serializer::SerializerBaseSSP serializer, const std::string &name,

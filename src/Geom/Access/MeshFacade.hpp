@@ -194,7 +194,19 @@ namespace DNDS::Geom
         {
             const auto face = FaceAt(cell, slot);
             auto result = FaceMap(face, reference);
-            if (IsBack(cell, slot))
+            const bool back = IsBack(cell, slot);
+            std::visit([&](const auto &view)
+                       {
+                using View = std::decay_t<decltype(view)>;
+                if constexpr (!std::is_same_v<View, UnstructuredMeshView>)
+                {
+                    constexpr int dim = int(std::tuple_size<decltype(view.root.origin)>::value);
+                    Cartesian::Point<dim - 1> eta;
+                    std::copy_n(reference.data(), dim - 1, eta.begin());
+                    const auto point = view.FacePointInParent(face, back ? 0u : 1u, eta);
+                    for (int axis = 0; axis < dim; ++axis) result.point[axis] = point[axis];
+                } }, _native);
+            if (back)
                 return result;
             result.normal = -result.normal;
             const auto *u = std::get_if<UnstructuredMeshView>(&_native);

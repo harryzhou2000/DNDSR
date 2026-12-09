@@ -212,6 +212,10 @@ namespace DNDS::Geom::Cartesian
                         for (size_t head = 0; head < component.size(); ++head)
                             for (const auto face : view.CellFaces(component[head]))
                             {
+                                // The supplied wall is a material-space body.
+                                // Periodic numerical adjacency does not certify
+                                // its classification across translated images.
+                                if (view.IsPeriodicFace(face)) continue;
                                 const index other = view.OtherCell(component[head], face);
                                 if (other >= 0 && size_t(other) < owned && !visited[size_t(other)])
                                 {
@@ -273,38 +277,64 @@ namespace DNDS::Geom::Cartesian
         context->LocalStage([&]
                             {
             std::map<PreparedFaceKey, index> unique;
+            const auto append = [&](index body, const FaceKey<dim> &faceKey, real radius)
+            {
+                DNDS_check_throw_info(std::isfinite(radius), "wall face has no finite nearest radius");
+                const auto center = geometry.ExactFacePoint(faceKey, tPoint::Zero());
+                auto bounds = center.Bounds();
+                for (unsigned corner = 0; corner < (1u << (dim - 1)); ++corner)
+                {
+                    tPoint reference = tPoint::Zero();
+                    for (int axis = 0; axis < dim - 1; ++axis)
+                        reference[axis] = (corner >> axis) & 1u ? 1 : -1;
+                    const auto vertex = geometry.ExactFacePoint(faceKey, reference).Bounds();
+                    bounds.lower = bounds.lower.cwiseMin(vertex.lower);
+                    bounds.upper = bounds.upper.cwiseMax(vertex.upper);
+                }
+                const auto key = Key(body, bounds, center);
+                const auto inserted = unique.emplace(key, index(faceQueries.size()));
+                if (inserted.second)
+                {
+                    faceKeys.push_back(key);
+                    faceQueries.push_back({body, center, radius});
+                }
+                else
+                    faceQueries[size_t(inserted.first->second)].maximumDistance =
+                        std::min(faceQueries[size_t(inserted.first->second)].maximumDistance, radius);
+            };
             for (size_t row = 0; row < owned; ++row)
                 for (const auto &contact : contacts[row])
                 {
                     const auto support = RootQueryGeometry<dim>::Expand(boxes[row], contact.padding);
                     const real radius = support.DiameterUpper();
-                    DNDS_check_throw_info(std::isfinite(radius), "wall contact box has no finite nearest radius");
-                    for (const auto face : view.CellFaces(index(row)))
+                    const auto rowFaces = view.CellFaces(index(row));
+                    for (index slot = 0; slot < index(rowFaces.size()); ++slot)
                     {
-                        const auto faceKey = view.IntegrationFaceKey(face);
-                        const auto center = geometry.ExactFacePoint(faceKey, tPoint::Zero());
-                        auto bounds = center.Bounds();
-                        for (unsigned corner = 0; corner < (1u << (dim - 1)); ++corner)
-                        {
-                            tPoint reference = tPoint::Zero();
-                            for (int axis = 0; axis < dim - 1; ++axis)
-                                reference[axis] = (corner >> axis) & 1u ? 1 : -1;
-                            const auto vertex = geometry.ExactFacePoint(faceKey, reference).Bounds();
-                            bounds.lower = bounds.lower.cwiseMin(vertex.lower);
-                            bounds.upper = bounds.upper.cwiseMax(vertex.upper);
-                        }
-                        const auto key = Key(contact.body, bounds, center);
-                        const auto inserted = unique.emplace(key, index(faceQueries.size()));
-                        if (inserted.second)
-                        {
-                            faceKeys.push_back(key);
-                            faceQueries.push_back({contact.body, center, radius});
-                        }
-                        else
-                            faceQueries[size_t(inserted.first->second)].maximumDistance =
-                                std::min(faceQueries[size_t(inserted.first->second)].maximumDistance, radius);
+                        const auto face = rowFaces[slot];
+                        append(contact.body, view.IntegrationFaceKeyInParent(face, view.FaceParentSlot(index(row), slot)), radius);
                     }
                 }
+            // The body's parent may be a remote ghost or a contact-free solid
+            // cell. Prepare its exact material-frame seam key here, in the same
+            // bounded nearest batch; do not replicate or wrap the wall itself.
+            // This adds at most two local-face queries per selected body/seam.
+            if (mesh.Periodic().Mask())
+                for (index face = 0; face < view.localFaces; ++face)
+                    if (view.IsPeriodicFace(face))
+                    for (unsigned parent = 0; parent < 2; ++parent)
+                    {
+                        const auto key = view.IntegrationFaceKeyInParent(face, parent);
+                        const auto center = geometry.ExactFacePoint(key, tPoint::Zero()).Bounds();
+                        for (const auto &body : source.Bodies())
+                        {
+                            auto support = RootQueryGeometry<dim>::Expand({body.lower, body.upper}, body.maximumRepresentationError);
+                            if ((center.upper.array() < support.lower.array()).any() ||
+                                (center.lower.array() > support.upper.array()).any()) continue;
+                            support.lower = support.lower.cwiseMin(center.lower);
+                            support.upper = support.upper.cwiseMax(center.upper);
+                            append(body.id, key, support.DiameterUpper());
+                        }
+                    }
             data->counters.preparedFaces = faceQueries.size(); });
         BoundaryQueryCounters measured;
         const auto faceWitnesses = boundary.NearestWithin(faceQueries, &measured);

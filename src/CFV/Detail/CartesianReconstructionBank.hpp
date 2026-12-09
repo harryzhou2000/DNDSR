@@ -137,7 +137,7 @@ namespace DNDS::CFV::Detail
             const auto &mesh = topology.mesh;
             const auto key = mesh.CellKey(cell);
             const auto patch = mesh.IntegrationFaceKey(face);
-            const auto parent = mesh.FaceInCell(cell, face);
+            const auto parent = mesh.FaceInParent(face, topology.Back(cell, face, slot) ? 0 : 1);
             const auto other = topology.RawOther(cell, face, slot);
             const bool rootBoundary = other == UnInitIndex;
             const bool boundary = topology.Other(cell, face, slot) == UnInitIndex;
@@ -165,13 +165,17 @@ namespace DNDS::CFV::Detail
                     ++tangent;
                 }
             return uint32_t(patch.axis) | (uint32_t(parent.boxSide % 2) << 2) | (relation << 3) | (mask << 5) |
-                   (uint32_t(role) << 7) | (boundary ? BoundaryClass(topology.Zone(cell, face, slot)) << 9 : 0);
+                   (uint32_t(role) << 7) | (boundary ? BoundaryClass(topology.Zone(cell, face, slot)) << 9 : 0) |
+                   (other == cell ? 1u << 17 : 0);
         }
 
         DNDS_DEVICE_CALLABLE static uint32_t FaceToken(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
                                                        index cell, index face)
         {
             CartesianReconstructionBankView compatibility;
+            // A face-only query has no unique answer for a self-periodic
+            // material row. Use the topology/slot overload for that case.
+            DNDS_HD_assert(mesh.FaceCells(face)[0] != mesh.FaceCells(face)[1]);
             const auto faces = mesh.CellFaces(cell);
             rowsize slot = 0;
             while (slot < faces.size() && faces[slot] != face)
@@ -260,6 +264,7 @@ namespace DNDS::CFV::Detail
                                                   const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
                                                   index cell, index face) const
         {
+            DNDS_HD_assert(mesh.FaceCells(face)[0] != mesh.FaceCells(face)[1]);
             const auto faces = mesh.CellFaces(cell);
             rowsize slot = 0;
             while (slot < faces.size() && faces[slot] != face)

@@ -43,7 +43,10 @@ phase AABB overlap never creates the certificate used for bounded nearest
 search; the represented facet must actually contact the explicit test box.
 
 For each body, the adapter builds connected components of **owned clear
-leaves** through the existing conforming face adjacency. One exact cell center
+leaves** through material-space conforming face adjacency. Periodic seam edges
+are excluded: numerical periodicity does not certify that a supplied body is
+periodic. This may create more local components but still classifies every
+owned key. One exact cell center
 per local component is classified by the distributed parity service. No
 distributed component-label convergence is needed: a partition boundary merely
 creates more representatives. Any two adjacent clear closed boxes intersect,
@@ -71,7 +74,8 @@ Every integration face of a contact leaf is prepared for each contact body.
 This intentionally includes extra faces, so face-zone support exists before the
 mask performs its own ordinary owned-to-ghost metadata exchange.
 
-Consider an active–hole interface assigned to body b. The hole box is wholly
+For an ordinary material-space active–hole interface assigned to body b, the
+hole box is wholly
 inside b. Its adjacent active box cannot be clear and outside b, because the
 two boxes intersect and their connected clear union would have constant parity.
 It therefore has a b-contact record. If x is the exact face center and a
@@ -81,6 +85,22 @@ or the explicitly error-expanded box, as recorded. `QueryBox::DiameterUpper`
 provides an outward radius. `NearestWithin` supplies the exact nearest witness;
 a miss inside this certified radius rejects preparation. Extreme coordinates
 whose squared-distance interval overflows may lack a finite supported radius.
+
+At a periodic seam, the adjacent material boxes need not intersect. The body
+and zone resolver belong to the inactive neighbor, so the resolver query uses
+`IntegrationFaceKeyInParent` for that body's material parent. Physical FV BC
+samples still use the active parent's frame. Exact lattice face keys avoid a
+rounded world-coordinate translation in either geometric query.
+
+A seam's inactive neighbor may be remote or wholly inside a body, with no
+contact record on the active owner. The same nearest-query batch therefore
+also prepares each local seam's two material-frame face keys for candidate
+selected bodies whose support bounds intersect the face center. The diameter
+of the union of body support and the exact center enclosure bounds the search
+radius. These queries use the existing distributed credits; they do not create
+translated body geometry or add an operator phase. Keys include body identity,
+exact center and face bounds. An absent witness or unknown support still fails;
+constant default zones must not conceal a missing nonconstant patch resolver.
 
 The selected patch is the nearest **represented selected-body surface**, using
 the boundary service's exact distance and stable label/primitive tie ordering.
@@ -146,7 +166,10 @@ from logical facet payload bytes and per-route count metadata.
 Classification scans O(B N_r) local leaves and their bounded face incidences,
 processing one body at a time. Retained storage is proportional to local mesh
 and boundary data, sparse inside/contact body incidences, prepared contact-face
-queries, and the boundary service's O(P B) metadata. These sparse incidences can
+queries, and the boundary service's O(P B) metadata. Periodic support adds up to
+two face queries per local seam and candidate selected body, before deduplication
+with contact-face queries. Its candidate work/storage is O(B S_r) for S_r local
+seam faces in the worst case, not constant independently of body count. These sparse incidences can
 themselves become O(B N_r) with many overlapping bodies. No constant body-density
 assumption is hidden. Per-round communication scratch is credited; rank fanout,
 candidate predicates and exact arithmetic work are not automatically constant.
@@ -164,3 +187,8 @@ bodies, cavities, overlapping bodies, height-31 sparse trees, coarse facets,
 empty/dislocated ranks, one-facet budgets, probes, stale/unknown support,
 callback retention and warped representation bands. These tests do not replace
 the open exposed-union, adaptation-refresh or numerical wall acceptance gates.
+
+Periodic resolver coverage additionally requires a nonconstant labeled-body
+witness across a seam, including a remote wholly interior inactive neighbor.
+Material-frame classifier coverage and active-frame numerical BC evaluation
+must be checked separately.

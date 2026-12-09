@@ -45,8 +45,11 @@ namespace DNDS::Cauchy
         root.Validate();
         DNDS_check_throw_info(dimension != 2 || (origin[2] == 0 && axes[0][2] == 0 && axes[1][2] == 0 && axes[2][0] == 0 && axes[2][1] == 0 && axes[2][2] == 1),
                               "2D Cartesian root must preserve the XY plane");
-        for (int axis = 0; axis < 2 * dimension; ++axis)
-            DNDS_check_throw_info(boundaryZones[axis] >= 0, "Cauchy Cartesian root needs nonnegative configured physical boundary zones");
+        DNDS_check_throw_info(dimension != 2 || !periodicAxes[2], "2D Cartesian periodicity must preserve the XY plane");
+        for (int axis = 0; axis < dimension; ++axis)
+            if (!periodicAxes[axis])
+                DNDS_check_throw_info(boundaryZones[2 * axis] >= 0 && boundaryZones[2 * axis + 1] >= 0,
+                                      "Cauchy Cartesian nonperiodic root sides need nonnegative configured physical boundary zones");
         std::set<index> identities;
         for (const auto &input : sizeRegions)
         {

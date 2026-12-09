@@ -87,7 +87,7 @@ namespace DNDS::CFV::Detail
             {
                 const index face = faces[slot], opposite = topology.Other(cell, face, rowsize(slot));
                 const bool mirror = opposite == UnInitIndex;
-                const auto parent = mesh.FaceInCell(cell, face);
+                const auto parent = mesh.FaceInParent(face, topology.Back(cell, face, rowsize(slot)) ? 0 : 1);
                 if (mirror && !bank.Mirror(topology.Zone(cell, face, rowsize(slot))))
                     continue;
                 const index neighbor = mirror ? cell : opposite;

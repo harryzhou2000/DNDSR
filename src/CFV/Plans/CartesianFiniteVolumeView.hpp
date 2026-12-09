@@ -2,6 +2,7 @@
 
 #include "CFV/Plans/QuadratureLayout.hpp"
 #include "CFV/Plans/CartesianNumericalTopology.hpp"
+#include "CFV/Plans/CartesianPeriodicFrame.hpp"
 
 namespace DNDS::CFV
 {
@@ -54,7 +55,7 @@ namespace DNDS::CFV
             Geom::Cartesian::Point<dim - 1> reference;
             for (int axis = 0; axis < dim - 1; ++axis)
                 reference[axis] = faceRule(q, axis);
-            const auto coordinate = mesh.FacePoint(face, reference);
+            const auto coordinate = mesh.FacePointInParent(face, 0, reference);
             Geom::tPoint result = Geom::tPoint::Zero();
             for (int axis = 0; axis < dim; ++axis)
                 result[axis] = coordinate[axis];
@@ -68,7 +69,7 @@ namespace DNDS::CFV
         }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceCent(index face) const
         {
-            const auto point = mesh.FaceGeometry(face).center;
+            const auto point = mesh.FacePointInParent(face, 0, {});
             Geom::tPoint result = Geom::tPoint::Zero();
             for (int axis = 0; axis < dim; ++axis)
                 result[axis] = point[axis];
@@ -83,6 +84,7 @@ namespace DNDS::CFV
             return result;
         }
         DNDS_DEVICE_CALLABLE real GetFaceArea(index face) const { return mesh.FaceGeometry(face).measure; }
+        DNDS_DEVICE_CALLABLE CartesianPeriodicFrame<dim> Periodic() const { return CartesianPeriodicFrame<dim>::From(mesh); }
         /// Same volume/patch-area clamp as the stored FV baseline. A physical
         /// solid boundary uses only its active cell, even for parent-one walls.
         DNDS_DEVICE_CALLABLE real GetFacePenaltyDistance(index face, index point) const
@@ -97,7 +99,9 @@ namespace DNDS::CFV
             const bool boundary = rawOther == UnInitIndex || !topology.IsActive(rawOther);
             const real ownVolume = GetCellVol(own);
             const real scale = 2 * (boundary ? ownVolume : std::fmin(ownVolume, GetCellVol(rawOther))) / GetFaceArea(face);
-            const Geom::tPoint delta = boundary ? Geom::tPoint(2 * (GetFaceCent(face) - GetCellBary(own))) : Geom::tPoint(GetCellBary(rawOther) - GetCellBary(own));
+            const auto periodic = Periodic();
+            const Geom::tPoint delta = boundary ? Geom::tPoint(2 * (periodic.FacePoint(face, side, GetFaceCent(face)) - GetCellBary(own)))
+                                                : Geom::tPoint(periodic.OtherPoint(face, side, GetCellBary(rawOther)) - GetCellBary(own));
             const real projection = std::abs(delta.dot(GetFaceMeanNorm(face)));
             const real distance = std::fmax(.25 * scale, std::fmin(2 * scale, projection));
             return boundary ? .5 * distance : distance;

@@ -15,7 +15,8 @@ validates and sorts records into geometric order. Equality compares records,
 not struct padding, so the struct's raw bytes are not a serialization format.
 
 Each record contains its normal axis/sign, whole or half-size patch, patch
-center, relative neighbor level and center, boundary role and finite BC class.
+center, relative neighbor level and center, boundary role, finite BC class and
+a self-image flag.
 Coordinates are **twice** the cell reference coordinate `xi=(x-c)/(h/2)`:
 
 | Neighbor | Relative level | Patch center tangent | Neighbor center normal | Neighbor center tangent |
@@ -45,8 +46,20 @@ class zero; both physical roles require a class in the configured range
 `1..N`, with `N <= 255`. A solid face retains the actual inactive neighbor
 geometry, with no interpolation receiver. Domain boundaries have no neighbor
 and occupy a full root side. The key adapter rejects unpaired interior faces.
-Periodic neighbors need an explicit mapped-key adapter; an opposite-root key
-cannot be passed as an ordinary adjacent cell.
+`FaceFromImages` accepts separate signed integer shifts for the neighbor and
+patch, in units of the root extent. Production obtains these from the retained
+Geom parent-slot/image contract. `FaceFromKeys` remains the nonperiodic adapter;
+an unshifted opposite-root key is not an ordinary adjacent cell. Image arithmetic
+never creates an out-of-root `DyadicNodeKey` or changes the tree hierarchy.
+
+The self flag distinguishes a periodic image sharing the receiver's material
+coefficient row. It is allowed only for a whole, same-level interior patch.
+The shared bank assembles its effective diagonal as `A - sum(B_self)` before
+rank truncation or inversion, including matrix-only and diagnostics-only
+profiles. Self coupling/mean entries are zero, and sweeps/raw linear actions
+do not apply those off-diagonal terms again. Secondary polynomial/WBAP maps
+still evaluate the translated image of the material polynomial. A self flag
+survives signed-axis canonicalization; it is part of key equality and encoding.
 
 The BC class describes an operator class, not a source zone ID or prescribed
 value. The owner maps its bounded zone/operator palette to classes and includes
@@ -65,7 +78,7 @@ canonical map. A nontrivial stencil stabilizer can give multiple equivalent
 maps; the first group element wins deterministically.
 
 Canonicalization is CPU bank setup **per distinct raw key**, not 48 searches
-per cell in a numerical kernel. The eventual bank should retain the mapping
+per cell in a numerical kernel. The shared bank retains the mapping
 from raw keys to canonical entries and transformations. Deriving a raw key
 does not require a geometric search or per-cell template storage.
 
@@ -89,3 +102,8 @@ and zero-mean equality mode by mode in 2D/3D. It covers level/patch/BC distincti
 root-pose independence and rejected malformed keys. Device annotations on the
 bounded arithmetic are not a CUDA execution receipt; device bank integration
 and numerical template acceptance require their additional tests.
+
+Periodic qualification must additionally check independently formed image
+coordinates and `A - B_self` operators, both raw slots of a one-cell periodic
+root, split seams, and cached/uncached basis evaluation. A periodic topology or
+successful template construction alone is not a solver-accuracy result.

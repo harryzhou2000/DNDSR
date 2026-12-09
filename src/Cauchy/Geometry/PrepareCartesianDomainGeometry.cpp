@@ -17,6 +17,7 @@ namespace DNDS::Cauchy
             C::CartesianRoot<dim> root;
             C::SizeField<dim> field;
             C::SizeUpdateSettings adaptation;
+            C::PeriodicAxes<dim> periodic;
             std::array<int32_t, 2 * dim> zones;
             C::SolidGuardSettings guards;
             std::vector<C::SolidBodyCertificate> bodies;
@@ -26,10 +27,12 @@ namespace DNDS::Cauchy
                 for (int axis = 0; axis < dim; ++axis)
                 {
                     root.origin[axis] = settings.origin[axis];
+                    periodic.enabled[axis] = settings.periodicAxes[axis];
                     for (int row = 0; row < dim; ++row)
                         root.axes[row][axis] = settings.axes[row][axis];
                 }
-                std::copy_n(settings.boundaryZones.begin(), 2 * dim, zones.begin());
+                for (int side = 0; side < 2 * dim; ++side)
+                    zones[side] = periodic.enabled[side / 2] ? 0 : settings.boundaryZones[side];
                 std::vector<C::SizeField<dim>> providers{Geom::Sizing::ConstantSize<dim>(settings.baseSize)};
                 for (const auto &input : settings.sizeRegions)
                     providers.push_back(Geom::Sizing::RegionSize<dim>(input.region.Build(dim), input.size, settings.baseSize));
@@ -77,8 +80,8 @@ namespace DNDS::Cauchy
             auto stage = progress.Stage("mesh/tree-initialize");
             auto tree = C::InitializeTree<dim>(context, unsigned(settings.height),
                                                settings.ordering == "morton" ? Geom::DyadicTree::SfcOrdering::Morton : Geom::DyadicTree::SfcOrdering::Hilbert,
-                                               root, field, 1, adaptation, nullptr, sizingPreparation);
-            auto mesh = C::CartesianTreeMesh<dim>::Build(std::move(tree), root, nullptr, zones);
+                                               root, field, 1, adaptation, nullptr, sizingPreparation, nullptr, periodic);
+            auto mesh = C::CartesianTreeMesh<dim>::Build(std::move(tree), root, nullptr, zones, periodic);
             auto space = C::CartesianCellSpace<dim>::Build(std::move(mesh));
             if (wall)
             {

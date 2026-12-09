@@ -117,7 +117,7 @@ namespace DNDS::Cauchy
                         for (int axis = 0; axis < dim - 1; ++axis)
                             reference[axis] = point[axis];
                     }
-                    const auto coordinate = mesh.FacePoint(range.face, reference);
+                    const auto coordinate = mesh.FacePointInParent(range.face, unsigned(side), reference);
                     BoundaryPoint value{};
                     value.cell = static_cast<LocalIndex>(cell);
                     value.face = range.face;

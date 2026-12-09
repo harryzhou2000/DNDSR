@@ -48,7 +48,7 @@ namespace DNDS::Geom::Cartesian
             Setup::AgreeControl(context, std::array<uint64_t, 2>{bool(oldMask), bool(newMask)});
             context->LocalStage([&]
                                 {
-                DNDS_check_throw_info(a.origin == b.origin && a.axes == b.axes && a.side == b.side, "Cartesian transition root changed");
+                DNDS_check_throw_info(a.origin == b.origin && a.axes == b.axes && a.side == b.side && from.Mesh().Periodic() == to.Mesh().Periodic(), "Cartesian transition root or periodic policy changed");
                 if (oldMask) oldMask->ValidateFor(from.Cells());
                 if (newMask) newMask->ValidateFor(to.Cells());
                 _offsets.resize(size_t(destination.OwnedCount()) + 1); });

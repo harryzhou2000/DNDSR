@@ -29,10 +29,12 @@ namespace DNDS::CFV
                                    {
                 if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
                 {
+                    const int side = metric.NumericalTopology().ActiveParentSlot(face);
                     auto normal = metric.GetFaceMeanNorm(face);
-                    if (metric.mesh.FaceCells(face)[0] != cell) normal = -normal;
+                    if (side == 1) normal = -normal;
                     return {IndexBounds::Cast<LocalIndex>(cell, "gradient boundary cell"),
-                        IndexBounds::Cast<LocalIndex>(face, "gradient boundary face"), -1, metric.GetFaceCent(face), normal};
+                        IndexBounds::Cast<LocalIndex>(face, "gradient boundary face"), -1,
+                        metric.Periodic().FacePoint(face, side, metric.GetFaceCent(face)), normal};
                 }
                 else { DNDS_check_throw_info(false, "gradient metric backend mismatch"); return {}; } });
         }

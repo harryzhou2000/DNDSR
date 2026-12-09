@@ -276,6 +276,7 @@ dnds_add_unit_test(cauchy_riemann_legacy "Cauchy/test_RiemannLegacy.cpp" "cauchy
 dnds_add_mpi_test(cauchy_finite_volume "Cauchy/test_FiniteVolume.cpp" "cauchy;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_cartesian_rhs "Cauchy/test_CartesianTreeRHS.cpp" "cauchy;physics;cfv;geom;dnds")
 dnds_add_mpi_test(cauchy_cartesian_geometry "Cauchy/test_CartesianGeometry.cpp" "cauchy;cfv;geom;dnds")
+target_sources(dnds_test_cauchy_cartesian_geometry PRIVATE Cauchy/CartesianTreePeriodicGeometryCases.cpp)
 target_compile_definitions(dnds_test_cauchy_cartesian_geometry PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
 target_sources(dnds_test_cauchy_cartesian_rhs PRIVATE
     Cauchy/CartesianTreeFixture.cpp Cauchy/CartesianTreeRHSCases.cpp Cauchy/CartesianTreeBoundaryCases.cpp
@@ -286,6 +287,7 @@ target_sources(dnds_test_cauchy_cartesian_rhs PRIVATE
     Cauchy/CartesianTreeLimitedVRCases.cpp Cauchy/CartesianTreeMultigridCases.cpp
     Cauchy/CartesianTreeSourceCases.cpp
     Cauchy/CartesianTreeSourceTimeCases.cpp
+    Cauchy/CartesianTreePeriodicCases.cpp
     CFV/CartesianPolynomialFixture.cpp)
 target_compile_definitions(dnds_test_cauchy_cartesian_rhs PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
 if(TEST dnds_cauchy_finite_volume_np2)
@@ -513,6 +515,7 @@ if(DNDS_USE_CUDA)
         Cauchy/CartesianTreeLimitedVRCases.cpp Cauchy/CartesianTreeMultigridCases.cpp
         Cauchy/CartesianTreeSourceCases.cpp
         Cauchy/CartesianTreeSourceTimeCases.cpp
+        Cauchy/CartesianTreePeriodicCases.cpp
         CFV/CartesianPolynomialFixture.cpp
         Cauchy/CartesianTreeCUDAAdmission.cu Cauchy/CartesianTreeCellProjection.cu)
     target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
@@ -637,7 +640,7 @@ add_dependencies(geom_unit_tests geom_test_distributed_dyadic_tree)
 geom_add_mpi_test(tree_predicate_queries "Geom/test_TreePredicateQueries.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_tree_predicate_queries)
 geom_add_mpi_test(cartesian_tree_mesh "Geom/test_CartesianTreeMesh.cpp" "geom;dnds")
-target_sources(geom_test_cartesian_tree_mesh PRIVATE Geom/test_CartesianClosure.cpp Geom/test_CartesianTransition.cpp Geom/test_CartesianPlacement.cpp)
+target_sources(geom_test_cartesian_tree_mesh PRIVATE Geom/test_CartesianClosure.cpp Geom/test_CartesianTransition.cpp Geom/test_CartesianPlacement.cpp Geom/test_CartesianPeriodic.cpp)
 add_dependencies(geom_unit_tests geom_test_cartesian_tree_mesh)
 geom_add_mpi_test(cartesian_solid_placement "Geom/test_CartesianSolidPlacement.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_cartesian_solid_placement)
@@ -652,6 +655,7 @@ if(DNDS_USE_CUDA)
     set_tests_properties(geom_cartesian_solid_placement_cuda_np2 PROPERTIES
         PROCESSORS 2 TIMEOUT 180 LABELS "cuda;geom;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
     geom_add_unit_test(cartesian_tree_mesh_cuda "Geom/test_CartesianTreeMesh_CUDA.cu" "geom;dnds")
+    target_sources(geom_test_cartesian_tree_mesh_cuda PRIVATE Geom/test_CartesianPeriodic_CUDA.cu)
     add_dependencies(geom_unit_tests geom_test_cartesian_tree_mesh_cuda)
     set_tests_properties(geom_cartesian_tree_mesh_cuda PROPERTIES LABELS "cuda;geom")
     dnds_register_test(geom_test_cartesian_tree_mesh_cuda geom_cartesian_tree_mesh_cuda_np2
@@ -944,6 +948,7 @@ add_dependencies(cfv_unit_tests cfv_test_cartesian_solid_numerics)
 cfv_add_mpi_test(cartesian_functionals "CFV/test_CartesianFunctionals.cpp" "cfv;geom;dnds")
 target_sources(cfv_test_cartesian_functionals PRIVATE
     CFV/CartesianFunctionalFixture.cpp CFV/CartesianFunctionalCases.cpp CFV/CartesianFunctionalPairedCases.cpp
+    CFV/CartesianPeriodicNumerics.cpp CFV/CartesianPeriodicCases.cpp CFV/CartesianPeriodicPairedCases.cpp
     CFV/CartesianSolidNumericsFixture.cpp CFV/CartesianGradientFixture.cpp CFV/CartesianPolynomialFixture.cpp)
 add_dependencies(cfv_unit_tests cfv_test_cartesian_functionals)
 cfv_add_mpi_test(cartesian_volume "CFV/test_CartesianVolume.cpp" "cfv;geom;dnds")
@@ -1065,6 +1070,7 @@ if(DNDS_USE_CUDA)
     cfv_add_cuda_mpi_test(cartesian_functionals_cuda "CFV/test_CartesianFunctionals_CUDA.cu" "cfv;geom;dnds")
     target_sources(cfv_test_cartesian_functionals_cuda PRIVATE
         CFV/CartesianFunctionalFixture.cpp CFV/CartesianFunctionalCases.cpp CFV/CartesianFunctionalPairedCases.cpp
+        CFV/CartesianPeriodicNumerics.cpp CFV/CartesianPeriodicCases.cpp CFV/CartesianPeriodicPairedCases.cpp
         CFV/CartesianSolidNumericsFixture.cpp CFV/CartesianGradientFixture.cpp CFV/CartesianPolynomialFixture.cpp)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_functionals_cuda)
     set_tests_properties(cfv_cartesian_functionals_cuda_np1 PROPERTIES LABELS "cuda;cfv")

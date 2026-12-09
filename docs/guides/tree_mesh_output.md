@@ -10,7 +10,7 @@ Include `Geom/Cartesian/CartesianTreeMesh.hpp`. Call
 `mesh.WriteArchive(serializer, "tree", holes, balanceMode)` on every rank.
 The serializer is already open, and its communicator must match the tree.
 
-The version-1 `DNDS.CartesianTreeMesh` schema contains two arrays:
+The version-2 `DNDS.CartesianTreeMesh` schema contains two arrays:
 
 | Array | Type and width | Meaning |
 | --- | --- | --- |
@@ -18,16 +18,20 @@ The version-1 `DNDS.CartesianTreeMesh` schema contains two arrays:
 | `holes` | uint8, 1 | Owned leaf activity complement |
 
 Metadata records dimension, logical height, Morton/Hilbert order, root origin,
-axes and side length, root-side boundary zones, balance mode, generation, and
-the writer rank count. Runtime Array metadata carries row partitions, types
+axes and side length, root-side boundary zones, `periodic_mask`, balance mode,
+generation, and the writer rank count. Bit `axis` in `periodic_mask` pairs the
+two ends of that root axis. Version-1 archives remain readable and imply a zero
+mask; version 2 requires an explicit valid mask. Runtime Array metadata carries row partitions, types
 and byte order. Internal nodes, ghosts, expanded coordinates and faces are not
 stored. Logical payload is 13 bytes/leaf in 2D and 17 in 3D, before HDF5 and
 array metadata or compression. Cost depends on actual leaves, not finest-grid
-volume. Writing validates the declared balance mode.
+volume. Writing validates the declared balance mode across both ordinary and
+periodic contacts. Periodic incidence bits and paired faces are reconstructed,
+not added to the per-leaf archive payload.
 
 `CartesianTreeMesh<dim>::ReadArchive(context, serializer, "tree", holes,
 partition, &balanceMode)` validates the schema and tree cover/balance, then
-reconstructs the owned tree, closure and conforming faces. HDF5 supports the
+reconstructs the owned tree, closure and canonical conforming/periodic faces. HDF5 supports the
 saved distribution (`ArrayGlobalOffset_Unknown`) or a contiguous even split
 (`ArrayGlobalOffset_EvenSplit`), including a different number of ranks. Per-rank
 JSON requires the original rank arrangement. The output hole array is assigned
@@ -37,7 +41,10 @@ only after successful reconstruction.
 settings)` emits Quad4/Hex8 leaf boxes. `cellArrays` is a `VTKHDFArrayList` of
 named host `Array<real>` values; each has owned-cell rows and any positive fixed
 component width. Visualization expands only local leaf corners. Its geometry
-is intentionally larger than the compact archive.
+is intentionally larger than the compact archive. It displays material boxes:
+periodic images are not duplicated or folded onto the canonical seam plane.
+The compact archive carries the periodic restart topology; visualization cells
+do not encode a solver's periodic face association.
 
 ## Posed UnstructuredMesh
 

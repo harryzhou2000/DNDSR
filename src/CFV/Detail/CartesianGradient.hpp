@@ -30,11 +30,11 @@ namespace DNDS::CFV::Detail
                                                  GradientMethod, real, LeastSquaresWeights,
                                                  const std::vector<int> &, const std::vector<int> &);
 
-    struct CartesianIdentityPeriodic
+    /// Root periodicity translates coordinates but never rotates vectors.
+    struct CartesianTranslationVectorFrame
     {
         DNDS_DEVICE_CALLABLE bool Rotates(index) const { return false; }
         DNDS_DEVICE_CALLABLE Geom::tGPoint OtherRotation(index, int) const { return Geom::tGPoint::Identity(); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint FacePoint(index, int, Geom::tPoint point) const { return point; }
     };
 
     template <int dim>
@@ -52,7 +52,7 @@ namespace DNDS::CFV::Detail
         std::array<std::array<real, 3>, 3> inverseAxes{};
         bool identityAxes = true;
         static constexpr int dimension = dim;
-        CartesianIdentityPeriodic periodic;
+        CartesianTranslationVectorFrame periodic;
         DNDS_DEVICE_CALLABLE CartesianNumericalTopologyView<dim> Topology() const { return {mesh, activeFaces}; }
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return activeFaces.IsActive(cell); }
         DNDS_DEVICE_CALLABLE unsigned BoundaryFlags(index cell, index face, rowsize slot) const
@@ -79,8 +79,8 @@ namespace DNDS::CFV::Detail
         {
             const auto key = mesh.CellKey(cell);
             const auto patch = mesh.IntegrationFaceKey(face);
-            const auto parent = mesh.FaceInCell(cell, face);
             const auto topology = Topology();
+            const auto parent = mesh.FaceInParent(face, topology.Back(cell, face, slot) ? 0 : 1);
             const index other = topology.RawOther(cell, face, slot);
             const bool rootBoundary = other == UnInitIndex;
             const bool boundary = topology.Other(cell, face, slot) == UnInitIndex;
@@ -185,11 +185,11 @@ namespace DNDS::CFV::Detail
                     result(i, j) -= 2 * mesh.root.axes[i][axis] * mesh.root.axes[j][axis];
             return result;
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint Displacement(index cell, index face) const
+        DNDS_DEVICE_CALLABLE Geom::tPoint Displacement(index cell, index face, rowsize slot) const
         {
             // Integer-local reference coordinates avoid subtracting translated
             // world positions near a small leaf.
-            const auto reference = mesh.FaceReferenceInCell(cell, face, {});
+            const auto reference = mesh.FaceReferenceInParent(face, Topology().Back(cell, face, slot) ? 0 : 1, {});
             Geom::tPoint result = Geom::tPoint::Zero();
             const real half = .5 * mesh.CellSide(cell);
             for (int i = 0; i < dim; ++i)

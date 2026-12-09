@@ -28,16 +28,19 @@ namespace DNDS::Geom::Cartesian
             const auto read = _space.Mesh().AcquireRead();
             const auto mesh = read.HostView();
             if (requireZones)
-                for (auto zone : _space.Mesh().BoundaryZones())
-                    DNDS_check_throw_info(zone > 0, "unassigned Cartesian root boundary");
+                for (unsigned side = 0; side < 2u * dim; ++side)
+                    DNDS_check_throw_info(_space.Mesh().Periodic().enabled[side / 2] || _space.Mesh().BoundaryZones()[side] > 0,
+                                          "unassigned Cartesian root boundary");
             for (index cell = 0; cell < mesh.ownedCells; ++cell)
             {
                 bool remote = false;
-                for (auto face : mesh.CellFaces(cell))
+                const auto faces = mesh.CellFaces(cell);
+                for (index slot = 0; slot < index(faces.size()); ++slot)
                 {
-                    const auto other = mesh.OtherCell(cell, face);
+                    const auto face = faces[slot];
+                    const auto other = mesh.OtherCell(cell, face, slot);
                     if (other == UnInitIndex)
-                        _boundaries[mesh.faceInfo(face, 0).zone].push_back({face, cell, mesh.FaceInCell(cell, face)});
+                        _boundaries[mesh.faceInfo(face, 0).zone].push_back({face, cell, mesh.FaceInCell(cell, face, slot)});
                     else
                         remote |= other >= mesh.ownedCells;
                 }
@@ -49,7 +52,7 @@ namespace DNDS::Geom::Cartesian
                                                                   {
                         const auto faces = mesh.CellFaces(cell);
                         for (size_t i = 0; i < faces.size(); ++i)
-                            out[i] = mesh.OtherCell(cell, faces[i]); }));
+                            out[i] = mesh.OtherCell(cell, faces[i], index(i)); }));
         }
 
         const auto &Space() const { return _space; }

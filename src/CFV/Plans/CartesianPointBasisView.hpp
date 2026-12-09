@@ -76,15 +76,16 @@ namespace DNDS::CFV
                                 : EvaluateAtPointInFrame<false>(cell, point, derivative, mode);
         }
         /// globalPoint = global face ID * facePoints + point within that face.
-        /// FaceInCell accepts the global face ID and directly reads its parent
-        /// map; it does not search or index the cell's incidence list.
-        DNDS_DEVICE_CALLABLE real CachedFaceDerivative(index cell, index globalPoint, int derivative, int mode) const noexcept
+        /// The explicit parent side distinguishes both occurrences of a self
+        /// periodic face; the material cell ID alone cannot identify its side.
+        DNDS_DEVICE_CALLABLE real CachedFaceDerivative(index cell, index globalPoint, int side, int derivative, int mode) const noexcept
         {
             DNDS_HD_assert(IsActive(cell) && globalPoint >= 0 && facePoints > 0 &&
                            derivative >= 0 && derivative < cachedDerivatives && mode >= 0 && mode < modes);
             const index face = globalPoint / facePoints;
             DNDS_HD_assert(face < mesh.localFaces);
-            const auto map = mesh.FaceInCell(cell, face);
+            DNDS_HD_assert((side == 0 || side == 1) && mesh.FaceCells(face)[side] == cell);
+            const auto map = mesh.FaceInParent(face, unsigned(side));
             constexpr int patches = 1 + (1 << (dim - 1));
             DNDS_HD_assert(map.boxSide < 2 * dim && map.subface < patches);
             const index row = (index(map.boxSide) * patches + map.subface) * facePoints + globalPoint % facePoints;
@@ -96,19 +97,27 @@ namespace DNDS::CFV
                 value *= inverseScale;
             return value;
         }
+        /// Compatibility for unambiguous material incidences.
+        DNDS_DEVICE_CALLABLE real CachedFaceDerivative(index cell, index globalPoint, int derivative, int mode) const noexcept
+        {
+            DNDS_HD_assert(facePoints > 0 && globalPoint >= 0);
+            const auto parents = mesh.FaceCells(globalPoint / facePoints);
+            DNDS_HD_assert(parents[0] != parents[1]);
+            return CachedFaceDerivative(cell, globalPoint, parents[0] == cell ? 0 : 1, derivative, mode);
+        }
         template <class Scalar>
-        DNDS_DEVICE_CALLABLE Scalar Evaluate(index cell, index ordinal, int, const Math::TaylorPointEvaluationT<Scalar> &point,
+        DNDS_DEVICE_CALLABLE Scalar Evaluate(index cell, index ordinal, int side, const Math::TaylorPointEvaluationT<Scalar> &point,
                                              int derivative, int mode) const noexcept
         {
             if (ordinal >= 0 && derivative < cachedDerivatives)
-                return DNDS::Math::ScalarCast<Scalar>(CachedFaceDerivative(cell, ordinal, derivative, mode));
+                return DNDS::Math::ScalarCast<Scalar>(CachedFaceDerivative(cell, ordinal, side, derivative, mode));
             return EvaluateAtPoint(cell, point, derivative, mode);
         }
         DNDS_DEVICE_CALLABLE real Evaluate(index cell, index ordinal, int side, const std::array<real, 3> &point,
                                            int derivative, int mode) const noexcept
         {
             if (ordinal >= 0 && derivative < cachedDerivatives)
-                return CachedFaceDerivative(cell, ordinal, derivative, mode);
+                return CachedFaceDerivative(cell, ordinal, side, derivative, mode);
             return Evaluate(cell, ordinal, side, PreparePoint(cell, point), derivative, mode);
         }
     };

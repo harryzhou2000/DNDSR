@@ -1072,7 +1072,7 @@ namespace DNDS::CFV
                     Eigen::MatrixXd result(basis.cachedDerivatives, basis.modes);
                     for (int mode = 0; mode < basis.modes; ++mode)
                         for (int derivative = 0; derivative < basis.cachedDerivatives; ++derivative)
-                            result(derivative, mode) = basis.CachedFaceDerivative(cell, iFace * basis.facePoints + iQuadrature, derivative, mode);
+                            result(derivative, mode) = basis.CachedFaceDerivative(cell, iFace * basis.facePoints + iQuadrature, side, derivative, mode);
                     return result;
                 } });
         }

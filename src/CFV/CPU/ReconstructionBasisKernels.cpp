@@ -18,7 +18,8 @@ namespace DNDS::CFV::CPU
         Math::TaylorPointEvaluation prepared;
         if (point < 0 || rows > basis.cachedDerivatives)
         {
-            const auto position = point < 0 ? geometry.GetFaceCent(face) : geometry.GetFacePoint(point);
+            const auto position = geometry.Periodic().FacePoint(face, side,
+                                                                point < 0 ? geometry.GetFaceCent(face) : geometry.GetFacePoint(point));
             prepared = basis.PreparePoint(cell, {position[0], position[1], position[2]});
         }
         scratch.resize(rows, basis.modes);

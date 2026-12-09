@@ -127,8 +127,9 @@ The admitted Cartesian profile currently uses ordinary Cartesian measures,
 the configured integration order and either the same face order or midpoint
 faces. Setup explicitly rejects axisymmetric weighting, cell-scale smoothing
 and wall-distance samples. Optional volume rules and requested penalty distances
-use arithmetic providers described below. Periodic faces require canonical periodic
-topology first. Physical-solid activity is a numerical input through the same
+use arithmetic providers described below. Translational periodic roots consume
+the retained canonical paired topology described below; a BC label alone does
+not create a periodic face. Physical-solid activity is a numerical input through the same
 FV plan; these library operators alone do not make a solver hole-aware.
 
 Raw `Geom::INTERNAL_ZONE` is not a boundary-condition or periodic code. It
@@ -145,6 +146,29 @@ They exercise empty-rank layouts, retained reads, the shared field/halo
 contract, checked legacy access and CUDA placement/execution. Existing
 unstructured FV/VR tests remain the regression baseline. These checks qualify
 metric access; they do not establish complete Cartesian solver parity.
+
+## Translational periodic face frames
+
+`CartesianFiniteVolumeView::GetFacePoint/GetFaceCent` return the actual
+parent-zero material point, matching the stored FV convention. On a periodic
+seam, that is the upper root side even though Geom's canonical face key lies
+on the lower side. `Periodic().FacePoint(face, side, point)` maps this point
+into the selected parent's frame; `OtherPoint` maps the opposite parent's
+material coordinate into that frame. The latter adds a root period for side
+zero and subtracts it for side one. Vectors and physical derivatives do not
+rotate across this identification, including when the whole root is rotated.
+
+Use the actual incidence `back`/parent slot. A periodic face can have the same
+material cell in both slots, so comparing only cell IDs loses its orientation.
+Cached face basis selects the explicit parent map; uncached basis evaluation
+uses the same mapped material point. Gradient and limiter templates derive
+signed local offsets from parent maps. No per-cell metric, translated ghost
+row, or basis table is introduced.
+
+A physical solid boundary can lie on a periodic seam. Boundary quadrature
+points and penalty distances use its active parent's frame and read only
+active numerical fields. The body's BC-zone resolver instead uses the inactive
+body parent's material frame; it must not be given the active translated point.
 
 ## Optional volume and sampling reads
 
@@ -219,8 +243,9 @@ The immutable `sweeps`, `wbap`,
 `linearSystem`, `localPreconditioner` and `inverseDiagnostics` capabilities
 independently select their prepared shared tables. Cached face basis uses
 12/30 shared reference classes in 2D/3D; it does not create a cell-sized cache.
-Packed storage and degrees outside one through three fail explicitly. This is
-the Euclidean nonperiodic profile, not full Cartesian CFV/Cauchy coverage.
+Packed storage and degrees outside one through three fail explicitly. The
+Euclidean profile includes retained root translations; axisymmetric weighting
+and complete Cartesian CFV/Cauchy coverage remain separate requirements.
 
 The internal owner is a checked backend variant. Cartesian storage consists
 of a shared signature bank, one root-frame Taylor adapter, boundary face IDs,
@@ -232,6 +257,12 @@ on the physical face measure. The storage report separates bank tables from
 boundary/work addressing. Repeating an existing geometric class does not
 allocate another numerical operator. Geometry, halo routes, workspaces and
 standard-library metadata retain their existing accounting boundaries.
+
+For a self-periodic face, the donor coefficient row is the receiver row.
+Preparation folds `B_self` into the effective `A` before SVD truncation; sweeps
+and raw linear actions then omit that off-diagonal contribution. Mean jumps
+are zero for the same material row. This treatment is independent of whether
+coupling tables are retained for another capability.
 
 The polynomial scale stays `h/2` in the root frame. Rotated
 `MeanAACBB`/`CellMax` functional lengths use plan-wide world-box factors
@@ -384,7 +415,8 @@ vector triples declared in `BuildWorkspace` additionally apply physical
 reflection before characteristic limiting. No boundary normals or masks are
 expanded into per-cell numerical arrays. A solid reflection uses the active
 cell's polynomial and reads no inactive donor coefficients. Periodic donors
-remain outside this admitted profile.
+use the translated polynomial's shared secondary map, including a self image;
+root translations do not introduce a physical vector rotation.
 
 Indicators activate limiting at or above the supplied threshold. Core work
 does not acquire coefficient ghost leases; dependent work uses the ordinary
@@ -438,6 +470,8 @@ host metrics were supplied. Placement and capture are setup operations, not
 implicit work inside numerical kernels. The shared-table `FromSharedBasis`
 constructor remains unstructured-only.
 
-Periodic stencils, axisymmetric numerical conditions,
-the full operator family and Cauchy orchestration
-acceptance remain subsequent integration work.
+Root-translation stencils use the shared CPU/CUDA operators described above.
+Their numerical qualification requires independent self-image, split-seam and
+periodic-solution tests; topology checks alone do not establish solver accuracy.
+Axisymmetric numerical conditions, the remaining operator/storage variants and
+complete Cauchy orchestration acceptance are separate integration work.

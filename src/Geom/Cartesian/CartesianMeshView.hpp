@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CartesianGeometry.hpp"
+#include "PeriodicAxesPolicy.hpp"
 #include "Geom/Access/MeshView.hpp"
 
 namespace DNDS::Geom::Cartesian
@@ -22,6 +23,8 @@ namespace DNDS::Geom::Cartesian
         index ownedCells = 0, localCells = 0, ownedFaces = 0, localFaces = 0;
         uint64_t generation = 0;
         const void *publicationIdentity = nullptr;
+        Runtime::ArrayView<const NodePeriodicBits> cellFaceBits{};
+        PeriodicAxes<dim> periodic{};
 
         /// Validate placement and extents once on the host before submission.
         /// Valid topology and root geometry are established by mesh preparation.
@@ -37,10 +40,16 @@ namespace DNDS::Geom::Cartesian
                                       parentMaps.RowCount() == localFaces && faceOwners.RowCount() == localFaces &&
                                       normalSigns.RowCount() == localFaces && faceInfo.RowCount() == localFaces,
                                   "invalid Cartesian mesh descriptor extent or identity");
+            if (periodic.Mask())
+            {
+                cellFaceBits.ValidateDevice(expected);
+                DNDS_check_throw_info(cellFaceBits.RowCount() == ownedCells,
+                                      "invalid Cartesian periodic incidence extent");
+            }
         }
 
         /// Canonical FV incidence projection. Root faces carry configured BC
-        /// zones; periodic bits are absent. The parent-map extension remains
+        /// zones; periodic self incidences retain their original slot bits. The parent-map extension remains
         /// available through FaceInCell for integration/reference geometry.
         DNDS_DEVICE_CALLABLE CellFaceIncidenceView Incidence() const
         {
@@ -48,6 +57,9 @@ namespace DNDS::Geom::Cartesian
             result.cellFaces.owned = cellFaces;
             result.faceCells = SplitFaces(faceCells);
             result.faceInfo = SplitFaces(faceInfo);
+            result.periodic = periodic.Mask() != 0;
+            if (result.periodic)
+                result.cellFaceBits.owned = cellFaceBits;
             return result;
         }
 
@@ -66,12 +78,68 @@ namespace DNDS::Geom::Cartesian
             DNDS_HD_assert(parents[0] == cell || parents[1] == cell);
             return parents[parents[0] == cell ? 1 : 0];
         }
+        /// A material row can occur twice on a self-periodic face. Only the
+        /// original cell-face slot identifies the selected parent unambiguously.
+        DNDS_DEVICE_CALLABLE unsigned FaceParentSlot(index cell, index rawSlot) const
+        {
+            DNDS_HD_assert(cell >= 0 && cell < ownedCells && rawSlot >= 0 && rawSlot < index(CellFaces(cell).size()));
+            const auto face = CellFaces(cell)[rawSlot];
+            return Incidence().CellIsFaceBack(cell, face, rowsize(rawSlot)) ? 0u : 1u;
+        }
+        DNDS_DEVICE_CALLABLE FaceParentMap FaceInParent(index face, unsigned parentSlot) const
+        {
+            DNDS_HD_assert(parentSlot < 2 && faceCells(face, parentSlot) != UnInitIndex);
+            return {parentMaps(face, 2 * parentSlot), parentMaps(face, 2 * parentSlot + 1), int8_t(parentSlot ? -1 : 1)};
+        }
         DNDS_DEVICE_CALLABLE FaceParentMap FaceInCell(index cell, index face) const
         {
             const auto parents = faceCells[face];
-            DNDS_HD_assert(parents[0] == cell || parents[1] == cell);
-            const int slot = parents[0] == cell ? 0 : 1;
-            return {parentMaps(face, 2 * slot), parentMaps(face, 2 * slot + 1), int8_t(slot ? -1 : 1)};
+            DNDS_HD_assert((parents[0] == cell || parents[1] == cell) && !(parents[0] == cell && parents[1] == cell));
+            return FaceInParent(face, parents[0] == cell ? 0u : 1u);
+        }
+        DNDS_DEVICE_CALLABLE FaceParentMap FaceInCell(index cell, index face, index rawSlot) const
+        {
+            DNDS_HD_assert(CellFaces(cell)[rawSlot] == face);
+            return FaceInParent(face, FaceParentSlot(cell, rawSlot));
+        }
+        DNDS_DEVICE_CALLABLE index OtherCell(index cell, index face, index rawSlot) const
+        {
+            DNDS_HD_assert(CellFaces(cell)[rawSlot] == face);
+            return FaceCells(face)[1 - FaceParentSlot(cell, rawSlot)];
+        }
+        DNDS_DEVICE_CALLABLE bool IsPeriodicFace(index face) const
+        {
+            const auto key = IntegrationFaceKey(face);
+            return periodic.enabled[key.axis] && key.anchor[key.axis] == 0 && faceCells(face, 1) != UnInitIndex;
+        }
+        /// Integer root-period image taking the OTHER parent into this
+        /// parent's physical frame; not a wrapped coordinate or a rotation.
+        DNDS_DEVICE_CALLABLE typename PeriodicAxes<dim>::Image NeighborImage(index face, unsigned parentSlot) const
+        {
+            DNDS_HD_assert(parentSlot < 2);
+            typename PeriodicAxes<dim>::Image result{};
+            if (IsPeriodicFace(face))
+                result[IntegrationFaceKey(face).axis] = parentSlot == 0 ? 1 : -1;
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE std::array<int64_t, dim> NeighborLatticeShift(index face, unsigned parentSlot) const
+        {
+            const auto image = NeighborImage(face, parentSlot);
+            std::array<int64_t, dim> result{};
+            for (int axis = 0; axis < dim; ++axis)
+                result[axis] = int64_t(uint64_t(1) << height) * image[axis];
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE Point<dim> NeighborTranslation(index face, unsigned parentSlot) const
+        {
+            return periodic.Translation(root, NeighborImage(face, parentSlot));
+        }
+        DNDS_DEVICE_CALLABLE Point<dim> MapNeighborPoint(index face, unsigned parentSlot, Point<dim> point) const
+        {
+            const auto shift = NeighborTranslation(face, parentSlot);
+            for (int axis = 0; axis < dim; ++axis)
+                point[axis] += shift[axis];
+            return point;
         }
         DNDS_DEVICE_CALLABLE DyadicTree::DyadicNodeKey<dim> CellKey(index cell) const
         {
@@ -88,6 +156,16 @@ namespace DNDS::Geom::Cartesian
                 key.anchor[axis] = faceKeys(face, axis);
             key.level = uint8_t(faceKeys(face, dim));
             key.axis = uint8_t(faceKeys(face, dim + 1));
+            return key;
+        }
+        /// Exact face lattice in the selected material parent's frame; use
+        /// this for certified geometric queries instead of translating doubles.
+        DNDS_DEVICE_CALLABLE FaceKey<dim> IntegrationFaceKeyInParent(index face, unsigned parentSlot) const
+        {
+            DNDS_HD_assert(parentSlot < 2 && FaceCells(face)[parentSlot] != UnInitIndex);
+            auto key = IntegrationFaceKey(face);
+            if (IsPeriodicFace(face) && parentSlot == 0)
+                key.anchor[key.axis] = uint32_t(uint64_t(1) << height);
             return key;
         }
         DNDS_DEVICE_CALLABLE double CellSide(index cell) const { return std::ldexp(root.side, -int(CellKey(cell).level)); }
@@ -165,9 +243,9 @@ namespace DNDS::Geom::Cartesian
                               (axis == key.axis ? 0 : half * (1 + reference[tangent++]));
             return root.World(point);
         }
-        DNDS_DEVICE_CALLABLE Point<dim> FaceReferenceInCell(index cell, index face, const Point<dim - 1> &reference) const
+        DNDS_DEVICE_CALLABLE Point<dim> FaceReferenceInParent(index face, unsigned parentSlot, const Point<dim - 1> &reference) const
         {
-            const auto map = FaceInCell(cell, face);
+            const auto map = FaceInParent(face, parentSlot);
             Point<dim> result;
             int tangent = 0;
             for (int axis = 0; axis < dim; ++axis)
@@ -182,6 +260,30 @@ namespace DNDS::Geom::Cartesian
                     ++tangent;
                 }
             return result;
+        }
+        /// Canonical FacePoint is on the lower key plane. Numerical face
+        /// points use the actual material boundary of the selected parent.
+        DNDS_DEVICE_CALLABLE Point<dim> FacePointInParent(index face, unsigned parentSlot, const Point<dim - 1> &reference) const
+        {
+            DNDS_HD_assert(parentSlot < 2 && FaceCells(face)[parentSlot] != UnInitIndex);
+            auto point = FacePoint(face, reference);
+            if (IsPeriodicFace(face) && parentSlot == 0)
+            {
+                const auto shift = NeighborTranslation(face, 0);
+                for (int axis = 0; axis < dim; ++axis)
+                    point[axis] += shift[axis];
+            }
+            return point;
+        }
+        DNDS_DEVICE_CALLABLE Point<dim> FaceReferenceInCell(index cell, index face, const Point<dim - 1> &reference) const
+        {
+            (void)FaceInCell(cell, face);
+            return FaceReferenceInParent(face, FaceCells(face)[0] == cell ? 0u : 1u, reference);
+        }
+        DNDS_DEVICE_CALLABLE Point<dim> FaceReferenceInCell(index cell, index face, index rawSlot, const Point<dim - 1> &reference) const
+        {
+            DNDS_HD_assert(CellFaces(cell)[rawSlot] == face);
+            return FaceReferenceInParent(face, FaceParentSlot(cell, rawSlot), reference);
         }
         DNDS_DEVICE_CALLABLE Point<dim> OutwardNormal(index cell, index face) const
         {
@@ -203,6 +305,33 @@ namespace DNDS::Geom::Cartesian
                 for (int i = 0; i < dim; ++i)
                     result[i] += root.axes[i][axis] * length;
             }
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE Point<dim> NeighborCenterDisplacement(index cell, index rawSlot) const
+        {
+            const auto face = CellFaces(cell)[rawSlot];
+            const auto parent = FaceParentSlot(cell, rawSlot);
+            const auto other = FaceCells(face)[1 - parent];
+            DNDS_HD_assert(other != UnInitIndex);
+            const auto a = CellKey(cell), b = CellKey(other);
+            const auto shift = NeighborLatticeShift(face, parent);
+            const double halfDifference = std::ldexp(.5, -int(b.level)) - std::ldexp(.5, -int(a.level));
+            Point<dim> result{};
+            for (int axis = 0; axis < dim; ++axis)
+            {
+                const int64_t delta = int64_t(b.anchor[axis]) - int64_t(a.anchor[axis]) + shift[axis];
+                const double length = root.side * (std::ldexp(double(delta), -int(height)) + halfDifference);
+                for (int i = 0; i < dim; ++i)
+                    result[i] += root.axes[i][axis] * length;
+            }
+            return result;
+        }
+        DNDS_DEVICE_CALLABLE Point<dim> OutwardNormal(index cell, index face, index rawSlot) const
+        {
+            const auto map = FaceInCell(cell, face, rawSlot);
+            Point<dim> result{};
+            for (int i = 0; i < dim; ++i)
+                result[i] = (map.boxSide % 2 ? 1 : -1) * root.axes[i][map.boxSide / 2];
             return result;
         }
         DNDS_DEVICE_CALLABLE double NormalDistance(index cell, index face) const
@@ -287,15 +416,21 @@ namespace DNDS::Geom::Cartesian
             DNDS_check_throw_info(side < 2u * dim, "Cartesian box side out of range");
             return Kernel::FacesOnBoxSide(cell, side);
         }
+        using Kernel::FaceInCell;
+        using Kernel::FaceReferenceInCell;
+        using Kernel::OtherCell;
+        using Kernel::OutwardNormal;
         FaceParentMap FaceInCell(index cell, index face) const
         {
             const auto parents = this->faceCells[face];
-            DNDS_check_throw_info(parents[0] == cell || parents[1] == cell, "cell is not a Cartesian face parent");
+            DNDS_check_throw_info((parents[0] == cell || parents[1] == cell) && !(parents[0] == cell && parents[1] == cell),
+                                  "Cartesian face parent is absent or ambiguous; provide the original incidence slot");
             return Kernel::FaceInCell(cell, face);
         }
         index OtherCell(index cell, index face) const
         {
-            (void)FaceInCell(cell, face);
+            const auto parents = this->faceCells[face];
+            DNDS_check_throw_info(parents[0] == cell || parents[1] == cell, "cell is not a Cartesian face parent");
             return Kernel::OtherCell(cell, face);
         }
         FaceMetric<dim> BoxSideGeometry(index cell, unsigned side) const
@@ -315,7 +450,9 @@ namespace DNDS::Geom::Cartesian
         }
         double NormalDistance(index cell, index face) const
         {
-            (void)FaceInCell(cell, face);
+            // Distance does not depend on which self-periodic incidence is
+            // selected; only membership is required.
+            (void)OtherCell(cell, face);
             return Kernel::NormalDistance(cell, face);
         }
     };

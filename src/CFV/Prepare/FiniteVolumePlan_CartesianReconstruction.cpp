@@ -271,7 +271,7 @@ namespace DNDS::CFV::Detail
                 const auto cell = view.mesh.FaceCells(face)[side];
                 result = {IndexBounds::Cast<LocalIndex>(cell, "boundary cell"),
                           IndexBounds::Cast<LocalIndex>(face, "boundary face"), int(q),
-                          view.GetFacePoint(face * payload.nq + q),
+                          view.Periodic().FacePoint(face, side, view.GetFacePoint(face * payload.nq + q)),
                           side == 0 ? view.GetFaceNorm(face * payload.nq + q) : Geom::tPoint(-view.GetFaceNorm(face * payload.nq + q))};
             } });
         return result;

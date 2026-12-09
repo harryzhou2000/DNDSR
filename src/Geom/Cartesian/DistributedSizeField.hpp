@@ -167,11 +167,12 @@ namespace DNDS::Geom::Cartesian
         const std::vector<SizeContribution> &owned, real backgroundCap, uint64_t version,
         const SizeUpdateSettings &settings, DistributedSizeUpdateCounters *counters = nullptr,
         const std::function<bool(const DyadicTree::DyadicNodeKey<dim> &)> &coarseningAllowed = {},
-        const AdaptationRequests *requests = nullptr, const std::shared_ptr<const void> &sourceEpoch = {})
+        const AdaptationRequests *requests = nullptr, const std::shared_ptr<const void> &sourceEpoch = {},
+        const PeriodicAxes<dim> &periodic = {})
     {
         const auto context = tree.Context();
-        Setup::AgreeControl(context, std::array<uint64_t, 10>{dim, version, tree.Generation(), settings.maximumLevel, bool(requests),
-                                                              settings.allowCoarsening, settings.balanceRoundLimit, settings.redistributeRefinement, SizeDetail::Bits(settings.minimumSide), uint64_t(settings.balanceMode)});
+        Setup::AgreeControl(context, std::array<uint64_t, 11>{dim, version, tree.Generation(), settings.maximumLevel, bool(requests),
+                                                              settings.allowCoarsening, settings.balanceRoundLimit, settings.redistributeRefinement, SizeDetail::Bits(settings.minimumSide), uint64_t(settings.balanceMode), periodic.Mask()});
         context->LocalStage([&]
                             {
             SizeDetail::ValidateLimits(tree, root, settings);
@@ -213,7 +214,7 @@ namespace DNDS::Geom::Cartesian
                         if (std::ldexp(root.side, -int(parent->level)) > caps[size_t(row)]) continue;
                         eligible[size_t(row)] = 1;
                     } });
-                auto next = SizeDetail::Coarsen(tree, eligible, settings, measured.tree);
+                auto next = SizeDetail::Coarsen(tree, eligible, settings, measured.tree, periodic);
                 if (next.Generation() == tree.Generation())
                 {
                     // The refinement scan starts on this identical partition
@@ -249,7 +250,7 @@ namespace DNDS::Geom::Cartesian
             tree = std::move(next);
             SizeDetail::AfterRefinement(tree, settings, measured.tree);
         }
-        SizeDetail::FinishBalance(tree, settings, measured.tree);
+        SizeDetail::FinishBalance(tree, settings, measured.tree, periodic);
         if (counters)
             *counters = std::move(measured);
         return tree;

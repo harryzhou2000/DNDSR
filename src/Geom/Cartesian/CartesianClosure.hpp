@@ -1,6 +1,9 @@
 #pragma once
 
 #include "PeriodicAxes.hpp"
+#include "CartesianCellSpace.hpp"
+#include <map>
+#include <set>
 
 namespace DNDS::Geom::Cartesian
 {
@@ -42,13 +45,17 @@ namespace DNDS::Geom::Cartesian
     public:
         CartesianClosure(CartesianCellSpace<dim> base, DyadicTree::BalanceMode mode, unsigned depth,
                          PeriodicAxes<dim> periodic = {}, const CellActivity *activity = nullptr)
-            : _base(std::move(base)), _cells(_base.Cells()), _periodic(periodic)
+            : _base(std::move(base)), _cells(_base.Cells()), _periodic(periodic.Mask() ? periodic : _base.Mesh().Periodic())
         {
+            periodic = _periodic;
             const auto &tree = _base.Mesh().Topology();
             const auto context = tree.Context();
             Setup::AgreeControl(context, std::array<uint64_t, 4>{unsigned(mode), depth, periodic.Mask(), bool(activity)});
             context->Preflight(depth > 0 && depth <= unsigned(INT_MAX) && unsigned(mode) >= 1 && unsigned(mode) <= 3,
                                "invalid Cartesian stencil depth or contact mode");
+            context->LocalStage([&]
+                                { DNDS_check_throw_info(!_base.Mesh().Periodic().Mask() || periodic == _base.Mesh().Periodic(),
+                                                        "Cartesian closure periodic override differs from its base topology"); });
             const auto read = _base.Mesh().AcquireRead();
             const auto mesh = read.HostView();
             const auto counts = Setup::GatherRankMetadata(context, std::array<uint64_t, 1>{uint64_t(mesh.ownedCells)});
@@ -87,10 +94,13 @@ namespace DNDS::Geom::Cartesian
                         for (index row = 0; row < mesh.ownedCells; ++row)
                         {
                             auto &neighbors = graph.at(mesh.CellKey(row));
-                            for (auto face : mesh.CellFaces(row))
+                            const auto faces = mesh.CellFaces(row);
+                            for (index slot = 0; slot < index(faces.size()); ++slot)
                             {
-                                const auto other = mesh.OtherCell(row, face);
-                                if (other != UnInitIndex) neighbors.emplace_back(mesh.CellKey(other), Image{});
+                                const auto face = faces[slot];
+                                const auto other = mesh.OtherCell(row, face, slot);
+                                if (other != UnInitIndex)
+                                    neighbors.emplace_back(mesh.CellKey(other), mesh.NeighborImage(face, mesh.FaceParentSlot(row, slot)));
                             }
                         } });
                 }
@@ -105,7 +115,10 @@ namespace DNDS::Geom::Cartesian
                             for (const auto &target : rows.View()[row])
                                 record(row, target, {}, 0); });
                 }
-                Count(periodic.Contacts(tree, frontier, mode, record));
+                // The initial face layer already contains retained seam
+                // images. Legacy explicit overlays and wider layers still query.
+                if (layer || mode != DyadicTree::BalanceMode::Face || !_base.Mesh().Periodic().Mask())
+                    Count(periodic.Contacts(tree, frontier, mode, record));
                 if (layer + 1 < depth)
                 {
                     context->LocalStage([&]

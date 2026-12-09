@@ -25,7 +25,7 @@ namespace DNDS::CFV::Detail
                 }
             const uint32_t relation = face.role == Math::CartesianFaceRole::DomainBoundary ? 3u : uint32_t(face.neighborLevel + 1);
             return uint32_t(face.axis) | (uint32_t(face.side > 0) << 2) | (relation << 3) | (mask << 5) |
-                   (uint32_t(face.role) << 7) | (uint32_t(face.boundaryClass) << 9);
+                   (uint32_t(face.role) << 7) | (uint32_t(face.boundaryClass) << 9) | (face.self ? 1u << 17 : 0);
         }
 
         template <int dim>
@@ -94,6 +94,7 @@ namespace DNDS::CFV::Detail
             A.setZero();
             {
                 const bool boundary = face.role != Math::CartesianFaceRole::Interior;
+                const bool assembleCoupling = !boundary && (retainCoupling || face.self);
                 const real patchSide = std::ldexp(1., -int(face.patchLevel));
                 const real area = dim == 2 ? patchSide : patchSide * patchSide;
                 const real jacobian = std::ldexp(area, 1 - dim);
@@ -116,18 +117,24 @@ namespace DNDS::CFV::Detail
                             point[axis] += .5 * patchSide * rule(q, tangent++);
                     }
                     basis.Reconstruction(left, point, Geom::tPoint::Zero(), .5, moments, settings.maxOrder);
-                    if (!boundary && retainCoupling)
+                    if (assembleCoupling)
                         basis.Reconstruction(right, point, neighborCenter, neighborHalf, moments, settings.maxOrder);
                     const real quadratureWeight = jacobian * rule(q, 3);
                     weighted = left;
                     for (int derivative = 0; derivative <= modes; ++derivative)
                         weighted.row(derivative) *= diagonal[derivative] * quadratureWeight;
                     A.noalias() += left.transpose() * weighted;
-                    if (!boundary && retainCoupling)
+                    if (assembleCoupling)
                     {
                         b.noalias() += left.row(0).transpose() * (diagonal[0] * quadratureWeight);
                         B.noalias() += weighted.transpose() * right;
                     }
+                }
+                if (face.self)
+                {
+                    A -= B;
+                    B.setZero();
+                    b.setZero();
                 }
                 DNDS_check_throw_info(A.allFinite() && B.allFinite() && b.allFinite() && std::isfinite(diagonal[0] * jacobian),
                                       "Cartesian normalized reconstruction system is not finite");
@@ -348,8 +355,13 @@ namespace DNDS::CFV::Detail
                 const auto role = rootBoundary ? Math::CartesianFaceRole::DomainBoundary : boundary ? Math::CartesianFaceRole::PhysicalSolid
                                                                                                     : Math::CartesianFaceRole::Interior;
                 const std::optional<Geom::DyadicTree::DyadicNodeKey<dim>> neighbor = rootBoundary ? std::nullopt : std::make_optional(mesh.CellKey(other));
-                faces[size_t(slot)] = Signature::FaceFromKeys(key, mesh.IntegrationFaceKey(face), neighbor,
-                                                              role, boundary ? uint8_t(encoder.BoundaryClass(topology.Zone(cell, face, rowsize(slot)))) : 0, mesh.height);
+                const unsigned parent = topology.Back(cell, face, rowsize(slot)) ? 0 : 1;
+                std::array<int, dim> faceImage{};
+                if (parent == 0 && mesh.IsPeriodicFace(face))
+                    faceImage[mesh.IntegrationFaceKey(face).axis] = 1;
+                faces[size_t(slot)] = Signature::FaceFromImages(key, mesh.IntegrationFaceKey(face), neighbor,
+                                                                role, boundary ? uint8_t(encoder.BoundaryClass(topology.Zone(cell, face, rowsize(slot)))) : 0, mesh.height,
+                                                                mesh.NeighborImage(face, parent), faceImage, other == cell);
                 encoded[size_t(slot + 1)] = EncodeFace<dim>(faces[size_t(slot)]);
                 DNDS_check_throw_info(encoded[size_t(slot + 1)] == encoder.FaceToken(topology, cell, face, rowsize(slot)), "Cartesian runtime/setup key derivation differs");
             }

@@ -101,6 +101,7 @@ namespace DNDS::Cauchy
         real side = 1, baseSize = .125, minimumSide = 0;
         int height = 16, maximumLevel = 12;
         std::string ordering = "hilbert", balance = "face";
+        std::array<bool, 3> periodicAxes{false, false, false};
         std::array<int, 6> boundaryZones{2, 2, 2, 2, 2, 2};
         std::vector<CartesianSizeRegionSettings> sizeRegions;
         std::vector<CartesianSolidRegionSettings> solids;
@@ -119,7 +120,8 @@ namespace DNDS::Cauchy
             DNDS_FIELD(maximumLevel, "Maximum realized refinement level, no greater than height");
             DNDS_FIELD(ordering, "Distributed space-filling curve", Config::enum_values({"morton", "hilbert"}));
             DNDS_FIELD(balance, "Contact classes constrained to 2:1", Config::enum_values({"face", "faceEdge", "full"}));
-            DNDS_FIELD(boundaryZones, "Root physical zones, lower/upper per axis; last two unused in 2D");
+            DNDS_FIELD(periodicAxes, "Pair opposite root sides by translation, including refinement/coarsening balance and numerical neighbors; third axis must be false in 2D");
+            DNDS_FIELD(boundaryZones, "Root physical zones, lower/upper per axis; periodic sides and last two entries in 2D are unused");
             config.field_array_of<CartesianSizeRegionSettings>(&T::sizeRegions, "sizeRegions", "Independent analytic refinement regions; no implicit solid geometry");
             config.field_array_of<CartesianSolidRegionSettings>(&T::solids, "solids", "Analytical closed solids");
             config.field_section(&T::wall, "wall", "Distributed bare-boundary CGNS ingress and optional wall sizing");

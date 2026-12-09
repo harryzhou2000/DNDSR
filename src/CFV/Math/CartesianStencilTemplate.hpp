@@ -28,16 +28,19 @@ namespace DNDS::CFV::Math
         std::array<int8_t, 3> patchCenter{}, neighborCenter{};
         CartesianFaceRole role = CartesianFaceRole::Interior;
         uint8_t boundaryClass = 0;
+        /// The periodic image has the same material coefficient row. Its B
+        /// contribution is folded into A before any spectral truncation.
+        bool self = false;
 
         bool operator==(const CartesianStencilFace &other) const
         {
-            return std::tie(axis, side, patchLevel, patchCenter, neighborLevel, neighborCenter, role, boundaryClass) ==
-                   std::tie(other.axis, other.side, other.patchLevel, other.patchCenter, other.neighborLevel, other.neighborCenter, other.role, other.boundaryClass);
+            return std::tie(axis, side, patchLevel, patchCenter, neighborLevel, neighborCenter, role, boundaryClass, self) ==
+                   std::tie(other.axis, other.side, other.patchLevel, other.patchCenter, other.neighborLevel, other.neighborCenter, other.role, other.boundaryClass, other.self);
         }
         bool operator<(const CartesianStencilFace &other) const
         {
-            return std::tie(axis, side, patchLevel, patchCenter, neighborLevel, neighborCenter, role, boundaryClass) <
-                   std::tie(other.axis, other.side, other.patchLevel, other.patchCenter, other.neighborLevel, other.neighborCenter, other.role, other.boundaryClass);
+            return std::tie(axis, side, patchLevel, patchCenter, neighborLevel, neighborCenter, role, boundaryClass, self) <
+                   std::tie(other.axis, other.side, other.patchLevel, other.patchCenter, other.neighborLevel, other.neighborCenter, other.role, other.boundaryClass, other.self);
         }
     };
 
@@ -130,6 +133,8 @@ namespace DNDS::CFV::Math
                                       face.role == CartesianFaceRole::PhysicalSolid,
                                   "unsupported Cartesian stencil boundary role");
             DNDS_check_throw_info(face.role == CartesianFaceRole::Interior ? face.boundaryClass == 0 : face.boundaryClass > 0 && face.boundaryClass <= boundaryClasses, "Cartesian stencil BC class outside finite palette");
+            DNDS_check_throw_info(!face.self || (face.role == CartesianFaceRole::Interior && face.neighborLevel == 0 && face.patchLevel == 0),
+                                  "Cartesian self image requires a whole interior patch of the same level");
             unsigned patch = 0, tangent = 0;
             for (int axis = 0; axis < 3; ++axis)
             {
@@ -201,13 +206,24 @@ namespace DNDS::CFV::Math
             return result;
         }
 
-        /// Integer-only adapter from retained Geom keys. Domain boundaries must
-        /// lie on the root. Wrapped periodic neighbors require a separate mapped
-        /// key adapter; passing an unshifted opposite-root key is rejected.
+        /// Integer-only adapter for nonperiodic retained Geom keys.
         static CartesianStencilFace FaceFromKeys(const Geom::DyadicTree::DyadicNodeKey<dim> &cell,
                                                  const Geom::Cartesian::FaceKey<dim> &patch,
                                                  const std::optional<Geom::DyadicTree::DyadicNodeKey<dim>> &neighbor,
                                                  CartesianFaceRole role, uint8_t boundaryClass, unsigned height)
+        {
+            return FaceFromImages(cell, patch, neighbor, role, boundaryClass, height, {}, {}, false);
+        }
+
+        /// Translate bounded material keys into the receiver's local support.
+        /// Signed image offsets preserve exact lattice arithmetic without
+        /// creating invalid out-of-root DyadicNodeKeys.
+        static CartesianStencilFace FaceFromImages(const Geom::DyadicTree::DyadicNodeKey<dim> &cell,
+                                                   const Geom::Cartesian::FaceKey<dim> &patch,
+                                                   const std::optional<Geom::DyadicTree::DyadicNodeKey<dim>> &neighbor,
+                                                   CartesianFaceRole role, uint8_t boundaryClass, unsigned height,
+                                                   const std::array<int, dim> &neighborImage,
+                                                   const std::array<int, dim> &faceImage, bool self)
         {
             const Geom::DyadicTree::DyadicTopology<dim> topology(height);
             const auto width = int64_t(topology.Side(cell));
@@ -220,7 +236,10 @@ namespace DNDS::CFV::Math
             result.patchLevel = uint8_t(patch.level - cell.level);
             result.role = role;
             result.boundaryClass = boundaryClass;
+            result.self = self;
             DNDS_check_throw_info(bool(neighbor) == (role != CartesianFaceRole::DomainBoundary), "Cartesian face role/neighbor mismatch");
+            DNDS_check_throw_info(!self || (neighbor && *neighbor == cell && neighborImage[patch.axis] != 0),
+                                  "Cartesian self face requires a translated image of its material cell");
             int64_t neighborWidth = 0;
             if (neighbor)
             {
@@ -232,15 +251,20 @@ namespace DNDS::CFV::Math
             }
             for (int axis = 0; axis < dim; ++axis)
             {
+                DNDS_check_throw_info(neighborImage[axis] >= -1 && neighborImage[axis] <= 1 && faceImage[axis] >= -1 && faceImage[axis] <= 1 &&
+                                          (axis == patch.axis || (!neighborImage[axis] && !faceImage[axis])) &&
+                                          (neighbor || (!neighborImage[axis] && !faceImage[axis])),
+                                      "invalid Cartesian face image offset");
+                const int64_t extent = int64_t(topology.LatticeSize());
                 const int64_t center = 2 * int64_t(cell.anchor[axis]) + width;
-                const int64_t faceCenter = 2 * int64_t(patch.anchor[axis]) + (axis == patch.axis ? 0 : patchWidth);
+                const int64_t faceCenter = 2 * (int64_t(patch.anchor[axis]) + int64_t(faceImage[axis]) * extent) + (axis == patch.axis ? 0 : patchWidth);
                 const int64_t offset = 2 * (faceCenter - center);
                 DNDS_check_throw_info(offset % width == 0 && offset / width >= -2 && offset / width <= 2,
                                       "Cartesian patch outside cell reference box");
                 result.patchCenter[axis] = int8_t(offset / width);
                 if (neighbor)
                 {
-                    const int64_t delta = 2 * (2 * int64_t(neighbor->anchor[axis]) + neighborWidth - center);
+                    const int64_t delta = 2 * (2 * (int64_t(neighbor->anchor[axis]) + int64_t(neighborImage[axis]) * extent) + neighborWidth - center);
                     DNDS_check_throw_info(delta % width == 0 && delta / width >= -6 && delta / width <= 6,
                                           "Cartesian neighbor outside local face support");
                     result.neighborCenter[axis] = int8_t(delta / width);

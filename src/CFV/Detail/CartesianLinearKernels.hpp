@@ -54,6 +54,10 @@ namespace DNDS::CFV::Detail
                     for (index slot = 0; slot < faces.size(); ++slot)
                     {
                         const index face = faces[slot], other = topology.Other(cell, face, rowsize(slot));
+                        // Matrix stores A minus the self-image B blocks. The
+                        // corresponding material mean difference is zero.
+                        if (other == cell)
+                            continue;
                         if constexpr (operation != CartesianLinearOperation::RightHandSide)
                         {
                             if (other == UnInitIndex)

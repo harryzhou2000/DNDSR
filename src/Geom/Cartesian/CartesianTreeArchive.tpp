@@ -20,15 +20,15 @@ namespace DNDS::Geom::Cartesian
             const auto read = holes.Read();
             for (index row = 0; row < holes.RowCount(); ++row)
                 DNDS_check_throw_info(read.View()(row, 0) <= 1, "tree archive hole flags must be binary");
-            encoded = nlohmann::json{{"schema", "DNDS.CartesianTreeMesh"}, {"version", 1}, {"dimension", dim},
+            encoded = nlohmann::json{{"schema", "DNDS.CartesianTreeMesh"}, {"version", 2}, {"dimension", dim},
                 {"height", tree.Topology().Height()}, {"ordering", uint64_t(tree.Codec().Ordering())},
                 {"key_layout", "uint32 anchors[dimension],level"}, {"balance", int(balance)},
                 {"generation", tree.Generation()}, {"origin", Root().origin}, {"axes", Root().axes},
-                {"side", Root().side}, {"boundary_zones", BoundaryZones()},
+                {"side", Root().side}, {"boundary_zones", BoundaryZones()}, {"periodic_mask", Periodic().Mask()},
                 {"writer_ranks", mpi.size}, {"hole_convention", "0=active,1=hole"}}.dump();
         });
         Runtime::Detail::IOAgree(encoded, mpi, false);
-        DNDS_check_throw_info(tree.IsBalanced(balance), "cannot archive a tree violating its declared balance");
+        DNDS_check_throw_info(Periodic().IsBalanced(tree, balance), "cannot archive a tree violating its declared balance");
         Runtime::Detail::SerializerPath path(serializer);
         ArchiveProtocol::IO(mpi, serializer, [&]
         {
@@ -68,13 +68,16 @@ namespace DNDS::Geom::Cartesian
         DyadicTree::SfcOrdering order{};
         DyadicTree::BalanceMode mode{};
         CartesianRoot<dim> root;
+        PeriodicAxes<dim> periodic;
         std::array<int32_t, 2 * dim> zones{};
         ArchiveProtocol::Local(mpi, [&]
         {
             const auto m = nlohmann::json::parse(encoded);
-            DNDS_check_throw_info(m.at("schema") == "DNDS.CartesianTreeMesh" && m.at("version") == 1 &&
+            DNDS_check_throw_info(m.at("schema") == "DNDS.CartesianTreeMesh" && (m.at("version") == 1 || m.at("version") == 2) &&
                 m.at("dimension") == dim && m.at("key_layout") == "uint32 anchors[dimension],level" &&
                 m.at("hole_convention") == "0=active,1=hole", "unsupported Cartesian tree archive schema");
+            const unsigned mask = m.at("version") == 1 ? 0u : unsigned(ArchiveProtocol::Integer(m.at("periodic_mask"), (1u << dim) - 1));
+            for (int axis = 0; axis < dim; ++axis) periodic.enabled[axis] = bool(mask & (1u << axis));
             height = unsigned(ArchiveProtocol::Integer(m.at("height"), DyadicTree::DyadicTopology<dim>::MaxHeight));
             generation = ArchiveProtocol::Integer(m.at("generation"), UINT64_MAX);
             order = DyadicTree::SfcOrdering(ArchiveProtocol::Integer(m.at("ordering"), 1));
@@ -103,8 +106,8 @@ namespace DNDS::Geom::Cartesian
                 DNDS_check_throw_info(read.View()(row, 0) <= 1, "tree archive hole flags must be binary");
         });
         auto tree = Tree::FromOwnedArray(context, height, order, std::move(keys), generation);
-        DNDS_check_throw_info(tree.IsBalanced(mode), "archived tree violates declared balance");
-        auto mesh = Build(std::move(tree), root, nullptr, zones);
+        DNDS_check_throw_info(periodic.IsBalanced(tree, mode), "archived tree violates declared balance");
+        auto mesh = Build(std::move(tree), root, nullptr, zones, periodic);
         holes = std::move(mask);
         if (balance) *balance = mode;
         return mesh;

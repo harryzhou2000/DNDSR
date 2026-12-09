@@ -81,6 +81,10 @@ namespace DNDS::CFV::Detail
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
                     const index face = faces[slot], neighbor = topology.Other(cell, face, rowsize(slot));
+                    // This image's coefficient coupling is already part of
+                    // the shared effective diagonal, before its SVD inverse.
+                    if (neighbor == cell)
+                        continue;
                     const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
                     const real faceMeasure = bank.FaceMeasure(entry, ordinal);
                     if (neighbor != UnInitIndex)

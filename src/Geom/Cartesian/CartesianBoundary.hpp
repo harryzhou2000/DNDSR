@@ -23,9 +23,10 @@ namespace DNDS::Geom::Cartesian
         typename PeriodicAxes<dim>::Image image;
     };
 
-    /// A prepared boundary overlay. On paired sides each root face is
-    /// replaced by its periodic patches, including self images. Base face
-    /// fields still use their original geometric boundary rows.
+    /// Boundary queries over retained canonical faces. Explicit periodicity
+    /// on a nonperiodic source keeps the legacy diagnostic overlay semantics;
+    /// it never changes that source's numerical topology. On a periodic source,
+    /// Paired contains each owned canonical seam once, from parent zero.
     template <int dim>
     class CartesianBoundary
     {
@@ -52,10 +53,11 @@ namespace DNDS::Geom::Cartesian
         }
 
     public:
-        CartesianBoundary(CartesianCellSpace<dim> space, PeriodicAxes<dim> periodic,
+        CartesianBoundary(CartesianCellSpace<dim> space, PeriodicAxes<dim> periodic = {},
                           const std::vector<BoundaryTag<dim>> &tags = {}, bool requireZones = true)
             : _closure(space, DyadicTree::BalanceMode::Face, 1, periodic)
         {
+            periodic = _closure.Periodic();
             const auto &tree = space.Mesh().Topology();
             const auto context = tree.Context();
             const auto extent = tree.Topology().LatticeSize();
@@ -82,6 +84,12 @@ namespace DNDS::Geom::Cartesian
                 for (index face = 0; face < mesh.ownedFaces; ++face)
                 {
                     const auto parents = mesh.FaceCells(face);
+                    if (mesh.IsPeriodicFace(face))
+                    {
+                        _periodic[face].push_back({_closure.FromBase(parents[0]), face, _closure.FromBase(parents[1]),
+                            mesh.IntegrationFaceKey(face), mesh.FaceInParent(face, 0), mesh.FaceInParent(face, 1), mesh.NeighborImage(face, 0)});
+                        continue;
+                    }
                     if (parents[1] != UnInitIndex) continue;
                     const index cell = parents[0];
                     const auto key = mesh.CellKey(cell);

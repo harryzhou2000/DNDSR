@@ -334,7 +334,7 @@ namespace DNDS::Geom::Cartesian
             TreeOverset::InactiveBoundaryPolicy policy;
             policy.kind = TreeOverset::InactiveBoundaryPolicy::Kind::PhysicalSolid;
             policy.identity = settings.generation;
-            policy.physicalZone = [recordView, masks, meshView, geometry](index, index face, index other)
+            policy.physicalZone = [recordView, masks, meshView, geometry](index cell, index face, index other)
             {
                 const auto &record = recordView(other, 0);
                 DNDS_check_throw_info(record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0,
@@ -345,7 +345,13 @@ namespace DNDS::Geom::Cartesian
                 DNDS_check_throw_info(body != masks->bodies.end() && body->id == record.body, "physical-solid body is unavailable");
                 if (!body->faceZone)
                     return record.zone;
-                const auto key = meshView.IntegrationFaceKey(face);
+                // Zone labels belong to the inactive body's material geometry.
+                // At a seam this differs from the active frame used by the FV
+                // boundary sample. A solid incidence cannot be a self pair.
+                const auto parents = meshView.FaceCells(face);
+                DNDS_check_throw_info(parents[0] != parents[1] && (parents[0] == cell || parents[1] == cell),
+                                      "physical-solid face has no unique active material parent");
+                const auto key = meshView.IntegrationFaceKeyInParent(face, parents[0] == other ? 0u : 1u);
                 const auto center = geometry.ExactFacePoint(key, tPoint::Zero());
                 auto bounds = center.Bounds();
                 for (unsigned corner = 0; corner < (1u << (dim - 1)); ++corner)

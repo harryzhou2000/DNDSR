@@ -24,23 +24,14 @@ namespace DNDS::Cauchy
         DNDS_DEVICE_CALLABLE index CellFaceOther(index cell, index face, rowsize slot) const { return numerical.Other(cell, face, slot); }
         DNDS_DEVICE_CALLABLE bool CellIsFaceBack(index cell, index face, rowsize slot) const { return numerical.Back(cell, face, slot); }
         DNDS_DEVICE_CALLABLE int GetFaceZone(index face) const { return numerical.mesh.Incidence().GetFaceZone(face); }
-        DNDS_DEVICE_CALLABLE bool IsPeriodic() const { return false; }
+        DNDS_DEVICE_CALLABLE bool IsPeriodic() const { return numerical.mesh.periodic.Mask() != 0; }
     };
 
-    /// The current Cartesian Cauchy profile is nonperiodic. Keep coordinate
-    /// transforms explicit and allocation-free; admission rejects periodic roots.
-    struct CartesianIdentityFrame
-    {
-        DNDS_DEVICE_CALLABLE Geom::tGPoint OtherRotation(index, int) const { return Geom::tGPoint::Identity(); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint OtherPoint(index, int, const Geom::tPoint &point) const { return point; }
-        DNDS_DEVICE_CALLABLE Geom::tPoint FacePoint(index, int, const Geom::tPoint &point) const { return point; }
-        DNDS_DEVICE_CALLABLE bool Rotates(index) const { return false; }
-    };
     template <int dim>
     struct CartesianStencilMetricView
     {
         CFV::CartesianFiniteVolumeView<dim> geometry;
-        CartesianIdentityFrame periodic;
+        CFV::CartesianPeriodicFrame<dim> periodic;
         real worldExtentFactor = 1;
         void ValidateDevice(Runtime::Device device) const { geometry.ValidateDevice(device); }
         DNDS_DEVICE_CALLABLE const CFV::CartesianFiniteVolumeView<dim> &Geometry() const { return geometry; }
@@ -69,6 +60,7 @@ namespace DNDS::Cauchy
         {
             CartesianStencilMetricView result;
             result.geometry = view;
+            result.periodic = view.Periodic();
             result.worldExtentFactor = 0;
             for (int world = 0; world < dim; ++world)
             {

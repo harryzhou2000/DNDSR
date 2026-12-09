@@ -2,7 +2,9 @@
 
 `Geom/Cartesian/CartesianTreeMesh.hpp` prepares a Cartesian mesh from one
 `DistributedDyadicTree<d>` publication and a fixed `CartesianRoot<d>`.
-The root contains an origin, orthonormal axes and side length. Tree keys remain
+The root contains an origin, orthonormal axes and side length. The mesh also
+retains an optional `PeriodicAxes<d>` policy identifying opposite root sides.
+Tree keys remain
 integer geometric identities, independent of physical placement or SFC order.
 Tree construction, search and adaptation use CPU data. Explicit placement of
 the compact mesh publication supplies CPU/CUDA topology and analytic geometry
@@ -59,9 +61,11 @@ Owned cells have complete CSR `CellFaces` grouped by box side, with byte-sized
 `2*d+1` side offsets. Required ghost neighbors carry keys and owner rows for
 derived cell metrics. Ghost cell-face rows are not implicitly promised; reconstruction that
 needs wider closure must request it separately. Face parents are two-slot
-tables. A root face has the owned cell in slot zero and `UnInitIndex` in slot
-one. Interior slot zero is the negative-axis-side parent and slot one the
-positive-axis-side parent. Orientation is explicit in `FaceInCell`.
+tables. A physical root face has the owned cell in slot zero and `UnInitIndex`
+in slot one. Ordinary interior slot zero is the negative-axis-side parent and
+slot one the positive-axis-side parent. Periodic seam ordering is defined below.
+Orientation is explicit in the parent maps. Preserve raw cell-face slots:
+a self-periodic face occurs twice in one cell's incidence row.
 
 Ghost cells follow ascending `(owner rank, owner local row)` order; owned rows
 retain the tree's SFC order. `CartesianCellSpace::Build(mesh)` creates an
@@ -97,8 +101,10 @@ The raw queries include `CellFaces`, `FacesOnBoxSide`, `FaceCells`, `OtherCell`,
 `FaceGeometry` and `BoxSideGeometry`. These perform local bounded work, with
 no tree traversal, dynamic allocation or MPI. `Incidence()` projects the same
 buffers into the existing `Geom::CellFaceIncidenceView`, with configured root
-BC zones, internal-face zones and no periodic bits. It does not fabricate an
-Unstructured mesh publication. Metric/reference adapters and active selection
+BC zones, internal-face zones and optional periodic incidence bits. Those bits
+occupy one byte per owned incidence only when a periodic policy is enabled;
+they distinguish the two parents of a self-periodic face. It does not fabricate
+an Unstructured mesh publication. Metric/reference adapters and active selection
 for an overset solver remain separate integration responsibilities.
 
 `Build` requests actual face neighbors and validates complete 2:1 side
@@ -110,6 +116,68 @@ so its archived frame is identical on all ranks.
 Temporary cell/face maps and final compaction scale with locally owned/requested
 entities. Local maps currently use sorted associative containers; their
 O(N_local log N_local) preparation cost is distinct from constant-time FV loops.
+
+## Periodic root sides and material frames
+
+`Build(tree, root, queries, zones, periodic)` retains the supplied policy;
+existing four-argument calls remain nonperiodic. Set `periodic.enabled[axis]`
+to pair both ends of that root axis. This is a translation by a complete root
+side, including for rotated/reflected roots; it never rotates vector fields.
+Root BC labels apply only to unpaired sides. Body and size providers are not
+implicitly wrapped or replicated.
+
+The Cauchy geometry factory reads `mesh.cartesian.periodicAxes`, a three-Boolean
+array whose last entry must be false in 2D. It passes the same policy to initial
+size adaptation and mesh publication. Configured zone IDs on paired sides are
+unused and normalize to zero in the resulting mesh; unpaired side IDs retain
+their physical-boundary meaning. This geometry-factory contract does not by
+itself admit a full Cartesian Domain simulation or cyclic rotational pairs.
+
+Each periodic integration patch has one canonical `FaceKey` on the lower root
+plane and a normal along the positive root axis. Parent zero is the upper-side
+material cell, and parent one the lower-side material cell. Its owner follows
+the existing SFC rule. Ghost rows contain unique material cells, not copies for
+each periodic image. Even a one-cell periodic root has one face per paired
+axis and two distinct incidences of that face.
+
+| Query | Coordinate or incidence contract |
+|---|---|
+| `FacePoint`, `IntegrationFaceKey`, `FaceGeometry` | Canonical face frame; periodic seams lie on the lower plane |
+| `FaceParentSlot(cell, rawSlot)` | Selects parent zero/one, including self incidences |
+| `FaceInParent(face, parent)`, `FaceReferenceInParent` | Whole/half patch in that parent's reference cell |
+| `FacePointInParent`, `IntegrationFaceKeyInParent` | Actual physical/material face frame; the latter preserves exact integer coordinates |
+| `NeighborImage`, `NeighborLatticeShift` | Signed root periods or finest-lattice shift taking the other parent into the receiver frame |
+| `NeighborTranslation`, `MapNeighborPoint` | Corresponding world-space translation and mapped point |
+| `NeighborCenterDisplacement(cell, rawSlot)` | Relative center vector after exact signed-lattice image correction |
+
+The neighbor image is +axis for parent zero and -axis for parent one.
+`FaceInCell`, `FaceReferenceInCell` and `OutwardNormal` have raw-slot overloads;
+the cell/face-only variants reject ambiguous self incidences. `OtherCell` and
+`NormalDistance` are side-independent and remain usable for a self face.
+`BoxSideGeometry` still describes each actual box side, not a paired integration
+patch. The common CPU facade's `FaceMap` is canonical, while `IncidenceMap`
+returns the incident material-frame point and outward normal.
+
+`CartesianClosure` inherits the mesh policy and preserves distinct image paths;
+it does not add the first-layer periodic faces twice. An explicit nonzero
+policy differing from a periodic base is rejected. `CartesianBoundary` exposes
+each canonical owned seam once. Its explicit periodic overlay on a nonperiodic
+base remains a compatibility/query facility and does not alter that base's
+numerical topology.
+
+`mesh.Rebuilt(replacementTree)` retains root, zones and periodic policy across
+adaptation/repartition, checks compatible context/lattice/SFC, and creates a new
+geometry publication. Fields and masks still need their explicit transitions.
+An ordinary `CartesianTransition` requires equal periodic policies. Extracting
+a raw tree does not retain Cartesian policy: pass `mesh.Periodic()` to the
+trailing policy argument of the tree-only size-update APIs. `InitializeTree`
+places this argument after the existing optional final-evaluation pointer.
+
+Periodic coarsening checks candidate parents against seam neighbors as well as
+ordinary neighbors. Final balancing unions both refinement conditions in each
+round, honors the configured face/face-edge/full mode and round budget, and
+runs before final size-support preparation. Counters include both query routes
+and the existing full local scans; no changed-region-only bound is implied.
 
 ## Size providers and updates
 

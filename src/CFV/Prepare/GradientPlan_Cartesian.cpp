@@ -103,7 +103,7 @@ namespace DNDS::CFV::Detail
                     const real ratio = relation == 2 ? .5 : relation == 0 ? 2
                                                                           : 1;
                     Geom::tPoint point = Geom::tPoint::Zero(), delta = Geom::tPoint::Zero(), normal = Geom::tPoint::Zero();
-                    const auto reference = mesh.FaceReferenceInCell(cell, face, {});
+                    const auto reference = mesh.FaceReferenceInParent(face, topology.Back(cell, face, slot) ? 0 : 1, {});
                     int tangent = 0;
                     for (int j = 0; j < dim; ++j)
                     {
