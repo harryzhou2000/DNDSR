@@ -55,7 +55,7 @@ namespace CartesianTreeModalTest
     void CompareActive(const Record &, const Record &, const Geometry &, const Geometry &, double tolerance = 2e-8);
     void CheckAnalytic(const Record &, const Geometry &, const Analytic &, bool viscous);
     void CheckAdmissible(const Record &, const Geometry &, int degree);
-    uint64_t CheckCache(const C::FiniteVolume &, const Geometry &, int degree, bool cached, int cacheOrder = 1);
+    uint64_t CheckCache(const C::FiniteVolume &, const Geometry &, int degree);
     Matrix InitialMeans(const Geometry &, const Analytic &, Seed);
     Matrix InitialCoefficients(const Geometry &, const Analytic &, Seed);
     Eigen::VectorXd EvaluateRoot(const Eigen::VectorXd &mean, const Eigen::VectorXd &coefficients,

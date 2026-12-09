@@ -270,7 +270,9 @@ namespace CartesianVolumeTest
         const auto base = F::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask, options);
         const auto layoutOnly = base.WithCellQuadratures({{6, true, false, false}});
         const auto complete = base.WithCellQuadratures({{6, true, true, true}});
-        const auto settings = Q::Settings(degree, 6);
+        auto settings = Q::Settings(degree, 6);
+        settings.cacheDiffBase = ordering == T::D::SfcOrdering::Hilbert;
+        settings.cacheDiffBaseOrder = 0;
         const F::ReconstructionCapabilities capabilities{false, false, false, false, false};
         const auto reconstruction = F::VariationalReconstructionPlan::ConstructRecCoeff(base, settings, capabilities);
         const auto polynomial = Q::MakePolynomial(fixture.space, degree);
@@ -313,7 +315,7 @@ namespace CartesianVolumeTest
         {
             const auto metrics = withCoordinates ? complete : layoutOnly;
             const F::CellPolynomialSampling sampling(metrics, reconstruction, 6, degree);
-            CHECK(sampling.CachedDerivativeNumber() == 0);
+            CHECK(sampling.CachedDerivativeNumber() == derivatives);
             CHECK_THROWS(sampling.BasisStorage());
             CHECK_THROWS(sampling.PointStorage());
             CHECK_THROWS(sampling.MomentStorage());
@@ -325,6 +327,14 @@ namespace CartesianVolumeTest
                 const auto temporary = sampling.Placed(resident, vr, Context());
                 return temporary.AcquireRead(Context());
             }();
+            read.VisitTyped([&](const auto &view)
+                            {
+                if constexpr (std::is_same_v<std::decay_t<decltype(view)>, F::CartesianCellPolynomialSamplingView<dim>>)
+                {
+                    CHECK(view.referenceBasis.RowCount() == RuleCount(6, dim));
+                    CHECK(view.referenceBasis.Width() == modes * derivatives);
+                }
+                else FAIL("Cartesian sampling lost its typed volume table"); });
             const auto result = Sample(read, coefficients, int(modes), int(derivatives), int(components), count);
             const auto value = result.Read();
             for (I cell = 0; cell < base.NumCellProc(); ++cell)

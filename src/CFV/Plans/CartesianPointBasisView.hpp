@@ -15,8 +15,8 @@ namespace DNDS::CFV
         CartesianPointGeometryView<dim> mesh;
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
         Runtime::ArrayView<const uint8_t> active;
-        /// One normalized table for each box-side/full-or-half patch, shared
-        /// by all cells and levels. Empty for uncached arithmetic evaluation.
+        /// All quadrature derivatives on whole and split patches. Each row
+        /// stores contiguous modes per derivative, shared by all levels.
         Runtime::ArrayView<const real> referenceFaceBasis;
         index facePoints = 0;
         int modes = 0, availableDerivatives = 0, cachedDerivatives = 0;
@@ -35,16 +35,12 @@ namespace DNDS::CFV
         void ValidateDevice(Runtime::Device device) const
         {
             mesh.ValidateDevice(device);
-            Runtime::ValidateViewDevices(device, parameters, active);
-            if (cachedDerivatives)
-                referenceFaceBasis.ValidateDevice(device);
+            Runtime::ValidateViewDevices(device, parameters, active, referenceFaceBasis);
             DNDS_check_throw_info(parameters.RowCount() == 1 && modes > 0 && availableDerivatives == modes + 1 &&
                                       active.RowCount() == mesh.localCells && active.Width() == 1 &&
-                                      cachedDerivatives >= 0 && cachedDerivatives <= availableDerivatives &&
-                                      (cachedDerivatives ? facePoints > 0 &&
-                                                               referenceFaceBasis.RowCount() == 2 * dim * (1 + (1 << (dim - 1))) * facePoints &&
-                                                               referenceFaceBasis.Width() == modes * cachedDerivatives
-                                                         : !referenceFaceBasis.RowCount()),
+                                      cachedDerivatives == availableDerivatives && facePoints > 0 && referenceFaceBasis.ElementStride() == 1 &&
+                                      referenceFaceBasis.RowCount() == 2 * dim * (1 + (1 << (dim - 1))) * facePoints &&
+                                      referenceFaceBasis.Width() == modes * cachedDerivatives,
                                   "invalid Cartesian point-basis extent");
         }
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
@@ -90,20 +86,20 @@ namespace DNDS::CFV
         /// globalPoint = global face ID * facePoints + point within that face.
         /// The explicit parent side distinguishes both occurrences of a self
         /// periodic face; the material cell ID alone cannot identify its side.
+        DNDS_DEVICE_CALLABLE Math::CartesianBasisRow<dim> PrepareFaceRow(index cell, index globalPoint, int side, int derivatives) const noexcept
+        {
+            DNDS_HD_assert(IsActive(cell) && globalPoint >= 0 && facePoints > 0 && derivatives > 0 && derivatives <= cachedDerivatives);
+            const index row = CachedFaceRow(cell, globalPoint, side);
+            return {referenceFaceBasis[row].data(), modes, derivatives > 1 ? 2 / mesh.CellSide(cell) : 1};
+        }
+        DNDS_DEVICE_CALLABLE real EvaluateFaceRow(index cell, const Math::CartesianBasisRow<dim> &row, int derivative, int mode) const noexcept
+        {
+            const real value = row(derivative, mode);
+            return derivative == 0 && axisymmetric ? value + MomentCorrection(cell, mode + 1) : value;
+        }
         DNDS_DEVICE_CALLABLE real CachedFaceDerivative(index cell, index globalPoint, int side, int derivative, int mode) const noexcept
         {
-            DNDS_HD_assert(IsActive(cell) && globalPoint >= 0 && facePoints > 0 &&
-                           derivative >= 0 && derivative < cachedDerivatives && mode >= 0 && mode < modes);
-            const index row = CachedFaceRow(cell, globalPoint, side);
-            real value = referenceFaceBasis(row, mode * cachedDerivatives + derivative);
-            if (derivative == 0 && axisymmetric)
-                value += MomentCorrection(cell, mode + 1);
-            const auto &powers = parameters(0, 0).basis.orders[derivative];
-            const int order = powers[0] + powers[1] + powers[2];
-            const real inverseScale = 2 / mesh.CellSide(cell);
-            for (int power = 0; power < order; ++power)
-                value *= inverseScale;
-            return value;
+            return EvaluateFaceRow(cell, PrepareFaceRow(cell, globalPoint, side, derivative + 1), derivative, mode);
         }
         DNDS_DEVICE_CALLABLE index CachedFaceRow(index cell, index globalPoint, int side) const noexcept
         {

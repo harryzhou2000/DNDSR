@@ -102,12 +102,24 @@ namespace DNDS::Cauchy::CUDA
                     if (request.polynomial)
                     {
                         real basis[19];
-                        const bool cached = !request.centers && request.basis.cachedDerivatives > 0;
-                        const auto pointContext = cached ? CFV::Math::TaylorPointEvaluation{} : request.basis.PreparePoint(sample.cell, sample.location);
-                        for (int mode = 0; mode < request.modes; ++mode)
-                            basis[mode] = request.centers
-                                              ? request.basis.EvaluateAtPoint(sample.cell, pointContext, 0, mode)
-                                              : request.basis.Evaluate(sample.cell, sample.point, sample.side, pointContext, 0, mode);
+                        if (request.centers)
+                        {
+                            const auto pointContext = request.basis.PreparePoint(sample.cell, sample.location);
+                            for (int mode = 0; mode < request.modes; ++mode)
+                                basis[mode] = request.basis.EvaluateAtPoint(sample.cell, pointContext, 0, mode);
+                        }
+                        else if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                        {
+                            const auto pointContext = request.basis.cachedDerivatives ? CFV::Math::TaylorPointEvaluation{} : request.basis.PreparePoint(sample.cell, sample.location);
+                            for (int mode = 0; mode < request.modes; ++mode)
+                                basis[mode] = request.basis.Evaluate(sample.cell, sample.point, sample.side, pointContext, 0, mode);
+                        }
+                        else
+                        {
+                            const auto row = request.basis.PrepareFaceRow(sample.cell, sample.point, sample.side, 1);
+                            for (int mode = 0; mode < request.modes; ++mode)
+                                basis[mode] = request.basis.EvaluateFaceRow(sample.cell, row, 0, mode);
+                        }
                         for (int j = 0; j < Components; ++j)
                             for (int mode = 0; mode < request.modes; ++mode)
                                 point[j] += request.coefficients(sample.cell, j * request.modes + mode) * basis[mode];

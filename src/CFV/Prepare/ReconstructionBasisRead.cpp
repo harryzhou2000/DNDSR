@@ -10,15 +10,14 @@ namespace DNDS::CFV::Detail
     {
         FiniteVolumeRead geometry;
         R::Array<Math::CartesianTaylorBasisParameters>::ReadLease parameters;
-        std::optional<R::Array<real>::ReadLease> referenceFaceBasis;
+        R::Array<real>::ReadLease referenceFaceBasis;
         R::ExecutionContext context;
         R::Completion completion;
         bool completed = false;
         CartesianBasisReadData(const CartesianBasisPublication &source, R::ExecutionContext execution)
-            : geometry(source.metrics.AcquireRead(execution)), parameters(source.parameters.Read(execution)), context(execution)
+            : geometry(source.metrics.AcquireRead(execution)), parameters(source.parameters.Read(execution)),
+              referenceFaceBasis(source.referenceFaceBasis.Read(execution)), context(execution)
         {
-            if (source.cachedDerivatives)
-                referenceFaceBasis.emplace(source.referenceFaceBasis.Read(execution));
         }
         void Complete(R::Completion ready)
         {
@@ -27,8 +26,7 @@ namespace DNDS::CFV::Detail
             completed = true;
             geometry.Complete(completion);
             parameters.Complete(completion);
-            if (referenceFaceBasis)
-                referenceFaceBasis->Complete(completion);
+            referenceFaceBasis.Complete(completion);
         }
         void Wait()
         {
@@ -64,11 +62,10 @@ namespace DNDS::CFV::Detail
                                   !parameters.Layout().IsVariable() && parameters.Layout().Width() == 1,
                               "invalid Cartesian arithmetic basis publication");
         const int dim = metrics.Dimension();
-        DNDS_check_throw_info(cachedDerivatives >= 0 && cachedDerivatives <= modes + 1 &&
-                                  (cachedDerivatives ? referenceFaceBasis.GetDevice() == metrics.Device() && facePoints > 0 &&
-                                                           referenceFaceBasis.RowCount() == 2 * dim * (1 + (1 << (dim - 1))) * facePoints &&
-                                                           !referenceFaceBasis.Layout().IsVariable() && referenceFaceBasis.Layout().Width() == modes * cachedDerivatives
-                                                     : !referenceFaceBasis.RowCount()),
+        DNDS_check_throw_info(cachedDerivatives == modes + 1 && referenceFaceBasis.GetDevice() == metrics.Device() && facePoints > 0 &&
+                                  referenceFaceBasis.RowCount() == 2 * dim * (1 + (1 << (dim - 1))) * facePoints &&
+                                  referenceFaceBasis.Layout().Kind() == R::RowLayoutKind::Table &&
+                                  referenceFaceBasis.Layout().Width() == modes * cachedDerivatives,
                               "invalid Cartesian shared face-basis cache");
     }
     std::shared_ptr<const CartesianBasisPublication> CartesianBasisPublication::Placed(R::Device device, R::ExecutionContext context) const
@@ -105,7 +102,7 @@ namespace DNDS::CFV::Detail
                 view.axisymmetric = geometry.axisymmetric;
                 view.cachedDerivatives = source.cachedDerivatives;
                 view.facePoints = source.facePoints;
-                if (_source->referenceFaceBasis) view.referenceFaceBasis = _source->referenceFaceBasis->View();
+                view.referenceFaceBasis = _source->referenceFaceBasis.View();
                 view.ValidateDevice(context.device);
                 _view = view;
             } });

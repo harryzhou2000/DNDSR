@@ -32,17 +32,17 @@ namespace CartesianTreeModalTest
         return settings;
     }
 
-    uint64_t CheckCache(const C::FiniteVolume &plan, const Geometry &g, int degree, bool cached, int cacheOrder)
+    uint64_t CheckCache(const C::FiniteVolume &plan, const Geometry &g, int degree)
     {
         const auto reconstruction = plan.PolynomialReconstruction();
         REQUIRE(bool(reconstruction));
         if (!plan.PreparedGeometry().IsCartesian())
             return 0;
         const I modes = I(PolynomialMath::Orders(g.physical.dim, degree).size()) - 1;
-        const I derivatives = I(PolynomialMath::Orders(g.physical.dim, std::min(degree, cacheOrder)).size());
+        const I derivatives = modes + 1;
         const I points = g.physical.dim == 2 ? 4 : 16;
         const I classes = g.physical.dim == 2 ? 12 : 30;
-        const uint64_t expected = cached ? uint64_t(classes * points * modes * derivatives) * sizeof(double) : 0;
+        const uint64_t expected = uint64_t(classes * points * modes * derivatives) * sizeof(double);
         uint64_t reported = 0;
         for (const auto &table : reconstruction->StorageReport().tables)
             if (table.name == "Cartesian/referenceFaceBasis")
@@ -60,7 +60,7 @@ namespace CartesianTreeModalTest
             if constexpr (std::is_same_v<View, DNDS::CFV::CartesianPointBasisView<2>> ||
                           std::is_same_v<View, DNDS::CFV::CartesianPointBasisView<3>>)
             {
-                CHECK(basis.cachedDerivatives == (cached ? derivatives : 0));
+                CHECK(basis.cachedDerivatives == derivatives);
                 CHECK(uint64_t(basis.referenceFaceBasis.RowCount() * basis.referenceFaceBasis.Width()) * sizeof(double) == expected);
             } });
         const Analytic polynomial(g, degree, false);
@@ -106,7 +106,7 @@ namespace CartesianTreeModalTest
                                     CHECK(actual == doctest::Approx(exact[component]).epsilon(4e-9).scale(1));
                                 }
                             }
-                            if (cached && point >= 0)
+                            if (point >= 0)
                             {
                                 // The debug getter takes a LOCAL quadrature
                                 // ordinal; the retained reader above takes a
@@ -172,7 +172,7 @@ namespace CartesianTreeModalTest
         const auto &lane = execution.ComputeStream();
         C::FiniteVolume plan(source, settings, C::EquationSystem::Resolve(settings.equation));
         Record result;
-        result.faceCacheBytes = CheckCache(plan, g, mode.degree, mode.cache, mode.cacheOrder);
+        result.faceCacheBytes = CheckCache(plan, g, mode.degree);
         const Analytic polynomial(g, mode.degree, acm);
         const I width = polynomial.width, owned = g.physical.owned;
         result.modes = int(polynomial.orders.size()) - 1;

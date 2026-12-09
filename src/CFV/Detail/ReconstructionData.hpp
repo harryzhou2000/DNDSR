@@ -337,7 +337,8 @@ namespace DNDS::CFV::Detail
             : payload(cartesian ? Payload(std::in_place_type<std::shared_ptr<const CartesianReconstructionData>>, std::move(cartesian))
                                 : Payload(std::in_place_type<UnstructuredReconstructionData>)),
               identity(std::make_shared<const ReconstructionIdentity>()), metrics(std::move(m)), settings(s), capabilities(c), n(Math::PolynomialSize(metrics.Dimension(), s.maxOrder) - 1),
-              cachedDerivatives(s.cacheDiffBase ? Math::TaylorBasis(metrics.Dimension(), s.maxOrder).DerivativeNumber(s.cacheDiffBaseOrder) : 0)
+              cachedDerivatives(metrics.IsCartesian() ? n + 1 : s.cacheDiffBase ? Math::TaylorBasis(metrics.Dimension(), s.maxOrder).DerivativeNumber(s.cacheDiffBaseOrder)
+                                                                                : 0)
         {
             hostThreads = OMP::DistributedThreads();
         }

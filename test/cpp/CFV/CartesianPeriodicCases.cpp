@@ -11,7 +11,7 @@ namespace
     using N::I;
     using N::Matrix;
     template <int dim>
-    void Cache(const T::Fixture<dim> &fixture, const F::VariationalReconstructionPlan &plan, int degree, bool cached)
+    void Cache(const T::Fixture<dim> &fixture, const F::VariationalReconstructionPlan &plan, int degree)
     {
         const auto meshRead = fixture.space.Mesh().AcquireRead();
         const auto mesh = meshRead.HostView();
@@ -48,9 +48,10 @@ namespace
                             for (I d = 0; d < expected.rows(); ++d)
                                 for (I m = 0; m < expected.cols(); ++m)
                                     CHECK(value(int(d), int(m)) == doctest::Approx(expected(d, m)).epsilon(3e-10).scale(1));
-                            if (cached && q >= 0)
+                            if (q >= 0)
                             {
                                 const auto table = plan.GetCachedFaceBasis(face, int(side), int(q - begin));
+                                REQUIRE(table.rows() == expected.rows());
                                 REQUIRE(table.cols() == expected.cols());
                                 for (I d = 0; d < table.rows(); ++d)
                                     for (I m = 0; m < table.cols(); ++m)
@@ -65,8 +66,8 @@ namespace
             if (table.name == "Cartesian/referenceFaceBasis")
                 bytes += table.payloadBytes;
         const I points = dim == 2 ? 4 : 16, classes = dim == 2 ? 12 : 30;
-        const I derivatives = dim + 1;
-        CHECK(bytes == (cached ? uint64_t(points * classes * derivatives * plan.NRecDOF()) * sizeof(double) : 0));
+        const I derivatives = plan.NRecDOF() + 1;
+        CHECK(bytes == uint64_t(points * classes * derivatives * plan.NRecDOF()) * sizeof(double));
     }
     template <int dim>
     void Reconstruction(T::D::SfcOrdering order, unsigned level, bool adaptive, bool rotated, int degree, bool filtered)
@@ -88,7 +89,7 @@ namespace
             options.integrationOrder = settings.intOrder;
             const auto metrics = F::FiniteVolumePlan::ConstructMetrics(T::G::MeshFacade(fixture.space), options);
             const auto host = F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
-            Cache(fixture, host, degree, cached);
+            Cache(fixture, host, degree);
             const auto resident = S::TestDevice() == R::Device::Host() ? metrics : metrics.Placed(S::TestDevice(), S::Context());
             const auto plan = S::TestDevice() == R::Device::Host() ? host : host.Place(S::TestDevice(), S::Context(), {}, &resident);
             I oracleDiscarded = 0;

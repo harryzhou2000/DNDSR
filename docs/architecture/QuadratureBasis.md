@@ -6,7 +6,7 @@ basis values belong to `CFV::CellPolynomialSampling`. Face RHS and PP use the **
 Volume-source RHS and PP use the **same volume basis allocation**. Interior PP
 always follows the RHS/source integration rule, even with no active source;
 there is no separate PP quadrature control or maximum-order interior grid.
-Without an active source, modal PP retains only cell-major volume offsets and
+On unstructured meshes without an active source, modal PP retains only cell-major volume offsets and
 a value-only cache, or direct coordinates when caching is disabled.
 Source Jacobian center samples remain a separate point set.
 
@@ -30,7 +30,7 @@ graph TD
 ## Identity, ordering and lifetime
 
 Modal PP enumerates each owned cell's face incidences, then the RHS volume
-rule. Face cache rows are `2 * faceQuadraturePoint + parentSide`; the incidence
+rule. Unstructured face cache rows are `2 * faceQuadraturePoint + parentSide`. The incidence
 slot/Pbi disambiguates self-periodic faces. Coordinates and optional cached
 basis values use that parent's frame. No PP-only repeated cell IDs, expanded
 coordinates, basis-row map or output-scatter registry is stored.
@@ -62,7 +62,26 @@ An exposed shared basis handle is read-only by contract. Sampling records its
 value, shape and mutation-intent generations and rejects an aliased write before
 submission. Runtime read access then pins the accepted inputs through execution.
 
-## Independent VR setup and cache policy
+## Cartesian reference tables
+
+Every Cartesian reconstruction publishes one shared face table. Each
+requested Cartesian volume sampler publishes one table for its own rule.
+Both include all physical derivative directions through the polynomial
+degree, independent of `cacheDiffBase` and `cacheDiffBaseOrder`. The face
+row is `(boxSide * patches + subface) * facePoints + ordinal`, with
+three patches per side in 2D and five in 3D, including the whole side.
+The volume row is the ordinal within the cell. Each row has
+`modes * (modes + 1)` FP64 values in derivative-major order.
+
+Setup applies the root transform at unit half-side. A worker prepares a
+borrowed row once per sample, applies `(2/h)^k` for derivative order
+`k` and adjusts the radial mean for value queries on axisymmetric grids.
+The ordinary CPU value path borrows contiguous modes directly. CPU and
+CUDA consumers share the same table layout and work with active parents.
+Arbitrary coordinates and independently requested face centers use
+the root-centered Taylor evaluator.
+
+## Unstructured VR setup and cache policy
 
 VR matrix preparation evaluates its full derivative tensors in temporary CPU
 scratch. A separate face-cache pass runs after those writers and scratch are

@@ -1052,7 +1052,7 @@ namespace DNDS::CFV
         if (_data && _data->IsCartesian())
         {
             const auto source = _data->metrics.Device() == R::Device::Host() ? _data : _data->Cartesian()->hostSource;
-            DNDS_check_throw_info(source && source->settings.cacheDiffBase && iFace >= 0 &&
+            DNDS_check_throw_info(source && iFace >= 0 &&
                                       iFace < source->metrics.NumFaceProc() && (side == 0 || side == 1),
                                   "Cartesian basis cache query requires retained host payloads and a valid face/side");
             auto read = VariationalReconstructionPlan(source).AcquireBasisRead();
@@ -1070,9 +1070,10 @@ namespace DNDS::CFV
                                               iQuadrature >= 0 && iQuadrature < basis.facePoints,
                                           "Cartesian basis query requires an active face parent and valid quadrature ordinal");
                     Eigen::MatrixXd result(basis.cachedDerivatives, basis.modes);
+                    const auto row = basis.PrepareFaceRow(cell, iFace * basis.facePoints + iQuadrature, side, basis.cachedDerivatives);
                     for (int mode = 0; mode < basis.modes; ++mode)
                         for (int derivative = 0; derivative < basis.cachedDerivatives; ++derivative)
-                            result(derivative, mode) = basis.CachedFaceDerivative(cell, iFace * basis.facePoints + iQuadrature, side, derivative, mode);
+                            result(derivative, mode) = basis.EvaluateFaceRow(cell, row, derivative, mode);
                     return result;
                 } });
         }

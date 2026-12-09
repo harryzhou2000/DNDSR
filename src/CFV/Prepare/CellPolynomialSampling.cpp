@@ -21,9 +21,31 @@ namespace DNDS::CFV
         const auto &rule = _metrics.VolumeQuadrature(order);
         if (_metrics.IsCartesian())
         {
-            // Reference coordinates already coincide with the h/2-normalized
-            // root basis. No world-point roundtrip or cell cache is needed.
             DNDS_check_throw_info(rule.IsArithmetic(), "Cartesian volume sampling requires an arithmetic rule");
+            // Read the rule directly, even on a rank with no local cells.
+            // A sampler may request a different order from the face rule.
+            _cachedDerivatives = polynomial.Size();
+            const auto quadrature = _metrics.AcquireVolumeQuadratureRead(order);
+            const auto basis = _reconstruction.AcquireBasisRead();
+            quadrature.VisitTyped([&](const auto &volume)
+                                  {
+                using Volume = std::decay_t<decltype(volume)>;
+                if constexpr (!std::is_same_v<Volume, StoredCellQuadratureView>)
+                {
+                    constexpr int dim = std::is_same_v<Volume, CartesianCellQuadratureView<2>> ? 2 : 3;
+                    const auto &points = volume.rule;
+                    _basis = R::Array<real>(R::RowLayout::Dense(points.RowCount(), polynomial.Size() * (polynomial.Size() - 1)));
+                    auto write = _basis.Write();
+                    const auto rows = write.View<R::TableRows>();
+                    basis.VisitTyped([&](const auto &view)
+                    {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CartesianPointBasisView<dim>>)
+                            for (index q = 0; q < points.RowCount(); ++q)
+                                view.parameters(0, 0).FillReferenceRow(rows[q].data(), {points(q, 0), points(q, 1), points(q, 2)});
+                        else DNDS_check_throw_info(false, "Cartesian volume rule and basis dimension differ");
+                    });
+                } });
+            _basis.SetName("CFV/Cartesian/referenceVolumeBasis", DNDS_ALLOCATION_SITE());
             return;
         }
         // A partial cache would require direct geometry as well. Volume source
@@ -103,7 +125,7 @@ namespace DNDS::CFV
         result._reconstruction = std::move(reconstruction);
         result._basis = _basis.To(result._metrics.Device(), context);
         result._empty = _empty.To(result._metrics.Device(), context);
-        result._basis.SetName("CFV/sampling/volumeQ" + std::to_string(_order) + "/basis", DNDS_ALLOCATION_SITE());
+        result._basis.SetName(result._metrics.IsCartesian() ? "CFV/Cartesian/referenceVolumeBasis" : "CFV/sampling/volumeQ" + std::to_string(_order) + "/basis", DNDS_ALLOCATION_SITE());
         result.Validate();
         return result;
     }
@@ -152,7 +174,7 @@ namespace DNDS::CFV
         : _source(std::make_shared<Detail::CellPolynomialSamplingReadData>(
               source._metrics.AcquireVolumeQuadratureRead(source._order, context), source._basis.Read(context), context))
     {
-        if (!source._cachedDerivatives)
+        if (source._metrics.IsCartesian() || !source._cachedDerivatives)
             _source->basis.emplace(source._reconstruction.AcquireBasisRead(context));
         _source->quadrature.VisitTyped([&](const auto &quadrature)
                                        {
@@ -185,7 +207,7 @@ namespace DNDS::CFV
                     if constexpr (std::is_same_v<std::decay_t<decltype(basis)>, CartesianPointBasisView<dim>>)
                     {
                         CartesianCellPolynomialSamplingView<dim> view{quadrature, basis.parameters,
-                            source._reconstruction.NRecDOF(), source._derivatives, basis.identityAxes};
+                            _source->cached.View<Runtime::TableRows, false>(), source._reconstruction.NRecDOF(), source._derivatives};
                         view.ValidateDevice(context.device);
                         _view = view;
                     }

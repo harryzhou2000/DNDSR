@@ -3,6 +3,16 @@
 
 namespace DNDS::CFV::Math
 {
+    void CartesianTaylorBasisParameters::FillReferenceRow(real *row, const std::array<real, 3> &coordinate) const
+    {
+        const auto point = TaylorPointEvaluation::FromNormalizedWithInverseScale(coordinate, 1.);
+        const int modes = basis.size - 1;
+        for (int derivative = 0; derivative < basis.size; ++derivative)
+            for (int mode = 0; mode < modes; ++mode)
+                row[derivative * modes + mode] = identityAxes ? ReconstructionDerivative<true>(derivative, mode, point)
+                                                              : ReconstructionDerivative<false>(derivative, mode, point);
+    }
+
     CartesianTaylorBasisParameters MakeCartesianTaylorBasis(int dimension, int degree, const Geom::tGPoint &axes)
     {
         TaylorBasis reference(dimension, degree);

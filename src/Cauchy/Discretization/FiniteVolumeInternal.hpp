@@ -199,7 +199,7 @@ namespace DNDS::Cauchy
                 options.preflight = Runtime::TransferPreflight::AbortOnFailure;
             return options;
         }
-        static CFV::FiniteVolumeMetricOptions MetricOptions(const DomainSettings &settings, const EquationSystem &equation,
+        static CFV::FiniteVolumeMetricOptions MetricOptions(const DomainSettings &settings, const EquationSystem &equation, bool cartesian,
                                                             Diagnostics::SetupProgress progress)
         {
             CFV::FiniteVolumeMetricOptions options;
@@ -212,8 +212,8 @@ namespace DNDS::Cauchy
             const bool source = equation.HasRANS() ||
                                 (settings.equation.source == "chemical" && equation.Mixture().SpeciesNumber() > 1);
             const bool modal = settings.numerics.reconstruction == "variational";
-            const bool cachedVolume = settings.numerics.cfv.cacheDiffBase &&
-                                      settings.numerics.cfv.cacheDiffBaseOrder >= (equation.HasRANS() ? 1 : 0);
+            const bool cachedVolume = cartesian || (settings.numerics.cfv.cacheDiffBase &&
+                                                    settings.numerics.cfv.cacheDiffBaseOrder >= (equation.HasRANS() ? 1 : 0));
             if (source || (modal && settings.numerics.positivity && !equation.IsACM()))
                 options.cellQuadratures.push_back({settings.numerics.RHSIntegrationOrder(), false, modal && !cachedVolume, source});
             if (equation.HasRANS())
@@ -241,7 +241,7 @@ namespace DNDS::Cauchy
                                                     const DomainSettings &settings, const EquationSystem &equation,
                                                     Diagnostics::SetupProgress progress)
         {
-            const auto options = MetricOptions(settings, equation, progress);
+            const auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
             return geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan
                                         {
                 if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)

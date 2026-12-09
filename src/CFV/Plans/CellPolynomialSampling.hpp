@@ -47,34 +47,38 @@ namespace DNDS::CFV
     {
         CartesianCellQuadratureView<dim> quadrature;
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
+        Runtime::ArrayView<const real, false, Runtime::TableRows> referenceBasis;
         int modes = 0, derivatives = 0;
-        bool identityAxes = true;
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return quadrature.IsActive(cell); }
-        DNDS_DEVICE_CALLABLE Math::TaylorPointEvaluation PreparePoint(index cell, index q) const
+        DNDS_DEVICE_CALLABLE Math::CartesianBasisRow<dim> PreparePoint(index cell, index q) const
         {
             DNDS_HD_assert(IsActive(cell) && q >= quadrature.Begin(cell) && q < quadrature.End(cell));
-            return Math::TaylorPointEvaluation::FromNormalizedWithInverseScale(
-                quadrature.ReferencePoint(q), 2 / quadrature.geometry.CellSide(cell));
+            const auto ordinal = q - quadrature.Begin(cell);
+            return {referenceBasis[ordinal].data(), modes, derivatives > 1 ? 2 / quadrature.geometry.CellSide(cell) : 1};
         }
-        DNDS_DEVICE_CALLABLE real EvaluateAtPoint(index cell, index q, const Math::TaylorPointEvaluation &point,
+        DNDS_DEVICE_CALLABLE real EvaluateAtPoint(index cell, index /*q*/, const Math::CartesianBasisRow<dim> &point,
                                                   int derivative, int mode) const
         {
-            DNDS_HD_assert(IsActive(cell) && q >= quadrature.Begin(cell) && q < quadrature.End(cell) &&
-                           derivative >= 0 && derivative < derivatives && mode >= 0 && mode < modes);
-            const auto &parameter = parameters(0, 0);
-            real value = identityAxes ? parameter.template ReconstructionDerivative<true>(derivative, mode, point) : parameter.template ReconstructionDerivative<false>(derivative, mode, point);
+            DNDS_HD_assert(derivative >= 0 && derivative < derivatives && point.modes == modes);
+            real value = point(derivative, mode);
             if (derivative == 0 && quadrature.geometry.axisymmetric)
+            {
+                const auto &parameter = parameters(0, 0);
                 value += parameter.Moment(mode + 1) - parameter.RadialMoment(mode + 1,
                                                                              quadrature.geometry.CellCenter(cell)[1], .5 * quadrature.geometry.CellSide(cell),
                                                                              CartesianRadialDirection<dim>(quadrature.geometry));
+            }
             return value;
         }
         void ValidateDevice(Runtime::Device device) const
         {
             quadrature.ValidateDevice(device);
-            Runtime::ValidateViewDevices(device, parameters);
-            DNDS_check_throw_info(parameters.RowCount() == 1 && parameters.Width() == 1 && modes > 0 && derivatives > 0,
-                                  "invalid arithmetic cell polynomial sampling views");
+            Runtime::ValidateViewDevices(device, parameters, referenceBasis);
+            DNDS_check_throw_info(parameters.RowCount() == 1 && parameters.Width() == 1 && modes > 0 &&
+                                      derivatives > 0 && derivatives <= modes + 1 &&
+                                      referenceBasis.RowCount() == quadrature.rule.RowCount() &&
+                                      referenceBasis.Width() == modes * (modes + 1),
+                                  "invalid Cartesian reference volume basis");
         }
     };
     class CellPolynomialSampling;
@@ -102,8 +106,8 @@ namespace DNDS::CFV
     };
     /// Cell-major volume sampling. Cached unstructured reads expose only the
     /// owned prefix; uncached/arithmetic reads expose the requested parent range.
-    /// Geometry stays in FV and normalization in
-    /// VR; only the optional polynomial cache belongs to this owner. No repeated
+    /// Geometry stays in FV and normalization in VR. This owner stores one
+    /// Cartesian reference rule table or the optional unstructured cache. No repeated
     /// cell IDs, output scatter, or second named geometry handles are stored.
     class CellPolynomialSampling
     {
@@ -131,7 +135,8 @@ namespace DNDS::CFV
             // its original CPU owner need not follow the cache to the device.
             const bool cachedStored = !_metrics.IsCartesian() && _cachedDerivatives > 0;
             DNDS_check_throw_info(_metrics.SameNumericalDomain(_reconstruction.MigrationMetrics()) &&
-                                      (cachedStored ? _basis.GetDevice() == _metrics.Device() : _metrics.Device() == _reconstruction.Device()),
+                                      (!_cachedDerivatives || _basis.GetDevice() == _metrics.Device()) &&
+                                      (cachedStored || _metrics.Device() == _reconstruction.Device()),
                                   "volume sampling geometry/activity or placement differs from reconstruction");
         }
         /// Admit a borrowed source sampler only against its original numerical

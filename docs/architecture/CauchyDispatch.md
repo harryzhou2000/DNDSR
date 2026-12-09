@@ -539,11 +539,12 @@ plans using the existing owned-active count.
 
 Modal consumers retain a typed `ReconstructionBasisRead` through execution.
 CFV owns face-basis evaluation; Cauchy only associates the provider with its
-concrete stencil. Cartesian `cacheDiffBase` retains 12/30 shared reference
+concrete stencil. Cartesian reconstruction always retains 12/30 shared reference
 face-patch classes in 2D/3D, with physical derivative scaling at evaluation.
 The cache is independent of cell count and levels and is reported as
 `Cartesian/referenceFaceBasis`. No per-cell basis or template IDs are stored.
-Uncached or arbitrary-point evaluation uses the same root-centered arithmetic.
+Cartesian volume quadrature uses a shared table per requested rule.
+Arbitrary-point evaluation uses the same root-centered arithmetic.
 Automatic Cartesian CUDA reconstruction selects the FP64 arithmetic kernel;
 explicit unsupported precision and reconstruction AMG requests still reject.
 

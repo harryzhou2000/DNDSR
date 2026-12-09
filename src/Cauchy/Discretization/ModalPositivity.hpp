@@ -132,7 +132,7 @@ namespace DNDS::Cauchy
         }
         struct PointEvaluation
         {
-            CFV::Math::TaylorPointEvaluation prepared;
+            decltype(volume.PreparePoint(0, 0)) prepared;
             index row = 0;
             int side = 0;
             bool isVolume = false;
@@ -149,10 +149,15 @@ namespace DNDS::Cauchy
                 {
                     const int side = mesh.topology.CellIsFaceBack(cell, face, rowsize(slot)) ? 0 : 1;
                     const index q = begin + ordinal;
-                    if (basis.cachedDerivatives)
-                        return {{}, q, side, false};
-                    const auto point = mesh.metric.periodic.FacePoint(face, side, mesh.metric.GetFacePoint(q));
-                    return {basis.PreparePoint(cell, {point[0], point[1], point[2]}), q, side, false};
+                    if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                    {
+                        if (basis.cachedDerivatives)
+                            return {{}, q, side, false};
+                        const auto point = mesh.metric.periodic.FacePoint(face, side, mesh.metric.GetFacePoint(q));
+                        return {basis.PreparePoint(cell, {point[0], point[1], point[2]}), q, side, false};
+                    }
+                    else
+                        return {basis.PrepareFaceRow(cell, q, side, 1), q, side, false};
                 }
                 ordinal -= count;
             }
@@ -161,8 +166,12 @@ namespace DNDS::Cauchy
         }
         DNDS_DEVICE_CALLABLE real BasisValue(index cell, const PointEvaluation &point, int mode) const noexcept
         {
-            return point.isVolume ? volume.EvaluateAtPoint(cell, point.row, point.prepared, 0, mode)
-                                  : basis.Evaluate(cell, point.row, point.side, point.prepared, 0, mode);
+            if (point.isVolume)
+                return volume.EvaluateAtPoint(cell, point.row, point.prepared, 0, mode);
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                return basis.Evaluate(cell, point.row, point.side, point.prepared, 0, mode);
+            else
+                return basis.EvaluateFaceRow(cell, point.prepared, 0, mode);
         }
         DNDS_DEVICE_CALLABLE void PointBasis(index cell, index ordinal, SpanView<real> values) const noexcept
         {

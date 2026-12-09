@@ -1,9 +1,33 @@
 #pragma once
 
 #include "CFV/Math/TaylorBasis.hpp"
+#include "DNDS/Core/Errors.hpp"
 
 namespace DNDS::CFV::Math
 {
+    /// One borrowed quadrature row. Modes are contiguous within a derivative.
+    /// Taylor derivative ordinals are grouped by total degree through P3.
+    template <int dim>
+    struct CartesianBasisRow
+    {
+        const real *values = nullptr;
+        int modes = 0;
+        real inverseScale = 1;
+
+        DNDS_DEVICE_CALLABLE real operator()(int derivative, int mode) const noexcept
+        {
+            DNDS_HD_assert(mode >= 0 && mode < modes && derivative >= 0 && derivative <= modes);
+            real value = values[derivative * modes + mode];
+            if (derivative > 0)
+                value *= inverseScale;
+            if (derivative >= dim + 1)
+                value *= inverseScale;
+            if (derivative >= (dim + 1) * (dim + 2) / 2)
+                value *= inverseScale;
+            return value;
+        }
+    };
+
     /// One plan-wide root-frame adapter. It owns no cell data: h/2 and centers
     /// come from the geometric key. Coefficients stay in the root frame;
     /// derivative rows are physical Cartesian components. Retain/place this
@@ -14,6 +38,10 @@ namespace DNDS::CFV::Math
         std::array<std::array<real, 3>, 3> worldToRoot{};
         std::array<std::array<real, 20>, 20> derivativeTransform{};
         bool identityAxes = true;
+
+        /// Write all derivatives at unit half-side, with the root transform
+        /// already applied. Radial corrections depend on the consuming cell.
+        void FillReferenceRow(real *row, const std::array<real, 3> &coordinate) const;
 
         DNDS_DEVICE_CALLABLE static real MonomialMean(const std::array<int, 3> &powers) noexcept
         {

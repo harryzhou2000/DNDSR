@@ -116,15 +116,13 @@ namespace DNDS::CFV
                     payload->identityAxes = parameters.identityAxes;
                     payload->basis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
                     { auto write = payload->basis.Write(); write.View()(0, 0) = parameters; }
-                    if (settings.cacheDiffBase)
                     {
-                        payload->cachedDerivatives = Math::TaylorBasis(dim, settings.maxOrder).DerivativeNumber(settings.cacheDiffBaseOrder);
+                        payload->cachedDerivatives = parameters.basis.size;
                         constexpr int patches = 1 + (1 << (dim - 1));
                         const int modes = parameters.basis.size - 1;
                         payload->referenceFaceBasis = R::Array<real>(R::RowLayout::Dense(
                             2 * dim * patches * payload->nq, modes * payload->cachedDerivatives));
-                        const auto ruleRead = geometry.faceRule.Read();
-                        const auto rule = ruleRead.View();
+                        const auto rule = metric.faceRule;
                         auto write = payload->referenceFaceBasis.Write();
                         const auto cache = write.View();
                         for (int side = 0; side < 2 * dim; ++side)
@@ -140,13 +138,8 @@ namespace DNDS::CFV
                                             coordinate[axis] = patch ? .5 * (rule(q, tangent) + (((patch - 1) >> tangent) & 1 ? 1 : -1)) : rule(q, tangent);
                                             ++tangent;
                                         }
-                                    const auto point = Math::TaylorPointEvaluation::FromNormalizedWithInverseScale(coordinate, 1.);
                                     const index row = (side * patches + patch) * payload->nq + q;
-                                    for (int mode = 0; mode < modes; ++mode)
-                                        for (int derivative = 0; derivative < payload->cachedDerivatives; ++derivative)
-                                            cache(row, mode * payload->cachedDerivatives + derivative) = parameters.identityAxes
-                                                ? parameters.template ReconstructionDerivative<true>(derivative, mode, point)
-                                                : parameters.template ReconstructionDerivative<false>(derivative, mode, point);
+                                    parameters.FillReferenceRow(cache[row].data(), coordinate);
                                 }
                         payload->referenceFaceBasis.SetName("CFV/Cartesian/referenceFaceBasis", DNDS_ALLOCATION_SITE());
                     }
@@ -284,8 +277,7 @@ namespace DNDS::CFV::Detail
             add("Cartesian/radialParameters", payload.radialParameters);
             add("Cartesian/radialBoundaryPalette", payload.radialBoundaryWeights);
         }
-        if (payload.cachedDerivatives)
-            add("Cartesian/referenceFaceBasis", payload.referenceFaceBasis);
+        add("Cartesian/referenceFaceBasis", payload.referenceFaceBasis);
         if (data->settings.SORInstead)
         {
             add("Cartesian/sorWorkers", payload.sorWorkers);

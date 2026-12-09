@@ -15,39 +15,23 @@ namespace DNDS::CFV::CPU
         DNDS_assert(cell != UnInitIndex && basis.IsActive(cell));
         const auto &polynomial = basis.parameters(0, 0).basis;
         const int rows = derivativeOrder == 0 ? 1 : Math::PolynomialSize(dim, std::min(derivativeOrder, polynomial.degree));
-        if (point >= 0 && rows <= basis.cachedDerivatives && !basis.axisymmetric)
+        if (point >= 0)
         {
-            const auto reference = basis.referenceFaceBasis[basis.CachedFaceRow(cell, point, side)];
-            if (rows == 1 && reference.ElementStride() == 1)
-                return {reference.data(), 1, basis.modes, basis.cachedDerivatives};
-            const real inverseScale = 2 / basis.mesh.CellSide(cell);
+            const auto reference = basis.PrepareFaceRow(cell, point, side, rows);
+            if (rows == 1 && !basis.axisymmetric)
+                return {reference.values, 1, basis.modes, 1};
             scratch.resize(rows, basis.modes);
             for (int derivative = 0; derivative < rows; ++derivative)
-            {
-                const auto &powers = polynomial.orders[derivative];
-                const int order = powers[0] + powers[1] + powers[2];
                 for (int mode = 0; mode < basis.modes; ++mode)
-                {
-                    real value = reference[mode * basis.cachedDerivatives + derivative];
-                    for (int power = 0; power < order; ++power)
-                        value *= inverseScale;
-                    scratch(derivative, mode) = value;
-                }
-            }
+                    scratch(derivative, mode) = basis.EvaluateFaceRow(cell, reference, derivative, mode);
             return {scratch.data(), rows, basis.modes, rows};
         }
-        Math::TaylorPointEvaluation prepared;
-        if (point < 0 || rows > basis.cachedDerivatives)
-        {
-            const auto position = geometry.Periodic().FacePoint(face, side,
-                                                                point < 0 ? geometry.GetFaceCent(face) : geometry.GetFacePoint(point));
-            prepared = basis.PreparePoint(cell, {position[0], position[1], position[2]});
-        }
+        const auto position = geometry.Periodic().FacePoint(face, side, geometry.GetFaceCent(face));
+        const auto prepared = basis.PreparePoint(cell, {position[0], position[1], position[2]});
         scratch.resize(rows, basis.modes);
         for (int mode = 0; mode < basis.modes; ++mode)
             for (int derivative = 0; derivative < rows; ++derivative)
-                scratch(derivative, mode) = point < 0 ? basis.EvaluateAtPoint(cell, prepared, derivative, mode)
-                                                      : basis.Evaluate(cell, point, side, prepared, derivative, mode);
+                scratch(derivative, mode) = basis.EvaluateAtPoint(cell, prepared, derivative, mode);
         return {scratch.data(), rows, basis.modes, rows};
     }
     template Math::ReconstructionBasisView EvaluateFaceBasis(const CartesianPointBasisView<2> &, const CartesianFiniteVolumeView<2> &,

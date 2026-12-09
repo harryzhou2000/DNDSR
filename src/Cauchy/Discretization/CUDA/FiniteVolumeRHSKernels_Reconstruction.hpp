@@ -73,7 +73,6 @@ namespace DNDS::Cauchy::CUDA::Detail
                 if (separateViscousValues)
                     visValues[j] = values[j];
             }
-            const auto position = ParentPoint(geometry, sample, other);
             const int modes = Fields::separate_roles || Fields::static_modes ? Fields::static_modes : controls.modes;
             const bool direct = Fields::separate_roles ? Fields::static_modes == 0 : controls.direct;
             // These operands can have different static extents (primitive
@@ -105,6 +104,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             };
             if (direct)
             {
+                const auto position = ParentPoint(geometry, sample, other);
                 for (int j = 0; j < Components; ++j)
                     for (int d = 0; d < dimension; ++d)
                     {
@@ -120,9 +120,19 @@ namespace DNDS::Cauchy::CUDA::Detail
             else
             {
                 const int derivatives = controls.viscous && !controls.primitiveGradient ? dimension + 1 : 1;
-                CFV::Math::TaylorPointEvaluationT<S> prepared;
-                if (derivatives > geometry.basis.cachedDerivatives)
-                    prepared = geometry.basis.template PreparePoint<S>(iCell, position);
+                const int side = other ? 1 - sample.side : sample.side;
+                constexpr bool stored = std::is_same_v<std::decay_t<decltype(geometry.basis)>, CFV::ReconstructionPointBasisView>;
+                const auto prepared = [&]()
+                {
+                    if constexpr (stored)
+                    {
+                        if (derivatives > geometry.basis.cachedDerivatives)
+                            return geometry.basis.template PreparePoint<S>(iCell, ParentPoint(geometry, sample, other));
+                        return CFV::Math::TaylorPointEvaluationT<S>{};
+                    }
+                    else
+                        return geometry.basis.PrepareFaceRow(iCell, sample.point, side, derivatives);
+                }();
                 // Consume one modal basis across all equations before advancing.
                 // This keeps the original per-equation summation order while
                 // avoiding a 4x19 thread-local table in the hot face kernel.
@@ -130,7 +140,10 @@ namespace DNDS::Cauchy::CUDA::Detail
                 {
                     S basis[4];
                     for (int d = 0; d < derivatives; ++d)
-                        basis[d] = geometry.basis.Evaluate(iCell, sample.point, other ? 1 - sample.side : sample.side, prepared, d, mode);
+                        if constexpr (stored)
+                            basis[d] = geometry.basis.Evaluate(iCell, sample.point, side, prepared, d, mode);
+                        else
+                            basis[d] = DNDS::Math::ScalarCast<S>(geometry.basis.EvaluateFaceRow(iCell, prepared, d, mode));
                     for (int j = 0; j < Components; ++j)
                     {
                         const S value = DNDS::Math::ScalarCast<S>(coefficient(j * modes + mode));

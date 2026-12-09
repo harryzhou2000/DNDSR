@@ -17,8 +17,8 @@ namespace
                 mode.degree = degree;
                 mode.sweeps = 0;
                 mode.viscous = degree > 1;
-                // P3 tests a value-only cache with direct physical derivative
-                // fallback; the other cases retain value+gradient reference rows.
+                // Even a value-only cache request must retain the full
+                // Cartesian derivative table for viscous fluxes.
                 mode.cacheOrder = degree == 3 ? 0 : 1;
                 const M::Analytic polynomial(fixture.geometry, degree, acm);
                 const auto cached = M::Run(source, fixture.geometry, acm, mode, 0, M::Seed::Analytic);
@@ -190,7 +190,7 @@ namespace
             const auto settings = M::Settings(fixture.geometry, false, mode);
             const M::C::FiniteVolume plan(M::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                           M::C::EquationSystem::Resolve(settings.equation));
-            const auto bytes = M::CheckCache(plan, fixture.geometry, 3, true);
+            const auto bytes = M::CheckCache(plan, fixture.geometry, 3);
             if (!scenario)
                 reference = bytes;
             CHECK(bytes == reference);

@@ -78,7 +78,7 @@ namespace DNDS::Cauchy
                                        std::all_of(owner->boundaryZones.begin(), owner->boundaryZones.end(), [&](int zone)
                                                    { return owner->boundary.At(zone).kind == BoundaryKind::Extrapolate; });
             if (!controls.mechanical && !controls.direct && !controls.firstOrder && controls.viscous && !controls.primitiveGradient &&
-                !controls.distinctViscous && !controls.produceLow && !n.cfv.cacheDiffBase &&
+                !controls.distinctViscous && !controls.produceLow && (owner->metrics.IsCartesian() || !n.cfv.cacheDiffBase) &&
                 !controls.positivity && !controls.faceFallback && !controls.fluxPolicy.settings.rotation.Enabled() &&
                 (!controls.useStencil || !controls.fluxPolicy.transverseSignal) &&
                 !controls.fluxPolicy.NeedsPressureBounds(controls.useStencil) &&

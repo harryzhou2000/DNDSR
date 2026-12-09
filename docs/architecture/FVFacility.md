@@ -172,7 +172,8 @@ does not import the old inertia-oriented/asymmetric parent-slot formula.
 TEST_OPT reuses the geometry-only face-span helper. No anisotropic basis or LVR
 penalty is implied by these options.
 
-`cacheDiffBase` enables optional face-quadrature basis storage for owned
+Cartesian quadrature uses [fixed shared tables](QuadratureBasis.md#cartesian-reference-tables).
+On unstructured meshes `cacheDiffBase` enables optional face-quadrature basis storage for owned
 stencils. `cacheDiffBaseOrder=1` retains values and first derivatives by default;
 orders 0..3 select other coverage, capped by polynomial degree. Setup uses
 higher derivatives transiently without retaining them. `cacheDiffBase=false`

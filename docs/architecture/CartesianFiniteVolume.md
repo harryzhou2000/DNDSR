@@ -172,8 +172,8 @@ rotate across this identification, including when the whole root is rotated.
 
 Use the actual incidence `back`/parent slot. A periodic face can have the same
 material cell in both slots, so comparing only cell IDs loses its orientation.
-Cached face basis selects the explicit parent map; uncached basis evaluation
-uses the same mapped material point. Gradient and limiter templates derive
+The quadrature basis selects the explicit parent map. Arbitrary points use
+the mapped material coordinate. Gradient and limiter templates derive
 signed local offsets from parent maps. No per-cell metric, translated ghost
 row, or basis table is introduced.
 
@@ -203,12 +203,13 @@ cannot dereference a device prefix to obtain sample offsets.
 
 `CellPolynomialSampling::AcquireRead` composes the volume rule with the
 existing polynomial basis. Its typed view exposes `quadrature`,
-`PreparePoint(cell,q)` and `EvaluateAtPoint`. Cartesian sampling starts from
-reference coordinates directly, avoiding a world-coordinate round trip, and
-supports a layout-only rule. It transforms modal derivatives into physical
-coordinates using the shared root basis. The descriptor carries only cell keys,
-root parameters, activity, reference quadrature and shared basis parameters;
-it does not repeat the full face topology or cache a basis per cell/sample.
+`PreparePoint(cell,q)` and `EvaluateAtPoint`. A Cartesian sampler owns
+one reference table for its requested volume rule, including layout-only
+rules and ranks with zero cells. `PreparePoint` selects the row at
+`q - Begin(cell)` and supplies the half-side scaling. The table contains
+all derivatives through the reconstruction degree. Each consumer may
+request a smaller derivative range. The typed read retains the reference
+table and its operands through completion.
 
 Cached unstructured sampling exposes the owned prefix because its existing
 cache contains owned samples only. Uncached unstructured and Cartesian reads
@@ -253,8 +254,9 @@ retains its special face-span rule and ignores geometric weighting as before.
 Finite zone-specific derivative-weight and mirror-policy classes remain shared.
 The immutable `sweeps`, `wbap`,
 `linearSystem`, `localPreconditioner` and `inverseDiagnostics` capabilities
-independently select their prepared shared tables. Cached face basis uses
-12/30 shared reference classes in 2D/3D; it does not create a cell-sized cache.
+independently select their prepared shared tables. Every Cartesian basis
+uses 12/30 shared face-patch classes in 2D/3D. Both face and volume
+tables follow the [fixed Cartesian layout](QuadratureBasis.md#cartesian-reference-tables).
 Degrees outside one through three fail explicitly. Raw/precomputed, packed
 matrix precision, triangle storage and supported CUDA sweep selectors use
 the same public plan; see [sweep storage](CartesianSweepStorage.md). The

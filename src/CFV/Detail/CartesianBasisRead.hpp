@@ -41,7 +41,7 @@ namespace DNDS::CFV::Detail
         int degree, modes;
         bool identityAxes;
         CartesianBasisPublication(FiniteVolumePlan, Runtime::Array<Math::CartesianTaylorBasisParameters>, int degree, bool identityAxes,
-                                  Runtime::Array<real> referenceFaceBasis = {}, int cachedDerivatives = 0, index facePoints = 0);
+                                  Runtime::Array<real> referenceFaceBasis, int cachedDerivatives, index facePoints);
         void Validate() const;
         Runtime::Device Device() const { return metrics.Device(); }
         std::shared_ptr<const CartesianBasisPublication> Placed(Runtime::Device, Runtime::ExecutionContext) const;
