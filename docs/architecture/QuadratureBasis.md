@@ -81,6 +81,16 @@ CUDA consumers share the same table layout and work with active parents.
 Arbitrary coordinates and independently requested face centers use
 the root-centered Taylor evaluator.
 
+The reconstruction bank first fills rows in root coordinates. Canonical
+face assembly indexes the receiver and opposite donor patches in these
+rows. The coarse donor patch uses the complement of the relative center
+bits. For rotated roots, setup then replaces the rows with physical
+derivatives. Boundary injection reads the same value row in either frame.
+A rotated axisymmetric operator also retains the original root rows for
+its radius-dependent derivative contractions. Aligned roots share these
+rows directly. The storage report lists the additional frame, when needed,
+as `Cartesian/radialRootBasis`.
+
 ## Unstructured VR setup and cache policy
 
 VR matrix preparation evaluates its full derivative tensors in temporary CPU

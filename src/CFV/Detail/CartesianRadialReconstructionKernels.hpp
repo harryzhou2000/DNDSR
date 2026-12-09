@@ -27,23 +27,23 @@ namespace DNDS::CFV::Detail
         const CartesianRadialReconstructionParameters *parameters = nullptr;
         Runtime::ArrayView<const real> boundaryWeights;
 
-        DNDS_DEVICE_CALLABLE real Moment(index material, int mode) const
+        DNDS_DEVICE_CALLABLE real MomentCorrection(index material, int mode) const
         {
             const auto &powers = bank->basis.orders[mode];
-            real result = Math::CartesianTaylorBasisParameters::MonomialMean(powers);
+            real result = 0;
             const real ratio = .5 * geometry->mesh.CellSide(material) / geometry->mesh.CellCenter(material)[1];
             for (int axis = 0; axis < dim; ++axis)
             {
                 auto raised = powers;
                 ++raised[axis];
-                result += ratio * geometry->mesh.root.axes[1][axis] * Math::CartesianTaylorBasisParameters::MonomialMean(raised);
+                result -= ratio * geometry->mesh.root.axes[1][axis] * Math::CartesianTaylorBasisParameters::MonomialMean(raised);
             }
             return result;
         }
-        DNDS_DEVICE_CALLABLE real Basis(index material, const Math::TaylorPointEvaluation &point, int derivative, int mode) const
+        DNDS_DEVICE_CALLABLE real Basis(index material, const Math::CartesianBasisRow<dim> &point, int derivative, int mode) const
         {
-            const real value = bank->basis.Derivative(derivative, mode + 1, point);
-            return derivative ? value : value - Moment(material, mode + 1);
+            const real value = point(derivative, mode);
+            return derivative ? value : value + MomentCorrection(material, mode + 1);
         }
         DNDS_DEVICE_CALLABLE Geom::tPoint HalfBox(index material) const
         {
@@ -179,25 +179,19 @@ namespace DNDS::CFV::Detail
                 if (!std::isfinite(diagonal[derivative]))
                     return false;
             }
+            // Scale donor derivatives into the receiver's normalized frame.
+            // Parent slots also identify the two images of a self-periodic face.
+            const auto offset = [&](unsigned parent)
+            {
+                const auto map = mesh.FaceInParent(face, parent);
+                return (index(map.boxSide) * bank->Patches + map.subface) * nq;
+            };
+            const index own = offset(side), neighbor = boundary ? own : offset(1 - side);
+            const real scale = boundary ? 1. : mesh.CellSide(cell) / mesh.CellSide(other);
             for (int q = 0; q < nq; ++q)
             {
-                Geom::Cartesian::Point<dim - 1> reference;
-                for (int axis = 0; axis < dim - 1; ++axis)
-                    reference[axis] = geometry->faceRule(q, axis);
-                const auto coordinate = mesh.FaceReferenceInParent(face, side, reference);
-                std::array<real, 3> own{};
-                for (int axis = 0; axis < dim; ++axis)
-                    own[axis] = coordinate[axis];
-                const auto point = Math::TaylorPointEvaluation::FromNormalizedWithInverseScale(own, 1.);
-                Math::TaylorPointEvaluation donor;
-                if (!boundary)
-                {
-                    const auto neighborCoordinate = mesh.FaceReferenceInParent(face, 1 - side, reference);
-                    std::array<real, 3> neighbor{};
-                    for (int axis = 0; axis < dim; ++axis)
-                        neighbor[axis] = neighborCoordinate[axis];
-                    donor = Math::TaylorPointEvaluation::FromNormalizedWithInverseScale(neighbor, mesh.CellSide(cell) / mesh.CellSide(other));
-                }
+                const Math::CartesianBasisRow<dim> point{bank->faceBasis[own + q].data(), modes, 1.};
+                const Math::CartesianBasisRow<dim> donor{bank->faceBasis[neighbor + q].data(), modes, scale};
                 const real quadrature = geometry->GetFaceWeight(geometry->FaceQuadratureBegin(face) + q);
                 if (!std::isfinite(quadrature) || quadrature < 0)
                     return false;

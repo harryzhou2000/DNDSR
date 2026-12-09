@@ -41,7 +41,7 @@ namespace DNDS::CFV
                     const auto topology = metric.NumericalTopology();
                     auto payload = std::make_shared<Detail::CartesianReconstructionData>(
                         Detail::CartesianReconstructionBank<dim>::Build(topology, settings, geometry.faceRule, capabilities,
-                                                                       metrics._data->options.wbapMirrorZones));
+                                                                       metrics._data->options.wbapMirrorZones, metric.axisymmetric));
                     if (metric.axisymmetric)
                     {
                         Detail::CartesianRadialReconstructionParameters recipe;
@@ -109,40 +109,9 @@ namespace DNDS::CFV
                     }
                     payload->nq = geometry.faceRule.RowCount();
                     IndexBounds::Cast<LocalIndex>(CheckedSize::Multiply(index(boundaries.size()), payload->nq), "Cartesian boundary samples");
-                    Geom::tGPoint axes = Geom::tGPoint::Identity();
-                    for (int i = 0; i < dim; ++i)
-                        for (int j = 0; j < dim; ++j) axes(i, j) = mesh.root.axes[i][j];
-                    const auto parameters = Math::MakeCartesianTaylorBasis(dim, settings.maxOrder, axes);
-                    payload->identityAxes = parameters.identityAxes;
-                    payload->basis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
-                    { auto write = payload->basis.Write(); write.View()(0, 0) = parameters; }
-                    {
-                        payload->cachedDerivatives = parameters.basis.size;
-                        constexpr int patches = 1 + (1 << (dim - 1));
-                        const int modes = parameters.basis.size - 1;
-                        payload->referenceFaceBasis = R::Array<real>(R::RowLayout::Dense(
-                            2 * dim * patches * payload->nq, modes * payload->cachedDerivatives));
-                        const auto rule = metric.faceRule;
-                        auto write = payload->referenceFaceBasis.Write();
-                        const auto cache = write.View();
-                        for (int side = 0; side < 2 * dim; ++side)
-                            for (int patch = 0; patch < patches; ++patch)
-                                for (index q = 0; q < payload->nq; ++q)
-                                {
-                                    std::array<real, 3> coordinate{};
-                                    int tangent = 0;
-                                    for (int axis = 0; axis < dim; ++axis)
-                                        if (axis == side / 2) coordinate[axis] = side % 2 ? 1 : -1;
-                                        else
-                                        {
-                                            coordinate[axis] = patch ? .5 * (rule(q, tangent) + (((patch - 1) >> tangent) & 1 ? 1 : -1)) : rule(q, tangent);
-                                            ++tangent;
-                                        }
-                                    const index row = (side * patches + patch) * payload->nq + q;
-                                    parameters.FillReferenceRow(cache[row].data(), coordinate);
-                                }
-                        payload->referenceFaceBasis.SetName("CFV/Cartesian/referenceFaceBasis", DNDS_ALLOCATION_SITE());
-                    }
+                    const auto basisRead = payload->basis.Read();
+                    payload->identityAxes = basisRead.View()(0, 0).identityAxes;
+                    payload->cachedDerivatives = Math::PolynomialSize(dim, settings.maxOrder);
                     data = std::make_shared<Detail::ReconstructionData>(metrics, settings, capabilities, payload);
                     if (capabilities.inverseDiagnostics)
                     {
@@ -216,7 +185,6 @@ namespace DNDS::CFV
                     payload->boundaryFaces.SetName("CFV/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
                     payload->core.SetName("CFV/Cartesian/coreRows", DNDS_ALLOCATION_SITE());
                     payload->dependent.SetName("CFV/Cartesian/dependentRows", DNDS_ALLOCATION_SITE());
-                    payload->basis.SetName("CFV/Cartesian/rootBasis", DNDS_ALLOCATION_SITE());
                     if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner)
                         Detail::PrepareCartesianLaunchDescriptor(metrics, *payload, R::ExecutionContext::Host());
                 } }, metrics._data->payload); });
@@ -269,7 +237,6 @@ namespace DNDS::CFV::Detail
         add("Cartesian/boundaryFaces", payload.boundaryFaces);
         add("Cartesian/coreRows", payload.core);
         add("Cartesian/dependentRows", payload.dependent);
-        add("Cartesian/rootBasis", payload.basis);
         std::visit([&](const auto &descriptor)
                    { if (descriptor.IsValid()) add("Cartesian/launchDescriptor", descriptor); }, payload.launchDescriptor);
         if (payload.radialParameters.RowCount())
@@ -277,7 +244,6 @@ namespace DNDS::CFV::Detail
             add("Cartesian/radialParameters", payload.radialParameters);
             add("Cartesian/radialBoundaryPalette", payload.radialBoundaryWeights);
         }
-        add("Cartesian/referenceFaceBasis", payload.referenceFaceBasis);
         if (data->settings.SORInstead)
         {
             add("Cartesian/sorWorkers", payload.sorWorkers);
@@ -435,8 +401,6 @@ namespace DNDS::CFV::Detail
             placed->boundaryFaces = source.boundaryFaces.To(device, context);
             placed->core = source.core.To(device, context);
             placed->dependent = source.dependent.To(device, context);
-            placed->basis = source.basis.To(device, context);
-            placed->referenceFaceBasis = source.referenceFaceBasis.To(device, context);
             placed->cachedDerivatives = source.cachedDerivatives;
             placed->sorWorkers = source.sorWorkers.To(device, context);
             placed->sorPositions = source.sorPositions.To(device, context);

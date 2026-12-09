@@ -296,7 +296,9 @@ normalization about its weighted barycenter.
 
 Radius divided by cell size is a continuous parameter. Radial gradient and
 VR operators are consequently assembled in bounded worker-local scratch,
-using the shared quadrature, derivative-weight law and finite BC palette.
+using shared face rows, the derivative-weight law and a finite BC palette.
+A rotated radial plan retains the root-frame face derivatives as well as
+the physical table. Both allocations depend only on order and rule.
 They are not stored in a cell-sized or radius-indexed bank. The raw operator,
 filtered inverse, Jacobi/SOR sweep, limited sweep and projected AMG defect
 use the same radial row arithmetic. Staged CUDA selectors stage these local

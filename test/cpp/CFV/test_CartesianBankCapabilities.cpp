@@ -55,7 +55,7 @@ namespace
     }
 
     template <int dim>
-    void CheckStorage(const F::Detail::CartesianReconstructionBank<dim> &bank, const F::ReconstructionCapabilities &capabilities)
+    void CheckStorage(const F::Detail::CartesianReconstructionBank<dim> &bank, const F::ReconstructionCapabilities &capabilities, I points)
     {
         const auto read = bank.AcquireRead();
         const auto view = read.View();
@@ -86,6 +86,10 @@ namespace
             using Value = typename std::decay_t<decltype(array)>::value_type;
             return uint64_t(array.RowCount()) * array.Width() * sizeof(Value);
         };
+        expected["Cartesian/rootBasis"] = sizeof(F::Math::CartesianTaylorBasisParameters);
+        expected["Cartesian/referenceFaceBasis"] = bytes(view.faceBasis);
+        CHECK(view.faceBasis.Width() == view.modes * (view.modes + 1));
+        CHECK(view.faceBasis.RowCount() == view.FaceTemplates * points);
         if (capabilities.Mask())
             expected["Cartesian/rawLookup"] = bytes(view.lookup);
         if (capabilities.linearSystem)
@@ -114,7 +118,7 @@ namespace
             CHECK(bank.RawCount() == 0);
             CHECK(bank.CanonicalCount() == 0);
             CHECK(bank.InteractionCount() == 0);
-            CHECK(report.retainedAllocationBytes == 0);
+            CHECK(report.retainedAllocationBytes >= total);
         }
     }
 
@@ -177,7 +181,7 @@ namespace
             const auto capabilities = Capabilities(mask);
             const auto bank = F::Detail::CartesianReconstructionBank<dim>::Build(mesh, settings, rule, capabilities);
             bank.ValidateFor(mesh);
-            CheckStorage(bank, capabilities);
+            CheckStorage(bank, capabilities, rule.RowCount());
             const auto read = bank.AcquireRead();
             const auto view = read.View();
             if (!mask)
@@ -270,7 +274,7 @@ namespace
                 const auto settings = P::Settings(3);
                 const auto rule = BankRule<dim>(settings.intOrder);
                 const auto bank = F::Detail::CartesianReconstructionBank<dim>::Build(geometry.View(), settings, rule, Capabilities(mask));
-                CheckStorage(bank, Capabilities(mask));
+                CheckStorage(bank, Capabilities(mask), rule.RowCount());
                 std::map<std::string, uint64_t> bytes;
                 for (const auto &table : bank.StorageReport().tables)
                     bytes.emplace(table.name, table.payloadBytes);

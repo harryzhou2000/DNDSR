@@ -78,19 +78,46 @@ namespace DNDS::CFV::Detail
             return diagonal;
         }
 
+        template <int dim>
+        void FillFaceTable(R::Array<real> &table, const Math::CartesianTaylorBasisParameters &parameters,
+                           R::ArrayView<const real> rule)
+        {
+            using View = CartesianReconstructionBankView<dim>;
+            auto write = table.Write();
+            const auto rows = write.View();
+            for (int side = 0; side < 2 * dim; ++side)
+                for (int patch = 0; patch < View::Patches; ++patch)
+                    for (index q = 0; q < rule.RowCount(); ++q)
+                    {
+                        std::array<real, 3> coordinate{};
+                        int tangent = 0;
+                        for (int axis = 0; axis < dim; ++axis)
+                            if (axis == side / 2)
+                                coordinate[axis] = side % 2 ? 1 : -1;
+                            else
+                            {
+                                const real point = rule(q, tangent);
+                                coordinate[axis] = patch ? .5 * (point + (((patch - 1) >> tangent) & 1 ? 1 : -1)) : point;
+                                ++tangent;
+                            }
+                        const index row = (side * View::Patches + patch) * rule.RowCount() + q;
+                        parameters.FillReferenceRow(rows[row].data(), coordinate);
+                    }
+        }
+
         template <int dim, class Rule, class Coupling>
         Math::SmallMatrix AssembleFace(const Math::CartesianStencilFace &face,
-                                       const ReconstructionSettings &settings, Rule rule, Coupling coupling, index target,
+                                       const ReconstructionSettings &settings, Rule rule, R::ArrayView<const real> rows, Coupling coupling, index target,
                                        bool retainCoupling, const std::vector<std::array<real, 4>> &boundaryWeights,
                                        const ReconstructionFunctionalSettings &functional, real boxRMS, real boxMaximum,
                                        real physicalSide = 1)
         {
-            const Math::TaylorBasis basis(dim, settings.maxOrder);
-            const int modes = basis.Size() - 1;
-            std::array<real, 20> moments{};
-            for (int mode = 0; mode <= modes; ++mode)
-                moments[mode] = Math::CartesianTaylorBasisParameters::MonomialMean(basis.MultiIndex(mode));
-            Math::SmallMatrix A(modes, modes), left, right, weighted;
+            using View = CartesianReconstructionBankView<dim>;
+            const int modes = Math::PolynomialSize(dim, settings.maxOrder) - 1;
+            const auto token = EncodeFace<dim>(face);
+            const index own = View::FaceTemplate(token) * rule.RowCount();
+            const index other = View::FaceTemplate(token, true) * rule.RowCount();
+            Math::SmallMatrix A(modes, modes), left(modes + 1, modes), right(modes + 1, modes), weighted;
             A.setZero();
             {
                 const bool boundary = face.role != Math::CartesianFaceRole::Interior;
@@ -98,27 +125,22 @@ namespace DNDS::CFV::Detail
                 const real patchSide = std::ldexp(1., -int(face.patchLevel));
                 const real area = dim == 2 ? patchSide : patchSide * patchSide;
                 const real jacobian = std::ldexp(area, 1 - dim);
-                Geom::tPoint neighborCenter = Geom::tPoint::Zero();
-                for (int axis = 0; axis < dim; ++axis)
-                    neighborCenter[axis] = .25 * face.neighborCenter[axis];
-                const real neighborHalf = std::ldexp(.5, -int(face.neighborLevel));
+                const real neighborInverse = std::ldexp(2., int(face.neighborLevel));
                 const auto diagonal = FaceDiagonal<dim>(face, settings, boundaryWeights, functional, boxRMS, boxMaximum, physicalSide);
                 Math::SmallMatrix B(modes, modes);
                 B.setZero();
                 Eigen::VectorXd b = Eigen::VectorXd::Zero(modes);
                 for (index q = 0; q < rule.RowCount(); ++q)
                 {
-                    Geom::tPoint point = Geom::tPoint::Zero();
-                    int tangent = 0;
-                    for (int axis = 0; axis < dim; ++axis)
-                    {
-                        point[axis] = .25 * face.patchCenter[axis];
-                        if (axis != face.axis)
-                            point[axis] += .5 * patchSide * rule(q, tangent++);
-                    }
-                    basis.Reconstruction(left, point, Geom::tPoint::Zero(), .5, moments, settings.maxOrder);
-                    if (assembleCoupling)
-                        basis.Reconstruction(right, point, neighborCenter, neighborHalf, moments, settings.maxOrder);
+                    const Math::CartesianBasisRow<dim> receiver{rows[own + q].data(), modes, 2.};
+                    const Math::CartesianBasisRow<dim> donor{rows[other + q].data(), modes, neighborInverse};
+                    for (int derivative = 0; derivative <= modes; ++derivative)
+                        for (int mode = 0; mode < modes; ++mode)
+                        {
+                            left(derivative, mode) = receiver(derivative, mode);
+                            if (assembleCoupling)
+                                right(derivative, mode) = donor(derivative, mode);
+                        }
                     const real quadratureWeight = jacobian * rule(q, 3);
                     weighted = left;
                     for (int derivative = 0; derivative <= modes; ++derivative)
@@ -197,7 +219,8 @@ namespace DNDS::CFV::Detail
         R::Array<int32_t> boundaryZones;
         R::Array<real> matrix, inverse, coupling, rule, secondary, levelFactors;
         Math::TaylorBasisParameters basis;
-        std::array<real, 20> moments{};
+        R::Array<Math::CartesianTaylorBasisParameters> rootBasis;
+        R::Array<real> faceBasis, radialRootBasis;
         int modes = 0, degree = 0;
         bool hasMatrix = false, hasInverse = false, hasCoupling = false, hasSecondary = false, hasDiagnostics = false;
         bool levelWeighted = false, directLevels = false;
@@ -230,7 +253,7 @@ namespace DNDS::CFV::Detail
     CartesianReconstructionBank<dim> CartesianReconstructionBank<dim>::Build(
         const CartesianNumericalTopologyView<dim> &topology,
         const ReconstructionSettings &settings, const R::Array<real> &faceRule, const ReconstructionCapabilities &capabilities,
-        const std::vector<int> &mirrorZones)
+        const std::vector<int> &mirrorZones, bool radial)
     {
         const auto &mesh = topology.mesh;
         using View = CartesianReconstructionBankView<dim>;
@@ -426,8 +449,23 @@ namespace DNDS::CFV::Detail
         state->levelCount = index(levelIds.size());
         state->spectrumCount = needSpectrum ? state->levelCount : 0;
         const int modes = state->modes;
-        for (int mode = 0; mode <= modes; ++mode)
-            state->moments[mode] = Math::CartesianTaylorBasisParameters::MonomialMean(basis.MultiIndex(mode));
+        Geom::tGPoint axes = Geom::tGPoint::Identity();
+        for (int i = 0; i < dim; ++i)
+            for (int j = 0; j < dim; ++j)
+                axes(i, j) = mesh.root.axes[i][j];
+        const auto parameters = Math::MakeCartesianTaylorBasis(dim, settings.maxOrder, axes);
+        state->rootBasis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
+        {
+            auto write = state->rootBasis.Write();
+            write.View()(0, 0) = parameters;
+        }
+        state->rootBasis.SetName("CFV/Cartesian/rootBasis", DNDS_ALLOCATION_SITE());
+        const auto tableLayout = R::RowLayout::Dense(View::FaceTemplates * faceRule.RowCount(), modes * (modes + 1));
+        state->faceBasis = R::Array<real>(tableLayout);
+        // Canonical signatures contract derivatives in normalized root axes.
+        auto normalized = parameters;
+        normalized.identityAxes = true;
+        FillFaceTable<dim>(state->faceBasis, normalized, inputRule);
         View layout;
         layout.modes = modes;
         layout.hasInverse = needInverse;
@@ -566,6 +604,8 @@ namespace DNDS::CFV::Detail
         const index systemCount = needSystem ? (levelWeighted ? state->levelCount : state->canonicalCount) : 0;
         std::vector<Math::SmallMatrix> systems(size_t(systemCount), Math::SmallMatrix{});
         {
+            const auto basisRead = state->faceBasis.Read();
+            const auto rows = basisRead.View();
             auto matrixWrite = state->matrix.Write(), couplingWrite = state->coupling.Write(), secondaryWrite = state->secondary.Write();
             const auto matrices = matrixWrite.View(), couplings = couplingWrite.View(), secondaries = secondaryWrite.View();
             // Setup scratch scales with the finite oriented interaction catalog,
@@ -576,13 +616,13 @@ namespace DNDS::CFV::Detail
             {
                 interactions[size_t(row)] = face;
                 if (needSystem && !directLevels)
-                    faceMatrices[size_t(row)] = AssembleFace<dim>(face, settings, inputRule, couplings, row, needCoupling,
+                    faceMatrices[size_t(row)] = AssembleFace<dim>(face, settings, inputRule, rows, couplings, row, needCoupling,
                                                                   boundaryWeights, baseFunctional, boxRMS, boxMaximum);
                 if (capabilities.wbap)
                     AssembleSecondary<dim>(face, state->basis, secondaries, row);
             }
             for (const auto &[key, row] : directIds)
-                faceMatrices[size_t(row)] = AssembleFace<dim>(interactions[size_t(key.first)], settings, inputRule, couplings, row, needCoupling,
+                faceMatrices[size_t(row)] = AssembleFace<dim>(interactions[size_t(key.first)], settings, inputRule, rows, couplings, row, needCoupling,
                                                               boundaryWeights, functional, boxRMS, boxMaximum,
                                                               std::ldexp(mesh.root.side, -int(key.second)));
             const auto assemble = [&](index canonicalRow, unsigned level)
@@ -639,20 +679,12 @@ namespace DNDS::CFV::Detail
                     if (face.role == Math::CartesianFaceRole::Interior)
                         continue;
                     const real factor = weightedMeasure * couplings(row, modes * modes + modes);
+                    const index offset = View::FaceTemplate(EncodeFace<dim>(face)) * inputRule.RowCount();
                     for (index q = 0; q < inputRule.RowCount(); ++q)
                     {
-                        std::array<real, 3> coordinate{};
-                        int tangent = 0;
-                        for (int axis = 0; axis < dim; ++axis)
+                        for (int mode = 0; mode < modes; ++mode)
                         {
-                            coordinate[axis] = .5 * face.patchCenter[axis];
-                            if (axis != face.axis)
-                                coordinate[axis] += std::ldexp(1., -int(face.patchLevel)) * inputRule(q, tangent++);
-                        }
-                        const auto point = Math::TaylorPointEvaluation::FromNormalized(coordinate, 1.);
-                        for (int mode = 1; mode <= modes; ++mode)
-                        {
-                            const real value = state->basis.Derivative(0, mode, point) - state->moments[mode];
+                            const real value = rows(offset + q, mode);
                             DNDS_check_throw_info(std::isfinite(factor * inputRule(q, 3) * value),
                                                   "Cartesian physical boundary injection is not finite");
                         }
@@ -707,6 +739,19 @@ namespace DNDS::CFV::Detail
         }
         if (capabilities.wbap)
             state->secondary.SetName("CFV/CartesianVR/faceSecondary", DNDS_ALLOCATION_SITE());
+        // Injection uses only values, which agree in either frame. Radial
+        // systems contract root-frame derivatives during each application.
+        if (!parameters.identityAxes)
+        {
+            if (radial && needSystem)
+            {
+                state->radialRootBasis = std::move(state->faceBasis);
+                state->radialRootBasis.SetName("CFV/Cartesian/radialRootBasis", DNDS_ALLOCATION_SITE());
+                state->faceBasis = R::Array<real>(tableLayout);
+            }
+            FillFaceTable<dim>(state->faceBasis, parameters, inputRule);
+        }
+        state->faceBasis.SetName("CFV/Cartesian/referenceFaceBasis", DNDS_ALLOCATION_SITE());
         return CartesianReconstructionBank(std::move(state));
     }
 
@@ -715,7 +760,8 @@ namespace DNDS::CFV::Detail
         : _state(std::move(state)), _lookup(_state->lookup.Read(context)), _levelInteractions(_state->levelInteractions.Read(context)),
           _boundaryZones(_state->boundaryZones.Read(context)), _matrix(_state->matrix.Read(context)),
           _inverse(_state->inverse.Read(context)), _coupling(_state->coupling.Read(context)), _rule(_state->rule.Read(context)),
-          _secondary(_state->secondary.Read(context)), _levelFactors(_state->levelFactors.Read(context))
+          _secondary(_state->secondary.Read(context)), _levelFactors(_state->levelFactors.Read(context)),
+          _faceBasis((_state->radialRootBasis.IsValid() ? _state->radialRootBasis : _state->faceBasis).Read(context))
     {
         _view.lookup = _lookup.View();
         _view.levelInteractions = _levelInteractions.View();
@@ -727,7 +773,7 @@ namespace DNDS::CFV::Detail
         _view.secondary = _secondary.View();
         _view.levelFactors = _levelFactors.View();
         _view.basis = _state->basis;
-        _view.moments = _state->moments;
+        _view.faceBasis = _faceBasis.View();
         _view.modes = _state->modes;
         _view.degree = _state->degree;
         _view.hasMatrix = _state->hasMatrix;
@@ -771,7 +817,10 @@ namespace DNDS::CFV::Detail
         target->secondary = _state->secondary.To(device, context);
         target->levelFactors = _state->levelFactors.To(device, context);
         target->basis = _state->basis;
-        target->moments = _state->moments;
+        target->rootBasis = _state->rootBasis.To(device, context);
+        target->faceBasis = _state->faceBasis.To(device, context);
+        if (_state->radialRootBasis.IsValid())
+            target->radialRootBasis = _state->radialRootBasis.To(device, context);
         target->modes = _state->modes;
         target->degree = _state->degree;
         target->hasMatrix = _state->hasMatrix;
@@ -807,6 +856,10 @@ namespace DNDS::CFV::Detail
                               "Cartesian reconstruction bank belongs to another active-domain publication");
     }
     template <int dim>
+    const R::Array<Math::CartesianTaylorBasisParameters> &CartesianReconstructionBank<dim>::RootBasis() const { return _state->rootBasis; }
+    template <int dim>
+    const R::Array<real> &CartesianReconstructionBank<dim>::ReferenceFaceBasis() const { return _state->faceBasis; }
+    template <int dim>
     R::Device CartesianReconstructionBank<dim>::Device() const { return _state->lookup.GetDevice(); }
     template <int dim>
     index CartesianReconstructionBank<dim>::RawCount() const { return _state->lookup.RowCount(); }
@@ -836,6 +889,10 @@ namespace DNDS::CFV::Detail
             result.tables.push_back({name, true, payload, allocation});
             result.retainedPayloadBytes += payload;
         };
+        add("Cartesian/rootBasis", _state->rootBasis);
+        add("Cartesian/referenceFaceBasis", _state->faceBasis);
+        if (_state->radialRootBasis.IsValid())
+            add("Cartesian/radialRootBasis", _state->radialRootBasis);
         if (_state->hasMatrix || _state->hasInverse || _state->hasCoupling || _state->hasSecondary || _state->hasDiagnostics)
         {
             add("Cartesian/rawLookup", _state->lookup);

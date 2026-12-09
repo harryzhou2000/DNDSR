@@ -39,7 +39,7 @@ namespace DNDS::CFV::Detail
 
         template <int dim>
         explicit CartesianReconstructionData(CartesianReconstructionBank<dim> sharedBank)
-            : bank(std::move(sharedBank)) {}
+            : bank(sharedBank), basis(sharedBank.RootBasis()), referenceFaceBasis(sharedBank.ReferenceFaceBasis()) {}
     };
 
     ReconstructionStorageReport CartesianStorage(const std::shared_ptr<const ReconstructionData> &);

@@ -329,7 +329,7 @@ namespace
         const auto metrics = Metrics(fixture);
         auto settings = Settings(degree);
         settings.functional.scaleType = length;
-        settings.cacheDiffBase = true;
+        settings.cacheDiffBase = !rotated;
         if (raw)
         {
             settings.storage.representation = "raw";
@@ -345,6 +345,16 @@ namespace
         const auto plan = device == R::Device::Host() ? host : host.Place(device, Context(), residency, &resident);
         const I modes = host.NRecDOF(), local = metrics.NumCellProc(), owned = metrics.NumCell();
         const auto reference = Operators(fixture, settings);
+        uint64_t physicalBytes = 0, rootBytes = 0;
+        for (const auto &table : plan.StorageReport().tables)
+        {
+            if (table.name == "Cartesian/referenceFaceBasis")
+                physicalBytes += table.payloadBytes;
+            if (table.name == "Cartesian/radialRootBasis")
+                rootBytes += table.payloadBytes;
+        }
+        CHECK(physicalBytes == 12 * 4 * modes * (modes + 1) * sizeof(double));
+        CHECK(rootBytes == (rotated ? physicalBytes : 0));
         Matrix means(local, Components), coefficients(local, modes * Components);
         for (I cell = 0; cell < local; ++cell)
             for (int component = 0; component < Components; ++component)

@@ -52,10 +52,12 @@ namespace DNDS::CFV::Detail
         /// Sorted zone, finite class, mirror flag. Zone labels are not classes.
         Runtime::ArrayView<const int32_t> boundaryZones;
         Runtime::ArrayView<const real> matrix, inverse, coupling, rule, secondary, levelFactors;
-        /// Shared canonical total-degree order and exact cube means. These
-        /// bounded values are plan metadata, never stored for each cell.
+        /// All patches in original side order. Injection reads the mean-free
+        /// values. Radial contractions also use normalized root derivatives.
+        Runtime::ArrayView<const real> faceBasis;
         Math::TaylorBasisParameters basis;
-        std::array<real, 20> moments{};
+        static constexpr int Patches = 1 + (1 << (dim - 1));
+        static constexpr int FaceTemplates = 2 * dim * Patches;
         int modes = 0, degree = 0; // Nonconstant modes; derivative ordinals are 0..modes.
         bool hasMatrix = false, hasInverse = false, hasCoupling = false, hasSecondary = false, hasDiagnostics = false;
         bool levelWeighted = false, directLevels = false;
@@ -77,7 +79,7 @@ namespace DNDS::CFV::Detail
 
         void ValidateDevice(Runtime::Device expected) const
         {
-            Runtime::ValidateViewDevices(expected, lookup, levelInteractions, boundaryZones, matrix, inverse, coupling, rule, secondary, levelFactors);
+            Runtime::ValidateViewDevices(expected, lookup, levelInteractions, boundaryZones, matrix, inverse, coupling, rule, secondary, levelFactors, faceBasis);
             DNDS_check_throw_info(publicationIdentity && degree >= 1 && degree <= 3 &&
                                       modes > 0 && modes <= MaxModes && basis.dimension == dim &&
                                       basis.degree == degree && basis.size == modes + 1 &&
@@ -85,6 +87,9 @@ namespace DNDS::CFV::Detail
                                       boundaryZones.Width() == 3 &&
                                       matrix.Width() == modes * modes && inverse.Width() == InverseWidth() &&
                                       coupling.Width() == CouplingWidth() && rule.Width() == 4 &&
+                                      faceBasis.Width() == modes * (modes + 1) && faceBasis.ElementStride() == 1 &&
+                                      faceBasis.RowCount() > 0 && faceBasis.RowCount() % FaceTemplates == 0 &&
+                                      (!hasCoupling || faceBasis.RowCount() == FaceTemplates * rule.RowCount()) &&
                                       secondary.Width() == modes * modes &&
                                       canonicalCount >= 0 && interactionCount >= 0 && spectrumCount >= 0 && levelCount >= 0 && couplingCount >= 0 &&
                                       (!directLevels || levelWeighted) &&
@@ -350,6 +355,16 @@ namespace DNDS::CFV::Detail
             return ModeSign(selected, row) * ModeSign(selected, column) *
                    secondary(CanonicalFace(selected, ordinal), CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
+        /// A negative level difference encodes the coarse donor's center
+        /// relative to the receiver. Its subface bits point the opposite way.
+        DNDS_DEVICE_CALLABLE static unsigned FaceTemplate(uint32_t token, bool donor = false)
+        {
+            const unsigned side = 2 * (token & 3u) + (((token >> 2) & 1u) ^ unsigned(donor));
+            const unsigned relation = (token >> 3) & 3u;
+            constexpr unsigned mask = (1u << (dim - 1)) - 1;
+            const unsigned patch = ((token >> 5) & mask) ^ (donor ? mask : 0u);
+            return side * Patches + (relation == (donor ? 0u : 2u) ? patch + 1 : 0u);
+        }
         DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row) const
         {
             return Injection(selected, ordinal, q, row, FaceMeasure(selected, ordinal));
@@ -359,24 +374,7 @@ namespace DNDS::CFV::Detail
             DNDS_HD_assert(hasCoupling);
             const auto token = lookup(selected.raw, 1 + ordinal);
             DNDS_HD_assert(((token >> 7) & 3u) != uint32_t(Math::CartesianFaceRole::Interior) && q >= 0 && q < rule.RowCount());
-            const unsigned normal = token & 3u;
-            const bool halfPatch = ((token >> 3) & 3u) == 2u;
-            const uint32_t patch = (token >> 5) & 3u;
-            std::array<real, 3> coordinate{};
-            unsigned tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-                if (unsigned(axis) == normal)
-                    coordinate[axis] = (token & 4u) ? 1 : -1;
-                else
-                {
-                    coordinate[axis] = halfPatch ? .5 * (((patch >> tangent) & 1u) ? 1 : -1) + .5 * rule(q, tangent) : rule(q, tangent);
-                    ++tangent;
-                }
-            // Evaluate the original root-frame mode at the original rule q.
-            // This avoids a reflected/permuted quadrature-index lookup, while
-            // retaining the shared boundary functional factor and cube moment.
-            const auto point = Math::TaylorPointEvaluation::FromNormalized(coordinate, 1.);
-            const real value = basis.Derivative(0, row + 1, point) - moments[row + 1];
+            const real value = faceBasis(FaceTemplate(token) * rule.RowCount() + q, row);
             return faceMeasure * coupling(CouplingRow(selected, ordinal), modes * modes + modes) * rule(q, 3) * value;
         }
         DNDS_DEVICE_CALLABLE int Rank(const CartesianReconstructionCellTemplate &selected) const
@@ -420,7 +418,7 @@ namespace DNDS::CFV::Detail
             std::shared_ptr<const State> _state;
             Runtime::Array<uint32_t>::ReadLease _lookup, _levelInteractions;
             Runtime::Array<int32_t>::ReadLease _boundaryZones;
-            Runtime::Array<real>::ReadLease _matrix, _inverse, _coupling, _rule, _secondary, _levelFactors;
+            Runtime::Array<real>::ReadLease _matrix, _inverse, _coupling, _rule, _secondary, _levelFactors, _faceBasis;
             CartesianReconstructionBankView<dim> _view;
             Read(std::shared_ptr<const State> state, Runtime::ExecutionContext context);
 
@@ -437,6 +435,7 @@ namespace DNDS::CFV::Detail
                 _inverse.Complete(completion);
                 _coupling.Complete(completion);
                 _rule.Complete(completion);
+                _faceBasis.Complete(completion);
                 _secondary.Complete(completion);
                 _levelFactors.Complete(completion);
             }
@@ -453,7 +452,9 @@ namespace DNDS::CFV::Detail
         static CartesianReconstructionBank Build(const CartesianNumericalTopologyView<dim> &topology,
                                                  const ReconstructionSettings &settings, const Runtime::Array<real> &faceRule,
                                                  const ReconstructionCapabilities &capabilities,
-                                                 const std::vector<int> &mirrorZones = {});
+                                                 const std::vector<int> &mirrorZones = {}, bool radial = false);
+        const Runtime::Array<Math::CartesianTaylorBasisParameters> &RootBasis() const;
+        const Runtime::Array<real> &ReferenceFaceBasis() const;
         CartesianReconstructionBank Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
         Read AcquireRead(Runtime::ExecutionContext context = {}) const;
         void ValidateFor(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh) const;
