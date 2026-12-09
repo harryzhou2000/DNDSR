@@ -6,6 +6,7 @@
 #include "DNDS/Serializer/SerializerJSON.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include <filesystem>
+#include <random>
 #include <unistd.h>
 
 namespace
@@ -264,6 +265,91 @@ namespace
         CHECK_NOTHROW(C::CartesianTreeMesh<dim>::Build(tree, root, nullptr, {}, periodic));
     }
     template <int dim>
+    void ContactPass(D::SfcOrdering order, D::BalanceMode mode)
+    {
+        const auto context = R::CommunicationContext::Duplicate(MPI_COMM_WORLD);
+        using Tree = D::DistributedDyadicTree<dim>;
+        auto tree = Tree::Uniform(context, T::Height, 1, order);
+        std::mt19937 random(233 + tree.Rank());
+        for (int round = 0; round < 3; ++round)
+        {
+            std::vector<uint8_t> refine(size_t(tree.OwnedCount()));
+            for (I row = 0; row < tree.OwnedCount(); ++row)
+            {
+                const auto node = tree.OwnedNode(row);
+                refine[size_t(row)] = node.anchor == std::array<uint32_t, dim>{} || random() % 11 == 0;
+            }
+            tree = tree.RefineOwned(refine);
+        }
+        C::PeriodicAxes<dim> periodic;
+        periodic.enabled[0] = true;
+        periodic.enabled[dim - 1] = mode == D::BalanceMode::Full;
+
+        // Reference closure uses the original closed boxes and periodic
+        // image enumeration. No contact-pass probes participate.
+        auto reference = tree;
+        for (unsigned round = 0; round <= T::Height; ++round)
+        {
+            std::vector<T::Key<dim>> nodes;
+            for (I row = 0; row < reference.OwnedCount(); ++row)
+                nodes.push_back(reference.OwnedNode(row));
+            std::vector<uint8_t> flags(nodes.size());
+            const auto hits = reference.BoundaryLeafNeighbors(nodes, mode);
+            const auto read = hits.leaves.Read();
+            for (size_t row = 0; row < nodes.size(); ++row)
+                for (const auto &other : read.View()[I(row)])
+                    if (other.key.level > nodes[row].level + 1)
+                        flags[row] = 1;
+            periodic.Contacts(reference, nodes, mode, [&](size_t row, const auto &other, const auto &, unsigned)
+                              { if (other.key.level > nodes[row].level + 1) flags[row] = 1; });
+            const auto next = reference.RefineOwned(flags);
+            if (next.Generation() == reference.Generation())
+                break;
+            reference = next;
+        }
+        D::LeafFaceContacts<dim> faces;
+        D::BalanceCounters stats;
+        constexpr size_t budget = 31;
+        const auto balanced = tree.Balance(mode, T::Height, &stats, false, periodic.Mask(), &faces, budget);
+        CHECK(stats.queries.peakPending <= budget);
+        CHECK(stats.queries.peakReceived <= budget);
+        CHECK(faces.Matches(balanced, periodic.Mask()));
+        CHECK_FALSE(faces.Matches(balanced, 0));
+        const auto keys = T::Keys(balanced);
+        CHECK(keys == T::Keys(reference));
+        CHECK(balanced.Directory().Cuts() == reference.Directory().Cuts());
+        CHECK(balanced.Generation() == reference.Generation());
+        for (I cell = 0; cell < balanced.OwnedCount(); ++cell)
+        {
+            auto expected = T::Contacts(balanced.OwnedNode(cell), keys, periodic);
+            for (unsigned side = 0; side < 2 * dim; ++side)
+            {
+                const auto &row = faces[size_t(cell) * 2 * dim + side];
+                for (unsigned slot = 0; slot < row.count; ++slot)
+                {
+                    const auto &other = row.neighbors[slot];
+                    const auto it = std::find_if(expected.begin(), expected.end(), [&](const auto &contact)
+                                                 { return contact.other == other.key && contact.side == side; });
+                    CHECK(it != expected.end());
+                    if (it != expected.end())
+                        expected.erase(it);
+                    CHECK(other.owner == balanced.Directory().Owner(balanced.Codec().Interval(other.key).begin));
+                }
+            }
+            CHECK(expected.empty());
+        }
+        D::TreeQueryCounters queries;
+        C::CartesianTreeMesh<dim>::Build(balanced, {}, &queries, {}, periodic, &faces);
+        CHECK(queries.probes == 0);
+        const auto copy = Tree::FromOwnedArray(context, T::Height, order, balanced.OwnedKeys(), balanced.Generation());
+        CHECK_FALSE(faces.Matches(copy, periodic.Mask()));
+        C::CartesianTreeMesh<dim>::Build(copy, {}, &queries, {}, periodic, &faces);
+        CHECK(T::Global(I(queries.probes)) > 0);
+        C::CartesianTreeMesh<dim>::Build(balanced, {}, &queries, {}, {}, &faces);
+        CHECK(T::Global(I(queries.probes)) > 0);
+    }
+
+    template <int dim>
     void Archive(D::SfcOrdering order)
     {
         T::Fixture<dim> fixture(order, 1, true, true);
@@ -324,6 +410,16 @@ namespace
         if (mpi.rank == 0)
             std::filesystem::remove(path);
     }
+}
+
+TEST_CASE("Actual leaf probes agree with box closure and reuse only matching publications")
+{
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (const auto mode : {D::BalanceMode::Face, D::BalanceMode::FaceEdge, D::BalanceMode::Full})
+        {
+            ContactPass<2>(order, mode);
+            ContactPass<3>(order, mode);
+        }
 }
 
 TEST_CASE("Cartesian periodic numerical faces match independent wrapped boxes and material donor halos")

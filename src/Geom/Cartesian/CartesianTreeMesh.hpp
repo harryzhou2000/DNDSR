@@ -131,7 +131,8 @@ namespace DNDS::Geom::Cartesian
         static CartesianTreeMesh Build(Tree tree, CartesianRoot<dim> root,
                                        DyadicTree::TreeQueryCounters *queries = nullptr,
                                        std::array<int32_t, 2 * dim> boundaryZones = {},
-                                       PeriodicAxes<dim> periodic = {})
+                                       PeriodicAxes<dim> periodic = {},
+                                       const DyadicTree::LeafFaceContacts<dim> *prepared = nullptr)
         {
             const auto context = tree.Context();
             root = AgreeRoot(context, root);
@@ -144,45 +145,30 @@ namespace DNDS::Geom::Cartesian
             MPI::AllreduceInPlace<MPI::Reduction::Min>(zoneLower, context->Communicator());
             MPI::AllreduceInPlace<MPI::Reduction::Max>(zoneUpper, context->Communicator());
             context->Preflight(zoneLower == zoneUpper, "Cartesian boundary zones differ between ranks");
-            std::vector<DyadicTree::FaceNeighborQuery<dim>> faces;
-            context->LocalStage([&]
-                                {
-                faces.reserve(CheckedSize::Multiply(size_t(tree.OwnedCount()), size_t(2 * dim)));
-                for (index row = 0; row < tree.OwnedCount(); ++row)
-                    for (unsigned side = 0; side < 2u * dim; ++side)
-                        faces.push_back({tree.OwnedNode(row), side / 2, bool(side % 2)}); });
-            const auto adjacent = tree.FaceLeafNeighbors(faces);
-            std::vector<std::vector<DyadicTree::LeafLocation<dim>>> seams;
-            std::vector<Key> nodes;
-            context->LocalStage([&]
-                                {
-                if (periodic.Mask())
-                {
-                    seams.resize(faces.size());
-                    nodes.reserve(size_t(tree.OwnedCount()));
-                    for (index row = 0; row < tree.OwnedCount(); ++row) nodes.push_back(tree.OwnedNode(row));
-                } });
-            const auto seamQueries = periodic.Contacts(tree, nodes, DyadicTree::BalanceMode::Face,
-                                                       [&](size_t row, const auto &neighbor, const typename PeriodicAxes<dim>::Image &image, unsigned)
-                                                       {
-                                                           for (unsigned axis = 0; axis < unsigned(dim); ++axis)
-                                                               if (image[axis])
-                                                                   seams[row * (2 * dim) + 2 * axis + (image[axis] > 0)].push_back(neighbor);
-                                                       });
+            // A rank-local hit is insufficient. Every rank must either reuse
+            // the final balance pass or participate in the fresh collective.
+            const bool match = prepared && prepared->Matches(tree, periodic.Mask());
+            DyadicTree::LeafFaceContacts<dim> discovered;
+            DyadicTree::BalanceCounters measured;
+            if (!MPI::AllreduceValue<MPI::Reduction::Min>(int(match), context->Communicator()))
+            {
+                tree.Balance(DyadicTree::BalanceMode::Face, 0, &measured, false, periodic.Mask(), &discovered);
+                prepared = &discovered;
+            }
+            const auto &adjacent = *prepared;
             std::shared_ptr<State> state;
             context->LocalStage([&]
                                 {
                 state = std::make_shared<State>(tree, root);
                 state->boundaryZones = boundaryZones;
                 state->periodic = periodic;
-                const auto neighbors = adjacent.leaves.Read();
                 std::map<Key, index> cellIndex;
                 std::vector<DyadicTree::LeafLocation<dim>> cells;
                 cells.reserve(size_t(tree.OwnedCount()));
                 for (index row = 0; row < tree.OwnedCount(); ++row)
                 {
                     const auto key = tree.OwnedNode(row);
-                    cellIndex.emplace(key, row); cells.push_back({key, tree.Rank(), row});
+                    cells.push_back({key, tree.Rank(), row});
                 }
                 const auto insertNeighbor = [&](const auto &neighbor)
                 {
@@ -191,12 +177,12 @@ namespace DNDS::Geom::Cartesian
                     else DNDS_check_throw_info(cells[size_t(inserted.first->second)].owner == neighbor.owner &&
                         cells[size_t(inserted.first->second)].local == neighbor.local, "inconsistent Cartesian ghost identity");
                 };
-                for (index row = 0; row < adjacent.leaves.RowCount(); ++row)
-                    for (const auto &neighbor : neighbors.View()[row]) insertNeighbor(neighbor);
-                for (auto &row : seams)
+                for (size_t side = 0; side < adjacent.SideCount(); ++side)
                 {
-                    std::sort(row.begin(), row.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
-                    for (const auto &neighbor : row) insertNeighbor(neighbor);
+                    const auto &row = adjacent[side];
+                    for (unsigned slot = 0; slot < row.count; ++slot)
+                        if (row.neighbors[slot].owner != tree.Rank())
+                            insertNeighbor(row.neighbors[slot]);
                 }
                 // Canonical ghost order agrees with EntitySpace's ascending
                 // rank-offset IDs. Owned rows remain the tree's curve order.
@@ -233,17 +219,17 @@ namespace DNDS::Geom::Cartesian
                     }
                     return std::array<uint8_t, 2>{uint8_t(side), code};
                 };
-                for (size_t query = 0; query < faces.size(); ++query)
+                for (size_t query = 0; query < adjacent.SideCount(); ++query)
                 {
-                    const auto &request = faces[query];
                     const index cell = index(query / (2 * dim));
                     const unsigned side = unsigned(query % (2 * dim));
+                    const DyadicTree::FaceNeighborQuery<dim> request{cells[size_t(cell)].key, side / 2, bool(side % 2)};
                     const auto box = tree.Bounds(request.node);
                     const bool rootSide = request.upper ? box.upper[request.axis] == tree.Topology().LatticeSize() : box.lower[request.axis] == 0;
                     const bool paired = rootSide && periodic.enabled[request.axis];
                     const bool boundary = rootSide && !paired;
-                    const auto row = neighbors.View()[index(query)];
-                    const size_t neighborCount = paired ? seams[query].size() : row.size();
+                    const auto &row = adjacent[query];
+                    const size_t neighborCount = row.count;
                     DNDS_check_throw_info(boundary ? neighborCount == 0 : (neighborCount == 1 || neighborCount == (1u << (dim - 1))),
                         "Cartesian face has missing or unbalanced neighbors");
                     offsets[size_t(cell)][side] = uint8_t(incidence[size_t(cell)].size());
@@ -265,14 +251,15 @@ namespace DNDS::Geom::Cartesian
                         }
                         else
                         {
-                            const auto &other = paired ? seams[query][slot] : row[index(slot)];
+                            const auto &other = row.neighbors[slot];
                             DNDS_check_throw_info(std::abs(int(other.key.level) - int(request.node.level)) <= 1, "unbalanced Cartesian face");
                             patch.key.level = std::max(request.node.level, other.key.level);
                             for (unsigned axis = 0; axis < unsigned(dim); ++axis)
                                 if (axis != request.axis) patch.key.anchor[axis] = std::max(request.node.anchor[axis], other.key.anchor[axis]);
                             patch.cells[request.upper ? 0 : 1] = cell;
-                            patch.cells[request.upper ? 1 : 0] = cellIndex.at(other.key);
-                            patch.owner = tree.Codec().Interval(request.node).begin < tree.Codec().Interval(other.key).begin ? tree.Rank() : other.owner;
+                            patch.cells[request.upper ? 1 : 0] = other.owner == tree.Rank() ? other.local : cellIndex.at(other.key);
+                            // Rank intervals are ordered, so the earlier leaf's owner is the smaller rank.
+                            patch.owner = std::min(tree.Rank(), other.owner);
                             for (unsigned parent = 0; parent < 2; ++parent)
                             {
                                 const auto mapping = parentMap(cells[size_t(patch.cells[parent])].key, 2 * request.axis + (parent == 0), patch.key);
@@ -342,10 +329,7 @@ namespace DNDS::Geom::Cartesian
                         out[0] = info;
                     }, 1); });
             if (queries)
-            {
-                *queries = adjacent.counters;
-                PeriodicDetail::Accumulate(*queries, seamQueries);
-            }
+                *queries = measured.queries;
             return CartesianTreeMesh(std::move(state));
         }
         /// Explicit immutable setup placement. Only compact topology is copied;

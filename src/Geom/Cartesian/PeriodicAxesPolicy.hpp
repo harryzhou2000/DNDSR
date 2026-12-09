@@ -7,6 +7,8 @@ namespace DNDS::Geom::DyadicTree
 {
     template <int dim>
     class DistributedDyadicTree;
+    template <int dim>
+    class LeafFaceContacts;
     enum class BalanceMode : uint8_t;
     struct TreeQueryCounters;
     struct BalanceCounters;
@@ -48,6 +50,7 @@ namespace DNDS::Geom::Cartesian
                                                DyadicTree::BalanceMode, Emit) const;
         bool IsBalanced(const Tree &, DyadicTree::BalanceMode, DyadicTree::TreeQueryCounters * = nullptr) const;
         Tree Balance(Tree, DyadicTree::BalanceMode, unsigned rounds,
-                     DyadicTree::BalanceCounters * = nullptr, bool redistributeRounds = false) const;
+                     DyadicTree::BalanceCounters * = nullptr, bool redistributeRounds = false,
+                     DyadicTree::LeafFaceContacts<dim> *faces = nullptr) const;
     };
 }

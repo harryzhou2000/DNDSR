@@ -201,10 +201,11 @@ namespace DNDS::Geom::Cartesian
         /// Collective. Preserve the coarsening admission queries in the totals.
         template <int dim>
         void FinishBalance(DyadicTree::DistributedDyadicTree<dim> &tree, const SizeUpdateSettings &settings,
-                           SizeUpdateCounters &measured, const PeriodicAxes<dim> &periodic = {})
+                           SizeUpdateCounters &measured, const PeriodicAxes<dim> &periodic = {},
+                           DyadicTree::LeafFaceContacts<dim> *faces = nullptr)
         {
             const auto admission = measured.balance.queries;
-            tree = periodic.Balance(std::move(tree), settings.balanceMode, settings.balanceRoundLimit, &measured.balance, settings.redistributeRefinement);
+            tree = periodic.Balance(std::move(tree), settings.balanceMode, settings.balanceRoundLimit, &measured.balance, settings.redistributeRefinement, faces);
             Accumulate(measured.balance.queries, admission);
             measured.migration += measured.balance.migration;
             measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, measured.balance.peakLocalLeaves);
@@ -224,7 +225,7 @@ namespace DNDS::Geom::Cartesian
         const std::vector<Box<dim>> &dirty = {}, SizeUpdateCounters *counters = nullptr,
         const std::function<bool(const DyadicTree::DyadicNodeKey<dim> &)> &coarseningAllowed = {},
         const SizePreparation<dim> &preparation = {}, std::optional<SizeEvaluation<dim>> *finalEvaluation = nullptr,
-        const PeriodicAxes<dim> &periodic = {})
+        const PeriodicAxes<dim> &periodic = {}, DyadicTree::LeafFaceContacts<dim> *faces = nullptr)
     {
         const auto context = tree.Context();
         Setup::AgreeControl(context, std::array<uint64_t, 11>{dim, tree.Generation(), providerVersion,
@@ -232,10 +233,15 @@ namespace DNDS::Geom::Cartesian
         double floor = settings.minimumSide;
         const auto minFloor = MPI::AllreduceValue<MPI::Reduction::Min>(floor, context->Communicator());
         const auto maxFloor = MPI::AllreduceValue<MPI::Reduction::Max>(floor, context->Communicator());
+        const bool fullScan = settings.fullScan || settings.redistributeRefinement;
+        const auto constant = preparation ? std::nullopt : Sizing::ConstantEnvelope<dim>(field);
         context->LocalStage([&]
                             {
             SizeDetail::ValidateLimits(tree, root, settings);
             DNDS_check_throw_info(field && minFloor == maxFloor, "invalid size provider or inconsistent floor");
+            // Preserve representability checks when the scan skips every leaf box.
+            if ((constant && fullScan) || (!fullScan && dirty.empty()))
+                (void)RootQueryGeometry<dim>(root, tree.Topology().Height()).CellBounds(tree.Topology().Root());
             for (const auto &box : dirty)
                 for (int axis = 0; axis < dim; ++axis)
                     DNDS_check_throw_info(std::isfinite(box.lower[axis]) && std::isfinite(box.upper[axis]) && box.lower[axis] <= box.upper[axis], "invalid dirty size region"); });
@@ -243,8 +249,6 @@ namespace DNDS::Geom::Cartesian
         const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
         SizeUpdateCounters measured;
         measured.peakLocalLeaves = uint64_t(tree.OwnedCount());
-        const bool fullScan = settings.fullScan || settings.redistributeRefinement;
-        const auto constant = preparation ? std::nullopt : Sizing::ConstantEnvelope<dim>(field);
         const auto worldBounds = [&](const DyadicTree::DyadicNodeKey<dim> &key)
         {
             ++measured.localWorldBoxes;
@@ -389,7 +393,8 @@ namespace DNDS::Geom::Cartesian
             SizeDetail::AfterRefinement(tree, settings, measured);
         }
         const auto balanceStart = std::chrono::steady_clock::now();
-        SizeDetail::FinishBalance(tree, settings, measured, periodic);
+        DyadicTree::LeafFaceContacts<dim> completedFaces;
+        SizeDetail::FinishBalance(tree, settings, measured, periodic, faces ? &completedFaces : nullptr);
         measured.balanceSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - balanceStart).count();
         SizeField<dim> finalField;
         context->LocalStage([&]
@@ -414,6 +419,8 @@ namespace DNDS::Geom::Cartesian
             if (finalEvaluation) completed.emplace(tree, root, providerVersion, std::move(finalField)); });
         if (finalEvaluation)
             *finalEvaluation = std::move(completed);
+        if (faces)
+            *faces = std::move(completedFaces);
         if (counters)
             *counters = measured;
         return tree;
@@ -433,12 +440,13 @@ namespace DNDS::Geom::Cartesian
         DyadicTree::SfcOrdering ordering, const CartesianRoot<dim> &root,
         const SizeField<dim> &field, uint64_t providerVersion, SizeUpdateSettings settings,
         SizeUpdateCounters *counters = nullptr, const SizePreparation<dim> &preparation = {},
-        std::optional<SizeEvaluation<dim>> *finalEvaluation = nullptr, const PeriodicAxes<dim> &periodic = {})
+        std::optional<SizeEvaluation<dim>> *finalEvaluation = nullptr, const PeriodicAxes<dim> &periodic = {},
+        DyadicTree::LeafFaceContacts<dim> *faces = nullptr)
     {
         settings.allowCoarsening = false;
         settings.fullScan = true;
         settings.redistributeRefinement = true;
         auto tree = DyadicTree::DistributedDyadicTree<dim>::Uniform(context, height, 0, ordering);
-        return PrepareSizeUpdate<dim>(std::move(tree), root, field, providerVersion, settings, {}, counters, {}, preparation, finalEvaluation, periodic);
+        return PrepareSizeUpdate<dim>(std::move(tree), root, field, providerVersion, settings, {}, counters, {}, preparation, finalEvaluation, periodic, faces);
     }
 }

@@ -138,6 +138,25 @@ up to that contact codimension; source queries may be virtual parents, whose
 contained descendants are excluded. It uses closed surface queries, without
 searching a virtual parent's entire interior.
 
+For actual leaves, balance and validation use a directed point probe per
+eligible direction. For a leaf with half-open bounds `[a,b)`, each axis uses
+`a-1`, `a` or `b` for a negative, tangential or positive direction. Periodic
+exits wrap modulo the root extent. A coarser neighbor contains the entire
+overlapping fine interval on each tangent by dyadic alignment. The finer
+leaf therefore finds the pair, even across a large level jump. Each contacting
+axis must match the target boundary exactly, which excludes diagonal probes
+inside a coarse face. Equal-level pairs use the positive first contacting
+axis. Both incidences retain their own oriented side, including self-periods.
+
+Each round has at most 4 or 8 probes per leaf in 2D and 6, 18 or 26 in 3D.
+Routing costs O(dH + log P) per probe and predecessor lookup costs
+O(log(1 + N_local)) per served point. Receiver credits cap simultaneous
+pending and incoming remote rows at `probeBudget` each (default 65,536).
+Count served work and collective rounds separately under skew. A level jump
+above one sets a coarse-owner flag immediately. Only admissible face pairs
+need reverse replies when a caller requests `LeafFaceContacts`. The optional
+output is replaced on convergence and holds at most 2 or 4 patches per side.
+
 The explicit round cap rejects an incomplete repair. This implementation
 scans all local leaves/boundary incidences per round; charge that O(N_local)
 scan as well as closure and remote service work. A stronger contact mode

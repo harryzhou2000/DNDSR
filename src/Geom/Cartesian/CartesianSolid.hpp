@@ -333,6 +333,8 @@ namespace DNDS::Geom::Cartesian
                                 {
                 const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
                 summary.rootVolume = 1;
+                if (bodies.empty())
+                    (void)geometry.CellBounds(tree.Topology().Root());
                 for (int axis = 0; axis < dim; ++axis) summary.rootVolume *= mesh.Root().side;
                 (void)ElementsGeometry::NonnegativeSumUpper(summary.rootVolume, 0);
                 DNDS_check_throw_info(summary.rootVolume > 0, "Cartesian root measure is unrepresentable");

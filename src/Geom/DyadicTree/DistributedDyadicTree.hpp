@@ -47,6 +47,8 @@ namespace DNDS::Geom::DyadicTree
     {
         uint64_t routeNodeVisits = 0, localNodeVisits = 0, servedQueries = 0;
         Setup::ExchangeCounters exchange;
+        uint64_t probes = 0, remoteProbes = 0, peakPending = 0, peakReceived = 0;
+        double contactSeconds = 0;
     };
 
     struct TreePredicateQueryCounters
@@ -92,6 +94,34 @@ namespace DNDS::Geom::DyadicTree
         uint64_t peakLocalLeaves = 0;
         TreeQueryCounters queries;
         Setup::ExchangeCounters migration;
+    };
+
+    template <int dim>
+    class DistributedDyadicTree;
+
+    /// Transient face incidence from a completed balance pass. Row identity
+    /// includes the oriented side, so opposite periodic images stay distinct.
+    template <int dim>
+    class LeafFaceContacts
+    {
+        friend class DistributedDyadicTree<dim>;
+        struct Side
+        {
+            std::array<LeafLocation<dim>, 1u << (dim - 1)> neighbors;
+            unsigned count = 0;
+        };
+        std::vector<Side> _sides;
+        std::shared_ptr<const void> _publication;
+        unsigned _periodicMask = 0;
+
+    public:
+        // All balance modes include the same positive-measure face relation.
+        bool Matches(const DistributedDyadicTree<dim> &tree, unsigned periodicMask) const
+        {
+            return _publication.get() == tree.PublicationIdentity() && _periodicMask == periodicMask;
+        }
+        size_t SideCount() const { return _sides.size(); }
+        const auto &operator[](size_t side) const { return _sides.at(side); }
     };
 
     /// Immutable owned-leaf publication. Each rank owns one contiguous curve
@@ -226,6 +256,18 @@ namespace DNDS::Geom::DyadicTree
             SearchFilteredLocal<true>(node, box, first, last, accept, emit, counters);
         }
 
+        // FromOwnedArray proves that the sorted spans tile the rank interval.
+        index LocateOwnedCode(uint64_t code) const
+        {
+            DNDS_check_throw_info(Directory().RankInterval(Rank()).Contains(code), "point routed outside owned interval");
+            const auto found = std::upper_bound(_state->starts.begin(), _state->starts.end(), code);
+            DNDS_check_throw_info(found != _state->starts.begin(), "point routed to an owner without its leaf");
+            return index(found - _state->starts.begin() - 1);
+        }
+
+        std::vector<uint8_t> FindContacts(BalanceMode mode, unsigned periodicMask, size_t budget,
+                                          TreeQueryCounters &counters, LeafFaceContacts<dim> *faces) const;
+
         template <class Emit>
         void VisitQuery(const LatticeBox<dim> &box, bool points, Emit &emit, TreeQueryCounters &counters) const
         {
@@ -235,12 +277,7 @@ namespace DNDS::Geom::DyadicTree
             std::array<uint32_t, dim> point{};
             for (int axis = 0; axis < dim; ++axis)
                 point[axis] = uint32_t(box.lower[axis]);
-            const auto code = Codec().Encode(point);
-            const auto found = std::upper_bound(_state->starts.begin(), _state->starts.end(), code);
-            DNDS_check_throw_info(found != _state->starts.begin(), "point routed to an owner without its leaf");
-            const index row = index(found - _state->starts.begin() - 1);
-            DNDS_check_throw_info(Codec().Interval(OwnedNode(row)).Contains(code), "point not contained by routed leaf");
-            emit(row);
+            emit(LocateOwnedCode(Codec().Encode(point)));
         }
 
         LeafQueryResult<dim> Query(const std::vector<LatticeBox<dim>> &boxes, bool points) const
@@ -892,26 +929,15 @@ namespace DNDS::Geom::DyadicTree
         }
 
         /// Collective validation over owned/requested boundary incidences.
-        bool IsBalanced(BalanceMode mode, TreeQueryCounters *counters = nullptr) const
+        bool IsBalanced(BalanceMode mode, TreeQueryCounters *counters = nullptr, unsigned periodicMask = 0) const
         {
-            std::vector<Key> nodes;
-            Context()->LocalStage([&]
-                                  {
-                nodes.reserve(size_t(OwnedCount()));
-                for (index row = 0; row < OwnedCount(); ++row) nodes.push_back(OwnedNode(row)); });
-            const auto neighbors = BoundaryLeafNeighbors(nodes, mode);
-            bool valid = true;
-            Context()->LocalStage([&]
-                                  {
-                const auto read = neighbors.leaves.Read();
-                for (size_t row = 0; row < nodes.size(); ++row)
-                    for (const auto &neighbor : read.View()[index(row)])
-                        valid = valid && std::abs(int(nodes[row].level) - int(neighbor.key.level)) <= 1; });
+            TreeQueryCounters measured;
+            const auto refine = FindContacts(mode, periodicMask, 65536, measured, nullptr);
             if (counters)
-                *counters = neighbors.counters;
+                *counters = measured;
+            const bool valid = std::find(refine.begin(), refine.end(), uint8_t(1)) == refine.end();
             return MPI::AllreduceValue<MPI::Reduction::Min>(int(valid), Context()->Communicator()) != 0;
         }
-
         /// Complete 2:1 repair. Every round scans this rank's current
         /// leaves; the cost includes those full local scans. The round cap is
         /// an acceptance bound, never permission to publish a partial repair.
@@ -922,7 +948,8 @@ namespace DNDS::Geom::DyadicTree
         }
 
         DistributedDyadicTree Balance(BalanceMode mode, unsigned maxRounds, BalanceCounters *counters = nullptr,
-                                      bool redistributeRounds = false) const
+                                      bool redistributeRounds = false, unsigned periodicMask = 0,
+                                      LeafFaceContacts<dim> *faces = nullptr, size_t probeBudget = 65536) const
         {
             Setup::AgreeControl(Context(), std::array<uint64_t, 6>{dim, Generation(), 8, maxRounds, redistributeRounds, uint64_t(mode)});
             auto current = *this;
@@ -931,30 +958,14 @@ namespace DNDS::Geom::DyadicTree
             measured.peakLocalLeaves = uint64_t(current.OwnedCount());
             for (unsigned round = 0;; ++round)
             {
-                std::vector<Key> queries;
-                current.Context()->LocalStage([&]
-                                              {
-                    queries.reserve(size_t(current.OwnedCount()));
-                    for (index row = 0; row < current.OwnedCount(); ++row)
-                        queries.push_back(current.OwnedNode(row)); });
-                const auto adjacent = current.BoundaryLeafNeighbors(queries, mode);
-                measured.queries.routeNodeVisits += adjacent.counters.routeNodeVisits;
-                measured.queries.localNodeVisits += adjacent.counters.localNodeVisits;
-                measured.queries.servedQueries += adjacent.counters.servedQueries;
-                measured.queries.exchange += adjacent.counters.exchange;
-                std::vector<uint8_t> refine;
-                uint64_t changes = 0;
-                current.Context()->LocalStage([&]
-                                              {
-                    refine.assign(size_t(current.OwnedCount()), 0);
-                    const auto read = adjacent.leaves.Read();
-                    for (size_t query = 0; query < queries.size(); ++query)
-                        for (const auto &neighbor : read.View()[index(query)])
-                            if (neighbor.key.level > queries[query].level + 1) refine[query] = 1;
-                    for (auto flag : refine) changes += flag; });
+                LeafFaceContacts<dim> prepared;
+                const auto refine = current.FindContacts(mode, periodicMask, probeBudget, measured.queries, faces ? &prepared : nullptr);
+                const auto changes = uint64_t(std::count(refine.begin(), refine.end(), uint8_t(1)));
                 const auto globalChanges = MPI::AllreduceValue<MPI::Reduction::Sum>(changes, Context()->Communicator());
                 if (!globalChanges)
                 {
+                    if (faces)
+                        *faces = std::move(prepared);
                     if (counters)
                         *counters = measured;
                     return current;

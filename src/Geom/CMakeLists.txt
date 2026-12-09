@@ -50,6 +50,7 @@ message(STATUS "DNDS_PCH_TARGETS: ${DNDS_PCH_TARGETS}")
 set(CPPS
 Boundary/BoundaryGeometry.cpp
 Boundary/PreparedBoundaryQueries.cpp
+DyadicTree/LeafContacts.cpp
 Cartesian/PreparedCartesianWall.cpp
 Cartesian/PreparedWallSizing.cpp
 Cartesian/CartesianSolidSnapshot.cpp

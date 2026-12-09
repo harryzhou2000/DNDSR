@@ -117,6 +117,23 @@ Temporary cell/face maps and final compaction scale with locally owned/requested
 entities. Local maps currently use sorted associative containers; their
 O(N_local log N_local) preparation cost is distinct from constant-time FV loops.
 
+Pass a `DyadicTree::LeafFaceContacts<dim>*` after the periodic argument of
+`InitializeTree` or `PrepareSizeUpdate`, then pass that result after the
+periodic argument of `Build` to reuse the final balance contacts. The object
+pins a tree publication, including its SFC cuts. All balance modes construct
+the same face relation. If any rank lacks matching publication identity or
+periodic axes, all ranks discover contacts again. Release the scratch after
+assembly. The published mesh owns its compact topology independently.
+
+Set `DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP=1` on all ranks for a
+`CartesianSetupMax` JSON line. Each value is a separate rank maximum.
+Times cover sizing, refinement repartition, balance outside contact discovery,
+contacts across all rounds, assembly, cell space and mask preparation.
+The counters include locally issued and remotely routed probes, serviced
+queries, peak buffered remote rows, sent record bytes and world-box counts.
+The byte counts exclude transport overhead. Successful reuse gives zero
+`assembly_probes`. Bare-wall preparation has its own setup stage.
+
 ## Periodic root sides and material frames
 
 `Build(tree, root, queries, zones, periodic)` retains the supplied policy;
@@ -170,14 +187,15 @@ adaptation/repartition, checks compatible context/lattice/SFC, and creates a new
 geometry publication. Fields and masks still need their explicit transitions.
 An ordinary `CartesianTransition` requires equal periodic policies. Extracting
 a raw tree does not retain Cartesian policy: pass `mesh.Periodic()` to the
-trailing policy argument of the tree-only size-update APIs. `InitializeTree`
+periodic argument of the tree-only size-update APIs. `InitializeTree`
 places this argument after the existing optional final-evaluation pointer.
 
 Periodic coarsening checks candidate parents against seam neighbors as well as
 ordinary neighbors. Final balancing unions both refinement conditions in each
 round, honors the configured face/face-edge/full mode and round budget, and
-runs before final size-support preparation. Counters include both query routes
-and the existing full local scans; no changed-region-only bound is implied.
+runs before final size-support preparation. The directed contact pass covers
+wrapped and interior probes in the same scan. Coarsening retains the separate
+virtual-parent queries.
 
 ## Size providers and updates
 
@@ -187,6 +205,18 @@ support before evaluation; callbacks cannot perform MPI. A point sample is
 not a certified box bound. Constant, box-region and minimum-composition
 providers are available. `DistributedSizeField.hpp` supplies a separate
 collective route for partitioned native mesh and box contributions.
+
+`Sizing::ConstantEnvelope` recognizes constants constructed by the factory
+and minima made exclusively of these constants. Unprepared constant sizing
+records `localConstantEvaluations` and skips per-key world geometry in full
+scans. Opaque and prepared callbacks receive the conservative world box.
+Dirty scans keep selected enclosures for evaluation. `localProviderCalls`
+counts actual callback calls. Level-wise initialization preserves the
+first-crossing partition and the publication generation at each refinement.
+An empty solid set still publishes the all-fluid mask and its volume checks
+while skipping per-cell world enclosures. Both fast paths check the entire
+root enclosure once to reject unrepresentable transformed extents. The
+per-cell box counters exclude this admission check.
 
 Distributed cap evaluation uses the complete tree-box route, then applies the
 closed world-box predicate at the contribution owner. A deterministic map

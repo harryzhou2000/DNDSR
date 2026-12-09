@@ -5,16 +5,7 @@
 
 namespace DNDS::Geom::Cartesian
 {
-    namespace PeriodicDetail
-    {
-        inline void Accumulate(DyadicTree::TreeQueryCounters &to, const DyadicTree::TreeQueryCounters &from)
-        {
-            to.routeNodeVisits += from.routeNodeVisits;
-            to.localNodeVisits += from.localNodeVisits;
-            to.servedQueries += from.servedQueries;
-            to.exchange += from.exchange;
-        }
-    }
+
     /// Only nonzero images are returned. Limit queries to the opposite
     /// boundary slabs and intersect in the source's unwrapped frame.
     template <int dim>
@@ -81,76 +72,14 @@ namespace DNDS::Geom::Cartesian
     bool PeriodicAxes<dim>::IsBalanced(const Tree &tree, DyadicTree::BalanceMode mode,
                                        DyadicTree::TreeQueryCounters *counters) const
     {
-        DyadicTree::TreeQueryCounters measured;
-        bool valid = tree.IsBalanced(mode, &measured);
-        std::vector<Key> nodes;
-        tree.Context()->LocalStage([&]
-                                   {
-            nodes.reserve(size_t(tree.OwnedCount()));
-            for (index row = 0; row < tree.OwnedCount(); ++row) nodes.push_back(tree.OwnedNode(row)); });
-        const auto periodic = Contacts(tree, nodes, mode, [&](size_t row, const auto &neighbor, const Image &, unsigned)
-                                       { valid = valid && std::abs(int(neighbor.key.level) - int(nodes[row].level)) <= 1; });
-        PeriodicDetail::Accumulate(measured, periodic);
-        if (counters)
-            *counters = measured;
-        return MPI::AllreduceValue<MPI::Reduction::Min>(int(valid), tree.Context()->Communicator()) != 0;
+        return tree.IsBalanced(mode, counters, Mask());
     }
 
     template <int dim>
     typename PeriodicAxes<dim>::Tree PeriodicAxes<dim>::Balance(
-        Tree tree, DyadicTree::BalanceMode mode, unsigned rounds,
-        DyadicTree::BalanceCounters *counters, bool redistributeRounds) const
+        Tree tree, DyadicTree::BalanceMode mode, unsigned rounds, DyadicTree::BalanceCounters *counters,
+        bool redistributeRounds, DyadicTree::LeafFaceContacts<dim> *faces) const
     {
-        Setup::AgreeControl(tree.Context(), std::array<uint64_t, 4>{Mask(), unsigned(mode), rounds, redistributeRounds});
-        if (!Mask())
-            return tree.Balance(mode, rounds, counters, redistributeRounds);
-        DyadicTree::BalanceCounters measured;
-        measured.mode = mode;
-        measured.peakLocalLeaves = uint64_t(tree.OwnedCount());
-        for (;;)
-        {
-            std::vector<Key> nodes;
-            std::vector<uint8_t> refine;
-            tree.Context()->LocalStage([&]
-                                       {
-                refine.resize(size_t(tree.OwnedCount()));
-                for (index row = 0; row < tree.OwnedCount(); ++row) nodes.push_back(tree.OwnedNode(row)); });
-            const auto interior = tree.BoundaryLeafNeighbors(nodes, mode);
-            PeriodicDetail::Accumulate(measured.queries, interior.counters);
-            tree.Context()->LocalStage([&]
-                                       {
-                const auto read = interior.leaves.Read();
-                for (size_t row = 0; row < nodes.size(); ++row)
-                    for (const auto &neighbor : read.View()[index(row)])
-                        if (neighbor.key.level > nodes[row].level + 1) refine[row] = 1; });
-            const auto queries = Contacts(tree, nodes, mode, [&](size_t row, const auto &neighbor, const Image &, unsigned)
-                                          {
-                if (neighbor.key.level > nodes[row].level + 1) refine[row] = 1; });
-            PeriodicDetail::Accumulate(measured.queries, queries);
-            uint64_t changes = 0;
-            for (auto flag : refine)
-                changes += flag;
-            if (!MPI::AllreduceValue<MPI::Reduction::Sum>(changes, tree.Context()->Communicator()))
-            {
-                if (counters)
-                    *counters = measured;
-                return tree;
-            }
-            tree.Context()->Preflight(measured.rounds < rounds, "periodic balancing exceeded the round limit");
-            ++measured.rounds;
-            measured.localRefinements += changes;
-            tree = tree.RefineOwned(refine);
-            measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(tree.OwnedCount()));
-            if (redistributeRounds)
-            {
-                std::vector<double> weights;
-                tree.Context()->LocalStage([&]
-                                           { weights.assign(size_t(tree.OwnedCount()), 1.); });
-                Setup::ExchangeCounters migration;
-                tree = tree.Repartition(tree.WeightedCuts(weights), nullptr, &migration);
-                measured.migration += migration;
-                measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(tree.OwnedCount()));
-            }
-        }
+        return tree.Balance(mode, rounds, counters, redistributeRounds, Mask(), faces);
     }
 }

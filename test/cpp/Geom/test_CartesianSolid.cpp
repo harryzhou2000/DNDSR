@@ -1,8 +1,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/SizeField.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace G = DNDS::Geom;
 namespace C = G::Cartesian;
@@ -11,6 +13,18 @@ namespace O = G::TreeOverset;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Constant sizing and all-fluid masks reject an unrepresentable world extent")
+{
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    C::CartesianRoot<2> root;
+    root.origin[0] = std::numeric_limits<double>::max();
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 5, 1, D::SfcOrdering::Hilbert);
+    C::SizeUpdateSettings settings{.25, 2, false, true, 2};
+    CHECK_THROWS(C::PrepareSizeUpdate<2>(tree, root, C::ConstantSize<2>(.5), 1, settings));
+    auto space = C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(tree, root));
+    CHECK_THROWS(C::CartesianSolidMask<2>::Prepare(space, {}));
+}
 
 template <int dim>
 static C::CartesianCellSpace<dim> MakeSpace(D::SfcOrdering ordering, unsigned level)
