@@ -209,7 +209,7 @@ namespace DNDS::Cauchy
             return {normal[0], normal[1], normal[2]};
         }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceSample(index iFace, int side, index iPoint,
-                                                                         FaceEvaluationLocation location) const
+                                                                         FaceEvaluationLocation location, bool withDistance = true) const
         {
             const auto parents = topology.FaceCells(iFace);
             const auto route = routing(iFace, 0);
@@ -242,7 +242,7 @@ namespace DNDS::Cauchy
             result.jacobianColumn = columns(iFace, side);
             result.boundaryPoint = result.other != UnInitIndex ? UnInitIndex : location == FaceEvaluationLocation::Center || !quadratureBoundaryValues ? route.boundaryFace
                                                                                                                                                        : route.boundaryBegin + iPoint - metric.FaceQuadratureBegin(iFace);
-            result.viscousDistance = location == FaceEvaluationLocation::Quadrature ? PenaltyDistance(iFace, iPoint) : 0;
+            result.viscousDistance = withDistance && location == FaceEvaluationLocation::Quadrature ? PenaltyDistance(iFace, iPoint) : 0;
             result.changesFrame = metric.periodic.Rotates(iFace);
             return result;
         }
@@ -263,8 +263,12 @@ namespace DNDS::Cauchy
         /// quadrature-normal value; the high-order path is unchanged.
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint) const
         {
-            auto sample = FaceSample(iFace, side, iPoint, quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center);
-            sample.viscousDistance = PenaltyDistance(iFace, iPoint);
+            return RHSFaceSample(iFace, side, iPoint, PenaltyDistance(iFace, iPoint));
+        }
+        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint, real distance) const
+        {
+            auto sample = FaceSample(iFace, side, iPoint, quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center, false);
+            sample.viscousDistance = distance;
             return sample;
         }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord CellSample(index iCell, rowsize slot, index iPoint,

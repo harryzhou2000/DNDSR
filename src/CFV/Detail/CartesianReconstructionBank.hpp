@@ -185,12 +185,13 @@ namespace DNDS::CFV::Detail
         }
 
         DNDS_DEVICE_CALLABLE CartesianReconstructionCellTemplate Select(
-            const CartesianNumericalTopologyView<dim> &topology, index cell) const
+            const CartesianNumericalTopologyView<dim> &topology, index cell, uint8_t *ordinalBySlot = nullptr) const
         {
             const auto &mesh = topology.mesh;
             DNDS_HD_assert(mesh.publicationIdentity == publicationIdentity && cell >= 0 && cell < mesh.ownedCells);
             DNDS_HD_assert(topology.IsActive(cell) && (topology.implicitAllActive ? activityIdentity == nullptr : topology.activeFaces.publicationIdentity == activityIdentity));
             std::array<uint32_t, KeyWidth> key{};
+            uint8_t sortedSlots[Capacity];
             const auto faces = topology.Faces(cell);
             DNDS_HD_assert(faces.size() <= Capacity);
             key[0] = uint32_t(faces.size());
@@ -201,10 +202,17 @@ namespace DNDS::CFV::Detail
                 while (position > 0 && key[size_t(position)] > token)
                 {
                     key[size_t(position + 1)] = key[size_t(position)];
+                    if (ordinalBySlot)
+                        sortedSlots[position] = sortedSlots[position - 1];
                     --position;
                 }
                 key[size_t(position + 1)] = token;
+                if (ordinalBySlot)
+                    sortedSlots[position] = uint8_t(slot);
             }
+            if (ordinalBySlot)
+                for (int ordinal = 0; ordinal < faces.size(); ++ordinal)
+                    ordinalBySlot[sortedSlots[ordinal]] = uint8_t(ordinal);
             index first = 0, end = lookup.RowCount();
             while (first < end)
             {

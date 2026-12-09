@@ -31,6 +31,7 @@ namespace DNDS::CFV::Detail
         CartesianFiniteVolumeView<dim> geometry;
         CartesianReconstructionBankView<dim> bank;
         CartesianSweepView sweep;
+        CartesianRegularSweep regular;
         Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
         Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
         Runtime::ArrayView<const real> radialBoundaryWeights;
@@ -86,19 +87,36 @@ namespace DNDS::CFV::Detail
                 }
             if (geometry.axisymmetric)
                 return CartesianRadialSweep<Ordered, Limited, Compute, FullAccumulation>(*this, cell, worker);
-            const auto entry = bank.Select(topology, cell);
             const auto faces = topology.Faces(cell);
+#ifdef __CUDA_ARCH__
+            const auto entry = bank.Select(topology, cell);
+#else
+            uint8_t ordinals[CartesianReconstructionBankView<dim>::Capacity];
+            const auto entry = bank.Select(topology, cell, ordinals);
+            const auto firstRow = sweep.FaceRow(entry, 0);
+            index neighbors[CartesianReconstructionBankView<dim>::Capacity];
+            for (index slot = 0; slot < faces.size(); ++slot)
+                neighbors[slot] = topology.FaceInfo(cell, slot).neighbor;
+#endif
             for (index component = 0; component < components; ++component)
             {
                 Compute rhs[19]{};
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
-                    const index face = faces[slot], neighbor = topology.Other(cell, face, rowsize(slot));
+                    const index face = faces[slot];
+#ifdef __CUDA_ARCH__
+                    const index neighbor = topology.Other(cell, face, rowsize(slot));
+                    const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+                    const index matrixRow = sweep.FaceRow(entry, ordinal);
+#else
+                    const index matrixRow = firstRow + ordinals[slot], neighbor = neighbors[slot];
+#endif
                     // This image's coefficient coupling is already part of
                     // the shared effective diagonal, before its SVD inverse.
                     if (neighbor == cell)
                         continue;
-                    const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+                    const auto source = [&](index column)
+                    { return sweep.sources32.data ? real(sweep.sources32(matrixRow, column)) : sweep.sources(matrixRow, column); };
                     if (neighbor != UnInitIndex)
                     {
                         bool completed = false;
@@ -107,8 +125,7 @@ namespace DNDS::CFV::Detail
                         const auto delta = DNDS::Math::ScalarCast<Compute>(mean(neighbor, component)) -
                                            DNDS::Math::ScalarCast<Compute>(mean(cell, component));
                         for (int i = 0; i < bank.modes; ++i)
-                            rhs[i] += DNDS::Math::ScalarCast<Compute>(sweep.Mean(entry, ordinal, i)) * delta;
-                        const auto matrixRow = sweep.FaceRow(entry, ordinal);
+                            rhs[i] += DNDS::Math::ScalarCast<Compute>(source(i)) * delta;
                         auto apply = [&](const auto &matrix)
                         {
                             for (int j = 0; j < bank.modes; ++j)
@@ -139,7 +156,7 @@ namespace DNDS::CFV::Detail
                             return false;
                         for (index q = 0; q < geometry.faceRule.RowCount(); ++q)
                             for (int i = 0; i < bank.modes; ++i)
-                                rhs[i] += DNDS::Math::ScalarCast<Compute>(sweep.Injection(entry, ordinal, q, i)) *
+                                rhs[i] += DNDS::Math::ScalarCast<Compute>(source(bank.modes * (q + 1) + i)) *
                                           (DNDS::Math::ScalarCast<Compute>(boundary(first * geometry.faceRule.RowCount() + q, component)) - DNDS::Math::ScalarCast<Compute>(mean(cell, component)));
                     }
                 }

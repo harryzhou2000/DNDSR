@@ -15,6 +15,27 @@ namespace DNDS::CFV::CPU
         DNDS_assert(cell != UnInitIndex && basis.IsActive(cell));
         const auto &polynomial = basis.parameters(0, 0).basis;
         const int rows = derivativeOrder == 0 ? 1 : Math::PolynomialSize(dim, std::min(derivativeOrder, polynomial.degree));
+        if (point >= 0 && rows <= basis.cachedDerivatives && !basis.axisymmetric)
+        {
+            const auto reference = basis.referenceFaceBasis[basis.CachedFaceRow(cell, point, side)];
+            if (rows == 1 && reference.ElementStride() == 1)
+                return {reference.data(), 1, basis.modes, basis.cachedDerivatives};
+            const real inverseScale = 2 / basis.mesh.CellSide(cell);
+            scratch.resize(rows, basis.modes);
+            for (int derivative = 0; derivative < rows; ++derivative)
+            {
+                const auto &powers = polynomial.orders[derivative];
+                const int order = powers[0] + powers[1] + powers[2];
+                for (int mode = 0; mode < basis.modes; ++mode)
+                {
+                    real value = reference[mode * basis.cachedDerivatives + derivative];
+                    for (int power = 0; power < order; ++power)
+                        value *= inverseScale;
+                    scratch(derivative, mode) = value;
+                }
+            }
+            return {scratch.data(), rows, basis.modes, rows};
+        }
         Math::TaylorPointEvaluation prepared;
         if (point < 0 || rows > basis.cachedDerivatives)
         {

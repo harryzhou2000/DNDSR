@@ -186,6 +186,65 @@ TEST_CASE("Cartesian periodic raw inverse sweep cache and modal limiter match in
     Reconstruction<2>(T::D::SfcOrdering::Morton, 0, false, true, 3, true);
     Reconstruction<3>(T::D::SfcOrdering::Hilbert, 0, false, false, 3, true);
 }
+TEST_CASE("Cartesian P3 periodic Jacobi panels preserve component order, split execution and failed commits")
+{
+    using Kernel = F::ReconstructionDeviceKernel;
+    T::Fixture<2> fixture(T::D::SfcOrdering::Hilbert, 2, false, true);
+    const auto geometry = N::MakeGeometry(fixture);
+    const auto settings = N::Settings(3);
+    F::FiniteVolumeMetricOptions options;
+    options.integrationOrder = settings.intOrder;
+    const auto metrics = F::FiniteVolumePlan::ConstructMetrics(T::G::MeshFacade(fixture.space), options);
+    const auto host = F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
+    const auto device = S::TestDevice();
+    const auto resident = device == R::Device::Host() ? metrics : metrics.Placed(device, S::Context());
+    const auto plan = device == R::Device::Host() ? host : host.Place(device, S::Context(), {}, &resident);
+    const auto means = N::Means(geometry), coefficients = N::Coefficients(geometry, 3);
+    const auto oracle = S::Sweep(geometry.expanded, N::Operators(geometry, settings), settings, means, coefficients);
+    for (int width : {4, 5})
+    {
+        const auto expand = [width](const Matrix &base, int modes) -> Matrix
+        {
+            Matrix result(base.rows(), modes * width);
+            for (int c = 0; c < width; ++c)
+                result.middleCols(c * modes, modes) = (1. + .17 * c) * base.middleCols((c % N::Q::Components) * modes, modes);
+            return result;
+        };
+        auto mean = resident.BuildField(width);
+        auto input = plan.BuildCoefficients(width);
+        auto output = plan.BuildCoefficients(width);
+        auto work = plan.BuildWorkspace(width);
+        const auto boundary = plan.BuildBoundaryValues(width);
+        const Matrix expected = expand(oracle, 9);
+        const Matrix old = expand(coefficients.topRows(geometry.materialCells), 9);
+        S::Upload(input, old);
+        for (const auto kernel : {Kernel::FP64, Kernel::FP64V2SIMT, Kernel::FP64V2MMA})
+        {
+            if (!plan.SupportsKernel(kernel))
+                continue;
+            INFO("width=", width, ", kernel=", int(kernel));
+            R::EagerEngine engine(2);
+            const auto stream = S::Stream(engine);
+            S::Upload(mean, expand(means.topRows(geometry.materialCells), 1));
+            plan.SubmitReconstructionIterTo(engine, stream, mean, input, work, boundary, F::ReconstructionRegion::Core, kernel);
+            plan.SubmitReconstructionIterTo(engine, stream, mean, input, work, boundary, F::ReconstructionRegion::HaloDependent, kernel);
+            plan.SubmitCommitReconstruction(engine, stream, output, work);
+            engine.Synchronize();
+            plan.CheckStatus(work);
+            N::Check(output.Owned(), expected);
+
+            S::Upload(mean, Matrix::Constant(geometry.materialCells, width, std::numeric_limits<double>::quiet_NaN()));
+            S::Upload(output, old);
+            plan.SubmitReconstructionIterTo(engine, stream, mean, input, work, boundary, F::ReconstructionRegion::All, kernel);
+            plan.SubmitCommitReconstruction(engine, stream, output, work);
+            engine.Synchronize();
+            if (metrics.NumCell())
+                CHECK_THROWS(plan.CheckStatus(work));
+            N::Check(output.Owned(), old.topRows(metrics.NumCell()));
+        }
+    }
+}
+
 TEST_CASE("Cartesian periodic gradient methods use translated donor centers including self images")
 {
     Gradients<2>();

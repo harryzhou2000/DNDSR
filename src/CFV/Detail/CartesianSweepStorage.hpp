@@ -4,8 +4,16 @@
 
 namespace DNDS::CFV::Detail
 {
+    /// One rank-local certificate for the entire activity publication.
+    /// A single (signature, level) group always starts at face row zero.
+    struct CartesianRegularSweep
+    {
+        uint8_t row[6]{};
+        bool enabled = false;
+    };
+
     /// Sweep maps are interned by requested (raw signature, logical level),
-    /// never by cell. Every cell recomputes its signature from compact geometry.
+    /// never by cell. Mixed cells derive their signature from compact geometry.
     /// The same maps serve arbitrary solution row layouts and component counts.
     struct CartesianSweepView
     {
@@ -84,6 +92,7 @@ namespace DNDS::CFV::Detail
         Runtime::Device Device() const;
         bool Quantized() const;
         bool Raw() const;
+        CartesianRegularSweep Regular() const;
         ReconstructionStorageReport StorageReport() const;
     };
 }

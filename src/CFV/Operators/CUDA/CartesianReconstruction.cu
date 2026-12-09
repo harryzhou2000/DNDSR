@@ -2,6 +2,7 @@
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include "CFV/Detail/CartesianReconstructionKernels.hpp"
 #include "CFV/Operators/CUDA/CartesianReconstructionStaged.cuh"
+#include "CFV/Operators/CUDA/CartesianRegularJacobi.cuh"
 #include <cuda_runtime.h>
 
 namespace DNDS::CFV::Detail
@@ -111,10 +112,15 @@ namespace DNDS::CFV::Detail
         {
             if (status(0, 0))
                 return;
-            for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < output.RowCount(); row += index(gridDim.x) * blockDim.x)
-                if (active(row, 0))
-                    for (index column = 0; column < output.Width(); ++column)
-                        output(row, column) = input(row, column);
+            const index width = output.Width();
+            for (index i = index(blockIdx.x) * blockDim.x + threadIdx.x; i < output.RowCount() * width; i += index(gridDim.x) * blockDim.x)
+            {
+                if (!active.data && input.kind == R::RowLayoutKind::Table && output.kind == R::RowLayoutKind::Table &&
+                    input.stride == width && output.stride == width)
+                    output.data[i] = input.data[i];
+                else if (!active.data || active(i / width, 0))
+                    output(i / width, i % width) = input(i / width, i % width);
+            }
         }
         template <int dim, bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
         __global__ void Sweep(SweepArguments<dim> arguments, R::ArrayView<int> status)
@@ -150,6 +156,8 @@ namespace DNDS::CFV::Detail
                 DNDS_check_throw_info(view.kernel == K::FP64, "ordered Cartesian SOR requires its FP64 worker kernel");
                 return false;
             }
+            if (view.kernel == K::FP64)
+                return CartesianRegular::Launch(context, view, status, false);
             const auto arguments = SweepArguments<dim>(view);
             const auto launch = [&](auto scalar, auto warp, auto tensor, auto tf32, auto pipeline, auto full)
             {
@@ -175,6 +183,8 @@ namespace DNDS::CFV::Detail
                 const bool mma = view.kernel == K::FP64V2MMA || (view.kernel == K::FP64V2 &&
                                                                  view.bank.modes >= 5 && (view.bank.modes != 5 || preferM5) && available);
                 DNDS_check_throw_info(!mma || (view.bank.modes >= 5 && available), "Cartesian V2 MMA needs supported FP64 tensor hardware");
+                if (CartesianRegular::Launch(context, view, status, mma))
+                    return true;
                 if (mma)
                     launch(real(0), yes, yes, no, no, no);
                 else
@@ -303,7 +313,7 @@ namespace DNDS::CFV::Detail
         R::ValidateViewDevices(context.device, active, input, output, status);
         R::CheckKernelArgumentBudget<decltype(active), decltype(input), decltype(output), decltype(status)>();
         if (output.RowCount())
-            CommitActive<<<unsigned(std::min<index>(256, (output.RowCount() + 127) / 128)), 128, 0, R::CUDAStream(context)>>>(active, input, output, status);
+            CommitActive<<<unsigned(std::min<index>(256, (output.RowCount() * output.Width() + 127) / 128)), 128, 0, R::CUDAStream(context)>>>(active, input, output, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian active reconstruction commit launch failed");
     }
     void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionKernelView<2> view,

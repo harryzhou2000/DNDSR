@@ -186,6 +186,13 @@ namespace
             {
                 CAPTURE(cell);
                 const auto selected = view.Select(mesh, cell), complete = fullView.Select(mesh, cell);
+                uint8_t ordinals[F::Detail::CartesianReconstructionBankView<dim>::Capacity];
+                const auto topology = F::CartesianNumericalTopologyView<dim>::AllActiveGeometry(mesh);
+                const auto decoded = view.Select(topology, cell, ordinals);
+                CHECK(decoded.raw == selected.raw);
+                const auto faces = topology.Faces(cell);
+                for (DNDS::rowsize slot = 0; slot < faces.size(); ++slot)
+                    CHECK(ordinals[slot] == view.RawFaceOrdinal(selected, topology, cell, faces[slot], slot));
                 CHECK(selected.raw == complete.raw);
                 CHECK(selected.canonical == complete.canonical);
                 CHECK(selected.measure == complete.measure);

@@ -262,14 +262,17 @@ namespace DNDS::Cauchy::CPU
         {
             const index iFace = request.stencil.stencilFaces(iAux, 0);
             const index first = metric.FaceQuadratureBegin(iFace), end = metric.FaceQuadratureEnd(iFace);
-            const auto anchor = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, request.stencil.EvaluationSide(iFace), first), request.conditions);
-            const index iCell = anchor.cell;
+            const int side = request.stencil.EvaluationSide(iFace);
+            const index iCell = request.stencil.topology.FaceCells(iFace)[side];
+            constexpr bool cartesian = !std::is_same_v<Stencil, FiniteVolumeStencilView>;
+            const real patchDistance = cartesian && viscous ? request.stencil.PenaltyDistance(iFace, first) : 0;
             std::fill(integrated.begin(), integrated.end(), 0);
             if (request.produceLow)
                 std::fill(integratedLow.begin(), integratedLow.end(), 0);
             for (index entry = first; entry < end; ++entry)
             {
-                const auto &sample = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, request.stencil.EvaluationSide(iFace), entry), request.conditions);
+                const real distance = !cartesian && viscous ? request.stencil.PenaltyDistance(iFace, entry) : patchDistance;
+                const auto &sample = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, side, entry, distance), request.conditions);
                 const bool internal = sample.other != UnInitIndex;
                 const auto boundaryKind = sample.boundary.kind;
                 const real weight = metric.GetFaceWeight(sample.point);

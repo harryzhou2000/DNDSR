@@ -94,13 +94,7 @@ namespace DNDS::CFV
         {
             DNDS_HD_assert(IsActive(cell) && globalPoint >= 0 && facePoints > 0 &&
                            derivative >= 0 && derivative < cachedDerivatives && mode >= 0 && mode < modes);
-            const index face = globalPoint / facePoints;
-            DNDS_HD_assert(face < mesh.localFaces);
-            DNDS_HD_assert((side == 0 || side == 1) && mesh.FaceCells(face)[side] == cell);
-            const auto map = mesh.FaceInParent(face, unsigned(side));
-            constexpr int patches = 1 + (1 << (dim - 1));
-            DNDS_HD_assert(map.boxSide < 2 * dim && map.subface < patches);
-            const index row = (index(map.boxSide) * patches + map.subface) * facePoints + globalPoint % facePoints;
+            const index row = CachedFaceRow(cell, globalPoint, side);
             real value = referenceFaceBasis(row, mode * cachedDerivatives + derivative);
             if (derivative == 0 && axisymmetric)
                 value += MomentCorrection(cell, mode + 1);
@@ -110,6 +104,16 @@ namespace DNDS::CFV
             for (int power = 0; power < order; ++power)
                 value *= inverseScale;
             return value;
+        }
+        DNDS_DEVICE_CALLABLE index CachedFaceRow(index cell, index globalPoint, int side) const noexcept
+        {
+            const index face = globalPoint / facePoints;
+            DNDS_HD_assert(face < mesh.localFaces);
+            DNDS_HD_assert((side == 0 || side == 1) && mesh.FaceCells(face)[side] == cell);
+            const auto map = mesh.FaceInParent(face, unsigned(side));
+            constexpr int patches = 1 + (1 << (dim - 1));
+            DNDS_HD_assert(map.boxSide < 2 * dim && map.subface < patches);
+            return (index(map.boxSide) * patches + map.subface) * facePoints + globalPoint % facePoints;
         }
         /// Compatibility for unambiguous material incidences.
         DNDS_DEVICE_CALLABLE real CachedFaceDerivative(index cell, index globalPoint, int derivative, int mode) const noexcept

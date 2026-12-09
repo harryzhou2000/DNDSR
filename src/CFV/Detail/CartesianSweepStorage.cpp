@@ -28,6 +28,7 @@ namespace DNDS::CFV::Detail
         int modes = 0;
         index quadratures = 0;
         bool quantized = false;
+        CartesianRegularSweep regular;
 
         CartesianSweepView View(R::ExecutionContext context) const
         {
@@ -89,12 +90,31 @@ namespace DNDS::CFV::Detail
         // A representative is temporary setup scratch. The publication stores
         // only class/level routes, never one numerical ID or matrix per cell.
         std::map<std::pair<index, unsigned>, index> representatives;
+        auto &regular = data->regular;
+        regular.enabled = !topology.implicitAllActive && topology.mesh.ownedCells > 0 &&
+                          topology.activeFaces.owned.RowCount() == topology.mesh.ownedCells;
         for (index cell = 0; cell < topology.mesh.ownedCells; ++cell)
-            if (topology.IsActive(cell))
+        {
+            if (!topology.IsActive(cell))
             {
-                const auto selected = bank.Select(topology, cell);
-                representatives.emplace(std::make_pair(selected.raw, selected.level), cell);
+                regular.enabled = false;
+                continue;
             }
+            uint8_t ordinals[CartesianReconstructionBankView<dim>::Capacity];
+            const auto selected = bank.Select(topology, cell, regular.enabled ? ordinals : nullptr);
+            representatives.emplace(std::make_pair(selected.raw, selected.level), cell);
+            regular.enabled = regular.enabled && representatives.size() == 1 && topology.FaceCount(cell) == 2 * dim;
+            // Check every incidence, including seams. Equal keys alone do
+            // not certify the mesh's accumulation order or exclude self images.
+            for (int slot = 0; regular.enabled && slot < 2 * dim; ++slot)
+            {
+                const auto other = topology.FaceInfo(cell, slot).neighbor;
+                if (cell == 0)
+                    regular.row[slot] = ordinals[slot];
+                regular.enabled = other != UnInitIndex && other != cell && topology.mesh.CellKey(other).level == selected.level &&
+                                  regular.row[slot] == ordinals[slot];
+            }
+        }
         index faceRows = 0;
         for (const auto &[key, cell] : representatives)
             faceRows = IndexBounds::Add<index>(faceRows, topology.Faces(cell).size(), "shared Cartesian sweep faces");
@@ -210,6 +230,7 @@ namespace DNDS::CFV::Detail
         DNDS_check_throw_info(Device() == R::Device::Host(), "place Cartesian shared sweeps from host preparation");
         auto data = std::make_shared<Data>();
         data->settings = _data->settings;
+        data->regular = _data->regular;
         data->modes = _data->modes;
         data->quadratures = _data->quadratures;
         data->quantized = quantized;
@@ -256,6 +277,7 @@ namespace DNDS::CFV::Detail
     CartesianSweepStorage::Read CartesianSweepStorage::AcquireRead(R::ExecutionContext context) const { return Read(_data, context); }
     R::Device CartesianSweepStorage::Device() const { return _data->groups.GetDevice(); }
     bool CartesianSweepStorage::Quantized() const { return _data->quantized; }
+    CartesianRegularSweep CartesianSweepStorage::Regular() const { return _data->regular; }
     bool CartesianSweepStorage::Raw() const { return _data->settings.Raw(); }
     ReconstructionStorageReport CartesianSweepStorage::StorageReport() const
     {

@@ -1,5 +1,5 @@
 #include "CFV/Detail/CartesianReconstruction.hpp"
-#include "CFV/Detail/CartesianReconstructionKernels.hpp"
+#include "CFV/Detail/CartesianRegularJacobi.hpp"
 #include "CFV/Detail/CartesianBasisRead.hpp"
 #include "CFV/Detail/ReconstructionDeviceKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
@@ -88,6 +88,7 @@ namespace DNDS::CFV::Detail
                 {
                     sweeps.emplace(owner->Cartesian()->sweeps->AcquireRead(context));
                     view.sweep = sweeps->View();
+                    view.regular = owner->Cartesian()->sweeps->Regular();
                 }
                 std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.geometry.NumericalTopology());
                 view.boundaryFaces = boundaries.View();
@@ -136,6 +137,44 @@ namespace DNDS::CFV::Detail
                     positions->Complete(done);
             }
         };
+
+        template <int dim, int modes, int components>
+        NumericalStatus RegularJacobi(const CartesianRegularJacobi &a)
+        {
+            constexpr int width = modes * components;
+            return OMP::ForRowsStatus(0, a.count, [&](index row) -> NumericalStatus
+                                      {
+                const index cell = a.selection ? a.selection[row] : row;
+                const auto faces = a.faces[cell];
+                const auto *own = a.mean + cell * components;
+                real rhs[width]{};
+                for (int slot = 0; slot < 2 * dim; ++slot)
+                {
+                    const index other = faces[slot].neighbor;
+                    const auto *mean = a.Row<components>(a.mean, a.ghostMean, other);
+                    const auto *x = a.Row<width>(a.input, a.ghostInput, other);
+                    const auto *matrix = a.matrix[slot];
+                    for (int c = 0; c < components; ++c)
+                    {
+                        auto *column = rhs + c * modes;
+                        const real delta = mean[c] - own[c];
+                        for (int i = 0; i < modes; ++i)
+                            column[i] += a.source[slot][i] * delta;
+                        for (int j = 0; j < modes; ++j)
+                            for (int i = 0; i < modes; ++i)
+                                column[i] += matrix[j * modes + i] * x[c * modes + j];
+                    }
+                }
+                for (int i = 0; i < width; ++i)
+                {
+                    const index pos = cell * width + i;
+                    const real value = a.relaxation * rhs[i] + (1 - a.relaxation) * a.input[pos];
+                    if (!std::isfinite(value))
+                        return {NumericalError::InvalidInput, 0, row};
+                    a.output[pos] = value;
+                }
+                return {}; });
+        }
 
         template <int dim>
         void SubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
@@ -203,7 +242,18 @@ namespace DNDS::CFV::Detail
                         };
                         const auto policy = [&](auto ordered)
                         { return view.limited ? run(ordered, std::true_type{}) : run(ordered, std::false_type{}); };
-                        const auto result = view.sor ? policy(std::true_type{}) : policy(std::false_type{});
+                        const auto result = [&]() -> NumericalStatus
+                        {
+                            if constexpr (dim == 2)
+                                if (view.bank.modes == 9 && CartesianRegularJacobi::Supports(view))
+                                {
+                                    if (view.components == 5)
+                                        return RegularJacobi<dim, 9, 5>(CartesianRegularJacobi(view));
+                                    if (view.components == 4)
+                                        return RegularJacobi<dim, 9, 4>(CartesianRegularJacobi(view));
+                                }
+                            return view.sor ? policy(std::true_type{}) : policy(std::false_type{});
+                        }();
                         status(0, 0) = (!view.resetStatus && status(0, 0)) || !result;
                     }
                     else LaunchCartesianSweep(context, view, status);
@@ -347,20 +397,25 @@ namespace DNDS::CFV::Detail
         data->metrics.ValidateField(coefficients, data->n * work.components);
         DNDS_check_throw_info(coefficients.Owned().GetDevice() == data->metrics.Device(), "Cartesian commit device mismatch");
         Disjoint(coefficients.Owned(), work.temporary.Owned());
-        auto retained = std::make_shared<FiniteVolumeRead>(data->metrics.AcquireRead(stream.Context()));
+        std::shared_ptr<FiniteVolumeRead> retained;
         R::ArrayView<const uint8_t> active;
-        retained->VisitTyped([&](const auto &view)
-                             { if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeHostView>) active = view.activeFaces.active; });
+        const auto &sweeps = data->Cartesian()->sweeps;
+        if (!sweeps || !sweeps->Regular().enabled)
+        {
+            retained = std::make_shared<FiniteVolumeRead>(data->metrics.AcquireRead(stream.Context()));
+            retained->VisitTyped([&](const auto &view)
+                                 { if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeHostView>) active = view.activeFaces.active; });
+        }
         R::SubmitArrays(engine, stream, [data, retained, active](R::ExecutionContext context, auto input, auto output, auto status)
                         {
             if (context.device == R::Device::Host())
             {
                 if (!status(0, 0))
                     OMP::ForRows(0, output.RowCount(), [&](index row)
-                    { if (active(row, 0)) for (index column = 0; column < output.Width(); ++column) output(row, column) = input(row, column); });
+                    { if (!active.data || active(row, 0)) for (index column = 0; column < output.Width(); ++column) output(row, column) = input(row, column); });
             }
             else LaunchCartesianCommit(context, active, input, output, status);
-            retained->Complete(R::Completion::Record(context)); }, R::Read(work.temporary.Owned()), R::Write(coefficients.Owned()), R::Read(work.deviceStatus));
+            if (retained) retained->Complete(R::Completion::Record(context)); }, R::Read(work.temporary.Owned()), R::Write(coefficients.Owned()), R::Read(work.deviceStatus));
     }
 
     void CartesianCheckStatus(const std::shared_ptr<const ReconstructionData> &data, const ReconstructionWorkspace &work)

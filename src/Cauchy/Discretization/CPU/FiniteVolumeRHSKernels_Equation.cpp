@@ -15,6 +15,16 @@ namespace DNDS::Cauchy::CPU
                                                     a.region, a.scratch, a.first, a.last, a.faces); }, a.owned, a.remote, a.destination, a.low);
         }
 
+        template <EquationPhysicsProfile model, int width>
+        NumericalResult<index> CartesianModalFlux(const FluxRowsRequestT<CartesianFiniteVolumeStencilView<2>> &a) noexcept
+        {
+            return EvaluateEquationFluxRows<model, ReconstructionForm::Modal, width, 2, 9>(
+                a.request, a.equation, a.boundary, a.flux, a.worker,
+                a.owned.CompactRows<width>(), a.remote.CompactRows<width>(),
+                a.destination.CompactRows<width>(), a.low.CompactRows<width>(), a.region,
+                a.scratch, a.first, a.last, a.faces);
+        }
+
         template <class Stencil>
         FluxRowsKernelT<Stencil> SelectFlux(const EquationRHSRequestT<Stencil> &r, const EquationSystem &equation,
                                             EquationLayoutView<const real> owned, EquationLayoutView<const real> remote,
@@ -22,12 +32,28 @@ namespace DNDS::Cauchy::CPU
         {
             const auto form = r.firstOrder || (r.direct && !r.linear) ? ReconstructionForm::MeanOnly : r.direct ? ReconstructionForm::DirectGradient
                                                                                                                 : ReconstructionForm::Modal;
-            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
-                if (!r.genericFluxOracle && owned.CompactHostTable(r.width) && remote.CompactHostTable(r.width) &&
-                    dest.CompactHostTable(r.width) && low.CompactHostTable(r.width) && CompactFluxOperands(r, form))
-                    if (const auto run = FindCPUFluxShape(ResolveEquationPhysicsProfile(equation), form, r.width, r.dimension,
-                                                          form == ReconstructionForm::Modal ? r.modes : 0))
+            if (!r.genericFluxOracle && owned.CompactHostTable(r.width) && remote.CompactHostTable(r.width) &&
+                dest.CompactHostTable(r.width) && low.CompactHostTable(r.width) && CompactFluxOperands(r, form))
+            {
+                const auto profile = ResolveEquationPhysicsProfile(equation);
+                const auto run = FindCPUFluxShape(profile, form, r.width, r.dimension,
+                                                  form == ReconstructionForm::Modal ? r.modes : 0);
+                if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                {
+                    if (run)
                         return run;
+                }
+                else if constexpr (std::is_same_v<Stencil, CartesianFiniteVolumeStencilView<2>>)
+                {
+                    if (run && form == ReconstructionForm::Modal && r.dimension == 2 && r.modes == 9)
+                    {
+                        if (profile == EquationPhysicsProfile::PerfectGas && r.width == 5)
+                            return CartesianModalFlux<EquationPhysicsProfile::PerfectGas, 5>;
+                        if (profile == EquationPhysicsProfile::ACM && r.width == 4)
+                            return CartesianModalFlux<EquationPhysicsProfile::ACM, 4>;
+                    }
+                }
+            }
             return GenericFluxRows<Stencil>;
         }
 

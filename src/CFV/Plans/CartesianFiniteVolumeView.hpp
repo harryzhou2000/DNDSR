@@ -129,6 +129,16 @@ namespace DNDS::CFV
             const index own = parents[side], rawOther = parents[1 - side];
             const bool boundary = rawOther == UnInitIndex || !topology.IsActive(rawOther);
             const real ownVolume = GetCellVol(own);
+            if (!axisymmetric)
+            {
+                // Tangential offsets on split patches and periodic translations
+                // do not affect normal separation in the orthonormal root frame.
+                const real sideLength = mesh.CellSide(own);
+                const real projection = boundary ? sideLength : .5 * (sideLength + mesh.CellSide(rawOther));
+                const real scale = 2 * (boundary ? ownVolume : std::fmin(ownVolume, GetCellVol(rawOther))) / GetFaceArea(face);
+                const real distance = std::fmax(.25 * scale, std::fmin(2 * scale, projection));
+                return boundary ? .5 * distance : distance;
+            }
             real area = 0;
             Geom::tPoint center = Geom::tPoint::Zero();
             for (index q = FaceQuadratureBegin(face); q < FaceQuadratureEnd(face); ++q)

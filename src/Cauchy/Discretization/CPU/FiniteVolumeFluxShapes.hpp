@@ -14,7 +14,8 @@ namespace DNDS::Cauchy::CPU
     /// The fixed catalog requires the actual parent pitch for every projected
     /// operand. A segmented or independently laid out coefficient field uses
     /// the same numerical body with its original dynamic descriptors.
-    inline bool CompactFluxOperands(const EquationRHSRequest &r, ReconstructionForm form)
+    template <class Stencil>
+    inline bool CompactFluxOperands(const EquationRHSRequestT<Stencil> &r, ReconstructionForm form)
     {
         if (!CompactFluxTable(r.faceValues, r.width) || (r.produceLow && !CompactFluxTable(r.lowFaceValues, r.width)))
             return false;
