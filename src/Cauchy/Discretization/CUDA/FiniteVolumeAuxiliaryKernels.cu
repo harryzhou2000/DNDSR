@@ -25,7 +25,7 @@ namespace DNDS::Cauchy::CUDA
                 return point.Auxiliary(input.acm(0, 0), input.hasWall ? input.wallMean(iCell, 0) : 1);
             else
                 return point.Auxiliary(input.parameters(0, 0), input.hasWall ? input.wallMean(iCell, 0) : 1,
-                                       shield ? input.cellLength(iCell, 0) : 0, shield);
+                                       shield ? input.CellLength(iCell) : 0, shield);
         }
         template <int Components, bool Mechanical = false>
         __global__ void Means(AuxiliaryStateInput input, AuxiliaryOutput output, AuxiliaryOutput viscosity, AuxiliaryStatus status, index first, index end)
@@ -287,13 +287,22 @@ namespace DNDS::Cauchy::CUDA
     {
         state.Validate(context.device);
         R::ValidateViewDevices(context.device, output, viscosity, status, state.cellLength);
+        if (state.cartesianLevelColumn)
+        {
+            state.cartesianLengthKeys.ValidateDevice(context.device);
+            DNDS_check_throw_info((state.cartesianLevelColumn == 2 || state.cartesianLevelColumn == 3) &&
+                                      state.cartesianLengthKeys.Width() == state.cartesianLevelColumn + 1 &&
+                                      std::isfinite(state.cartesianLengthSide) && state.cartesianLengthSide > 0,
+                                  "invalid Cartesian auxiliary cell length projection");
+        }
         R::CheckKernelArgumentBudget<AuxiliaryStateInput, AuxiliaryOutput, AuxiliaryOutput, AuxiliaryStatus, index, index>();
         DNDS_check_throw_info(first >= 0 && first <= end && end <= state.mean.RowCount() && status.RowCount() >= end &&
                                   (!end || output.RowCount() || viscosity.RowCount()) &&
                                   (!output.RowCount() || (output.RowCount() >= end && output.Width() == 3)) &&
                                   (!viscosity.RowCount() || (viscosity.RowCount() >= end && (viscosity.Width() == 1 ||
                                                                                              (viscosity.Width() == 2 && !state.acm.RowCount() && state.components > 5 &&
-                                                                                              state.hasWall && state.hasGradient && state.cellLength.RowCount() >= end && state.cellLength.Width() == 1)))),
+                                                                                              state.hasWall && state.hasGradient && state.CellLengthRows() >= end &&
+                                                                                              (state.cartesianLevelColumn || state.cellLength.Width() == 1))))),
                               "CUDA auxiliary mean range/shape mismatch");
         if (first == end)
             return;

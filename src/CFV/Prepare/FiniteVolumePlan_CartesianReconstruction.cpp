@@ -1,4 +1,5 @@
 #include "CFV/Detail/CartesianReconstruction.hpp"
+#include "CFV/Detail/CartesianRadialReconstructionKernels.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 
@@ -17,17 +18,13 @@ namespace DNDS::CFV
             metrics.Validate();
             settings.Validate();
             DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
-            DNDS_check_throw_info(!packRaw &&
-                                      !settings.storage.Raw() && !settings.storage.PackedRawB() && !settings.storage.PackedInverse() &&
-                                      settings.storage.aosRowPadding == 1 && settings.storage.allocationAlignmentBytes == 0,
-                                  "Cartesian shared reconstruction requires FP64 shared operators");
             DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
                                   "Cartesian reconstruction requires matching cell/face quadrature orders"); });
         // Exact agreement precedes publication and every transfer; valid but
         // different rules/weights on adjacent ranks cannot silently coexist.
         nlohmann::ordered_json controls;
         communication->LocalStage([&]
-                                  { controls = settings; controls["capabilities"] = capabilities.Mask(); });
+                                  { controls = settings; controls["capabilities"] = capabilities.Mask(); controls["pack_raw_on_host"] = packRaw; });
         Geom::Setup::AgreeControl(communication, controls.dump());
         communication->LocalStage([&]
                                   { std::visit([&](const auto &geometry)
@@ -45,6 +42,54 @@ namespace DNDS::CFV
                     auto payload = std::make_shared<Detail::CartesianReconstructionData>(
                         Detail::CartesianReconstructionBank<dim>::Build(topology, settings, geometry.faceRule, capabilities,
                                                                        metrics._data->options.wbapMirrorZones));
+                    if (metric.axisymmetric)
+                    {
+                        Detail::CartesianRadialReconstructionParameters recipe;
+                        recipe.functional = Math::EffectiveReconstructionFunctional(settings.functional, settings.HQMWeights);
+                        recipe.bcWeight = settings.bcWeight;
+                        recipe.relativeCutoff = settings.svdTolerance;
+                        recipe.absoluteCutoff = settings.svdAbsoluteTolerance;
+                        recipe.raw = settings.storage.Raw();
+                        recipe.rawBFP32 = packRaw && settings.storage.PackedRawB();
+                        recipe.inverseFP32 = packRaw && settings.storage.PackedInverse();
+                        recipe.inverseTriangle = settings.storage.inverseTriangle;
+                        payload->radialParameters = R::Array<Detail::CartesianRadialReconstructionParameters>(R::RowLayout::Dense(1, 1));
+                        { auto write = payload->radialParameters.Write(); write.View()(0, 0) = recipe; }
+                        const auto shared = std::get<Detail::CartesianReconstructionBank<dim>>(payload->bank).AcquireRead();
+                        index classes = 0;
+                        for (index row = 0; row < shared.View().boundaryZones.RowCount(); ++row)
+                            classes = std::max(classes, index(shared.View().boundaryZones(row, 1)));
+                        payload->radialBoundaryWeights = R::Array<real>(R::RowLayout::Dense(classes, 4));
+                        {
+                            auto write = payload->radialBoundaryWeights.Write();
+                            for (index row = 0; row < shared.View().boundaryZones.RowCount(); ++row)
+                            {
+                                const int zone = shared.View().boundaryZones(row, 0);
+                                const index target = index(shared.View().boundaryZones(row, 1)) - 1;
+                                const auto found = settings.boundaryZoneWeights.find(zone);
+                                const auto &weights = found == settings.boundaryZoneWeights.end() ? settings.boundaryDerivativeWeights : found->second;
+                                for (int order = 0; order < 4; ++order) write.View()(target, order) = weights[order];
+                            }
+                        }
+                        const auto palette = payload->radialBoundaryWeights.Read();
+                        const bool needsOperator = capabilities.sweeps || capabilities.linearSystem ||
+                            capabilities.localPreconditioner || capabilities.inverseDiagnostics;
+                        for (index cell = 0; needsOperator && cell < mesh.ownedCells; ++cell)
+                            if (topology.IsActive(cell))
+                            {
+                                Detail::CartesianRadialReconstructionRow<dim> row;
+                                DNDS_check_throw_info(row.PrepareCell(metric, shared.View(), recipe, palette.View(), cell,
+                                    capabilities.sweeps || capabilities.localPreconditioner || capabilities.inverseDiagnostics),
+                                    "radial Cartesian reconstruction has an invalid/nonconvergent physical operator");
+                            }
+                        payload->radialParameters.SetName("CFV/Cartesian/radialParameters", DNDS_ALLOCATION_SITE());
+                        payload->radialBoundaryWeights.SetName("CFV/Cartesian/radialBoundaryWeights", DNDS_ALLOCATION_SITE());
+                    }
+                    if (capabilities.sweeps && !metric.axisymmetric)
+                    {
+                        const auto bankRead = std::get<Detail::CartesianReconstructionBank<dim>>(payload->bank).AcquireRead();
+                        payload->sweeps.emplace(Detail::CartesianSweepStorage::Build(bankRead.View(), topology, settings.storage, packRaw));
+                    }
                     std::vector<LocalIndex> boundaries;
                     for (index cell = 0; cell < mesh.ownedCells; ++cell)
                         if (topology.IsActive(cell))
@@ -113,11 +158,23 @@ namespace DNDS::CFV
                         const auto numbering = metrics.Cells().ReadNumbering();
                         auto &summary = data->inverseDiagnostics;
                         summary.cells = 0;
+                        const auto radialRecipe = payload->radialParameters.Read();
+                        const auto radialPalette = payload->radialBoundaryWeights.Read();
                         for (index cell = 0; cell < mesh.ownedCells; ++cell)
                         {
                             if (!topology.IsActive(cell)) continue;
                             ++summary.cells;
-                            const auto spectrum = view.Diagnostics(view.Select(topology, cell));
+                            auto spectrum = HardEigen::SVDInverseDiagnostics{};
+                            if (metric.axisymmetric)
+                            {
+                                Detail::CartesianRadialReconstructionRow<dim> row;
+                                DNDS_check_throw_info(row.PrepareCell(metric, view, radialRecipe.View()(0, 0), radialPalette.View(), cell, true),
+                                    "radial Cartesian inverse diagnostics did not converge");
+                                const auto &diagnostics = row.diagnostics;
+                                spectrum = {diagnostics.modes, diagnostics.rank, diagnostics.relativeCutoff,
+                                    diagnostics.rawCondition, diagnostics.retainedCondition};
+                            }
+                            else spectrum = view.Diagnostics(view.Select(topology, cell));
                             const index rank = spectrum.rank, global = numbering.LocalToGlobal(cell);
                             summary.filteredCells += rank < data->n;
                             summary.discardedModes += data->n - rank;
@@ -167,6 +224,8 @@ namespace DNDS::CFV
                     payload->core.SetName("CFV/Cartesian/coreRows", DNDS_ALLOCATION_SITE());
                     payload->dependent.SetName("CFV/Cartesian/dependentRows", DNDS_ALLOCATION_SITE());
                     payload->basis.SetName("CFV/Cartesian/rootBasis", DNDS_ALLOCATION_SITE());
+                    if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner)
+                        Detail::PrepareCartesianLaunchDescriptor(metrics, *payload, R::ExecutionContext::Host());
                 } }, metrics._data->payload); });
         if (capabilities.inverseDiagnostics)
         {
@@ -196,6 +255,13 @@ namespace DNDS::CFV::Detail
         const auto &payload = *data->Cartesian();
         auto report = std::visit([](const auto &bank)
                                  { return bank.StorageReport(); }, payload.bank);
+        if (payload.sweeps)
+        {
+            auto sweeps = payload.sweeps->StorageReport();
+            report.tables.insert(report.tables.end(), sweeps.tables.begin(), sweeps.tables.end());
+            report.retainedPayloadBytes += sweeps.retainedPayloadBytes;
+            report.retainedAllocationBytes += sweeps.retainedAllocationBytes;
+        }
         const auto add = [&](const char *name, const auto &array)
         {
             using Value = typename std::decay_t<decltype(array)>::value_type;
@@ -211,6 +277,13 @@ namespace DNDS::CFV::Detail
         add("Cartesian/coreRows", payload.core);
         add("Cartesian/dependentRows", payload.dependent);
         add("Cartesian/rootBasis", payload.basis);
+        std::visit([&](const auto &descriptor)
+                   { if (descriptor.IsValid()) add("Cartesian/launchDescriptor", descriptor); }, payload.launchDescriptor);
+        if (payload.radialParameters.RowCount())
+        {
+            add("Cartesian/radialParameters", payload.radialParameters);
+            add("Cartesian/radialBoundaryPalette", payload.radialBoundaryWeights);
+        }
         if (payload.cachedDerivatives)
             add("Cartesian/referenceFaceBasis", payload.referenceFaceBasis);
         if (data->settings.SORInstead)
@@ -283,13 +356,16 @@ namespace DNDS::CFV::Detail
     {
         DNDS_check_throw_info(context.device == device && (device == R::Device::Host() || device.space == R::MemorySpace::CUDA),
                               "unsupported Cartesian reconstruction placement");
-        DNDS_check_throw_info(options.matrixPrecision == ReconstructionMatrixPrecision::FP64,
-                              "Cartesian shared reconstruction currently uses FP64 tables");
         DNDS_check_throw_info(!options.mesh &&
                                   options.basisDerivativeOrder >= 0 && options.basisDerivativeOrder <= data->settings.maxOrder,
                               "Cartesian reconstruction uses typed topology and arithmetic basis; legacy resident-array views are unavailable");
+        DNDS_check_throw_info(options.matrixPrecision == ReconstructionMatrixPrecision::FP64 ||
+                                  (options.matrixPrecision == ReconstructionMatrixPrecision::FP32 && !data->settings.storage.Raw()),
+                              "Cartesian FP32 precomputed-map placement cannot reinterpret raw B/inverse storage");
         auto capabilities = data->capabilities;
         capabilities.sweeps = capabilities.sweeps && options.sweeps;
+        DNDS_check_throw_info(capabilities.sweeps || options.matrixPrecision == ReconstructionMatrixPrecision::FP64,
+                              "matrix quantization requires resident Cartesian sweep maps");
         const bool changeCapabilities = capabilities.Mask() != data->capabilities.Mask();
         const bool sameDevice = device == data->metrics.Device();
         DNDS_check_throw_info(sameDevice || data->metrics.Device() == R::Device::Host(),
@@ -304,6 +380,8 @@ namespace DNDS::CFV::Detail
                                   metrics.FaceIntegrationOrder() == data->metrics.FaceIntegrationOrder() && metrics.SameBoundaryFlags(data->metrics),
                               "shared Cartesian metrics use a different effective integration rule");
         const auto &source = *data->Cartesian();
+        DNDS_check_throw_info(!sameDevice || source.sweepPrecision == options.matrixPrecision,
+                              "change Cartesian sweep precision by placing its retained host plan");
         {
             const auto read = metrics.AcquireRead(context);
             read.VisitTyped([&](const auto &view)
@@ -329,10 +407,13 @@ namespace DNDS::CFV::Detail
             const bool changeRetention = device != R::Device::Host() && bool(source.hostSource) != options.retainHostPayloads;
             if (!sharedMetrics && !changeRetention && !changeCapabilities)
                 return data;
-            if (changeRetention)
+            if (changeRetention || sharedMetrics)
             {
                 auto shallow = std::make_shared<CartesianReconstructionData>(source);
-                shallow->hostSource.reset();
+                if (changeRetention)
+                    shallow->hostSource.reset();
+                if (sharedMetrics && (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner))
+                    PrepareCartesianLaunchDescriptor(metrics, *shallow, context);
                 payload = std::move(shallow);
             }
             else
@@ -343,6 +424,22 @@ namespace DNDS::CFV::Detail
             std::shared_ptr<CartesianReconstructionData> placed;
             std::visit([&](const auto &bank)
                        { placed = std::make_shared<CartesianReconstructionData>(bank.Placed(device, context)); }, source.bank);
+            placed->sweepPrecision = options.matrixPrecision;
+            if (source.radialParameters.RowCount())
+            {
+                auto parameters = source.radialParameters.Clone();
+                {
+                    auto write = parameters.Write();
+                    write.View()(0, 0).rawBFP32 = data->settings.storage.PackedRawB();
+                    write.View()(0, 0).inverseFP32 = data->settings.storage.PackedInverse();
+                }
+                placed->radialParameters = parameters.To(device, context);
+            }
+            else
+                placed->radialParameters = source.radialParameters.To(device, context);
+            placed->radialBoundaryWeights = source.radialBoundaryWeights.To(device, context);
+            if (source.sweeps && capabilities.sweeps)
+                placed->sweeps.emplace(source.sweeps->Placed(device, context, options.matrixPrecision));
             placed->boundaryFaces = source.boundaryFaces.To(device, context);
             placed->core = source.core.To(device, context);
             placed->dependent = source.dependent.To(device, context);
@@ -356,6 +453,8 @@ namespace DNDS::CFV::Detail
             placed->identityAxes = source.identityAxes;
             if (options.retainHostPayloads)
                 placed->hostSource = data;
+            if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner)
+                PrepareCartesianLaunchDescriptor(metrics, *placed, context);
             payload = std::move(placed);
         }
         auto result = std::make_shared<ReconstructionData>(metrics, data->settings, capabilities, payload);

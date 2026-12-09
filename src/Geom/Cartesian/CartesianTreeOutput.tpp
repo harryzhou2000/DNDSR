@@ -8,14 +8,22 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     void CartesianTreeMesh<dim>::WriteVTKHDF(std::string filename, std::string series, double time,
         const VTKHDFArrayList &cellArrays, const Runtime::Array<uint8_t> &holes,
-        bool includeHoles, const VTKHDFSettings &settings) const
+        bool includeHoles, const VTKHDFSettings &settings,
+        std::shared_ptr<Runtime::CommunicationContext> outputContext) const
     {
         const auto &tree = Topology();
-        const MPIInfo mpi(tree.Context()->Communicator());
+        const auto context = outputContext ? std::move(outputContext) : tree.Context();
+        const MPIInfo mpi(context->Communicator());
+        context->LocalStage([&]
+        {
+            int relation = MPI_UNEQUAL;
+            DNDS_check_throw_info(MPI_Comm_compare(mpi.comm, tree.Context()->Communicator(), &relation) == MPI_SUCCESS &&
+                (relation == MPI_IDENT || relation == MPI_CONGRUENT), "Cartesian output communicator must retain the mesh rank order");
+        });
         constexpr index corners = 1 << dim;
         NativeMeshOutput output;
         const index cells = tree.OwnedCount(), points = CheckedSize::Multiply(cells, corners);
-        const auto offsets = Setup::GatherRankMetadata(tree.Context(), std::array<uint64_t, 1>{uint64_t(cells)});
+        const auto offsets = Setup::GatherRankMetadata(context, std::array<uint64_t, 1>{uint64_t(cells)});
         // Only O(P) counts are replicated, never keys or explicit coordinates.
         index global = 0, offset = 0;
         ArchiveProtocol::Local(mpi, [&]

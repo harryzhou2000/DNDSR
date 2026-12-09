@@ -32,7 +32,8 @@ namespace DNDS::Cauchy
                 {
                     DNDS_check_throw_info(owner->metrics.WallDistance(), "RANS source requires prepared wall distance");
                     walls.emplace(owner->metrics.WallDistance()->AcquireRead({owner->metrics.Device(), nullptr}));
-                    lengths.emplace(owner->metrics.CellMaxLenScale().Read({owner->metrics.Device(), nullptr}));
+                    if (!owner->metrics.IsCartesian())
+                        lengths.emplace(owner->metrics.CellMaxLenScale().Read({owner->metrics.Device(), nullptr}));
                 }
             }
         };

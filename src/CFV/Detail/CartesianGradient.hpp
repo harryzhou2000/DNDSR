@@ -3,6 +3,8 @@
 #include "CFV/Plans/GradientPlan.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
 #include "CFV/Plans/CartesianNumericalTopology.hpp"
+#include "CFV/Plans/CartesianRadialGeometry.hpp"
+#include "CFV/Math/SmallFilteredInverse.hpp"
 
 namespace DNDS::CFV::Detail
 {
@@ -18,6 +20,10 @@ namespace DNDS::CFV::Detail
         Runtime::Array<int32_t> boundaryPolicies;
         std::array<std::array<real, 3>, 3> inverseAxes{};
         bool identityAxes = true;
+        bool axisymmetric = false;
+        GradientMethod method = GradientMethod::GreenGauss;
+        LeastSquaresWeights leastSquares;
+        real relativeCutoff = 0;
         int dimension = 0;
         const void *publicationIdentity = nullptr;
         const void *activityIdentity = nullptr;
@@ -28,7 +34,7 @@ namespace DNDS::CFV::Detail
     template <int dim>
     CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<dim> &,
                                                  GradientMethod, real, LeastSquaresWeights,
-                                                 const std::vector<int> &, const std::vector<int> &);
+                                                 const std::vector<int> &, const std::vector<int> &, bool = false);
 
     /// Root periodicity translates coordinates but never rotates vectors.
     struct CartesianTranslationVectorFrame
@@ -51,8 +57,111 @@ namespace DNDS::CFV::Detail
         Runtime::ArrayView<const int32_t> boundaryPolicies;
         std::array<std::array<real, 3>, 3> inverseAxes{};
         bool identityAxes = true;
+        bool axisymmetric = false;
+        GradientMethod method = GradientMethod::GreenGauss;
+        LeastSquaresWeights leastSquares;
+        real relativeCutoff = 0;
         static constexpr int dimension = dim;
         CartesianTranslationVectorFrame periodic;
+        struct RadialWeights
+        {
+            std::array<real, 3 * Capacity> values{};
+            bool valid = false;
+        };
+        /// Bounded worker-local stencil, discarded after this cell. Radius/h
+        /// is continuous and is deliberately absent from the shared class key.
+        DNDS_DEVICE_CALLABLE RadialWeights PrepareRadialWeights(index cell) const
+        {
+            RadialWeights result;
+            if constexpr (dim != 2)
+                return result;
+            const auto faces = Faces(cell);
+            const int count = int(faces.size());
+            if (!count || count > Capacity)
+                return result;
+            const auto center = CartesianCellBarycenter<dim>(mesh, cell, true);
+            const real volume = mesh.CellVolume(cell) * mesh.CellCenter(cell)[1];
+            real design[Capacity * dim]{}, initial[dim * Capacity]{}, scales[Capacity]{};
+            for (rowsize slot = 0; slot < count; ++slot)
+            {
+                const index face = faces[slot], other = Other(cell, face, slot);
+                const unsigned side = Back(cell, face, slot) ? 0 : 1;
+                const auto rawPoint = mesh.FacePointInParent(face, side, {});
+                Geom::tPoint point = Geom::tPoint::Zero(), neighbor = Geom::tPoint::Zero(), normal = Geom::tPoint::Zero();
+                for (int d = 0; d < dim; ++d)
+                    point[d] = rawPoint[d];
+                if (other == UnInitIndex)
+                    neighbor = point;
+                else
+                {
+                    const auto bary = CartesianCellBarycenter<dim>(mesh, other, true);
+                    Geom::Cartesian::Point<dim> coordinate;
+                    for (int d = 0; d < dim; ++d)
+                        coordinate[d] = bary[d];
+                    const auto mapped = mesh.MapNeighborPoint(face, side, coordinate);
+                    for (int d = 0; d < dim; ++d)
+                        neighbor[d] = mapped[d];
+                }
+                const auto axis = mesh.IntegrationFaceKey(face).axis;
+                const auto map = mesh.FaceInParent(face, side);
+                for (int d = 0; d < dim; ++d)
+                    normal[d] = (map.boxSide % 2 ? 1 : -1) * mesh.root.axes[d][axis];
+                const auto displacement = neighbor - center;
+                const real length = displacement.norm();
+                const real area = mesh.FaceSide(face) * point[1];
+                if (!(length > 0) || !std::isfinite(length) || !std::isfinite(area) || area < 0)
+                    return result;
+                real scale = 1, fraction = 1;
+                if (method == GradientMethod::LeastSquares)
+                {
+                    scale = other == UnInitIndex && (BoundaryFlags(cell, face, slot) & 1u) ? 0 : (leastSquares.areaPower == 0 ? 1 : std::pow(area, .5 * leastSquares.areaPower)) * (leastSquares.distancePower == 0 ? 1 : std::pow(length, .5 * leastSquares.distancePower));
+                    if (!std::isfinite(scale) || scale < 0)
+                        return result;
+                }
+                if (other != UnInitIndex)
+                {
+                    const real own = std::abs((point - center).dot(normal)), donor = std::abs((neighbor - point).dot(normal));
+                    if (!(own + donor > 0))
+                        return result;
+                    fraction = method == GradientMethod::GGMP ? .5 : own / (own + donor);
+                }
+                scales[slot] = scale;
+                for (int d = 0; d < dim; ++d)
+                {
+                    design[slot + count * d] = scale * displacement[d];
+                    initial[d + dim * slot] = area / volume * fraction * normal[d];
+                }
+            }
+            Math::SmallInverseDiagnostics diagnostics;
+            if (method == GradientMethod::LeastSquares)
+            {
+                real inverse[dim * Capacity]{};
+                if (!Math::SmallFilteredInverse<Capacity, dim>(design, count, dim, inverse, relativeCutoff, 0, diagnostics) || diagnostics.rank != dim)
+                    return result;
+                for (int slot = 0; slot < count; ++slot)
+                    for (int d = 0; d < dim; ++d)
+                        result.values[3 * slot + d] = inverse[d + dim * slot] * scales[slot];
+            }
+            else
+            {
+                real correction[dim * dim]{}, inverse[dim * dim]{};
+                for (int j = 0; j < dim; ++j)
+                    for (int i = 0; i < dim; ++i)
+                        for (int slot = 0; slot < count; ++slot)
+                            correction[i + dim * j] += initial[i + dim * slot] * design[slot + count * j];
+                if (!Math::SmallFilteredInverse<dim>(correction, dim, dim, inverse, relativeCutoff, 0, diagnostics))
+                    return result;
+                for (int slot = 0; slot < count; ++slot)
+                    for (int i = 0; i < dim; ++i)
+                        for (int j = 0; j < dim; ++j)
+                            result.values[3 * slot + i] += inverse[i + dim * j] * initial[j + dim * slot];
+            }
+            for (real value : result.values)
+                if (!std::isfinite(value))
+                    return result;
+            result.valid = true;
+            return result;
+        }
         DNDS_DEVICE_CALLABLE CartesianNumericalTopologyView<dim> Topology() const { return {mesh, activeFaces}; }
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return activeFaces.IsActive(cell); }
         DNDS_DEVICE_CALLABLE unsigned BoundaryFlags(index cell, index face, rowsize slot) const
@@ -195,6 +304,13 @@ namespace DNDS::CFV::Detail
             for (int i = 0; i < dim; ++i)
                 for (int j = 0; j < dim; ++j)
                     result[i] += mesh.root.axes[i][j] * half * reference[j];
+            if (axisymmetric)
+            {
+                const auto center = mesh.CellCenter(cell);
+                const auto bary = CartesianCellBarycenter<dim>(mesh, cell, true);
+                for (int d = 0; d < dim; ++d)
+                    result[d] -= bary[d] - center[d];
+            }
             return result;
         }
     };

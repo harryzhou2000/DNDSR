@@ -67,35 +67,52 @@ namespace DNDS::Cauchy::CUDA
         bool fullBlock = false, cellInputs = false, rowMajorBlocks = false;
         bool constitutive = true;
         real scale = 1;
+        DNDS_DEVICE_CALLABLE real CellLength(index cell) const { return lengths(cell, 0); }
     };
     template <class Geometry>
     struct SourceRequestT : SourceRequest
     {
         Geometry geometry;
+        DNDS_DEVICE_CALLABLE real CellLength(index cell) const { return VolumeSourceCellLength(geometry, this->lengths, cell); }
     };
     namespace Detail
     {
+        /// Source kernel projection excludes stored-mesh prefix, weights,
+        /// and modal caches: the arithmetic provider already contains them.
+        /// Passed by value without an allocation/upload for each source pass.
         template <int dim>
-        struct CartesianBodySourceRequest
+        struct CartesianSourceRequest
         {
-            CFV::CartesianFiniteVolumeCellView<dim> cells;
-            Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> solid;
             decltype(SourceRequest::parameters) parameters;
             decltype(SourceRequest::acm) acm;
-            SourceInput means;
-            decltype(SourceRequest::output) output, lowOutput, preparedDerivative;
-            SourceStatus status;
+            SourceInput means, samples, coefficients;
+            std::array<SourceGradient, 3> gradients;
+            SourceScalar wallMean;
+            CFV::SampledScalarRows<const real> wallPoints;
+            decltype(SourceRequest::output) output, preparedDerivative, lowOutput;
             BodyForcingParameters forcing;
+            SourceStatus status;
             SourceEvaluation evaluation = SourceEvaluation::QuadratureResidual;
-            bool fullBlock = false, rowMajorBlocks = false;
+            bool fullBlock = false, cellInputs = false, rowMajorBlocks = false, constitutive = true;
             real scale = 1;
-            static constexpr bool constitutive = false;
-            DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return cells.IsActive(cell); }
-            DNDS_DEVICE_CALLABLE real CellVolume(index cell) const { return cells.GetCellVol(cell); }
-            DNDS_DEVICE_CALLABLE real BodyForcingWeight(index cell) const { return solid.RowCount() ? solid(cell, 0).Chi() : 0; }
+            CartesianVolumeSourceGeometry<dim> geometry;
+            static CartesianSourceRequest From(const SourceRequestT<CartesianVolumeSourceGeometry<dim>> &source)
+            {
+                return {source.parameters, source.acm, source.means, source.samples, source.coefficients,
+                        source.gradients, source.wallMean, source.wallPoints, source.output, source.preparedDerivative,
+                        source.lowOutput, source.forcing, source.status, source.evaluation, source.fullBlock,
+                        source.cellInputs, source.rowMajorBlocks, source.constitutive, source.scale, source.geometry};
+            }
+            DNDS_DEVICE_CALLABLE real CellLength(index cell) const
+            {
+                return VolumeSourceCellLength(geometry, SourceScalar{}, cell);
+            }
         };
         template <int dim>
-        DNDS_DEVICE_CALLABLE const CartesianBodySourceRequest<dim> &SourceGeometry(const CartesianBodySourceRequest<dim> &request) { return request; }
+        DNDS_DEVICE_CALLABLE const CartesianVolumeSourceGeometry<dim> &SourceGeometry(const CartesianSourceRequest<dim> &request)
+        {
+            return request.geometry;
+        }
         DNDS_DEVICE_CALLABLE inline LegacyVolumeSourceGeometry SourceGeometry(const SourceRequest &request)
         {
             return {request.cells, request.offsets, request.weights, request.basis};

@@ -1032,7 +1032,7 @@ namespace DNDS::CFV
     {
         DNDS_check_throw_info(_identity, "reconstruction plan is empty");
         if (_data && _data->IsCartesian())
-            return _data->capabilities.sweeps && kernel == ReconstructionDeviceKernel::FP64;
+            return Detail::CartesianSupportsKernel(_data, kernel);
         if (!_device)
             return kernel == ReconstructionDeviceKernel::FP64;
         if (!_device->capabilities.sweeps)

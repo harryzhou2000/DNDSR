@@ -153,6 +153,7 @@ TEST_CASE("Cartesian FV admits arithmetic facilities and rejects unsupported pro
     const auto space = T::Space<2>(T::D::SfcOrdering::Morton, false);
     for (int request = 0; request < 7; ++request)
     {
+        CAPTURE(request);
         F::FiniteVolumeMetricOptions options;
         if (request == 0)
             options.axisymmetric = true;
@@ -168,7 +169,27 @@ TEST_CASE("Cartesian FV admits arithmetic facilities and rejects unsupported pro
             options.integrationOrder = 0;
         if (request == 6)
             options.wallDistance.emplace();
-        if (request == 2)
+        if (request == 1)
+        {
+            const auto plan = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
+            CHECK(plan.CellSmoothScaleIterations() == 1);
+            CHECK(plan.CellSmoothScaleFactors().RowCount() == 0);
+            options.nIterCellSmoothScale = -1;
+            CHECK_THROWS(F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options));
+        }
+        else if (request == 6)
+        {
+            const auto plan = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
+            REQUIRE(plan.WallDistance().has_value());
+            const auto wall = plan.WallDistance()->AcquireRead();
+            const auto view = wall.HostView();
+            REQUIRE(view.cellMean.RowCount() == plan.NumCellProc());
+            for (DNDS::index cell = 0; cell < plan.NumCellProc(); ++cell)
+                CHECK(view.cellMean(cell, 0) == doctest::Approx(DNDS::veryLargeReal));
+            options.wallDistance->minimumDistance = -1;
+            CHECK_THROWS(F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options));
+        }
+        else if (request == 2)
         {
             const auto plan = F::FiniteVolumePlan::ConstructMetrics(DNDS::Geom::MeshFacade(space), options);
             options.wbapMirrorZones = {7, 7};

@@ -34,6 +34,44 @@ namespace DNDS::Cauchy
             else
                 origins[path] = source;
         }
+        // Dynamic array entries have no exemplar in an empty schema-default
+        // vector. Complete their typed object defaults before deserialization,
+        // retaining explicit leaves and their original configuration provenance.
+        void CompleteObjectDefaults(Json &value, const Json &defaults, const std::string &path, Origins &origins)
+        {
+            DNDS_check_throw_info(value.is_object(), "Cauchy configuration object required at " + path);
+            if (!defaults.empty())
+                origins.erase(path);
+            for (const auto &[key, child] : defaults.items())
+            {
+                const auto childPath = path + "/" + Escape(key);
+                if (!value.contains(key))
+                {
+                    value[key] = child;
+                    Origin(child, childPath, "schema default", origins);
+                }
+                else if (child.is_object() && value[key].is_object())
+                    CompleteObjectDefaults(value[key], child, childPath, origins);
+            }
+        }
+        void CompleteArrayDefaults(Json &value, const Json &elementDefaults, const std::string &path, Origins &origins)
+        {
+            DNDS_check_throw_info(value.is_array(), "Cauchy configuration array required at " + path);
+            for (size_t i = 0; i < value.size(); ++i)
+                CompleteObjectDefaults(value[i], elementDefaults, path + "/" + std::to_string(i), origins);
+        }
+        void CompleteCartesianArrayDefaults(Json &settings, const std::string &path, Origins &origins)
+        {
+            auto &cartesian = settings.at("mesh").at("cartesian");
+            const auto base = path + "/mesh/cartesian";
+            CompleteArrayDefaults(cartesian.at("sizeRegions"), CartesianSizeRegionSettings{}, base + "/sizeRegions", origins);
+            CompleteArrayDefaults(cartesian.at("solids"), CartesianSolidRegionSettings{}, base + "/solids", origins);
+            auto &bodies = cartesian.at("wall").at("bodies");
+            CompleteArrayDefaults(bodies, CartesianWallBodySettings{}, base + "/wall/bodies", origins);
+            for (size_t i = 0; i < bodies.size(); ++i)
+                CompleteArrayDefaults(bodies[i].at("patches"), CartesianWallSelectorSettings{},
+                                      base + "/wall/bodies/" + std::to_string(i) + "/patches", origins);
+        }
         std::string CanonicalInputKey(const std::string &path, const std::string &key)
         {
             constexpr std::string_view suffix = "/numerics/riemann";
@@ -192,6 +230,7 @@ namespace DNDS::Cauchy
                     condition["profile"] = std::move(profile);
                 }
             }
+            CompleteCartesianArrayDefaults(settings, path + "/settings", data->provenance);
             Json resolved{{"name", source.at("name")}, {"ranks", source.value("ranks", allRanks)}, {"settings", std::move(settings)}};
             Origin(resolved["name"], path + "/name", "domain descriptor", data->provenance);
             Origin(resolved["ranks"], path + "/ranks", "domain descriptor", data->provenance);
@@ -254,6 +293,8 @@ namespace DNDS::Cauchy
             auto &resolved = data->root["domains"][iDomain];
             Allowed(resolved, {"name", "ranks", "settings"}, "/domains");
             Config::ValidatePartialJsonSchema(resolved.at("settings"), schema, "/domains/settings");
+            // A CLI array replacement can introduce fresh partial entries.
+            CompleteCartesianArrayDefaults(resolved["settings"], "/domains/" + std::to_string(iDomain) + "/settings", data->provenance);
             auto &numerics = resolved["settings"]["numerics"];
             const auto p1Path = "/domains/" + std::to_string(iDomain) + "/settings/numerics/p1Limiter";
             const auto limiterPath = "/domains/" + std::to_string(iDomain) + "/settings/numerics/limiter";
@@ -339,6 +380,7 @@ namespace DNDS::Cauchy
             domain.settings.checkpointFullMesh = data->output.checkpointFullMesh;
             domain.settings.restartCheckCoordinates = data->output.restartCheckCoordinates;
             domain.settings.visualizationSharedMesh = data->output.visualizationSharedMesh;
+            domain.settings.visualizationIncludeHoles = data->output.visualizationIncludeHoles;
             domain.settings.visualizationChunkSize = data->output.hdfChunkSize;
             domain.settings.visualizationBitshuffleLZ4 = data->output.hdfBitshuffleLZ4;
             domain.settings.visualizationCompression = data->output.hdfCompression;

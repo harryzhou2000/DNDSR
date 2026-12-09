@@ -1,6 +1,10 @@
 #pragma once
 
 #include "CFV/Detail/CartesianReconstructionBank.hpp"
+#include "CFV/Detail/CartesianSweepStorage.hpp"
+#include "CFV/Detail/CartesianReconstructionLaunchView.hpp"
+#include "CFV/Detail/CartesianRadialReconstructionKernels.hpp"
+#include "DNDS/Math/ComputeScalar.hpp"
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "DNDS/Runtime/Array/ArrayView.hpp"
@@ -26,6 +30,10 @@ namespace DNDS::CFV::Detail
     {
         CartesianFiniteVolumeView<dim> geometry;
         CartesianReconstructionBankView<dim> bank;
+        CartesianSweepView sweep;
+        Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
+        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
+        Runtime::ArrayView<const real> radialBoundaryWeights;
         Runtime::ArrayView<const LocalIndex> boundaryFaces;
         Runtime::ArrayView<const index> selected;
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
@@ -36,6 +44,9 @@ namespace DNDS::CFV::Detail
         SpanView<const WorkerRowRanges> workers;
         SpanView<const LocalIndex> coreFirstPosition;
         index components = 0, count = 0, coreCount = 0;
+        ReconstructionDeviceKernel kernel = ReconstructionDeviceKernel::FP64;
+        int cudaSweepThreads = 0, cudaSweepBlocks = 0;
+        bool quantizedSweepMaps = false;
         real relaxation = 1;
         bool all = true, resetStatus = true, sor = false, coreFirst = false, core = false, limited = false;
 
@@ -49,7 +60,7 @@ namespace DNDS::CFV::Detail
             return coreFirst ? index(coreFirstPosition[cell]) : cell;
         }
 
-        template <bool Ordered, bool Limited>
+        template <bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
         DNDS_DEVICE_CALLABLE bool SweepCell(index cell, WorkerRowRanges worker = {}) const
         {
             if (!geometry.IsActive(cell))
@@ -73,11 +84,13 @@ namespace DNDS::CFV::Detail
                     }
                     return true;
                 }
+            if (geometry.axisymmetric)
+                return CartesianRadialSweep<Ordered, Limited, Compute, FullAccumulation>(*this, cell, worker);
             const auto entry = bank.Select(topology, cell);
             const auto faces = topology.Faces(cell);
             for (index component = 0; component < components; ++component)
             {
-                real rhs[19]{};
+                Compute rhs[19]{};
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
                     const index face = faces[slot], neighbor = topology.Other(cell, face, rowsize(slot));
@@ -86,7 +99,6 @@ namespace DNDS::CFV::Detail
                     if (neighbor == cell)
                         continue;
                     const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
-                    const real faceMeasure = bank.FaceMeasure(entry, ordinal);
                     if (neighbor != UnInitIndex)
                     {
                         bool completed = false;
@@ -94,11 +106,12 @@ namespace DNDS::CFV::Detail
                             completed = worker.Contains(neighbor) && Position(neighbor) < Position(cell);
                         for (int i = 0; i < bank.modes; ++i)
                         {
-                            rhs[i] += bank.Mean(entry, ordinal, i, faceMeasure) * (mean(neighbor, component) - mean(cell, component));
+                            rhs[i] += DNDS::Math::ScalarCast<Compute>(sweep.Mean(entry, ordinal, i)) *
+                                      (DNDS::Math::ScalarCast<Compute>(mean(neighbor, component)) - DNDS::Math::ScalarCast<Compute>(mean(cell, component)));
                             for (int j = 0; j < bank.modes; ++j)
-                                rhs[i] += bank.Coupling(entry, ordinal, i, j, faceMeasure) *
-                                          (completed ? output(neighbor, bank.modes * component + j)
-                                                     : coefficients(neighbor, bank.modes * component + j));
+                                rhs[i] += DNDS::Math::ScalarCast<Compute>(sweep.Coupling(entry, ordinal, i, j)) *
+                                          DNDS::Math::ScalarCast<Compute>(completed ? output(neighbor, bank.modes * component + j)
+                                                                                    : coefficients(neighbor, bank.modes * component + j));
                         }
                     }
                     else
@@ -116,19 +129,37 @@ namespace DNDS::CFV::Detail
                             return false;
                         for (index q = 0; q < geometry.faceRule.RowCount(); ++q)
                             for (int i = 0; i < bank.modes; ++i)
-                                rhs[i] += bank.Injection(entry, ordinal, q, i, faceMeasure) *
-                                          (boundary(first * geometry.faceRule.RowCount() + q, component) - mean(cell, component));
+                                rhs[i] += DNDS::Math::ScalarCast<Compute>(sweep.Injection(entry, ordinal, q, i)) *
+                                          (DNDS::Math::ScalarCast<Compute>(boundary(first * geometry.faceRule.RowCount() + q, component)) - DNDS::Math::ScalarCast<Compute>(mean(cell, component)));
                     }
                 }
                 for (int i = 0; i < bank.modes; ++i)
                 {
-                    real value = 0;
-                    for (int j = 0; j < bank.modes; ++j)
-                        value += bank.Inverse(entry, i, j) * rhs[j];
-                    value = scale * value + (1 - relaxation) * coefficients(cell, bank.modes * component + i);
-                    if constexpr (Limited)
-                        if (penalty > 0)
-                            value += relaxation * penalty * target(cell, bank.modes * component + i);
+                    Compute correction = rhs[i];
+                    if (sweep.raw)
+                    {
+                        correction = DNDS::Math::ScalarCast<Compute>(0);
+                        for (int j = 0; j < bank.modes; ++j)
+                            correction += DNDS::Math::ScalarCast<Compute>(sweep.Inverse(entry, i, j)) * rhs[j];
+                    }
+                    real value;
+                    if constexpr (FullAccumulation)
+                    {
+                        const auto r = DNDS::Math::ScalarCast<Compute>(relaxation), p = DNDS::Math::ScalarCast<Compute>(penalty);
+                        Compute result = r * (DNDS::Math::ScalarCast<Compute>(1) - p) * correction +
+                                         (DNDS::Math::ScalarCast<Compute>(1) - r) * DNDS::Math::ScalarCast<Compute>(coefficients(cell, bank.modes * component + i));
+                        if constexpr (Limited)
+                            if (penalty > 0)
+                                result += r * p * DNDS::Math::ScalarCast<Compute>(target(cell, bank.modes * component + i));
+                        value = DNDS::Math::ScalarCast<real>(result);
+                    }
+                    else
+                    {
+                        value = scale * DNDS::Math::ScalarCast<real>(correction) + (1 - relaxation) * coefficients(cell, bank.modes * component + i);
+                        if constexpr (Limited)
+                            if (penalty > 0)
+                                value += relaxation * penalty * target(cell, bank.modes * component + i);
+                    }
                     if (!std::isfinite(value))
                         return false;
                     output(cell, bank.modes * component + i) = value;
@@ -137,11 +168,11 @@ namespace DNDS::CFV::Detail
             return true;
         }
 
-        template <bool Ordered, bool Limited = false>
+        template <bool Ordered, bool Limited = false, class Compute = real, bool FullAccumulation = false>
         DNDS_DEVICE_CALLABLE bool Sweep(index row) const
         {
             if constexpr (!Ordered)
-                return SweepCell<false, Limited>(all ? row : selected(row, 0));
+                return SweepCell<false, Limited, Compute, FullAccumulation>(all ? row : selected(row, 0));
             else
             {
                 const auto worker = workers[row];
@@ -160,7 +191,7 @@ namespace DNDS::CFV::Detail
                         const auto range = run == 0 ? worker.first : worker.second;
                         for (index cell = range.begin; cell < range.end; ++cell)
                             if ((!coreFirst || (coreFirstPosition[cell] < coreCount) == corePhase) &&
-                                !SweepCell<true, Limited>(cell, worker))
+                                !SweepCell<true, Limited, Compute, FullAccumulation>(cell, worker))
                                 return false;
                     }
                 }
@@ -187,8 +218,13 @@ namespace DNDS::CFV::Detail
             {
                 real value = derivative ? 0 : mean(cell, component);
                 for (int mode = 0; mode < basis(0, 0).basis.size - 1; ++mode)
-                    value += basis(0, 0).template ReconstructionDerivative<IdentityFrame>(derivative, mode, point) *
-                             coefficients(cell, (basis(0, 0).basis.size - 1) * component + mode);
+                {
+                    real term = basis(0, 0).template ReconstructionDerivative<IdentityFrame>(derivative, mode, point);
+                    if (!derivative && geometry.axisymmetric)
+                        term += basis(0, 0).Moment(mode + 1) - basis(0, 0).RadialMoment(mode + 1,
+                                                                                        center[1], geometry.GetCellScale(cell), CartesianRadialDirection<dim>(geometry.mesh));
+                    value += term * coefficients(cell, (basis(0, 0).basis.size - 1) * component + mode);
+                }
                 if (!std::isfinite(value))
                     return false;
                 output(row, component) = value;

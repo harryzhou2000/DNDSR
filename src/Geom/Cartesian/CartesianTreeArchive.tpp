@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Geom/IO/ArchiveProtocol.hpp"
+#include "CartesianTreeArchiveData.hpp"
 
 namespace DNDS::Geom::Cartesian
 {
@@ -20,25 +20,12 @@ namespace DNDS::Geom::Cartesian
             const auto read = holes.Read();
             for (index row = 0; row < holes.RowCount(); ++row)
                 DNDS_check_throw_info(read.View()(row, 0) <= 1, "tree archive hole flags must be binary");
-            encoded = nlohmann::json{{"schema", "DNDS.CartesianTreeMesh"}, {"version", 2}, {"dimension", dim},
-                {"height", tree.Topology().Height()}, {"ordering", uint64_t(tree.Codec().Ordering())},
-                {"key_layout", "uint32 anchors[dimension],level"}, {"balance", int(balance)},
-                {"generation", tree.Generation()}, {"origin", Root().origin}, {"axes", Root().axes},
-                {"side", Root().side}, {"boundary_zones", BoundaryZones()}, {"periodic_mask", Periodic().Mask()},
-                {"writer_ranks", mpi.size}, {"hole_convention", "0=active,1=hole"}}.dump();
+            encoded = TreeArchiveDetail::Metadata<dim>(tree.Topology().Height(), tree.Codec().Ordering(), balance,
+                tree.Generation(), Root(), BoundaryZones(), Periodic().Mask(), mpi.size);
         });
         Runtime::Detail::IOAgree(encoded, mpi, false);
         DNDS_check_throw_info(Periodic().IsBalanced(tree, balance), "cannot archive a tree violating its declared balance");
-        Runtime::Detail::SerializerPath path(serializer);
-        ArchiveProtocol::IO(mpi, serializer, [&]
-        {
-            serializer->CreatePath(name);
-            serializer->GoToPath(name);
-            serializer->WriteString("metadata_json", encoded);
-            if (serializer->IsPerRank()) serializer->WriteInt("writer_rank", mpi.rank);
-            Runtime::WriteArray(tree.OwnedKeys(), serializer, "leaf_keys", mpi);
-            Runtime::WriteArray(holes, serializer, "holes", mpi);
-        });
+        TreeArchiveDetail::WriteCaptured(mpi, serializer, name, encoded, tree.OwnedKeys(), holes);
     }
 
     template <int dim>

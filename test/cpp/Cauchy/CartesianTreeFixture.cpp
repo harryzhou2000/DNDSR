@@ -1,4 +1,5 @@
 #include "CartesianTreeFixture.hpp"
+#include "Geom/Quadratures/Quadrature.hpp"
 #include <set>
 
 namespace CartesianTreeCauchyTest
@@ -234,9 +235,16 @@ namespace CartesianTreeCauchyTest
 
     std::vector<Point> Centers(const C::FiniteVolume &fv)
     {
+        // The domain may have placed its metrics on a GPU. Evaluate the
+        // reference centers on the original host geometry for the oracle.
+        const auto read = fv.PreparedGeometry().MeshFacade().AcquireRead();
+        const auto mesh = read.HostView();
         std::vector<Point> result;
         for (I cell = 0; cell < fv.Metrics().NumCellProc(); ++cell)
-            result.push_back(fv.Metrics().GetCellCent(cell));
+        {
+            const G::Elem::Quadrature rule(G::Elem::Element{mesh.CellType(cell)}, 1);
+            result.push_back(mesh.CellMap(cell, std::get<0>(rule.GetQuadraturePointInfo(0))).point);
+        }
         return result;
     }
 

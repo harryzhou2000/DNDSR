@@ -105,7 +105,14 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE real GetWeight(index q) const
         {
             DNDS_HD_assert(weighted && q >= 0 && q < TotalSamples());
-            return geometry.CellJacobian(q / rule.RowCount()) * rule(q % rule.RowCount(), 3);
+            const real weight = geometry.CellJacobian(q / rule.RowCount()) * rule(q % rule.RowCount(), 3);
+            if (!geometry.axisymmetric)
+                return weight;
+            const auto reference = ReferencePoint(q);
+            Geom::Cartesian::Point<dim> local;
+            for (int axis = 0; axis < dim; ++axis)
+                local[axis] = reference[axis];
+            return weight * geometry.CellPoint(q / rule.RowCount(), local)[1];
         }
         void ValidateDevice(Runtime::Device device) const
         {

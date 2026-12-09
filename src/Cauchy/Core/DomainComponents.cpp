@@ -1,6 +1,7 @@
 #include "Cauchy/Core/DomainComponents.hpp"
 #include "Cauchy/IO/BoundaryName.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
 #include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
@@ -101,7 +102,7 @@ namespace DNDS::Cauchy
                                                 const EquationSystem &equation, const DomainSettings &settings,
                                                 Diagnostics::SetupProgress progress)
         {
-            if (!equation.HasRANS())
+            if (!equation.HasRANS() || geometry.IsCartesian())
                 return geometry;
             const auto comm = geometry.Communicator();
             R::CommunicationDetail::AgreePolicy(comm, settings.implicit.collectiveChecks);
@@ -109,7 +110,6 @@ namespace DNDS::Cauchy
             R::CommunicationDetail::LocalStage(comm, settings.implicit.collectiveChecks, [&]
                                                {
                 geometry.Validate();
-                DNDS_check_throw_info(!geometry.IsCartesian(), "Cartesian RANS wall-distance integration is not yet supported");
                 mesh = geometry.UnstructuredOwner(); }, "invalid wall-distance source on another rank");
             mesh = EnsureDomainWallDistance(std::move(mesh), settings, progress);
             return PrepareUnstructuredDomainGeometry(std::move(mesh), comm, settings.implicit.collectiveChecks);
@@ -132,6 +132,7 @@ namespace DNDS::Cauchy
           finiteVolume(WithWallDistance(std::move(geometry), equation, settings, progress),
                        SpatialSettings(settings, time), equation, progress)
     {
+        ValidateDomainGeometry(finiteVolume, equation);
     }
 
     DomainState::DomainState(

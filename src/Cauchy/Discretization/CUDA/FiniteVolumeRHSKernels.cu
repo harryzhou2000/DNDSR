@@ -26,26 +26,33 @@ namespace DNDS::Cauchy::CUDA
                            RHSKernelControls controls, RHSFields fields, RHSFaceOutputs output, RHSIndices faces, bool requireGhost,
                            RHSFacePackageView packages)
     {
-        if (geometry.CartesianDimension())
-        {
-            Detail::EvaluateCartesianFluxFaces(context, geometry, parameters, controls, fields, output, faces, requireGhost);
-            return;
-        }
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && geometry.Device() == context.device, "CUDA RHS geometry/stream mismatch");
         RequireBuiltEquation(controls.mechanical, controls.dimension);
         controls.Validate();
-        const auto &g = geometry.HostDescriptor();
+        DNDS_check_throw_info(!geometry.CartesianDimension() || geometry.CartesianDimension() == controls.dimension,
+                              "CUDA RHS dimension differs from Cartesian geometry");
+        geometry.VisitHostDescriptor([&](const auto &g)
+                                     {
         g.ValidateDevice(context.device);
         if (!controls.mechanical)
             parameters.ValidateDevice(context.device);
         const index owned = g.stencil.jacobianOffsets.RowCount() - 1, nFaces = g.stencil.stencilFaces.RowCount();
         DNDS_check_throw_info(controls.mechanical ? g.acm.RowCount() == 1 : parameters.RowCount() == 1 && !g.acm.RowCount(),
                               "CUDA RHS face output/profile mismatch");
-        Detail::ValidateRHSFaceOperands(context.device, controls, fields, output, faces, owned, g.cellCent.RowCount(), nFaces, requireGhost);
+        Detail::ValidateRHSFaceOperands(context.device, controls, fields, output, faces, owned, g.LocalCells(), nFaces, requireGhost);
         Detail::ValidateRHSBasis(g, controls);
         if (controls.components > (controls.mechanical ? 4 : 5))
-            DNDS_check_throw_info(g.hasWall && g.wallMean.RowCount() == g.cellCent.RowCount() && g.wallFaces.RowCount() + 1 == g.faceOffsets.RowCount(),
+        {
+            const index wallRows = [&]()
+            {
+                if constexpr (std::is_same_v<std::decay_t<decltype(g)>, RHSGeometry>)
+                    return g.faceOffsets.RowCount() - 1;
+                else
+                    return g.stencil.metric.Geometry().mesh.localFaces;
+            }();
+            DNDS_check_throw_info(g.hasWall && g.wallMean.RowCount() == g.LocalCells() && g.wallFaces.RowCount() == wallRows,
                                   "CUDA RANS RHS requires placed wall samples");
+        } });
         R::CheckKernelArgumentBudget<GeometryView, ParametersView, RHSKernelControls, RHSFields, RHSFaceOutputs, RHSIndices>();
         if (!faces.RowCount())
             return;

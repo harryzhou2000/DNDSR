@@ -379,10 +379,16 @@ namespace DNDS::Cauchy
                 request.wallFlux = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
                 request.captureBoundaryFlux = pin->captureBoundaryFlux;
                 request.genericFluxOracle = pin->genericFluxOracle;
-                if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
                 if (pin->walls)
                 {
-                    request.wall.faces = {wallFaces.data, request.metric.faceOffsets.data, request.metric.faceOffsets.rows - 1, wallFaces.device};
+                    if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                        request.wall.faces = {wallFaces.data, request.metric.faceOffsets.data, request.metric.faceOffsets.rows - 1, wallFaces.device};
+                    else
+                    {
+                        const auto layout = request.metric.Geometry().facePoints;
+                        DNDS_check_throw_info(wallFaces.RowCount() == layout.TotalSamples(), "Cartesian wall samples and face quadrature disagree");
+                        request.wall.faces = {wallFaces.data, nullptr, layout.ParentCount(), wallFaces.device, layout.RowSize(0)};
+                    }
                     request.wall.cellMean = {wallMean.data, wallMean.offsets, wallMean.rows, wallMean.width, wallMean.stride, wallMean.sizes, wallMean.kind, wallMean.device};
                 }
                 request.thermal = pin->thermal.View();

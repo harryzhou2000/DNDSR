@@ -39,6 +39,10 @@ namespace DNDS::CFV::Detail
                 view.boundaryPolicies = policies.View();
                 view.inverseAxes = owner->inverseAxes;
                 view.identityAxes = owner->identityAxes;
+                view.axisymmetric = owner->axisymmetric;
+                view.method = owner->method;
+                view.leastSquares = owner->leastSquares;
+                view.relativeCutoff = owner->relativeCutoff;
             }
             void Complete(R::ExecutionContext context)
             {

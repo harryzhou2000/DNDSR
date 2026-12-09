@@ -15,8 +15,9 @@ namespace DNDS::Cauchy::CUDA::Detail
     /// Each cell thread integrates its own volume quadrature in stored order.
     /// TODO: compare CTA quadrature-point lanes and shared-memory reduction.
     template <VolumeSourceModel Model, int Components, int D, int Modes, class Request>
-    __global__ void EvaluateVolumeSourceCells(Request request, LocalRowSelection selected)
+    __global__ void EvaluateVolumeSourceCells(Request published, LocalRowSelection selected)
     {
+        const auto &request = published;
         constexpr bool Mechanical = Model == VolumeSourceModel::ACM;
         constexpr int flow = Mechanical ? 4 : 5;
         const auto means = CompactSourceRows<Components>(request.means);
@@ -110,7 +111,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                         const auto value = [&]() -> NumericalResult<std::array<real, 2>>
                         {
                             if constexpr (Mechanical)
-                                return evaluate(point.Turbulence(physics, wall, request.lengths(iCell, 0)));
+                                return evaluate(point.Turbulence(physics, wall, request.CellLength(iCell)));
                             else
                             {
                                 if (physics.dimension != D)
@@ -118,7 +119,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                                 const auto properties = TryPerfectGasPoint(physics.gas, point.Flow(), true);
                                 if (!properties)
                                     return properties.status;
-                                return evaluate(point.RANSPoint(properties.value, wall, request.lengths(iCell, 0)));
+                                return evaluate(point.RANSPoint(properties.value, wall, request.CellLength(iCell)));
                             }
                         }();
                         if (!value)

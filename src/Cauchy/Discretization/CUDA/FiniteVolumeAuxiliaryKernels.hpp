@@ -28,6 +28,14 @@ namespace DNDS::Cauchy::CUDA
         bool hasGradient = false, hasWall = false;
         Runtime::ArrayView<const ACM::SpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acm;
         AuxiliaryInput cellLength;
+        Runtime::ArrayView<const uint32_t> cartesianLengthKeys;
+        real cartesianLengthSide = 0;
+        int cartesianLevelColumn = 0;
+        DNDS_DEVICE_CALLABLE index CellLengthRows() const { return cartesianLevelColumn ? cartesianLengthKeys.RowCount() : cellLength.RowCount(); }
+        DNDS_DEVICE_CALLABLE real CellLength(index cell) const
+        {
+            return cartesianLevelColumn ? std::ldexp(cartesianLengthSide, -int(cartesianLengthKeys(cell, cartesianLevelColumn))) : cellLength(cell, 0);
+        }
         /// Optional immutable local/ghost activity, retained by the typed
         /// stencil read. Legacy unstructured requests have no activity mask.
         Runtime::ArrayView<const uint8_t> activity;

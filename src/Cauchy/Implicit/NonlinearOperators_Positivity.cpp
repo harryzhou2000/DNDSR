@@ -18,7 +18,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(std::isfinite(controls.cfl) && controls.cfl > 0 && std::isfinite(controls.forecastScale) && controls.forecastScale >= 0 &&
                                   std::isfinite(controls.relax) && controls.relax >= 0 && controls.relax <= 1 && controls.compressionPower > 0,
                               "invalid nonlinear pseudo-time controls");
-        const auto &preparedScale = _data->geometry.CellSmoothScaleFactors();
+        const auto &preparedScale = _data->cartesianSmoothScale ? *_data->cartesianSmoothScale : _data->geometry.CellSmoothScaleFactors();
         // Even absent operands must match the scheduled execution device.
         // The zero-row view retains the kernel's arithmetic factor-one rule.
         const auto &smoothScale = preparedScale.RowCount() ? preparedScale : _data->emptySmoothScale;

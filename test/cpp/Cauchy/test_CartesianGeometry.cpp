@@ -342,21 +342,23 @@ TEST_CASE("Cartesian setup coordinates rank-local failures and admits a subseque
     T::Uniform<2>(valid, 1, settings);
 }
 
-TEST_CASE("Cartesian spatial geometry rejects full Domain state setup before physics or state publication")
+TEST_CASE("Cartesian Domain admits valid physics after a failed setup on the same geometry")
 {
     auto geometry = T::C::PrepareCartesianDomainGeometry(2, T::Settings(), T::Communication());
     auto settings = T::SpatialSettings(2);
     int events = 0;
     DNDS::Diagnostics::SetupProgress progress([&](const auto &)
                                               { ++events; });
-    for (bool invalidPhysics : {false, true})
-    {
-        settings.equation.system = invalidPhysics ? "invalid-before-physics" : "compressible";
-        CHECK_THROWS_WITH(T::C::Domain("tree", geometry, settings, T::C::TimeSettings{}, progress),
-                          doctest::Contains("Cartesian Domain state initialization"));
-        CHECK(events == 0);
-        CHECK(geometry.IsCurrent());
-    }
+    settings.equation.system = "invalid-before-physics";
+    CHECK_THROWS(T::C::Domain("tree", geometry, settings, T::C::TimeSettings{}, progress));
+    REQUIRE(geometry.IsCurrent());
+    settings.equation.system = "compressible";
+    events = 0;
+    T::C::Domain domain("tree", geometry, settings, T::C::TimeSettings{}, progress);
+    CHECK(events > 0);
+    CHECK(domain.Discretization().PreparedGeometry().IsCartesian());
+    CHECK(domain.Time() == 0);
+    CHECK(geometry.IsCurrent());
     // Compile the actual legacy lambda and the explicit empty argument. Neither
     // creates a second setup/evolution driver or executes a hidden simulation.
     const auto legacy = [](T::I, const T::C::DomainConfig &, const DNDS::MPIInfo &)

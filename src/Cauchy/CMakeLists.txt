@@ -1,12 +1,16 @@
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(Geometry/PreparedDomainGeometry.cpp
-        Geometry/PrepareCartesianDomainGeometry.cpp Config/CartesianMeshSettings.cpp PROPERTIES
+        Geometry/PrepareCartesianDomainGeometry.cpp Config/CartesianMeshSettings.cpp
+        Geometry/DomainGeometryAdmission.cpp Geometry/GeometryRedistribution.cpp
+        IO/DomainGeometryArchive.cpp IO/RestartGeometry.cpp Implicit/CartesianPseudoTimeScale.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
 
 set(CPPS
     Geometry/PreparedDomainGeometry.cpp
     Geometry/PrepareCartesianDomainGeometry.cpp
+    Geometry/DomainGeometryAdmission.cpp
+    Geometry/GeometryRedistribution.cpp
     Core/DomainMesh.cpp
     Core/DomainPlacement.cpp
     Core/DomainExecutionContext.cpp
@@ -129,6 +133,7 @@ set(CPPS
     Discretization/PerfectGasKernelPoint.cpp
 
     Implicit/LinearPattern.cpp
+    Implicit/CartesianPseudoTimeScale.cpp
     Implicit/LinearProblem.cpp
     Implicit/LinearProblem_Queued.cpp
     Implicit/LinearProblem_Inverse.cpp
@@ -178,6 +183,8 @@ set(CPPS
     IO/FiniteVolume_FieldOutput.cpp
     IO/OutputFields.cpp
     IO/PreparedCheckpoint.cpp
+    IO/DomainGeometryArchive.cpp
+    IO/RestartGeometry.cpp
     IO/OutputMeasurement.cpp
     IO/BoundaryOutputPlan.cpp
     IO/PreparedVisualization.cpp
@@ -198,6 +205,9 @@ dnds_generate_cauchy_rhs(_cpu_flux_sources _cpu_flux_include _cpu_flux_codegen c
 configure_file(Config/BuildFeatures.hpp.in "${_cpu_flux_include}/CauchyBuildFeatures.hpp" @ONLY)
 list(APPEND CPPS ${_cpu_flux_sources})
 if(DNDS_USE_CUDA)
+    list(APPEND CPPS Implicit/CUDA/CartesianPseudoTimeScale.cu)
+    set_property(SOURCE Implicit/CUDA/CartesianPseudoTimeScale.cu APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false;--fmad=false>")
     list(APPEND CPPS Interface/CUDA/InterfacePacketKernels.cu)
     list(APPEND CPPS Implicit/IterationChecks_CUDA.cu Implicit/CUDA/FrozenJacobianKernels.cu)
     list(APPEND CPPS Implicit/CUDA/FiniteVolumeJacobianKernels.cu)

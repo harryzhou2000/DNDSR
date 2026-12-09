@@ -35,6 +35,26 @@ else()
 endif()
 message(STATUS "DNDS_TEST_OMP_THREADS: ${DNDS_TEST_OMP_THREADS}")
 
+# These independent numerical/admission oracles exercise NaNs, signed zero,
+# strict singular-value cutoffs and tiny representable singular modes.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(
+        CFV/test_SmallFilteredInverse.cpp CFV/CartesianSweepStorageCases.cpp CFV/CartesianRadialCases.cpp
+        CFV/CartesianReconstructionAMGFixture.cpp CFV/CartesianReconstructionAMGExportCases.cpp
+        CFV/CartesianReconstructionAMGProviderCases.cpp
+        Geom/test_CartesianSolidSnapshot.cpp
+        Cauchy/CartesianTreeDomainCases.cpp Cauchy/CartesianTreeDomainAdvancedCases.cpp
+        Cauchy/CartesianTreeOutputCases.cpp Cauchy/CartesianTreeMigrationCases.cpp
+        Cauchy/CartesianTreePseudoTimeScaleCases.cpp Cauchy/CartesianTreeWallCases.cpp
+        Cauchy/CartesianTreeRHSProfileCases.cpp Cauchy/CartesianTreeRANSCases.cpp
+        Cauchy/CartesianTreeAMGCases.cpp
+        PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+if(DNDS_USE_CUDA)
+    set_source_files_properties(CFV/test_SmallFilteredInverse_CUDA.cu PROPERTIES
+        COMPILE_OPTIONS "--ftz=false;--fmad=false")
+endif()
+
 # --- Detect OpenMPI and add --oversubscribe if needed ---
 # OpenMPI requires --oversubscribe when np > physical cores (common in CI/testing).
 # MPICH/Intel MPI do not need (or recognize) this flag.
@@ -288,8 +308,12 @@ target_sources(dnds_test_cauchy_cartesian_rhs PRIVATE
     Cauchy/CartesianTreeSourceCases.cpp
     Cauchy/CartesianTreeSourceTimeCases.cpp
     Cauchy/CartesianTreePeriodicCases.cpp
+    Cauchy/CartesianTreeDomainCases.cpp Cauchy/CartesianTreeDomainAdvancedCases.cpp
+    Cauchy/CartesianTreeOutputCases.cpp Cauchy/CartesianTreeMigrationCases.cpp
+    Cauchy/CartesianTreePseudoTimeScaleCases.cpp Cauchy/CartesianTreeWallCases.cpp
+    Cauchy/CartesianTreeRHSProfileCases.cpp Cauchy/CartesianTreeRANSCases.cpp
     CFV/CartesianPolynomialFixture.cpp)
-target_compile_definitions(dnds_test_cauchy_cartesian_rhs PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
+target_compile_definitions(dnds_test_cauchy_cartesian_rhs PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1 DNDS_TEST_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
 if(TEST dnds_cauchy_finite_volume_np2)
     # Exercise opt-in communication execution without weakening the remaining
     # FUNNELED test placements or relying on an MPI-vendor environment override.
@@ -516,9 +540,28 @@ if(DNDS_USE_CUDA)
         Cauchy/CartesianTreeSourceCases.cpp
         Cauchy/CartesianTreeSourceTimeCases.cpp
         Cauchy/CartesianTreePeriodicCases.cpp
+        Cauchy/CartesianTreeDomainCases.cpp Cauchy/CartesianTreeDomainAdvancedCases.cpp
+        Cauchy/CartesianTreeOutputCases.cpp Cauchy/CartesianTreeMigrationCases.cpp
+        Cauchy/CartesianTreePseudoTimeScaleCases.cpp Cauchy/CartesianTreeWallCases.cpp
+        Cauchy/CartesianTreeRHSProfileCases.cpp Cauchy/CartesianTreeRANSCases.cpp
         CFV/CartesianPolynomialFixture.cpp
         Cauchy/CartesianTreeCUDAAdmission.cu Cauchy/CartesianTreeCellProjection.cu)
-    target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
+    target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1 DNDS_TEST_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
+    if(DNDS_CAUCHY_CUDA_REDUCED_PRECISION)
+        target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE DNDS_CAUCHY_CUDA_REDUCED_PRECISION)
+    endif()
+    if(DNDS_USE_AMGX)
+        target_sources(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE Cauchy/CartesianTreeAMGCases.cpp)
+        target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE DNDS_USE_AMGX)
+    else()
+        # The optional reconstruction provider has a single-rank contract.
+        dnds_register_test(dnds_test_cauchy_cartesian_rhs_cuda dnds_cauchy_cartesian_rhs_cuda_np2
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py
+                $<TARGET_FILE:dnds_test_cauchy_cartesian_rhs_cuda> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(dnds_cauchy_cartesian_rhs_cuda_np2 PROPERTIES
+            PROCESSORS 2 TIMEOUT 600 LABELS "cuda;cauchy;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
+    endif()
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_cartesian_rhs_cuda)
     target_sources(dnds_test_cauchy_rhs_cuda PRIVATE
         Cauchy/test_RHSFacePackagesCUDA.cu
@@ -626,6 +669,8 @@ add_dependencies(geom_unit_tests geom_test_prepared_cartesian_wall)
 geom_add_mpi_test(prepared_wall_sizing "Geom/test_PreparedWallSizing.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_prepared_wall_sizing)
 geom_add_mpi_test(cartesian_solid "Geom/test_CartesianSolid.cpp" "geom;dnds")
+geom_add_mpi_test(cartesian_solid_snapshot "Geom/test_CartesianSolidSnapshot.cpp" "geom;dnds")
+add_dependencies(geom_unit_tests geom_test_cartesian_solid_snapshot)
 add_dependencies(geom_unit_tests geom_test_cartesian_solid)
 geom_add_mpi_test(foreground_snapshot "Geom/test_ForegroundSnapshot.cpp" "geom;dnds")
 add_dependencies(geom_unit_tests geom_test_foreground_snapshot)
@@ -901,6 +946,7 @@ add_dependencies(cfv_unit_tests cfv_test_reconstruction_overlap)
 add_dependencies(cfv_unit_tests cfv_test_distributed_interface_sampling)
 cfv_add_unit_test(limiters "CFV/test_Limiters.cpp" "cfv;geom;dnds")
 cfv_add_unit_test(reconstruction_math "CFV/test_ReconstructionMath.cpp" "dnds")
+target_sources(cfv_test_reconstruction_math PRIVATE CFV/test_SmallFilteredInverse.cpp)
 add_dependencies(cfv_unit_tests cfv_test_reconstruction_math)
 cfv_add_unit_test(cartesian_taylor_basis "CFV/test_CartesianTaylorBasis.cpp" "cfv;geom;dnds")
 add_dependencies(cfv_unit_tests cfv_test_cartesian_taylor_basis)
@@ -932,7 +978,7 @@ cfv_add_mpi_test(cartesian_sor "CFV/test_CartesianSOR.cpp" "cfv;geom;dnds")
 target_sources(cfv_test_cartesian_sor PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/CartesianSORCases.cpp)
 add_dependencies(cfv_unit_tests cfv_test_cartesian_sor)
 cfv_add_mpi_test(cartesian_limited_sweep "CFV/test_CartesianLimitedSweep.cpp" "cfv;geom;dnds")
-target_sources(cfv_test_cartesian_limited_sweep PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/CartesianLimitedSweepCases.cpp)
+target_sources(cfv_test_cartesian_limited_sweep PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/CartesianLimitedSweepCases.cpp CFV/CartesianSweepStorageCases.cpp)
 add_dependencies(cfv_unit_tests cfv_test_cartesian_limited_sweep)
 cfv_add_mpi_test(cartesian_lvr_scalar "CFV/test_CartesianLVRScalar.cpp" "cfv;geom;dnds")
 target_sources(cfv_test_cartesian_lvr_scalar PRIVATE CFV/CartesianLVRScalarCases.cpp)
@@ -949,11 +995,15 @@ cfv_add_mpi_test(cartesian_functionals "CFV/test_CartesianFunctionals.cpp" "cfv;
 target_sources(cfv_test_cartesian_functionals PRIVATE
     CFV/CartesianFunctionalFixture.cpp CFV/CartesianFunctionalCases.cpp CFV/CartesianFunctionalPairedCases.cpp
     CFV/CartesianPeriodicNumerics.cpp CFV/CartesianPeriodicCases.cpp CFV/CartesianPeriodicPairedCases.cpp
+    CFV/CartesianReconstructionAMGFixture.cpp CFV/CartesianReconstructionAMGExportCases.cpp
     CFV/CartesianSolidNumericsFixture.cpp CFV/CartesianGradientFixture.cpp CFV/CartesianPolynomialFixture.cpp)
 add_dependencies(cfv_unit_tests cfv_test_cartesian_functionals)
 cfv_add_mpi_test(cartesian_volume "CFV/test_CartesianVolume.cpp" "cfv;geom;dnds")
 target_sources(cfv_test_cartesian_volume PRIVATE CFV/CartesianPolynomialFixture.cpp)
 add_dependencies(cfv_unit_tests cfv_test_cartesian_volume)
+cfv_add_mpi_test(cartesian_radial "CFV/test_CartesianRadial.cpp" "cfv;geom;dnds")
+target_sources(cfv_test_cartesian_radial PRIVATE CFV/CartesianRadialCases.cpp)
+add_dependencies(cfv_unit_tests cfv_test_cartesian_radial)
 foreach(NP ${DNDS_TEST_NP_LIST})
     set_tests_properties(cfv_cartesian_sor_np${NP} cfv_cartesian_limited_sweep_np${NP} cfv_cartesian_lvr_scalar_np${NP} cfv_cartesian_gradient_np${NP} cfv_cartesian_solid_numerics_np${NP} cfv_cartesian_functionals_np${NP} cfv_cartesian_volume_np${NP} PROPERTIES
         ENVIRONMENT "OMP_NUM_THREADS=2;DNDS_DIST_OMP_NUM_THREADS=2")
@@ -973,6 +1023,7 @@ if(DNDS_USE_CUDA)
     add_dependencies(cfv_unit_tests cfv_test_quadrature_layout_cuda)
     set_tests_properties(cfv_quadrature_layout_cuda PROPERTIES LABELS "cuda;cfv")
     cfv_add_unit_test(cartesian_taylor_basis_cuda "CFV/test_CartesianTaylorBasis_CUDA.cu" "cfv;geom;dnds")
+    target_sources(cfv_test_cartesian_taylor_basis_cuda PRIVATE CFV/test_SmallFilteredInverse_CUDA.cu)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_taylor_basis_cuda)
     set_tests_properties(cfv_cartesian_taylor_basis_cuda PROPERTIES LABELS "cuda;cfv")
 endif()
@@ -1050,7 +1101,7 @@ if(DNDS_USE_CUDA)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_sor_cuda)
     set_tests_properties(cfv_cartesian_sor_cuda_np1 PROPERTIES LABELS "cuda;cfv")
     cfv_add_cuda_mpi_test(cartesian_limited_sweep_cuda "CFV/test_CartesianLimitedSweep_CUDA.cu" "cfv;geom;dnds")
-    target_sources(cfv_test_cartesian_limited_sweep_cuda PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/CartesianLimitedSweepCases.cpp)
+    target_sources(cfv_test_cartesian_limited_sweep_cuda PRIVATE CFV/CartesianPolynomialFixture.cpp CFV/CartesianLimitedSweepCases.cpp CFV/CartesianSweepStorageCases.cpp)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_limited_sweep_cuda)
     set_tests_properties(cfv_cartesian_limited_sweep_cuda_np1 PROPERTIES LABELS "cuda;cfv")
     cfv_add_cuda_mpi_test(cartesian_lvr_scalar_cuda "CFV/test_CartesianLVRScalar_CUDA.cu" "cfv;geom;dnds")
@@ -1077,6 +1128,20 @@ if(DNDS_USE_CUDA)
     cfv_add_cuda_mpi_test(cartesian_volume_cuda "CFV/test_CartesianVolume_CUDA.cu" "cfv;geom;dnds")
     target_sources(cfv_test_cartesian_volume_cuda PRIVATE CFV/CartesianPolynomialFixture.cpp)
     add_dependencies(cfv_unit_tests cfv_test_cartesian_volume_cuda)
+    cfv_add_cuda_mpi_test(cartesian_radial_cuda "CFV/test_CartesianRadial_CUDA.cu" "cfv;geom;dnds")
+    target_sources(cfv_test_cartesian_radial_cuda PRIVATE CFV/CartesianRadialCases.cpp)
+    add_dependencies(cfv_unit_tests cfv_test_cartesian_radial_cuda)
+    set_tests_properties(cfv_cartesian_radial_cuda_np1 PROPERTIES LABELS "cuda;cfv")
+    foreach(profile IN ITEMS radial functionals limited_sweep)
+        set(target cfv_test_cartesian_${profile}_cuda)
+        set(registration cfv_cartesian_${profile}_cuda_np2)
+        dnds_register_test(${target} ${registration}
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                ${Python_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/demos/one_rank_per_gpu.py
+                $<TARGET_FILE:${target}> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(${registration} PROPERTIES
+            PROCESSORS 2 TIMEOUT 600 LABELS "cuda;cfv;mpi" ENVIRONMENT "OMP_NUM_THREADS=1")
+    endforeach()
     set_tests_properties(cfv_cartesian_volume_cuda_np1 PROPERTIES LABELS "cuda;cfv")
     dnds_register_test(cfv_test_cartesian_wbap_cuda cfv_cartesian_wbap_cuda_np2
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
@@ -1108,6 +1173,14 @@ if(DNDS_USE_CUDA)
         # The provider is an implementation-private DNDS dependency. Its macro
         # is not transitive; explicitly enable the downstream VR AMG test body.
         target_compile_definitions(cfv_test_reconstruction_cuda PRIVATE DNDS_USE_AMGX)
+        cfv_add_cuda_mpi_test(cartesian_reconstruction_amg_cuda "CFV/test_CartesianReconstructionAMG_CUDA.cu" "cfv;geom;dnds")
+        target_sources(cfv_test_cartesian_reconstruction_amg_cuda PRIVATE
+            CFV/CartesianReconstructionAMGFixture.cpp CFV/CartesianReconstructionAMGProviderCases.cpp
+            CFV/CartesianPeriodicNumerics.cpp CFV/CartesianFunctionalFixture.cpp
+            CFV/CartesianSolidNumericsFixture.cpp CFV/CartesianGradientFixture.cpp CFV/CartesianPolynomialFixture.cpp)
+        target_compile_definitions(cfv_test_cartesian_reconstruction_amg_cuda PRIVATE DNDS_USE_AMGX)
+        add_dependencies(cfv_unit_tests cfv_test_cartesian_reconstruction_amg_cuda)
+        set_tests_properties(cfv_cartesian_reconstruction_amg_cuda_np1 PROPERTIES LABELS "cuda;cfv;amgx" TIMEOUT 600)
     endif()
     cfv_add_cuda_mpi_test(limited_vr_cuda "CFV/test_LimitedVRCUDA.cu" "cfv;geom;dnds")
     cfv_add_cuda_mpi_test(characteristic_cuda "CFV/test_CharacteristicCUDA.cu" "cfv;geom;dnds")

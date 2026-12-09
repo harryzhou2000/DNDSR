@@ -7,6 +7,8 @@
 namespace DNDS::CFV::Detail
 {
     namespace R = Runtime;
+    template <int dim>
+    struct CartesianReconstructionAMGGeometry;
     struct ReconstructionAMGGeometry
     {
         R::ArrayView<const LocalIndex> offsets;
@@ -30,4 +32,13 @@ namespace DNDS::CFV::Detail
     void ScatterReconstructionAMGComponent(R::ExecutionContext, R::ArrayView<const real> input,
                                            R::ArrayView<const real> packed, R::ArrayView<real> output,
                                            index component, int modes);
+    template <int dim>
+    void BuildCartesianReconstructionAMGDefect(R::ExecutionContext,
+                                               const CartesianReconstructionAMGGeometry<dim> &hostDescriptor,
+                                               R::ArrayView<const CartesianReconstructionAMGGeometry<dim>>,
+                                               R::ArrayView<const real> mean, R::ArrayView<const real> input,
+                                               R::ArrayView<const real> boundary, R::ArrayView<real> defect);
+    void ScatterCartesianReconstructionAMGComponent(R::ExecutionContext, R::ArrayView<const uint8_t> active,
+                                                    R::ArrayView<const real> input, R::ArrayView<const real> packed,
+                                                    R::ArrayView<real> output, index component, int modes);
 }

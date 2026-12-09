@@ -750,6 +750,8 @@ namespace DNDS::Cauchy
         const DomainSettings &Settings() const;
         /// Whether an active boundary on any domain rank fixes ACM pressure.
         bool HasPressureBoundary() const;
+        /// Resolved BC semantics shared by domain component/gauge admission.
+        bool IsPressureAnchorZone(int zone) const;
         /// Variational-only polynomial publication. P0 and explicit P1 return
         /// an empty borrow and construct no hidden Taylor/VR plan.
         OptionalRef<const CFV::VariationalReconstructionPlan> PolynomialReconstruction() const;

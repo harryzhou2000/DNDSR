@@ -272,9 +272,9 @@ namespace DNDS::CFV
                 if constexpr (std::is_same_v<View, FiniteVolumeHostView>)
                     return std::forward<F>(fn)(StoredFiniteVolumeCellView{view.cellVolume, _ownedCells});
                 else if constexpr (std::is_same_v<View, CartesianFiniteVolumeView<2>>)
-                    return std::forward<F>(fn)(CartesianFiniteVolumeCellView<2>{CartesianCellGeometryView<2>::From(view.mesh), view.activeFaces.active});
+                    return std::forward<F>(fn)(CartesianFiniteVolumeCellView<2>{CartesianCellGeometryView<2>::From(view.mesh, view.axisymmetric), view.activeFaces.active});
                 else
-                    return std::forward<F>(fn)(CartesianFiniteVolumeCellView<3>{CartesianCellGeometryView<3>::From(view.mesh), view.activeFaces.active}); }, _view);
+                    return std::forward<F>(fn)(CartesianFiniteVolumeCellView<3>{CartesianCellGeometryView<3>::From(view.mesh, view.axisymmetric), view.activeFaces.active}); }, _view);
         }
         void Complete(Runtime::Completion completion);
         void Wait();
@@ -369,6 +369,9 @@ namespace DNDS::CFV
         const Runtime::Array<real> &CellMaxLenScale() const;
         /// Owned-cell ratios of smoothed to initial V/sum(face areas), or zero rows for unity.
         const Runtime::Array<real> &CellSmoothScaleFactors() const;
+        /// Requested pseudo-time min-filter passes. Cartesian consumers own
+        /// the resulting numerical auxiliary; the FV metric plan stores none.
+        int CellSmoothScaleIterations() const;
         /// Canonical owned-cell incidence prefix, in mesh cell-face slot order.
         /// Prepared lazily on this placement; callers borrow it from this owner.
         /// A standalone consumer that does not need incidences allocates none.

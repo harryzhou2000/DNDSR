@@ -109,7 +109,8 @@ namespace DNDS::Cauchy
         if (ransFirst >= 0)
         {
             pin->walls.emplace(owner->metrics.WallDistance()->AcquireRead());
-            pin->lengths.emplace(owner->metrics.CellMaxLenScale().Read());
+            if (!owner->metrics.IsCartesian())
+                pin->lengths.emplace(owner->metrics.CellMaxLenScale().Read());
         }
         pin->logicalFirst = logicalFirst;
         pin->locations = R::MetadataBuffer<EquationBlockLocation>::Generate(state.BlockNumber(),

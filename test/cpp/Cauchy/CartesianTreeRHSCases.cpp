@@ -72,7 +72,7 @@ TEST_CASE("Cartesian P0 Execute pairs real uniform unstructured grids for ACM an
     Paired<3>();
 }
 
-TEST_CASE("Cartesian P0 CUDA placement rejects unqualified selectors before numerical writes")
+TEST_CASE("Cartesian P0 CUDA mappings share the existing numerical kernel and field contract")
 {
     if (T::TestDevice() == T::R::Device::Host())
         return;
@@ -80,25 +80,31 @@ TEST_CASE("Cartesian P0 CUDA placement rejects unqualified selectors before nume
     const auto good = T::Settings(fixture.geometry, false);
     const auto equation = T::C::EquationSystem::Resolve(good.equation);
     const T::R::ExecutionContext context{T::TestDevice(), nullptr};
-    for (int selector = 0; selector < 6; ++selector)
+    const auto &g = fixture.geometry.physical;
+    const T::C::FiniteVolume baseline(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), good, equation);
+    const auto expected = T::Run(baseline, g.centers, fixture.geometry.active, false, 0, 0, true, true, false);
+    for (int selector = 0; selector < 4; ++selector)
     {
         auto settings = good;
         auto &kernel = settings.execution.kernels;
         if (selector == 0)
             kernel.rhsMapping = "ctaSegments";
         if (selector == 1)
-            kernel.polynomialArithmetic = "fp32";
-        if (selector == 2)
-            kernel.fluxArithmetic = "fp32";
-        if (selector == 3)
-            kernel.dissipationArithmetic = "fp32";
-        if (selector == 4)
+        {
+            kernel.rhsMapping = "ctaSegments";
             kernel.rhsDoubleBuffer = true;
-        if (selector == 5)
+        }
+        if (selector == 2)
             kernel.rhsHoistFaceRows = true;
+        if (selector == 3)
+        {
+            kernel.rhsMapping = "ctaSegments";
+            kernel.rhsReduction = "warpTree";
+        }
         const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings, equation);
-        CHECK_THROWS(host.Placed(T::TestDevice(), context));
-        CHECK(host.PreparedGeometry().IsCurrent());
+        const auto actual = T::Run(host, g.centers, fixture.geometry.active, false, 0, 2, true, true, false);
+        for (int pass = 0; pass < 2; ++pass)
+            T::Check(actual.residual[size_t(pass)], expected.residual[size_t(pass)], 2e-10);
     }
     const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), good, equation);
     const auto plan = host.Placed(T::TestDevice(), context);

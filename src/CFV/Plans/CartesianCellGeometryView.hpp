@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Geom/Cartesian/CartesianMeshView.hpp"
+#include "CFV/Plans/CartesianRadialGeometry.hpp"
 
 namespace DNDS::CFV
 {
@@ -14,10 +15,11 @@ namespace DNDS::CFV
         unsigned height = 0;
         index ownedCells = 0, localCells = 0;
         const void *publicationIdentity = nullptr;
+        bool axisymmetric = false;
 
-        static CartesianCellGeometryView From(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh)
+        static CartesianCellGeometryView From(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, bool radial = false)
         {
-            return {mesh.cellKeys, mesh.root, mesh.height, mesh.ownedCells, mesh.localCells, mesh.publicationIdentity};
+            return {mesh.cellKeys, mesh.root, mesh.height, mesh.ownedCells, mesh.localCells, mesh.publicationIdentity, radial};
         }
         void ValidateDevice(Runtime::Device device) const
         {
@@ -39,7 +41,13 @@ namespace DNDS::CFV
             return result;
         }
         DNDS_DEVICE_CALLABLE real CellSide(index cell) const { return Geometry().CellSide(cell); }
-        DNDS_DEVICE_CALLABLE real CellVolume(index cell) const { return Geometry().CellVolume(cell); }
+        DNDS_DEVICE_CALLABLE real CellVolume(index cell) const
+        {
+            const real volume = Geometry().CellVolume(cell);
+            return axisymmetric ? volume * CellCenter(cell)[1] : volume;
+        }
+        DNDS_DEVICE_CALLABLE Geom::Cartesian::Point<dim> CellCenter(index cell) const { return Geometry().CellCenter(cell); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint CellBarycenter(index cell) const { return CartesianCellBarycenter<dim>(*this, cell, axisymmetric); }
         DNDS_DEVICE_CALLABLE real CellJacobian(index cell) const { return Geometry().CellJacobian(cell); }
         DNDS_DEVICE_CALLABLE Geom::Cartesian::Point<dim> CellPoint(index cell, const Geom::Cartesian::Point<dim> &reference) const
         {

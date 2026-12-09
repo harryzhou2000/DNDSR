@@ -73,6 +73,28 @@ namespace DNDS::Cauchy
         }
     };
 
+    /// RANS length is a physics input, computed from the existing tree key on
+    /// Cartesian meshes. Stored plans retain the baseline max-extent field.
+    template <class Geometry, class StoredLengths>
+    DNDS_DEVICE_CALLABLE real VolumeSourceCellLength(const Geometry &geometry, StoredLengths stored, index cell)
+    {
+        if constexpr (std::is_same_v<Geometry, LegacyVolumeSourceGeometry> || std::is_same_v<Geometry, StoredVolumeSourceGeometry>)
+            return stored(cell, 0);
+        else
+        {
+            const auto &root = geometry.cells.geometry.root;
+            real factor = 0;
+            for (size_t world = 0; world < root.axes.size(); ++world)
+            {
+                real extent = 0;
+                for (const auto axis : root.axes[world])
+                    extent += std::abs(axis);
+                factor = std::max(factor, extent);
+            }
+            return factor * geometry.cells.geometry.CellSide(cell);
+        }
+    }
+
     class VolumeSourceGeometryRead
     {
         CFV::FiniteVolumeRead _metrics;

@@ -52,6 +52,10 @@ namespace DNDS::CFV::Detail
             std::shared_ptr<const ReconstructionData> owner;
             FiniteVolumeRead geometry;
             typename CartesianReconstructionBank<dim>::Read bank;
+            std::optional<CartesianSweepStorage::Read> sweeps;
+            R::Array<CartesianRadialReconstructionParameters>::ReadLease radialParameters;
+            R::Array<real>::ReadLease radialBoundaryWeights;
+            std::optional<typename R::Array<CartesianReconstructionLaunchView<dim>>::ReadLease> launchDescriptor;
             R::Array<LocalIndex>::ReadLease boundaries;
             R::Array<index>::ReadLease selected;
             R::Array<Math::CartesianTaylorBasisParameters>::ReadLease basis;
@@ -62,6 +66,8 @@ namespace DNDS::CFV::Detail
             Read(std::shared_ptr<const ReconstructionData> data, R::ExecutionContext context, ReconstructionRegion region)
                 : owner(std::move(data)), geometry(owner->metrics.AcquireRead(context)),
                   bank(std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).AcquireRead(context)),
+                  radialParameters(owner->Cartesian()->radialParameters.Read(context)),
+                  radialBoundaryWeights(owner->Cartesian()->radialBoundaryWeights.Read(context)),
                   boundaries(owner->Cartesian()->boundaryFaces.Read(context)),
                   selected((region == ReconstructionRegion::Core ? owner->Cartesian()->core : owner->Cartesian()->dependent).Read(context)),
                   basis(owner->Cartesian()->basis.Read(context))
@@ -71,6 +77,18 @@ namespace DNDS::CFV::Detail
                     if constexpr (std::is_same_v<std::decay_t<decltype(values)>, CartesianFiniteVolumeView<dim>>)
                         view.geometry = values; });
                 view.bank = bank.View();
+                if (owner->capabilities.sweeps)
+                {
+                    launchDescriptor.emplace(std::get<R::Array<CartesianReconstructionLaunchView<dim>>>(owner->Cartesian()->launchDescriptor).Read(context));
+                    view.launchDescriptor = launchDescriptor->View();
+                }
+                view.radialParameters = radialParameters.View();
+                view.radialBoundaryWeights = radialBoundaryWeights.View();
+                if (owner->Cartesian()->sweeps)
+                {
+                    sweeps.emplace(owner->Cartesian()->sweeps->AcquireRead(context));
+                    view.sweep = sweeps->View();
+                }
                 std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.geometry.NumericalTopology());
                 view.boundaryFaces = boundaries.View();
                 view.selected = selected.View();
@@ -79,6 +97,9 @@ namespace DNDS::CFV::Detail
                 view.resetStatus = region != ReconstructionRegion::HaloDependent;
                 view.count = view.all ? owner->metrics.NumCell() : view.selected.RowCount();
                 view.relaxation = owner->settings.jacobiRelax;
+                view.cudaSweepThreads = owner->settings.cudaSweep.threads;
+                view.cudaSweepBlocks = owner->settings.cudaSweep.gridBlocks;
+                view.quantizedSweepMaps = owner->Cartesian()->sweepPrecision == ReconstructionMatrixPrecision::FP32;
                 view.sor = owner->settings.SORInstead;
                 view.coreFirst = !view.all || owner->settings.coreFirst;
                 view.core = region == ReconstructionRegion::Core;
@@ -100,6 +121,12 @@ namespace DNDS::CFV::Detail
                 const auto done = R::Completion::Record(context);
                 geometry.Complete(done);
                 bank.Complete(done);
+                if (sweeps)
+                    sweeps->Complete(done);
+                radialParameters.Complete(done);
+                radialBoundaryWeights.Complete(done);
+                if (launchDescriptor)
+                    launchDescriptor->Complete(done);
                 boundaries.Complete(done);
                 selected.Complete(done);
                 basis.Complete(done);
@@ -114,11 +141,12 @@ namespace DNDS::CFV::Detail
         void SubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
                          const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
                          ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
-                         const FVField *target, const R::Array<real> *alpha)
+                         const FVField *target, const R::Array<real> *alpha, ReconstructionDeviceKernel kernel)
         {
             auto retained = std::make_shared<Read<dim>>(data, stream.Context(), region);
             auto view = retained->view;
             view.components = work.components;
+            view.kernel = kernel;
             view.limited = target != nullptr;
             using Operand = R::ArrayOperand<real, false>;
             std::vector<Operand> inputs{R::Read(mean.Owned()), R::Read(input.Owned()), R::Read(boundary.values)};
@@ -222,6 +250,57 @@ namespace DNDS::CFV::Detail
         }
     }
 
+    bool CartesianSupportsKernel(const std::shared_ptr<const ReconstructionData> &data, ReconstructionDeviceKernel kernel)
+    {
+        if (!data || !data->capabilities.sweeps)
+            return false;
+        const bool quantized = data->Cartesian()->sweepPrecision == ReconstructionMatrixPrecision::FP32;
+        const auto device = data->metrics.Device();
+        if (device == R::Device::Host())
+            return !quantized && kernel == ReconstructionDeviceKernel::FP64;
+#ifndef DNDS_USE_CUDA
+        return false;
+#else
+        if (device.space != R::MemorySpace::CUDA)
+            return false;
+        // Ordered worker sweeps are an additional Cartesian operation. A
+        // warp/CTA Jacobi launch must not silently change their dependency order.
+        if (data->settings.SORInstead)
+            return !quantized && kernel == ReconstructionDeviceKernel::FP64;
+        const auto &storage = data->settings.storage;
+        if (kernel == ReconstructionDeviceKernel::FP64 || kernel == ReconstructionDeviceKernel::FP64V2)
+            return !quantized;
+        if (IsV2Sweep(kernel))
+            return !quantized && !storage.inverseTriangle &&
+                   (kernel != ReconstructionDeviceKernel::FP64V2MMA || (data->n >= 5 && FP64TensorCoreAvailable(device)));
+#    ifndef DNDS_CFV_CUDA_ENABLE_V1_KERNELS
+        return false;
+#    else
+        const bool pipelined = kernel == ReconstructionDeviceKernel::FP64Pipelined ||
+                               kernel == ReconstructionDeviceKernel::FP32Pipelined || kernel == ReconstructionDeviceKernel::TF32Pipelined ||
+                               kernel == ReconstructionDeviceKernel::FloatFloatPipelined || kernel == ReconstructionDeviceKernel::FP64TensorCoreAsync;
+        if (pipelined && !TF32TensorCoreAvailable(device))
+            return false;
+        if (storage.PackedRawB() || storage.PackedInverse())
+            return kernel == ReconstructionDeviceKernel::FP64Pipelined;
+        const bool comparison = data->n == 19 && !storage.Raw();
+        if (quantized)
+            return comparison && (kernel == ReconstructionDeviceKernel::FP32 || kernel == ReconstructionDeviceKernel::FP32Pipelined ||
+                                  kernel == ReconstructionDeviceKernel::FP32FullAccumulation ||
+#        ifdef DNDS_USE_CCCL_COMPUTE
+                                  kernel == ReconstructionDeviceKernel::FP32FloatFloatAccumulation ||
+#        endif
+                                  ((kernel == ReconstructionDeviceKernel::TF32TensorCore || kernel == ReconstructionDeviceKernel::TF32Pipelined) && TF32TensorCoreAvailable(device)));
+        return kernel == ReconstructionDeviceKernel::FP64Pipelined ||
+               (comparison && (kernel == ReconstructionDeviceKernel::FP64MatrixShared ||
+#        ifdef DNDS_USE_CCCL_COMPUTE
+                               kernel == ReconstructionDeviceKernel::FloatFloatPipelined ||
+#        endif
+                               (kernel == ReconstructionDeviceKernel::FP64TensorCoreAsync && FP64TensorCoreAvailable(device))));
+#    endif
+#endif
+    }
+
     void CartesianSubmitSweep(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,
                               const R::ExecutionStream &stream, const FVField &mean, const FVField &input,
                               ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary,
@@ -229,11 +308,16 @@ namespace DNDS::CFV::Detail
                               const FVField *target, const R::Array<real> *alpha)
     {
         CheckStream(data, engine, stream);
-        DNDS_check_throw_info(data->capabilities.sweeps && kernel == ReconstructionDeviceKernel::FP64,
-                              "Cartesian shared reconstruction requires the prepared FP64 sweep");
+        DNDS_check_throw_info(CartesianSupportsKernel(data, kernel), "Cartesian reconstruction selector is incompatible with prepared storage, device or build");
+        DNDS_check_throw_info((kernel != ReconstructionDeviceKernel::FP64V2SIMT && kernel != ReconstructionDeviceKernel::FP64V2MMA) ||
+                                  (work.components >= 4 && work.components <= 7),
+                              "forced V2 sweep requires 4..7 components; use automatic V2 or FP64 for general widths");
         CheckWorkspace(data, work);
         CheckInputs(data, mean, input, work.components);
         DNDS_check_throw_info(bool(target) == bool(alpha), "Cartesian limited reconstruction requires target and alpha together");
+        DNDS_check_throw_info(!target || kernel == ReconstructionDeviceKernel::FP64 || IsV2Sweep(kernel) ||
+                                  kernel == ReconstructionDeviceKernel::FP64Pipelined,
+                              "limited Cartesian reconstruction requires FP64, V2 or FP64Pipelined arithmetic, as for unstructured reconstruction");
         DNDS_check_throw_info(region == ReconstructionRegion::All || region == ReconstructionRegion::Core || region == ReconstructionRegion::HaloDependent,
                               "invalid Cartesian reconstruction work region");
         data->workPartition->Validate();
@@ -250,9 +334,9 @@ namespace DNDS::CFV::Detail
                 Disjoint(work.temporary.Owned(), *array);
         }
         if (data->metrics.Dimension() == 2)
-            SubmitSweep<2>(data, engine, stream, mean, input, work, boundary, region, target, alpha);
+            SubmitSweep<2>(data, engine, stream, mean, input, work, boundary, region, target, alpha, kernel);
         else
-            SubmitSweep<3>(data, engine, stream, mean, input, work, boundary, region, target, alpha);
+            SubmitSweep<3>(data, engine, stream, mean, input, work, boundary, region, target, alpha, kernel);
     }
 
     void CartesianSubmitCommit(const std::shared_ptr<const ReconstructionData> &data, R::EagerEngine &engine,

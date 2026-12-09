@@ -141,8 +141,13 @@ namespace DNDS::CFV
                                 points(row, d) = point[d];
                         }
                         if (fillWeights)
+                        {
+                            // Optional rules obey the same measure as primary
+                            // FV metrics, including radius=y without 2*pi.
+                            const real radius = data.axisymmetric ? Geom::Elem::PPhysicsCoordD01Nj(coordinates, shape)[1] : 1;
                             weights(row, 0) = order == 1 ? volumes(cell, 0) :
-                                Geom::Elem::CellJacobianDet(mesh.Dimension(), coordinates, shape) * rule.GetWeight(q);
+                                Geom::Elem::CellJacobianDet(mesh.Dimension(), coordinates, shape) * rule.GetWeight(q) * radius;
+                        }
                     } });
             }
             const auto prefix = "CFV/metrics/volumeQ" + std::to_string(order);
@@ -277,7 +282,7 @@ namespace DNDS::CFV
                 if constexpr (!std::is_same_v<Metric, FiniteVolumeHostView>)
                 {
                     constexpr int dim = std::is_same_v<Metric, CartesianFiniteVolumeView<2>> ? 2 : 3;
-                    CartesianCellQuadratureView<dim> view{CartesianCellGeometryView<dim>::From(metric.mesh),
+                    CartesianCellQuadratureView<dim> view{CartesianCellGeometryView<dim>::From(metric.mesh, metric.axisymmetric),
                         _source->reference->View<Runtime::FixedRows<4>, false>(), metric.activeFaces.active,
                         _source->layout->UniformView(), rule.HasCoordinates(), rule.HasWeights()};
                     view.ValidateDevice(context.device);

@@ -22,17 +22,23 @@ namespace DNDS::CFV::Detail
             R::ArrayView<const real> weights;
             R::ArrayView<const LocalIndex> boundaries;
             Geom::Cartesian::CartesianRoot<dim> root;
+            Geom::Cartesian::PeriodicAxes<dim> periodic;
             std::array<std::array<real, 3>, 3> inverse;
             index ownedCells, localCells;
             unsigned height;
             bool identity;
+            bool radial;
+            GradientMethod method;
+            LeastSquaresWeights leastSquares;
+            real relativeCutoff;
             explicit Arguments(const CartesianGradientView<dim> &view)
                 : cells(view.mesh.cellKeys), faces(view.mesh.faceKeys), signatures(view.signatures),
                   cellFaces(view.mesh.cellFaces), faceCells(view.mesh.faceCells), maps(view.mesh.parentMaps),
                   active(view.activeFaces.active), incidences(view.activeFaces.faces), policies(view.boundaryPolicies),
-                  weights(view.weights), boundaries(view.boundaryFaces), root(view.mesh.root),
+                  weights(view.weights), boundaries(view.boundaryFaces), root(view.mesh.root), periodic(view.mesh.periodic),
                   inverse(view.inverseAxes), ownedCells(view.mesh.ownedCells), localCells(view.mesh.localCells),
-                  height(view.mesh.height), identity(view.identityAxes) {}
+                  height(view.mesh.height), identity(view.identityAxes), radial(view.axisymmetric), method(view.method),
+                  leastSquares(view.leastSquares), relativeCutoff(view.relativeCutoff) {}
             DNDS_DEVICE_CALLABLE CartesianGradientView<dim> Expand() const
             {
                 CartesianGradientView<dim> result;
@@ -42,9 +48,11 @@ namespace DNDS::CFV::Detail
                 result.mesh.faceCells = faceCells;
                 result.mesh.parentMaps = maps;
                 result.mesh.root = root;
+                result.mesh.periodic = periodic;
                 result.mesh.height = height;
                 result.mesh.ownedCells = ownedCells;
                 result.mesh.localCells = localCells;
+                result.mesh.localFaces = faces.RowCount();
                 result.activeFaces.active = active;
                 result.activeFaces.faces = incidences;
                 result.signatures = signatures;
@@ -53,6 +61,10 @@ namespace DNDS::CFV::Detail
                 result.boundaryPolicies = policies;
                 result.inverseAxes = inverse;
                 result.identityAxes = identity;
+                result.axisymmetric = radial;
+                result.method = method;
+                result.leastSquares = leastSquares;
+                result.relativeCutoff = relativeCutoff;
                 return result;
             }
         };

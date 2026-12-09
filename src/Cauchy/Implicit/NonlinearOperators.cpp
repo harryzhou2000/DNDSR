@@ -1,5 +1,6 @@
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Implicit/NonlinearOperators_Internal.hpp"
+#include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -11,6 +12,8 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(context.device == geometry.Device(), "nonlinear operator geometry placement differs");
         emptySmoothScale.SetName("nonlinear/optional/smoothScale", DNDS_ALLOCATION_SITE());
+        if (geometry.IsCartesian() && geometry.CellSmoothScaleIterations())
+            cartesianSmoothScale.emplace(BuildCartesianPseudoTimeScale(geometry, context));
         const auto view = policy.View();
         flowFirst = view.thermal.flowFirst;
         speciesFirst = view.thermal.speciesFirst;

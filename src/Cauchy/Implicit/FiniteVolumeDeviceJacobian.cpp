@@ -54,7 +54,8 @@ namespace DNDS::Cauchy
         {
             DNDS_check_throw_info(owner->metrics.WallDistance(), "device RANS Jacobian requires prepared wall distances");
             walls.emplace(owner->metrics.WallDistance()->AcquireRead({device, nullptr}));
-            sourceLengths.emplace(owner->metrics.CellMaxLenScale().Read({device, nullptr}));
+            if (!owner->metrics.IsCartesian())
+                sourceLengths.emplace(owner->metrics.CellMaxLenScale().Read({device, nullptr}));
         }
         if (owner->quadrature.source)
             sourceGeometry.emplace(owner->metrics, nullptr, owner->settings.numerics.RHSIntegrationOrder(), false,

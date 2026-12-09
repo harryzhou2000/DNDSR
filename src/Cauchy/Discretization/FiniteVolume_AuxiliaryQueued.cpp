@@ -61,7 +61,7 @@ namespace DNDS::Cauchy
         FiniteVolumeStencilStorage::ReadAccess stencil;
         CellSourceRateView sourceRate;
         bool hasWall = false;
-        std::optional<R::Array<CFV::LocalIndex>::ReadLease> wallFaceOffsets;
+        std::optional<CFV::WallDistanceRead> walls;
         std::optional<MeanGradients> gradients;
         std::optional<BoundaryInputs> boundary;
         RigidFrameParameters frame;
@@ -95,7 +95,7 @@ namespace DNDS::Cauchy
             {
                 DNDS_check_throw_info(gradients && data->metrics.WallDistance(), "RANS auxiliary transport or DES shielding requires current gradients and wall distance");
                 hasWall = true;
-                wallFaceOffsets.emplace(data->metrics.WallDistance()->FaceOffsets().Read({data->metrics.Device(), nullptr}));
+                walls.emplace(data->metrics.WallDistance()->AcquireRead({data->metrics.Device(), nullptr}));
             }
             needFaces = bool(buffers.faceSpectralRadius || buffers.faceWaveJump || buffers.facePressureMinimum ||
                              buffers.cellSpectralSum || buffers.cellWaveJump || buffers.cellPressureMinimum);
@@ -157,7 +157,7 @@ namespace DNDS::Cauchy
             result.components = int(source.ComponentNumber());
             result.dimension = data->metrics.Dimension();
             result.hasGradient = bool(gradients);
-            result.hasWall = hasWall && (cellLength.RowCount() || (data->equation.HasRANS() && data->equation.RANS().ComponentNumber() == 2));
+            result.hasWall = hasWall && (data->fluxPolicy.UsesDESDissipation() || (data->equation.HasRANS() && data->equation.RANS().ComponentNumber() == 2));
             result.cellLength = cellLength;
             if (result.hasWall)
                 result.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
@@ -167,6 +167,9 @@ namespace DNDS::Cauchy
                 {
                     result.activity = view.metric.Geometry().activeFaces.active;
                     result.hasActivity = true;
+                    result.cartesianLengthKeys = view.metric.Geometry().mesh.cellKeys;
+                    result.cartesianLengthSide = view.metric.worldExtentFactor * view.metric.Geometry().mesh.root.side;
+                    result.cartesianLevelColumn = data->metrics.Dimension();
                 } });
             return result;
         }
@@ -191,7 +194,7 @@ namespace DNDS::Cauchy
             const index end = ghost ? data->metrics.NumCellProc() : data->metrics.NumCell();
             if (means && (buffers.meanThermodynamics || buffers.cellTurbulentViscosity))
                 R::SubmitArrays(engine, stream, [pin, first, end](R::ExecutionContext context, auto u, auto ug, auto g, auto gg, auto out, auto viscosity, auto status, auto wall, auto length)
-                                { CUDA::PrepareAuxiliaryMeans(context, pin->StateInput(u, ug, g, gg, wall, length), out, viscosity, status, first, end); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(uGhost), R::ReadAs<R::TableRows>(gOwned), R::ReadAs<R::TableRows>(gGhost), R::WriteAs<R::TableRows>(Output(0)), R::WriteAs<R::TableRows>(Output(7)), R::WriteAs<R::FixedRows<1>>(scratch->meanStatus), R::ReadAs<R::TableRows>(hasWall ? data->metrics.WallDistance()->CellMeans() : scratch->empty), R::ReadAs<R::TableRows>(data->fluxPolicy.UsesDESDissipation() ? data->metrics.CellMaxLenScale() : scratch->empty));
+                                { CUDA::PrepareAuxiliaryMeans(context, pin->StateInput(u, ug, g, gg, wall, length), out, viscosity, status, first, end); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(uGhost), R::ReadAs<R::TableRows>(gOwned), R::ReadAs<R::TableRows>(gGhost), R::WriteAs<R::TableRows>(Output(0)), R::WriteAs<R::TableRows>(Output(7)), R::WriteAs<R::FixedRows<1>>(scratch->meanStatus), R::ReadAs<R::TableRows>(hasWall ? data->metrics.WallDistance()->CellMeans() : scratch->empty), R::ReadAs<R::TableRows>(data->fluxPolicy.UsesDESDissipation() && !data->metrics.IsCartesian() ? data->metrics.CellMaxLenScale() : scratch->empty));
             if (!needFaces)
                 return;
             const auto &incoming = boundary ? FiniteVolumeDetail::BoundaryFluxInput(data->stencil, *boundary)
@@ -210,8 +213,8 @@ namespace DNDS::Cauchy
                     request.conditions = R::MetadataArrayView(pin->data->deviceBoundaryKinds, context.device);
                     if (request.state.hasWall)
                     {
-                        const auto offsets = pin->wallFaceOffsets->View();
-                        request.wallFaces = {wallFaces.data, offsets.data, offsets.rows - 1, wallFaces.device};
+                        request.wallFaces = pin->walls->View().faces;
+                        request.wallFaces.data = wallFaces.data;
                     }
                     request.preparedMeans = prepared;
                     request.incoming = incoming;

@@ -277,6 +277,31 @@ Repeated neighbor columns, including periodic self columns, are accumulated
 into unique block-CSR columns. Raw full/triangular input is normalized during
 CPU preparation; precomputed input supplies the same projected maps directly.
 
+For Cartesian geometry, `ExportCartesianOperator` produces the host CSR
+without requiring a linked provider. The exporter derives each row from the
+shared physical-level bank. Periodic self-image couplings are already folded
+into the effective local matrix before its filtered inverse; they are not
+subtracted again. The projected diagonal is identity even when the local
+matrix is rank deficient. Physical BC packet rows use the sorted boundary
+face list and reference quadrature ordinal, including active-parent1 solid
+faces. The GPU defect uses the same shared-bank arithmetic as the maintained
+CPU leaf: `Aeff^+*(B*x + rhs) - x`.
+
+Cartesian setup currently forms each projected donor block by a dense product,
+so its work is `O(N F m^3)` for `N` owned cells, bounded facial incidence `F`,
+and modal width `m <= 19`. The ordinary bank remains shared; these products
+are written directly into the explicit AMG sparse matrix. Caching projected
+products by shared class and represented level could reduce repeated setup
+work, but is a later performance optimization and is not implemented here.
+
+Cartesian hole rows contain only identity, and active rows have no hole
+columns. Defect formation writes zero for holes before inspecting their mean,
+coefficient or boundary values. Correction scatter preserves the destination's
+inactive bytes; the normal CFV commit updates active rows only. An all-hole
+mesh consequently has zero defect and does not evaluate physical inputs.
+The general provider accepts zero-row plans; a valid nonempty Cartesian tree
+with all cells marked solid is the empty-fluid case.
+
 The current profile is one rank/device, non-LVR and no rotated periodicity.
 It preserves the existing mean and boundary forcing. Translation periodicity
 is supported; missing local columns fail explicitly. One modal-block hierarchy
@@ -337,8 +362,14 @@ Both upload and native VR routes use the same boundary-value production,
 boundary refresh between corrections, caller-owned warm coefficients,
 commit, WBAP and PP schedule. AMG is unsplit even when the enclosing execution
 uses overlap; its explicit synchronization does not promise hidden MPI time.
-The normal resident CFV publication keeps sampling and optional WBAP data but
+The normal resident U publication keeps sampling and optional WBAP data but
 omits ordinary sweep matrices/inverses, avoiding a second large device matrix.
+Cartesian placement shares its bounded reconstruction bank with AMG. Only the
+explicit projected sparse operator and one immutable launch descriptor are
+added; no cell metric, basis, template-ID or per-incidence injection cache is
+constructed. Retained reads pin the matching geometry, activity and bank
+publication through correction completion. A mismatched shared resident plan
+or metric publication is rejected before provider mutation.
 Mutable per-component adaptation buffers belong to the temporary workspace.
 The pMG direct-gradient coarse operators have no VR system: they reset this
 reconstruction solver choice to relaxation. Their independent flow linear

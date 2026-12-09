@@ -102,6 +102,7 @@ namespace DNDS::CFV::Detail
                 view.modes = source.modes;
                 view.availableDerivatives = source.modes + 1;
                 view.identityAxes = source.identityAxes;
+                view.axisymmetric = geometry.axisymmetric;
                 view.cachedDerivatives = source.cachedDerivatives;
                 view.facePoints = source.facePoints;
                 if (_source->referenceFaceBasis) view.referenceFaceBasis = _source->referenceFaceBasis->View();

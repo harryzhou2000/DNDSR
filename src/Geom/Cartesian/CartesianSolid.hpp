@@ -10,6 +10,9 @@
 
 namespace DNDS::Geom::Cartesian
 {
+    template <int dim>
+    class CartesianSolidSnapshot;
+
     /// Plain borrowed static-solid metadata; material cell order is unchanged.
     /// records/faces.active include ghosts, activity.flags contains owned rows.
     /// No geometry, classifiers, callbacks or implicit host transfers occur here.
@@ -84,6 +87,7 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     class CartesianSolidMask
     {
+        friend class CartesianSolidSnapshot<dim>;
         struct Masks
         {
             std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
@@ -118,6 +122,86 @@ namespace DNDS::Geom::Cartesian
         };
         std::shared_ptr<const State> _state;
         explicit CartesianSolidMask(std::shared_ptr<const State> state) : _state(std::move(state)) {}
+
+        static CartesianSolidMask PublishRecords(CartesianCellSpace<dim> space,
+                                                 std::vector<SolidCellRecord> records, std::vector<uint8_t> active,
+                                                 std::vector<SolidBodyCertificate> bodies, SolidMaskSummary summary, uint64_t generation,
+                                                 std::function<int32_t(index, index, index)> replayZone = {})
+        {
+            const auto &mesh = space.Mesh();
+            const auto &tree = mesh.Topology();
+            const auto context = tree.Context();
+            // All guards passed. Exchange typed body/zone metadata through the
+            // existing EntityField halo, retaining only local and ghost rows.
+            Runtime::Array<SolidCellRecord> localRecords;
+            context->LocalStage([&]
+                                { localRecords = Runtime::BuildArrayRows<SolidCellRecord>(records.size(), [](size_t)
+                                                                                          { return size_t(1); }, [&](size_t row, auto out)
+                                                                                          { out[0] = records[row]; }, 1); });
+            Runtime::Array<SolidCellRecord> allRecords;
+            {
+                auto cells = space.Cells().WithCommunication(context);
+                EntityField<SolidCellRecord> field(cells, localRecords, Runtime::ElementSchema::For<SolidCellRecord>());
+                const auto halo = field.BuildHaloRoute(cells);
+                auto binding = halo.Bind(field, cells);
+                binding.Begin().Wait();
+                context->LocalStage([&]
+                                    {
+                    const auto ghosts = binding.GhostValues().Read();
+                    allRecords = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t) { return size_t(1); },
+                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghosts.View()(index(row-records.size()),0); }, 1); });
+            }
+            std::shared_ptr<const Masks> masks;
+            context->LocalStage([&]
+                                { masks = std::make_shared<const Masks>(space, active, std::move(allRecords), std::move(bodies), summary, generation); });
+            const auto recordRead = masks->records.Read();
+            const auto recordView = recordRead.View();
+            const auto meshRead = mesh.AcquireRead();
+            const auto meshView = meshRead.HostView();
+            const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
+            TreeOverset::InactiveBoundaryPolicy policy;
+            policy.kind = TreeOverset::InactiveBoundaryPolicy::Kind::PhysicalSolid;
+            policy.identity = generation;
+            policy.physicalZone = [recordView, masks, meshView, geometry, replayZone](index cell, index face, index other)
+            {
+                if (replayZone)
+                    return replayZone(cell, face, other);
+                const auto &record = recordView(other, 0);
+                DNDS_check_throw_info(record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0,
+                                      "physical-solid neighbor lacks its body/BC identity");
+                const auto body = std::lower_bound(masks->bodies.begin(), masks->bodies.end(), record.body,
+                                                   [](const auto &source, index id)
+                                                   { return source.id < id; });
+                DNDS_check_throw_info(body != masks->bodies.end() && body->id == record.body, "physical-solid body is unavailable");
+                if (!body->faceZone)
+                    return record.zone;
+                // Zone labels belong to the inactive body's material geometry.
+                // At a seam this differs from the active frame used by the FV
+                // boundary sample. A solid incidence cannot be a self pair.
+                const auto parents = meshView.FaceCells(face);
+                DNDS_check_throw_info(parents[0] != parents[1] && (parents[0] == cell || parents[1] == cell),
+                                      "physical-solid face has no unique active material parent");
+                const auto key = meshView.IntegrationFaceKeyInParent(face, parents[0] == other ? 0u : 1u);
+                const auto center = geometry.ExactFacePoint(key, tPoint::Zero());
+                auto bounds = center.Bounds();
+                for (unsigned corner = 0; corner < (1u << (dim - 1)); ++corner)
+                {
+                    tPoint reference = tPoint::Zero();
+                    for (int axis = 0; axis < dim - 1; ++axis)
+                        reference[axis] = (corner >> axis) & 1u ? 1 : -1;
+                    const auto vertex = geometry.ExactFacePoint(key, reference).Bounds();
+                    bounds.lower = bounds.lower.cwiseMin(vertex.lower);
+                    bounds.upper = bounds.upper.cwiseMax(vertex.upper);
+                }
+                return body->faceZone(record.body, bounds, center);
+            };
+            auto faces = TreeOverset::ActiveCellFaces::Prepare(context, space.Cells(), meshView.Incidence(), std::move(active), {}, mesh.Publication(), masks->identity, [masks]
+                                                               { masks->Validate(); }, std::move(policy));
+            std::shared_ptr<const State> result;
+            context->LocalStage([&]
+                                { result = std::make_shared<const State>(std::move(masks), std::move(faces)); });
+            return CartesianSolidMask(std::move(result));
+        }
 
     public:
         class Read
@@ -303,74 +387,8 @@ namespace DNDS::Geom::Cartesian
                                       " are below configured minimum " + std::to_string(minimumActive) + SolidDetail::DescribeBodies(bodies));
                 for (const auto &body : bodies) body.validate(); });
 
-            // All guards passed. Exchange typed body/zone metadata through the
-            // existing EntityField halo, retaining only local and ghost rows.
-            Runtime::Array<SolidCellRecord> localRecords;
-            context->LocalStage([&]
-                                { localRecords = Runtime::BuildArrayRows<SolidCellRecord>(records.size(), [](size_t)
-                                                                                          { return size_t(1); }, [&](size_t row, auto out)
-                                                                                          { out[0] = records[row]; }, 1); });
-            Runtime::Array<SolidCellRecord> allRecords;
-            {
-                auto cells = space.Cells().WithCommunication(context);
-                EntityField<SolidCellRecord> field(cells, localRecords, Runtime::ElementSchema::For<SolidCellRecord>());
-                const auto halo = field.BuildHaloRoute(cells);
-                auto binding = halo.Bind(field, cells);
-                binding.Begin().Wait();
-                context->LocalStage([&]
-                                    {
-                    const auto ghosts = binding.GhostValues().Read();
-                    allRecords = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t) { return size_t(1); },
-                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghosts.View()(index(row-records.size()),0); }, 1); });
-            }
-            std::shared_ptr<const Masks> masks;
-            context->LocalStage([&]
-                                { masks = std::make_shared<const Masks>(space, active, std::move(allRecords), std::move(bodies), summary, settings.generation); });
-            const auto recordRead = masks->records.Read();
-            const auto recordView = recordRead.View();
-            const auto meshRead = mesh.AcquireRead();
-            const auto meshView = meshRead.HostView();
-            const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());
-            TreeOverset::InactiveBoundaryPolicy policy;
-            policy.kind = TreeOverset::InactiveBoundaryPolicy::Kind::PhysicalSolid;
-            policy.identity = settings.generation;
-            policy.physicalZone = [recordView, masks, meshView, geometry](index cell, index face, index other)
-            {
-                const auto &record = recordView(other, 0);
-                DNDS_check_throw_info(record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0,
-                                      "physical-solid neighbor lacks its body/BC identity");
-                const auto body = std::lower_bound(masks->bodies.begin(), masks->bodies.end(), record.body,
-                                                   [](const auto &source, index id)
-                                                   { return source.id < id; });
-                DNDS_check_throw_info(body != masks->bodies.end() && body->id == record.body, "physical-solid body is unavailable");
-                if (!body->faceZone)
-                    return record.zone;
-                // Zone labels belong to the inactive body's material geometry.
-                // At a seam this differs from the active frame used by the FV
-                // boundary sample. A solid incidence cannot be a self pair.
-                const auto parents = meshView.FaceCells(face);
-                DNDS_check_throw_info(parents[0] != parents[1] && (parents[0] == cell || parents[1] == cell),
-                                      "physical-solid face has no unique active material parent");
-                const auto key = meshView.IntegrationFaceKeyInParent(face, parents[0] == other ? 0u : 1u);
-                const auto center = geometry.ExactFacePoint(key, tPoint::Zero());
-                auto bounds = center.Bounds();
-                for (unsigned corner = 0; corner < (1u << (dim - 1)); ++corner)
-                {
-                    tPoint reference = tPoint::Zero();
-                    for (int axis = 0; axis < dim - 1; ++axis)
-                        reference[axis] = (corner >> axis) & 1u ? 1 : -1;
-                    const auto vertex = geometry.ExactFacePoint(key, reference).Bounds();
-                    bounds.lower = bounds.lower.cwiseMin(vertex.lower);
-                    bounds.upper = bounds.upper.cwiseMax(vertex.upper);
-                }
-                return body->faceZone(record.body, bounds, center);
-            };
-            auto faces = TreeOverset::ActiveCellFaces::Prepare(context, space.Cells(), meshView.Incidence(), std::move(active), {}, mesh.Publication(), masks->identity, [masks]
-                                                               { masks->Validate(); }, std::move(policy));
-            std::shared_ptr<const State> result;
-            context->LocalStage([&]
-                                { result = std::make_shared<const State>(std::move(masks), std::move(faces)); });
-            return CartesianSolidMask(std::move(result));
+            return PublishRecords(std::move(space), std::move(records), std::move(active),
+                                  std::move(bodies), summary, settings.generation);
         }
 
         void Validate() const

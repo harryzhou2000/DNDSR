@@ -123,7 +123,7 @@ namespace DNDS::Cauchy::CPU
                 {
                     const auto &model = equation.RANS();
                     const auto distance = request.walls.cellMean(iCell, 0);
-                    const auto length = request.lengths(iCell, 0);
+                    const auto length = request.CellLength(iCell);
                     const auto input = equation.IsACM()
                                            ? Physics::Incompressible::RANSPoint(point.values, point.gradient, model.ComponentNumber(), equation.ACMParameters().kinematicViscosity, distance, length)
                                            : RANSPoint(point, request.flowFirst, request.ransFirst, model, properties, distance, length);
@@ -394,8 +394,8 @@ namespace DNDS::Cauchy::CPU
                         const auto &model = equation.RANS();
                         const real distance = request.walls.cells(iCell, iPoint - request.geometry.Begin(iCell));
                         const auto input = equation.IsACM()
-                                               ? Physics::Incompressible::RANSPoint(point.values, point.gradient, model.ComponentNumber(), equation.ACMParameters().kinematicViscosity, distance, request.lengths(iCell, 0))
-                                               : RANSPoint(point, request.flowFirst, request.ransFirst, model, properties, distance, request.lengths(iCell, 0));
+                                               ? Physics::Incompressible::RANSPoint(point.values, point.gradient, model.ComponentNumber(), equation.ACMParameters().kinematicViscosity, distance, request.CellLength(iCell))
+                                               : RANSPoint(point, request.flowFirst, request.ransFirst, model, properties, distance, request.CellLength(iCell));
                         if constexpr (ProduceResidual)
                         {
                             const auto source = model.TrySource(input);

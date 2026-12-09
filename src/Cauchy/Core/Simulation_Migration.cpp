@@ -6,6 +6,15 @@ namespace DNDS::Cauchy
 {
     void Simulation::QueueRedistribution(std::vector<Geom::ReorderInput> domains, index afterIteration, int ghostLayers)
     {
+        std::vector<DomainRedistributionInput> selected;
+        selected.reserve(domains.size());
+        for (auto &domain : domains)
+            selected.emplace_back(std::move(domain));
+        QueueRedistribution(GeometryRedistributionRequest(std::move(selected)), afterIteration, ghostLayers);
+    }
+    void Simulation::QueueRedistribution(GeometryRedistributionRequest request, index afterIteration, int ghostLayers)
+    {
+        auto &domains = request.domains;
         _placement.ControlContext()->LocalStage([&]
                                                 {
             DNDS_check_throw_info(!_pendingRedistribution && domains.size() == _domains.size() && afterIteration >= 0 && ghostLayers > 0,
@@ -23,9 +32,8 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(_pendingRedistribution, "missing redistribution request");
         const size_t count = _domains.size();
-        std::vector<std::unique_ptr<Geom::MeshTransitionHandle>> handles(count);
-        std::vector<std::unique_ptr<Geom::PreparedMeshTransition>> meshes(count);
-        std::vector<std::unique_ptr<CFV::DerivedDataTransfer>> transfers(count);
+        std::vector<std::unique_ptr<PreparedGeometryRedistribution>> geometry(count);
+        std::vector<CFV::DerivedDataTransfer *> transfers(count, nullptr);
         std::vector<std::unique_ptr<Domain>> candidates(count);
         std::vector<BoundaryMigrationCache> packets(count);
         std::vector<std::optional<NonlinearSession>> replacements(count);
@@ -38,11 +46,9 @@ namespace DNDS::Cauchy
             if (const auto &domain = _domains[i])
             {
                 domain->DrainEvaluationDependency();
-                handles[i] = std::make_unique<Geom::MeshTransitionHandle>(domain->Discretization().Metrics().MeshOwner());
-                meshes[i] = std::make_unique<Geom::PreparedMeshTransition>(Geom::PreparedMeshTransition::Prepare(
-                    *handles[i], _pendingRedistribution->domains[i], std::vector<Geom::CompanionEntry>{},
-                    std::function<void(const char *)>{}, _pendingRedistribution->ghostLayers));
-                transfers[i] = std::make_unique<CFV::DerivedDataTransfer>(*meshes[i]);
+                geometry[i] = PreparedGeometryRedistribution::Prepare(domain->Discretization().PreparedGeometry(),
+                    _pendingRedistribution->domains[i], _pendingRedistribution->ghostLayers, domain->Discretization().Metrics().Communication());
+                transfers[i] = &geometry[i]->Transfer();
                 candidates[i] = domain->PrepareRedistribution(*transfers[i], packets[i]);
                 discrete[i] = candidates[i]->Discretization();
                 workers[i] = candidates[i]->ChemicalWorkers();
@@ -69,8 +75,8 @@ namespace DNDS::Cauchy
         // Mesh handles are detached transaction slots, so failures above leave
         // every live domain, session and frozen packet usable.
         for (size_t i = 0; i < count; ++i)
-            if (meshes[i])
-                meshes[i]->Publish();
+            if (geometry[i])
+                geometry[i]->Publish();
         for (size_t i = 0; i < count; ++i)
             if (replacements[i])
                 sessions[i]->RebindNumerics(std::move(*replacements[i]));

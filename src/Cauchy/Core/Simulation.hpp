@@ -4,6 +4,7 @@
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Cauchy/Geometry/GeometryRedistribution.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -53,7 +54,7 @@ namespace DNDS::Cauchy
         std::vector<std::optional<NonlinearSession>> *_activeSessions = nullptr;
         struct PendingRedistribution
         {
-            std::vector<Geom::ReorderInput> domains;
+            std::vector<DomainRedistributionInput> domains;
             index afterIteration = 1;
             int ghostLayers = 1;
         };
@@ -69,6 +70,9 @@ namespace DNDS::Cauchy
         /// including pressure projection and completed interface exchanges.
         /// No communication or allocations are added when no request is queued.
         void QueueRedistribution(std::vector<Geom::ReorderInput> domains, index afterIteration = 1, int ghostLayers = 1);
+        /// Typed geometry selection through the same quiescent transaction.
+        /// Tree weights are per owned leaf; explicit cuts must be leaf edges.
+        void QueueRedistribution(GeometryRedistributionRequest request, index afterIteration = 1, int ghostLayers = 1);
         const auto &RedistributionRecords() const { return _redistributionRecords; }
         void ApplyLiveImplicitSettings(index domain, const ImplicitSettings &settings, bool updatePseudoCFL = false);
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
@@ -85,6 +89,12 @@ namespace DNDS::Cauchy
         /// Collective on comm; supports direct archives and simulation manifests.
         static SimulationConfig ResolveRestartConfiguration(const SimulationConfig &config,
                                                             const std::string &path, MPI_Comm comm);
+        /// Optional authoritative Cartesian geometry ingress for a restart.
+        /// A complete embedded tree/solid snapshot is read before Domain setup;
+        /// otherwise ordinary configured ingress remains in force. Empty path
+        /// or unstructured-only input returns the ordinary empty factory.
+        static GeometryFactory RestartGeometryFactory(const SimulationConfig &config,
+                                                      const std::string &path, MPI_Comm comm);
         ~Simulation();
         const SimulationConfig &Config() const { return _config; }
         const DomainPlacement &Placement() const { return _placement; }

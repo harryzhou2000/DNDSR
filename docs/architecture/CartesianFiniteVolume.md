@@ -11,6 +11,16 @@ payload retains its compact Geom topology and two small reference quadrature
 tables. It has no per-cell volumes, centers, scales, face metrics or quadrature
 prefixes. Tree preparation remains a CPU operation.
 
+The optional [projected reconstruction AMG adapter](../guides/amgx.md#experimental-vr-operator)
+exports an explicit sparse operator from the same shared Cartesian bank.
+This matrix belongs to AMG; it does not add per-cell metric, basis or
+template-ID storage to the ordinary FV/VR publication. Arithmetic defect
+evaluation shares the placed bank and its activity read, including sorted
+physical-boundary packet addressing and periodic self-image folding. Hole
+rows have identity matrix blocks, zero defects and held output bytes.
+The existing single-rank CUDA provider restrictions, fixed component
+correction schedule and explicit synchronization remain unchanged.
+
 ## Typed reads and lifetime
 
 Acquire once with `plan.AcquireRead(context)`, then call
@@ -123,11 +133,13 @@ label. Physical solid zones remain positive. A solver still validates that
 each physical boundary has a configured BC; accepting a packet label does not
 assign its physical boundary condition.
 
-The admitted Cartesian profile currently uses ordinary Cartesian measures,
-the configured integration order and either the same face order or midpoint
-faces. Setup explicitly rejects axisymmetric weighting, cell-scale smoothing
-and wall-distance samples. Optional volume rules and requested penalty distances
-use arithmetic providers described below. Translational periodic roots consume
+The Cartesian profile uses the configured integration order and either the
+same face order or midpoint faces. Optional volume rules and requested penalty
+distances use arithmetic providers described below. Wall-distance requests use
+the selected represented physical patches and uniform quadrature addressing.
+Pseudo-time scale smoothing is a solver numerical auxiliary; it does not
+modify the center/h/2 basis or retain per-cell CFV geometry. The source and
+sampling contracts are described in [Cartesian numerical profiles](CartesianNumericalProfiles.md). Translational periodic roots consume
 the retained canonical paired topology described below; a BC label alone does
 not create a periodic face. Physical-solid activity is a numerical input through the same
 FV plan; these library operators alone do not make a solver hole-aware.
@@ -243,9 +255,11 @@ The immutable `sweeps`, `wbap`,
 `linearSystem`, `localPreconditioner` and `inverseDiagnostics` capabilities
 independently select their prepared shared tables. Cached face basis uses
 12/30 shared reference classes in 2D/3D; it does not create a cell-sized cache.
-Packed storage and degrees outside one through three fail explicitly. The
-Euclidean profile includes retained root translations; axisymmetric weighting
-and complete Cartesian CFV/Cauchy coverage remain separate requirements.
+Degrees outside one through three fail explicitly. Raw/precomputed, packed
+matrix precision, triangle storage and supported CUDA sweep selectors use
+the same public plan; see [sweep storage](CartesianSweepStorage.md). The
+Euclidean profile includes retained root translations. Numerical and hardware
+qualification of each selector is separate from its presence in this API.
 
 The internal owner is a checked backend variant. Cartesian storage consists
 of a shared signature bank, one root-frame Taylor adapter, boundary face IDs,
@@ -257,6 +271,55 @@ on the physical face measure. The storage report separates bank tables from
 boundary/work addressing. Repeating an existing geometric class does not
 allocate another numerical operator. Geometry, halo routes, workspaces and
 standard-library metadata retain their existing accounting boundaries.
+
+## Radial integration and reconstruction
+
+`axisymmetric=true` admits two-dimensional Cartesian roots whose represented
+corners have nonnegative world `y`. Radius is `y`; measures are `r*dA` and
+`r*ds`, with no `2*pi`. A periodic translation must preserve that radius.
+Rotated roots remain admissible when they meet these conditions. Three
+dimensions and roots crossing the radial axis are rejected during setup.
+
+Cell centers and the `h/2` modal scale stay geometric. Weighted volume,
+barycenter and polynomial means are evaluated from the cell key and root.
+For an orthonormal square, `V = h*h*r_center` and the barycenter shifts by
+`h*h/(12*r_center)` in the radial direction. The implementation evaluates the
+represented root covariance, so it also retains its rounded rotation.
+Face and optional volume quadrature apply radius at each physical point.
+An axis face has zero weighted area and keeps its geometric unit normal;
+its penalty-distance calculation uses the existing positive geometric
+fallback. Cartesian coefficients therefore keep the agreed root-centered
+`h/2` normalization, even where the unstructured plan uses another scalar
+normalization about its weighted barycenter.
+
+Radius divided by cell size is a continuous parameter. Radial gradient and
+VR operators are consequently assembled in bounded worker-local scratch,
+using the shared quadrature, derivative-weight law and finite BC palette.
+They are not stored in a cell-sized or radius-indexed bank. The raw operator,
+filtered inverse, Jacobi/SOR sweep, limited sweep and projected AMG defect
+use the same radial row arithmetic. Staged CUDA selectors stage these local
+maps into their existing shared-memory pipeline. Raw matrix narrowing and
+completed-map narrowing follow the ordinary storage policy. Nonconstant
+secondary reconstruction maps are unchanged by the zero-mean correction.
+
+Local inverses use the bounded one-sided Jacobi SVD and the baseline strict
+relative/absolute singular-value cuts. Setup checks the host operators before
+publication. Every execution still checks factorization success: a CPU check
+does not prove GPU convergence under different floating-point evaluation.
+Status-bearing operations propagate failure; the existing void gradient
+kernel terminates on failure even when optional device assertions are off.
+No partial inverse is consumed. The bounded iteration and its failure path
+are operational limits, not a theorem about all admissible floating-point
+matrices.
+
+The optional unstructured volume-rule path now also multiplies higher-order
+weights by radius. Previously its order-one rule used the weighted cell
+volume while higher orders omitted that factor. The maintained regression
+integrates `1` and `r` over the unit square to obtain `1/2` and `1/3`.
+This is a correction to that optional-rule implementation, not a new
+axisymmetric equation model. Cauchy has no existing unstructured radial
+equation/source configuration to dispatch; this facility remains a CFV
+integration/operator contract.
 
 For a self-periodic face, the donor coefficient row is the receiver row.
 Preparation folds `B_self` into the effective `A` before SVD truncation; sweeps

@@ -1,5 +1,7 @@
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Geom/DyadicTree/Sfc.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "DNDS/IO/ContentHash.hpp"
@@ -367,14 +369,110 @@ namespace DNDS::Cauchy::CheckpointMetadata
         const auto &cells = domain.Discretization().Metrics().Cells();
         Runtime::Array<index> ids(Runtime::RowLayout::Dense(cells.NumOwned(), 1));
         auto write = ids.Write();
-        for (index iCell = 0; iCell < cells.NumOwned(); ++iCell)
-            write.View()(iCell, 0) = domain.Discretization().Mesh().OriginalEntityId(Geom::EntityKind::Cell, iCell);
+        domain.Discretization().PreparedGeometry().VisitSource([&](const auto &source)
+                                                               {
+            using Source = std::decay_t<decltype(source)>;
+            if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                    write.View()(cell, 0) = source->OriginalEntityId(Geom::EntityKind::Cell, cell);
+            else
+            {
+                constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
+                const auto &tree = source.space.Mesh().Topology();
+                const Geom::DyadicTree::SfcCodec<dim> identity(tree.Topology().Height(), Geom::DyadicTree::SfcOrdering::Morton);
+                for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                {
+                    const auto code = identity.Interval(tree.OwnedNode(cell)).begin;
+                    DNDS_check_throw_info(code <= uint64_t(INT64_MAX), "Cartesian checkpoint cell identity overflow");
+                    write.View()(cell, 0) = index(code);
+                }
+            } });
         return ids;
+    }
+
+    namespace
+    {
+        template <int dim>
+        MeshEnvelope DescribeCartesian(const CartesianDomainSource<dim> &source)
+        {
+            const auto &mesh = source.space.Mesh();
+            const auto &tree = mesh.Topology();
+            const auto height = tree.Topology().Height();
+            const Geom::DyadicTree::SfcCodec<dim> identity(height, Geom::DyadicTree::SfcOrdering::Morton);
+            const auto geometryRead = mesh.AcquireRead();
+            const auto geometry = geometryRead.HostView();
+            const auto solidRead = source.solid.AcquireRead();
+            const auto solid = solidRead.HostView();
+            MeshEnvelope envelope;
+            envelope.algorithm = "cartesian-leaf-solid-fnv1a64-mix-v1";
+            const auto &summary = source.solid.Summary();
+            // Cartesian nodes/faces are derived topology, not persistent
+            // archived entities. Full keys and resolved patches bind their
+            // geometry; only owned leaf cardinality is a stored entity count.
+            envelope.globalCounts = {0, index(summary.cells[0] + summary.cells[1] + summary.cells[2]), 0};
+            for (index cell = 0; cell < tree.OwnedCount(); ++cell)
+            {
+                const auto key = tree.OwnedNode(cell);
+                const auto &record = solid.Record(cell);
+                std::vector<index> row{dim, index(height), index(key.level)};
+                for (auto anchor : key.anchor)
+                    row.push_back(index(anchor));
+                row.insert(row.end(), {index(record.kind), record.body, record.zone});
+                std::vector<std::array<index, 4>> patches;
+                for (const auto &face : solid.faces.CellFaces(cell))
+                    if (face.kind != Geom::TreeOverset::ActiveFaceKind::Neighbor)
+                    {
+                        const auto route = geometry.FaceInCell(cell, face.face, face.slot);
+                        patches.push_back({route.boxSide, route.subface, index(face.kind), face.zone});
+                    }
+                std::sort(patches.begin(), patches.end());
+                for (const auto &patch : patches)
+                    row.insert(row.end(), patch.begin(), patch.end());
+                envelope.localHashes[0] ^= DNDS::IO::ContentHash(identity.Interval(key).begin, row.data(), row.size() * sizeof(index));
+            }
+            if (tree.Rank() == 0)
+            {
+                std::array<index, 3 + 2 * dim> policy{};
+                policy[0] = dim;
+                policy[1] = height;
+                policy[2] = mesh.Periodic().Mask();
+                for (int side = 0; side < 2 * dim; ++side)
+                    policy[3 + side] = mesh.BoundaryZones()[side];
+                envelope.localHashes[0] ^= DNDS::IO::ContentHash(uint64_t(-1), policy.data(), sizeof(policy));
+                std::array<real, 1 + dim + dim * dim> coordinates{};
+                coordinates[0] = mesh.Root().side;
+                for (int axis = 0; axis < dim; ++axis)
+                {
+                    coordinates[1 + axis] = mesh.Root().origin[axis];
+                    for (int other = 0; other < dim; ++other)
+                        coordinates[1 + dim + dim * axis + other] = mesh.Root().axes[axis][other];
+                }
+                for (auto &value : coordinates)
+                    if (value == 0)
+                        value = 0;
+                envelope.localHashes[1] = DNDS::IO::ContentHash(uint64_t(-1), coordinates.data(), sizeof(coordinates));
+            }
+            return envelope;
+        }
     }
     // The hash binds cell-local slots to persistent cell IDs. XOR of independently
     // hashed rows is invariant under both local permutation and redistribution.
     MeshEnvelope DescribeMesh(const Domain &domain, bool legacyRows)
     {
+        if (domain.Discretization().PreparedGeometry().IsCartesian())
+        {
+            DNDS_check_throw_info(!legacyRows, "Cartesian restart requires a leaf/solid hash envelope");
+            return domain.Discretization().PreparedGeometry().VisitSource([](const auto &source) -> MeshEnvelope
+                                                                          {
+                using Source = std::decay_t<decltype(source)>;
+                if constexpr (!std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                    return DescribeCartesian(source);
+                else
+                {
+                    DNDS_check_throw_info(false, "Cartesian checkpoint source changed");
+                    return {};
+                } });
+        }
         const auto &mesh = domain.Discretization().Mesh();
         // The metric read pins the same facade publication and its CellFlux
         // groups. Borrow only while this scope prevents mesh replacement.
@@ -475,7 +573,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
     {
         auto hashes = envelope.localHashes;
         MPI::AllreduceInPlace<MPI::Reduction::BitXor>(MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, mpi.comm);
-        return {{"algorithm", "cell-id-fnv1a64-mix-v1"}, {"nodes", envelope.globalCounts[0]}, {"cells", envelope.globalCounts[1]}, {"boundaries", envelope.globalCounts[2]}, {"topology", hashes[0]}, {"coordinates", hashes[1]}};
+        return {{"algorithm", envelope.algorithm}, {"nodes", envelope.globalCounts[0]}, {"cells", envelope.globalCounts[1]}, {"boundaries", envelope.globalCounts[2]}, {"topology", hashes[0]}, {"coordinates", hashes[1]}};
     }
     bool SameRows(const Runtime::Array<real> &left, const Runtime::Array<real> &right)
     {

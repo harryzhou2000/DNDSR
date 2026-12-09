@@ -141,8 +141,8 @@ namespace DNDS::Geom
                 settings.maximumRequestsPerRound <= size_t(INT64_MAX) / settings.maximumPointBytes &&
                 (settings.localIndex == BoundingBoxBackend::Native || settings.localIndex == BoundingBoxBackend::CGAL),
                 "invalid bounded boundary query settings"); });
-        Setup::AgreeControl(context, std::array<uint64_t, 6>{uint64_t(source.PhysicalDimension()), uint64_t(source.GlobalPrimitiveCount()),
-                                                             source.Bodies().size(), settings.maximumRequestsPerRound, settings.maximumPointBytes, uint64_t(settings.localIndex)});
+        Setup::AgreeControl(context, std::array<uint64_t, 7>{uint64_t(source.PhysicalDimension()), uint64_t(source.GlobalPrimitiveCount()),
+                                                             source.Bodies().size(), settings.maximumRequestsPerRound, settings.maximumPointBytes, uint64_t(settings.localIndex), uint64_t(source.SupportsClassification())});
         for (const auto &body : source.Bodies())
         {
             Setup::AgreeControl(context, std::array<uint64_t, 9>{uint64_t(body.id), uint64_t(body.primitives), uint64_t(body.components),
@@ -544,6 +544,7 @@ namespace DNDS::Geom
         std::vector<QueryRef> refs;
         _data->context->LocalStage([&]
                                    {
+            DNDS_check_throw_info(_data->source.SupportsClassification(), "nearest-only boundary patch union has no inside/outside classification");
             refs.reserve(queries.size());
             for (const auto &query : queries)
                 refs.push_back({query.body, &query.point, query.axis, 0}); });

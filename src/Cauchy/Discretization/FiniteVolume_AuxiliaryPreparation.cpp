@@ -107,7 +107,7 @@ namespace DNDS::Cauchy
                 walls.emplace(data->metrics.WallDistance()->AcquireRead());
                 wallValues = walls->HostView();
             }
-            if (des)
+            if (des && !data->metrics.IsCartesian())
                 cellLength.emplace(data->metrics.CellMaxLenScale().Read());
             index first = 0;
             locations = R::MetadataBuffer<EquationBlockLocation>::Generate(source.BlockNumber(),

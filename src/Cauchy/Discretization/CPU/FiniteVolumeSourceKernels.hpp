@@ -55,6 +55,7 @@ namespace DNDS::Cauchy::CPU
         bool constitutive = true;
         EquationBlockReadView flowMean;
         EquationBlockArrayView<real> flowOutput, lowFlowOutput;
+        real CellLength(index cell) const { return VolumeSourceCellLength(geometry, lengths, cell); }
     };
     /// Scratch is private to a worker. No partial row is published on point failure.
     struct SourceRowScratch

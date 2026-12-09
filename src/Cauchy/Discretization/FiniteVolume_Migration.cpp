@@ -14,6 +14,26 @@ namespace DNDS::Cauchy
         if (!input.IsPublished())
             return result;
         source.ValidateBoundaryInputs(input, input.Time());
+        if (transfer.IsCartesian())
+        {
+            transfer.Cells().Context()->LocalStage([&]
+                                                   {
+                DNDS_check_throw_info(PreparedGeometry().IsCartesian() && source.PreparedGeometry().IsCartesian() &&
+                    input.InterfaceSources().empty(), "Cartesian redistribution does not support coupled interface payloads");
+                const auto noInterfaces = [](const FiniteVolume &owner)
+                {
+                    for (const auto &point : owner.BoundaryFaces()) if (point.interface) return false;
+                    for (const auto &point : owner.BoundaryPoints()) if (point.interface) return false;
+                    return true;
+                };
+                DNDS_check_throw_info(noInterfaces(source) && noInterfaces(*this),
+                    "Cartesian redistribution does not support coupled interface receivers"); });
+            // A published physical-boundary-only packet has no transported
+            // interface values. Preserve its stage identity on the new layout.
+            PublishBoundaryInputs(result, input.Time(), input.Epoch());
+            cache.emplace_back(input, result);
+            return result;
+        }
         namespace R = Runtime;
         struct Row
         {

@@ -30,16 +30,25 @@ namespace DNDS::CFV::Detail
             std::shared_ptr<const ReconstructionData> owner;
             FiniteVolumeRead geometry;
             typename CartesianReconstructionBank<dim>::Read bank;
+            R::Array<CartesianRadialReconstructionParameters>::ReadLease radialParameters;
+            R::Array<real>::ReadLease radialBoundaryWeights;
+            typename R::Array<CartesianReconstructionLaunchView<dim>>::ReadLease launchDescriptor;
             std::optional<R::Array<LocalIndex>::ReadLease> boundaryFaces;
             CartesianLinearView<dim> view;
             Read(std::shared_ptr<const ReconstructionData> data, R::ExecutionContext context, bool rhs)
                 : owner(std::move(data)), geometry(owner->metrics.AcquireRead(context)),
-                  bank(std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).AcquireRead(context))
+                  bank(std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).AcquireRead(context)),
+                  radialParameters(owner->Cartesian()->radialParameters.Read(context)),
+                  radialBoundaryWeights(owner->Cartesian()->radialBoundaryWeights.Read(context)),
+                  launchDescriptor(std::get<R::Array<CartesianReconstructionLaunchView<dim>>>(owner->Cartesian()->launchDescriptor).Read(context))
             {
                 geometry.VisitTyped([&](const auto &metric)
-                                    { if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>) { view.mesh = metric.mesh; view.activeFaces = metric.activeFaces; } });
-                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(CartesianNumericalTopologyView<dim>{view.mesh, view.activeFaces});
+                                    { if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>) view.geometry = metric; });
+                std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(CartesianNumericalTopologyView<dim>{view.geometry.mesh, view.geometry.activeFaces});
                 view.bank = bank.View();
+                view.launchDescriptor = launchDescriptor.View();
+                view.radialParameters = radialParameters.View();
+                view.radialBoundaryWeights = radialBoundaryWeights.View();
                 view.nq = owner->Cartesian()->nq;
                 if (rhs)
                 {
@@ -52,6 +61,9 @@ namespace DNDS::CFV::Detail
                 const auto done = R::Completion::Record(context);
                 geometry.Complete(done);
                 bank.Complete(done);
+                radialParameters.Complete(done);
+                radialBoundaryWeights.Complete(done);
+                launchDescriptor.Complete(done);
                 if (boundaryFaces)
                     boundaryFaces->Complete(done);
             }
@@ -84,7 +96,7 @@ namespace DNDS::CFV::Detail
                     view.output = outputs[0];
                     if (context.device == R::Device::Host())
                     {
-                        const auto success = OMP::ForRowsStatus(0, view.mesh.ownedCells, [&](index cell) -> NumericalStatus
+                        const auto success = OMP::ForRowsStatus(0, view.geometry.mesh.ownedCells, [&](index cell) -> NumericalStatus
                         { return view.template Evaluate<operation>(cell) ? NumericalStatus{} : NumericalStatus{NumericalError::InvalidInput, 0, cell}; });
                         result(0, 0) = success ? 0 : 1;
                     }
@@ -177,7 +189,18 @@ namespace DNDS::CFV::Detail
                 const auto read = std::get<CartesianReconstructionBank<dim>>(source->Cartesian()->bank).AcquireRead();
                 const auto &bank = read.View();
                 DNDS_check_throw_info(metric.IsActive(cell), "inverse diagnostic cell is a hole");
-                result = bank.Diagnostics(bank.Select(metric.NumericalTopology(), cell));
+                if (metric.axisymmetric)
+                {
+                    const auto recipe = source->Cartesian()->radialParameters.Read();
+                    const auto palette = source->Cartesian()->radialBoundaryWeights.Read();
+                    CartesianRadialReconstructionRow<dim> row;
+                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe.View()(0, 0), palette.View(), cell, true),
+                        "radial Cartesian inverse diagnostics did not converge");
+                    const auto &diagnostics = row.diagnostics;
+                    result = {diagnostics.modes, diagnostics.rank, diagnostics.relativeCutoff,
+                        diagnostics.rawCondition, diagnostics.retainedCondition};
+                }
+                else result = bank.Diagnostics(bank.Select(metric.NumericalTopology(), cell));
             } });
         return result;
     }

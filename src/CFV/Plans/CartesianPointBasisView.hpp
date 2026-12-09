@@ -2,6 +2,7 @@
 
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "CFV/Plans/CartesianPointGeometryView.hpp"
+#include "CFV/Plans/CartesianRadialGeometry.hpp"
 
 namespace DNDS::CFV
 {
@@ -20,6 +21,16 @@ namespace DNDS::CFV
         index facePoints = 0;
         int modes = 0, availableDerivatives = 0, cachedDerivatives = 0;
         bool identityAxes = true;
+        bool axisymmetric = false;
+
+        DNDS_DEVICE_CALLABLE real MomentCorrection(index cell, int mode) const noexcept
+        {
+            if (!axisymmetric)
+                return 0;
+            const auto &parameter = parameters(0, 0);
+            return parameter.Moment(mode) - parameter.RadialMoment(mode, mesh.CellCenter(cell)[1],
+                                                                   .5 * mesh.CellSide(cell), CartesianRadialDirection<dim>(mesh));
+        }
 
         void ValidateDevice(Runtime::Device device) const
         {
@@ -62,11 +73,12 @@ namespace DNDS::CFV
                                 : PreparePointInFrame<false, Scalar>(cell, point);
         }
         template <bool IdentityFrame, class Scalar>
-        DNDS_DEVICE_CALLABLE Scalar EvaluateAtPointInFrame(index, const Math::TaylorPointEvaluationT<Scalar> &point,
+        DNDS_DEVICE_CALLABLE Scalar EvaluateAtPointInFrame(index cell, const Math::TaylorPointEvaluationT<Scalar> &point,
                                                            int derivative, int mode) const noexcept
         {
             DNDS_HD_assert(derivative >= 0 && derivative < availableDerivatives && mode >= 0 && mode < modes);
-            return parameters(0, 0).template ReconstructionDerivative<IdentityFrame>(derivative, mode, point);
+            const Scalar value = parameters(0, 0).template ReconstructionDerivative<IdentityFrame>(derivative, mode, point);
+            return derivative == 0 && axisymmetric ? value + Scalar(MomentCorrection(cell, mode + 1)) : value;
         }
         template <class Scalar>
         DNDS_DEVICE_CALLABLE Scalar EvaluateAtPoint(index cell, const Math::TaylorPointEvaluationT<Scalar> &point,
@@ -90,6 +102,8 @@ namespace DNDS::CFV
             DNDS_HD_assert(map.boxSide < 2 * dim && map.subface < patches);
             const index row = (index(map.boxSide) * patches + map.subface) * facePoints + globalPoint % facePoints;
             real value = referenceFaceBasis(row, mode * cachedDerivatives + derivative);
+            if (derivative == 0 && axisymmetric)
+                value += MomentCorrection(cell, mode + 1);
             const auto &powers = parameters(0, 0).basis.orders[derivative];
             const int order = powers[0] + powers[1] + powers[2];
             const real inverseScale = 2 / mesh.CellSide(cell);

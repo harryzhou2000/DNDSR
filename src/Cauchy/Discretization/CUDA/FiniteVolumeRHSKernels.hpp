@@ -90,6 +90,37 @@ namespace DNDS::Cauchy::CUDA
         const CartesianRHSGeometry<dim> &CartesianHostDescriptor() const;
         template <int dim>
         Runtime::ArrayView<const CartesianRHSGeometry<dim>, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> CartesianView() const;
+        /// Dispatch once at the launch boundary. Stored and arithmetic meshes
+        /// share the same physics kernels, staging, reductions and selectors.
+        template <class F>
+        decltype(auto) VisitView(F &&visitor) const
+        {
+            if (CartesianDimension() == 2)
+                return std::forward<F>(visitor)(CartesianView<2>());
+            if (CartesianDimension() == 3)
+                return std::forward<F>(visitor)(CartesianView<3>());
+            return std::forward<F>(visitor)(View());
+        }
+        template <int dimension, class F>
+        decltype(auto) VisitDimensionView(F &&visitor) const
+        {
+            static_assert(dimension == 2 || dimension == 3);
+            if (CartesianDimension())
+            {
+                DNDS_check_throw_info(CartesianDimension() == dimension, "RHS static shape and Cartesian publication dimension differ");
+                return std::forward<F>(visitor)(CartesianView<dimension>());
+            }
+            return std::forward<F>(visitor)(View());
+        }
+        template <class F>
+        decltype(auto) VisitHostDescriptor(F &&visitor) const
+        {
+            if (CartesianDimension() == 2)
+                return std::forward<F>(visitor)(CartesianHostDescriptor<2>());
+            if (CartesianDimension() == 3)
+                return std::forward<F>(visitor)(CartesianHostDescriptor<3>());
+            return std::forward<F>(visitor)(HostDescriptor());
+        }
     };
 
     struct RHSKernelParameters

@@ -256,16 +256,19 @@ namespace DNDS::CFV
         const LocalIndex *offsets = nullptr;
         index rows = 0;
         Runtime::Device device = Runtime::Device::Unspecified();
+        index uniformWidth = 0;
         DNDS_DEVICE_CALLABLE index RowCount() const { return rows; }
-        DNDS_DEVICE_CALLABLE index RowSize(index row) const { return offsets[row + 1] - offsets[row]; }
-        DNDS_DEVICE_CALLABLE T &operator()(index row, index q) const { return data[offsets[row] + q]; }
-        DNDS_DEVICE_CALLABLE SpanView<T, false> operator[](index row) const { return {data + offsets[row], RowSize(row)}; }
+        DNDS_DEVICE_CALLABLE index Begin(index row) const { return offsets ? offsets[row] : row * uniformWidth; }
+        DNDS_DEVICE_CALLABLE index RowSize(index row) const { return offsets ? offsets[row + 1] - offsets[row] : uniformWidth; }
+        DNDS_DEVICE_CALLABLE T &operator()(index row, index q) const { return data[Begin(row) + q]; }
+        DNDS_DEVICE_CALLABLE SpanView<T, false> operator[](index row) const { return {data + Begin(row), RowSize(row)}; }
         void ValidateDevice(Runtime::Device expected) const
         {
             DNDS_check_throw_info(expected.IsValid() && rows >= 0, "invalid quadrature scalar view");
             if (!rows && device == Runtime::Device::Unspecified())
                 return;
             DNDS_check_throw_info(device == expected, "quadrature scalar placement differs");
+            DNDS_check_throw_info(!rows || (data && (offsets || uniformWidth > 0)), "quadrature scalar addressing is missing");
         }
     };
 }

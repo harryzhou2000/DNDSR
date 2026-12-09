@@ -37,6 +37,20 @@ namespace DNDS::Cauchy::CPU
         int dimension = 0, independentSpecies = 0;
         real time = 0;
         CellSourceRateView sourceRate;
+        index CellLengthRows() const
+        {
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                return cellLength.RowCount();
+            else
+                return stencil.metric.NumCellProc();
+        }
+        real CellLength(index cell) const
+        {
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                return cellLength(cell, 0);
+            else
+                return stencil.metric.GetCellMaxLenScale(cell);
+        }
     };
     using AuxiliaryKernelRequest = AuxiliaryKernelRequestT<FiniteVolumeStencilView>;
     /// Operator-allocated point scratch. Each worker has an exclusive evaluator;

@@ -159,7 +159,8 @@ namespace DNDS::CFV::Detail
         Geom::Cartesian::CartesianSolidMask<dim> solid;
         Runtime::Array<real> faceRule, cellRule;
         std::map<int, CellQuadrature> cellQuadratures;
-        bool hasFacePenaltyDistances = false;
+        std::optional<WallDistanceSamples> wallDistance;
+        bool hasFacePenaltyDistances = false, axisymmetric = false;
         // Rank-local extrema validate later optional rules without scanning or
         // downloading placed keys. This is constant-size setup metadata.
         std::array<real, 2> cellJacobianRange{};
@@ -179,9 +180,12 @@ namespace DNDS::CFV::Detail
               cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), device))
         {
             hasFacePenaltyDistances = source.hasFacePenaltyDistances;
+            axisymmetric = source.axisymmetric;
             cellJacobianRange = source.cellJacobianRange;
             for (const auto &[order, rule] : source.cellQuadratures)
                 cellQuadratures.emplace(order, rule.Placed(device, context));
+            if (source.wallDistance)
+                wallDistance.emplace(source.wallDistance->Placed(device, context));
         }
     };
 
@@ -218,7 +222,7 @@ namespace DNDS::CFV::Detail
               dofs(communication, cells.NumOwned(), cells.NumGhost(), "FV cells"), dim(dimension),
               intOrder(settings.integrationOrder), faceIntOrder(settings.faceIntegrationOrder ? settings.faceIntegrationOrder : settings.integrationOrder),
               geometryOrder(settings.geometryOrder ? settings.geometryOrder : Geom::Elem::INT_ORDER_MAX),
-              axisymmetric(false), options(std::move(settings)) {}
+              axisymmetric(settings.axisymmetric), options(std::move(settings)) {}
         FiniteVolumeData(const FiniteVolumeData &source)
             : payload(source.payload), cells(source.cells), communication(source.communication), dofs(source.dofs), halo(source.halo),
               workPartition(source.workPartition), dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder),

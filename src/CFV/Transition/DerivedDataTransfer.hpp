@@ -4,8 +4,11 @@
 #include "CFV/Transition/DerivedDataPolicy.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
+#include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include <nlohmann/json.hpp>
 #include <map>
+#include <optional>
+#include <variant>
 
 namespace DNDS::CFV
 {
@@ -17,12 +20,21 @@ namespace DNDS::CFV
         std::string reason;
     };
 
+    template <int dim>
+    struct CartesianDerivedTransfer
+    {
+        static constexpr int dimension = dim;
+        Geom::Cartesian::CartesianCellSpace<dim> sourceSpace, destinationSpace;
+        Geom::Cartesian::CartesianSolidMask<dim> sourceSolid, destinationSolid;
+    };
+
     /// Setup transaction borrowed from Geom. Numerical owners use the same
     /// authoritative cell route and independently decide which derived values
     /// have a valid correspondence. No Geom callback owns a CFV/Cauchy array.
     class DerivedDataTransfer
     {
-        const Geom::PreparedMeshTransition *_mesh;
+        const Geom::PreparedMeshTransition *_mesh = nullptr;
+        std::optional<std::variant<CartesianDerivedTransfer<2>, CartesianDerivedTransfer<3>>> _cartesian;
         Runtime::RowTransferPlan _cells;
         ParentRangeTransfer _cellValues;
         std::vector<DerivedTransferRecord> _records;
@@ -41,7 +53,32 @@ namespace DNDS::CFV
     public:
         explicit DerivedDataTransfer(const Geom::PreparedMeshTransition &mesh)
             : _mesh(&mesh), _cells(CellRoute(mesh)), _cellValues(_cells, UnitPrefix(_cells.SourceRows())) {}
-        const Geom::PreparedMeshTransition &Mesh() const { return *_mesh; }
+        /// The Geom replay proves every routed key/level and physical solid
+        /// boundary before any numerical state is copied. This is a pure
+        /// ownership transition; equal row counts alone never admit AMR.
+        template <int dim>
+        DerivedDataTransfer(const Geom::Cartesian::CartesianCellSpace<dim> &source,
+                            const Geom::Cartesian::CartesianSolidMask<dim> &solid,
+                            const Geom::Cartesian::CartesianCellSpace<dim> &destination,
+                            Runtime::RowTransferPlan cells)
+            : _cells(std::move(cells)), _cellValues(_cells, UnitPrefix(_cells.SourceRows()))
+        {
+            const auto snapshot = Geom::Cartesian::CartesianSolidSnapshot<dim>::Capture(source, solid);
+            const auto routed = snapshot.Routed(_cells, destination);
+            _cartesian.emplace(CartesianDerivedTransfer<dim>{source, destination, solid, routed.Replay(destination)});
+        }
+        bool IsCartesian() const { return bool(_cartesian); }
+        const Geom::PreparedMeshTransition &Mesh() const
+        {
+            DNDS_check_throw_info(_mesh, "this cell transfer has no unstructured mesh transition");
+            return *_mesh;
+        }
+        template <class Function>
+        decltype(auto) VisitCartesian(Function &&function) const
+        {
+            DNDS_check_throw_info(_cartesian, "this cell transfer has no Cartesian geometry");
+            return std::visit(std::forward<Function>(function), *_cartesian);
+        }
         const Runtime::RowTransferPlan &Cells() const { return _cells; }
         const ParentRangeTransfer &CellChildren(const std::string &rule, std::vector<index> prefix)
         {

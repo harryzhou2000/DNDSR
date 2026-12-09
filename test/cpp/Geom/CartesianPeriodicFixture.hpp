@@ -165,11 +165,12 @@ namespace CartesianPeriodicTest
         C::CartesianCellSpace<dim> space;
         std::vector<Key<dim>> keys;
         explicit Fixture(D::SfcOrdering ordering, unsigned level = 2, bool adaptive = false, bool rotated = false,
-                         unsigned mask = (1u << dim) - 1)
-            : space(Build(ordering, level, adaptive, rotated, mask)), keys(Keys(space.Mesh().Topology())) {}
-        static C::CartesianCellSpace<dim> Build(D::SfcOrdering ordering, unsigned level, bool adaptive, bool rotated, unsigned mask)
+                         unsigned mask = (1u << dim) - 1, MPI_Comm communicator = MPI_COMM_WORLD)
+            : space(Build(ordering, level, adaptive, rotated, mask, communicator)), keys(Keys(space.Mesh().Topology())) {}
+        static C::CartesianCellSpace<dim> Build(D::SfcOrdering ordering, unsigned level, bool adaptive, bool rotated, unsigned mask,
+                                                MPI_Comm communicator = MPI_COMM_WORLD)
         {
-            const auto context = R::CommunicationContext::Duplicate(MPI_COMM_WORLD);
+            const auto context = R::CommunicationContext::Duplicate(communicator);
             auto tree = D::DistributedDyadicTree<dim>::Uniform(context, Height, level, ordering);
             if (adaptive)
             {

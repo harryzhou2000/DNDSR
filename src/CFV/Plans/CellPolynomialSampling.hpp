@@ -61,7 +61,13 @@ namespace DNDS::CFV
         {
             DNDS_HD_assert(IsActive(cell) && q >= quadrature.Begin(cell) && q < quadrature.End(cell) &&
                            derivative >= 0 && derivative < derivatives && mode >= 0 && mode < modes);
-            return identityAxes ? parameters(0, 0).template ReconstructionDerivative<true>(derivative, mode, point) : parameters(0, 0).template ReconstructionDerivative<false>(derivative, mode, point);
+            const auto &parameter = parameters(0, 0);
+            real value = identityAxes ? parameter.template ReconstructionDerivative<true>(derivative, mode, point) : parameter.template ReconstructionDerivative<false>(derivative, mode, point);
+            if (derivative == 0 && quadrature.geometry.axisymmetric)
+                value += parameter.Moment(mode + 1) - parameter.RadialMoment(mode + 1,
+                                                                             quadrature.geometry.CellCenter(cell)[1], .5 * quadrature.geometry.CellSide(cell),
+                                                                             CartesianRadialDirection<dim>(quadrature.geometry));
+            return value;
         }
         void ValidateDevice(Runtime::Device device) const
         {

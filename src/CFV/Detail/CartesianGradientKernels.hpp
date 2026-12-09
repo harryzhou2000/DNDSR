@@ -6,6 +6,20 @@
 
 namespace DNDS::CFV::Detail
 {
+    template <int dim>
+    struct CartesianRadialGradientCellView
+    {
+        const CartesianGradientView<dim> &plan;
+        const typename CartesianGradientView<dim>::RadialWeights &weights;
+        static constexpr int dimension = dim;
+        CartesianTranslationVectorFrame periodic;
+        DNDS_DEVICE_CALLABLE index Select(index) const { return 0; }
+        DNDS_DEVICE_CALLABLE auto Faces(index cell) const { return plan.Faces(cell); }
+        DNDS_DEVICE_CALLABLE index Other(index cell, index face, rowsize slot) const { return plan.Other(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE bool Back(index cell, index face, rowsize slot) const { return plan.Back(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE index BoundaryRow(index cell, index face, rowsize slot) const { return plan.BoundaryRow(cell, face, slot); }
+        DNDS_DEVICE_CALLABLE real Weight(index, index, index, rowsize slot, int direction) const { return weights.values[3 * slot + direction]; }
+    };
     /// Runtime component count, constant-size per-component scratch. Raw output
     /// is the ordinary gradient and remains available to viscous consumers.
     template <int dim>
@@ -15,7 +29,30 @@ namespace DNDS::CFV::Detail
     {
         if (!plan.IsActive(cell))
             return;
-        Math::EvaluateGradientCell(plan, vectors, mean, boundary, raw, cell, mean.owned.Width());
+        if (plan.axisymmetric)
+        {
+            const auto weights = plan.PrepareRadialWeights(cell);
+            // Setup checks every immutable row before publication. This guard
+            // also detects device-specific nonconvergence/rounding; it is not
+            // inferred from the host check and never consumes a partial fit.
+            if (!weights.valid)
+            {
+                // Numerical convergence is not a debug assertion. This API
+                // has no status destination, so never publish stale output
+                // when device assertions were disabled at configuration.
+#if defined(__CUDA_ARCH__)
+                device_assert_fail("radial Cartesian gradient factorization", __FILE__, __LINE__);
+#else
+                DNDS::assert_false_info("radial Cartesian gradient factorization", __FILE__, __LINE__,
+                                        "bounded local inverse failed after geometry admission");
+#endif
+                return;
+            }
+            Math::EvaluateGradientCell(CartesianRadialGradientCellView<dim>{plan, weights, {}}, vectors,
+                                       mean, boundary, raw, cell, mean.owned.Width());
+        }
+        else
+            Math::EvaluateGradientCell(plan, vectors, mean, boundary, raw, cell, mean.owned.Width());
         if (!barth)
             return;
         const auto faces = plan.Faces(cell);

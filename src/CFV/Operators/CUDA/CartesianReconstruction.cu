@@ -1,6 +1,7 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include "CFV/Detail/CartesianReconstructionKernels.hpp"
+#include "CFV/Operators/CUDA/CartesianReconstructionStaged.cuh"
 #include <cuda_runtime.h>
 
 namespace DNDS::CFV::Detail
@@ -8,106 +9,41 @@ namespace DNDS::CFV::Detail
     namespace R = Runtime;
     namespace
     {
-        /// Sweep-only projection of the retained shared bank. Matrix, secondary
-        /// reconstruction and diagnostic-count descriptors are not operands.
-        template <int dim>
-        struct SweepBankArguments
-        {
-            R::ArrayView<const uint32_t> lookup, levelInteractions;
-            R::ArrayView<const int32_t> boundaryZones;
-            R::ArrayView<const real> inverse, coupling, rule, levelFactors;
-            R::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
-            int modes;
-            unsigned height;
-            const void *identity;
-            const void *activityIdentity;
-            bool hasInverse, hasCoupling, levelWeighted, directLevels;
-            explicit SweepBankArguments(const CartesianReconstructionBankView<dim> &v,
-                                        R::ArrayView<const Math::CartesianTaylorBasisParameters> reference)
-                : lookup(v.lookup), levelInteractions(v.levelInteractions), boundaryZones(v.boundaryZones), inverse(v.inverse), coupling(v.coupling), rule(v.rule), levelFactors(v.levelFactors), parameters(reference),
-                  modes(v.modes), height(v.height), identity(v.publicationIdentity),
-                  activityIdentity(v.activityIdentity),
-                  hasInverse(v.hasInverse), hasCoupling(v.hasCoupling), levelWeighted(v.levelWeighted), directLevels(v.directLevels) {}
-            DNDS_DEVICE_CALLABLE CartesianReconstructionBankView<dim> Expand() const
-            {
-                CartesianReconstructionBankView<dim> v;
-                v.lookup = lookup;
-                v.levelInteractions = levelInteractions;
-                v.boundaryZones = boundaryZones;
-                v.inverse = inverse;
-                v.coupling = coupling;
-                v.rule = rule;
-                v.levelFactors = levelFactors;
-                v.basis = parameters(0, 0).basis;
-                for (int mode = 0; mode < v.basis.size; ++mode)
-                    v.moments[mode] = Math::CartesianTaylorBasisParameters::MonomialMean(v.basis.orders[mode]);
-                v.modes = modes;
-                v.height = height;
-                v.publicationIdentity = identity;
-                v.activityIdentity = activityIdentity;
-                v.hasInverse = hasInverse;
-                v.hasCoupling = hasCoupling;
-                v.levelWeighted = levelWeighted;
-                v.directLevels = directLevels;
-                return v;
-            }
-        };
-        /// Pass only topology used by the sweep. Expanding this borrowed
-        /// descriptor makes no allocation and publishes no numerical cache.
+        /// The retained plan descriptor pins topology, shared maps and radial
+        /// recipes. Only operation-varying arrays cross the kernel boundary.
         template <int dim>
         struct SweepArguments
         {
-            using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
-            decltype(Mesh::cellKeys) cellKeys;
-            decltype(Mesh::faceKeys) faceKeys;
-            decltype(Mesh::cellFaces) cellFaces;
-            decltype(Mesh::faceCells) faceCells;
-            decltype(Mesh::parentMaps) parentMaps;
-            real rootSide;
-            unsigned height;
-            index owned, local;
-            const void *identity;
-            CartesianActiveFaceArguments activeFaces;
-            SweepBankArguments<dim> bank;
-            R::ArrayView<const LocalIndex> boundaries;
+            R::ArrayView<const CartesianReconstructionLaunchView<dim>> descriptor;
             R::ArrayView<const index> selected;
             R::PairReadView<real> mean, coefficients;
             R::ArrayView<const real> boundary, target, alpha;
             R::ArrayView<real> output;
-            SpanView<const WorkerRowRanges> workers;
-            SpanView<const LocalIndex> coreFirstPosition;
-            index components, count, nq, coreCount;
+            index components, count;
             real relaxation;
-            bool all, resetStatus, coreFirst, core;
+            bool all, resetStatus, coreFirst, core, limited, quantizedSweepMaps;
 
             explicit SweepArguments(const CartesianReconstructionKernelView<dim> &v)
-                : cellKeys(v.geometry.mesh.cellKeys), faceKeys(v.geometry.mesh.faceKeys),
-                  cellFaces(v.geometry.mesh.cellFaces), faceCells(v.geometry.mesh.faceCells), parentMaps(v.geometry.mesh.parentMaps),
-                  rootSide(v.geometry.mesh.root.side), height(v.geometry.mesh.height), owned(v.geometry.mesh.ownedCells),
-                  local(v.geometry.mesh.localCells), identity(v.geometry.mesh.publicationIdentity), activeFaces(v.geometry.activeFaces), bank(v.bank, v.basis),
-                  boundaries(v.boundaryFaces), selected(v.selected), mean(v.mean), coefficients(v.coefficients),
-                  boundary(v.boundary), target(v.target), alpha(v.alpha), output(v.output), workers(v.workers), coreFirstPosition(v.coreFirstPosition),
-                  components(v.components), count(v.count), nq(v.geometry.faceRule.RowCount()), coreCount(v.coreCount),
-                  relaxation(v.relaxation), all(v.all), resetStatus(v.resetStatus), coreFirst(v.coreFirst), core(v.core) {}
+                : descriptor(v.launchDescriptor), selected(v.selected), mean(v.mean), coefficients(v.coefficients),
+                  boundary(v.boundary), target(v.target), alpha(v.alpha), output(v.output),
+                  components(v.components), count(v.count), relaxation(v.relaxation), all(v.all),
+                  resetStatus(v.resetStatus), coreFirst(v.coreFirst), core(v.core), limited(v.limited),
+                  quantizedSweepMaps(v.quantizedSweepMaps) {}
 
             DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
             {
+                const auto &fixed = descriptor(0, 0);
                 CartesianReconstructionKernelView<dim> v;
-                v.geometry.mesh.cellKeys = cellKeys;
-                v.geometry.mesh.faceKeys = faceKeys;
-                v.geometry.mesh.cellFaces = cellFaces;
-                v.geometry.mesh.faceCells = faceCells;
-                v.geometry.mesh.parentMaps = parentMaps;
-                v.geometry.mesh.root.side = rootSide;
-                v.geometry.mesh.height = height;
-                v.geometry.mesh.ownedCells = owned;
-                v.geometry.mesh.localCells = local;
-                v.geometry.mesh.publicationIdentity = identity;
-                v.geometry.activeFaces = activeFaces.Expand();
-                // Sweep uses only the shared rule count; Injection uses bank.rule.
-                v.geometry.faceRule.rows = nq;
-                v.bank = bank.Expand();
-                v.boundaryFaces = boundaries;
+                v.geometry = fixed.geometry;
+                v.bank = fixed.bank;
+                v.sweep = fixed.sweep;
+                v.boundaryFaces = fixed.boundaryFaces;
+                v.basis = fixed.basis;
+                v.radialParameters = fixed.radialParameters;
+                v.radialBoundaryWeights = fixed.radialBoundaryWeights;
+                v.workers = fixed.workers;
+                v.coreFirstPosition = fixed.coreFirstPosition;
+                v.coreCount = fixed.coreCount;
                 v.selected = selected;
                 v.mean = mean;
                 v.coefficients = coefficients;
@@ -115,16 +51,15 @@ namespace DNDS::CFV::Detail
                 v.target = target;
                 v.alpha = alpha;
                 v.output = output;
-                v.workers = workers;
-                v.coreFirstPosition = coreFirstPosition;
                 v.components = components;
                 v.count = count;
-                v.coreCount = coreCount;
                 v.relaxation = relaxation;
                 v.all = all;
                 v.resetStatus = resetStatus;
                 v.coreFirst = coreFirst;
                 v.core = core;
+                v.limited = limited;
+                v.quantizedSweepMaps = quantizedSweepMaps;
                 return v;
             }
         };
@@ -142,10 +77,11 @@ namespace DNDS::CFV::Detail
             R::PairReadView<real> mean, coefficients;
             R::ArrayView<real> output;
             index components;
+            bool axisymmetric;
             explicit SampleArguments(const CartesianReconstructionKernelView<dim> &v)
                 : keys(v.geometry.mesh.cellKeys), root(v.geometry.mesh.root), height(v.geometry.mesh.height),
                   local(v.geometry.mesh.localCells), basis(v.basis), active(v.sampleActive), mean(v.mean), coefficients(v.coefficients),
-                  output(v.output), components(v.components) {}
+                  output(v.output), components(v.components), axisymmetric(v.geometry.axisymmetric) {}
             DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
             {
                 CartesianReconstructionKernelView<dim> v;
@@ -153,6 +89,7 @@ namespace DNDS::CFV::Detail
                 v.geometry.mesh.root = root;
                 v.geometry.mesh.height = height;
                 v.geometry.mesh.localCells = local;
+                v.geometry.axisymmetric = axisymmetric;
                 v.basis = basis;
                 v.sampleActive = active;
                 v.mean = mean;
@@ -179,7 +116,7 @@ namespace DNDS::CFV::Detail
                     for (index column = 0; column < output.Width(); ++column)
                         output(row, column) = input(row, column);
         }
-        template <int dim, bool Ordered, bool Limited>
+        template <int dim, bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
         __global__ void Sweep(SweepArguments<dim> arguments, R::ArrayView<int> status)
         {
             const auto view = arguments.Expand();
@@ -191,7 +128,7 @@ namespace DNDS::CFV::Detail
             // For SOR one thread processes one immutable logical worker at a
             // time. CUDA block dimensions do not change the mathematical order.
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.count; row += index(gridDim.x) * blockDim.x)
-                if (!view.template Sweep<Ordered, Limited>(row))
+                if (!view.template Sweep<Ordered, Limited, Compute, FullAccumulation>(row))
                     atomicExch(&status(0, 0), 1);
         }
         template <int dim, bool IdentityFrame>
@@ -204,9 +141,85 @@ namespace DNDS::CFV::Detail
                     atomicExch(&status(0, 0), 1);
         }
         template <int dim>
+        bool LaunchCooperative(R::ExecutionContext context, const CartesianReconstructionKernelView<dim> &view,
+                               R::ArrayView<int> status)
+        {
+            using K = ReconstructionDeviceKernel;
+            if (view.sor)
+            {
+                DNDS_check_throw_info(view.kernel == K::FP64, "ordered Cartesian SOR requires its FP64 worker kernel");
+                return false;
+            }
+            const auto arguments = SweepArguments<dim>(view);
+            const auto launch = [&](auto scalar, auto warp, auto tensor, auto tf32, auto pipeline, auto full)
+            {
+                CartesianStaged::Launch<dim, decltype(scalar), decltype(warp)::value, decltype(tensor)::value,
+                                        decltype(tf32)::value, decltype(pipeline)::value, decltype(full)::value>(context, view, arguments, status);
+            };
+            const auto no = std::false_type{};
+            const auto yes = std::true_type{};
+            if (IsV2Sweep(view.kernel))
+            {
+                const auto compact = [](auto values)
+                { return !values.rows || (values.kind == R::RowLayoutKind::Table && values.stride == values.width && !values.offsets && !values.sizes); };
+                const bool eligible = view.components >= 4 && view.components <= 7 && !view.sweep.triangle &&
+                                      !view.quantizedSweepMaps && (!view.limited || view.bank.modes >= 5) &&
+                                      compact(view.mean.owned) && compact(view.mean.ghost) && compact(view.coefficients.owned) &&
+                                      compact(view.coefficients.ghost) && compact(view.output) && compact(view.target) && compact(view.alpha) && compact(view.boundary);
+                DNDS_check_throw_info(eligible || view.kernel == K::FP64V2,
+                                      "forced Cartesian V2 needs compact C4..7 fields and full inverse; limited V2 needs M5 or higher");
+                if (!eligible)
+                    return false; // The automatic selector retains its documented generic fallback.
+                const bool available = FP64TensorCoreAvailable(context.device);
+                const bool preferM5 = (!view.sweep.matrices32.data || view.components == 7) && !(view.limited && view.components == 6);
+                const bool mma = view.kernel == K::FP64V2MMA || (view.kernel == K::FP64V2 &&
+                                                                 view.bank.modes >= 5 && (view.bank.modes != 5 || preferM5) && available);
+                DNDS_check_throw_info(!mma || (view.bank.modes >= 5 && available), "Cartesian V2 MMA needs supported FP64 tensor hardware");
+                if (mma)
+                    launch(real(0), yes, yes, no, no, no);
+                else
+                    launch(real(0), yes, no, no, no, no);
+                return true;
+            }
+            switch (view.kernel)
+            {
+            case K::FP64Pipelined:
+                launch(real(0), no, no, no, yes, no);
+                return true;
+            case K::FP64MatrixShared:
+                launch(real(0), no, no, no, no, no);
+                return true;
+            case K::FP64TensorCoreAsync:
+                DNDS_check_throw_info(FP64TensorCoreAvailable(context.device), "Cartesian FP64 tensor sweep needs supported hardware");
+                launch(real(0), yes, yes, no, yes, no);
+                return true;
+            case K::TF32TensorCore:
+                DNDS_check_throw_info(TF32TensorCoreAvailable(context.device), "Cartesian TF32 sweep needs supported hardware");
+                launch(real(0), yes, yes, yes, no, no);
+                return true;
+            case K::TF32Pipelined:
+                DNDS_check_throw_info(TF32TensorCoreAvailable(context.device), "Cartesian TF32 sweep needs supported hardware");
+                launch(float(0), yes, yes, yes, yes, yes);
+                return true;
+            case K::FP32Pipelined:
+                launch(float(0), no, no, no, yes, yes);
+                return true;
+#ifdef DNDS_USE_CCCL_COMPUTE
+            case K::FloatFloatPipelined:
+                launch(DNDS::Math::real_f32f32(0), no, no, no, yes, yes);
+                return true;
+#endif
+            default:
+                return false;
+            }
+        }
+        template <int dim>
         void LaunchSweep(R::ExecutionContext context, const CartesianReconstructionKernelView<dim> &view, R::ArrayView<int> status)
         {
             R::CheckKernelArgumentBudget<SweepArguments<dim>, decltype(status)>();
+            view.launchDescriptor.ValidateDevice(context.device);
+            DNDS_check_throw_info(view.launchDescriptor.RowCount() == 1 && view.launchDescriptor.Width() == 1 && view.launchDescriptor.data,
+                                  "Cartesian sweep requires its retained immutable launch descriptor");
             const auto stream = R::CUDAStream(context);
             if (view.resetStatus)
                 DNDS_check_throw_info(cudaMemsetAsync(status.data, 0, sizeof(int), stream) == cudaSuccess, "Cartesian status initialization failed");
@@ -215,15 +228,40 @@ namespace DNDS::CFV::Detail
                 R::CheckKernelArgumentBudget<decltype(view.geometry.activeFaces.active), decltype(view.target), decltype(view.alpha), decltype(status)>();
                 ValidatePenalty<<<unsigned(std::min<index>(256, (view.target.RowCount() + 127) / 128)), 128, 0, stream>>>(view.geometry.activeFaces.active, view.target, view.alpha, status);
             }
-            if (view.count)
+            const bool cooperative = LaunchCooperative(context, view, status);
+            if (view.count && !cooperative)
             {
                 const unsigned blocks = unsigned(std::min<index>(256, (view.count + 127) / 128));
                 const auto launch = [&](auto ordered)
                 {
-                    if (view.limited)
-                        Sweep<dim, decltype(ordered)::value, true><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
-                    else
-                        Sweep<dim, decltype(ordered)::value, false><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                    const auto arithmetic = [&](auto tag, auto full)
+                    {
+                        using Compute = decltype(tag);
+                        if (view.limited)
+                            Sweep<dim, decltype(ordered)::value, true, Compute, decltype(full)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                        else
+                            Sweep<dim, decltype(ordered)::value, false, Compute, decltype(full)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                    };
+                    switch (view.kernel)
+                    {
+                    case ReconstructionDeviceKernel::FP64:
+                    case ReconstructionDeviceKernel::FP64V2:
+                        arithmetic(real(0), std::false_type{});
+                        break;
+                    case ReconstructionDeviceKernel::FP32:
+                        arithmetic(float(0), std::false_type{});
+                        break;
+                    case ReconstructionDeviceKernel::FP32FullAccumulation:
+                        arithmetic(float(0), std::true_type{});
+                        break;
+#ifdef DNDS_USE_CCCL_COMPUTE
+                    case ReconstructionDeviceKernel::FP32FloatFloatAccumulation:
+                        arithmetic(DNDS::Math::real_f32f32(0), std::true_type{});
+                        break;
+#endif
+                    default:
+                        DNDS_check_throw_info(false, "Cartesian sweep selector has no matching launch implementation");
+                    }
                 };
                 if (view.sor)
                     launch(std::true_type{});

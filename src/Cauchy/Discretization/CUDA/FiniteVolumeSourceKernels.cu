@@ -81,6 +81,25 @@ namespace DNDS::Cauchy::CUDA
                 LaunchCells<Model, C, 3>(stream, request, rows);
         }
         void CheckLaunch() { DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA volume source launch failed"); }
+        template <Detail::VolumeSourceModel Model, int C, int D>
+        void LaunchCartesianCells(cudaStream_t stream, Detail::CartesianSourceRequest<D> request,
+                                  int modes, LocalRowSelection rows)
+        {
+            const auto blocks = Blocks(rows.RowCount());
+            constexpr int flow = Model == Detail::VolumeSourceModel::ACM ? 4 : 5;
+            if constexpr (C == flow)
+                Detail::LaunchVolumeSourceCells<Model, C, D, 0>(stream, request, rows, blocks);
+            else if (modes == 0)
+                Detail::LaunchVolumeSourceCells<Model, C, D, 0>(stream, request, rows, blocks);
+            else if (modes == D)
+                Detail::LaunchVolumeSourceCells<Model, C, D, D>(stream, request, rows, blocks);
+            else if (modes == (D == 2 ? 5 : 9))
+                Detail::LaunchVolumeSourceCells<Model, C, D, D == 2 ? 5 : 9>(stream, request, rows, blocks);
+            else if (modes == (D == 2 ? 9 : 19))
+                Detail::LaunchVolumeSourceCells<Model, C, D, D == 2 ? 9 : 19>(stream, request, rows, blocks);
+            else
+                DNDS_check_throw_info(false, "unsupported Cartesian source modal shape");
+        }
         template <class View>
         void CheckTable(View view, index rows, index width)
         {
@@ -245,11 +264,11 @@ namespace DNDS::Cauchy::CUDA
             const index cells = request.means.RowCount();
             const bool jacobian = request.evaluation != SourceEvaluation::QuadratureResidual;
             DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && request.dimension == dim &&
-                                      request.components == flow && !request.constitutive &&
-                                      !request.geometry.quadrature && !request.geometry.reconstructed &&
+                                      request.components >= flow && request.components <= flow + 2 &&
+                                      (!request.constitutive || request.components > flow) &&
                                       request.evaluation >= SourceEvaluation::QuadratureResidual && request.evaluation <= SourceEvaluation::QuadratureDestruction &&
                                       std::isfinite(request.scale) && std::isfinite(request.forcing.rate) && request.forcing.rate >= 0,
-                                  "Cartesian source requires the admitted laminar cell-mean forcing policy");
+                                  "invalid Cartesian volume source shape or policy");
             RequireBuiltEquation(acm, dim);
             R::ValidateViewDevices(context.device, request.means, request.output, request.status, selected);
             if (acm)
@@ -260,41 +279,89 @@ namespace DNDS::Cauchy::CUDA
                                   "Cartesian source requires exactly one physics parameter record");
             DNDS_check_throw_info(request.status.RowCount() == cells,
                                   "Cartesian source status extent differs from owned means");
-            DNDS_check_throw_info(request.means.kind == R::RowLayoutKind::Table && request.means.stride == flow,
+            DNDS_check_throw_info(request.means.kind == R::RowLayoutKind::Table && request.means.stride == request.components,
                                   "Cartesian source requires compact AoS means with component-sized row stride");
             for (const auto velocity : request.forcing.wallVelocity)
                 DNDS_check_throw_info(std::isfinite(velocity), "invalid body-forcing wall velocity");
-            CheckTable(request.means, cells, flow);
-            CheckTable(request.output, cells, jacobian && request.fullBlock ? flow * flow : flow);
+            CheckTable(request.means, cells, request.components);
+            CheckTable(request.output, cells, jacobian && request.fullBlock ? request.components * request.components : request.components);
             if (request.preparedDerivative.data)
             {
                 request.preparedDerivative.ValidateDevice(context.device);
                 DNDS_check_throw_info(!jacobian, "prepared source record is produced with a residual");
-                CheckTable(request.preparedDerivative, cells, flow * flow);
+                DNDS_check_throw_info(request.preparedDerivative.RowCount() == cells &&
+                                          (request.preparedDerivative.Width() == request.components || request.preparedDerivative.Width() == request.components * request.components),
+                                      "Cartesian source derivative shape differs");
             }
             if (request.lowOutput.data)
             {
                 request.lowOutput.ValidateDevice(context.device);
-                CheckTable(request.lowOutput, cells, flow);
+                CheckTable(request.lowOutput, cells, request.components);
                 DNDS_check_throw_info(!jacobian && request.lowOutput.data != request.output.data && request.lowOutput.data != request.means.data,
                                       "invalid low-order source destination");
             }
-            using Kernel = Detail::CartesianBodySourceRequest<dim>;
-            Kernel compact{request.geometry.cells, request.geometry.solid, request.parameters, request.acm,
-                           request.means, request.output, request.lowOutput, request.preparedDerivative, request.status,
-                           request.forcing, request.evaluation, request.fullBlock, request.rowMajorBlocks, request.scale};
-            R::CheckKernelArgumentBudget<Kernel, LocalRowSelection>();
+            const bool mean = request.evaluation == SourceEvaluation::MeanDestruction;
+            const int modes = request.geometry.ModeCount();
+            DNDS_check_throw_info(!mean || modes == 0, "mean source cannot consume modal samples");
+            if (request.constitutive)
+            {
+                if (mean)
+                {
+                    request.wallMean.ValidateDevice(context.device);
+                    DNDS_check_throw_info(request.wallMean.RowCount() >= cells, "Cartesian source mean wall field differs");
+                }
+                else
+                {
+                    request.wallPoints.ValidateDevice(context.device);
+                    DNDS_check_throw_info(request.geometry.quadrature && request.wallPoints.RowCount() >= cells,
+                                          "Cartesian constitutive source requires volume quadrature and wall samples");
+                }
+                if (modes)
+                {
+                    request.coefficients.ValidateDevice(context.device);
+                    CheckTable(request.coefficients, cells, modes * request.components);
+                    DNDS_check_throw_info(request.coefficients.kind == R::RowLayoutKind::Table && request.coefficients.stride == request.coefficients.Width(),
+                                          "Cartesian modal source requires compact combined coefficients");
+                }
+                else
+                {
+                    DNDS_check_throw_info(request.cellInputs || mean, "Cartesian direct source requires cell means and physical gradients");
+                    for (int direction = 0; direction < dim; ++direction)
+                    {
+                        const auto gradient = request.gradients[direction];
+                        gradient.values.ValidateDevice(context.device);
+                        DNDS_check_throw_info(gradient.componentStride > 0 && gradient.direction >= 0 && gradient.direction < gradient.componentStride &&
+                                                  gradient.values.RowCount() == cells && gradient.values.Width() > (request.components - 1) * gradient.componentStride + gradient.direction,
+                                              "Cartesian source physical-gradient field differs");
+                    }
+                }
+            }
             if (!selected.RowCount())
                 return;
+            const auto compact = Detail::CartesianSourceRequest<dim>::From(request);
+            R::CheckKernelArgumentBudget<decltype(compact), LocalRowSelection>();
             const auto stream = R::CUDAStream(context);
-            const auto blocks = Blocks(selected.RowCount());
             if (acm)
             {
                 if constexpr (BuiltForEquation(true, dim))
-                    Detail::LaunchVolumeSourceCells<Detail::VolumeSourceModel::ACM, 4, dim, 0>(stream, compact, selected, blocks);
+                {
+                    if (request.components == 4)
+                        LaunchCartesianCells<Detail::VolumeSourceModel::ACM, 4, dim>(stream, compact, modes, selected);
+                    else if (request.components == 5)
+                        LaunchCartesianCells<Detail::VolumeSourceModel::ACM, 5, dim>(stream, compact, modes, selected);
+                    else
+                        LaunchCartesianCells<Detail::VolumeSourceModel::ACM, 6, dim>(stream, compact, modes, selected);
+                }
             }
             else if constexpr (BuiltForEquation(false, dim))
-                Detail::LaunchVolumeSourceCells<Detail::VolumeSourceModel::PerfectGas, 5, dim, 0>(stream, compact, selected, blocks);
+            {
+                if (request.components == 5)
+                    LaunchCartesianCells<Detail::VolumeSourceModel::PerfectGas, 5, dim>(stream, compact, modes, selected);
+                else if (request.components == 6)
+                    LaunchCartesianCells<Detail::VolumeSourceModel::PerfectGas, 6, dim>(stream, compact, modes, selected);
+                else
+                    LaunchCartesianCells<Detail::VolumeSourceModel::PerfectGas, 7, dim>(stream, compact, modes, selected);
+            }
             CheckLaunch();
         }
     }

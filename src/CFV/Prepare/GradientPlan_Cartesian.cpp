@@ -12,7 +12,7 @@ namespace DNDS::CFV::Detail
     template <int dim>
     CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<dim> &topology,
                                                  GradientMethod method, real cutoff, LeastSquaresWeights weighting,
-                                                 const std::vector<int> &excluded, const std::vector<int> &mirrors)
+                                                 const std::vector<int> &excluded, const std::vector<int> &mirrors, bool radial)
     {
         const auto &mesh = topology.mesh;
         mesh.ValidateDevice(R::Device::Host());
@@ -20,6 +20,10 @@ namespace DNDS::CFV::Detail
         using View = CartesianGradientView<dim>;
         CartesianGradientData data;
         data.dimension = dim;
+        data.axisymmetric = radial;
+        data.method = method;
+        data.leastSquares = weighting;
+        data.relativeCutoff = cutoff;
         data.publicationIdentity = mesh.publicationIdentity;
         data.activityIdentity = topology.activeFaces.publicationIdentity;
         std::map<int32_t, int32_t> policies;
@@ -51,6 +55,10 @@ namespace DNDS::CFV::Detail
         descriptor.mesh = mesh;
         descriptor.activeFaces = topology.activeFaces;
         descriptor.boundaryPolicies = policyRead.View();
+        descriptor.axisymmetric = radial;
+        descriptor.method = method;
+        descriptor.leastSquares = weighting;
+        descriptor.relativeCutoff = cutoff;
         std::map<typename View::Key, index> classes;
         for (index cell = 0; cell < mesh.ownedCells; ++cell)
         {
@@ -66,7 +74,8 @@ namespace DNDS::CFV::Detail
                                                                std::abs(int(mesh.CellKey(other).level) - int(mesh.CellKey(cell).level)) <= 1),
                                       "Cartesian gradient requires complete 2:1 face closure");
             }
-            classes.emplace(descriptor.MakeKey(cell), cell);
+            if (!radial)
+                classes.emplace(descriptor.MakeKey(cell), cell);
         }
         data.signatures = R::Array<uint32_t>(R::RowLayout::Dense(classes.size(), View::KeyWidth));
         data.weights = R::Array<real>(R::RowLayout::Dense(classes.size(), 3 * View::Capacity));
@@ -176,6 +185,12 @@ namespace DNDS::CFV::Detail
             {
                 if (!topology.IsActive(cell))
                     continue;
+                if (radial)
+                {
+                    DNDS_check_throw_info(descriptor.PrepareRadialWeights(cell).valid,
+                                          "radial Cartesian gradient fit is deficient, nonconverged or unrepresentable");
+                    continue;
+                }
                 const auto selected = descriptor.Select(cell);
                 const auto faces = topology.Faces(cell);
                 for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
@@ -207,8 +222,8 @@ namespace DNDS::CFV::Detail
         data.boundaryFaces.SetName("CFV/gradient/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
         return data;
     }
-    template CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<2> &, GradientMethod, real, LeastSquaresWeights, const std::vector<int> &, const std::vector<int> &);
-    template CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<3> &, GradientMethod, real, LeastSquaresWeights, const std::vector<int> &, const std::vector<int> &);
+    template CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<2> &, GradientMethod, real, LeastSquaresWeights, const std::vector<int> &, const std::vector<int> &, bool);
+    template CartesianGradientData BuildCartesianGradient(const CartesianNumericalTopologyView<3> &, GradientMethod, real, LeastSquaresWeights, const std::vector<int> &, const std::vector<int> &, bool);
 
     CartesianGradientData CartesianGradientData::Placed(R::Device device, R::ExecutionContext context) const
     {
@@ -259,7 +274,7 @@ namespace DNDS::CFV
         communication->LocalStage([&]
                                   {
             metrics.Validate();
-            DNDS_check_throw_info(metrics.Device() == Runtime::Device::Host() && !metrics.Axisymmetric(), "Cartesian gradients require Euclidean host preparation");
+            DNDS_check_throw_info(metrics.Device() == Runtime::Device::Host(), "Cartesian gradients require host preparation");
             DNDS_check_throw_info(method == GradientMethod::GreenGauss || method == GradientMethod::LeastSquares || method == GradientMethod::GGMP, "unknown gradient method");
             DNDS_check_throw_info(std::isfinite(cutoff) && cutoff >= 0 && std::isfinite(weighting.areaPower) && std::isfinite(weighting.distancePower), "invalid Cartesian gradient controls"); });
         std::vector<int> zones;
@@ -280,7 +295,7 @@ namespace DNDS::CFV
                 if constexpr (!std::is_same_v<Geometry, FiniteVolumeHostView>)
                 {
                     auto payload = std::make_shared<Detail::CartesianGradientData>(Detail::BuildCartesianGradient(
-                        geometry.NumericalTopology(), method, cutoff, weighting, zones, metrics._data->options.wbapMirrorZones));
+                        geometry.NumericalTopology(), method, cutoff, weighting, zones, metrics._data->options.wbapMirrorZones, metrics.Axisymmetric()));
                     data->boundaryCount = payload->boundaryFaces.RowCount();
                     data->backend = std::move(payload);
                 }

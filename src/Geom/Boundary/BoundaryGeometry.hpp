@@ -87,6 +87,15 @@ namespace DNDS::Geom
         friend struct Detail::BoundaryGeometryBuilder;
 
     public:
+        /// Collectively publish owned Line2/Tri3 patches as one nearest-query
+        /// union (body 0). Coordinates are xyz rows of width 6/9. Generated
+        /// primitive IDs follow owned rank prefixes; they are publication IDs,
+        /// not persistent identities across repartition. No closed-surface or
+        /// inside/outside assertion is made, even when the patches form a shell.
+        static BoundaryGeometry FromOwnedPatchUnion(
+            int dimension, Runtime::Array<real> coordinates,
+            std::shared_ptr<Runtime::CommunicationContext> context);
+        bool SupportsClassification() const;
         int PhysicalDimension() const;
         index Size() const;
         index GlobalPrimitiveCount() const;

@@ -1,11 +1,90 @@
 #include "BoundaryGeometryData.hpp"
 #include "Geom/Elements/Geometry/P1Queries.hpp"
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
+#include <limits>
 #include <cmath>
 #include <set>
 
 namespace DNDS::Geom
 {
+    BoundaryGeometry BoundaryGeometry::FromOwnedPatchUnion(
+        int dimension, Runtime::Array<real> coordinates,
+        std::shared_ptr<Runtime::CommunicationContext> context)
+    {
+        DNDS_check_throw_info(context, "owned boundary patches require a common communication context");
+        context->LocalStage([&]
+                            { DNDS_check_throw_info((dimension == 2 || dimension == 3) && coordinates.IsValid() &&
+                                                        coordinates.GetDevice() == Runtime::Device::Host() &&
+                                                        coordinates.Layout().Kind() == Runtime::RowLayoutKind::Table &&
+                                                        coordinates.Layout().Width() == 3 * dimension,
+                                                    "owned boundary patches require compact xyz Line2/Tri3 rows"); });
+        Setup::AgreeControl(context, std::array<uint64_t, 1>{uint64_t(dimension)});
+        const MPIInfo mpi(context->Communicator());
+        const auto counts = Setup::GatherRankMetadata(context, std::array<uint64_t, 1>{uint64_t(coordinates.RowCount())});
+        index first = 0, total = 0;
+        context->LocalStage([&]
+                            {
+            for (int rank = 0; rank < mpi.size; ++rank)
+            {
+                DNDS_check_throw_info(counts[size_t(rank)][0] <= uint64_t(INT64_MAX - total), "boundary patch count overflow");
+                if (rank == mpi.rank) first = total;
+                total += index(counts[size_t(rank)][0]);
+            } });
+        std::array<real, 3> lower, upper;
+        lower.fill(std::numeric_limits<real>::infinity());
+        upper.fill(-std::numeric_limits<real>::infinity());
+        std::shared_ptr<Detail::BoundaryGeometryData> data;
+        context->LocalStage([&]
+                            {
+            data = std::make_shared<Detail::BoundaryGeometryData>();
+            data->dimension = dimension;
+            data->supportsClassification = false;
+            data->distribution = context;
+            data->globalPrimitives = data->globalSourceElements = total;
+            data->coordinates = std::move(coordinates);
+            const index rows = data->coordinates.RowCount();
+            data->records = Runtime::Array<index>(Runtime::RowLayout::Dense(rows, 7));
+            data->errors = Runtime::Array<real>(Runtime::RowLayout::Dense(rows, 1));
+            const auto points = data->coordinates.Read();
+            auto records = data->records.Write();
+            auto errors = data->errors.Write();
+            for (index row = 0; row < rows; ++row)
+            {
+                auto record = records.View()[row];
+                record[0] = record[1] = first + row;
+                record[2] = record[3] = record[4] = 0;
+                record[5] = dimension == 2 ? Elem::Line2 : Elem::Tri3;
+                record[6] = 0;
+                errors.View()(row, 0) = 0;
+                for (int node = 0; node < dimension; ++node)
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        const real value = points.View()(row, 3 * node + axis);
+                        DNDS_check_throw_info(std::isfinite(value), "nonfinite owned boundary coordinate");
+                        lower[size_t(axis)] = std::min(lower[size_t(axis)], value);
+                        upper[size_t(axis)] = std::max(upper[size_t(axis)], value);
+                    }
+            } });
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<real>{lower.data(), 3}, mpi.comm);
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{upper.data(), 3}, mpi.comm);
+        std::optional<BoundaryGeometry> result;
+        context->LocalStage([&]
+                            {
+            BoundaryBody body;
+            body.id = 0;
+            body.name = "owned patch union";
+            body.primitives = total;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                body.lower[axis] = total ? lower[size_t(axis)] : 0;
+                body.upper[axis] = total ? upper[size_t(axis)] : 0;
+            }
+            data->bodies.push_back(std::move(body));
+            result.emplace(Detail::BoundaryGeometryBuilder::Publish(std::move(data))); });
+        return std::move(*result);
+    }
+
     BoundaryGeometry Detail::BoundaryGeometryBuilder::Publish(std::shared_ptr<BoundaryGeometryData> data)
     {
         DNDS_check_throw_info(data && (data->dimension == 2 || data->dimension == 3), "invalid boundary physical dimension");
@@ -38,6 +117,7 @@ namespace DNDS::Geom
         return BoundaryGeometry(std::move(data));
     }
 
+    bool BoundaryGeometry::SupportsClassification() const { return _data->supportsClassification; }
     int BoundaryGeometry::PhysicalDimension() const { return _data->dimension; }
     index BoundaryGeometry::Size() const { return _data->records.RowCount(); }
     index BoundaryGeometry::GlobalPrimitiveCount() const { return _data->globalPrimitives; }

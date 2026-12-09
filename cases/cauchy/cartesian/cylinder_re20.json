@@ -1,0 +1,51 @@
+{
+  "defaults": {
+    "mesh": {
+      "kind": "cartesian", "dimension": 2,
+      "cartesian": {
+        "origin": [-8, -8, 0], "side": 16, "height": 16,
+        "baseSize": 0.5, "minimumSide": 0.03125, "maximumLevel": 9,
+        "ordering": "hilbert", "balance": "face", "boundaryZones": [3, 4, 3, 3, 0, 0],
+        "sizeRegions": [
+          {"region": {"kind": "sphere", "center": [0, 0, 0], "radius": 1.5}, "size": 0.03125},
+          {"region": {"kind": "box", "center": [2, 0, 0], "halfExtents": [3, 1, 0]}, "size": 0.0625}
+        ],
+        "solids": [{"id": 0, "zone": 2, "region": {"kind": "sphere", "center": [0, 0, 0], "radius": 0.5}}],
+        "requiredFluidProbes": [[-2, 0, 0], [2, 0, 0]]
+      }
+    },
+    "equation": {
+      "system": "compressible", "eos": "perfectGas", "transport": "NewtonianFourier",
+      "viscosity": 0.05, "prandtl": 0.72
+    },
+    "initialPrimitive": [1, 1, 0, 0, 17.857142857142858],
+    "boundaries": {
+      "2": {"kind": "noSlipWall"},
+      "3": {"kind": "farfield", "primitive": [1, 1, 0, 0, 17.857142857142858]},
+      "4": {"kind": "farfield", "primitive": [1, 1, 0, 0, 17.857142857142858]}
+    },
+    "bodyForcing": {"enabled": true, "relaxationTime": 0.1, "wallVelocity": [0, 0, 0]},
+    "numerics": {
+      "reconstruction": "variational", "flux": "Roe_M9", "limiter": "none",
+      "reconstructionIterations": 80, "reconstructionTolerance": 1e-10,
+      "viscousGradient": "polynomial",
+      "cfv": {"maxOrder": 3, "intOrder": 6, "jacobiRelax": 0.7, "boundaryDerivativeWeights": [1, 0, 0, 0]}
+    },
+    "implicit": {
+      "nIterCellSmoothScale": 0, "diagonal": "block", "jacobianAction": "assembled",
+      "iterations": 800, "relativeTolerance": 1e-8, "absoluteTolerance": 1e-10,
+      "rejectUnconvergedStages": true,
+      "linear": {"method": "jacobi", "stopping": "fixedCount", "iterations": 8}
+    }
+  },
+  "time": {
+    "method": "bdf1", "dt": 0.05, "steps": 2000, "tEnd": 100,
+    "steadyTolerance": 1e-6, "steadyMinSteps": 100, "wallSeconds": 600, "maxRetries": 6
+  },
+  "output": {
+    "checkpointFullMesh": true,
+    "prefix": "data/cauchy/cartesian/cylinder_re20/run", "historyInterval": 1,
+    "checkpointInterval": 0, "visualizationInterval": 0, "forceZones": [2],
+    "visualizationIncludeHoles": false
+  }
+}

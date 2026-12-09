@@ -190,15 +190,25 @@ namespace DNDS::Cauchy
                 // when a direct midpoint consumer has a different face rule
                 // from the parent metric/source integration degree. Download
                 // only these compact index arrays, never geometry or states.
-                const auto hostFaces = owner->stencil.stencilFaces.To(R::Device::Host(), context);
-                const auto hostOffsets = owner->metrics.FaceOffsets().To(R::Device::Host(), context);
-                const auto read = hostFaces.Read();
-                const auto offsetsRead = hostOffsets.Read();
-                const auto ids = read.View<R::FixedRows<1>>();
-                const auto offsets = offsetsRead.View<R::FixedRows<1>>();
                 std::vector<index> counts(static_cast<size_t>(faces));
-                for (index iFace = 0; iFace < faces; ++iFace)
-                    counts[size_t(iFace)] = offsets(ids(iFace, 0) + 1, 0) - offsets(ids(iFace, 0), 0);
+                if (owner->metrics.IsCartesian())
+                {
+                    geometry->VisitHostDescriptor([&](const auto &view)
+                                                  {
+                        if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, CUDA::RHSGeometry>)
+                            std::fill(counts.begin(), counts.end(), view.stencil.metric.Geometry().faceRule.RowCount()); });
+                }
+                else
+                {
+                    const auto hostFaces = owner->stencil.stencilFaces.To(R::Device::Host(), context);
+                    const auto hostOffsets = owner->metrics.FaceOffsets().To(R::Device::Host(), context);
+                    const auto read = hostFaces.Read();
+                    const auto offsetsRead = hostOffsets.Read();
+                    const auto ids = read.View<R::FixedRows<1>>();
+                    const auto offsets = offsetsRead.View<R::FixedRows<1>>();
+                    for (index iFace = 0; iFace < faces; ++iFace)
+                        counts[size_t(iFace)] = offsets(ids(iFace, 0) + 1, 0) - offsets(ids(iFace, 0), 0);
+                }
                 const SpanView<const index> ruleCounts{counts.data(), index(counts.size())};
                 packages[0].emplace(CUDA::RHSFacePackages::Prepare(emptySelection, ruleCounts, controls, context, R::RowSelectionShape::AllRows(faces)));
                 packages[1].emplace(CUDA::RHSFacePackages::Prepare(owner->stencil.rhsCoreFaces, ruleCounts, controls, context, owner->stencil.rhsRegions.coreFaces));

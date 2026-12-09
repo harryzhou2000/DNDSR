@@ -2,6 +2,9 @@
 
 #include "CFV/Detail/ReconstructionData.hpp"
 #include "CFV/Detail/CartesianReconstructionBank.hpp"
+#include "CFV/Detail/CartesianSweepStorage.hpp"
+#include "CFV/Detail/CartesianRadialReconstructionParameters.hpp"
+#include "CFV/Detail/CartesianReconstructionLaunchView.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 
 namespace DNDS::CFV::Detail
@@ -12,6 +15,13 @@ namespace DNDS::CFV::Detail
     struct CartesianReconstructionData
     {
         std::variant<CartesianReconstructionBank<2>, CartesianReconstructionBank<3>> bank;
+        std::optional<CartesianSweepStorage> sweeps;
+        Runtime::Array<CartesianRadialReconstructionParameters> radialParameters{Runtime::RowLayout::Dense(0, 1)};
+        Runtime::Array<real> radialBoundaryWeights{Runtime::RowLayout::Dense(0, 4)};
+        ReconstructionMatrixPrecision sweepPrecision = ReconstructionMatrixPrecision::FP64;
+        std::variant<Runtime::Array<CartesianReconstructionLaunchView<2>>,
+                     Runtime::Array<CartesianReconstructionLaunchView<3>>>
+            launchDescriptor;
         Runtime::Array<LocalIndex> boundaryFaces;
         Runtime::Array<index> core, dependent;
         /// Immutable logical scheduling metadata, not numerical cell caches.
@@ -33,6 +43,8 @@ namespace DNDS::CFV::Detail
     };
 
     ReconstructionStorageReport CartesianStorage(const std::shared_ptr<const ReconstructionData> &);
+    bool CartesianSupportsKernel(const std::shared_ptr<const ReconstructionData> &, ReconstructionDeviceKernel);
+    void PrepareCartesianLaunchDescriptor(const FiniteVolumePlan &, CartesianReconstructionData &, Runtime::ExecutionContext);
     ReconstructionWorkspace CartesianWorkspace(const std::shared_ptr<const ReconstructionData> &, index,
                                                Runtime::RowLayout, std::vector<index>);
     BoundaryQuadraturePoint CartesianBoundaryPoint(const std::shared_ptr<const ReconstructionData> &, index);

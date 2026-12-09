@@ -6,6 +6,7 @@
 namespace DNDS::Cauchy
 {
     struct BoundaryOutputGeometry;
+    class PreparedDomainGeometry;
     /** @brief Detached numerical output with a retained immutable mesh read.
      * @details The controller completes device-to-host staging on the producing
      * stream. The writer owns host fields and retains immutable geometry. It
@@ -17,10 +18,11 @@ namespace DNDS::Cauchy
 
         struct Data;
         std::shared_ptr<Data> _data;
-        PreparedVisualization(std::shared_ptr<Geom::UnstructuredMesh>, Runtime::Array<real>,
+        PreparedVisualization(const PreparedDomainGeometry &, Runtime::Array<real>,
                               std::vector<std::string>, std::shared_ptr<const BoundaryOutputGeometry>,
                               std::optional<Runtime::Array<real>>, std::vector<std::string>, real time, int deflate, bool sharedMesh,
-                              index chunkSize, bool bitshuffleLZ4, std::string compression, int compressionLevel);
+                              index chunkSize, bool bitshuffleLZ4, std::string compression, int compressionLevel,
+                              bool includeHoles);
 
     public:
         void Write(const std::string &prefix, std::shared_ptr<Runtime::CommunicationContext>) const;

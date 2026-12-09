@@ -32,14 +32,6 @@ namespace DNDS::Cauchy
         auto placed = std::make_shared<Data>(*_data);
         if (placed->metrics.IsCartesian())
         {
-            auto &kernels = placed->settings.execution.kernels;
-            DNDS_check_throw_info((kernels.rhsMapping == "auto" || kernels.rhsMapping == "thread") &&
-                                      kernels.polynomialArithmetic == "fp64" && kernels.dissipationArithmetic == "fp64" &&
-                                      kernels.fluxArithmetic == "fp64" && !kernels.rhsDoubleBuffer &&
-                                      !kernels.rhsHoistFaceRows.value_or(false),
-                                  "Cartesian CUDA spatial evaluation currently requires FP64 thread mapping without staging or row hoisting");
-            kernels.rhsMapping = "thread";
-            kernels.rhsHoistFaceRows = false;
             // Resolve automatic selection against the arithmetic geometry's
             // available sweep kernels. Explicit selectors retain their checks.
             if (placed->settings.execution.reconstructionKernel == "auto")
@@ -59,15 +51,9 @@ namespace DNDS::Cauchy
             if (solver.UsesAMG())
             {
                 solver.Validate();
-                Algebra::AmgXSettings settings;
-                settings.cycles = solver.amgxCycles;
-                placed->reconstructionAMG = CFV::ReconstructionAMGPlan::Prepare(
-                    *_data->reconstruction, context,
-                    solver.amgxStorage == "native" ? CFV::ReconstructionAMGStorage::NativeStorage
-                                                   : CFV::ReconstructionAMGStorage::PublicUpload,
-                    settings, &placed->metrics);
-                // AMG owns the projected matrix. Keep only polynomial sampling
-                // and optional WBAP data in the ordinary resident publication.
+                // AMG owns the projected matrix. The ordinary publication
+                // omits U sweep tables and shares the bounded Cartesian bank
+                // needed by arithmetic defect evaluation and other consumers.
                 options.sweeps = false;
             }
             options.retainHostPayloads = false;
@@ -90,6 +76,16 @@ namespace DNDS::Cauchy
                                        placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64Pipelined),
                                   "LVR requires general fp64 or production fp64Pipelined reconstruction");
             placed->reconstruction = _data->reconstruction->Place(device, context, options, &placed->metrics);
+            if (solver.UsesAMG())
+            {
+                Algebra::AmgXSettings settings;
+                settings.cycles = solver.amgxCycles;
+                placed->reconstructionAMG = CFV::ReconstructionAMGPlan::Prepare(
+                    *_data->reconstruction, context,
+                    solver.amgxStorage == "native" ? CFV::ReconstructionAMGStorage::NativeStorage
+                                                   : CFV::ReconstructionAMGStorage::PublicUpload,
+                    settings, &placed->metrics, &*placed->reconstruction);
+            }
             DNDS_check_throw_info(solver.UsesAMG() || placed->reconstruction->SupportsKernel(placed->reconstructionKernel),
                                   "requested CFV reconstruction kernel is unsupported on this device/build (legacy selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS)");
         }

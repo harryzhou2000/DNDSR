@@ -4,8 +4,6 @@ namespace DNDS::Cauchy::CUDA::Detail
 {
     template void LaunchVolumeSourceCells<VolumeSourceModel::@source_model@, @source_width@, @source_dim@, @source_modes@>(
         cudaStream_t, SourceRequest, LocalRowSelection, unsigned);
-#if @source_body_only@
     template void LaunchVolumeSourceCells<VolumeSourceModel::@source_model@, @source_width@, @source_dim@, @source_modes@>(
-        cudaStream_t, CartesianBodySourceRequest<@source_dim@>, LocalRowSelection, unsigned);
-#endif
+        cudaStream_t, CartesianSourceRequest<@source_dim@>, LocalRowSelection, unsigned);
 }

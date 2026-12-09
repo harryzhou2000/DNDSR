@@ -165,14 +165,6 @@ namespace DNDS::CFV
     {
         return ConstructMetricsImpl(std::move(mesh), std::move(options), nullptr, nullptr);
     }
-    FiniteVolumePlan FiniteVolumePlan::Redistribute(DerivedDataTransfer &transfer, DerivedDataPolicy policy) const
-    {
-        Validate();
-        DNDS_check_throw_info(policy != DerivedDataPolicy::Unknown && transfer.Mesh().SourceMesh() == _data->Unstructured().mesh,
-                              "FV migration source or policy differs");
-        return ConstructMetricsImpl(transfer.Mesh().DestinationMesh(), _data->options,
-                                    policy == DerivedDataPolicy::Rebuild ? nullptr : this, &transfer);
-    }
     FiniteVolumePlan FiniteVolumePlan::ConstructMetricsImpl(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
                                                             const FiniteVolumePlan *source, DerivedDataTransfer *transfer)
     {
@@ -577,11 +569,12 @@ namespace DNDS::CFV
         static const R::Array<real> absent;
         return _data->IsUnstructured() ? _data->Unstructured().cellSmoothScaleFactors : absent;
     }
+    int FiniteVolumePlan::CellSmoothScaleIterations() const { return _data->options.nIterCellSmoothScale; }
     const R::Array<real> &FiniteVolumePlan::FacePenaltyDistances() const { return _data->Unstructured().facePenaltyDistances; }
     const std::optional<WallDistanceSamples> &FiniteVolumePlan::WallDistance() const
     {
-        static const std::optional<WallDistanceSamples> absent;
-        return _data->IsUnstructured() ? _data->Unstructured().wallDistance : absent;
+        return std::visit([](const auto &payload) -> const std::optional<WallDistanceSamples> &
+                          { return payload.wallDistance; }, _data->payload);
     }
     const R::Array<LocalIndex> &FiniteVolumePlan::CellFaceOffsets() const
     {

@@ -799,6 +799,7 @@ namespace DNDS::Cauchy
         /// Resolved from global output controls by the Simulation frontend.
         bool boundaryFacialFluxes = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
+        bool visualizationIncludeHoles = false;
         index visualizationChunkSize = 0;
         bool visualizationBitshuffleLZ4 = false;
         std::string visualizationCompression = "none";
@@ -1017,6 +1018,7 @@ namespace DNDS::Cauchy
         bool finalSnapshot = true;
         bool restartCheckCoordinates = true;
         bool visualizationSharedMesh = true;
+        bool visualizationIncludeHoles = false;
         bool asynchronous = false;
         std::vector<int> forceZones;
         ImplicitOutputSettings implicit;
@@ -1056,6 +1058,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(finalSnapshot, "Write the final checkpoint and visualization; false keeps histories, diagnostics and scheduled snapshots");
             DNDS_FIELD(restartCheckCoordinates, "Validate mesh coordinates on restart; topology and persistent IDs are always checked");
             DNDS_FIELD(visualizationSharedMesh, "Reference immutable shared VTKHDF topology and point files from field snapshots");
+            DNDS_FIELD(visualizationIncludeHoles, "Show inactive material cells in visualization; false retains fields and marks holes hidden");
             DNDS_FIELD(checkpointReconstruction, "Store optional compatible polynomial warm guesses for exact finite-sweep continuation; default omits them");
             DNDS_FIELD(asynchronous, "Bounded background accepted-step and internal output with MPI_THREAD_MULTIPLE. Final output and shutdown drain the queue");
             DNDS_FIELD(forceZones, "Boundary zones on which pressure and viscous body force are integrated");

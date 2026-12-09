@@ -55,7 +55,11 @@ namespace DNDS::Cauchy
         if (_data->reconstruction)
             reconstruction = _data->reconstruction->Redistribute(metrics, transfer, policy, progress,
                                                                  _data->settings.execution.device == "cpu");
-        FiniteVolume result(PreparedDomainGeometry(transfer.Mesh().DestinationMesh()), _data->settings, _data->equation, progress,
+        auto destination = transfer.IsCartesian()
+                               ? transfer.VisitCartesian([](const auto &geometry)
+                                                         { return PreparedDomainGeometry(geometry.destinationSpace, geometry.destinationSolid); })
+                               : PreparedDomainGeometry(transfer.Mesh().DestinationMesh());
+        FiniteVolume result(std::move(destination), _data->settings, _data->equation, progress,
                             std::move(metrics), std::move(reconstruction), policy == CFV::DerivedDataPolicy::Migrate ? this : nullptr, &transfer);
         transfer.Record("CFV/gradient/operators", 0, false, "rebuild destination incidence weights and boundary slots");
         if (_data->limitedVRGeometry)
@@ -83,12 +87,8 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(settings.mesh.dimension == geometry.Dimension(), "domain dimension differs from prepared geometry");
                 DNDS_check_throw_info((settings.numerics.reconstruction == "constant" || settings.numerics.reconstruction == "gradient" ||
                                       settings.numerics.reconstruction == "variational") &&
-                                      !equation.HasRANS() && !equation.HasMixture() &&
-                                      settings.equation.source == "none" &&
                                       !RigidMotion(settings.motion, geometry.Dimension()).At(0).moving,
-                                      "Cartesian Cauchy currently supports stationary laminar ACM/perfect-gas library operators with optional solid forcing");
-                DNDS_check_throw_info(!settings.numerics.reconstructionSolver.UsesAMG(),
-                                      "Cartesian Cauchy reconstruction AMG integration is not implemented");
+                                      "Cartesian Cauchy requires a supported stationary reconstruction policy");
                 for (const auto &[zone, condition] : settings.boundaries)
                     DNDS_check_throw_info(condition.kind != "interface", "Cartesian Cauchy currently supports a single domain without interface interpolation");
             }
@@ -125,8 +125,9 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(settings.initialState.is_null() && settings.referenceState.is_null(),
                                   "resolve tagged physical inputs before constructing FiniteVolume directly");
             if (equation.HasRANS())
-                DNDS_check_throw_info(std::isfinite(settings.numerics.wallDistanceFloor) && settings.numerics.wallDistanceFloor >= 0 && geometry.UnstructuredOwner()->HasNodeWallDist(),
-                                      "RANS FV requires a published nodal wall field and a finite nonnegative wallDistanceFloor");
+                DNDS_check_throw_info(std::isfinite(settings.numerics.wallDistanceFloor) && settings.numerics.wallDistanceFloor >= 0 &&
+                                          (geometry.IsCartesian() || geometry.UnstructuredOwner()->HasNodeWallDist()),
+                                      "RANS FV requires a wall-distance source and a finite nonnegative wallDistanceFloor");
             settings.numerics.limitedVR.Validate();
             DNDS_check_throw_info(!NumericsSettings::IsP1OnlyLimiter(settings.numerics.limiter) ||
                                       settings.numerics.reconstruction == "gradient" ||
@@ -193,6 +194,11 @@ namespace DNDS::Cauchy
     const EquationSystem &FiniteVolume::Equation() const { return _data->equation; }
     const DomainSettings &FiniteVolume::Settings() const { return _data->settings; }
     bool FiniteVolume::HasPressureBoundary() const { return _data->hasPressureBoundary; }
+    bool FiniteVolume::IsPressureAnchorZone(int zone) const
+    {
+        const auto kind = _data->boundary.At(zone).kind;
+        return kind == BoundaryKind::PressureOutlet || kind == BoundaryKind::Farfield;
+    }
     OptionalRef<const CFV::VariationalReconstructionPlan> FiniteVolume::PolynomialReconstruction() const
     {
         return _data->reconstruction ? OptionalRef<const CFV::VariationalReconstructionPlan>(*_data->reconstruction)

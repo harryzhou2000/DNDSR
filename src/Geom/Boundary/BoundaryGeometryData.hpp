@@ -9,6 +9,7 @@ namespace DNDS::Geom::Detail
     struct BoundaryGeometryData
     {
         int dimension = 0;
+        bool supportsClassification = true;
         index globalPrimitives = 0, globalSourceElements = 0;
         std::shared_ptr<Runtime::CommunicationContext> distribution;
         std::vector<BoundaryLabel> labels;

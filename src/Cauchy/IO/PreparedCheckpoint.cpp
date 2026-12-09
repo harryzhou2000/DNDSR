@@ -2,7 +2,7 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/IO/PreparedCheckpoint.hpp"
 #include "Cauchy/IO/HDFOutputCompression.hpp"
-#include "Geom/IO/NativeMeshArchive.hpp"
+#include "Cauchy/IO/DomainGeometryArchive.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
@@ -93,7 +93,7 @@ namespace DNDS::Cauchy
         serializer->WriteIndex("accepted_step", data.step);
         Runtime::WriteArray(data.ids, serializer, "cell_ids", mpi);
         if (data.mesh.archive)
-            Geom::WriteNativeMeshArchive(*data.mesh.archive, mpi, serializer, "native_mesh");
+            data.mesh.archive->Write(data.communication, serializer);
         if (data.historyDt)
             serializer->WriteReal("history_dt", *data.historyDt);
         for (const auto &[key, values] : data.fields)

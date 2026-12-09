@@ -46,7 +46,7 @@ namespace DNDS::CFV
                   faceRule(data.faceRule.Read(context)), cellRule(data.cellRule.Read(context)) {}
             CartesianFiniteVolumeView<dim> View(const CartesianFiniteVolumeData<dim> &data) const
             {
-                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, solid.View().faces, data.hasFacePenaltyDistances};
+                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, solid.View().faces, data.hasFacePenaltyDistances, data.axisymmetric};
             }
             void Complete(const R::Completion &completion)
             {

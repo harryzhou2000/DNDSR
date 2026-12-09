@@ -48,6 +48,10 @@ The [native LVR guide](architecture/CauchyLimitedVR.md) documents penalty
 ownership, sensor ordering, halo phases and warm-state restart semantics.
 The [static-solid body-forcing contract](architecture/CauchyBodyForcing.md)
 defines cell-mean relaxation, derivative records and thermal integration limits.
+The [static Cartesian domain contract](architecture/CartesianDomain.md) covers
+admission, checkpoint geometry, output and live ownership redistribution.
+The [Cartesian sweep storage contract](architecture/CartesianSweepStorage.md)
+describes shared operators, precision choices and retained CUDA descriptors.
 Native linear operators, Jacobian assembly, staged SGS and local ILU are described
 in [Cauchy implicit operator contracts](architecture/CauchyImplicit.md).
 The [Cauchy timing and Caliper guide](guides/cauchy_implicit_benchmarks.md) gives canonical CLI profiling usage and timeline conventions.

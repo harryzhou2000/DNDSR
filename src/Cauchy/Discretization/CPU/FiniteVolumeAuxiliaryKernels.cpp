@@ -79,7 +79,7 @@ namespace DNDS::Cauchy::CPU
         const bool des = request.enabled[7] && request.values[7].Width() == 2;
         if (workers.empty() || (request.enabled[0] && request.values[0].Width() != baseWidth) ||
             (request.enabled[7] && request.values[7].Width() != 1 && !des) ||
-            (des && (request.wall.cellMean.RowCount() < last || request.gradients.empty() || request.cellLength.RowCount() < last)))
+            (des && (request.wall.cellMean.RowCount() < last || request.gradients.empty() || request.CellLengthRows() < last)))
             return NumericalStatus{NumericalError::InvalidInput};
         OMP::ForRows(0, workers.size(), [&](index iWorker)
                      {
@@ -103,7 +103,7 @@ namespace DNDS::Cauchy::CPU
             LoadGradients(request, iCell, point);
             real shield = 1;
             const auto result = Properties(request, equation, point, worker.evaluator, (request.hasWall || des) ? request.wall.cellMean(iCell, 0) : 1,
-                                            true, des ? request.cellLength(iCell, 0) : 0, des ? &shield : nullptr);
+                                            true, des ? request.CellLength(iCell) : 0, des ? &shield : nullptr);
             if (!result)
             {
                 worker.status = result.status.At(iCell);

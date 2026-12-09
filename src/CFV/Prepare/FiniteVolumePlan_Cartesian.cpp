@@ -74,14 +74,28 @@ namespace DNDS::CFV
                                           (faceOrder == 1 || faceOrder == order) && options.geometryOrder >= 0 &&
                                           options.geometryOrder <= INT_ORDER_MAX,
                                       "invalid Cartesian FV quadrature order");
-                DNDS_check_throw_info(!options.axisymmetric && options.nIterCellSmoothScale == 0 &&
-                                          !options.wallDistance,
-                                      "Cartesian FV foundation supports Cartesian measures and shared integration rules; "
-                                      "axisymmetry, scale smoothing and wall-distance samples are not implemented");
+                DNDS_check_throw_info((!options.axisymmetric || dim == 2) && options.nIterCellSmoothScale >= 0,
+                                      "Cartesian radial metrics require 2D geometry and nonnegative smoothing iterations");
+                // The optional pseudo-time min filter belongs to the solver
+                // numerical state on Cartesian meshes, not this metric owner.
                 DNDS_check_throw_info(space.Mesh().GetDevice() == R::Device::Host(), "construct Cartesian FV metrics on the host, then place the plan");
                 space.ValidateFor(space.Mesh());
                 const auto read = space.Mesh().AcquireRead();
                 const auto mesh = read.View();
+                if (options.axisymmetric)
+                {
+                    for (unsigned corner = 0; corner < (1u << dim); ++corner)
+                    {
+                        real radius = mesh.root.origin[1];
+                        for (int axis = 0; axis < dim; ++axis)
+                            if ((corner >> axis) & 1u) radius += mesh.root.side * mesh.root.axes[1][axis];
+                        DNDS_check_throw_info(std::isfinite(radius) && radius >= 0, "negative Cartesian axisymmetric root radius");
+                    }
+                    for (int axis = 0; axis < dim; ++axis)
+                        DNDS_check_throw_info(!space.Mesh().Periodic().enabled[axis] ||
+                            std::abs(mesh.root.side * mesh.root.axes[1][axis]) < 1e-12,
+                            "axisymmetric periodic transforms must preserve radius=y");
+                }
                 const auto activityRead = solid.Faces().AcquireRead();
                 const CartesianNumericalTopologyView<dim> numerical{mesh, activityRead.View(), false};
                 numerical.ValidateDevice(R::Device::Host());
@@ -90,6 +104,16 @@ namespace DNDS::CFV
                 auto faceRule = ReferenceRule(dim == 2 ? Line2 : Quad4, faceOrder, "CFV/Cartesian/referenceFaceRule");
                 auto cellRule = ReferenceRule(dim == 2 ? Quad4 : Hex8, order, "CFV/Cartesian/referenceCellRule");
                 const auto faceWeights = RuleWeightRange(faceRule), cellWeights = RuleWeightRange(cellRule);
+                real maximumReferenceCoordinate = 0;
+                if (options.axisymmetric)
+                    for (int ruleOrder = 1; ruleOrder <= INT_ORDER_MAX; ++ruleOrder)
+                    {
+                        const Quadrature rule(Element{Quad4}, ruleOrder);
+                        for (int q = 0; q < rule.GetNumPoints(); ++q)
+                            for (int axis = 0; axis < dim; ++axis)
+                                maximumReferenceCoordinate = std::max(maximumReferenceCoordinate, std::abs(std::get<0>(rule.GetQuadraturePointInfo(q))[axis]));
+                    }
+                const auto faceRuleRead = faceRule.Read();
                 for (index face = 0; face < mesh.localFaces; ++face)
                 {
                     // Geom INTERNAL_ZONE (-1) is not a periodic-BC declaration.
@@ -99,6 +123,16 @@ namespace DNDS::CFV
                                           "Cartesian FV requires canonical periodic topology before periodic faces can be admitted");
                     DNDS_check_throw_info(RepresentableWeights(mesh.FaceJacobian(face), faceWeights),
                                           "Cartesian FV face has unrepresentable mapped quadrature weights");
+                    if (options.axisymmetric)
+                    {
+                        for (index q = 0; q < faceRule.RowCount(); ++q)
+                        {
+                            Geom::Cartesian::Point<dim - 1> reference;
+                            for (int axis = 0; axis < dim - 1; ++axis) reference[axis] = faceRuleRead.View()(q, axis);
+                            const real weight = mesh.FaceJacobian(face) * faceRuleRead.View()(q, 3) * mesh.FacePointInParent(face, 0, reference)[1];
+                            DNDS_check_throw_info(std::isfinite(weight) && weight >= 0, "invalid Cartesian radial face weight");
+                        }
+                    }
                 }
                 std::array<real, 2> cellJacobianRange{std::numeric_limits<real>::infinity(), 0};
                 for (index cell = 0; cell < mesh.localCells; ++cell)
@@ -107,8 +141,20 @@ namespace DNDS::CFV
                                               std::isfinite(mesh.CellSide(cell)) && mesh.CellSide(cell) > 0 &&
                                               RepresentableWeights(mesh.CellJacobian(cell), cellWeights),
                                           "Cartesian FV cell has nonpositive or unrepresentable measure/quadrature weights");
-                    cellJacobianRange[0] = std::min(cellJacobianRange[0], mesh.CellJacobian(cell));
-                    cellJacobianRange[1] = std::max(cellJacobianRange[1], mesh.CellJacobian(cell));
+                    real lower = mesh.CellJacobian(cell), upper = lower;
+                    if (options.axisymmetric)
+                    {
+                        const real center = mesh.CellCenter(cell)[1];
+                        real span = 0;
+                        for (int axis = 0; axis < dim; ++axis) span += .5 * mesh.CellSide(cell) * std::abs(mesh.root.axes[1][axis]);
+                        lower *= center - maximumReferenceCoordinate * span;
+                        upper *= center + maximumReferenceCoordinate * span;
+                        DNDS_check_throw_info(std::isfinite(mesh.CellVolume(cell) * center) && mesh.CellVolume(cell) * center > 0 &&
+                            RepresentableWeights(lower, cellWeights) && RepresentableWeights(upper, cellWeights),
+                            "unrepresentable Cartesian radial cell measure");
+                    }
+                    cellJacobianRange[0] = std::min(cellJacobianRange[0], lower);
+                    cellJacobianRange[1] = std::max(cellJacobianRange[1], upper);
                 }
                 for (index cell = 0; cell < mesh.ownedCells; ++cell)
                 {
@@ -135,12 +181,13 @@ namespace DNDS::CFV
                 }
                 data = std::make_shared<Detail::FiniteVolumeData>(space, solid, options, std::move(faceRule), std::move(cellRule), mesh.localFaces, communication);
                 std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).hasFacePenaltyDistances = options.facePenaltyDistances;
+                std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).axisymmetric = options.axisymmetric;
                 std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).cellJacobianRange = cellJacobianRange;
                 DNDS::SortUnique(data->options.wbapMirrorZones); });
             // Neighbor ranks must integrate a shared face using the same rule.
             // This is a numerical protocol requirement, not optional preflight.
             // geometryOrder does not affect arithmetic affine Cartesian metrics.
-            Geom::Setup::AgreeControl(communication, std::array<uint64_t, 3>{uint64_t(dim), uint64_t(data->intOrder), uint64_t(data->faceIntOrder)});
+            Geom::Setup::AgreeControl(communication, std::array<uint64_t, 4>{uint64_t(dim), uint64_t(data->intOrder), uint64_t(data->faceIntOrder), uint64_t(data->axisymmetric)});
             Geom::Setup::AgreeControl(communication, nlohmann::ordered_json(data->options.wbapMirrorZones).dump());
             data->halo.emplace(data->cells.BuildRowTransferPlan(communication));
             return data;
@@ -197,7 +244,14 @@ namespace DNDS::CFV
     {
         data->communication->LocalStage([&]
                                         { PrepareCellQuadratures(*data, data->options.cellQuadratures); });
-        return FiniteVolumePlan(std::move(data));
+        FiniteVolumePlan plan(data);
+        if (data->options.wallDistance)
+        {
+            const auto wall = WallDistanceSamples::ConstructCartesian(plan, *data->options.wallDistance);
+            std::visit([&](auto &payload)
+                       { payload.wallDistance = wall; }, data->payload);
+        }
+        return plan;
     }
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<2>(const Geom::Cartesian::CartesianCellSpace<2> &, const Geom::Cartesian::CartesianSolidMask<2> &, FiniteVolumeMetricOptions);
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<3>(const Geom::Cartesian::CartesianCellSpace<3> &, const Geom::Cartesian::CartesianSolidMask<3> &, FiniteVolumeMetricOptions);

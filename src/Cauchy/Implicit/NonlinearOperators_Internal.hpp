@@ -68,6 +68,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<const Runtime::GlobalReductionBinding> limitedSum, alphaMin;
         MeanStateCheck meanCheck;
         Runtime::Array<real> emptySmoothScale;
+        std::optional<Runtime::Array<real>> cartesianSmoothScale;
         index flowFirst = 0, ransFirst = -1, speciesFirst = -1, independent = 0;
 #ifdef DNDS_USE_CUDA
         Runtime::Array<CUDA::NonlinearSummary> partial, summary;

@@ -34,8 +34,6 @@ namespace DNDS::Cauchy
             MPI::LocalStage(mpi, [&]
                             {
                 geometry.Validate();
-                DNDS_check_throw_info(!geometry.IsCartesian(),
-                    "Cartesian Domain state initialization, admissibility, gauge and time/implicit integration are not yet supported; use the admitted FiniteVolume Execute profile");
                 ResolvedExecutionPlan::Resolve({{name, {0}}, settings});
                 // Each numerical OMP worker needs an exclusive thermochemical
                 // context. Ordered engine lanes reuse this bounded team rather
@@ -130,6 +128,7 @@ namespace DNDS::Cauchy
     }
     bool Domain::RefreshDerived(DerivedFields &fields, bool onlyIfStale) const
     {
+        fields.ValidateFor(_problem.finiteVolume.Metrics());
         const auto &workers = _execution.ChemicalWorkers();
         return workers ? RefreshDerivedFields(_state.accepted, _problem.equation, fields, workers->Acquire(), onlyIfStale)
                        : RefreshDerivedFields(_state.accepted, _problem.equation, fields, onlyIfStale);
@@ -238,7 +237,7 @@ namespace DNDS::Cauchy
             _execution.Synchronize();
             const auto &workers = _execution.ChemicalWorkers();
             DNDS_check_throw_info(_problem.equation.HasMixture() && workers, "chemical source step requires its explicit mixture worker");
-            AdvanceChemicalSource(_problem.equation, input, output, *workers, dt, _reactorControls); });
+            AdvanceChemicalSource(_problem.finiteVolume.Metrics(), _problem.equation, input, output, *workers, dt, _reactorControls); });
     }
     StepResult Domain::FinishChemicalStep()
     {
