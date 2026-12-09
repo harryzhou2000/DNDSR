@@ -22,6 +22,7 @@ namespace DNDS::Cauchy
             FiniteVolumeStencilStorage::ReadAccess stencil;
             VolumeSourceGeometryRead geometry;
             std::optional<WallDistanceRead> walls;
+            std::optional<R::Array<real>::ReadLease> lengths;
             Inputs(std::shared_ptr<const Data> data, const CFV::CellPolynomialSampling *sampling)
                 : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})),
                   geometry(owner->metrics, sampling, owner->settings.numerics.RHSIntegrationOrder(),
@@ -31,6 +32,7 @@ namespace DNDS::Cauchy
                 {
                     DNDS_check_throw_info(owner->metrics.WallDistance(), "RANS source requires prepared wall distance");
                     walls.emplace(owner->metrics.WallDistance()->AcquireRead({owner->metrics.Device(), nullptr}));
+                    lengths.emplace(owner->metrics.CellMaxLenScale().Read({owner->metrics.Device(), nullptr}));
                 }
             }
         };
@@ -73,7 +75,10 @@ namespace DNDS::Cauchy
             derivativeSlot = outputs.size();
             outputs.push_back(R::WriteAs<R::UniformTableRows>(*sourceDerivative));
         }
-        R::SubmitArrayBatch(engine, stream, [pin, dimension, components, rows, lowSlot, derivativeSlot](R::ExecutionContext context, auto inputs, auto outputs, auto lengths, auto status)
+        // The captured pin retains immutable RANS-only reads through the same
+        // retirement as the geometry and walls. Force-only work has no length
+        // operand; a width-zero placeholder is not a scalar metric field.
+        R::SubmitArrayBatch(engine, stream, [pin, dimension, components, rows, lowSlot, derivativeSlot](R::ExecutionContext context, auto inputs, auto outputs, auto status)
                             { pin->geometry.VisitTyped([&](const auto &geometry)
                                                        {
                     CUDA::SourceRequestT<std::decay_t<decltype(geometry)>> request;
@@ -89,7 +94,8 @@ namespace DNDS::Cauchy
                     request.cellInputs = true;
                     for (int d = 0; d < dimension; ++d)
                         request.gradients[d] = {inputs[2], dimension, d};
-                    request.lengths = lengths;
+                    if (pin->lengths)
+                        request.lengths = pin->lengths->template View<R::FixedRows<1>>();
                     if (pin->walls)
                         request.wallPoints = pin->walls->View().cells;
                     request.output = outputs[0];
@@ -98,7 +104,7 @@ namespace DNDS::Cauchy
                     request.status = status;
                     request.components = components;
                     request.dimension = dimension;
-                    CUDA::AddVolumeSources(context, request, rows); }); }, std::vector<Input>{R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::TableRows>(sourceSampling ? FluxCoefficients().CoupledField().Owned() : empty), R::ReadAs<R::TableRows>(gradient)}, std::move(outputs), std::make_tuple(R::ReadAs<R::FixedRows<1>>(owner->equation.HasRANS() ? owner->metrics.CellMaxLenScale() : empty), R::WriteAs<R::FixedRows<1>>(preparationStatus->meanOwned)));
+                    CUDA::AddVolumeSources(context, request, rows); }); }, std::vector<Input>{R::ReadAs<R::TableRows>(state.CoupledField().Owned()), R::ReadAs<R::TableRows>(sourceSampling ? FluxCoefficients().CoupledField().Owned() : empty), R::ReadAs<R::TableRows>(gradient)}, std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(preparationStatus->meanOwned)));
         // The core and dependent submissions fill disjoint owned slots. The
         // intermediate direct-gradient publication writes only ghost status.
         if (region != CFV::ReconstructionRegion::Core)
