@@ -501,7 +501,7 @@ namespace DNDS::Cauchy
     struct ImplicitMatrixStorageSettings
     {
         ImplicitMatrixTableSettings diagonal, inverse, offDiagonal;
-        std::string indices = "auto", amgxStorage = "upload";
+        std::string indices = "auto", amgxStorage = "native";
         DNDS_DECLARE_CONFIG(ImplicitMatrixStorageSettings)
         {
             config.field_section(&T::diagonal, "diagonal", "Assembled diagonal blocks");

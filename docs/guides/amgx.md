@@ -202,8 +202,8 @@ Historical results therefore also differ in effective smoother damping.
 
 ## Native attached storage and diagnostics (Plan 61-6)
 
-Set `implicit.linear.matrixStorage.amgxStorage="native"` to share the fine-grid
-coefficients with rank-local CPU AMG (`amg`) or CUDA AmgX (`amgx`). This works
+Rank-local CPU AMG (`amg`) and CUDA AmgX (`amgx`) share the fine-grid
+coefficients by default (`implicit.linear.matrixStorage.amgxStorage="native"`). This works
 with one or multiple MPI ranks. Each rank stores the off-diagonal coefficients
 in the order `[ghost-column blocks][owned-column blocks]`. The outer operator
 uses both ranges. The rank-local hierarchy borrows the owned-column range and
@@ -213,8 +213,8 @@ own allocation so host assembly can write both tables concurrently.
 The hierarchy owns its symbolic graph, coarse operators and smoother inverses.
 
 Native sharing requires compact row-major dense blocks. CUDA AmgX also
-requires 32-bit CSR indices. The default `upload` mode packs owned principal
-blocks when needed and AmgX makes a provider-owned device copy.
+requires 32-bit CSR indices. Set the storage to `upload` to pack owned principal
+blocks when needed and use a provider-owned device copy with AmgX.
 
 `AmgXPreconditioner::AttachValues(context, array)` is the reusable managed
 boundary. For inline diagonals the allocation includes all CSR blocks plus

@@ -47,12 +47,11 @@ namespace DNDS::Cauchy::NonlinearDetail
         result.inverse = table(settings.matrixStorage.inverse);
         result.offDiagonal = table(settings.matrixStorage.offDiagonal);
         result.indices = ResolveLinearIndices(settings.matrixStorage.indices);
-        result.amgxNativeStorage = settings.matrixStorage.amgxStorage == "native";
-        result.rowMajorBlocks = provider == "amgx" || result.amgxNativeStorage;
         result.cpuAMG = provider == "amg";
-        DNDS_check_throw_info(settings.matrixStorage.amgxStorage == "upload" ||
-                                  ((provider == "amgx" || result.cpuAMG) && result.amgxNativeStorage),
-                              "invalid AMG fine-matrix storage mode");
+        DNDS_check_throw_info(settings.matrixStorage.amgxStorage == "upload" || settings.matrixStorage.amgxStorage == "native",
+                              "unknown AMG fine-matrix storage mode");
+        result.amgxNativeStorage = (result.cpuAMG || provider == "amgx") && settings.matrixStorage.amgxStorage == "native";
+        result.rowMajorBlocks = provider == "amgx" || result.amgxNativeStorage;
         return result;
     }
     inline LinearSolveSettings ResolveLinear(const ImplicitSettings &settings)

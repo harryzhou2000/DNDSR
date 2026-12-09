@@ -232,16 +232,17 @@ namespace DNDS::Cauchy
                                   validMatrixTable(linear.matrixStorage.offDiagonal) &&
                                   (linear.matrixStorage.indices == "auto" || linear.matrixStorage.indices == "int32" || linear.matrixStorage.indices == "int64"),
                               "invalid independent linear matrix storage settings");
-        DNDS_check_throw_info((linear.matrixStorage.amgxStorage == "upload" || linear.matrixStorage.amgxStorage == "native") &&
-                                  (linear.matrixStorage.amgxStorage != "native" || ((usesAMGX || provider == "amg") &&
-                                                                                    linear.matrixStorage.diagonal.layout == "aos" && linear.matrixStorage.offDiagonal.layout == "aos" &&
-                                                                                    linear.matrixStorage.diagonal.rowStridePaddingMultiple == 1 && linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 1)),
-                              "native fine-matrix storage requires CPU AMG or AmgX with compact AoS block rows");
+        DNDS_check_throw_info(linear.matrixStorage.amgxStorage == "upload" || linear.matrixStorage.amgxStorage == "native",
+                              "unknown AMG fine-matrix storage mode");
         DNDS_check_throw_info(!usesAMGX || (ResolveLinearIndices(linear.matrixStorage.indices) == LinearIndexStorage::Int32 && linear.matrixStorage.diagonal.layout == "aos" &&
                                             linear.matrixStorage.offDiagonal.layout == "aos" &&
                                             (!components || ((width * width) % linear.matrixStorage.diagonal.rowStridePaddingMultiple == 0 &&
                                                              (width * width) % linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 0))),
                               "copy-free AmgX requires primary int32 sparse indices and aos diagonal/off-diagonal blocks");
+        if ((usesAMGX || provider == "amg") && linear.matrixStorage.amgxStorage == "native")
+            DNDS_check_throw_info(linear.matrixStorage.diagonal.layout == "aos" && linear.matrixStorage.offDiagonal.layout == "aos" &&
+                                      linear.matrixStorage.diagonal.rowStridePaddingMultiple == 1 && linear.matrixStorage.offDiagonal.rowStridePaddingMultiple == 1,
+                                  "native AMG fine-matrix storage requires compact AoS block rows");
         DNDS_check_throw_info((normOrder == 1 || normOrder == 2) &&
                                   (residualReference == "initial" || residualReference == "runningMaximum" ||
                                    residualReference == "stepRunningMaximum"),

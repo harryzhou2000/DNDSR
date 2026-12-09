@@ -54,7 +54,7 @@ namespace DNDS::CFV
          */
         static ReconstructionAMGPlan Prepare(const VariationalReconstructionPlan &source,
                                              Runtime::ExecutionContext context,
-                                             ReconstructionAMGStorage storage = ReconstructionAMGStorage::PublicUpload,
+                                             ReconstructionAMGStorage storage = ReconstructionAMGStorage::NativeStorage,
                                              Algebra::AmgXSettings settings = {}, const FiniteVolumePlan *sharedMetrics = nullptr);
         ReconstructionAMGWorkspace BuildWorkspace(index components) const;
         ReconstructionBoundaryValues PlaceBoundaryValues(const ReconstructionBoundaryValues &) const;
