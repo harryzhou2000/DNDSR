@@ -110,13 +110,30 @@ namespace
         const auto gradientHostA = F::GradientPlan::Prepare(tree), gradientHostB = F::GradientPlan::Prepare(stored);
         const auto gradientA = S::TestDevice() == R::Device::Host() ? gradientHostA : gradientHostA.Placed(residentA, S::Context());
         const auto gradientB = S::TestDevice() == R::Device::Host() ? gradientHostB : gradientHostB.Placed(residentB, S::Context());
-        auto physicalA = residentA.BuildField(dim * N::Q::Components), physicalB = residentB.BuildField(dim * N::Q::Components);
-        auto gbA = gradientA.BuildBoundaryValues(N::Q::Components), gbB = gradientB.BuildBoundaryValues(N::Q::Components);
-        auto gwA = gradientA.BuildWorkspace(N::Q::Components), gwB = gradientB.BuildWorkspace(N::Q::Components);
+        // Stored CUDA gradients admit 4--7 components. Keep the independent
+        // three-component VR fields above, and pair both gradient backends on
+        // a separate four-scalar field, including nontrivial donor/ghost data.
+        constexpr I gradientComponents = 4;
+        const auto gradientMeans = [gradientComponents](const N::Geometry &shape) -> Matrix
+        {
+            const Matrix base = N::Means(shape).topRows(shape.materialCells);
+            REQUIRE(base.cols() == 3);
+            Matrix result(base.rows(), gradientComponents);
+            result.leftCols(3) = base;
+            result.col(3) = .7 * base.col(0) - .4 * base.col(1) + .2 * base.col(2);
+            result.col(3).array() += .23;
+            return result;
+        };
+        auto gradientMeanA = residentA.BuildField(gradientComponents), gradientMeanB = residentB.BuildField(gradientComponents);
+        S::Upload(gradientMeanA, gradientMeans(geometry));
+        S::Upload(gradientMeanB, gradientMeans(storedGeometry));
+        auto physicalA = residentA.BuildField(dim * gradientComponents), physicalB = residentB.BuildField(dim * gradientComponents);
+        auto gbA = gradientA.BuildBoundaryValues(gradientComponents), gbB = gradientB.BuildBoundaryValues(gradientComponents);
+        auto gwA = gradientA.BuildWorkspace(gradientComponents), gwB = gradientB.BuildWorkspace(gradientComponents);
         R::EagerEngine engine;
         const auto stream = S::Stream(engine);
-        gradientA.Evaluate(engine, stream, meanA, gbA, physicalA, gwA);
-        gradientB.Evaluate(engine, stream, meanB, gbB, physicalB, gwB);
+        gradientA.Evaluate(engine, stream, gradientMeanA, gbA, physicalA, gwA);
+        gradientB.Evaluate(engine, stream, gradientMeanB, gbB, physicalB, gwB);
         engine.Synchronize();
         gradientA.CheckStatus(gwA);
         gradientB.CheckStatus(gwB);
