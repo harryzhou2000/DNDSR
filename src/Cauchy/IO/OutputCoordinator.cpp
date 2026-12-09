@@ -3,6 +3,7 @@
 #include "Cauchy/IO/AsyncOutput.hpp"
 #include "Cauchy/IO/BoundaryName.hpp"
 #include "Cauchy/IO/ProgressOutput.hpp"
+#include "DNDS/Algebra/AmgXDiagnostics.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include <fmt/format.h>
 
@@ -487,7 +488,9 @@ namespace DNDS::Cauchy
             std::ofstream file(name);
             DNDS_check_throw_info(bool(file), "cannot open allocation report: " + name);
             Runtime::AllocationDiagnostics::Snapshot().Dump(file);
-            file << "Untracked provider allocations: AmgX/NCCL/internal pools (unknown bytes)\n";
+            if (const auto amgx = Algebra::AmgXPreconditioner::ProcessMemorySnapshot())
+                file << "AmgX memory accounting: " << Algebra::AmgXMemoryReport(*amgx) << '\n';
+            file << "Other provider and driver allocations are outside Runtime accounting (unknown bytes)\n";
             file.flush();
             DNDS_check_throw_info(bool(file), "failed to write allocation report: " + name);
         }

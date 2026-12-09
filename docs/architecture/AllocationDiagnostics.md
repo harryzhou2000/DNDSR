@@ -35,10 +35,22 @@ preserves the accepted coefficient guess while a trial step is in progress.
 With native AmgX storage, `Cauchy/linear/offDiagonal/values` and
 `Cauchy/linear/nativeAmgxValues` label the same finest-level allocation.
 It contains off-diagonal blocks followed by diagonal blocks. AmgX borrows
-those values. Its coarse matrices, indices, inverses and cycle workspaces
-are reported separately by `DNDS_AMGX_FLOW_DIAGNOSTICS=1`; enable
-`AMGX_TRACK_ALLOCATIONS=1` before startup for allocator live and peak counts.
-The allocator and hierarchy reports overlap.
+those values. Automatic, final, and on-demand reports append an
+`AmgX memory accounting:` JSON record when the rank has a live AmgX provider.
+There is one allocator report per rank, with a separate entry for each live
+hierarchy. The record lists owned and borrowed numeric capacities, pattern,
+inverse, transfer, and workspace capacities by level. Borrowed values are
+already counted in the Runtime allocation registry. The hierarchy capacities
+and the allocator counters are overlapping views of provider memory.
+
+With Runtime allocation diagnostics enabled, Cauchy defaults
+`AMGX_TRACK_ALLOCATIONS` to `1` before the first AmgX resource. An explicit
+`AMGX_TRACK_ALLOCATIONS=0` leaves the allocator request counts unavailable.
+The report separates live allocation requests from unused capacity in AmgX's
+device and pinned host pools. Device-pool used bytes overlap live requests and
+include allocator padding. CUDA's default pool counters are process-wide.
+`DNDS_AMGX_FLOW_DIAGNOSTICS=1` still enables a separate log of provider setup,
+refresh, and apply. Snapshot queries add no device synchronization.
 
 Enable `Runtime::AllocationDiagnostics::Enable()` before solver setup. The
 process-local registry observes subsequent Buffer allocations/imports; it does

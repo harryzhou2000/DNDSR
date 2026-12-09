@@ -18,10 +18,50 @@
     };
     let selected = 0, path = [], currentNode, currentChildren = [], marks = [];
     let renderFrame = 0, layoutFrame = 0, persistTimer = 0, keyboardFocus = false;
-    let lastSaved = '', highlighted;
+    let lastSaved = '', highlighted, amgxSnapshot;
     const trees = new Map(), savedStates = new Set();
     const route = record => record.names.length ? record.names[0].split('/').filter(Boolean) :
         record.site ? ['Unnamed (site recorded)', record.site.split(' ')[0].split('/').pop()] : ['Unnamed (owner unknown)'];
+
+    function renderAmgX(snapshot) {
+        if (snapshot === amgxSnapshot) return;
+        amgxSnapshot = snapshot;
+        const report = snapshot.amgx, section = q('.amgx-accounting'), body = q('.amgx-report');
+        section.hidden = !report;
+        body.replaceChildren();
+        if (!report) return;
+        const a = report.allocator, bytes = n => n == null ? 'Unavailable' : `${format(n)} (${exact(n)})`;
+        const allocator = create('ul');
+        for (const [name, value] of [
+            ['Live AmgX device requests', a.requested_live], ['Peak AmgX device requests', a.requested_peak],
+            ['AmgX device pool used', a.device_pool_used], ['AmgX device pool unused', a.device_pool_unused],
+            ['AmgX pinned host pool used', a.pinned_pool_used], ['AmgX pinned host pool unused', a.pinned_pool_unused],
+            ['CUDA default pool used (process-wide)', a.cuda_pool_available ? a.cuda_default_pool_used : null],
+            ['CUDA default pool unused (process-wide)', a.cuda_pool_available ? a.cuda_default_pool_unused : null],
+        ]) allocator.append(create('li', `${name}: ${bytes(value)}`));
+        body.append(create('p', `Allocator on ${report.device}`), allocator,
+            create('p', 'Pool use and level capacities overlap live requests. Shared numeric values are already in the Runtime treemap.'));
+        const headings = ['Level', 'Block rows', 'Block entries', 'Block width', 'Owned values', 'Shared values',
+            'Pattern', 'Inverse', 'Transfer', 'Workspace'];
+        report.hierarchies.forEach((hierarchy, index) => {
+            const box = create('div', undefined, 'amgx-table');
+            const table = create('table'), caption = create('caption', `Hierarchy ${index + 1}`);
+            const head = create('thead'), heading = create('tr'), rows = create('tbody');
+            for (const item of headings) heading.append(create('th', item));
+            head.append(heading);
+            table.append(caption, head, rows);
+            for (const level of hierarchy.levels) {
+                const row = create('tr');
+                const counts = [level.level, level.block_rows, level.block_nonzeros, level.block_size].map(n => integers.format(n));
+                const countsInBytes = [level.numeric_owned, level.numeric_borrowed, level.pattern, level.inverse,
+                    level.transfer, level.workspace].map(bytes);
+                for (const item of [...counts, ...countsInBytes]) row.append(create('td', item));
+                rows.append(row);
+            }
+            box.append(table);
+            body.append(hierarchy.levels.length ? box : create('p', `Hierarchy ${index + 1} has no populated levels.`));
+        });
+    }
 
     function tree() {
         const key = `${selected}:${q('.device').value}`;
@@ -214,6 +254,7 @@
         if (!currentChildren.length) q('.details').open = true;
         renderDetails();
         const snapshot = data.snapshots[selected];
+        renderAmgX(snapshot);
         q('.source').textContent = snapshot.source || 'Source not supplied';
         q('.registry').textContent = `PID ${snapshot.pid ?? '—'} · registered live ${format(snapshot.reported_live_bytes)} · peak ${format(snapshot.reported_peak_bytes)} · aliases counted once`;
         q('.warning').textContent = (data.synthetic ? 'Synthetic UI fixture — not a solver measurement. ' : '') +

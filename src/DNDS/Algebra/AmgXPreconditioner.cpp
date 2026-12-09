@@ -3,6 +3,7 @@
 #include "DNDS/Algebra/AmgXPreconditioner_Inverse.hpp"
 #include "DNDS/Device/CUDADeviceScope.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
+#include <cstdlib>
 #include <cmath>
 #include <chrono>
 #include <limits>
@@ -66,7 +67,7 @@ namespace DNDS::Algebra
             CheckCUDA(cudaMemcpy(&value, data + oneBased - 1, sizeof(value), cudaMemcpyDeviceToHost));
             return std::abs(value);
         }
-        void ReadAllocatorMemory(AmgXMemorySnapshot &output)
+        void ReadAllocatorMemory(AmgXAllocatorSnapshot &output)
         {
             AMGX_allocator_memory_info info{};
             Check(AMGX_get_allocator_memory(&info));
@@ -146,6 +147,9 @@ namespace DNDS::Algebra
             }
             auto resources = std::make_shared<ProviderResources>();
             resources->device = device;
+            if (Runtime::AllocationDiagnostics::Enabled())
+                DNDS_check_throw_info(::setenv("AMGX_TRACK_ALLOCATIONS", "1", 0) == 0,
+                                      "cannot enable AmgX allocation tracking");
             Check(AMGX_initialize());
             resources->initialized = true;
             // Resource parameters are independent of per-matrix cycle settings.
@@ -179,6 +183,27 @@ namespace DNDS::Algebra
         AMGX_matrix_handle matrix = nullptr;
         AMGX_vector_handle rhs = nullptr, solution = nullptr;
         AMGX_solver_handle solver = nullptr;
+        // Registry and provider handles are protected by Provider().mutex.
+        static std::vector<State *> &Live()
+        {
+            static std::vector<State *> states;
+            return states;
+        }
+        void ReadHierarchyMemory(AmgXHierarchySnapshot &output) const
+        {
+            output.nativeStorage = bool(nativeValues);
+            output.copies = copies;
+            if (!ready || !rows)
+                return;
+            int count = 0;
+            Check(AMGX_solver_get_hierarchy_memory(solver, 0, nullptr, &count));
+            std::vector<AMGX_level_memory_info> levels(size_t(count), AMGX_level_memory_info{});
+            Check(AMGX_solver_get_hierarchy_memory(solver, count, levels.data(), &count));
+            for (const auto &level : levels)
+                output.levels.push_back({level.level, level.block_rows, level.block_nonzeros, level.block_dim,
+                                         level.numeric_owned_bytes, level.numeric_borrowed_bytes, level.pattern_bytes,
+                                         level.inverse_bytes, level.transfer_bytes, level.workspace_bytes});
+        }
         // Native values may already be attached. Reattaching them would reset
         // provider structure and copy indices on every nonlinear iteration.
         void SetupOrRefresh(Runtime::ExecutionContext context)
@@ -216,6 +241,8 @@ namespace DNDS::Algebra
             if (!provider)
                 return;
             std::lock_guard<std::mutex> lock(Provider().mutex);
+            auto &live = Live();
+            live.erase(std::remove(live.begin(), live.end(), this), live.end());
             // Destruction is rank-local and cannot throw or start MPI cleanup.
             int previous = -1;
             if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(device.ordinal) != cudaSuccess)
@@ -276,6 +303,7 @@ namespace DNDS::Algebra
         Check(AMGX_vector_create(&_state->rhs, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_vector_create(&_state->solution, _state->provider->handle, AMGX_mode_dDDI));
         Check(AMGX_solver_create(&_state->solver, _state->provider->handle, AMGX_mode_dDDI, _state->config));
+        State::Live().push_back(_state.get());
 #endif
     }
     AmgXPreconditioner::~AmgXPreconditioner() = default;
@@ -446,26 +474,32 @@ namespace DNDS::Algebra
     AmgXMemorySnapshot AmgXPreconditioner::MemorySnapshot() const
     {
         AmgXMemorySnapshot output;
-        output.nativeStorage = bool(_state->nativeValues);
-        output.copies = _state->copies;
 #ifdef DNDS_USE_AMGX
         std::lock_guard<std::mutex> lock(Provider().mutex);
         DeviceScope scope(GetDevice().ordinal);
         CheckCUDA(cudaDeviceSynchronize());
-        if (_state->ready && _state->rows)
-        {
-            int count = 0;
-            Check(AMGX_solver_get_hierarchy_memory(_state->solver, 0, nullptr, &count));
-            std::vector<AMGX_level_memory_info> levels(size_t(count), AMGX_level_memory_info{});
-            Check(AMGX_solver_get_hierarchy_memory(_state->solver, count, levels.data(), &count));
-            for (const auto &level : levels)
-                output.levels.push_back({level.level, level.block_rows, level.block_nonzeros, level.block_dim,
-                                         level.numeric_owned_bytes, level.numeric_borrowed_bytes, level.pattern_bytes,
-                                         level.inverse_bytes, level.transfer_bytes, level.workspace_bytes});
-        }
+        _state->ReadHierarchyMemory(output);
         ReadAllocatorMemory(output);
 #endif
         return output;
+    }
+    std::optional<AmgXProcessMemorySnapshot> AmgXPreconditioner::ProcessMemorySnapshot()
+    {
+#ifdef DNDS_USE_AMGX
+        std::lock_guard<std::mutex> lock(Provider().mutex);
+        const auto &live = State::Live();
+        if (!live.empty())
+        {
+            AmgXProcessMemorySnapshot output;
+            output.device = live.front()->device;
+            DeviceScope scope(output.device.ordinal);
+            ReadAllocatorMemory(output.allocator);
+            for (const auto *state : live)
+                state->ReadHierarchyMemory(output.hierarchies.emplace_back());
+            return output;
+        }
+#endif
+        return std::nullopt;
     }
     AmgXMemorySnapshot AmgXPreconditioner::AllocatorMemorySnapshot(Runtime::Device device)
     {

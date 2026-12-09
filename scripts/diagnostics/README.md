@@ -33,6 +33,11 @@ IDs are deduplicated within one process/snapshot; an inconsistent duplicate is
 rejected, and a registry-sum mismatch remains visible. No small allocations
 are silently dropped to fit the HTML embedding budget.
 
+Cauchy snapshots with AmgX show its allocator and hierarchy counters in a
+separate panel. The treemap remains a view of registered Runtime allocations.
+The provider panel separates live requests and unused pool capacity and labels
+the fine-matrix values that AmgX shares with Runtime.
+
 The three UI assets (`explorer.js`, `explorer.css`, `standalone-tooltips.js`)
 originate from the improved Plan 61-3 explorer. This directory is the maintained
 implementation; historical plan evidence remains reproducible and unchanged.
