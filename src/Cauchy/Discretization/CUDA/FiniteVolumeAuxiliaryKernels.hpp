@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Discretization/CellSourceRateView.hpp"
 #include "CFV/Plans/QuadratureLayout.hpp"
 #include "Cauchy/Config/LocalRows.hpp"
 
@@ -64,6 +65,7 @@ namespace DNDS::Cauchy::CUDA
         AuxiliaryInput spectral, wave, pressure, scratch;
         AuxiliaryOutput spectralSum, waveMaximum, pressureMinimum;
         real angularSpeed = 0;
+        CellSourceRateView sourceRate;
     };
     using AuxiliaryFaceRequest = AuxiliaryFaceRequestT<FiniteVolumeStencilView>;
     using AuxiliaryCellRequest = AuxiliaryCellRequestT<FiniteVolumeStencilView>;

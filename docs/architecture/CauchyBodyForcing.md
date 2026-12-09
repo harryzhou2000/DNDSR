@@ -60,12 +60,24 @@ Euler changes it by `rho*z^2*|v|^2/(2*(1+z)^2)`; endpoint trapezoidal changes it
 from its time-integration error. In particular, stable implicit velocity
 relaxation does not prove exact thermal closure. The full Domain temporal,
 stiffness and wall-flow qualification remains required before solver release.
-The current face-based CFL and pseudo-time estimates do not include k. The
-thermal step limiter sees the full residual, but does not supply a damping
-stability bound; high/low residual blending cannot remove a source common to
-both. Explicit source-only forward Euler needs `k*dt<=2` for linear stability
-and `k*dt<=1` for monotone relaxation, with a separate pressure/thermal bound.
-Source-aware stepping remains a Cartesian Domain admission requirement.
+The existing auxiliary-cell reduction includes the source rate in the spectral
+sum, `sum_faces(A*lambda) + V*rotationBound + V*k`. Face spectral radii remain
+unchanged. CFL selection consumes `CFL*V/sum`, and pseudo-time uses
+`sum/(CFL*V*smoothScale)` through their existing operators. The reduction borrows
+Geom's solid records from the same retained FV publication; it creates no rate
+array, metric cache, communication or separate source step. Inactive cells
+return before reading face operands or solid records and publish zero sums.
+When forcing is disabled, no extra arithmetic is added to the baseline sum.
+Nonfinite sums retain the existing invalid-CFL/pseudo-time diagnostic behavior
+rather than being capped to a finite rate.
+
+The thermal step limiter sees the full residual, but high/low residual blending
+cannot remove a source common to both. Explicit source-only forward Euler needs
+`k*dt<=2` for linear stability and `k*dt<=1` for monotone relaxation, with a
+separate pressure/thermal bound. The added rate does not change a requested
+fixed physical time step, select an integrator or introduce source splitting.
+Full time-driver convergence, thermal-error and rejection qualification remains
+a Cartesian Domain admission requirement.
 
 `VolumeSourceGeometryRead` pins typed cell metrics, optional constitutive
 quadrature/sampling, and the existing Geom solid records through execution.

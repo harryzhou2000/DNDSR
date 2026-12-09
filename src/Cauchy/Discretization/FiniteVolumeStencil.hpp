@@ -428,6 +428,13 @@ namespace DNDS::Cauchy
             friend struct FiniteVolumeStencilStorage;
 
         public:
+            /// Source-specific operands borrow the same retained FV publication
+            /// without enlarging the generic stencil/kernel descriptors.
+            Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> SolidRecords() const
+            {
+                DNDS_check_throw_info(_owner, "stencil read was moved or released");
+                return _owner->metric.SolidRecords();
+            }
             FiniteVolumeStencilView View() const
             {
                 DNDS_check_throw_info(std::holds_alternative<FiniteVolumeStencilView>(_owner->view), "stored stencil access requires unstructured geometry; use typed visitation");

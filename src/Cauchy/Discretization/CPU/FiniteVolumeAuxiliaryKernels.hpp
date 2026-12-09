@@ -8,6 +8,7 @@
 #include "Cauchy/State/EquationDofs.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePointKernels.hpp"
+#include "Cauchy/Discretization/CellSourceRateView.hpp"
 
 namespace DNDS::Cauchy::CPU
 {
@@ -35,6 +36,7 @@ namespace DNDS::Cauchy::CPU
         index components = 0, flowFirst = -1, speciesFirst = -1, ransFirst = -1;
         int dimension = 0, independentSpecies = 0;
         real time = 0;
+        CellSourceRateView sourceRate;
     };
     using AuxiliaryKernelRequest = AuxiliaryKernelRequestT<FiniteVolumeStencilView>;
     /// Operator-allocated point scratch. Each worker has an exclusive evaluator;

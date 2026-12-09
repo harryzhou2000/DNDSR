@@ -287,6 +287,8 @@ namespace DNDS::Cauchy::CPU
         if (!request.enabled[4] && !request.enabled[5] && !request.enabled[6])
             return;
         const auto &metric = request.stencil.metric;
+        if (request.enabled[4])
+            request.sourceRate.ValidateDevice(Runtime::Device::Host(), metric.NumCellProc());
         const real rotationBound = Geom::tPoint{request.frame.angularVelocity[0], request.frame.angularVelocity[1], request.frame.angularVelocity[2]}.norm();
         cells.Visit([&](auto cellAt)
                     { OMP::ForRows(0, cells.RowCount(), [&](index iRow)
@@ -317,7 +319,16 @@ namespace DNDS::Cauchy::CPU
                 }
             }
             if (request.enabled[4])
-                request.values[4](iCell, 0) = sum + metric.GetCellVol(iCell) * rotationBound;
+            {
+                // Keep the source-free accumulation unchanged. The extra
+                // nonnegative cell term does not alter any face radius.
+                const real volume = metric.GetCellVol(iCell);
+                real spectrum = sum + volume * rotationBound;
+                if (request.sourceRate.relaxationRate > 0)
+                    if (const real rate = request.sourceRate.Rate(iCell); rate > 0)
+                        spectrum += volume * rate;
+                request.values[4](iCell, 0) = spectrum;
+            }
             if (request.enabled[5])
                 request.values[5](iCell, 0) = wave;
             if (request.enabled[6])

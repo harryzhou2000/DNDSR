@@ -285,6 +285,7 @@ target_sources(dnds_test_cauchy_cartesian_rhs PRIVATE
     Cauchy/CartesianTreeModalOracle.cpp Cauchy/CartesianTreeModalFixture.cpp Cauchy/CartesianTreeModalCases.cpp
     Cauchy/CartesianTreeLimitedVRCases.cpp Cauchy/CartesianTreeMultigridCases.cpp
     Cauchy/CartesianTreeSourceCases.cpp
+    Cauchy/CartesianTreeSourceTimeCases.cpp
     CFV/CartesianPolynomialFixture.cpp)
 target_compile_definitions(dnds_test_cauchy_cartesian_rhs PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)
 if(TEST dnds_cauchy_finite_volume_np2)
@@ -511,6 +512,7 @@ if(DNDS_USE_CUDA)
         Cauchy/CartesianTreeModalOracle.cpp Cauchy/CartesianTreeModalFixture.cpp Cauchy/CartesianTreeModalCases.cpp
         Cauchy/CartesianTreeLimitedVRCases.cpp Cauchy/CartesianTreeMultigridCases.cpp
         Cauchy/CartesianTreeSourceCases.cpp
+        Cauchy/CartesianTreeSourceTimeCases.cpp
         CFV/CartesianPolynomialFixture.cpp
         Cauchy/CartesianTreeCUDAAdmission.cu Cauchy/CartesianTreeCellProjection.cu)
     target_compile_definitions(dnds_test_cauchy_cartesian_rhs_cuda PRIVATE CGAL_CORE_USE_BOOST_BACKEND=1 CGAL_DISABLE_GMP=1)

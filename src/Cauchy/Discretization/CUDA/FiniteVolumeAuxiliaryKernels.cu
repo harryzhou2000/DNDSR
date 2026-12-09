@@ -232,7 +232,14 @@ namespace DNDS::Cauchy::CUDA
                     }
                 }
                 if (request.spectralSum.RowCount())
-                    request.spectralSum(iCell, 0) = sum + metric.GetCellVol(iCell) * request.angularSpeed;
+                {
+                    const real volume = metric.GetCellVol(iCell);
+                    real spectrum = sum + volume * request.angularSpeed;
+                    if (request.sourceRate.relaxationRate > 0)
+                        if (const real rate = request.sourceRate.Rate(iCell); rate > 0)
+                            spectrum += volume * rate;
+                    request.spectralSum(iCell, 0) = spectrum;
+                }
                 if (request.waveMaximum.RowCount())
                     request.waveMaximum(iCell, 0) = wave;
                 if (request.pressureMinimum.RowCount())
@@ -378,6 +385,8 @@ namespace DNDS::Cauchy::CUDA
                                request.spectral, request.wave, request.pressure, request.scratch, request.spectralSum, request.waveMaximum, request.pressureMinimum, cells);
         R::CheckKernelArgumentBudget<AuxiliaryCellRequestT<Stencil>, AuxiliaryIndices>();
         const index rows = request.ownedCells;
+        if (request.spectralSum.RowCount())
+            request.sourceRate.ValidateDevice(context.device, rows);
         DNDS_check_throw_info(rows >= 0 && request.stencil.RowCount() == 1, "CUDA auxiliary cell descriptor is incomplete");
         for (const auto output : {request.spectralSum, request.waveMaximum})
             CheckRows(output, rows, 1, false);

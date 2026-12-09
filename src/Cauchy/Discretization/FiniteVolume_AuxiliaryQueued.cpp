@@ -59,6 +59,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<AuxiliaryValues::QueuedStorage> scratch;
         R::SessionAccess::Lease session;
         FiniteVolumeStencilStorage::ReadAccess stencil;
+        CellSourceRateView sourceRate;
         bool hasWall = false;
         std::optional<R::Array<CFV::LocalIndex>::ReadLease> wallFaceOffsets;
         std::optional<MeanGradients> gradients;
@@ -74,6 +75,11 @@ namespace DNDS::Cauchy
               session(scratch->session.Acquire()), stencil(data->stencil.Read({data->metrics.Device(), nullptr})),
               frame(data->motion.At(atTime).KernelParameters()), time(atTime), boundaryPending(input.deferBoundary)
         {
+            if (buffers.cellSpectralSum && data->settings.bodyForcing.enabled)
+            {
+                sourceRate = {stencil.SolidRecords(), data->settings.bodyForcing.KernelParameters().rate};
+                sourceRate.ValidateDevice(data->metrics.Device(), data->metrics.NumCellProc());
+            }
             if (input.meanGradients)
             {
                 gradients = *input.meanGradients;
@@ -229,6 +235,7 @@ namespace DNDS::Cauchy
                     request.spectralSum = sum; request.waveMaximum = jump; request.pressureMinimum = minimum;
                     const auto &w = pin->frame.angularVelocity;
                     request.angularSpeed = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+                    request.sourceRate = pin->sourceRate;
                     CUDA::ReduceAuxiliaryCells(context, request, {selection.cells, selected}); }); }, R::ReadAs<R::TableRows>(Output(1)), R::ReadAs<R::TableRows>(Output(2)), R::ReadAs<R::TableRows>(Output(3)), R::ReadAs<R::TableRows>(Output(8)), R::WriteAs<R::TableRows>(Output(4)), R::WriteAs<R::TableRows>(Output(5)), R::WriteAs<R::TableRows>(Output(6)), R::ReadAs<R::FixedRows<1>>(cells));
         }
         void ReduceStatus(R::EagerEngine &engine, const R::ExecutionStream &stream)

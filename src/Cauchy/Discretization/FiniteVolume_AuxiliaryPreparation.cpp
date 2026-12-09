@@ -32,6 +32,7 @@ namespace DNDS::Cauchy
         AuxiliaryValues buffers;
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
         FiniteVolumeStencilStorage::ReadAccess stencilRead;
+        CellSourceRateView sourceRate;
         std::optional<EquationDofs::ReadScope> owned;
         std::optional<EquationDofs::ReadScope> complete;
         std::optional<MeanGradients> gradients;
@@ -82,6 +83,11 @@ namespace DNDS::Cauchy
               independent(data->equation.HasMixture() ? data->equation.Mixture().SpeciesNumber() - 1 : 0),
               time(atTime), frame(data->motion.At(time)), boundaryPending(inputs.deferBoundary)
         {
+            if (buffers.cellSpectralSum && data->settings.bodyForcing.enabled)
+            {
+                sourceRate = {stencilRead.SolidRecords(), data->settings.bodyForcing.KernelParameters().rate};
+                sourceRate.ValidateDevice(data->metrics.Device(), data->metrics.NumCellProc());
+            }
             for (const auto *field : {&buffers.derivedOwned, &buffers.derivedGhost})
                 if (*field)
                     (*field)->ValidateFor(data->metrics);
@@ -257,6 +263,7 @@ namespace DNDS::Cauchy
             request.dimension = data->metrics.Dimension();
             request.independentSpecies = independent;
             request.time = time;
+            request.sourceRate = sourceRate;
             return request;
         }
         void RunImmediate(SpanView<const EquationBlockReadView> blocks, Part part) const
