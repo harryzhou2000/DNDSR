@@ -29,6 +29,7 @@ namespace DNDS::Cauchy
         RankLinearSystem(const SimulationConfig &, const DomainPlacement &, std::vector<InterfaceDonorRow>);
         ~RankLinearSystem();
         void UpdateTolerances(const ImplicitLinearSettings &);
+        LinearWork Work() const;
         void Correct(const std::vector<DomainLinearRows> &);
     };
 }

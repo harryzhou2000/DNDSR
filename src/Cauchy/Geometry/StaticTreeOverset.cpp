@@ -55,7 +55,9 @@ namespace DNDS::Cauchy
             { return std::find(settings.wallZones.begin(), settings.wallZones.end(), zone) != settings.wallZones.end(); };
             const auto comm = mesh->getMPI().comm;
             const int hasDistance = MPI::AllreduceValue<MPI::Reduction::Min>(int(mesh->HasNodeWallDist()), comm);
-            if (!hasDistance)
+            // A single filled patch has no competitors and no solid to reserve.
+            const bool hasWall = !settings.wallZones.empty();
+            if (hasWall && !hasDistance)
                 mesh->BuildNodeWallDist(wall);
             const auto nodes = mesh->Entities(Geom::EntityKind::Node);
             const auto cells = mesh->Entities(Geom::EntityKind::Cell);
@@ -65,14 +67,14 @@ namespace DNDS::Cauchy
             R::CommunicationDetail::LocalStage(comm, true, [&]
                                                {
                 auto requirements = Geom::MeshReadRequirements::CellFlux();
-                requirements.wallDistance = true;
+                requirements.wallDistance = hasWall;
                 const auto lease = mesh->AcquireRead(requirements);
                 const auto view = lease.HostView();
                 auto n = nodal.Write(), e = error.Write();
                 for (index node = 0; node < nodes.NumOwned(); ++node)
                 {
-                    n.View()(node, 0) = view.NodeWallDist(node).norm();
-                    n.View()(node, 1) = settings.nodalDistanceError + 1e-10;
+                    n.View()(node, 0) = hasWall ? view.NodeWallDist(node).norm() : 0;
+                    n.View()(node, 1) = hasWall ? settings.nodalDistanceError + 1e-10 : 0;
                 }
                 const Geom::tPoint seed = Eigen::Map<const Geom::tPoint>(settings.solidPoint.data());
                 for (index cell = 0; cell < cells.NumOwned(); ++cell)
@@ -85,7 +87,7 @@ namespace DNDS::Cauchy
                             diameter2 = std::max(diameter2, (coords.col(a) - coords.col(b)).squaredNorm());
                     // For nonnegative P1 weights, the weighted mean squared
                     // radius equals half the mean squared pairwise distance.
-                    e.View()(cell, 0) = std::sqrt(.5 * diameter2);
+                    e.View()(cell, 0) = hasWall ? std::sqrt(.5 * diameter2) : 0;
                     const auto faces = view.CellFaces(cell);
                     for (index slot = 0; slot < index(faces.size()); ++slot)
                     {

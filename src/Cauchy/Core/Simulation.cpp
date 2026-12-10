@@ -197,6 +197,16 @@ namespace DNDS::Cauchy
 
     Simulation::~Simulation() = default;
 
+    LinearWork Simulation::RankLinearWork() const
+    {
+        return _rankLinear ? _rankLinear->Work() : LinearWork{};
+    }
+
+    std::vector<InterfaceDonorRow> Simulation::LocalInterfaceDonors() const
+    {
+        return _interfaces ? _interfaces->DonorRows() : std::vector<InterfaceDonorRow>{};
+    }
+
     InterfaceDiagnostics Simulation::GetInterfaceDiagnostics() const
     {
         return _interfaces ? _interfaces->Diagnostics()

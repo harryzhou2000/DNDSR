@@ -187,9 +187,24 @@ TEST_CASE("Static overset assembles one rank-local gas system through implicit s
         input["linearCoupling"] = "rankLocal";
         input["defaults"]["implicit"] = {{"iterations", 3}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"rejectUnconvergedStages", false}, {"linear", {{"method", "ilu"}, {"stopping", "fixedCount"}, {"iterations", 2}}}};
         C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+        const auto initial = simulation.GetInterfaceDiagnostics();
         REQUIRE(simulation.Advance(.0001).accepted);
         REQUIRE(simulation.Advance(.0001).accepted);
-        CHECK(simulation.GetInterfaceDiagnostics().mapBuilds == 4);
+        const auto summary = simulation.GetInterfaceDiagnostics();
+        CHECK(summary.mapBuilds == 4);
+        const auto packets = summary.remoteValueBytes - initial.remoteValueBytes;
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(packets, mpi.comm) == packets);
+        if (split)
+            CHECK(packets > 0);
+        if (mpi.size == 1)
+            CHECK(packets == 0);
+        const auto work = simulation.RankLinearWork();
+        CHECK(work.rows == size_t(simulation.GetOversetDiagnostics().active));
+        CHECK(work.iterations == 2 * work.solves);
+        CHECK(work.meanBytes == work.solves * work.haloRows * 5 * sizeof(double));
+        CHECK(work.incrementBytes == work.meanBytes);
+        CHECK(work.matrixBytes >= work.rows * 25 * sizeof(double));
+        CHECK(work.iluBytes >= work.rows * 50 * sizeof(double));
     }
 }
 
@@ -222,6 +237,22 @@ TEST_CASE("Static overset matches a three-dimensional shell across split Cartesi
     CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(activity.NumReceivers(), mpi.comm) == 54);
     CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(bg.Metrics().NumCell(), mpi.comm) > 512);
     REQUIRE(simulation.Advance(1.e-4).accepted);
+}
+
+TEST_CASE("Tree overset fills optional settings before validating distance competition")
+{
+    auto input = T::Input(mpi.size, false, false);
+    auto &group = input["treeOverset"];
+    group.erase("loadTolerance");
+    group.erase("placement");
+    auto &first = group["foreground"][0];
+    first.erase("nodalDistanceError");
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    REQUIRE(config.TreeOverset());
+    CHECK(config.TreeOverset()->placement == "retain");
+    CHECK(config.TreeOverset()->foreground.front().nodalDistanceError == 0);
+    first["wallZones"] = C::Json::array();
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
 }
 
 TEST_CASE("Static overset rejects unresolved walls and invalid joint placement collectively")
@@ -286,7 +317,7 @@ TEST_CASE("Closed FG and BG pressure uses the active background volume and survi
     std::optional<T::R::Array<double>::ReadLease> held;
     if (exact.Placement().DomainRank(1) == 0)
         held.emplace(exact.GetDomain(1).Dofs().CoupledField().Owned().Read());
-    CHECK_THROWS(exact.Advance(.001));
+    CHECK_THROWS((void)exact.Advance(.001));
     held.reset();
     CHECK(exact.Step() == 1);
     CHECK(Snapshot(exact.GetDomain(1).Dofs()) == before);

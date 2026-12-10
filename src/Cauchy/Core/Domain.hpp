@@ -247,6 +247,7 @@ namespace DNDS::Cauchy
         /// simulation selects Strang for its chemical domains.
         bool UsesStrangSource() const { return _sourceStrang; }
         const StateEpoch &Epoch() const { return _state.epoch; }
+        LinearWork LocalLinearWork() const { return _execution.implicit ? _execution.implicit->Work() : LinearWork{}; }
         const std::vector<NonlinearIterationReport> &LastImplicitStages() const { return _lastImplicit; }
         /// Synchronous sink-neutral nonlinear progress callback. The callback
         /// may buffer/report locally but must not enter unrelated collectives.

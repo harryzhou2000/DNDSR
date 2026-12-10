@@ -421,6 +421,7 @@ namespace DNDS::Cauchy
         /// then factor numerically. No inverse/SGS state or MPI halo is changed.
         void FactorizeILU();
         bool ILUFactorsCurrent() const;
+        size_t ILUValueBytes() const;
         /// Dependency-safe ready rows from the conservative input core through
         /// both symbolic scans. Complete LU provides no bounded-core promise.
         std::vector<index> ILUForwardCore() const;

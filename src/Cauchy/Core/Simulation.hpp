@@ -110,6 +110,10 @@ namespace DNDS::Cauchy
         uint64_t Step() const { return _step; }
         /// Collective coupling counters and projection gap; no state refresh.
         InterfaceDiagnostics GetInterfaceDiagnostics() const;
+        /// Quiescent snapshots on this rank. Independent solvers expose
+        /// their work through Domain::LocalLinearWork().
+        LinearWork RankLinearWork() const;
+        std::vector<InterfaceDonorRow> LocalInterfaceDonors() const;
         /// Prepare all stage inputs, refresh frozen traces, then solve local
         /// domains. All accepted destinations are reserved before any domain
         /// publishes. Process failure recovery is unsupported. DITR prepares

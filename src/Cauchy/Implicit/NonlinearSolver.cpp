@@ -864,6 +864,11 @@ namespace DNDS::Cauchy
     {
         return {_data->discrete.LastReconstructionIterations(*_data->workspace), _data->discrete.LastReconstructionUpdate(*_data->workspace)};
     }
+    LinearWork NonlinearSolver::Work() const
+    {
+        return _data->linear ? _data->linear->Work() : LinearWork{};
+    }
+
     const NonlinearSolveState &NonlinearSolver::State() const
     {
         DNDS_check_throw_info(_data, "nonlinear session was moved");

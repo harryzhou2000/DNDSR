@@ -252,8 +252,9 @@ using Geom distributed matching and CFV direct polynomial interpolation.
 
 The physical CPU multi-domain stage controller supports serial local domains
 on shared ranks and concurrent local solves on disjoint/reversed communicator
-groups. Nonmembers hold descriptors/routes and no dummy mesh/field. Root
-`interfaces` entries select donor/receiver names and boundary zones, routing
+groups. Nonmembers hold descriptors/routes and no dummy mesh/field. The [multidomain guide](../guides/cauchy_multidomain.md) covers CPU placement,
+static FG/BG volume coupling and the rank-local implicit option. For ordinary
+surface coupling, root `interfaces` entries select donor/receiver names and boundary zones, routing
 (`coarseBoxes` or `allGatherBoundary`), coarse box count and maximum projection
 gap. A receiver zone has exactly one incoming connection and an `interface` BC;
 two-way connections use two directed entries. The initial flow5 profile requires
@@ -269,7 +270,7 @@ flowchart TD
   C --> D[Publish receiver-frame traces]
   D --> E[Prepare current VR and limiter polynomials]
   E --> F[Resample and freeze stage traces]
-  F --> G[Local explicit update or decoupled implicit solve]
+  F --> G[Explicit update or per-domain or rank-local implicit correction]
   G --> H[Complete every time stage]
   H --> I{Final stage?}
   I -->|no| A

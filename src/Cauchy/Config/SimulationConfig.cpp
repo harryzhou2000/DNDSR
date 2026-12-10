@@ -223,8 +223,11 @@ namespace DNDS::Cauchy
                 Merge(data->root[section], input[section], std::string("/") + section, "solver override", data->provenance);
         if (input.contains("treeOverset"))
         {
-            data->root["treeOverset"] = input.at("treeOverset").get<TreeOversetSettings>();
-            Origin(data->root["treeOverset"], "/treeOverset", "solver override", data->provenance);
+            auto &group = data->root["treeOverset"];
+            group = TreeOversetSettings{};
+            Origin(group, "/treeOverset", "schema default", data->provenance);
+            Merge(group, input.at("treeOverset"), "/treeOverset", "solver override", data->provenance);
+            CompleteArrayDefaults(group.at("foreground"), TreeForegroundSettings{}, "/treeOverset/foreground", data->provenance);
         }
         if (input.contains("interfaces"))
         {
@@ -541,9 +544,9 @@ namespace DNDS::Cauchy
             {
                 const auto d = domainIndices.at(body.domain);
                 DNDS_check_throw_info(members.insert(d).second && data->domains[d].settings.mesh.kind == "unstructured" &&
-                                          !body.wallZones.empty() && !body.farZones.empty() &&
+                                          (!body.wallZones.empty() || group.foreground.size() == 1) && !body.farZones.empty() &&
                                           std::isfinite(body.nodalDistanceError) && body.nodalDistanceError >= 0,
-                                      "treeOverset requires distinct unstructured foregrounds with wall and far zones");
+                                      "treeOverset requires distinct unstructured foregrounds with far zones and wall zones for competition");
                 for (real x : body.solidPoint)
                     DNDS_check_throw_info(std::isfinite(x), "invalid interior solid point");
                 for (int wall : body.wallZones)

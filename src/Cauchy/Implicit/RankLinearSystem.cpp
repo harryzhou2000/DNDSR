@@ -151,6 +151,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<LinearProblemContext> problem;
         std::optional<Field> rhs, means;
         std::optional<R::TransferBinding> meanHalo;
+        uint64_t meanBytes = 0;
         std::optional<LinearSolver> solver;
 
         Data(const SimulationConfig &config, const DomainPlacement &domains, std::vector<InterfaceDonorRow> input)
@@ -418,6 +419,13 @@ namespace DNDS::Cauchy
         : _data(std::make_unique<Data>(config, placement, std::move(rows))) {}
     RankLinearSystem::~RankLinearSystem() = default;
 
+    LinearWork RankLinearSystem::Work() const
+    {
+        auto result = _data->solver ? _data->solver->Work() : LinearWork{};
+        result.meanBytes = _data->meanBytes;
+        return result;
+    }
+
     void RankLinearSystem::UpdateTolerances(const ImplicitLinearSettings &settings)
     {
         auto &linear = _data->controls.linear;
@@ -443,6 +451,7 @@ namespace DNDS::Cauchy
         context->LocalStage([&]
                             { data.FillRows(domains); });
         data.meanHalo->Begin().Wait();
+        data.meanBytes += data.problem->Space().GhostRows() * data.problem->Components() * sizeof(real);
         context->LocalStage([&]
                             {
             if (data.width == 4)

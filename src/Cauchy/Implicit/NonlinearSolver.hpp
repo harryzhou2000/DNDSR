@@ -270,6 +270,7 @@ namespace DNDS::Cauchy
                                                const std::vector<index> &updateComponents = {});
         std::pair<int, real> ReconstructionStats() const;
         void UpdateImplicitSettings(const ImplicitSettings &settings);
+        LinearWork Work() const;
         const NonlinearSolveState &State() const;
         void RestoreState(const NonlinearSolveState &state);
         /// Bind the shared live setup to an outer nonlinear policy such as

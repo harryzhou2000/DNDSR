@@ -21,5 +21,7 @@ namespace DNDS::Cauchy
         index queryPoints = 0, changedDonors = 0;
         uint64_t mapBuilds = 0;
         real maximumGap = 0;
+        /// Global logical sampled-value payload sent across ranks.
+        index remoteValueBytes = 0;
     };
 }

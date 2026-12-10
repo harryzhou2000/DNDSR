@@ -159,6 +159,7 @@ namespace DNDS::Cauchy
                 std::optional<StateEpoch> epoch;
                 uint64_t mapGeneration = 0;
                 std::vector<InterfaceDonorRow> donorRows;
+                index remoteRows = 0;
             };
             // DITR needs both poses and persistent bindings alive throughout
             // its nonlinear loop. Ordinary DIRK reuses slot zero between stages.
@@ -222,6 +223,7 @@ namespace DNDS::Cauchy
         std::vector<std::optional<BoundaryInputs>> incoming;
         std::vector<std::optional<BoundaryInputs>> staging;
         std::vector<std::optional<BoundaryInputs>> accepted;
+        index remoteValueBytes = 0;
         bool useAccepted = false;
         bool refreshEveryNonlinearIteration = false;
         std::array<bool, 2> rebuildValueRoute{};
@@ -384,7 +386,7 @@ namespace DNDS::Cauchy
             }
             index counts[2]{connection.patch ? connection.patch->Size() : 0, connection.receiverRows.RowCount()};
             MPI::AllreduceInPlace<MPI::Reduction::Sum>(
-                MPI::ContiguousView<index>{counts, 2}, coupling);
+                MPI::ContiguousView<index>{counts, std::size(counts)}, coupling);
             DNDS_check_throw_info(counts[0] > 0 && counts[1] > 0, "interface donor patch or receiver boundary quadrature is globally empty; check zone IDs");
             data.connections.push_back(std::move(connection));
         }
@@ -507,6 +509,7 @@ namespace DNDS::Cauchy
         _data->useAccepted = source._data->useAccepted;
         _data->rebuildValueRoute.fill(true);
         _data->mapBuilds = source._data->mapBuilds;
+        _data->remoteValueBytes = source._data->remoteValueBytes;
     }
     InterfaceDiagnostics InterfaceCoupling::Diagnostics() const
     {
@@ -515,11 +518,12 @@ namespace DNDS::Cauchy
         for (const auto &connection : _data->connections)
             result.queryPoints += connection.receiverRows.RowCount();
         result.changedDonors = _data->changedDonors;
-        index counts[2]{result.queryPoints, result.changedDonors};
+        index counts[3]{result.queryPoints, result.changedDonors, _data->remoteValueBytes};
         MPI::AllreduceInPlace<MPI::Reduction::Sum>(
-            MPI::ContiguousView<index>{counts, 2}, _data->mpi.comm);
+            MPI::ContiguousView<index>{counts, std::size(counts)}, _data->mpi.comm);
         result.queryPoints = counts[0];
         result.changedDonors = counts[1];
+        result.remoteValueBytes = counts[2];
         result.maximumGap = _data->maximumGap;
         result.maximumGap = MPI::AllreduceValue<MPI::Reduction::Max>(
             result.maximumGap, _data->mpi.comm);
@@ -807,11 +811,13 @@ namespace DNDS::Cauchy
                     const auto rowsRead = connection.receiverRows.Read();
                     const auto rows = rowsRead.View<R::FixedRows<1>>();
                     route.donorRows.clear();
+                    route.remoteRows = 0;
                     route.donorRows.reserve(map.Size());
                     for(index iPoint=0;iPoint<map.Size();++iPoint)
                     {
                         const auto owner = map.Get(iPoint);
                         const auto sample = rows(iPoint, 0);
+                        route.remoteRows += owner.donorRank != data.mpi.rank;
                         route.donorRows.push_back({connection.receiver, sample.row, connection.donor,
                                                    owner.donorOwnedCell, owner.donorRank, sample.faceCenter});
                         donorRows(iPoint,0)=owner.donorCellId;
@@ -916,6 +922,7 @@ namespace DNDS::Cauchy
                         data.Lane(connection.receiver).engine, data.Lane(connection.receiver).compute, input,
                         *route.fields[size_t(iField)].workspace);
                 } });
+            data.remoteValueBytes += route.remoteRows * connection.donorDescriptor.at(0) * sizeof(real);
             for (auto &field : route.fields)
             {
                 auto &lane = data.Lane(connection.receiver);
