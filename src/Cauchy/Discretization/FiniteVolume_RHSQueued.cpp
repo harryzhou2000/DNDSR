@@ -10,6 +10,12 @@
 #include "DNDS/Runtime/Execution/EagerCopy.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Algebra/ArrayInputCache.hpp"
+#ifdef DNDS_USE_CUDA
+#    include "Cauchy/Discretization/CUDA/ExperimentalWallModel.hpp"
+#    include <cstdlib>
+#    include <fstream>
+#    include <set>
+#endif
 
 namespace DNDS::Cauchy
 {
@@ -38,6 +44,209 @@ namespace DNDS::Cauchy
         std::array<std::optional<Algebra::ArrayInputCache>, 6> inputCaches;
         CUDA::RHSKernelControls controls;
         std::array<std::optional<CUDA::RHSFacePackages>, 3> packages;
+        R::Array<CUDA::WallRayFace> wallRays;
+        R::Array<CUDA::WallRayPoint> wallRayPoints;
+        R::Array<std::int32_t> wallRayGuards;
+        int wallRayCompactWindow = 0;
+        std::optional<WallModel::WallTables> wallExchange;
+        R::Array<real> wallSend, wallReceive;
+        std::optional<R::TransferBinding> wallBinding;
+        WallModel::MixedControls mixedWallControls;
+
+        void CheckWallModelGeometry() const
+        {
+            DNDS_check_throw_info(controls.components == 5 && controls.dimension == 3 && controls.direct &&
+                                      controls.viscous && !controls.mechanical &&
+                                      controls.fluxPolicy.isothermalWallInviscidMirror && !controls.fluxPolicy.noRsOnWall &&
+                                      !owner->settings.execution.overlap && !owner->motion.At(0).moving,
+                                  "WM1 requires stationary 3-D direct CUDA Navier–Stokes with mirrored isothermal walls and overlap disabled");
+        }
+
+        void PrepareWallExchange(const char *path, R::ExecutionContext context)
+        {
+            CheckWallModelGeometry();
+            const auto mpi = owner->mesh->getMPI();
+            const auto original = owner->mesh->CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
+            const auto ids = original->View();
+            std::set<std::pair<std::int32_t, std::int32_t>> keys;
+            const auto validate = [&](WallModel::RayRow ray, WallModel::WallReference ref)
+            {
+                const auto &bc = owner->boundary.At(ray.zone);
+                DNDS_check_throw_info(bc.kind == BoundaryKind::NoSlipWall && bc.isothermal && bc.velocity == Vector3{} &&
+                                          std::abs(bc.temperature - ref.temperature) < 1e-8 && keys.emplace(ray.parent, ray.zone).second,
+                                      "invalid or duplicate WM1 partition wall row");
+            };
+            wallExchange.emplace(WallModel::WallTables::Read(path, mpi, owner->metrics.Communication(), owner->metrics.NumCell(),
+                                                            [&](index i) { return ids(i, 0); }, validate, context));
+            auto &data = *wallExchange;
+            if (WallModel::IsMixedWall(data.mode))
+            {
+                DNDS_check_throw_info(controls.linear && !controls.primitiveGradient,
+                                      "mixed wall columns require the direct conservative P1 gradient");
+                const auto positiveOption = [](const char *name, real fallback)
+                {
+                    const auto *value = std::getenv(name);
+                    if (!value)
+                        return fallback;
+                    char *end = nullptr;
+                    const auto result = std::strtod(value, &end);
+                    DNDS_check_throw_info(end != value && !*end && std::isfinite(result) && result > 0, name);
+                    return result;
+                };
+                mixedWallControls.referenceLength = positiveOption("DNDS_EXPERIMENTAL_WM1_LENGTH", mixedWallControls.referenceLength);
+                mixedWallControls.heatFloor = positiveOption("DNDS_EXPERIMENTAL_WM1_HEAT_FLOOR", mixedWallControls.heatFloor);
+                const auto weightOverride = [](const char *name)
+                {
+                    const auto *text = std::getenv(name);
+                    if (!text)
+                        return -1.;
+                    char *end = nullptr;
+                    const auto weight = std::strtod(text, &end);
+                    DNDS_check_throw_info(end != text && !*end && std::isfinite(weight) && weight >= 0 && weight <= 1, name);
+                    return weight;
+                };
+                mixedWallControls.etaOverride = weightOverride("DNDS_EXPERIMENTAL_WM1_ETA");
+                mixedWallControls.lambdaOverride = weightOverride("DNDS_EXPERIMENTAL_WM1_LAMBDA");
+                std::cout << "WM1 mixed controls: etaOverride=" << mixedWallControls.etaOverride
+                          << " lambdaOverride=" << mixedWallControls.lambdaOverride
+                          << " pureEquilibrium=" << mixedWallControls.PureEquilibrium() << std::endl;
+            }
+            wallSend = R::Array<real>(R::RowLayout::Dense(data.route->SourceRows(), data.Width()), context.device);
+            wallReceive = R::Array<real>(R::RowLayout::Dense(data.route->DestinationRows(), data.Width()), context.device);
+            if (mpi.size > 1)
+            {
+                const R::PayloadPlan payload(*data.route, wallSend.Layout(), wallReceive.Layout(), R::ElementSchema::Arithmetic<real>());
+                wallBinding.emplace(payload.Bind(wallSend, wallReceive, R::TransferTransport::DevicePacked,
+                                                  owner->HaloTransferOptions("wm1-ray-payload")));
+            }
+            std::cout << "WM1 sparse rank " << mpi.rank << " mode " << int(data.mode) << " local wall rays " << data.local.RowCount()
+                      << " selected wall rays " << data.exchanged.RowCount() << " send rows " << wallSend.RowCount()
+                      << " receive rows " << wallReceive.RowCount() << " pressure ranges " << data.ranges.RowCount()
+                      << " pressure cells " << data.guards.RowCount() << std::endl;
+        }
+
+        void PrepareWallRays(const char *path, R::ExecutionContext context)
+        {
+            CheckWallModelGeometry();
+            DNDS_check_throw_info(owner->mesh->getMPI().size == 1, "unpartitioned WM1 archive requires one rank");
+            std::ifstream source(path, std::ios::binary);
+            std::array<char, 8> tag{};
+            std::array<std::int64_t, 3> size{};
+            source.read(tag.data(), tag.size());
+            source.read(reinterpret_cast<char *>(size.data()), sizeof(size));
+            const std::string format(tag.data(), tag.size());
+            const bool candidateOnly = format == "DNDSWM03";
+            const bool compact = format == "DNDSWM02" || candidateOnly;
+            std::int64_t guardCount = 0;
+            std::int64_t window = 0;
+            if (compact)
+                source.read(reinterpret_cast<char *>(&guardCount), sizeof(guardCount));
+            if (candidateOnly)
+                source.read(reinterpret_cast<char *>(&window), sizeof(window));
+            constexpr auto maxRows = std::numeric_limits<std::int32_t>::max();
+            DNDS_check_throw_info(source && (format == "DNDSWM01" || compact) &&
+                                      size[0] == owner->metrics.NumCell() && size[1] > 0 && size[2] > 0 &&
+                                      size[0] <= maxRows && size[1] <= size[0] && size[2] <= maxRows &&
+                                      guardCount >= 0 && guardCount <= maxRows &&
+                                      (!candidateOnly || window == 2 || window == 3),
+                                  "invalid experimental wall ray archive header");
+            std::vector<std::int64_t> ids(size[0]);
+            source.read(reinterpret_cast<char *>(ids.data()), ids.size() * sizeof(ids[0]));
+            const auto original = owner->mesh->CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
+            const auto originalIds = original->View();
+            DNDS_check_throw_info(source && originalIds.RowCount() == size[0] && originalIds.stride == 1 &&
+                                      std::equal(ids.begin(), ids.end(), originalIds.data),
+                                  "wall ray archive cell ID order differs from the prepared mesh");
+            R::Array<CUDA::WallRayFace> hostFaces(R::RowLayout::Dense(size[1], 1));
+            R::Array<CUDA::WallRayPoint> hostPoints(R::RowLayout::Dense(size[2], 1));
+            R::Array<std::int32_t> hostGuards(R::RowLayout::Dense(guardCount, 1));
+            {
+                auto faceWrite = hostFaces.Write();
+                auto pointWrite = hostPoints.Write();
+                auto guardWrite = hostGuards.Write();
+                auto faces = faceWrite.View();
+                auto points = pointWrite.View();
+                auto guards = guardWrite.View();
+                source.read(reinterpret_cast<char *>(faces.data), size[1] * sizeof(CUDA::WallRayFace));
+                if (compact)
+                {
+                    source.read(reinterpret_cast<char *>(points.data), size[2] * sizeof(CUDA::WallRayPoint));
+                    if (guardCount)
+                        source.read(reinterpret_cast<char *>(guards.data), guardCount * sizeof(std::int32_t));
+                }
+                else
+                {
+                    struct LegacyPoint
+                    {
+                        std::int64_t cell;
+                        double height;
+                    };
+                    static_assert(sizeof(LegacyPoint) == 16);
+                    std::vector<LegacyPoint> legacy(size[2]);
+                    source.read(reinterpret_cast<char *>(legacy.data()), legacy.size() * sizeof(LegacyPoint));
+                    DNDS_check_throw_info(source, "incomplete legacy wall ray archive");
+                    for (index i = 0; i < size[2]; ++i)
+                    {
+                        DNDS_check_throw_info(legacy[i].cell >= 0 && legacy[i].cell < size[0], "invalid legacy wall ray cell");
+                        points(i, 0) = {static_cast<std::int32_t>(legacy[i].cell), -1, legacy[i].height};
+                    }
+                }
+                DNDS_check_throw_info(source && source.peek() == std::char_traits<char>::eof(), "wall ray archive size differs");
+                std::int32_t previous = 0;
+                std::set<std::pair<std::int32_t, std::int32_t>> owners;
+                for (index i = 0; i < size[1]; ++i)
+                {
+                    const auto row = faces(i, 0);
+                    DNDS_check_throw_info(row.parent >= 0 && row.parent < size[0] && row.begin == previous &&
+                                              row.end > row.begin && row.end <= size[2] &&
+                                              owners.emplace(row.parent, row.zone).second,
+                                          "invalid or duplicate wall ray row");
+                    const auto &bc = owner->boundary.At(row.zone);
+                    DNDS_check_throw_info(bc.kind == BoundaryKind::NoSlipWall && bc.isothermal && bc.velocity == Vector3{},
+                                          "WM1 ray must belong to a stationary isothermal wall");
+                    previous = row.end;
+                }
+                DNDS_check_throw_info(previous == size[2], "wall ray sample count differs");
+                std::int32_t guardCursor = 0;
+                for (index i = 0; i < size[2]; ++i)
+                {
+                    const auto row = points(i, 0);
+                    if (candidateOnly)
+                    {
+                        DNDS_check_throw_info(row.slot >= 0 && row.slot < size[0] &&
+                                                  std::isfinite(row.height) && row.height > 0 &&
+                                                  row.guardEnd >= guardCursor && row.guardEnd <= guardCount,
+                                              "invalid compact wall ray matching cell or pressure span");
+                        guardCursor = row.guardEnd;
+                    }
+                    else if (row.guardEnd >= 0)
+                    {
+                        DNDS_check_throw_info(row.slot == guardCursor && row.guardEnd > row.slot &&
+                                                  row.guardEnd <= guardCount && row.height == 0,
+                                              "invalid wall ray pressure span");
+                        guardCursor = row.guardEnd;
+                    }
+                    else
+                        DNDS_check_throw_info(row.slot >= 0 && row.slot < size[0] &&
+                                                  std::isfinite(row.height) && row.height >= 0,
+                                              "invalid wall ray sample");
+                }
+                DNDS_check_throw_info(guardCursor == guardCount, "wall ray pressure span count differs");
+                for (index i = 0; i < guardCount; ++i)
+                    DNDS_check_throw_info(guards(i, 0) >= 0 && guards(i, 0) < size[0],
+                                          "invalid wall ray pressure cell");
+            }
+            wallRays = hostFaces.To(context.device, context);
+            wallRayPoints = hostPoints.To(context.device, context);
+            wallRayGuards = hostGuards.To(context.device, context);
+            wallRayCompactWindow = static_cast<int>(window);
+            wallRays.SetName("Cauchy/ExperimentalWM1/rays", DNDS_ALLOCATION_SITE());
+            wallRayPoints.SetName("Cauchy/ExperimentalWM1/samples", DNDS_ALLOCATION_SITE());
+            if (guardCount)
+                wallRayGuards.SetName("Cauchy/ExperimentalWM1/pressureCells", DNDS_ALLOCATION_SITE());
+            std::cout << "WM1 prepared " << size[1] << " isothermal wall rays and " << size[2]
+                      << " candidate/span rows and " << guardCount << " pressure-only cell IDs from " << path << std::endl;
+        }
 
         DeviceFluxData(std::shared_ptr<const Data> data, ThermalView thermal, bool meanOnly, bool primitiveGradient, bool produceLow)
             : owner(std::move(data)), metric(owner->metrics.AcquireRead({owner->metrics.Device(), nullptr})),
@@ -137,6 +346,16 @@ namespace DNDS::Cauchy
                 view.hasWall = true;
             }
             geometry.emplace(view, context);
+            if (!meanOnly)
+            {
+                const auto *rays = std::getenv("DNDS_EXPERIMENTAL_WM1_RAYS");
+                const auto *partitions = std::getenv("DNDS_EXPERIMENTAL_WM1_PARTITIONS");
+                DNDS_check_throw_info(!(rays && *rays && partitions && *partitions), "choose one experimental WM1 input");
+                if (partitions && *partitions)
+                    PrepareWallExchange(partitions, context);
+                else if (rays && *rays)
+                    PrepareWallRays(rays, context);
+            }
             if (!controls.mechanical)
             {
                 CUDA::RHSKernelParameters physics;
@@ -404,6 +623,61 @@ namespace DNDS::Cauchy
                 CUDA::EvaluateFluxFaces(context, *pin->geometry, pin->Parameters(), controls, fields, {high, low, force, status, counts}, {faceShape, selected}, ghosts,
                     pin->packages[packageSlot] ? pin->packages[packageSlot]->View() : CUDA::RHSFacePackageView{}); },
                         R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(meanGhostInput), R::ReadAs<R::UniformTableRows>(recInput), R::ReadAs<R::UniformTableRows>(recGhostInput), R::ReadAs<R::UniformTableRows>(visInput), R::ReadAs<R::UniformTableRows>(visGhostInput), R::ReadAs<R::TableRows>(prepared), R::ReadAs<R::TableRows>(packet), R::ReadAs<R::UniformTableRows>(wave), R::ReadAs<R::UniformTableRows>(waveGhost), R::ReadAs<R::UniformTableRows>(pressure), R::ReadAs<R::UniformTableRows>(pressureGhost), R::ReadAs<R::TableRows>(viscosity), R::WriteAs<R::TableRows>(faceFlux), R::WriteAs<R::TableRows>(lowFace), R::WriteAs<R::FixedRows<3>>(boundaryMomentumFlux), R::WriteAs<R::FixedRows<1>>(pin->faceStatus), R::WriteAs<R::FixedRows<1>>(pin->fallbackCounts), R::ReadAs<R::FixedRows<1>>(faces));
+        if (pin->wallRays.RowCount())
+        {
+            DNDS_check_throw_info(region == CFV::ReconstructionRegion::All && !controls.frame.moving,
+                                  "experimental WM1 requires a stationary full-region RHS");
+            R::SubmitArrays(engine, stream, [pin, low = controls.produceLow](R::ExecutionContext context, auto rays, auto points, auto guards, auto means, auto high, auto lowFlux, auto force, auto status)
+                            { CUDA::ApplyExperimentalWallModel(context, *pin->geometry, pin->Parameters(), rays, points, guards, means,
+                                                               {high, lowFlux, force, status, {}}, low, pin->wallRayCompactWindow); },
+                            R::ReadAs<R::FixedRows<1>>(pin->wallRays), R::ReadAs<R::FixedRows<1>>(pin->wallRayPoints),
+                            R::ReadAs<R::FixedRows<1>>(pin->wallRayGuards),
+                            R::ReadAs<R::UniformTableRows>(meanInput), R::ReadWriteAs<R::TableRows>(faceFlux),
+                            R::ReadWriteAs<R::TableRows>(lowFace), R::ReadWriteAs<R::FixedRows<3>>(boundaryMomentumFlux),
+                            R::ReadWriteAs<R::FixedRows<1>>(pin->faceStatus));
+        }
+        if (pin->wallExchange)
+        {
+            DNDS_check_throw_info(region == CFV::ReconstructionRegion::All && !controls.frame.moving,
+                                  "experimental WM1 requires a stationary full-region RHS");
+            const auto &data = *pin->wallExchange;
+            const auto &wallGradient = controls.distinctViscous ? visInput : recInput;
+            if (data.tasks.RowCount())
+                R::SubmitArrays(engine, stream, [pin, mode = data.mode, window = data.window](R::ExecutionContext context, auto tasks, auto positions, auto means, auto gradient, auto output)
+                                {
+                                    if (WallModel::IsMixedWall(mode))
+                                        CUDA::EvaluateMixedWallDonors(context, pin->mixedWallControls, tasks, positions, pin->Parameters(), means, gradient, output);
+                                    else
+                                        CUDA::EvaluateWallDonors(context, mode, window, tasks, positions, pin->Parameters(), means, output);
+                                },
+                                R::ReadAs<R::FixedRows<1>>(data.tasks), R::ReadAs<R::FixedRows<1>>(data.cells),
+                                R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(wallGradient),
+                                R::WriteAs<R::UniformTableRows>(pin->wallSend));
+            if (pin->wallBinding)
+            {
+                auto operation = pin->wallBinding->SubmitAfter(engine, stream, stream.Record());
+                operation.EnqueueWait(stream);
+            }
+            R::SubmitArrays(engine, stream, [pin, low = controls.produceLow, mode = data.mode, window = data.window]
+                            (R::ExecutionContext context, auto local, auto exchanged, auto points, auto ranges, auto guards,
+                             auto localRef, auto exchangedRef, auto means, auto gradient, auto received, auto high, auto lowFlux, auto force, auto status)
+                            {
+                                const WallModel::WallRows rows{local, exchanged, points, ranges, guards, localRef, exchangedRef};
+                                if (WallModel::IsMixedWall(mode))
+                                    CUDA::ApplyMixedWallModel(context, *pin->geometry, pin->mixedWallControls, pin->Parameters(), rows, means, gradient,
+                                                              received, {high, lowFlux, force, status, {}}, low);
+                                else
+                                    CUDA::ApplyExchangedWallModel(context, *pin->geometry, pin->Parameters(), mode, window, rows, means, received,
+                                                                  {high, lowFlux, force, status, {}}, low);
+                            },
+                            R::ReadAs<R::FixedRows<1>>(data.local), R::ReadAs<R::FixedRows<1>>(data.exchanged),
+                            R::ReadAs<R::FixedRows<1>>(data.points), R::ReadAs<R::FixedRows<1>>(data.ranges), R::ReadAs<R::FixedRows<1>>(data.guards),
+                            R::ReadAs<R::FixedRows<1>>(data.localReference), R::ReadAs<R::FixedRows<1>>(data.exchangedReference),
+                            R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(wallGradient),
+                            R::ReadAs<R::UniformTableRows>(pin->wallReceive),
+                            R::ReadWriteAs<R::TableRows>(faceFlux), R::ReadWriteAs<R::TableRows>(lowFace),
+                            R::ReadWriteAs<R::FixedRows<3>>(boundaryMomentumFlux), R::ReadWriteAs<R::FixedRows<1>>(pin->faceStatus));
+        }
         R::SubmitArrays(engine, stream, [pin, cellShape, low = controls.produceLow](R::ExecutionContext context, auto highFaces, auto lowFaces, auto faceStatus, auto high, auto lowValues, auto status, auto cells)
                         { CUDA::GatherFluxCells(context, *pin->geometry, highFaces, lowFaces, faceStatus, high, lowValues, status, {cellShape, cells}, low); }, R::ReadAs<R::TableRows>(faceFlux), R::ReadAs<R::TableRows>(lowFace), R::ReadAs<R::FixedRows<1>>(pin->faceStatus), R::WriteAs<R::TableRows>(output.CoupledField().Owned()), R::WriteAs<R::TableRows>(lowOutput), R::WriteAs<R::FixedRows<1>>(pin->cellStatus), R::ReadAs<R::FixedRows<1>>(cells));
         R::SubmitArrays(engine, stream, [pin](R::ExecutionContext context, auto status, auto partial, auto result)
