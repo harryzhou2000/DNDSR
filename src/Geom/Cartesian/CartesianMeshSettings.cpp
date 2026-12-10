@@ -1,9 +1,9 @@
-#include "Cauchy/Config/CartesianMeshSettings.hpp"
+#include "CartesianMeshSettings.hpp"
 #include "Geom/Geometry/AnalyticRegion.hpp"
 #include "Geom/Cartesian/CartesianGeometry.hpp"
 #include <set>
 
-namespace DNDS::Cauchy
+namespace DNDS::Geom::CartesianInput
 {
     Geom::AnalyticRegion CartesianRegionSettings::Build(int dimension) const
     {
@@ -36,6 +36,8 @@ namespace DNDS::Cauchy
         const real finestSide = std::ldexp(side, -maximumLevel);
         DNDS_check_throw_info(std::isfinite(finestSide) && finestSide > 0 && minimumSide <= finestSide,
                               "Cartesian maximumLevel violates the explicit size floor or underflows the represented side");
+        DNDS_check_throw_info(std::isfinite(wallResolution) && (wallResolution == 0 || wallResolution >= finestSide),
+                              "wallResolution must be zero or attainable at maximumLevel");
         DNDS_check_throw_info(ordering == "morton" || ordering == "hilbert", "unknown Cartesian SFC ordering");
         DNDS_check_throw_info(balance == "face" || balance == "faceEdge" || balance == "full", "unknown Cartesian balance mode");
         Geom::Cartesian::CartesianRoot<3> root;
@@ -49,7 +51,7 @@ namespace DNDS::Cauchy
         for (int axis = 0; axis < dimension; ++axis)
             if (!periodicAxes[axis])
                 DNDS_check_throw_info(boundaryZones[2 * axis] >= 0 && boundaryZones[2 * axis + 1] >= 0,
-                                      "Cauchy Cartesian nonperiodic root sides need nonnegative configured physical boundary zones");
+                                      "Cartesian nonperiodic root sides need nonnegative configured physical boundary zones");
         std::set<index> identities;
         for (const auto &input : sizeRegions)
         {
@@ -71,7 +73,7 @@ namespace DNDS::Cauchy
                                   "bare-BC bodies require unique IDs, names, positive zones and a closed patch selection");
             DNDS_check_throw_info(input.zone == wall.bodies.front().zone,
                                   "bare-BC ingress currently requires one common wall zone; exposed-union patch labels are not yet certified");
-            DNDS_check_throw_info(std::isfinite(input.size) && input.size >= 0 && std::isfinite(input.band) && input.band >= 0 && (input.size > 0 || input.band == 0),
+            DNDS_check_throw_info(std::isfinite(input.size) && input.size >= 0 && std::isfinite(input.band) && input.band >= 0 && (input.size > 0 || wallResolution > 0 || input.band == 0),
                                   "wall sizing requires a finite nonnegative cap and band; a band needs a positive cap");
             for (const auto &patch : input.patches)
                 DNDS_check_throw_info((patch.id >= 0) != !patch.nameOrPath.empty() && patch.id >= -1,

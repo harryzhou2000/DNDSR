@@ -1,6 +1,6 @@
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(Geometry/PreparedDomainGeometry.cpp
-        Geometry/PrepareCartesianDomainGeometry.cpp Config/CartesianMeshSettings.cpp
+        Geometry/PrepareCartesianDomainGeometry.cpp
         Geometry/DomainGeometryAdmission.cpp Geometry/GeometryRedistribution.cpp
         IO/DomainGeometryArchive.cpp IO/RestartGeometry.cpp Implicit/CartesianPseudoTimeScale.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
@@ -31,7 +31,6 @@ set(CPPS
     Core/Simulation_Migration.cpp
 
     Config/SimulationConfig.cpp
-    Config/CartesianMeshSettings.cpp
     Config/RestartConfiguration.cpp
     Config/SimulationConfig_Validation.cpp
     Config/SimulationConfig_Schema.cpp

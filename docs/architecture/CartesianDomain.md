@@ -13,6 +13,52 @@ existing all-active contract. Coupled tree/unstructured interfaces, production
 mesh motion and solution projection through refinement/coarsening are separate
 extensions.
 
+## Generate a static mesh
+
+Both the Geom executable and Cauchy use
+`Geom::Cartesian::BuildStaticMesh<dim>`. Build the targets `cartesian_mesh`
+and `cauchy_solver`. From the build directory, the following commands write
+the same two geometry groups described below. The first also exports a
+VTKHDF view with cell side `h`, `Hole` and `kind` (0 fluid, 1 active forcing
+band, 2 solid hole).
+
+```sh
+case_file=../cases/cauchy/cartesian/acm_cylinder_re20_d40.json
+mpirun -np 4 app/cartesian_mesh.exe "$case_file" out/tree --vtkhdf
+mpirun -np 4 app/cauchy.exe "$case_file" --partition-mesh-only \
+    -k /domains/0/settings/mesh/partitionOutput -v '"out/from-cauchy"'
+```
+
+The standalone MPI program writes `OUTPUT_BASE.dnds.h5` and optionally
+`OUTPUT_BASE.vtkhdf`. It accepts a mesh object with `dimension` and
+`cartesian`, or reads exactly `defaults.mesh` from a case. Use Cauchy for
+domain overrides, rank placement and case resolution. Relative wall paths
+resolve from the process working directory. In Python the standalone program
+can be called with `subprocess.run([...], check=True)`.
+
+### Size requests near closed solids
+
+Under `mesh.cartesian`, `wallResolution` sets a common upper bound on the
+side of possible wall contacts. Zero disables the common cap. An imported
+body's positive `size` overrides it and `band` extends that body's request
+away from the surface. The background and independent region caps combine
+by minimum. Set `excludeSolidInteriorFromSizing` to true to suppress region
+and wall-band requests on certified interior boxes. Its default is false.
+The background, depth limit, periodicity and selected 2:1 balance still
+apply inside a solid. Refinement forced by a neighboring fine leaf is valid.
+
+Analytical bodies use a conservative box test directly. For closed CGNS
+lines or shells, Geom first builds a background tree and resolves surface
+contacts, including any finer regional requests there. It classifies clear
+components using [distributed wall preparation](PreparedCartesianWall.md).
+Each rank compresses certified interior leaves into SFC intervals and
+routes them to the affected owners as refinement redistributes the tree.
+The second pass only splits leaves. A descendant inherits exclusion only
+when its whole interval is covered. Ambiguous boxes retain normal requests.
+Final solid records, forcing bands and guard checks are computed on the
+finished mesh. This static construction requires closed walls and repeats
+classification when building a new mesh.
+
 ## Admission and pressure components
 
 Domain construction requires positive global active volume. Empty local ranks

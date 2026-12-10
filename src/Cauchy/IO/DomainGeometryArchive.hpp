@@ -15,7 +15,8 @@ namespace DNDS::Cauchy
         explicit DomainGeometryArchive(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
 
     public:
-        static DomainGeometryArchive Capture(const PreparedDomainGeometry &geometry);
+        static DomainGeometryArchive Capture(const PreparedDomainGeometry &geometry,
+                                             Geom::DyadicTree::BalanceMode balance = Geom::DyadicTree::BalanceMode::Face);
         void Write(const std::shared_ptr<Runtime::CommunicationContext> &io,
                    const Serializer::SerializerBaseSSP &serializer) const;
         /// Authoritative Cartesian ingress, before Domain/state construction.

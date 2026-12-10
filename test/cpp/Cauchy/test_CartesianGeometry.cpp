@@ -267,6 +267,55 @@ namespace
         CHECK(T::Global(holes) > 0);
         CHECK(T::Global(refined) > 0);
         CHECK(T::Global(unselectedFluid) > 0);
+        // A bulk cap also covers the solid. Only certified interior leaves
+        // may stay coarse, including after intermediate SFC redistribution.
+        settings.excludeSolidInteriorFromSizing = true;
+        settings.wallResolution = .0625;
+        settings.wall.bodies[0].size = 0;
+        settings.wall.bodies[0].band = .25;
+        settings.sizeRegions.push_back({T::Box(dim, -1, 2), .0625});
+        for (bool imported : {true, false})
+        {
+            auto selected = settings;
+            if (!imported)
+            {
+                selected.wall = {};
+                selected.solids.push_back({42, 23, T::Box(dim, .08, .42)});
+            }
+            auto contactOnly = selected;
+            contactOnly.sizeRegions.clear();
+            if (imported)
+                contactOnly.wall.bodies[0].band = 0;
+            auto surface = T::C::PrepareCartesianDomainGeometry(dim, contactOnly, T::Communication());
+            uint64_t contactCount = 0, coarseFluid = 0;
+            for (const auto &leaf : T::Leaves<dim>(surface))
+            {
+                if (leaf.solid.kind == T::T::SolidCellKind::ForcingBand)
+                {
+                    CHECK(leaf.level == 4);
+                    ++contactCount;
+                }
+                coarseFluid += leaf.solid.IsActive() && leaf.level < 4;
+            }
+            CHECK(T::Global(contactCount) > 0);
+            CHECK(T::Global(coarseFluid) > 0);
+            auto adapted = T::C::PrepareCartesianDomainGeometry(dim, selected, T::Communication());
+            uint64_t coarse = 0, volume = 0, band = 0;
+            for (const auto &leaf : T::Leaves<dim>(adapted))
+            {
+                if (leaf.solid.IsActive())
+                    CHECK(leaf.level == 4);
+                else
+                {
+                    coarse += leaf.level < 4;
+                    volume += uint64_t(1) << (dim * (4 - leaf.level));
+                }
+                band += leaf.solid.kind == T::T::SolidCellKind::ForcingBand;
+            }
+            CHECK(T::Global(coarse) > 0);
+            CHECK(T::Global(volume) == (dim == 2 ? 16 : 64));
+            CHECK(T::Global(band) > 0);
+        }
         // Selecting only one of the square/cube's boundary patches is open.
         // Ingress must reject it instead of silently making a broad solid.
         settings.wall.bodies[0].patches = {{-1, "b0s0"}};
@@ -293,6 +342,8 @@ TEST_CASE("Cartesian factory selects closed bare-BC lines and shells and prepare
 TEST_CASE("Cartesian configuration round trips through the canonical mesh schema and rejects incompatible controls")
 {
     auto settings = T::Settings();
+    settings.excludeSolidInteriorFromSizing = true;
+    settings.wallResolution = .0625;
     settings.sizeRegions.push_back({T::Box(2, .1, .4), .125});
     settings.solids.push_back({42, 23, T::Box(2, .1, .4)});
     const T::C::Json encoded(settings);
@@ -307,7 +358,7 @@ TEST_CASE("Cartesian configuration round trips through the canonical mesh schema
     CHECK(mesh["properties"].contains("cartesian"));
     CHECK(mesh["properties"]["kind"]["enum"] == T::C::Json::array({"unstructured", "cartesian"}));
     for (const auto &entry : std::vector<std::pair<std::string, T::C::Json>>{
-             {"/defaults/mesh/cartesian/baseSize", -1}, {"/defaults/mesh/cartesian/ordering", "peano"}, {"/defaults/mesh/cartesian/balance", "vertexOnly"}, {"/defaults/mesh/cartesian/maximumLevel", 7}, {"/defaults/mesh/cartesian/minimumSide", .25}, {"/defaults/mesh/cartesian/axes/0/0", 2}, {"/defaults/mesh/cartesian/origin/2", .1}, {"/defaults/mesh/cartesian/maximumHoleVolumeFraction", 1.1}, {"/defaults/mesh/file", "ignored.cgns"}, {"/defaults/mesh/elevation", 1}, {"/defaults/mesh/periodicLengths/0", 1}})
+             {"/defaults/mesh/cartesian/wallResolution", .03125}, {"/defaults/mesh/cartesian/wallResolution", -1}, {"/defaults/mesh/cartesian/baseSize", -1}, {"/defaults/mesh/cartesian/ordering", "peano"}, {"/defaults/mesh/cartesian/balance", "vertexOnly"}, {"/defaults/mesh/cartesian/maximumLevel", 7}, {"/defaults/mesh/cartesian/minimumSide", .25}, {"/defaults/mesh/cartesian/axes/0/0", 2}, {"/defaults/mesh/cartesian/origin/2", .1}, {"/defaults/mesh/cartesian/maximumHoleVolumeFraction", 1.1}, {"/defaults/mesh/file", "ignored.cgns"}, {"/defaults/mesh/elevation", 1}, {"/defaults/mesh/periodicLengths/0", 1}})
     {
         auto invalid = input;
         invalid[T::C::Json::json_pointer(entry.first)] = entry.second;

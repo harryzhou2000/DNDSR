@@ -14,7 +14,7 @@ namespace DNDS::Cauchy
         explicit Data(T value) : source(std::move(value)) {}
     };
 
-    DomainGeometryArchive DomainGeometryArchive::Capture(const PreparedDomainGeometry &geometry)
+    DomainGeometryArchive DomainGeometryArchive::Capture(const PreparedDomainGeometry &geometry, Geom::DyadicTree::BalanceMode balance)
     {
         return geometry.VisitSource([&](const auto &source) -> DomainGeometryArchive
                                     {
@@ -26,7 +26,7 @@ namespace DNDS::Cauchy
             {
                 constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
                 return DomainGeometryArchive(std::make_shared<Data>(
-                    Geom::Cartesian::CartesianSolidSnapshot<dim>::Capture(source.space, source.solid)));
+                    Geom::Cartesian::CartesianSolidSnapshot<dim>::Capture(source.space, source.solid, balance)));
             } });
     }
 

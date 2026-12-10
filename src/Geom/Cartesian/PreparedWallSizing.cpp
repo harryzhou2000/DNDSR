@@ -65,6 +65,7 @@ namespace DNDS::Geom::Cartesian
             source.ValidateDistributedFor(*context);
             DNDS_check_throw_info(source.PhysicalDimension() == dim && settings.maximumFacetsPerRound > 0 &&
                 settings.maximumFacetsPerRound <= size_t(INT64_MAX), "invalid wall sizing dimension or budget");
+            DNDS_check_throw_info(std::isfinite(settings.clearSize) && settings.clearSize >= 0, "invalid wall seed background");
             std::sort(rules.begin(), rules.end(), [](const auto &a, const auto &b) { return a.body < b.body; });
             for (size_t rule = 0; rule < rules.size(); ++rule)
             {
@@ -75,8 +76,8 @@ namespace DNDS::Geom::Cartesian
                 DNDS_check_throw_info(std::any_of(source.Bodies().begin(), source.Bodies().end(),
                     [&](const auto &body) { return body.id == value.body; }), "wall sizing rule names an unselected body");
             } });
-        Setup::AgreeControl(context, std::array<uint64_t, 5>{dim, uint64_t(source.GlobalPrimitiveCount()),
-                                                             settings.maximumFacetsPerRound, settings.revision, rules.size()});
+        Setup::AgreeControl(context, std::array<uint64_t, 6>{dim, uint64_t(source.GlobalPrimitiveCount()),
+                                                             settings.maximumFacetsPerRound, settings.revision, rules.size(), Bits(settings.clearSize)});
         for (const auto &rule : rules)
             Setup::AgreeControl(context, std::array<uint64_t, 3>{uint64_t(rule.body), Bits(rule.cap), Bits(rule.band)});
         std::shared_ptr<Data> data;
@@ -161,6 +162,7 @@ namespace DNDS::Geom::Cartesian
                                       "base field gives inconsistent identical-box envelopes");
             }
             measured.requestedKeys = keys.size(); });
+        std::set<Identity> touched;
         const auto contacts = WallDetail::VisitBoundaryTreeContacts(tree, root, _data->source, _data->facets, phase == SizeEvaluationPhase::CandidateParents, _data->settings.maximumFacetsPerRound, keys.size(), false, [&](index body, real error) -> std::optional<real>
                                                                     {
                 const auto found = _data->rules.find(body);
@@ -170,12 +172,18 @@ namespace DNDS::Geom::Cartesian
                 const auto found = requested.find(key);
                 if (found != requested.end())
                 {
+                    if (_data->settings.clearSize > 0)
+                        touched.insert(found->second);
                     auto &value = support->values.at(found->second);
                     value.lower = std::min(value.lower, _data->rules.at(body).cap);
                 } });
         SizeField<dim> result;
         context->LocalStage([&]
                             {
+            if (_data->settings.clearSize > 0)
+                for (auto &[id, value] : support->values)
+                    if (!touched.count(id))
+                        value = {_data->settings.clearSize, _data->settings.clearSize, providerVersion};
             measured.routedFacets = contacts.routedFacets;
             measured.servedFacets = contacts.servedFacets;
             measured.rounds = contacts.rounds;

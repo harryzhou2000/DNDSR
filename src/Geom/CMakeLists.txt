@@ -7,7 +7,7 @@ set(LIBNAME geom)
 # Certificate decisions and outward-rounded interval endpoints must retain
 # IEEE finite/NaN behavior even in a caller-selected fast numerical build.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
+    set_source_files_properties(Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
     set_source_files_properties(Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianActiveComponents.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
@@ -52,7 +52,7 @@ Boundary/BoundaryGeometry.cpp
 Boundary/PreparedBoundaryQueries.cpp
 DyadicTree/LeafContacts.cpp
 Cartesian/PreparedCartesianWall.cpp
-Cartesian/PreparedWallSizing.cpp
+Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp
 Cartesian/CartesianSolidSnapshot.cpp
 Cartesian/CartesianActiveComponents.cpp
 IO/BoundaryCGNS.cpp

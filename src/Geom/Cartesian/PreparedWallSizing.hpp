@@ -18,6 +18,8 @@ namespace DNDS::Geom::Cartesian
     {
         size_t maximumFacetsPerRound = 256;
         uint64_t revision = 1;
+        /// Positive only for the surface seed pass. Clear boxes use this background side.
+        real clearSize = 0;
     };
     struct WallSizingCounters
     {

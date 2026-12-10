@@ -110,8 +110,14 @@ Geom provides native HDF mesh archive readers:
 contiguous repartition reads are supported; a later mesh transition can apply
 the desired computing partition. These readers can feed the mesh factory.
 Set `time.partitionMeshOnly=true` or pass `--partition-mesh-only` to
-`cauchy.exe` to partition a CGNS mesh on each domain's ranks and exit before
-FV setup. The default filename follows Euler, for example
+`cauchy.exe` to prepare each domain's mesh and exit before FV setup.
+For [Cartesian input](../architecture/CartesianDomain.md#generate-a-static-mesh),
+including bare-BC CGNS, this writes the compact tree and solid snapshot to
+`<output.prefix>-D<domain index>.dnds.h5` or `mesh.partitionOutput`.
+The geometry archive contains no solution state. The following partition
+and wall-distance controls apply to unstructured meshes.
+
+For unstructured CGNS, the default filename follows Euler, for example
 `cylinder.cgns_part_2.dnds.h5` on two ranks. Set `mesh.partitionOutput` to
 choose another archive path. Domains writing the same source with the same
 rank count need distinct destinations.
