@@ -282,7 +282,7 @@ namespace DNDS::Cauchy
         request.selected = !selection.All();
         request.active = active;
         request.sourcePrepared = _data->quadrature.source;
-        for (const auto &rows : JacobianRowBatches(request.stencil, d.RowCount(), bool(blocks) && _data->settings.execution.overlap))
+        for (const auto &rows : JacobianRowBatches(request.stencil, Metrics().NumCell(), bool(blocks) && _data->settings.execution.overlap))
             if (!IterationChecks::CheckHost(checks, IterationPhase::Jacobian, CPU::PrepareCompressibleFluxJacobian(request, _data->equation.Gas(), _data->flux, rows), "PrepareCompressibleFluxJacobian"))
                 break;
         magnitudeWrite.reset();

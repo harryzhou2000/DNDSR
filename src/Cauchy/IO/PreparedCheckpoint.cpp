@@ -92,6 +92,10 @@ namespace DNDS::Cauchy
         serializer->WriteReal("last_accepted_dt", data.dt);
         serializer->WriteIndex("accepted_step", data.step);
         Runtime::WriteArray(data.ids, serializer, "cell_ids", mpi);
+        if (data.mesh.activity)
+            Runtime::WriteArray(*data.mesh.activity, serializer, "overset_activity", mpi);
+        if (data.mesh.pressureComponents)
+            Runtime::WriteArray(*data.mesh.pressureComponents, serializer, "pressure_components", mpi);
         if (data.mesh.archive)
             data.mesh.archive->Write(data.communication, serializer);
         if (data.historyDt)

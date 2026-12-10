@@ -70,6 +70,11 @@ namespace DNDS::Cauchy
         _execution.interfaces->active = movePacket(source._execution.interfaces->active);
         for (size_t i = 0; i < _execution.interfaces->coupled.size(); ++i)
             _execution.interfaces->coupled[i] = movePacket(source._execution.interfaces->coupled[i]);
+        if (source._state.pressureComponents)
+        {
+            auto &rows = _state.pressureComponents.emplace(Runtime::RowLayout::Dense(_problem.finiteVolume.Metrics().NumCell(), 4));
+            transfer.CopyCells(*source._state.pressureComponents, rows, 4, _problem.name + "/pressureComponents");
+        }
         if (source._state.pressureGauge)
             _state.pressureGauge = std::make_shared<real>(*source._state.pressureGauge);
         *_state.coupledNonlinear = *source._state.coupledNonlinear;

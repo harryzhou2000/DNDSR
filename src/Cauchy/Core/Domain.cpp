@@ -89,7 +89,7 @@ namespace DNDS::Cauchy
         _problem.admissibility.emplace(_problem.finiteVolume.PrepareAdmissibility(_execution.ChemicalWorkers()));
         // A frozen interface trace supplies pressure during the local solve.
         // Simulation validates the reference across domains before the first exchange.
-        if (_problem.equation.IsACM() && !_problem.finiteVolume.HasPressureBoundary() && !_problem.finiteVolume.HasInterfaces())
+        if (_problem.equation.IsACM() && !settings.connectedPressure && !_problem.finiteVolume.HasPressureBoundary() && !_problem.finiteVolume.HasInterfaces())
         {
             auto &engine = _execution.Engine();
             const auto &lane = _execution.ComputeStream();

@@ -343,7 +343,7 @@ namespace DNDS::Cauchy
                             { data = std::make_shared<Data>(discrete, state, std::move(reconstruction), std::move(workspace), engine, std::move(stream), settings, std::move(implicit), std::move(workers)); });
             MPI::LocalStage(mpi, [&]
                             { data->ValidateMeans(state); });
-            if (discrete.Equation().IsACM() && !discrete.HasPressureBoundary() && !discrete.HasInterfaces())
+            if (discrete.Equation().IsACM() && !settings.connectedPressure && !discrete.HasPressureBoundary() && !discrete.HasInterfaces())
             {
                 if (!pressureGauge)
                 {

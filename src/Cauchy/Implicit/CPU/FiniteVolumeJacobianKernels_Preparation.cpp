@@ -250,7 +250,7 @@ namespace DNDS::Cauchy::CPU
         // boundary/diagonal scratch and unchanged per-row incidence order.
         for (auto batch = batches.begin(); batch != batches.end(); ++batch)
         {
-            if (batch != batches.begin())
+            if (batch == batches.begin() + 1)
             {
                 const auto ghostStatus = prepareMeanRows(owned, all);
                 if (!ghostStatus)

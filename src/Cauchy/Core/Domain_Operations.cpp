@@ -51,6 +51,12 @@ namespace DNDS::Cauchy
                               "empty checkpoint candidate");
         return _data->candidate->time;
     }
+    Runtime::Array<index> &Domain::CheckpointCandidate::PressureComponents()
+    {
+        DNDS_check_throw_info(_data && _data->candidate && _data->candidate->pressureComponents,
+                              "checkpoint lacks pressure component membership");
+        return *_data->candidate->pressureComponents;
+    }
     StateEpoch Domain::CheckpointCandidate::Epoch() const
     {
         DNDS_check_throw_info(_data && _data->candidate,

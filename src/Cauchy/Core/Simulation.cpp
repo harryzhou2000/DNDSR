@@ -155,7 +155,6 @@ namespace DNDS::Cauchy
                 }
             _interfaces = std::make_unique<InterfaceCoupling>(
                 _config, _placement.ControlContext(), local, workers, std::move(volume));
-            _pressureGauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, _domains);
 
             // Establish accepted-time traces before CFL/diagnostics or the
             // first trial. Domain trial fields initially equal accepted means.
@@ -183,6 +182,11 @@ namespace DNDS::Cauchy
                                 *input);
             };
             initialize(false);
+            _pressureGauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, _domains, _interfaces->DonorRows());
+            // The pressure graph uses actual matched samples. Refresh the donor
+            // means in the admitted gauge before reconstructing the first trace.
+            if (_pressureGauge->Enabled())
+                initialize(false);
             initialize(true);
             _interfaces->Commit();
         }

@@ -12,6 +12,7 @@ namespace DNDS::Cauchy::IO
     {
         real time = 0, lastDt = 0;
         std::optional<real> pressureGauge;
+        std::optional<Runtime::Array<index>> pressureComponents;
         StateEpoch epoch;
         std::unique_ptr<EquationTimeStepper> stepper;
         std::optional<Runtime::Array<real>> guess, limitedVRHistory;

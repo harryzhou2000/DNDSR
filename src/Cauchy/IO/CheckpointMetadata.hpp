@@ -33,6 +33,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         std::array<index, 3> globalCounts{};
         std::shared_ptr<const DomainGeometryArchive> archive;
         std::string algorithm = "cell-id-fnv1a64-mix-v1";
+        std::optional<Runtime::Array<index>> pressureComponents, activity;
     };
 
     /// Normalize inactive historical fields only; retain physical distinctions.
@@ -47,6 +48,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
     Json FrameMetadata(const FiniteVolume &fv, real time);
     bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time);
     index StoredRows(const Serializer::SerializerBaseSSP &serializer, const std::string &name);
+    std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv);
     Runtime::Array<index> CellIds(const Domain &domain);
     MeshEnvelope DescribeMesh(const Domain &domain, bool legacyRows = false);
     Json GlobalMeshHashes(const MeshEnvelope &envelope, const MPIInfo &mpi);

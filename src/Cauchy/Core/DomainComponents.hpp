@@ -47,6 +47,9 @@ namespace DNDS::Cauchy
         /// Domain-owned pressure target shared with the stage and pMG solvers.
         /// Only checkpoint publication can change its value after setup.
         std::shared_ptr<real> pressureGauge;
+        /// Owned rows [anchor domain, persistent anchor cell, physical, target bits].
+        /// Replaced atomically on restart. Negative domain marks a hole.
+        std::optional<Runtime::Array<index>> pressureComponents;
         std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction;
         std::optional<EquationDofs> reconstructionBackup;
         std::optional<Runtime::Array<real>> limitedVRBackup;

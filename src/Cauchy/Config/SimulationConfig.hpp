@@ -800,6 +800,8 @@ namespace DNDS::Cauchy
         bool boundaryFacialFluxes = false;
         /// Resolved by SimulationConfig. The simulation owns the combined solver.
         bool rankLocalLinear = false;
+        /// Simulation alone resolves the pressure datum of connected ACM domains.
+        bool connectedPressure = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
         bool visualizationIncludeHoles = false;
         index visualizationChunkSize = 0;

@@ -153,6 +153,8 @@ namespace DNDS::Cauchy
             struct Data;
             std::unique_ptr<Data> _data;
             explicit CheckpointCandidate(std::unique_ptr<Data> data);
+            friend class ConnectedPressureGauge;
+            Runtime::Array<index> &PressureComponents();
             friend class Domain;
 
         public:

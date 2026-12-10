@@ -1102,6 +1102,69 @@ TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinea
             }
         }
 }
+TEST_CASE("Directed pressure information must reach every island from an outlet")
+{
+    const auto factory = [](I d, const auto &, const auto &comm)
+    { return CauchyTest::VortexPatch(comm, d == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };
+    for (const bool reverse : {false, true})
+    {
+        auto input = MovingACMInput();
+        input["domains"][1]["overrides"].erase("motion");
+        const size_t donor = reverse ? 1 : 0;
+        input["interfaces"].erase(1 - donor);
+        input["domains"][donor]["overrides"]["boundaries"]["101"] = {{"kind", "slipWall"}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        if (reverse)
+        {
+            CHECK_THROWS(C::Simulation(config, mpi.comm, factory));
+            continue;
+        }
+        C::Simulation simulation(config, mpi.comm, factory);
+        REQUIRE(simulation.Advance(.001).accepted);
+        if (simulation.Local(1))
+        {
+            const auto values = Values(simulation.GetDomain(1));
+            for (size_t i = 3; i < values.size(); i += 4)
+                CHECK(values[i] < 0);
+        }
+    }
+}
+
+TEST_CASE("Two closed surface components retain independent pressure targets")
+{
+    const auto factory = [](I d, const auto &, const auto &comm)
+    { return CauchyTest::VortexPatch(comm, d % 2 == 1, 8, 20, CauchyTest::VortexPointDistribution::JitteredGrid, false); };
+    auto input = MovingACMInput();
+    input["domains"][1]["overrides"].erase("motion");
+    input["domains"][0]["overrides"]["boundaries"]["102"] = {{"kind", "slipWall"}};
+    auto outer = input["domains"][0], inner = input["domains"][1];
+    outer["name"] = "secondOuter";
+    inner["name"] = "secondDisk";
+    outer["overrides"]["equation"]["acmPressureMean"] = 4.;
+    input["domains"].push_back(outer);
+    input["domains"].push_back(inner);
+    for (int i = 0; i < 2; ++i)
+    {
+        auto edge = input["interfaces"][i];
+        edge["donor"] = i ? "secondDisk" : "secondOuter";
+        edge["receiver"] = i ? "secondOuter" : "secondDisk";
+        input["interfaces"].push_back(edge);
+    }
+    input["linearCoupling"] = "rankLocal";
+    C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, factory);
+    REQUIRE(simulation.Advance(.001).accepted);
+    for (int d = 0; d < 2; ++d)
+        if (simulation.Local(d))
+        {
+            const auto a = Values(simulation.GetDomain(d)), b = Values(simulation.GetDomain(d + 2));
+            REQUIRE(a.size() == b.size());
+            double maximum = 0;
+            for (size_t i = 0; i < a.size(); ++i)
+                maximum = std::max(maximum, std::abs(a[i] - b[i] - (i % 4 == 3 ? 5. : 0.)));
+            CHECK(maximum < 1.e-10);
+        }
+}
+
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

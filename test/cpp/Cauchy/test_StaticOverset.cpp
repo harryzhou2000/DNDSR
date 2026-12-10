@@ -237,6 +237,93 @@ TEST_CASE("Static overset rejects unresolved walls and invalid joint placement c
     CHECK_THROWS(C::Simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry));
 }
 
+TEST_CASE("Closed FG and BG pressure uses the active background volume and survives checkpoint remapping")
+{
+    auto input = T::Input(mpi.size, false, true);
+    auto &defaults = input["defaults"];
+    defaults.erase("initialPrimitive");
+    defaults["equation"] = {{"system", "incompressibleACM"}, {"eos", "none"}, {"acmPressureMean", 3.}, {"referenceScales", {{"rho0", 1}, {"U0", 1}, {"L0", 1}, {"T0", 300}}}};
+    defaults["initialState"] = {{"type", "primUP"}, {"state", {.05, 0., 0., -2.}}};
+    defaults["numerics"]["flux"] = "Roe";
+    defaults["numerics"]["viscousGradient"] = "polynomial";
+    defaults["implicit"] = {{"iterations", 3}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"rejectUnconvergedStages", false}, {"linear", {{"method", "ilu"}, {"stopping", "fixedCount"}, {"iterations", 2}}}};
+    input["time"]["method"] = "bdf2";
+    input["linearCoupling"] = "rankLocal";
+    input["domains"][1]["overrides"]["equation"]["acmPressureMean"] = 10.;
+    const auto make = [&]()
+    { return C::Simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry); };
+    auto original = make();
+    auto check = [&](C::Simulation &simulation, double target)
+    {
+        auto &bg = simulation.GetDomain(0);
+        const auto values = Snapshot(bg.Dofs());
+        const auto geometry = bg.Discretization().Metrics().AcquireRead();
+        double total[2]{};
+        geometry.VisitCells([&](const auto &cells)
+                            {
+            for (size_t row=0;row<values.size()/4;++row)
+                if (cells.IsActive(row))
+                {
+                    total[0]+=cells.GetCellVol(row)*values[row*4+3];
+                    total[1]+=cells.GetCellVol(row);
+                } });
+        MPI_Allreduce(MPI_IN_PLACE, total, 2, MPI_DOUBLE, MPI_SUM, mpi.comm);
+        CHECK(total[0] / total[1] == doctest::Approx(target).epsilon(1.e-11));
+    };
+    check(original, 3.);
+    REQUIRE(original.Advance(.001).accepted);
+    check(original, 3.);
+    int pid = getpid();
+    MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+    const auto path = (std::filesystem::temp_directory_path() / ("cauchy-overset-" + std::to_string(pid) + ".h5")).string();
+    original.WriteCheckpoint(path, true);
+    auto exact = make();
+    exact.ReadCheckpoint(path);
+    check(exact, 3.);
+    // Fail publication on one FG member after the group's pressure projection.
+    // The next advance must still reproduce the uninterrupted reference.
+    const auto before = Snapshot(exact.GetDomain(1).Dofs());
+    std::optional<T::R::Array<double>::ReadLease> held;
+    if (exact.Placement().DomainRank(1) == 0)
+        held.emplace(exact.GetDomain(1).Dofs().CoupledField().Owned().Read());
+    CHECK_THROWS(exact.Advance(.001));
+    held.reset();
+    CHECK(exact.Step() == 1);
+    CHECK(Snapshot(exact.GetDomain(1).Dofs()) == before);
+    check(exact, 3.);
+    REQUIRE(original.Advance(.001).accepted);
+    REQUIRE(exact.Advance(.001).accepted);
+    for (int d = 0; d < 3; ++d)
+    {
+        const auto a = Snapshot(original.GetDomain(d).Dofs()), b = Snapshot(exact.GetDomain(d).Dofs());
+        REQUIRE(a.size() == b.size());
+        double err = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            err = std::max(err, std::abs(a[i] - b[i]));
+        CHECK(err < 1.e-10);
+    }
+    input["defaults"]["equation"]["acmPressureMean"] = 7.;
+    // A different datum is permitted on a fresh mean-only restart.
+    input["linearCoupling"] = "perDomain";
+    input["treeOverset"]["placement"] = "retain";
+    input["treeOverset"]["forceCuts"] = false;
+    for (auto &d : input["domains"])
+        std::reverse(d["ranks"].begin(), d["ranks"].end());
+    auto changed = make();
+    CHECK_THROWS(changed.ReadCheckpoint(path));
+    check(changed, 7.);
+    changed.ReadCheckpoint(path, C::CheckpointLoadMode::MeansOnly);
+    check(changed, 7.);
+    REQUIRE(changed.Advance(.001).accepted);
+    check(changed, 7.);
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+    {
+        std::filesystem::remove(path);
+        std::filesystem::remove_all(path + ".parts");
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

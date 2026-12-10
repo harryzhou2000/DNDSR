@@ -78,6 +78,8 @@ namespace DNDS::Cauchy
                         {
             auto ids = CellIds(*this);
             auto envelope = DescribeMesh(*this);
+            envelope.activity=OversetActivity(_problem.finiteVolume);
+            envelope.pressureComponents=_state.pressureComponents;
             envelope.archive = std::move(archive);
             result.emplace(PreparedCheckpoint(std::move(snapshot), std::move(metadata), std::move(ids),
                            std::move(envelope), std::move(communication), detached, {}, _execution.ComputeStream().Context(), staging)); });
@@ -224,6 +226,8 @@ namespace DNDS::Cauchy
             }
             auto ids = CellIds(*this);
             auto envelope = DescribeMesh(*this);
+            envelope.activity=OversetActivity(_problem.finiteVolume);
+            envelope.pressureComponents=_state.pressureComponents;
             envelope.archive = std::move(archive);
             result.emplace(PreparedCheckpoint(std::move(acceptedSnapshot), std::move(metadata), std::move(ids),
                            std::move(envelope), std::move(communication), detach, std::move(internal), context, staging)); });

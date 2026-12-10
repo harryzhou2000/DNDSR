@@ -364,6 +364,26 @@ namespace DNDS::Cauchy::CheckpointMetadata
         DNDS_check_throw_info(rows >= 0, "negative restart row count");
         return rows;
     }
+    std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv)
+    {
+        const auto &active = fv.PreparedGeometry().Activity();
+        if (!active)
+            return {};
+        const auto read = active->AcquireRead();
+        const auto view = read.HostView();
+        // Encode effective face roles and zones in material slot order. The
+        // numerical rank and local offsets are deliberately absent.
+        return Runtime::BuildArrayRows<index>(view.ownedCells, [&](size_t i)
+                                              { return size_t(1 + 2 * view.CellFaces(i).size()); }, [&](size_t i, auto row)
+                                              {
+                row[0]=view.IsActive(i);
+                size_t column=1;
+                for (const auto &face:view.CellFaces(i))
+                {
+                    row[column++]=index(face.kind);
+                    row[column++]=face.zone;
+                } });
+    }
     Runtime::Array<index> CellIds(const Domain &domain)
     {
         const auto &cells = domain.Discretization().Metrics().Cells();

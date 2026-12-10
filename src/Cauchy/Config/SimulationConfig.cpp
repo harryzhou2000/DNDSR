@@ -455,6 +455,8 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(receivers.emplace(connection.receiver, connection.receiverZone).second, "interface receiver zone has multiple incoming connections");
             const index donor = domainIndices.at(connection.donor);
             const index receiver = domainIndices.at(connection.receiver);
+            if (data->domains[donor].settings.equation.system == "incompressibleACM")
+                data->domains[donor].settings.connectedPressure = data->domains[receiver].settings.connectedPressure = true;
             // Packets carry code-unit state. Check the full resolved material
             // and scaling contract before allocating either domain's mesh.
             const auto &domains = data->root.at("domains");
@@ -499,6 +501,7 @@ namespace DNDS::Cauchy
                 auto &domain = data->domains.at(d);
                 auto &settings = domain.settings;
                 auto equation = Json(settings.equation);
+                settings.connectedPressure = settings.equation.system == "incompressibleACM";
                 equation.erase("acmPressureMean");
                 DNDS_check_throw_info(equation == reference && settings.mesh.dimension == background.settings.mesh.dimension &&
                                           settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{} &&
