@@ -92,6 +92,48 @@ kinematics retain the moving-frame extension; they do not copy Euler's known
 limitations for arbitrary moving/deforming walls. Mesh geometry remains in its
 mesh-bound reference frame.
 
+## Wall-column closure
+
+`numerics.wallModel.archive` enables the equilibrium/forced wall-column
+closure on selected stationary isothermal no-slip faces. It currently
+requires CUDA 3-D perfect-gas Navier–Stokes, direct P1 with a conservative
+viscous gradient, the isothermal inviscid mirror, and overlap and polynomial
+FAS disabled. The archive targets a fixed mesh partition. Its empty default
+leaves the regular face operator active.
+
+The same operator accepts the pressure-screen-free dense and sparse
+(`DNDSWMP1` modes 5 and 6) wall-ray layouts. Sparse archives cap the number
+of stations per ray in their preparation step. Samples use original owned
+cell IDs, positive wall-normal heights in mesh coordinates and a flag for
+true adjacency. Each rank file supplies its local rays, donor intervals
+and the ordered interval receive slots of partition-crossing rays. The
+reader checks those ranges, prescribed wall temperature, and IDs before
+binding the Runtime Array exchange. A partition change requires a newly
+prepared archive. Pressure enters the thermodynamics and the tangential
+forcing term. There is no cumulative pressure-screen exchange or test.
+
+The equilibrium column uses semi-local mixing-length damping and total
+energy including viscous work. The mixed route compares neighboring
+equilibrium estimates, plus signed short forced columns and a first-cell
+molecular column. The optional `eta` overrides instantaneous forcing
+weight. The optional `lambda` supplies the molecular/intermittency weight,
+which otherwise stays at zero. The current implementation has no
+time-history estimate of intermittency. `referenceLength` scales the
+height taper and `heatFluxFloor` sets its forcing-indicator reference
+scale. Setting both weights explicitly to zero selects the Fu equations
+at the lowest eligible station in the preferred $y^*$ band, or the
+closest physical out-of-band station. The equilibrium-only dispatch
+reads no gradient or forced-column payload. An interval sends seven
+scalars on that route and 38 scalars on the mixed route.
+
+The wall column replaces tangential momentum and energy flux after the
+normal face operator and before the conservative cell gather. The
+positivity low-order flux receives the same wall-model increment, while
+mass and normal momentum retain their face-operator contributions. The
+implicit Jacobian uses the underlying physical boundary approximation.
+A missing admissible station uses the first-cell molecular column. A face
+without a usable molecular column retains its existing resolved flux.
+
 ## Far field and open boundaries
 
 Let `s=(u-vgrid).n`, with interior sound speed a. Euler's strict branch boundaries

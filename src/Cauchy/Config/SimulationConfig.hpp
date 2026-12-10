@@ -314,6 +314,21 @@ namespace DNDS::Cauchy
         }
     };
 
+    struct WallModelSettings
+    {
+        std::string archive;
+        real referenceLength = 1, heatFluxFloor = 1e-5;
+        std::optional<real> eta, lambda;
+        DNDS_DECLARE_CONFIG(WallModelSettings)
+        {
+            DNDS_FIELD(archive, "Rank-local wall-ray archive directory; empty disables the wall model. Dense and sparse stations use the same closure.");
+            DNDS_FIELD(referenceLength, "Reference length in solver coordinates for the short-column confidence taper.");
+            DNDS_FIELD(heatFluxFloor, "Positive reference heat flux in solver units for the forcing and shape-disagreement indicators.");
+            config.field_optional(&T::eta, "eta", "Override the instantaneous equilibrium-to-forced weight in [0,1]. Set eta and lambda to zero for the single-station Fu equilibrium closure.");
+            config.field_optional(&T::lambda, "lambda", "Override the molecular weight in [0,1]. Omitted uses zero until transient statistics are supplied.");
+        }
+    };
+
     struct NumericsSettings
     {
         std::string reconstruction = "gradient", gradient = "greenGauss", flux = "rusanov", limiter = "none";
@@ -339,6 +354,7 @@ namespace DNDS::Cauchy
         std::string viscousGradient = "primitive";
         bool viscousLimited = true, noGRPOnWall = false, noRsOnWall = false;
         bool isothermalWallInviscidMirror = false;
+        WallModelSettings wallModel;
         bool positivity = false;
         real temperatureFloor = 1e-12;
         real positivityBetaCutoff = 1e-3;
@@ -413,6 +429,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(noGRPOnWall, "Disable the polynomial normal jump penalty on no-slip walls, retaining the polynomial gradient");
             DNDS_FIELD(noRsOnWall, "Euler wall option: use the same physical wall state on both convective sides, retaining the previously formed viscous gradient");
             DNDS_FIELD(isothermalWallInviscidMirror, "Match inviscid states at an isothermal no-slip wall by reflecting the exterior velocity into the interior Riemann state");
+            config.field_section(&T::wallModel, "wallModel", "Optional isothermal-wall flux closure for direct P1 CUDA Navier–Stokes.");
             DNDS_FIELD(positivity, "Mean-preserving reconstruction and implicit correction PP; flow5 SSPRK also uses conservative flux blending");
             DNDS_FIELD(temperatureFloor, "Minimum temperature enforced through the equation's internal-energy bound");
             DNDS_FIELD(positivityBetaCutoff, "Set numerically tiny reconstruction beta to zero; matches legacy's mean fallback");

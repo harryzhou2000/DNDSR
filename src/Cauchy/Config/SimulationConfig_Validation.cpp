@@ -60,6 +60,24 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(settings.execution.device != "cuda" || settings.execution.deviceOrdinal >= 0,
                               "invalid CUDA device ordinal");
         const auto &numerics = settings.numerics;
+        const auto &wallModel = numerics.wallModel;
+        if (!wallModel.archive.empty())
+        {
+            const auto weightValid = [](std::optional<real> weight)
+            { return !weight || (std::isfinite(*weight) && *weight >= 0 && *weight <= 1); };
+            DNDS_check_throw_info(std::isfinite(wallModel.referenceLength) && wallModel.referenceLength > 0 &&
+                                      std::isfinite(wallModel.heatFluxFloor) && wallModel.heatFluxFloor > 0 &&
+                                      weightValid(wallModel.eta) && weightValid(wallModel.lambda),
+                                  "wallModel needs finite positive reference scales and weights in [0,1]");
+            DNDS_check_throw_info(settings.execution.device == "cuda" && !settings.execution.overlap &&
+                                      settings.mesh.dimension == 3 && equation.system == "compressible" &&
+                                      equation.eos == "perfectGas" && equation.rans.model == "none" && equation.viscosity > 0 &&
+                                      equation.transport != "inviscid" && numerics.reconstruction == "gradient" &&
+                                      numerics.viscousGradient == "polynomial" && !numerics.firstOrderConvection &&
+                                      numerics.isothermalWallInviscidMirror && !numerics.noRsOnWall &&
+                                      settings.implicit.multigrid.levels == 0,
+                                  "wallModel needs nonoverlapping CUDA direct P1 perfect-gas Navier–Stokes, conservative gradients, and isothermal wall mirroring");
+        }
         DNDS_check_throw_info(std::isfinite(numerics.wallDistanceFloor) && numerics.wallDistanceFloor >= 0,
                               "wallDistanceFloor must be finite and nonnegative");
         DNDS_check_throw_info(numerics.vrBoundaryValue == "physicalTrace" || numerics.vrBoundaryValue == "physicalMirrored",

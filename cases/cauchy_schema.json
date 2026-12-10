@@ -849,6 +849,52 @@
                 "default": false,
                 "description": "Match inviscid states at an isothermal no-slip wall by reflecting the exterior velocity into the interior Riemann state"
               },
+              "wallModel": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Optional isothermal-wall flux closure for direct P1 CUDA Navier–Stokes.",
+                "properties": {
+                  "archive": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Rank-local wall-ray archive directory; empty disables the wall model. Dense and sparse stations use the same closure."
+                  },
+                  "referenceLength": {
+                    "type": "number",
+                    "default": 1.0,
+                    "description": "Reference length in solver coordinates for the short-column confidence taper."
+                  },
+                  "heatFluxFloor": {
+                    "type": "number",
+                    "default": 1e-05,
+                    "description": "Positive reference heat flux in solver units for the forcing and shape-disagreement indicators."
+                  },
+                  "eta": {
+                    "oneOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Override the instantaneous equilibrium-to-forced weight in [0,1]. Set eta and lambda to zero for the single-station Fu equilibrium closure."
+                  },
+                  "lambda": {
+                    "oneOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "Override the molecular weight in [0,1]. Omitted uses zero until transient statistics are supplied."
+                  }
+                }
+              },
               "positivity": {
                 "type": "boolean",
                 "default": false,
@@ -3715,6 +3761,52 @@
               "type": "boolean",
               "default": false,
               "description": "Match inviscid states at an isothermal no-slip wall by reflecting the exterior velocity into the interior Riemann state"
+            },
+            "wallModel": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Optional isothermal-wall flux closure for direct P1 CUDA Navier–Stokes.",
+              "properties": {
+                "archive": {
+                  "type": "string",
+                  "default": "",
+                  "description": "Rank-local wall-ray archive directory; empty disables the wall model. Dense and sparse stations use the same closure."
+                },
+                "referenceLength": {
+                  "type": "number",
+                  "default": 1.0,
+                  "description": "Reference length in solver coordinates for the short-column confidence taper."
+                },
+                "heatFluxFloor": {
+                  "type": "number",
+                  "default": 1e-05,
+                  "description": "Positive reference heat flux in solver units for the forcing and shape-disagreement indicators."
+                },
+                "eta": {
+                  "oneOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Override the instantaneous equilibrium-to-forced weight in [0,1]. Set eta and lambda to zero for the single-station Fu equilibrium closure."
+                },
+                "lambda": {
+                  "oneOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Override the molecular weight in [0,1]. Omitted uses zero until transient statistics are supplied."
+                }
+              }
             },
             "positivity": {
               "type": "boolean",
@@ -6607,6 +6699,52 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Match inviscid states at an isothermal no-slip wall by reflecting the exterior velocity into the interior Riemann state"
+                  },
+                  "wallModel": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Optional isothermal-wall flux closure for direct P1 CUDA Navier–Stokes.",
+                    "properties": {
+                      "archive": {
+                        "type": "string",
+                        "default": "",
+                        "description": "Rank-local wall-ray archive directory; empty disables the wall model. Dense and sparse stations use the same closure."
+                      },
+                      "referenceLength": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Reference length in solver coordinates for the short-column confidence taper."
+                      },
+                      "heatFluxFloor": {
+                        "type": "number",
+                        "default": 1e-05,
+                        "description": "Positive reference heat flux in solver units for the forcing and shape-disagreement indicators."
+                      },
+                      "eta": {
+                        "oneOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "description": "Override the instantaneous equilibrium-to-forced weight in [0,1]. Set eta and lambda to zero for the single-station Fu equilibrium closure."
+                      },
+                      "lambda": {
+                        "oneOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "default": null,
+                        "description": "Override the molecular weight in [0,1]. Omitted uses zero until transient statistics are supplied."
+                      }
+                    }
                   },
                   "positivity": {
                     "type": "boolean",
