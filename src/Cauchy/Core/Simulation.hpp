@@ -4,6 +4,7 @@
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Cauchy/Geometry/StaticTreeOverset.hpp"
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
 
 namespace DNDS::Cauchy
@@ -41,6 +42,7 @@ namespace DNDS::Cauchy
         friend class OutputCoordinator;
         SimulationConfig _config;
         DomainPlacement _placement;
+        OversetDiagnostics _overset;
         NumericalReductions _controlReductions{_placement.Control()};
         std::vector<std::unique_ptr<Domain>> _domains;
         std::vector<DomainSetupTimings> _setupTimings;
@@ -99,6 +101,7 @@ namespace DNDS::Cauchy
                                                       const std::string &path, MPI_Comm comm);
         ~Simulation();
         const SimulationConfig &Config() const { return _config; }
+        const OversetDiagnostics &GetOversetDiagnostics() const { return _overset; }
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
         Domain &GetDomain(index domain);

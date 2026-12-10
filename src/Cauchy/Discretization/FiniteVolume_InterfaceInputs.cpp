@@ -65,10 +65,13 @@ namespace DNDS::Cauchy
                 {
                     const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, centers ? 1 : layout.integrationOrder, q);
                     const Geom::tPoint point = Geom::Elem::PPhysicsCoordD01Nj(coords, shape);
-                    const Geom::tPoint normal = centers ? meanNormal : Geom::tPoint(normalAt(shape).normalized());
+                    Geom::tPoint normal = centers ? meanNormal : Geom::tPoint(normalAt(shape).normalized());
                     const index row = centers ? iBoundary : range.quadratureBegin + q;
-                    const int zone = topology.GetFaceZone(range.face);
-                    output(row, 0) = {static_cast<LocalIndex>(topology.FaceCells(range.face)[0]), range.face, centers ? -1 : q, zone, {point[0], point[1], point[2]}, {normal[0], normal[1], normal[2]}, range.interface};
+                    const auto parents = topology.FaceCells(range.face);
+                    DNDS_check_throw_info(parents[0] == range.cell || parents[1] == range.cell, "boundary receiver is not a face parent");
+                    if (parents[0] != range.cell)
+                        normal = -normal;
+                    output(row, 0) = {range.cell, range.face, centers ? -1 : q, range.zone, {point[0], point[1], point[2]}, {normal[0], normal[1], normal[2]}, range.interface};
                 }
             }
             return result;
@@ -78,9 +81,7 @@ namespace DNDS::Cauchy
                                                  const Detail::BoundaryPointLayout &layout, bool centers)
         {
             const auto geometry = source.space.Mesh().AcquireRead();
-            const auto activity = source.solid.AcquireRead();
             const auto mesh = geometry.View();
-            const auto solid = activity.View();
             const auto faceRead = layout.faces.Read();
             const auto faces = faceRead.View<R::FixedRows<1>>();
             const Geom::Elem::Quadrature rule(Geom::Elem::Element{dim == 2 ? Geom::Elem::Line2 : Geom::Elem::Quad4}, layout.integrationOrder);
@@ -93,15 +94,10 @@ namespace DNDS::Cauchy
                 if (!centers && !range.quadratureCount)
                     continue;
                 const auto parents = mesh.FaceCells(range.face);
-                const int side = parents[0] != UnInitIndex && solid.IsActive(parents[0]) ? 0 : 1;
-                const index cell = parents[side];
-                DNDS_check_throw_info(cell >= 0 && cell < mesh.ownedCells && solid.IsActive(cell) &&
-                                          (parents[1 - side] == UnInitIndex || !solid.IsActive(parents[1 - side])),
-                                      "boundary snapshot needs exactly one owned active parent");
-                const auto incidences = solid.faces.CellFaces(cell);
-                const auto incidence = std::find_if(incidences.begin(), incidences.end(), [&](const auto &entry)
-                                                    { return entry.face == range.face; });
-                DNDS_check_throw_info(incidence != incidences.end(), "boundary snapshot face has no active incidence");
+                const index cell = range.cell;
+                const int side = parents[0] == cell ? 0 : 1;
+                DNDS_check_throw_info(cell >= 0 && cell < mesh.ownedCells && parents[side] == cell,
+                                      "boundary snapshot requires the owned receiver");
                 auto normal = mesh.FaceGeometry(range.face).normal;
                 if (side)
                     for (auto &value : normal)
@@ -122,7 +118,7 @@ namespace DNDS::Cauchy
                     value.cell = static_cast<LocalIndex>(cell);
                     value.face = range.face;
                     value.quadrature = centers ? -1 : q;
-                    value.zone = (*incidence).zone;
+                    value.zone = range.zone;
                     for (int axis = 0; axis < dim; ++axis)
                     {
                         value.point[axis] = coordinate[axis];

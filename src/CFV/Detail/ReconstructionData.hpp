@@ -202,6 +202,7 @@ namespace DNDS::CFV::Detail
         std::optional<Runtime::RowTransferPlan> halo;
         mutable std::once_flag partitionOnce;
         mutable std::optional<Geom::EntityWorkPartition> workPartition;
+        mutable std::optional<OversetCellRows> oversetRows;
         int dim, intOrder, faceIntOrder, geometryOrder;
         bool axisymmetric;
         FiniteVolumeMetricOptions options;
@@ -247,6 +248,12 @@ namespace DNDS::CFV::Detail
         void Validate() const
         {
             cells.Validate();
+            if (options.activity)
+            {
+                options.activity->Validate();
+                DNDS_check_throw_info(options.activity->Cells().SameOrder(cells) && Device() == Runtime::Device::Host(),
+                                      "overset metric activity changed cell order or placement");
+            }
             std::visit([](const auto &value)
                        {
                 if constexpr (std::is_same_v<std::decay_t<decltype(value)>, UnstructuredFiniteVolumeData>)

@@ -90,7 +90,7 @@ namespace DNDS::Cauchy
                                       !RigidMotion(settings.motion, geometry.Dimension()).At(0).moving,
                                       "Cartesian Cauchy requires a supported stationary reconstruction policy");
                 for (const auto &[zone, condition] : settings.boundaries)
-                    DNDS_check_throw_info(condition.kind != "interface", "Cartesian Cauchy currently supports a single domain without interface interpolation");
+                    DNDS_check_throw_info(condition.kind != "interface" || geometry.Activity(), "Cartesian interfaces require a settled overset assembly");
             }
             else
             {

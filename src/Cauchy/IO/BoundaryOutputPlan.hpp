@@ -18,13 +18,13 @@ namespace DNDS::Cauchy
         Runtime::Array<real> normals;
         std::shared_ptr<const std::vector<int>> zones;
         std::shared_ptr<const std::vector<std::pair<int, std::string>>> names;
-        /// Cartesian physical patches are output-only BAR2/QUAD4 buffers,
+        /// Active boundary patches are output-only P1 buffers,
         /// ordered by the owned active parent, never a synthetic solver mesh.
         std::shared_ptr<const Geom::NativeMeshOutput> patches;
 
-        static BoundaryOutputGeometry FromCartesian(const PreparedDomainGeometry &,
-                                                    const std::vector<BoundaryOutputRow> &,
-                                                    std::vector<std::pair<int, std::string>>);
+        static BoundaryOutputGeometry FromActiveFaces(const PreparedDomainGeometry &,
+                                                      const std::vector<BoundaryOutputRow> &,
+                                                      std::vector<std::pair<int, std::string>>);
 
         /// Redistribute a complete payload from parent-face ownership to file ownership.
         /// A writer on a duplicate communicator reuses the discovered peer row ordering.

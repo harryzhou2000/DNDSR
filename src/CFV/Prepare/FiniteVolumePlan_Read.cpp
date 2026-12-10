@@ -63,6 +63,7 @@ namespace DNDS::CFV
             std::variant<std::shared_ptr<UnstructuredMetricRead>, std::shared_ptr<CartesianMetricRead<2>>,
                          std::shared_ptr<CartesianMetricRead<3>>>
                 leases;
+            std::optional<Geom::TreeOverset::ActiveCellFaces::Read> activity;
             R::Completion completion;
             bool completed = false;
             FiniteVolumeReadData(std::shared_ptr<const FiniteVolumeData> source, R::ExecutionContext execution)
@@ -78,12 +79,16 @@ namespace DNDS::CFV
                     else
                         leases = std::make_shared<CartesianMetricRead<3>>(payload, context); }, data->payload);
                 data->Validate();
+                if (data->options.activity)
+                    activity.emplace(data->options.activity->AcquireRead(context));
             }
             void Complete(R::Completion ready)
             {
                 DNDS_check_throw_info(!completed && ready.Matches(context), "FV read completion context mismatch or already attached");
                 completion = std::move(ready);
                 completed = true;
+                if (activity)
+                    activity->Complete(completion);
                 std::visit([&](auto &lease)
                            { lease->Complete(completion); }, leases);
             }
@@ -147,6 +152,16 @@ namespace DNDS::CFV
                 _view = std::get<std::shared_ptr<Detail::CartesianMetricRead<2>>>(_source->leases)->View(payload);
             else
                 _view = std::get<std::shared_ptr<Detail::CartesianMetricRead<3>>>(_source->leases)->View(payload); }, _source->data->payload);
+        if (_source->activity)
+        {
+            const auto active = _source->activity->HostView();
+            std::visit([&](auto &view)
+                       {
+                if constexpr (std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeHostView>)
+                    view.active = active.active.data;
+                else
+                    view.activeFaces = active; }, _view);
+        }
     }
     void FiniteVolumeRead::CheckReadable() const
     {

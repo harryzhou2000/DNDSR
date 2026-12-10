@@ -7,6 +7,12 @@ namespace DNDS::Cauchy
 {
     void ValidateDomainGeometry(const FiniteVolume &finiteVolume, const EquationSystem &equation)
     {
+        if (const auto &activity = finiteVolume.PreparedGeometry().Activity())
+        {
+            const auto count = MPI::AllreduceValue<MPI::Reduction::Sum>(activity->NumActiveOwned(), finiteVolume.Metrics().Communicator());
+            DNDS_check_throw_info(count > 0, "overset domain has no active volume");
+            return; // Pressure components use all domain and donor edges together.
+        }
         finiteVolume.PreparedGeometry().VisitSource([&](const auto &source)
                                                     {
             using Source = std::decay_t<decltype(source)>;

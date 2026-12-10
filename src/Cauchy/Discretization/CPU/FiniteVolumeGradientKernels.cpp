@@ -360,9 +360,8 @@ namespace DNDS::Cauchy::CPU
                                   output.RowCount() <= cells.NumCellProc() - firstCell &&
                                   !CellKernelDetail::Aliases(cells, output.data),
                               "inactive gradient cell extent or alias differs");
-        if constexpr (!std::is_same_v<Cells, CFV::StoredFiniteVolumeCellView>)
-            OMP::ForRows(0, output.RowCount(), [&](index row)
-                         {
+        OMP::ForRows(0, output.RowCount(), [&](index row)
+                     {
                 if (!cells.IsActive(firstCell + row))
                     for (index j = 0; j < output.Width(); ++j)
                         output(row, j) = 0; });

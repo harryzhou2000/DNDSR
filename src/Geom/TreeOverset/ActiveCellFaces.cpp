@@ -38,17 +38,18 @@ namespace DNDS::Geom::TreeOverset
             DNDS_check_throw_info(incidence.cellFaces.owned.RowCount() == size_t(cells.NumOwned()), "active incidence owned extent mismatch");
             for (auto bit : ownedActive) DNDS_check_throw_info(bit <= 1, "active mask is not Boolean");
             DNDS_check_throw_info(inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::Overset ||
-                                      inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::PhysicalSolid,
+                                      inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::PhysicalSolid ||
+                                      inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::Classified,
                                   "invalid inactive-boundary policy");
             DNDS_check_throw_info(bool(inactiveBoundary.physicalZone) ==
-                                      (inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::PhysicalSolid),
+                                      (inactiveBoundary.kind != InactiveBoundaryPolicy::Kind::Overset),
                                   "physical-solid policy needs an explicit local zone callback");
             std::sort(farZones.begin(), farZones.end());
             farZones.erase(std::unique(farZones.begin(), farZones.end()), farZones.end()); });
         Setup::AgreeControl(context, std::array<uint64_t, 1>{farZones.size()});
         for (const auto zone : farZones)
             Setup::AgreeControl(context, std::array<uint64_t, 1>{uint64_t(int64_t(zone))});
-        Setup::AgreeControl(context, std::array<uint64_t, 2>{uint64_t(inactiveBoundary.kind), inactiveBoundary.identity});
+        Setup::AgreeControl(context, std::array<uint64_t, 3>{uint64_t(inactiveBoundary.kind), inactiveBoundary.identity, uint64_t(inactiveBoundary.oversetZone)});
         // WithCommunication checks congruence before any domain transfer and
         // preserves the exact cell order/maps, including empty-rank metadata.
         cells = cells.WithCommunication(context);
@@ -101,11 +102,17 @@ namespace DNDS::Geom::TreeOverset
                             DNDS_check_throw_info(!far, "an overset far zone has two physical parents");
                             item.kind = active[size_t(other)] ? ActiveFaceKind::Neighbor : ActiveFaceKind::OversetHole;
                             if (item.kind == ActiveFaceKind::Neighbor) item.neighbor = other;
-                            else if (inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::PhysicalSolid)
+                            else if (inactiveBoundary.physicalZone)
                             {
-                                item.kind = ActiveFaceKind::PhysicalSolid;
-                                item.zone = inactiveBoundary.physicalZone(cell, face, other);
-                                DNDS_check_throw_info(item.zone > 0, "physical-solid face needs a positive BC zone");
+                                const auto zone = inactiveBoundary.physicalZone(cell, face, other);
+                                if (zone == 0 && inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::Classified)
+                                    item.zone = inactiveBoundary.oversetZone;
+                                else
+                                {
+                                    DNDS_check_throw_info(zone > 0, "physical-solid face needs a positive BC zone");
+                                    item.kind = ActiveFaceKind::PhysicalSolid;
+                                    item.zone = zone;
+                                }
                             }
                         }
                         faces.push_back(item);

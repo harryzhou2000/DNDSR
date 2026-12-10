@@ -12,13 +12,13 @@ namespace DNDS::Cauchy
     void FiniteVolume::SubmitInactiveGradientRows(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                   R::Array<real> &output) const
     {
-        if (!Metrics().IsCartesian())
+        if (!Metrics().IsCartesian() && !PreparedGeometry().Activity())
             return;
         const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(Metrics().AcquireRead(stream.Context()));
         const bool hasHoles = geometry->VisitTyped([&](const auto &view)
                                                    {
             if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CFV::FiniteVolumeHostView>)
-                return false;
+                return view.active != nullptr;
             else
                 return view.activeFaces.owned.RowCount() < Metrics().NumCell(); });
         if (!hasHoles)

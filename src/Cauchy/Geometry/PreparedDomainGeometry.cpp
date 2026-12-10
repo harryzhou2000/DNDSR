@@ -12,12 +12,32 @@ namespace DNDS::Cauchy
         Validate();
     }
 
+    PreparedDomainGeometry PreparedDomainGeometry::WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone) const
+    {
+        Validate();
+        active.Validate();
+        const bool compatible = VisitSource([&](const auto &source)
+                                            {
+            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                return source->Entities(Geom::EntityKind::Cell).SameOrder(active.Cells());
+            else
+                return source.space.Cells().SameOrder(active.Cells()); });
+        DNDS_check_throw_info(compatible && interfaceZone > 0 && active.GetDevice() == Runtime::Device::Host(),
+                              "overset activity requires matching host cell order and an interface label");
+        auto result = *this;
+        result._active = std::make_shared<const Geom::TreeOverset::ActiveCellFaces>(std::move(active));
+        result._interfaceZone = interfaceZone;
+        return result;
+    }
+
     bool PreparedDomainGeometry::IsCurrent() const
     {
         if (!_publication)
             return false;
         try
         {
+            if (_active)
+                _active->Validate();
             return std::visit([&](const auto &source)
                               {
                 using T = std::decay_t<decltype(source)>;
@@ -38,7 +58,7 @@ namespace DNDS::Cauchy
 
     bool PreparedDomainGeometry::SameDomain(const PreparedDomainGeometry &other) const
     {
-        if (!IsCurrent() || !other.IsCurrent() || _source.index() != other._source.index())
+        if (!IsCurrent() || !other.IsCurrent() || _active != other._active || _source.index() != other._source.index())
             return false;
         return std::visit([&](const auto &source)
                           {

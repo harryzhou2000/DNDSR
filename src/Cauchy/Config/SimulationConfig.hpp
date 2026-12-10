@@ -1095,6 +1095,43 @@ namespace DNDS::Cauchy
             DNDS_FIELD(maxGap, "Maximum physical point-to-surface projection distance");
         }
     };
+    struct TreeForegroundSettings
+    {
+        std::string domain;
+        std::vector<int> wallZones, farZones;
+        Vector3 solidPoint{};
+        real nodalDistanceError = 0;
+        DNDS_DECLARE_CONFIG(TreeForegroundSettings)
+        {
+            DNDS_FIELD(domain, "Stationary unstructured body");
+            DNDS_FIELD(wallZones, "Closed wall enclosing the solid kernel point");
+            DNDS_FIELD(farZones, "Exterior faces receiving background values");
+            DNDS_FIELD(solidPoint, "Interior point visible from every wall facet");
+            DNDS_FIELD(nodalDistanceError, "Additional absolute uncertainty in the supplied wall distances");
+        }
+    };
+    struct TreeOversetSettings
+    {
+        std::string background, placement = "retain", foregroundPolicy = "B";
+        std::vector<TreeForegroundSettings> foreground;
+        int interfaceZone = 10001, exposedWallZone = 0;
+        real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
+        bool forceCuts = false;
+        DNDS_DECLARE_CONFIG(TreeOversetSettings)
+        {
+            DNDS_FIELD(background, "Cartesian background domain");
+            config.field_array_of<TreeForegroundSettings>(&T::foreground, "foreground", "Ordered foreground domains");
+            DNDS_FIELD(placement, "Initial ownership", Config::enum_values({"retain", "weightedSFC"}));
+            DNDS_FIELD(forceCuts, "Apply the proposed weighted cuts regardless of current load");
+            DNDS_FIELD(foregroundPolicy, "Staircase A or repaired shared Q1 B", Config::enum_values({"A", "B"}));
+            DNDS_FIELD(interfaceZone, "Positive synthetic zone for BG fluid receivers");
+            DNDS_FIELD(exposedWallZone, "Physical wall BC for completely solid BG patches, zero rejects exposure");
+            DNDS_FIELD(overlap, "Stationary BG collar width");
+            DNDS_FIELD(clearance, "Minimum separation between active foregrounds");
+            DNDS_FIELD(loadTolerance, "Soft relative load trigger for joint cuts");
+            DNDS_FIELD(localityTolerance, "Soft remote support trigger for joint cuts");
+        }
+    };
     struct ConfigOverride
     {
         std::string pointer;
@@ -1121,6 +1158,7 @@ namespace DNDS::Cauchy
             TimeSettings time;
             OutputSettings output;
             std::vector<InterfaceSettings> interfaces;
+            std::optional<TreeOversetSettings> treeOverset;
         };
         /// Check a resolved domain before constructing collective resources.
         static void ValidateDomain(const DomainConfig &domain, int simulationSize);
@@ -1144,6 +1182,7 @@ namespace DNDS::Cauchy
         const TimeSettings &Time() const { return _data->time; }
         const OutputSettings &Output() const { return _data->output; }
         const std::vector<InterfaceSettings> &Interfaces() const { return _data->interfaces; }
+        const auto &TreeOverset() const { return _data->treeOverset; }
         bool RankLocalLinear() const { return _data->domains.front().settings.rankLocalLinear; }
         std::vector<DomainRankGroup> RankGroups() const;
     };

@@ -29,9 +29,8 @@ namespace DNDS::CFV
             if (!implicitAllActive)
             {
                 activeFaces.ValidateDevice(device);
-                DNDS_check_throw_info(activeFaces.ownedCells == mesh.ownedCells && activeFaces.localCells == mesh.localCells &&
-                                          activeFaces.receivers.RowCount() == 0,
-                                      "Cartesian numerical topology needs matching physical-solid activity without overset receivers");
+                DNDS_check_throw_info(activeFaces.ownedCells == mesh.ownedCells && activeFaces.localCells == mesh.localCells,
+                                      "Cartesian numerical topology needs matching active cell extents");
             }
         }
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const

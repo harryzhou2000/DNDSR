@@ -126,10 +126,13 @@ namespace DNDS::CFV
                                   "VR quadrature differs from prepared cell/face metrics");
             auto meshRead = geometry->Unstructured().mesh->AcquireRead(MeshReadRequirements::CellFlux());
             const auto mesh = meshRead.HostView();
+            const auto topologyRead = metrics.AcquireTopologyRead();
+            const auto topology = topologyRead.View();
             data = std::make_shared<Detail::ReconstructionData>(metrics, settings, capabilities);
             const bool needInverse = capabilities.sweeps || capabilities.localPreconditioner || capabilities.inverseDiagnostics;
             data->workPartition.emplace(metrics.CellWorkPartition());
-            data->coreRows = Runtime::RowSelectionShape::FromIndices(data->workPartition->Core(), metrics.NumCell());
+            const auto *eligible = metrics.OversetRows();
+            data->coreRows = Runtime::RowSelectionShape::FromIndices(eligible ? eligible->core : data->workPartition->Core(), metrics.NumCell());
             data->dependentRows = Runtime::RowSelectionShape::FromIndices(data->workPartition->HaloDependent(), metrics.NumCell());
             const int n = data->n, dim = geometry->dim, degree = settings.maxOrder;
             const Math::TaylorBasis polynomial(dim, degree);
@@ -178,12 +181,12 @@ namespace DNDS::CFV
             auto countStage = progress.Stage("VR/count-prefix");
             OMP::ForSetupRows(0, nCell, [&](index iCell)
             {
-                const auto faces = mesh.CellFaces(iCell);
+                const auto faces = topology.CellFaces(iCell);
                 index boundaries = 0;
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
                     const index iFace = faces[slot];
-                    if (mesh.CellFaceOther(iCell, iFace, rowsize(slot)) == UnInitIndex)
+                    if (topology.CellFaceOther(iCell, iFace, rowsize(slot)) == UnInitIndex)
                         boundaries = IndexBounds::Add<LocalIndex>(boundaries, faceOffset(iFace + 1, 0) - faceOffset(iFace, 0), "CFV boundary points per cell");
                 }
                 boundaryCounts[size_t(iCell)] = boundaries;
@@ -194,7 +197,7 @@ namespace DNDS::CFV
                 [](index, index) noexcept {}, "CFV reconstruction boundary point offsets");
             OMP::ForSetupRows(0, nFace, [&](index iFace)
             {
-                const auto parents = mesh.FaceCells(iFace);
+                const auto parents = topology.FaceCells(iFace);
                 active[size_t(iFace)] = (parents[0] >= 0 && parents[0] < nCell) ||
                                         (parents[1] >= 0 && parents[1] < nCell);
             });
@@ -368,8 +371,9 @@ namespace DNDS::CFV
                 SmallMatrix left, right, weighted, aL, aR, bLR, secondaryL, secondaryR;
                 tSmallCoords coords;
                 if (systems) std::fill(system[iFace].begin(), system[iFace].end(), 0.);
-                const auto parents = mesh.FaceCells(iFace);
-                const index iL = parents[0], iR = parents[1];
+                const auto parents = topology.FaceCells(iFace);
+                const bool reverse = parents[0] == UnInitIndex;
+                const index iL = parents[reverse], iR = parents[!reverse];
                 DNDS_check_throw_info(iL >= 0 && iL < mesh.NumCellProc() &&
                                           (iR == UnInitIndex || (iR >= 0 && iR < mesh.NumCellProc())), "VR stencil lacks face parent closure");
                 // Align curved boundary face normal with legacy faceMeanNorm (area-integrated normal).
@@ -407,7 +411,7 @@ namespace DNDS::CFV
                 auto weights = Math::ReconstructionOrderWeights(functional, dim, degree, area, distance, faceSpan);
                 if (iR == UnInitIndex)
                 {
-                    const auto override = settings.boundaryZoneWeights.find(mesh.GetFaceZone(iFace));
+                    const auto override = settings.boundaryZoneWeights.find(topology.GetFaceZone(iFace));
                     const auto &boundaryWeights = override == settings.boundaryZoneWeights.end() ? settings.boundaryDerivativeWeights : override->second;
                     for (int order = 0; order <= degree; ++order)
                         weights[order] *= settings.bcWeight * boundaryWeights[order];
@@ -459,6 +463,8 @@ namespace DNDS::CFV
                             bR.noalias() += right.row(0).transpose() * (diagonal[0] * point(iQ, 6));
                     }
                 }
+                if (reverse && faceSystem.a >= 0)
+                    aL.swap(aR);
                 if (faceSystem.a >= 0)
                 {
                     Eigen::Map<Matrix>(system[iFace].data() + faceSystem.a, n, n) = aL;
@@ -496,12 +502,12 @@ namespace DNDS::CFV
             OMP::ForSetupRows(0, nCell, [&](index iCell)
             {
                 index iEntry = offsets(iCell, 0);
-                const auto c2f = mesh.CellFaces(iCell);
+                const auto c2f = topology.CellFaces(iCell);
                 for (index slot = 0; slot < c2f.size(); ++slot, ++iEntry)
                 {
                     const auto iFace = c2f[slot];
                     entryBoundaryCounts[size_t(iEntry)] =
-                        mesh.CellFaceOther(iCell, iFace, rowsize(slot)) == UnInitIndex
+                        topology.CellFaceOther(iCell, iFace, rowsize(slot)) == UnInitIndex
                             ? faceOffset(iFace + 1, 0) - faceOffset(iFace, 0)
                             : 0;
                 }
@@ -524,15 +530,16 @@ namespace DNDS::CFV
                 Eigen::VectorXd rawVectorScratch(n);
                 index iEntry = offsets(iCell, 0), iBoundary = bOffsets(iEntry, 0);
                 A.setZero(n, n);
-                const auto c2f = mesh.CellFaces(iCell);
+                const auto c2f = topology.CellFaces(iCell);
+                if (!c2f.size()) A.setIdentity();
                 if (!imported)
                 {
                 for (index slot = 0; faceSystem.a >= 0 && slot < c2f.size(); ++slot)
                 {
                     const index iFace = c2f[slot];
-                    const int side = mesh.CellIsFaceBack(iCell, iFace, rowsize(slot)) ? 0 : 1;
+                    const int side = topology.CellIsFaceBack(iCell, iFace, rowsize(slot)) ? 0 : 1;
                     A += Eigen::Map<const Matrix>(system[iFace].data() + faceSystem.a + side * n * n, n, n);
-                    if (mesh.CellFaceOther(iCell, iFace, rowsize(slot)) == iCell &&
+                    if (topology.CellFaceOther(iCell, iFace, rowsize(slot)) == iCell &&
                         Detail::OtherFrameInCell(mesh, iFace, side).isApprox(tGPoint::Identity(), 1e-14))
                     {
                         const Eigen::Map<const Matrix> B(system[iFace].data() + faceSystem.b, n, n);
@@ -571,8 +578,8 @@ namespace DNDS::CFV
                 index boundaryOrdinal = 0;
                 for (index slot = 0; slot < c2f.size(); ++slot, ++iEntry)
                 {
-                    const index iFace = c2f[slot], other = mesh.CellFaceOther(iCell, iFace, rowsize(slot));
-                    const int side = mesh.CellIsFaceBack(iCell, iFace, rowsize(slot)) ? 0 : 1;
+                    const index iFace = c2f[slot], other = topology.CellFaceOther(iCell, iFace, rowsize(slot));
+                    const int side = topology.CellIsFaceBack(iCell, iFace, rowsize(slot)) ? 0 : 1;
                     faces(iEntry, 0) = iFace;
                     if (rawSweep && storage.faceCoupling)
                         faceSides(iEntry, 0) = uint8_t(side);

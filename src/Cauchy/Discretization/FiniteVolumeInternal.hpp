@@ -241,7 +241,9 @@ namespace DNDS::Cauchy
                                                     const DomainSettings &settings, const EquationSystem &equation,
                                                     Diagnostics::SetupProgress progress)
         {
-            const auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
+            auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
+            options.activity = geometry.Activity();
+            options.interfaceZone = geometry.InterfaceZone();
             return geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan
                                         {
                 if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)

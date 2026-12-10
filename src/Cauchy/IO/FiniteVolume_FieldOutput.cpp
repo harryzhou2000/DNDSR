@@ -19,7 +19,7 @@ namespace DNDS::Cauchy
         std::lock_guard<std::mutex> lock(boundaryOutputMutex.mutex);
         if (boundaryOutputGeometry)
             return boundaryOutputGeometry;
-        if (geometry.IsCartesian())
+        if (geometry.IsCartesian() || geometry.Activity())
         {
             std::vector<std::pair<int, std::string>> names;
             for (const auto zone : zoneIds)
@@ -32,7 +32,7 @@ namespace DNDS::Cauchy
                     names.emplace_back(zone, "");
             }
             boundaryOutputGeometry = std::make_shared<const BoundaryOutputGeometry>(
-                BoundaryOutputGeometry::FromCartesian(geometry, boundaryOutputRows, std::move(names)));
+                BoundaryOutputGeometry::FromActiveFaces(geometry, boundaryOutputRows, std::move(names)));
             return boundaryOutputGeometry;
         }
         const auto &mesh = geometry.UnstructuredOwner();

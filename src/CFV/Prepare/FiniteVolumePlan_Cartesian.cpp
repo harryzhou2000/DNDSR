@@ -96,7 +96,7 @@ namespace DNDS::CFV
                             std::abs(mesh.root.side * mesh.root.axes[1][axis]) < 1e-12,
                             "axisymmetric periodic transforms must preserve radius=y");
                 }
-                const auto activityRead = solid.Faces().AcquireRead();
+                const auto activityRead = (options.activity ? *options.activity : solid.Faces()).AcquireRead();
                 const CartesianNumericalTopologyView<dim> numerical{mesh, activityRead.View(), false};
                 numerical.ValidateDevice(R::Device::Host());
                 IndexBounds::Cast<LocalIndex>(mesh.localCells, "CFV Cartesian cell slots");
@@ -174,8 +174,8 @@ namespace DNDS::CFV
                         {
                             DNDS_check_throw_info(item.neighbor == UnInitIndex, "Cartesian physical wall retains a numerical neighbor");
                             DNDS_check_throw_info((item.kind == Kind::PhysicalBoundary && other == UnInitIndex) ||
-                                (item.kind == Kind::PhysicalSolid && other != UnInitIndex && !numerical.IsActive(other) && item.zone > 0),
-                                "Cartesian numerical incidence is not a physical boundary");
+                                ((item.kind == Kind::PhysicalSolid || (options.activity && item.kind == Kind::OversetHole)) && other != UnInitIndex && !numerical.IsActive(other) && item.zone > 0),
+                                "invalid Cartesian boundary incidence");
                         }
                     }
                 }
@@ -270,7 +270,7 @@ namespace DNDS::CFV
     {
         Validate();
         other.Validate();
-        if (!_data->dofs.Same(other._data->dofs))
+        if (!_data->dofs.Same(other._data->dofs) || _data->options.activity != other._data->options.activity)
             return false;
         return std::visit([](const auto &left, const auto &right) -> bool
                           {
@@ -281,13 +281,48 @@ namespace DNDS::CFV
             else
                 return left.solid.Publication() == right.solid.Publication(); }, _data->payload, other._data->payload);
     }
+    const OversetCellRows *FiniteVolumePlan::OversetRows() const
+    {
+        if (!_data->options.activity)
+            return nullptr;
+        (void)CellWorkPartition();
+        return &*_data->oversetRows;
+    }
+
     Geom::EntityWorkPartition FiniteVolumePlan::CellWorkPartition() const
     {
         Validate();
         std::call_once(_data->partitionOnce, [&]
                        {
+            if (const auto &activity = _data->options.activity)
+            {
+                const auto read = activity->AcquireRead();
+                const auto view = read.HostView();
+                Geom::EntityWorkPartition::DependencyRows dependencies{
+                    _data->cells, std::vector<std::vector<index>>(size_t(view.ownedCells))};
+                auto &rows = _data->oversetRows.emplace();
+                for (index cell=0; cell<view.ownedCells; ++cell)
+                {
+                    if (!view.IsActive(cell))
+                    {
+                        rows.inactive.push_back(cell);
+                        continue;
+                    }
+                    rows.all.push_back(cell);
+                    for (const auto &face : view.CellFaces(cell))
+                        if (face.neighbor != UnInitIndex)
+                            dependencies.rows[cell].push_back(face.neighbor);
+                }
+                _data->workPartition.emplace(Geom::EntityWorkPartition::Build(_data->cells,{dependencies},
+                    activity->Publication(),[activity]{activity->Validate();}));
+                for (auto cell : _data->workPartition->Core())
+                    if (view.IsActive(cell)) rows.core.push_back(cell);
+                rows.dependent = _data->workPartition->HaloDependent();
+                rows.allShape = R::RowSelectionShape::FromIndices(rows.all,view.ownedCells);
+                return;
+            }
             if (_data->workPartition) return;
-            _data->workPartition.emplace(std::visit([](const auto &payload) -> Geom::EntityWorkPartition
+            _data->workPartition.emplace(std::visit([&](const auto &payload) -> Geom::EntityWorkPartition
                                                   {
                 if constexpr (std::is_same_v<std::decay_t<decltype(payload)>, Detail::UnstructuredFiniteVolumeData>)
                     return Geom::EntityWorkPartition::CellNodeCell(*payload.mesh);

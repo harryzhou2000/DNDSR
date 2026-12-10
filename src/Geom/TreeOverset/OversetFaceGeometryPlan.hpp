@@ -43,12 +43,12 @@ namespace DNDS::Geom::TreeOverset
         /// A missing rule selects one exact center per receiver. A rule is
         /// local/read-only and may depend on the face. Its explicit layout ID
         /// belongs to the consumer; a changed rule requires a new layout.
-        static FaceSamplingLayout Build(ActiveAssembly<dim> active, uint64_t layoutId, Rule rule = {})
+        static FaceSamplingLayout Build(ActiveAssembly<dim> active, uint64_t layoutId, Rule rule = {}, bool meshFaceOrder = false)
         {
             const auto &epoch = active.AssemblyEpoch();
             const auto &overlay = epoch.Masks().Overlay();
             const auto context = overlay.Tree().Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 3>{epoch.Id(), layoutId, bool(rule)});
+            Setup::AgreeControl(context, std::array<uint64_t, 4>{epoch.Id(), layoutId, bool(rule), meshFaceOrder});
             std::shared_ptr<State> result;
             context->LocalStage([&]
                                 {
@@ -60,6 +60,9 @@ namespace DNDS::Geom::TreeOverset
                 {
                     if (domain<bodies && !active.Foreground()[domain]) continue;
                     const auto &cells=domain==bodies ? active.Background() : *active.Foreground()[domain];
+                    std::optional<MeshReadAccess> meshRead;
+                    if (meshFaceOrder && domain<bodies)
+                        meshRead.emplace(epoch.Foreground()[domain].mesh->AcquireRead(MeshReadRequirements::CellFlux()));
                     const auto read=cells.AcquireRead();
                     const auto view=read.HostView();
                     const auto bgRead=epoch.Background().AcquireRead();
@@ -69,7 +72,14 @@ namespace DNDS::Geom::TreeOverset
                         const auto receiver=view.receivers(row,0);
                         tSmallCoords coordinates;
                         Elem::ElemType faceType;
-                        if (domain<bodies)
+                        if (meshRead)
+                        {
+                            // CFV orders quadrature in the stored face frame, even on parent one.
+                            const auto view=meshRead->HostView();
+                            faceType=view.GetFaceElement(receiver.incidence.face).type;
+                            view.GetCoordsOnFace(receiver.incidence.face,coordinates);
+                        }
+                        else if (domain<bodies)
                         {
                             const auto &cell=epoch.Snapshots()[domain]->cells.at(size_t(receiver.cell));
                             Elem::Element element{cell.type};
@@ -138,13 +148,13 @@ namespace DNDS::Geom::TreeOverset
             : _layout(std::move(layout)), _donors(std::move(donors)) {}
 
     public:
-        static OversetFaceGeometryPlan Prepare(FaceSamplingLayout<dim> layout, real lambda, uint64_t timeId, size_t pointByteLimit = 65536)
+        static OversetFaceGeometryPlan Prepare(FaceSamplingLayout<dim> layout, real lambda, uint64_t timeId, size_t pointByteLimit = 65536, bool buildRoutes = true)
         {
             const auto context = layout.Active().AssemblyEpoch().Masks().Overlay().Tree().Context();
             std::vector<VolumeQuery> queries;
             context->LocalStage([&]
                                 { queries = layout.QueriesAt(lambda); });
-            auto donors = VolumeDonorPlan<dim>::Prepare(layout.Active(), std::move(queries), lambda, timeId, layout.Id(), pointByteLimit);
+            auto donors = VolumeDonorPlan<dim>::Prepare(layout.Active(), std::move(queries), lambda, timeId, layout.Id(), pointByteLimit, buildRoutes);
             return OversetFaceGeometryPlan(std::move(layout), std::move(donors));
         }
         const auto &Layout() const { return _layout; }

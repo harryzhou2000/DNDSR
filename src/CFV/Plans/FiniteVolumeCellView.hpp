@@ -7,11 +7,12 @@ namespace DNDS::CFV
 {
     /// Borrowed cell-only metrics for scalar, state and time operators. The
     /// enclosing FiniteVolumeRead retains the publication and its leases.
-    /// Unstructured cells keep their existing all-active contract.
+    /// A null eligibility pointer is the ordinary all-active mesh.
     struct StoredFiniteVolumeCellView
     {
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> volume;
         index ownedCells = 0;
+        const uint8_t *active = nullptr;
 
         void ValidateDevice(Runtime::Device device) const
         {
@@ -24,7 +25,7 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < NumCellProc());
-            return true;
+            return !active || active[cell] != 0;
         }
         DNDS_DEVICE_CALLABLE real GetCellVol(index cell) const { return volume(cell, 0); }
     };

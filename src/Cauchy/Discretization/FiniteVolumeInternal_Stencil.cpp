@@ -14,6 +14,12 @@ namespace DNDS::Cauchy
         if (!metrics.IsCartesian())
             topologyRead.emplace(metrics.AcquireTopologyRead());
         const auto metricRead = metrics.AcquireRead();
+        std::optional<Geom::TreeOverset::ActiveCellFaces::Read> active;
+        if (geometry.Activity())
+            active.emplace(geometry.Activity()->AcquireRead());
+        const auto *eligible = metrics.OversetRows();
+        const auto &coreCells = eligible ? eligible->core : partition.Core();
+        const auto activeView = active ? active->HostView() : Geom::TreeOverset::ActiveCellFacesView{};
         std::set<int> localZones;
         const auto build = [&](const auto &topology, const auto &metric)
         {
@@ -96,6 +102,8 @@ namespace DNDS::Cauchy
                     if constexpr (std::is_same_v<std::decay_t<decltype(topology)>, Geom::CellFaceIncidenceView>)
                         route.zone = topology.GetFaceZone(face);
                     else route.zone = topology.Incidence(cell, slot).zone;
+                    if (active && activeView.CellFaces(cell)[slot].kind == Geom::TreeOverset::ActiveFaceKind::OversetHole)
+                        route.internalInterfaceSide = topology.CellIsFaceBack(cell, face, slot) ? 0 : 1;
                     route.zoneSlot = zoneSlots.at(route.zone);
                     localZones.insert(route.zone);
                     route.mirror = mirrorZones.count(route.zone) != 0;
@@ -173,7 +181,7 @@ namespace DNDS::Cauchy
                     route.boundaryFace = static_cast<LocalIndex>(boundaryRanges.size());
                     route.boundaryBegin = stencil.quadratureBoundaryValues ? static_cast<LocalIndex>(boundaryLayout->quadratureRows) : FaceRouting::Absent;
                     boundaryRanges.push_back({static_cast<LocalIndex>(iFace), static_cast<LocalIndex>(boundaryLayout->quadratureRows),
-                                              static_cast<LocalIndex>(count), interface});
+                                              static_cast<LocalIndex>(count), interface, static_cast<LocalIndex>(iCell), route.zone});
                     const index begin = metric.FaceQuadratureBegin(iFace), end = metric.FaceQuadratureEnd(iFace);
                     const auto normal = receiver.normal;
                     real area = 0;
@@ -205,7 +213,7 @@ namespace DNDS::Cauchy
             };
             for (auto iAux : coreFaces)
                 (isInterface(iAux) ? interfaceFaces : independentFaces).push_back(iAux);
-            for (auto iCell : partition.Core())
+            for (auto iCell : coreCells)
             {
                 bool interface = false;
                 for (index entry = offsets[iCell]; entry < offsets[iCell + 1]; ++entry)
@@ -225,9 +233,9 @@ namespace DNDS::Cauchy
                 std::sort(output.begin(), output.end());
                 output.erase(std::unique(output.begin(), output.end()), output.end());
             };
-            collectFaces(partition.Core(), rhsCore);
+            collectFaces(coreCells, rhsCore);
             collectFaces(partition.HaloDependent(), rhsDependent);
-            stencil.rhsRegions = {R::RowSelectionShape::FromIndices(partition.Core(), owned),
+            stencil.rhsRegions = {R::RowSelectionShape::FromIndices(coreCells, owned),
                                  R::RowSelectionShape::FromIndices(partition.HaloDependent(), owned),
                                  R::RowSelectionShape::FromIndices(rhsCore, index(activeFaces.size())),
                                  R::RowSelectionShape::FromIndices(rhsDependent, index(activeFaces.size()))};
@@ -238,7 +246,7 @@ namespace DNDS::Cauchy
                     R::RowSelectionShape::FromIndices(cells, owned)};
             };
             setAuxiliaryRegion(AuxiliaryRegion::Independent, independentFaces, independentCells);
-            setAuxiliaryRegion(AuxiliaryRegion::Core, coreFaces, partition.Core());
+            setAuxiliaryRegion(AuxiliaryRegion::Core, coreFaces, coreCells);
             setAuxiliaryRegion(AuxiliaryRegion::InterfaceCore, interfaceFaces, interfaceCells);
             setAuxiliaryRegion(AuxiliaryRegion::Dependent, dependentFaces, partition.HaloDependent());
             IndexBounds::Cast<LocalIndex>(offsets[owned], "Cauchy cell-face incidence offsets", mpi.rank);
@@ -259,7 +267,14 @@ namespace DNDS::Cauchy
             publish(rhsCore, stencil.rhsCoreFaces, "rhsCoreFaces");
             publish(rhsDependent, stencil.rhsDependentFaces, "rhsDependentFaces");
             publish(cellAuxiliary, stencil.auxiliaryCellFaces, "auxiliaryCellFaces");
-            publish(partition.Core(), stencil.coreCells, "coreCells");
+            if (eligible && !eligible->inactive.empty())
+            {
+                stencil.rhsRegions.allCells = eligible->allShape;
+                if (eligible->allShape.form == R::RowSelectionForm::IndexList)
+                    publish(eligible->all,stencil.allCells,"activeCells");
+                publish(eligible->inactive,stencil.inactiveCells,"inactiveCells");
+            }
+            publish(coreCells, stencil.coreCells, "coreCells");
             publish(partition.HaloDependent(), stencil.dependentCells, "dependentCells");
             publish(independentFaces, stencil.auxiliaryInterfaceIndependentFaces, "auxiliaryInterfaceIndependentFaces");
             publish(interfaceFaces, stencil.auxiliaryInterfaceFaces, "auxiliaryInterfaceFaces");
@@ -283,7 +298,14 @@ namespace DNDS::Cauchy
             starts[i + 1] = IndexBounds::Add<int>(starts[i], counts[i], "Cauchy MPI zone displacements", mpi.rank);
         std::vector<int> global(size_t(starts.back()));
         MPI_Allgatherv(zones.data(), localCount, MPI_INT, global.data(), counts.data(), starts.data(), MPI_INT, metrics.Communicator());
-        boundary.ValidateUsed(std::set<int>(global.begin(), global.end()));
+        // A settled hole may remove every occurrence of a configured wall or far zone.
+        if (geometry.Activity())
+        {
+            for (const int zone : global)
+                boundary.At(zone);
+        }
+        else
+            boundary.ValidateUsed(std::set<int>(global.begin(), global.end()));
         hasPressureBoundary = std::any_of(global.begin(), global.end(), [&](int zone)
                                           {
             const auto kind = boundary.At(zone).kind;

@@ -30,9 +30,12 @@ namespace DNDS::Geom::TreeOverset
         ElementsGeometry::P1VolumePreparationSettings geometry;
         /// Empty selects unconfigured root sides for geometry-only runs.
         std::vector<int32_t> backgroundZones;
+        std::array<bool, 3> backgroundPeriodic{};
         DyadicTree::CutRule cutRule = DyadicTree::CutRule::NearestPrefix;
         /// Reference path for comparing candidate costs on retained updates.
         bool eagerPartition = false;
+        /// Request weighted cuts at initial setup even when current loads meet the targets.
+        bool forceInitialPartition = false;
     };
 
     /// Supplied world-space size support at a stationary update. The caller
@@ -381,6 +384,8 @@ namespace DNDS::Geom::TreeOverset
             const auto &source = prepared._source;
             const uint64_t id = source ? source->id + 1 : 0;
             std::array<int32_t, 2 * dim> zones{};
+            Cartesian::PeriodicAxes<dim> periodic;
+            std::copy_n(settings.backgroundPeriodic.begin(), dim, periodic.enabled.begin());
             context->LocalStage([&]
                                 {
                 if (!settings.backgroundZones.empty())
@@ -388,9 +393,9 @@ namespace DNDS::Geom::TreeOverset
                     DNDS_check_throw_info(settings.backgroundZones.size() == zones.size(), "expected one zone per BG root side");
                     std::copy(settings.backgroundZones.begin(), settings.backgroundZones.end(), zones.begin());
                 } });
-            Setup::AgreeControl(context, std::array<uint64_t, 9>{id, beginTime, endTime, foreground.size(), size.has_value(),
-                                                                 uint64_t(settings.ghostLayers), bool(checkpoint), uint64_t(settings.margins.foregroundPolicy),
-                                                                 size ? uint64_t(size->settings.balanceMode) : 0});
+            Setup::AgreeControl(context, std::array<uint64_t, 10>{id, periodic.Mask(), beginTime, endTime, foreground.size(), size.has_value(),
+                                                                  uint64_t(settings.ghostLayers), bool(checkpoint), uint64_t(settings.margins.foregroundPolicy),
+                                                                  size ? uint64_t(size->settings.balanceMode) : 0});
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(!source || source->id < UINT64_MAX - 1, "overset epoch overflow");
@@ -480,15 +485,16 @@ namespace DNDS::Geom::TreeOverset
             check("motion-admitted");
             const auto last = source ? source->lastMigration : std::optional<uint64_t>{};
             settings.partition.Agree(context);
-            Setup::AgreeControl(context, std::array<uint64_t, 2>{uint64_t(settings.cutRule), settings.eagerPartition});
+            const bool force = !source && settings.forceInitialPartition;
+            Setup::AgreeControl(context, std::array<uint64_t, 3>{uint64_t(settings.cutRule), settings.eagerPartition, force});
             const auto proposal = UnifiedPartition<dim>::Prepare(assembly, settings.weights, true, settings.cutRule,
                                                                  [&](const PlacementMetrics &current)
                                                                  {
-                                                                     return settings.eagerPartition ||
+                                                                     return force || settings.eagerPartition ||
                                                                             settings.partition.AssessCurrent(current, id, last).reason == PartitionReason::Requested;
                                                                  });
             counters.partitionPasses.push_back(proposal.Counters());
-            const auto decision = proposal.Decide(settings.partition, id, last);
+            const auto decision = proposal.Decide(settings.partition, id, last, force);
             check("placement-evaluated");
             context->Preflight(decision.action != PartitionAction::Reject, "overset proposal rejected by the configured placement policy");
             check("selected");
@@ -528,10 +534,10 @@ namespace DNDS::Geom::TreeOverset
                                           "actual migrated incidence violates hard locality target"); });
             }
             check("migrated");
-            const bool reuseBackground = source && source->cartesian.BoundaryZones() == zones &&
+            const bool reuseBackground = source && source->cartesian.BoundaryZones() == zones && source->cartesian.Periodic().Mask() == periodic.Mask() &&
                                          tree.PublicationIdentity() == source->assembly.Overlay().Tree().PublicationIdentity();
             Setup::AgreeControl(context, std::array<uint64_t, 1>{reuseBackground});
-            const auto background = reuseBackground ? source->backgroundCells : Cartesian::CartesianCellSpace<dim>::Build(Cartesian::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones));
+            const auto background = reuseBackground ? source->backgroundCells : Cartesian::CartesianCellSpace<dim>::Build(Cartesian::CartesianTreeMesh<dim>::Build(tree, root, nullptr, zones, periodic));
             context->LocalStage([&]
                                 {
                 prepared._candidateGuards = Guards(foreground);

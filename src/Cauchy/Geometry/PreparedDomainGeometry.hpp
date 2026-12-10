@@ -15,7 +15,7 @@ namespace DNDS::Cauchy
     };
 
     /// Prepared host geometry retained independently of numerical placement.
-    /// Unstructured input keeps its existing no-hole contract. Cartesian input
+    /// Optional active faces project the settled overset epoch. Cartesian input
     /// always supplies a matching solid publication, including all-fluid trees.
     /// Construction and validation are local; the caller coordinates setup.
     /// Copies retain the same source, not a second topology/metric cache.
@@ -25,6 +25,8 @@ namespace DNDS::Cauchy
         Source _source;
         std::optional<Runtime::VersionStamp> _unstructuredStamp;
         std::shared_ptr<const void> _publication;
+        std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> _active;
+        int _interfaceZone = 0;
         MPI_Comm _communicator = MPI_COMM_NULL;
 
     public:
@@ -41,6 +43,9 @@ namespace DNDS::Cauchy
         /// transfers, searches or synchronization. Source validation callbacks
         /// obey the corresponding Geom pure-local readiness contract.
         bool IsCurrent() const;
+        PreparedDomainGeometry WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone) const;
+        const auto &Activity() const { return _active; }
+        int InterfaceZone() const { return _interfaceZone; }
         /// Exact physical-domain identity, independent of numerical degree,
         /// DOF schema and placement. Stale or moved sources never compare equal.
         /// Cartesian identity includes the solid-mask publication, even when

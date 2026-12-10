@@ -34,7 +34,9 @@ namespace DNDS::CFV
                          { distance(row, 0) = 0; });
             OMP::ForSetupRows(0, plan.NumFaceProc(), [&](index iFace)
                               {
-                const auto parents = topology.FaceCells(iFace);
+                const auto raw = topology.FaceCells(iFace);
+                const bool reverse = raw[0] == UnInitIndex && raw[1] >= 0;
+                const std::array<index, 2> parents{raw[reverse], raw[!reverse]};
                 // Generic CFV permits outer ghost faces with unavailable parents.
                 // Cauchy requests full parent closure before metric preparation.
                 if (parents[0] < 0 || (parents[1] < 0 && parents[1] != UnInitIndex))
@@ -205,6 +207,11 @@ namespace DNDS::CFV
                 }
             data = std::make_shared<Detail::FiniteVolumeData>(mesh, intOrder, faceIntOrder, geomOrder, axisymmetric, communication);
             data->options = options;
+            if (options.activity)
+            {
+                auto &topology = data->Unstructured().topology;
+                topology = topology->ActiveProjection(*options.activity, options.interfaceZone);
+            }
             const index nCellProc = view.NumCellProc();
             data->Unstructured().cellVolume = R::Array<real>(R::RowLayout::Dense(nCellProc, 1));
             data->Unstructured().cellCent = R::Array<real>(R::RowLayout::Dense(nCellProc, 3));
@@ -420,8 +427,8 @@ namespace DNDS::CFV
         if (!options.wbapMirrorZones.empty())
         {
             // Every physical face counts toward the canonical boundary row, including excluded zones.
-            const auto read = mesh->AcquireRead(MeshReadRequirements::CellFlux());
-            const auto view = read.HostView();
+            const auto read = data->Unstructured().topology->AcquireRead();
+            const auto view = read.View();
             DNDS::SortUnique(options.wbapMirrorZones);
             std::vector<std::uint8_t> flags;
             std::vector<LocalIndex> starts(data->cells.NumOwned());
@@ -585,12 +592,16 @@ namespace DNDS::CFV
                 return;
             const auto meshRead = _data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
             const auto mesh = meshRead.HostView();
+            std::optional<Geom::TreeOverset::ActiveCellFaces::Read> active;
+            if (_data->options.activity)
+                active.emplace(_data->options.activity->AcquireRead());
+            const auto activity = active ? active->HostView() : Geom::TreeOverset::ActiveCellFacesView{};
             R::Array<LocalIndex> offsets(R::RowLayout::Dense(NumCell() + 1, 1));
             {
                 auto write = offsets.Write();
                 const auto values = write.View<R::FixedRows<1>>();
                 OMP::ExclusivePrefixRows<LocalIndex>(NumCell(),
-                    [&](index row) -> index { return index(mesh.CellFaces(row).size()); },
+                    [&](index row) -> index { return active ? index(activity.CellFaces(row).size()) : index(mesh.CellFaces(row).size()); },
                     [&](index row, index value) { values(row, 0) = value; },
                     "CFV owned cell-face incidence offsets");
             }
@@ -687,6 +698,7 @@ namespace DNDS::CFV
     FiniteVolumePlan FiniteVolumePlan::Placed(R::Device device, R::ExecutionContext context) const
     {
         Validate();
+        DNDS_check_throw_info(!_data->options.activity || device == R::Device::Host(), "overset metrics require CPU execution");
         if (device == Device())
         {
             DNDS_check_throw_info(context.device == device, "FV placement context differs from unchanged placement");

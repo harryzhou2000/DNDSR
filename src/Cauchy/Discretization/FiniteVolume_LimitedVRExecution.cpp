@@ -85,7 +85,7 @@ namespace DNDS::Cauchy
         const bool initializeInactive = !inactiveInitialized && metrics->VisitTyped([&](const auto &view)
                                                                                     {
             if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CFV::FiniteVolumeHostView>)
-                return false;
+                return view.active != nullptr;
             else
                 return view.activeFaces.owned.RowCount() < data.metrics.NumCell(); });
         if (initializeInactive)

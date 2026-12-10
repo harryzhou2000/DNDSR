@@ -20,9 +20,9 @@ namespace DNDS::CFV
         DNDS_check_throw_info(std::isfinite(leastSquares.areaPower) && std::isfinite(leastSquares.distancePower),
                               "least-squares weight exponents must be finite");
         auto metricRead = metrics.AcquireRead();
-        auto meshRead = mesh.AcquireRead(MeshReadRequirements::CellFlux());
+        auto meshRead = metrics.AcquireTopologyRead();
         DNDS_check_throw_info(mesh.Entities(EntityKind::Cell).SameOrder(metrics.Cells()), "gradient metrics and mesh orders differ");
-        const auto view = meshRead.HostView();
+        const auto view = meshRead.View();
         const auto geometry = metricRead.HostView();
         const int dim = metrics.Dimension();
         auto data = std::make_shared<Data>(metrics);
@@ -73,6 +73,7 @@ namespace DNDS::CFV
             index next = offsets(iCell, 0), nextBoundary = boundaryStarts(iCell, 0);
             const auto center = geometry.GetCellBary(iCell);
             const index count = offsets(iCell + 1, 0) - next;
+            if (!geometry.IsActive(iCell)) return;
             Eigen::MatrixXd design(count, dim), initial(dim, count);
             Eigen::VectorXd lengths(count);
             Eigen::MatrixXd correction = Eigen::MatrixXd::Identity(dim, dim);

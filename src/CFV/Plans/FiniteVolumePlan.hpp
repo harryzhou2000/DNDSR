@@ -1,4 +1,5 @@
 #pragma once
+#include "DNDS/Runtime/Array/RowSelection.hpp"
 #include "CFV/Plans/ReconstructionSweepLaunch.hpp"
 #include "CFV/Math/BoundaryFaceFlags.hpp"
 #include "CFV/Plans/WallDistanceSamples.hpp"
@@ -31,6 +32,10 @@
 
 namespace DNDS::Geom
 {
+    namespace TreeOverset
+    {
+        class ActiveCellFaces;
+    }
     class MeshReadAccess;
     class CellFaceIncidenceRead;
     class UnstructuredMeshSnapshot;
@@ -160,6 +165,7 @@ namespace DNDS::CFV
         BoundaryFaceFlagsView boundaryFlags;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> facePenaltyDistances;
         bool hasFacePenaltyDistances = false;
+        const uint8_t *active = nullptr;
         /// Host launcher validation, once before the numerical loop/launch.
         void ValidateDevice(Runtime::Device device) const
         {
@@ -172,7 +178,7 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < NumCellProc());
-            return true;
+            return !active || active[cell] != 0;
         }
         DNDS_DEVICE_CALLABLE real GetCellVol(index iCell) const { return cellVolume(iCell, 0); }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetCellCent(index iCell) const
@@ -270,7 +276,7 @@ namespace DNDS::CFV
                               {
                 using View = std::decay_t<decltype(view)>;
                 if constexpr (std::is_same_v<View, FiniteVolumeHostView>)
-                    return std::forward<F>(fn)(StoredFiniteVolumeCellView{view.cellVolume, _ownedCells});
+                    return std::forward<F>(fn)(StoredFiniteVolumeCellView{view.cellVolume, _ownedCells, view.active});
                 else if constexpr (std::is_same_v<View, CartesianFiniteVolumeView<2>>)
                     return std::forward<F>(fn)(CartesianFiniteVolumeCellView<2>{CartesianCellGeometryView<2>::From(view.mesh, view.axisymmetric), view.activeFaces.active});
                 else
@@ -305,6 +311,17 @@ namespace DNDS::CFV
         /// Requests of the same order are merged, retaining only requested
         /// columns and the largest parent range. No request allocates no rule.
         std::vector<CellQuadratureRequest> cellQuadratures;
+        /// Settled CPU activity preserves all material rows and original face slots.
+        std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> activity;
+        int interfaceZone = 0;
+    };
+
+    /// Active numerical rows in material order. Keep the full work partition
+    /// for storage, permutations, and zero publication on inactive rows.
+    struct OversetCellRows
+    {
+        std::vector<index> all, core, dependent, inactive;
+        Runtime::RowSelectionShape allShape;
     };
 
     /// Immutable metric publication; copies share Runtime buffers and mesh/order
@@ -426,6 +443,7 @@ namespace DNDS::CFV
         /// their actual dependency partition. No MPI is posted here; device
         /// placement shares a partition prepared on the host.
         Geom::EntityWorkPartition CellWorkPartition() const;
+        const OversetCellRows *OversetRows() const;
         FVField BuildField(index width) const;
         /// Uniform physical prototype on this plan's device; derive owned/ghost
         /// pitches independently. Like the width overload, placement follows

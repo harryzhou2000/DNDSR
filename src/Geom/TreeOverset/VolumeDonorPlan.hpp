@@ -58,7 +58,7 @@ namespace DNDS::Geom::TreeOverset
 
     public:
         static VolumeDonorPlan Prepare(ActiveAssembly<dim> active, std::vector<VolumeQuery> queries,
-                                       real lambda, uint64_t timeId, uint64_t layoutId, size_t pointByteLimit = 65536)
+                                       real lambda, uint64_t timeId, uint64_t layoutId, size_t pointByteLimit = 65536, bool buildRoutes = true)
         {
             const auto &epoch = active.AssemblyEpoch();
             const auto &assembly = epoch.Masks();
@@ -66,7 +66,7 @@ namespace DNDS::Geom::TreeOverset
             const auto &tree = overlay.Tree();
             const auto context = tree.Context();
             const auto bodies = epoch.Foreground().size();
-            Setup::AgreeControl(context, std::array<uint64_t, 6>{epoch.Id(), RealBits(lambda), timeId, layoutId, bodies, pointByteLimit});
+            Setup::AgreeControl(context, std::array<uint64_t, 7>{epoch.Id(), RealBits(lambda), timeId, layoutId, bodies, pointByteLimit, buildRoutes});
             std::shared_ptr<State> result;
             std::vector<ElementsGeometry::RigidPose> poses;
             std::vector<DyadicTree::LatticeBox<dim>> boxes;
@@ -288,7 +288,9 @@ namespace DNDS::Geom::TreeOverset
                         DNDS_check_throw_info(location.donorDomain!=UINT32_MAX,"required fluid volume query has no active FG-BG donor");
                         ++result->counters.fluidQueries;
                     } });
-            for (size_t domain = 0; domain <= bodies; ++domain)
+            // A multi-domain consumer may need its own rank translation and one
+            // return channel per directed connection.
+            for (size_t domain = 0; buildRoutes && domain <= bodies; ++domain)
             {
                 std::vector<DonorPointMatch> matches;
                 std::optional<EntitySpace> donorCells;

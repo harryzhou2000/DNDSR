@@ -17,6 +17,7 @@ namespace DNDS::CFV
         Runtime::ArrayView<const real, false, Runtime::FixedRows<3>> points;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> weights;
         bool coordinates = false, weighted = false;
+        const uint8_t *active = nullptr;
         DNDS_DEVICE_CALLABLE index ParentCount() const { return layout.ParentCount(); }
         DNDS_DEVICE_CALLABLE index TotalSamples() const { return layout.TotalSamples(); }
         DNDS_DEVICE_CALLABLE index Begin(index cell) const
@@ -34,7 +35,7 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < ParentCount());
-            return true;
+            return !active || active[cell] != 0;
         }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetPoint(index q) const
         {

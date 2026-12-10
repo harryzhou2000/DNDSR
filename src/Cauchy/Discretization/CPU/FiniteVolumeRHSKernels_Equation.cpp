@@ -59,6 +59,26 @@ namespace DNDS::Cauchy::CPU
 
     }
     template <class Stencil>
+    static void ClearHoleResiduals(const EquationRHSRequestT<Stencil> &request, EquationLayoutView<real> destination,
+                                   EquationLayoutView<real> low, CFV::ReconstructionRegion region)
+    {
+        if (region == CFV::ReconstructionRegion::HaloDependent)
+            return;
+        const auto holes = request.stencil.inactiveCells;
+        if (!holes.RowCount())
+            return;
+        const auto highRows = destination.View();
+        const auto lowRows = low.View();
+        for (index row = 0; row < holes.RowCount(); ++row)
+            for (int j = 0; j < request.width; ++j)
+            {
+                highRows(holes(row, 0), j) = 0;
+                if (request.produceLow)
+                    lowRows(holes(row, 0), j) = 0;
+            }
+    }
+
+    template <class Stencil>
     NumericalResult<index> EvaluateEquationFlux(const EquationRHSRequestT<Stencil> &request, const EquationSystem &equation,
                                                 const BoundaryPointOperator &boundary, const Riemann::RiemannFlux &flux,
                                                 PointEvaluator &worker, EquationLayoutView<const real> owned,
@@ -68,6 +88,7 @@ namespace DNDS::Cauchy::CPU
         if (!BuiltForEquation(equation.IsACM(), request.dimension))
             return NumericalStatus{NumericalError::UnsupportedRequest};
         EquationRHSPointScratch scratch(request.width, request.species, request.produceLow);
+        ClearHoleResiduals(request, destination, lowDestination, region);
         const auto run = SelectFlux(request, equation, owned, remote, destination, lowDestination);
         const auto phase = [&](bool faces)
         {
@@ -91,6 +112,7 @@ namespace DNDS::Cauchy::CPU
             return NumericalStatus{NumericalError::UnsupportedRequest};
         if (workers.empty())
             return NumericalStatus{NumericalError::InvalidInput};
+        ClearHoleResiduals(request, destination, lowDestination, region);
         const auto run = SelectFlux(request, equation, owned, remote, destination, lowDestination);
         index fallbacks = 0;
         // A face value may serve cells in several worker ranges. Complete

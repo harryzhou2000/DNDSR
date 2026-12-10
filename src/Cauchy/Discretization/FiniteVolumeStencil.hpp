@@ -92,12 +92,13 @@ namespace DNDS::Cauchy
         LocalIndex boundaryBegin = Absent;
         int zone = 0;
         bool mirror = false;
+        int8_t internalInterfaceSide = -1;
     };
     static_assert(std::is_trivially_copyable_v<FaceRouting>);
 
     struct RHSRegionShapes
     {
-        Runtime::RowSelectionShape coreCells, dependentCells, coreFaces, dependentFaces;
+        Runtime::RowSelectionShape coreCells, dependentCells, coreFaces, dependentFaces, allCells;
     };
 
     enum class AuxiliaryRegion
@@ -131,7 +132,7 @@ namespace DNDS::Cauchy
         Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> jacobianOffsets, auxiliaryCellOffsets;
         Indices stencilFaces, auxiliaryCoreFaces, auxiliaryDependentFaces,
             rhsCoreFaces, rhsDependentFaces, auxiliaryCellFaces,
-            coreCells, dependentCells,
+            coreCells, dependentCells, allCells, inactiveCells,
             auxiliaryInterfaceIndependentFaces, auxiliaryInterfaceFaces,
             interfaceIndependentCells, interfaceCoreCells;
         RHSRegionShapes rhsRegions;
@@ -141,13 +142,13 @@ namespace DNDS::Cauchy
         DNDS_DEVICE_CALLABLE const Topology &NumericalTopology() const { return topology; }
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
         {
-            if constexpr (std::is_same_v<Topology, Geom::CellFaceIncidenceView>)
-                return true;
-            else
-                return topology.IsActive(cell);
+            return metric.IsActive(cell);
         }
         DNDS_DEVICE_CALLABLE int EvaluationSide(index face) const
         {
+            const int cut = routing(face, 0).internalInterfaceSide;
+            if (cut >= 0)
+                return cut;
             const auto parents = topology.FaceCells(face);
             return parents[0] != UnInitIndex ? 0 : parents[1] != UnInitIndex ? 1
                                                                              : -1;
@@ -174,7 +175,8 @@ namespace DNDS::Cauchy
         LocalRowSelection RHSRows(CFV::ReconstructionRegion region, bool face, index owned) const
         {
             if (region == CFV::ReconstructionRegion::All)
-                return {Runtime::RowSelectionShape::AllRows(face ? stencilFaces.RowCount() : owned), {}};
+                return face || inactiveCells.RowCount() == 0 ? LocalRowSelection{Runtime::RowSelectionShape::AllRows(face ? stencilFaces.RowCount() : owned), {}}
+                                                             : LocalRowSelection{rhsRegions.allCells, allCells};
             if (region == CFV::ReconstructionRegion::Core)
                 return face ? LocalRowSelection{rhsRegions.coreFaces, rhsCoreFaces}
                             : LocalRowSelection{rhsRegions.coreCells, coreCells};
@@ -187,7 +189,7 @@ namespace DNDS::Cauchy
             Runtime::ValidateViewDevices(device, topology, metric, routing, columns, viscousDistance,
                                          jacobianOffsets, stencilFaces, auxiliaryCoreFaces, auxiliaryDependentFaces, rhsCoreFaces,
                                          rhsDependentFaces, auxiliaryCellOffsets, auxiliaryCellFaces,
-                                         coreCells, dependentCells, auxiliaryInterfaceIndependentFaces, auxiliaryInterfaceFaces,
+                                         coreCells, dependentCells, allCells, inactiveCells, auxiliaryInterfaceIndependentFaces, auxiliaryInterfaceFaces,
                                          interfaceIndependentCells, interfaceCoreCells);
         }
         DNDS_DEVICE_CALLABLE index IncidenceNumber() const
@@ -224,7 +226,7 @@ namespace DNDS::Cauchy
                                    : Geom::tPoint::Zero();
             FiniteVolumeDetail::SampleRecord result{};
             result.cell = parents[side];
-            result.other = parents[1 - side];
+            result.other = route.internalInterfaceSide >= 0 ? UnInitIndex : parents[1 - side];
             result.point = iPoint;
             result.zoneSlot = route.zoneSlot;
             result.side = side;
@@ -321,6 +323,8 @@ namespace DNDS::Cauchy
             rhsCoreFaces{Runtime::RowLayout::Dense(0, 1)},
             rhsDependentFaces{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryCellFaces{Runtime::RowLayout::Dense(0, 1)},
+            allCells{Runtime::RowLayout::Dense(0, 1)},
+            inactiveCells{Runtime::RowLayout::Dense(0, 1)},
             coreCells{Runtime::RowLayout::Dense(0, 1)},
             dependentCells{Runtime::RowLayout::Dense(0, 1)},
             auxiliaryInterfaceIndependentFaces{Runtime::RowLayout::Dense(0, 1)},
@@ -384,6 +388,8 @@ namespace DNDS::Cauchy
                     view.auxiliaryCellOffsets = view.jacobianOffsets;
                     view.auxiliaryCellFaces = capture(s.auxiliaryCellFaces);
                     view.rhsRegions = s.rhsRegions;
+                    view.allCells = capture(s.allCells);
+                    view.inactiveCells = capture(s.inactiveCells);
                     view.coreCells = capture(s.coreCells);
                     view.dependentCells = capture(s.dependentCells);
                     view.auxiliaryInterfaceIndependentFaces = capture(s.auxiliaryInterfaceIndependentFaces);
@@ -501,6 +507,8 @@ namespace DNDS::Cauchy
             place(rhsCoreFaces, result.rhsCoreFaces, "rhsCoreFaces");
             place(rhsDependentFaces, result.rhsDependentFaces, "rhsDependentFaces");
             place(auxiliaryCellFaces, result.auxiliaryCellFaces, "auxiliaryCellFaces");
+            place(allCells, result.allCells, "allCells");
+            place(inactiveCells, result.inactiveCells, "inactiveCells");
             place(coreCells, result.coreCells, "coreCells");
             place(dependentCells, result.dependentCells, "dependentCells");
             place(auxiliaryInterfaceIndependentFaces, result.auxiliaryInterfaceIndependentFaces, "auxiliaryInterfaceIndependentFaces");

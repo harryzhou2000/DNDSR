@@ -315,9 +315,9 @@ namespace DNDS::CFV::Detail
                         // Root label zero is a valid CFV packet label. Solver
                         // BC assignment is independent of this numerical plan.
                         DNDS_check_throw_info(((role == Kind::PhysicalBoundary && zone >= 0) ||
-                                               (role == Kind::PhysicalSolid && zone > 0)) &&
+                                               ((role == Kind::PhysicalSolid || role == Kind::OversetHole) && zone > 0)) &&
                                                   !Geom::FaceIDIsPeriodic(zone),
-                                              "Cartesian reconstruction requires nonnegative root labels and positive solid-wall labels");
+                                              "Cartesian reconstruction requires nonnegative root labels and positive wall and interface labels");
                         zones.insert(zone);
                     }
             }

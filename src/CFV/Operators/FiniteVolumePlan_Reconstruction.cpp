@@ -116,8 +116,11 @@ namespace DNDS::CFV
                                       const ReconstructionWorkspace &work, ReconstructionRegion region)
                 : data(std::move(values)), mesh(std::move(meshRead)), vectorStarts(work.periodicVectorStarts)
             {
-                const auto &rows = region == ReconstructionRegion::Core ? data->workPartition->Core() : data->workPartition->HaloDependent();
-                selection.rows.shape = region == ReconstructionRegion::All    ? R::RowSelectionShape::AllRows(data->metrics.NumCell())
+                const auto *active = data->metrics.OversetRows();
+                const auto &rows = region == ReconstructionRegion::Core            ? (active ? active->core : data->workPartition->Core())
+                                   : region == ReconstructionRegion::All && active ? active->all
+                                                                                   : data->workPartition->HaloDependent();
+                selection.rows.shape = region == ReconstructionRegion::All    ? (active ? active->allShape : R::RowSelectionShape::AllRows(data->metrics.NumCell()))
                                        : region == ReconstructionRegion::Core ? data->coreRows
                                                                               : data->dependentRows;
                 if (selection.rows.shape.form == R::RowSelectionForm::IndexList)

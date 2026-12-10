@@ -221,6 +221,11 @@ namespace DNDS::Cauchy
         for (const auto *section : {"time", "output", "restart"})
             if (input.contains(section))
                 Merge(data->root[section], input[section], std::string("/") + section, "solver override", data->provenance);
+        if (input.contains("treeOverset"))
+        {
+            data->root["treeOverset"] = input.at("treeOverset").get<TreeOversetSettings>();
+            Origin(data->root["treeOverset"], "/treeOverset", "solver override", data->provenance);
+        }
         if (input.contains("interfaces"))
         {
             DNDS_check_throw_info(input["interfaces"].is_array(), "interfaces must be an array of directed connections");
@@ -468,6 +473,80 @@ namespace DNDS::Cauchy
             const auto condition = boundaries.find(std::to_string(connection.receiverZone));
             DNDS_check_throw_info(condition != boundaries.end() && condition->second.kind == "interface", "receiver zone must have an interface boundary condition");
             data->interfaces.push_back(std::move(connection));
+        }
+        if (data->root.contains("treeOverset"))
+        {
+            const auto &group = data->treeOverset.emplace(data->root.at("treeOverset").get<TreeOversetSettings>());
+            const auto bg = domainIndices.at(group.background);
+            auto &background = data->domains.at(bg);
+            const bool joint = group.placement == "weightedSFC";
+            DNDS_check_throw_info(!group.foreground.empty() && background.settings.mesh.kind == "cartesian" &&
+                                      (joint || (group.placement == "retain" && !group.forceCuts)) &&
+                                      (group.foregroundPolicy == "A" || group.foregroundPolicy == "B") &&
+                                      group.interfaceZone > 0 && group.exposedWallZone >= 0 && group.interfaceZone != group.exposedWallZone,
+                                  "treeOverset requires a Cartesian background, foregrounds and valid placement, policy and zones");
+            for (real value : {group.clearance, group.overlap, group.loadTolerance, group.localityTolerance})
+                DNDS_check_throw_info(std::isfinite(value) && value >= 0, "invalid treeOverset margin or tolerance");
+            DNDS_check_throw_info(!joint || background.placement.ranks.size() == size_t(size),
+                                  "weightedSFC requires the supplied common communicator on every mesh");
+            DNDS_check_throw_info(!interfaceCadence || *interfaceCadence == "nonlinearIteration",
+                                  "overset and surface connections require a common nonlinearIteration cadence");
+            DNDS_check_throw_info(data->time.method != "ditr", "static overset requires a single stage slot");
+            auto reference = Json(background.settings.equation);
+            reference.erase("acmPressureMean");
+            const auto admit = [&](index d, const std::vector<int> &zones)
+            {
+                auto &domain = data->domains.at(d);
+                auto &settings = domain.settings;
+                auto equation = Json(settings.equation);
+                equation.erase("acmPressureMean");
+                DNDS_check_throw_info(equation == reference && settings.mesh.dimension == background.settings.mesh.dimension &&
+                                          settings.motion.angularVelocity == Vector3{} && settings.motion.translationVelocity == Vector3{} &&
+                                          !settings.implicit.multigrid.levels && !settings.bodyForcing.enabled &&
+                                          settings.equation.rans.model == "none" &&
+                                          (settings.equation.system == "incompressibleACM" || settings.equation.eos == "perfectGas"),
+                                      "treeOverset requires stationary laminar ACM or perfect gas domains with common units and dimension");
+                DNDS_check_throw_info(!joint || domain.placement.ranks == background.placement.ranks,
+                                      "weightedSFC requires identical ordered rank groups");
+                for (int zone : zones)
+                {
+                    DNDS_check_throw_info(zone > 0 && receivers.emplace(domain.placement.name, zone).second, "duplicate treeOverset receiver zone");
+                    const auto key = std::to_string(zone);
+                    auto [it, inserted] = settings.boundaries.try_emplace(key);
+                    if (inserted)
+                    {
+                        it->second.kind = "interface";
+                        auto &value = data->root["domains"][d]["settings"]["boundaries"][key];
+                        value = it->second;
+                        Origin(value, "/domains/" + std::to_string(d) + "/settings/boundaries/" + key, "treeOverset receiver", data->provenance);
+                    }
+                    DNDS_check_throw_info(it->second.kind == "interface", "treeOverset receiver conflicts with a physical BC");
+                }
+            };
+            admit(bg, {group.interfaceZone});
+            const auto requireWall = [&](index domain, int zone)
+            {
+                const auto &conditions = data->domains.at(domain).settings.boundaries;
+                const auto it = conditions.find(std::to_string(zone));
+                DNDS_check_throw_info(zone > 0 && it != conditions.end() && (it->second.kind == "slipWall" || it->second.kind == "noSlipWall"),
+                                      "treeOverset wall needs a positive zone with a wall condition");
+            };
+            if (group.exposedWallZone)
+                requireWall(bg, group.exposedWallZone);
+            std::set<index> members{bg};
+            for (const auto &body : group.foreground)
+            {
+                const auto d = domainIndices.at(body.domain);
+                DNDS_check_throw_info(members.insert(d).second && data->domains[d].settings.mesh.kind == "unstructured" &&
+                                          !body.wallZones.empty() && !body.farZones.empty() &&
+                                          std::isfinite(body.nodalDistanceError) && body.nodalDistanceError >= 0,
+                                      "treeOverset requires distinct unstructured foregrounds with wall and far zones");
+                for (real x : body.solidPoint)
+                    DNDS_check_throw_info(std::isfinite(x), "invalid interior solid point");
+                for (int wall : body.wallZones)
+                    requireWall(d, wall);
+                admit(d, body.farZones);
+            }
         }
         for (const auto &domain : data->domains)
             for (const auto &[zone, condition] : domain.settings.boundaries)

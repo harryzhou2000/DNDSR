@@ -421,6 +421,17 @@ namespace DNDS::Cauchy::CPU
             }
             return {};
         };
+        if (region != CFV::ReconstructionRegion::HaloDependent)
+        {
+            const auto holes = request.stencil.inactiveCells;
+            for (index row = 0; row < holes.RowCount(); ++row)
+                for (int j = 0; j < 5; ++j)
+                {
+                    result(holes(row, 0), j) = 0;
+                    if (produceLow)
+                        lowOutput(holes(row, 0), j) = 0;
+                }
+        }
         const auto rows = request.stencil.RHSRows(region, false, request.ownedCells);
         const index count = rows.RowCount();
         // Optional face diagnostics currently revisit a shared face from both

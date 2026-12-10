@@ -15,11 +15,14 @@ namespace DNDS::Geom::TreeOverset
         enum class Kind : uint8_t
         {
             Overset,
-            PhysicalSolid
+            PhysicalSolid,
+            Classified
         };
         Kind kind = Kind::Overset;
         uint64_t identity = 0;
+        /// Classified returns zero for a fluid donor and a positive wall zone otherwise.
         std::function<int32_t(index activeCell, index face, index inactiveCell)> physicalZone;
+        int32_t oversetZone = 0;
     };
 
     /// Immutable topology/mask projection, with a native EntitySpace and one

@@ -9,6 +9,10 @@
 
 namespace DNDS::Geom
 {
+    namespace TreeOverset
+    {
+        class ActiveCellFaces;
+    }
     class CellFaceIncidenceStorage;
 
     /** @brief Read scope for canonical cell/face incidence on one backend.
@@ -55,6 +59,8 @@ namespace DNDS::Geom
 
     public:
         static CellFaceIncidenceStorage Capture(std::shared_ptr<UnstructuredMesh> source);
+        /// Project the current active domain without mutating material connectivity.
+        CellFaceIncidenceStorage ActiveProjection(const TreeOverset::ActiveCellFaces &activity, int interfaceZone) const;
         CellFaceIncidenceStorage Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
         CellFaceIncidenceRead AcquireRead() const;
         CellFaceIncidenceRead AcquireRead(Runtime::ExecutionContext context) const;

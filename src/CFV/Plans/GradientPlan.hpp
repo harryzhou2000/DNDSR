@@ -93,7 +93,7 @@ namespace DNDS::CFV
             Detail::ReconstructionRegionRows regionRows;
             std::variant<Stored, CartesianPayload> backend;
             index boundaryCount = 0;
-            Data(FiniteVolumePlan plan) : metrics(std::move(plan)), partition(metrics.CellWorkPartition()), regionRows(partition, metrics.NumCell()), backend(Stored{}) {}
+            Data(FiniteVolumePlan plan) : metrics(std::move(plan)), partition(metrics.CellWorkPartition()), regionRows(partition, metrics.NumCell(), metrics.OversetRows()), backend(Stored{}) {}
             bool IsCartesian() const { return std::holds_alternative<CartesianPayload>(backend); }
             Stored &Unstructured()
             {

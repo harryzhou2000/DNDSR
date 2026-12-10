@@ -66,6 +66,8 @@ namespace DNDS::Cauchy
         const int observedWorkers = Diagnostics::SetupProgress::ObservedWorkers(requestedWorkers);
         const int ingressWorkers = OMP::IngressThreads();
         const int observedIngress = Diagnostics::SetupProgress::ObservedWorkers(ingressWorkers);
+        std::vector<std::optional<PreparedDomainGeometry>> sources(_domains.size());
+        std::vector<std::optional<Diagnostics::SetupProgress>> progressByDomain(_domains.size());
         for (auto iDomain : _placement.LocalDomains())
         {
             const auto &domain = _config.Domains()[iDomain];
@@ -123,6 +125,15 @@ namespace DNDS::Cauchy
                     "factory geometry communicator differs from its assigned domain"); }, "invalid domain factory geometry on another rank");
             if (factory)
                 _setupTimings[iDomain].meshIngress = MPI_Wtime() - started;
+            sources[iDomain].emplace(std::move(geometry));
+            progressByDomain[iDomain].emplace(std::move(progress));
+        }
+        auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset);
+        for (auto iDomain : _placement.LocalDomains())
+        {
+            const auto &domain = _config.Domains()[iDomain];
+            auto &geometry = *sources[iDomain];
+            auto &progress = *progressByDomain[iDomain];
             const real domainStarted = MPI_Wtime();
             _domains[iDomain] = std::make_unique<Domain>(
                 domain.placement.name, std::move(geometry), domain.settings,
@@ -131,7 +142,7 @@ namespace DNDS::Cauchy
         }
         if (_domains.size() == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
             _controlReductions = _domains[0]->Discretization().Reductions();
-        if (!_config.Interfaces().empty())
+        if (!_config.Interfaces().empty() || _config.TreeOverset())
         {
             std::vector<std::optional<FiniteVolume>> local(_domains.size());
             std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>>
@@ -143,7 +154,7 @@ namespace DNDS::Cauchy
                     workers[iDomain] = _domains[iDomain]->ChemicalWorkers();
                 }
             _interfaces = std::make_unique<InterfaceCoupling>(
-                _config, _placement.ControlContext(), local, workers);
+                _config, _placement.ControlContext(), local, workers, std::move(volume));
             _pressureGauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, _domains);
 
             // Establish accepted-time traces before CFL/diagnostics or the

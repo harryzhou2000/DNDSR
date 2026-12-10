@@ -20,7 +20,7 @@ namespace DNDS::Cauchy
         R::Array<uint8_t> holes;
         Geom::VTKHDFArrayList cellArrays;
         MPI_Comm sourceCommunicator = MPI_COMM_NULL;
-        bool includeHoles;
+        bool includeHoles, hasForegroundMask = false;
         R::Array<real> fields;
         std::vector<std::string> names;
         std::shared_ptr<const BoundaryOutputGeometry> boundary;
@@ -50,6 +50,15 @@ namespace DNDS::Cauchy
                 if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
                 {
                     mesh = source;
+                    if (geometry.Activity())
+                    {
+                        hasForegroundMask = true;
+                        const auto active = geometry.Activity()->AcquireRead();
+                        const auto view = active.HostView();
+                        holes = R::Array<uint8_t>(R::RowLayout::Dense(view.ownedCells,1));
+                        auto write = holes.Write();
+                        for (index i=0;i<view.ownedCells;++i) write.View()(i,0) = !view.IsActive(i);
+                    }
                     read.emplace(mesh->AcquireRead(Requirements(*mesh)));
                     settings = mesh->hdf5OutSetting;
                     DNDS_check_throw_info(fields.RowCount() == mesh->NumCell(), "visualization volume field shape differs");
@@ -60,7 +69,7 @@ namespace DNDS::Cauchy
                     const index rows = source.space.Mesh().Topology().OwnedCount();
                     DNDS_check_throw_info(fields.RowCount() == rows, "Cartesian visualization volume field shape differs");
                     holes = R::Array<uint8_t>(R::RowLayout::Dense(rows, 1));
-                    const auto solidRead = source.solid.AcquireRead();
+                    const auto solidRead = (geometry.Activity() ? *geometry.Activity() : source.solid.Faces()).AcquireRead();
                     const auto solid = solidRead.HostView();
                     auto holeWrite = holes.Write();
                     for (index row = 0; row < rows; ++row) holeWrite.View()(row, 0) = !solid.IsActive(row);
@@ -167,8 +176,26 @@ namespace DNDS::Cauchy
         { return values(iCell, i); };
         const OutputMeasurement files("visualization_files");
         if (data.mesh)
+        {
+            Geom::VTKHDFExtraFields volumeExtra;
+            std::vector<uint8_t> mask, hidden;
+            if (data.hasForegroundMask)
+            {
+                const auto holes = data.holes.Read();
+                mask.resize(data.holes.RowCount());
+                for (size_t i = 0; i < mask.size(); ++i)
+                    mask[i] = holes.View()(i, 0);
+                volumeExtra.cellBytes.emplace_back("Hole", SpanView<const uint8_t>(mask.data(), index(mask.size())));
+                if (!data.includeHoles)
+                {
+                    for (auto hole : mask)
+                        hidden.push_back(hole ? 32 : 0);
+                    volumeExtra.cellBytes.emplace_back("vtkGhostType", SpanView<const uint8_t>(hidden.data(), index(hidden.size())));
+                }
+            }
             data.mesh->PrintParallelVTKHDFDataArray(prefix, "", int(data.names.size()), 0, 0, 0,
-                                                    name, value, {}, {}, {}, {}, {}, {}, data.time, comm, &settings);
+                                                    name, value, {}, {}, {}, {}, {}, {}, data.time, comm, &settings, volumeExtra);
+        }
         else
             std::visit([&](const auto &tree)
                        {

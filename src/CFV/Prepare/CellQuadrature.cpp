@@ -295,7 +295,7 @@ namespace DNDS::CFV
             _source->weights.emplace(rule._weights.Read(context));
             StoredCellQuadratureView view{_source->layout->StoredView(),
                                           _source->points->View<Runtime::FixedRows<3>, false>(), _source->weights->View<Runtime::FixedRows<1>, false>(),
-                                          rule.HasCoordinates(), rule.HasWeights()};
+                                          rule.HasCoordinates(), rule.HasWeights(), _source->geometry.View().active};
             view.ValidateDevice(context.device);
             _view = view;
         }

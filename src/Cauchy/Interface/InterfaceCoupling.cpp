@@ -143,6 +143,7 @@ namespace DNDS::Cauchy
             };
             index donor, receiver, protocol = 0;
             InterfaceSettings settings;
+            std::optional<Geom::DistributedDonorPointRoute> volume;
             std::shared_ptr<R::CommunicationContext> context;
             std::optional<Geom::BoundaryPatch> patch;
             // A single distributed match/sample batch, with explicit output
@@ -264,7 +265,8 @@ namespace DNDS::Cauchy
         const SimulationConfig &config,
         std::shared_ptr<Runtime::CommunicationContext> context,
         const std::vector<std::optional<FiniteVolume>> &localDomains,
-        const std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> &workers)
+        const std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> &workers,
+        std::vector<VolumeConnection> volume)
         : _data(std::make_shared<Data>(CouplingContext(config, std::move(context))))
     {
         auto &data = *_data;
@@ -311,6 +313,18 @@ namespace DNDS::Cauchy
                         data.staging[iDomain]=localDomains[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.Lane(iDomain).compute);
                     }
                 } });
+        const auto vectorStarts = [](const FiniteVolume &fv)
+        {
+            std::vector<index> vectors;
+            index first = 0;
+            for (const auto &block : fv.Equation().Schema().blocks)
+            {
+                for (const auto start : block.vectorStarts)
+                    vectors.push_back(first + start);
+                first += index(block.components.size());
+            }
+            return R::MetadataBuffer<index>(vectors);
+        };
         for (const auto &settings : config.Interfaces())
         {
             Data::Connection connection;
@@ -365,15 +379,7 @@ namespace DNDS::Cauchy
                         for (int d = 0; d < 3; ++d)
                             locations(iRow, d) = point[size_t(d)];
                     }
-                    std::vector<index> vectors;
-                    index first = 0;
-                    for (const auto &block : fv->Equation().Schema().blocks)
-                    {
-                        for (const auto start : block.vectorStarts)
-                            vectors.push_back(first + start);
-                        first += index(block.components.size());
-                    }
-                    connection.vectorStarts = R::MetadataBuffer<index>(vectors);
+                    connection.vectorStarts = vectorStarts(*fv);
                 }
             }
             index counts[2]{connection.patch ? connection.patch->Size() : 0, connection.receiverRows.RowCount()};
@@ -382,6 +388,71 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(counts[0] > 0 && counts[1] > 0, "interface donor patch or receiver boundary quadrature is globally empty; check zone IDs");
             data.connections.push_back(std::move(connection));
         }
+        if (volume.empty())
+            return;
+        data.refreshEveryNonlinearIteration = true;
+        data.control->LocalStage([&]
+                                 {
+            // Erase on assignment so that a missing or multiply written
+            // receiver fails collectively before any packet is published.
+            using Key = std::pair<index,index>;
+            struct Slot { InterfacePacketRow row; BoundaryPoint point; };
+            std::map<index,std::map<Key,Slot>> available;
+            for (auto &input : volume)
+            {
+                Data::Connection connection;
+                connection.protocol = index(data.connections.size());
+                connection.context = data.control;
+                connection.donor = input.donor;
+                connection.receiver = input.receiver;
+                connection.volume.emplace(std::move(input.route));
+                DNDS_check_throw_info(index(input.samples.size()) == connection.volume->Size(), "volume sample count differs");
+                connection.receiverRows = R::Array<InterfacePacketRow>(R::RowLayout::Dense(input.samples.size(), 1));
+                if (auto &fv = data.discrete[connection.receiver])
+                {
+                    auto [it, inserted] = available.try_emplace(connection.receiver);
+                    auto &slots = it->second;
+                    if (inserted)
+                    {
+                        const auto insert = [&](const std::vector<BoundaryPoint> &points, bool center)
+                        {
+                            for (size_t row = 0; row < points.size(); ++row)
+                            {
+                                const auto &point = points[row];
+                                if (!point.interface) continue;
+                                const bool surface = std::any_of(config.Interfaces().begin(),config.Interfaces().end(),[&](const auto &link)
+                                { return link.receiver==config.Domains()[connection.receiver].placement.name && link.receiverZone==point.zone; });
+                                if (surface) continue;
+                                const Key key{point.face,point.quadrature};
+                                const bool unique = slots.emplace(key, Slot{{LocalIndex(row),center},point}).second;
+                                DNDS_check_throw_info(unique, "duplicate interface point in FV layout");
+                            }
+                        };
+                        insert(fv->BoundaryFaces(), true);
+                        insert(fv->BoundaryPoints(), false);
+                    }
+                    auto output = connection.receiverRows.Write();
+                    for (size_t i = 0; i < input.samples.size(); ++i)
+                    {
+                        const auto &sample = input.samples[i];
+                        auto found = slots.find({sample.face,sample.quadrature});
+                        DNDS_check_throw_info(found != slots.end() && found->second.point.cell == sample.cell,
+                                              "volume receiver disagrees with active FV side or quadrature");
+                        const auto &slot = found->second;
+                        const auto match = connection.volume->Get(i);
+                        for (int axis = 0; axis < 3; ++axis)
+                            DNDS_check_throw_info(std::abs(slot.point.point[axis] - match.receiverPoint[axis]) <=
+                                1e-11 * (1 + std::abs(match.receiverPoint[axis])), "volume and FV sampling frames disagree");
+                        output.View()(i,0) = slot.row;
+                        slots.erase(found);
+                    }
+                    connection.vectorStarts = vectorStarts(*fv);
+                }
+                else DNDS_check_throw_info(input.samples.empty(), "volume samples on an absent receiver");
+                data.connections.push_back(std::move(connection));
+            }
+            for (const auto &domain : available)
+                DNDS_check_throw_info(domain.second.empty(), "missing active interface sample"); });
     }
     std::vector<InterfaceDonorRow> InterfaceCoupling::DonorRows(int slot) const
     {
@@ -686,16 +757,19 @@ namespace DNDS::Cauchy
                 std::optional<CFV::VariationalReconstructionPlan> reconstruction;
                 data.control->LocalStage([&]
                                          {
-                    points=R::Array<real>(R::RowLayout::Dense(connection.receiverRows.RowCount(),3));
-                    ids=R::Array<index>(R::RowLayout::Dense(connection.receiverRows.RowCount(),1));
+                    if (!connection.volume)
+                    {
+                        points=R::Array<real>(R::RowLayout::Dense(connection.receiverRows.RowCount(),3));
+                        ids=R::Array<index>(R::RowLayout::Dense(connection.receiverRows.RowCount(),1));
+                    }
                     if(donor)
                     {
-                        patch=connection.patch->WithPose(donorPose);
+                        if (!connection.volume) patch=connection.patch->WithPose(donorPose);
                         metrics=donor->Metrics();
                         const auto polynomial=donor->PolynomialReconstruction();
                         if(polynomial) reconstruction=*polynomial;
                     }
-                    if(receiver)
+                    if(receiver && !connection.volume)
                     {
                         const auto frame=receiver->Motion().At(time);
                         auto p=points.Write(); auto key=ids.Write();
@@ -713,11 +787,16 @@ namespace DNDS::Cauchy
                         }
                         CPU::BuildInterfaceQueries(request);
                     } });
-                Geom::InterfaceSearchSettings search;
-                search.maxGap = connection.settings.maxGap;
-                search.coarseBoxesPerRank = connection.settings.coarseBoxesPerRank;
-                auto map = Geom::DistributedInterfacePointMap::Match(connection.context, std::move(patch), points, ids,
-                                                                     connection.settings.routing == "coarseBoxes" ? Geom::InterfaceRoutingMode::CoarseBoxes : Geom::InterfaceRoutingMode::AllGatherBoundary, search);
+                std::optional<Geom::DistributedInterfacePointMap> surface;
+                if (!connection.volume)
+                {
+                    Geom::InterfaceSearchSettings search;
+                    search.maxGap = connection.settings.maxGap;
+                    search.coarseBoxesPerRank = connection.settings.coarseBoxesPerRank;
+                    surface.emplace(Geom::DistributedInterfacePointMap::Match(connection.context, std::move(patch), points, ids,
+                                                                              connection.settings.routing == "coarseBoxes" ? Geom::InterfaceRoutingMode::CoarseBoxes : Geom::InterfaceRoutingMode::AllGatherBoundary, search));
+                }
+                auto map = connection.volume ? *connection.volume : Geom::DistributedDonorPointRoute::FromSurface(*surface);
                 data.control->LocalStage([&]
                                          {
                     R::Array<index> donors(R::RowLayout::Dense(map.Size(), 1));
@@ -732,12 +811,16 @@ namespace DNDS::Cauchy
                     for(index iPoint=0;iPoint<map.Size();++iPoint)
                     {
                         const auto owner = map.Get(iPoint);
-                        const auto &match = owner.geometry;
                         const auto sample = rows(iPoint, 0);
                         route.donorRows.push_back({connection.receiver, sample.row, connection.donor,
                                                    owner.donorOwnedCell, owner.donorRank, sample.faceCenter});
-                        donorRows(iPoint,0)=match.donorOriginalId;
-                        data.maximumGap=std::max(data.maximumGap,match.distance);
+                        donorRows(iPoint,0)=owner.donorCellId;
+                        if (surface)
+                        {
+                            const auto match = surface->Get(iPoint).geometry;
+                            donorRows(iPoint,0)=match.donorOriginalId;
+                            data.maximumGap=std::max(data.maximumGap,match.distance);
+                        }
                         if(previous.RowCount()&&previous(iPoint,0)!=donorRows(iPoint,0)) ++data.changedDonors;
                     }
                     connection.lastDonors=std::move(donors);
