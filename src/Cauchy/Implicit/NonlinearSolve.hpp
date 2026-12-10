@@ -5,6 +5,7 @@
 
 namespace DNDS::Cauchy
 {
+    class RankLinearSystem;
     class NumericalReductions;
     /// Immutable setup values shared by prepared domain solve records. This is
     /// configuration, not a controller: no iteration or operator is executed.
@@ -43,6 +44,7 @@ namespace DNDS::Cauchy
         void BeginIteration();
         /// Execute one policy-named correction. Calls are ordered from zero.
         void AdvanceStage(int coupledStage);
+        DomainLinearRows PrepareLinearRows();
         /// Evaluate and globally reduce this domain's stopping residual.
         void SubmitObservation();
         void Observe();
@@ -80,6 +82,7 @@ namespace DNDS::Cauchy
     struct NonlinearSolveGroup
     {
         std::vector<std::reference_wrapper<NonlinearSession>> domains;
+        RankLinearSystem *rankLinear = nullptr;
         std::shared_ptr<Runtime::CommunicationContext> communication;
         /// Common prepared policy, also present on ranks with no local domain.
         /// Standalone callers may resolve it from their one local session.
@@ -107,6 +110,7 @@ namespace DNDS::Cauchy
         index BeginIteration();
         /// Queue each local domain before observing the first.
         void ObserveAll();
+        void Correct();
         /// Agree termination, then publish every domain's iteration state.
         bool AgreeTerminal() const;
         bool PublishIteration(bool terminal);

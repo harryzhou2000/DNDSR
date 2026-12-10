@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 
@@ -14,6 +15,7 @@ namespace DNDS::Cauchy::CUDA
     template <class Stencil>
     struct ACMJacobianInputT
     {
+        static constexpr JacobianAssemblyMap mapping{};
         struct Means
         {
             LinearReadRows owned, ghost;

@@ -106,6 +106,7 @@ namespace DNDS::Cauchy
         /// Collective diagnostic reduction on the coupling communicator.
         /// Does not refresh traces, synchronize kernels or mutate trajectories.
         InterfaceDiagnostics Diagnostics() const;
+        std::vector<InterfaceDonorRow> DonorRows(int slot = 0) const;
         /// Retain the currently published packets as accepted traces. The next
         /// round uses separate scratch allocations; rejected trials can restore
         /// accepted packets without copying their payload or changing its epoch.

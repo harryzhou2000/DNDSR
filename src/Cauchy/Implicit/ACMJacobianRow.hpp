@@ -113,15 +113,18 @@ namespace DNDS::Cauchy::ACM
     {
         using State = std::array<real, C>;
         const auto &metric = stencil.metric;
-        auto diagonal = DenseBlock<C>(request.diagonal[cell], request.offDiagonal.rowMajorBlocks);
+        const index target = request.mapping.Row(cell);
+        if (target < 0)
+            return {};
+        auto diagonal = DenseBlock<C>(request.diagonal[target], request.offDiagonal.rowMajorBlocks);
         if (!stencil.IsActive(cell))
         {
             for (int j = 0; j < C; ++j)
                 for (int i = 0; i < C; ++i)
                     diagonal(i, j) = real(i == j);
-            for (index slot = 0; slot < request.offDiagonal.BlockNumber(cell); ++slot)
+            for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
                 for (int k = 0; k < C * C; ++k)
-                    request.offDiagonal(cell, slot)[k] = 0;
+                    request.offDiagonal(target, slot)[k] = 0;
             return {};
         }
         const auto read = [&](index row)
@@ -150,14 +153,16 @@ namespace DNDS::Cauchy::ACM
                 for (int j = 0; j < 3; ++j)
                     diagonal(i, j) += request.residualScale * volume * negativeDerivative[i + 1 + 5 * (j + 1)];
         }
-        for (index slot = 0; slot < request.offDiagonal.BlockNumber(cell); ++slot)
+        for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
             for (int k = 0; k < C * C; ++k)
-                request.offDiagonal(cell, slot)[k] = 0;
+                request.offDiagonal(target, slot)[k] = 0;
         for (index entry = stencil.jacobianOffsets(cell, 0); entry < stencil.jacobianOffsets(cell + 1, 0); ++entry)
         {
             const auto sample = stencil.JacobianSample(cell, entry);
             const auto &bc = request.conditions[sample.zoneSlot];
             const bool boundary = sample.other == UnInitIndex;
+            if (boundary && request.mapping && bc.kind == BoundaryKind::Interface)
+                continue;
             const real weight = request.residualScale * metric.GetFaceArea(sample.face);
             if (boundary && !request.physicalBoundary)
             {
@@ -229,7 +234,7 @@ namespace DNDS::Cauchy::ACM
                 {
                     if (sample.jacobianColumn < 0)
                         return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
-                    auto block = DenseBlock<C>(request.offDiagonal(cell, sample.jacobianColumn), request.offDiagonal.rowMajorBlocks);
+                    auto block = DenseBlock<C>(request.offDiagonal(target, request.mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
                     const auto rightFlux = [&](const State &q, State &out)
                     { return flux(own, q, out); };
                     if (const auto st = AddACMFluxDerivative<C, 4>(own, weight, leftFlux, diagonal); !st)
@@ -259,7 +264,7 @@ namespace DNDS::Cauchy::ACM
             {
                 if (sample.jacobianColumn < 0)
                     return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
-                auto block = DenseBlock<C>(request.offDiagonal(cell, sample.jacobianColumn), request.offDiagonal.rowMajorBlocks);
+                auto block = DenseBlock<C>(request.offDiagonal(target, request.mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
                 if (const auto status = AddACMFluxDerivative<C>(remote, weight, rightFlux, block); !status)
                     return status.At(cell, sample.face);
             }
@@ -273,11 +278,11 @@ namespace DNDS::Cauchy::ACM
                 if (!request.active[i] || !request.active[j])
                 {
                     diagonal(i, j) = real(i == j);
-                    for (index slot = 0; slot < request.offDiagonal.BlockNumber(cell); ++slot)
-                        request.offDiagonal.Element(cell, slot, i, j) = 0;
+                    for (index slot = 0; slot < request.offDiagonal.BlockNumber(target); ++slot)
+                        request.offDiagonal.Element(target, slot, i, j) = 0;
                 }
         for (int j = 0; j < C * C; ++j)
-            if (!std::isfinite(request.diagonal(cell, j)))
+            if (!std::isfinite(request.diagonal(target, j)))
                 return NumericalStatus{NumericalError::InvalidState}.At(cell);
         return {};
     }

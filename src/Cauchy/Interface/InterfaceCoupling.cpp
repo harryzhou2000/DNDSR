@@ -157,6 +157,7 @@ namespace DNDS::Cauchy
                 std::optional<InterfacePacketOperator> packet;
                 std::optional<StateEpoch> epoch;
                 uint64_t mapGeneration = 0;
+                std::vector<InterfaceDonorRow> donorRows;
             };
             // DITR needs both poses and persistent bindings alive throughout
             // its nonlinear loop. Ordinary DIRK reuses slot zero between stages.
@@ -382,6 +383,17 @@ namespace DNDS::Cauchy
             data.connections.push_back(std::move(connection));
         }
     }
+    std::vector<InterfaceDonorRow> InterfaceCoupling::DonorRows(int slot) const
+    {
+        std::vector<InterfaceDonorRow> result;
+        for (const auto &connection : _data->connections)
+        {
+            const auto &rows = connection.stageRoutes.at(slot).donorRows;
+            result.insert(result.end(), rows.begin(), rows.end());
+        }
+        return result;
+    }
+
     bool InterfaceCoupling::RefreshEveryNonlinearIteration() const
     {
         return _data->refreshEveryNonlinearIteration;
@@ -713,9 +725,17 @@ namespace DNDS::Cauchy
                     const auto donorRows = write.View<R::FixedRows<1>>();
                     const auto previousRead = connection.lastDonors.Read();
                     const auto previous = previousRead.View<R::FixedRows<1>>();
+                    const auto rowsRead = connection.receiverRows.Read();
+                    const auto rows = rowsRead.View<R::FixedRows<1>>();
+                    route.donorRows.clear();
+                    route.donorRows.reserve(map.Size());
                     for(index iPoint=0;iPoint<map.Size();++iPoint)
                     {
-                        const auto match=map.Get(iPoint).geometry;
+                        const auto owner = map.Get(iPoint);
+                        const auto &match = owner.geometry;
+                        const auto sample = rows(iPoint, 0);
+                        route.donorRows.push_back({connection.receiver, sample.row, connection.donor,
+                                                   owner.donorOwnedCell, owner.donorRank, sample.faceCenter});
                         donorRows(iPoint,0)=match.donorOriginalId;
                         data.maximumGap=std::max(data.maximumGap,match.distance);
                         if(previous.RowCount()&&previous(iPoint,0)!=donorRows(iPoint,0)) ++data.changedDonors;

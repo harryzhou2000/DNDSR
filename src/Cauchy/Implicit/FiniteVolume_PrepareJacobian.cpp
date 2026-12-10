@@ -122,7 +122,7 @@ namespace DNDS::Cauchy
         for (int j = 0; j < 5; ++j)
             active[j] = selection.Includes(j);
         output.Validate();
-        DNDS_check_throw_info(output.Space().Same(state.Space()) && output.Components() == 5 &&
+        DNDS_check_throw_info((controls.mapping ? controls.mapping.Matches(*this, output) : output.Space().Same(state.Space())) && output.Components() == 5 &&
                                   (!controls.roeDissipation || output.DiagonalMode() == DiagonalStorage::Block),
                               "Jacobian space/components differ or Roe diagonal is not a block");
         DNDS_check_throw_info(std::isfinite(controls.physicalMass) && controls.physicalMass >= 0 &&
@@ -241,14 +241,16 @@ namespace DNDS::Cauchy
         const auto d = diagonal->View<R::UniformTableRows>();
         if (_data->quadrature.source)
         {
-            OMP::ForRows(0, d.RowCount(), [&](index cell)
+            OMP::ForRows(0, Metrics().NumCell(), [&](index cell)
                          {
-                             for (index j = 0; j < d.Width(); ++j)
-                                 d(cell, j) = 0;
+                             const index target = controls.mapping.Row(cell);
+                             if (target >= 0)
+                                 for (index j = 0; j < d.Width(); ++j)
+                                     d(target, j) = 0;
                          });
             auto evaluator = _data->equation.MakePointEvaluator();
             AddEquationSourceJacobian(equationState, context, *diagonal, output.DiagonalMode(),
-                                      controls.residualScale, evaluator, {}, output.RowMajorBlocks());
+                                      controls.residualScale, evaluator, {}, output.RowMajorBlocks(), controls.mapping);
         }
         const auto blocks = offDiagonal ? std::optional(offDiagonal->View()) : std::nullopt;
         std::optional<R::Array<real>::WriteLease> magnitudeWrite;
@@ -275,6 +277,7 @@ namespace DNDS::Cauchy
         request.fullBlock = output.DiagonalMode() == DiagonalStorage::Block;
         request.rowMajorBlocks = output.RowMajorBlocks();
         request.roe = controls.roeDissipation;
+        request.mapping = controls.mapping;
         request.evaluated = bool(evaluated);
         request.selected = !selection.All();
         request.active = active;

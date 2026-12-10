@@ -155,12 +155,15 @@ namespace DNDS::Cauchy::CPU
         return OMP::ForRowsStatus(0, rows.RowCount(), [&](index slot) -> NumericalStatus
                                   {
             const index iCell = rows.RowAt(slot);
+            const index target = request.mapping.Row(iCell);
+            if (target < 0)
+                return {};
             if (!request.stencil.IsActive(iCell))
             {
                 for (index j = 0; j < (request.fullBlock ? 25 : 5); ++j)
-                    d(iCell, j) = request.fullBlock ? real(j / 5 == j % 5) : real(1);
+                    d(target, j) = request.fullBlock ? real(j / 5 == j % 5) : real(1);
                 if (blocks)
-                    for (index k = 0; k < blocks->BlockNumber(iCell); ++k) (*blocks)(iCell, k).setZero();
+                    for (index k = 0; k < blocks->BlockNumber(target); ++k) (*blocks)(target, k).setZero();
                 return {};
             }
             const real inverseStep = inverseTau(iCell, 0);
@@ -171,7 +174,7 @@ namespace DNDS::Cauchy::CPU
                 for (int row = 0; row < 5; ++row)
                     for (int column = 0; column < 5; ++column)
                         if (request.fullBlock || row == column)
-                            own(row, column) += d(iCell, request.fullBlock ? Algebra::DenseBlockEntry(row, column, 5, request.rowMajorBlocks) : row);
+                            own(row, column) += d(target, request.fullBlock ? Algebra::DenseBlockEntry(row, column, 5, request.rowMajorBlocks) : row);
             if (frame.moving)
             {
                 if (request.fullBlock)
@@ -182,12 +185,14 @@ namespace DNDS::Cauchy::CPU
                     own.diagonal().array() += request.scale * metric.GetCellVol(iCell) * rotationBound;
             }
             if (blocks)
-                for (index j = 0; j < blocks->BlockNumber(iCell); ++j)
-                    (*blocks)(iCell, j).setZero();
+                for (index j = 0; j < blocks->BlockNumber(target); ++j)
+                    (*blocks)(target, j).setZero();
             const auto left = Load(mean, iCell);
             for (index entry = request.stencil.jacobianOffsets(iCell, 0); entry < request.stencil.jacobianOffsets(iCell + 1, 0); ++entry)
             {
                 const auto sample = FiniteVolumeDetail::ExpandSample(request.stencil.JacobianSample(iCell, entry), request.conditions);
+                if (request.mapping && sample.other == UnInitIndex && sample.boundary.kind == BoundaryKind::Interface)
+                    continue;
                 const auto iAux = sample.auxiliaryFace;
                 const Vector3 normal{sample.normal[0], sample.normal[1], sample.normal[2]}, point{sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]};
                 const auto gridVelocity = frame.GridVelocity(point);
@@ -281,7 +286,7 @@ namespace DNDS::Cauchy::CPU
                     else if (blocks)
                     {
                         DNDS_assert(sample.jacobianColumn >= 0);
-                        (*blocks)(iCell, sample.jacobianColumn) += other;
+                        (*blocks)(target, request.mapping.Slot(iCell, sample.jacobianColumn)) += other;
                     }
                 }
             }
@@ -294,18 +299,18 @@ namespace DNDS::Cauchy::CPU
                         if (!active[j] || !active[k])
                             own(j, k) = j == k ? 1 : 0;
                 if (blocks)
-                    for (index entry = 0; entry < blocks->BlockNumber(iCell); ++entry)
+                    for (index entry = 0; entry < blocks->BlockNumber(target); ++entry)
                         for (int j = 0; j < 5; ++j)
                             for (int k = 0; k < 5; ++k)
                                 if (!active[j] || !active[k])
-                                    (*blocks)(iCell, entry)(j, k) = 0;
+                                    (*blocks)(target, entry)(j, k) = 0;
             }
             if (request.fullBlock)
                 for (int j = 0; j < 25; ++j)
-                    d(iCell, request.rowMajorBlocks ? (j % 5) * 5 + j / 5 : j) = own.data()[j];
+                    d(target, request.rowMajorBlocks ? (j % 5) * 5 + j / 5 : j) = own.data()[j];
             else
                 for (int j = 0; j < 5; ++j)
-                    d(iCell, j) = own(j, j);
+                    d(target, j) = own(j, j);
             return {}; });
     }
     void FreezeFlowJacobian(RHSFlowFieldView mean, RHSScalarView radius,

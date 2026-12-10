@@ -39,8 +39,9 @@ namespace DNDS::Cauchy::CPU
                      {
             if (!request.stencil.IsActive(iCell))
             {
-                for (index j = 0; j < (request.fullBlock ? nv * nv : nv); ++j)
-                    d(iCell, j) = request.fullBlock ? real(j / nv == j % nv) : real(1);
+                if (!request.mapping)
+                    for (index j = 0; j < (request.fullBlock ? nv * nv : nv); ++j)
+                        d(request.mapping.Row(iCell), j) = request.fullBlock ? real(j / nv == j % nv) : real(1);
                 request.linearization.pressure(iCell, 0) = 0;
                 for (index j = 0; j < nv; ++j)
                 {
@@ -55,20 +56,20 @@ namespace DNDS::Cauchy::CPU
             if (request.fullBlock)
                 for (index j = 0; j < nv; ++j)
                     for (index i = 0; i < nv; ++i)
-                        d(iCell, request.rowMajorBlocks ? i * nv + j : i + nv * j) = i == j ? mass : 0;
+                        d(request.mapping.Row(iCell), request.rowMajorBlocks ? i * nv + j : i + nv * j) = i == j ? mass : 0;
             else
-                for (index j = 0; j < nv; ++j) d(iCell, j) = mass;
+                for (index j = 0; j < nv; ++j) d(request.mapping.Row(iCell), j) = mass;
             if (snapshot.frame.moving)
             {
                 if (request.fullBlock)
                 {
                     for (int j = 0; j < 5; ++j)
                         for (int i = 0; i < 5; ++i)
-                            d(iCell, request.rowMajorBlocks ? (snapshot.flowFirst + i) * nv + snapshot.flowFirst + j : snapshot.flowFirst + i + nv * (snapshot.flowFirst + j)) += request.scale * metric.GetCellVol(iCell) * rotation[i + 5 * j];
+                            d(request.mapping.Row(iCell), request.rowMajorBlocks ? (snapshot.flowFirst + i) * nv + snapshot.flowFirst + j : snapshot.flowFirst + i + nv * (snapshot.flowFirst + j)) += request.scale * metric.GetCellVol(iCell) * rotation[i + 5 * j];
                 }
                 else
                     for (int i = 0; i < 5; ++i)
-                        d(iCell, snapshot.flowFirst + i) += request.scale * metric.GetCellVol(iCell) * rotationBound;
+                        d(request.mapping.Row(iCell), snapshot.flowFirst + i) += request.scale * metric.GetCellVol(iCell) * rotationBound;
             } });
         return {};
     }
@@ -145,7 +146,7 @@ namespace DNDS::Cauchy::CPU
                             return NumericalStatus{NumericalError::InvalidState}.At(iCell);
                         const index row = snapshot.speciesFirst + k;
                         if (request.fullBlock || row == column)
-                            d(iCell, request.fullBlock ? (request.rowMajorBlocks ? row * nv + column : row + nv * column) : row) -=
+                            d(request.mapping.Row(iCell), request.fullBlock ? (request.rowMajorBlocks ? row * nv + column : row + nv * column) : row) -=
                                 request.scale * metric.GetCellVol(iCell) * properties.sourceJacobian(k, j);
                     }
                 }
@@ -175,7 +176,7 @@ namespace DNDS::Cauchy::CPU
         for (index entry = request.stencil.jacobianOffsets(iCell, 0); entry < request.stencil.jacobianOffsets(iCell + 1, 0); ++entry)
         {
             const auto sample = FiniteVolumeDetail::ExpandSample(request.stencil.JacobianSample(iCell, entry), request.conditions);
-            if (sample.other != UnInitIndex)
+            if (sample.other != UnInitIndex || (request.mapping && sample.boundary.kind == BoundaryKind::Interface))
                 continue;
             EquationFVDetail::Gather(blocks, sample.cell, point, false);
             cellMean.values = point.values;
@@ -269,18 +270,20 @@ namespace DNDS::Cauchy::CPU
             {
                 own.setIdentity();
                 if (b)
-                    for (index j = 0; j < b->BlockNumber(iCell); ++j) (*b)(iCell, j).setZero();
+                    for (index j = 0; j < b->BlockNumber(request.mapping.Row(iCell)); ++j) (*b)(request.mapping.Row(iCell), j).setZero();
                 return {};
             }
             if (b)
-                for (index j = 0; j < b->BlockNumber(iCell); ++j)
-                    (*b)(iCell, j).setZero();
+                for (index j = 0; j < b->BlockNumber(request.mapping.Row(iCell)); ++j)
+                    (*b)(request.mapping.Row(iCell), j).setZero();
             // First-order mean-state linearization: exactly one action
             // per face incidence, regardless of polynomial degree or
             // face curvature. Accurate geometry was integrated at setup.
             for (index entry = request.stencil.jacobianOffsets(iCell, 0); entry < request.stencil.jacobianOffsets(iCell + 1, 0); ++entry)
             {
                 const auto sample = FiniteVolumeDetail::ExpandSample(request.stencil.JacobianSample(iCell, entry), request.conditions);
+                if (request.mapping && sample.other == UnInitIndex && sample.boundary.kind == BoundaryKind::Interface)
+                    continue;
                 const real weight = metric.GetFaceArea(sample.face), lambda = radius(sample.auxiliaryFace, 0) + radius(sample.auxiliaryFace, 1);
                 own.diagonal().array() += .5 * request.scale * weight * lambda;
                 if (sample.other == UnInitIndex)
@@ -331,7 +334,7 @@ namespace DNDS::Cauchy::CPU
                 {
                     if (sample.jacobianColumn < 0)
                         return NumericalStatus{NumericalError::InvalidInput}.At(iCell, sample.point);
-                    auto destination = (*b)(iCell, sample.jacobianColumn);
+                    auto destination = (*b)(request.mapping.Row(iCell), request.mapping.Slot(iCell, sample.jacobianColumn));
                     addFaceBlock(sample, weight, destination);
                 }
             }
@@ -349,7 +352,10 @@ namespace DNDS::Cauchy::CPU
             for (index slot = begin; slot < end; ++slot)
             {
                 const index iCell = rows.RowAt(slot);
-                auto block = matrices[iCell];
+                const index target = request.mapping.Row(iCell);
+                if (target < 0)
+                    continue;
+                auto block = matrices[target];
                 const auto status = assembleFaceRow(iCell, block);
                 if (!status)
                     return status;
@@ -361,12 +367,12 @@ namespace DNDS::Cauchy::CPU
                 const index iCell = rows.RowAt(slot);
                 own.setZero();
                 for (index j = 0; j < nv; ++j)
-                    own(j, j) = d(iCell, j);
+                    own(j, j) = d(request.mapping.Row(iCell), j);
                 const auto status = assembleFaceRow(iCell, own);
                 if (!status)
                     return status;
                 for (index j = 0; j < nv; ++j)
-                    d(iCell, j) = own(j, j);
+                    d(request.mapping.Row(iCell), j) = own(j, j);
             }
         return {}; });
             if (!batchStatus)

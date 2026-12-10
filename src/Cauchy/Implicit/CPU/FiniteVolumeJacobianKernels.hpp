@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Implicit/JacobianRowBatches.hpp"
 
@@ -215,6 +216,7 @@ namespace DNDS::Cauchy::CPU
     template <class Stencil>
     struct FlowJacobianPreparationT
     {
+        JacobianAssemblyMap mapping{};
         Stencil stencil;
         std::decay_t<decltype(Stencil{}.metric)> metric;
         SpanView<const BoundaryCondition> conditions;
@@ -267,6 +269,7 @@ namespace DNDS::Cauchy::CPU
         int independent = 0;
         bool fullBlock = true, directChemicalSource = false, hasWalls = false;
         bool linearizeBoundary = true;
+        JacobianAssemblyMap mapping{};
         bool rowMajorBlocks = false;
     };
     using EquationJacobianPreparation = EquationJacobianPreparationT<FiniteVolumeStencilView>;

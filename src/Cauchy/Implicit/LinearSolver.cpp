@@ -1068,14 +1068,23 @@ namespace DNDS::Cauchy
         auto session = _data->session.Acquire();
         return _data->Solve(rhs, initialGuess, componentScales, checks);
     }
-    void DofLinearSolver::UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance)
+    static void UpdateSolveLimits(LinearSolveSettings &settings, index maxIterations, real relativeTolerance, real absoluteTolerance)
     {
-        DNDS_check_throw_info(_data, "linear solver was moved");
         DNDS_check_throw_info(maxIterations >= 1 && std::isfinite(relativeTolerance) && relativeTolerance >= 0 &&
                                   std::isfinite(absoluteTolerance) && absoluteTolerance >= 0,
                               "invalid live linear solver tolerances");
-        _data->settings.maxIterations = maxIterations;
-        _data->settings.relativeTolerance = relativeTolerance;
-        _data->settings.absoluteTolerance = absoluteTolerance;
+        settings.maxIterations = maxIterations;
+        settings.relativeTolerance = relativeTolerance;
+        settings.absoluteTolerance = absoluteTolerance;
+    }
+    void LinearSolver::UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance)
+    {
+        DNDS_check_throw_info(_data, "linear solver was moved");
+        UpdateSolveLimits(_data->settings, maxIterations, relativeTolerance, absoluteTolerance);
+    }
+    void DofLinearSolver::UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance)
+    {
+        DNDS_check_throw_info(_data, "linear solver was moved");
+        UpdateSolveLimits(_data->settings, maxIterations, relativeTolerance, absoluteTolerance);
     }
 }

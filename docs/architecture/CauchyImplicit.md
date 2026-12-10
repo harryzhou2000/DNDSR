@@ -444,6 +444,31 @@ rate refreshes. The group agrees restored cursors once at entry and termination
 each round. These algorithmic agreements remain enabled independently of
 optional diagnostic checks.
 
+### Stationary multidomain correction
+
+Multidomain simulations require CPU execution on every domain. The root
+setting `linearCoupling` defaults to `perDomain`. Choose `rankLocal` for
+a common stationary ACM4 or perfect-gas flow5 equation with assembled block
+matrices, a single-stage implicit policy and common linear controls. Use
+`nonlinearIteration` packet refresh. Set the same iteration cap on every
+domain. A live change to that cap or the linear tolerances must update all
+domains together. Ownership stays fixed throughout the solve.
+
+The single-stage policy observes all residuals before correcting. In
+`rankLocal` mode each domain writes its ordinary blocks directly through
+a prepared row and slot map. A directed interface contributes a receiver
+diagonal and a donor block for each flux sample, accumulated into one slot
+per donor cell. The approximate Jacobian uses cell means and frozen face
+signals. The nonlinear flux still receives the reconstructed trace. Held
+rows supply their physical means and impose zero increments.
+
+ILU factors the local union of active rows. SGS holds remote increments
+fixed across both scans. Jacobi uses one simultaneous sweep per exchange.
+All three use the same distributed operator and persistent halo, including
+ranks with zero rows. The zero-start first sweep has zero remote increments.
+Use at least two sweeps for off-rank increments to influence the correction.
+Linear reports on participating domains refer to the same solve.
+
 Nonlinear, linear and pMG sessions are move-only. Their mutable implementations
 reserve an operation-level exclusion ticket, outside numerical loops. The finest
 pMG session is an explicit retained alias; a cycle holds its ticket while nested

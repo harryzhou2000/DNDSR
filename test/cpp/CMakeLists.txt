@@ -613,11 +613,6 @@ if(DNDS_USE_CUDA)
     set_tests_properties(dnds_cauchy_linear_solver_cuda dnds_cauchy_linear_solver_cuda_np2 PROPERTIES
         TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;DNDS_DIST_OMP_NUM_THREADS=1" LABELS "cuda;mpi")
 
-    dnds_register_test(dnds_test_cauchy_multidomain dnds_cauchy_acm_interface_cuda
-        COMMAND $<TARGET_FILE:dnds_test_cauchy_multidomain> "--test-case=Moving ACM disk*")
-    set_tests_properties(dnds_cauchy_acm_interface_cuda PROPERTIES TIMEOUT 120
-        ENVIRONMENT "DNDS_TEST_ACM_INTERFACE_CUDA=1;OMP_NUM_THREADS=1;DNDS_DIST_OMP_NUM_THREADS=1" LABELS "cuda;cauchy")
-
     dnds_add_unit_test(cauchy_domain_cuda "Cauchy/test_DomainCUDA.cpp" "cauchy;physics;cfv;geom;dnds")
     target_sources(dnds_test_cauchy_domain_cuda PRIVATE Cauchy/test_TimeFASCUDA.cu)
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_domain_cuda)

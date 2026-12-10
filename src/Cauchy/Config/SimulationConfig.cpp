@@ -191,7 +191,9 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(domains.is_array() && !domains.empty(), "Cauchy needs at least one domain");
         auto data = std::make_shared<Data>();
         data->root = Json{{"schemaVersion", 1}, {"domains", Json::array()}, {"time", TimeSettings{}}, {"output", OutputSettings{}}, {"restart", RestartSettings{}}};
+        data->root["linearCoupling"] = input.value("linearCoupling", "perDomain");
         Origin(data->root, "", "schema default", data->provenance);
+        Origin(data->root["linearCoupling"], "/linearCoupling", input.contains("linearCoupling") ? "solver override" : "default", data->provenance);
         data->provenance.erase("/domains");
         for (index i = 0; i < index(domains.size()); ++i)
         {
@@ -252,6 +254,8 @@ namespace DNDS::Cauchy
             Merge(data->root[pointer], *value, pointer.to_string(), "CLI " + override.pointer, data->provenance);
         }
         DNDS_check_throw_info(data->root["schemaVersion"] == 1, "unsupported resolved schema version");
+        const auto coupling = data->root.value("linearCoupling", "perDomain");
+        DNDS_check_throw_info(coupling == "perDomain" || coupling == "rankLocal", "unknown linearCoupling");
         DNDS_check_throw_info(data->root["domains"].is_array() && !data->root["domains"].empty(), "resolved Cauchy configuration has no domains");
         const auto defaultCompressionChunk = [&](Json &settings, const std::string &path, const std::string &stem)
         {
@@ -342,6 +346,9 @@ namespace DNDS::Cauchy
                 data->provenance["/domains/" + std::to_string(iDomain) + "/settings/numerics/cfv/coreFirst"] = "Cauchy SOR logical ordering";
             }
             DNDS_check_throw_info(domainIndices.emplace(domain.placement.name, iDomain).second, "duplicate Cauchy domain name");
+            DNDS_check_throw_info(data->root["domains"].size() == 1 || domain.settings.execution.device == "cpu",
+                                  "multidomain Cauchy requires CPU kernels on every domain, including " + domain.placement.name);
+            domain.settings.rankLocalLinear = coupling == "rankLocal";
             ValidateDomain(domain, size);
             ResolvedExecutionPlan::Resolve(domain);
             resolved["settings"]["equation"]["rans"]["desMode"] = domain.settings.equation.rans.desMode;
@@ -388,12 +395,45 @@ namespace DNDS::Cauchy
             data->root["output"]["interval"] = -1;
             data->provenance["/output/checkpointInterval"] = "deprecated /output/interval alias";
         }
+        if (coupling == "rankLocal")
+        {
+            DNDS_check_throw_info(data->domains.size() > 1 && data->time.method != "ditr" &&
+                                      (data->time.steady || data->time.method != "ssprk3"),
+                                  "rankLocal requires an implicit multidomain stage with one correction slot");
+            const auto &first = data->root["domains"][0]["settings"];
+            for (size_t i = 0; i < data->domains.size(); ++i)
+            {
+                const auto &s = data->domains[i].settings;
+                const auto &resolved = data->root["domains"][i]["settings"];
+                const auto &impl = s.implicit;
+                const auto &method = impl.linear.method;
+                DNDS_check_throw_info((method == "ilu" || method == "sgs" || method == "jacobi") &&
+                                          impl.diagonal == "block" && impl.jacobianAction == "assembled" &&
+                                          !impl.multigrid.levels && !impl.sgs.exchangeBetweenSweeps &&
+                                          (method != "jacobi" || impl.linear.jacobiLocalSweeps == 1) &&
+                                          (impl.updatePolicy == "auto" || impl.updatePolicy == "singleStageImplicit"),
+                                      "rankLocal requires assembled block ILU, SGS or Jacobi with remote values frozen per sweep");
+                DNDS_check_throw_info(s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{} &&
+                                          s.equation.rans.model == "none" &&
+                                          (s.equation.system == "incompressibleACM" || s.equation.eos == "perfectGas"),
+                                      "rankLocal requires stationary ACM or perfect-gas flow");
+                for (auto key : {"linear", "sgs", "ilu", "iterations"})
+                    DNDS_check_throw_info(resolved["implicit"][key] == first["implicit"][key],
+                                          "rankLocal linear controls or iteration limits differ on " + data->domains[i].placement.name);
+                auto equation = resolved["equation"], reference = first["equation"];
+                equation.erase("acmPressureMean");
+                reference.erase("acmPressureMean");
+                DNDS_check_throw_info(equation == reference, "rankLocal requires a common equation and component schema");
+            }
+        }
         std::set<std::pair<std::string, int>> receivers;
         std::optional<std::string> interfaceCadence;
         for (const auto &entry : data->root.value("interfaces", Json::array()))
         {
             Config::ValidatePartialJsonSchema(entry, InterfaceSettings::schema(), "/interfaces");
             auto connection = entry.get<InterfaceSettings>();
+            DNDS_check_throw_info(coupling != "rankLocal" || connection.refreshCadence == "nonlinearIteration",
+                                  "rankLocal requires interface refresh at each nonlinear iteration");
             DNDS_check_throw_info(domainIndices.count(connection.donor) && domainIndices.count(connection.receiver) && connection.donor != connection.receiver,
                                   "interface donor/receiver names must identify distinct configured domains");
             DNDS_check_throw_info(connection.routing == "coarseBoxes" || connection.routing == "allGatherBoundary", "unknown interface routing mode");

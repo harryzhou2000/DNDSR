@@ -678,6 +678,8 @@ namespace DNDS::Cauchy
             OptionalRef<const AuxiliaryValues> auxiliary = {}, OptionalRef<Runtime::Array<real>> sourceDerivative = {}) const;
         void AddSource(const EquationDofs &state, EquationDofs &residual,
                        const ReconstructionState &reconstruction, Workspace &workspace, real time = 0) const;
+        /// Domain-local slots in the same order used by JacobianSample.
+        std::vector<std::vector<index>> JacobianColumns() const;
         /// Allocate a fixed cell-face-cell matrix stencil using the prototype's
         /// native row space. No payload is copied from the prototype. Evaluated
         /// mode omits off-diagonal storage; PrepareJacobian supplies its frozen
@@ -1039,7 +1041,7 @@ namespace DNDS::Cauchy
                                        const JacobianContext &context,
                                        const Runtime::Array<real>::WriteLease &diagonal, DiagonalStorage storage,
                                        real scale, PointEvaluator &evaluator,
-                                       OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization = {}, bool rowMajorBlocks = false) const;
+                                       OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization = {}, bool rowMajorBlocks = false, JacobianAssemblyMap mapping = {}) const;
         index PrepareFaceCharacteristicMatrices(const EquationDofs &state,
                                                 Runtime::Array<real> &forward,
                                                 Runtime::Array<real> &inverse,

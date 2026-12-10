@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 
@@ -37,6 +38,7 @@ namespace DNDS::Cauchy::CPU
         /// The additive source entrance initialized this diagonal row.
         /// Laminar source-free requests may leave it uninitialized.
         bool sourcePrepared = false;
+        JacobianAssemblyMap mapping{};
     };
     using ACMJacobianPreparation = ACMJacobianPreparationT<FiniteVolumeStencilView>;
     template <class Stencil>

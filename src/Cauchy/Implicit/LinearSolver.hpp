@@ -107,6 +107,7 @@ namespace DNDS::Cauchy
         Linear::LinearIterationReport Solve(const Field &rhs,
                                             OptionalRef<const Field> initialGuess = {},
                                             const std::vector<real> &componentScales = {});
+        void UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance);
         /// Sharing result handle; storage survives session destruction but may be
         /// overwritten by the next Solve. Copy values explicitly for history. Always inspect its
         /// report; finite fixed-count or iteration-limited results are usable

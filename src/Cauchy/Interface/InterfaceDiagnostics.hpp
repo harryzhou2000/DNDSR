@@ -4,6 +4,14 @@
 
 namespace DNDS::Cauchy
 {
+    /// Address of a mapped receiver sample in simulation rank numbering.
+    struct InterfaceDonorRow
+    {
+        index receiver, packetRow, donor, donorOwnedCell;
+        int donorRank;
+        bool center;
+    };
+
     /// Global point-coupling diagnostics. Donor changes count query rematches
     /// between successive posed maps, not distinct queries; non-monotone stage
     /// times and rejected trials remain part of this observed work. Map builds

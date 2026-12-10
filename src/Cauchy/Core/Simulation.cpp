@@ -1,6 +1,7 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
+#include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/IO/ProgressOutput.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -174,6 +175,9 @@ namespace DNDS::Cauchy
             initialize(true);
             _interfaces->Commit();
         }
+        if (_config.RankLocalLinear())
+            _rankLinear = std::make_unique<RankLinearSystem>(_config, _placement,
+                                                             _interfaces ? _interfaces->DonorRows() : std::vector<InterfaceDonorRow>{});
     }
 
     Simulation::~Simulation() = default;
@@ -210,6 +214,8 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(iDomain >= 0 && iDomain < index(_domains.size()),
                               "invalid Cauchy domain index");
+        if (_rankLinear && iDomain == 0)
+            _rankLinear->UpdateTolerances(settings.linear);
         if (!Local(iDomain))
             return;
         _domains[size_t(iDomain)]->UpdateImplicitSettings(settings);

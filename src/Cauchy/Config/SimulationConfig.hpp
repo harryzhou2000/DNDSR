@@ -798,6 +798,8 @@ namespace DNDS::Cauchy
         std::map<std::string, BoundarySettings> boundaries;
         /// Resolved from global output controls by the Simulation frontend.
         bool boundaryFacialFluxes = false;
+        /// Resolved by SimulationConfig. The simulation owns the combined solver.
+        bool rankLocalLinear = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
         bool visualizationIncludeHoles = false;
         index visualizationChunkSize = 0;
@@ -1142,6 +1144,7 @@ namespace DNDS::Cauchy
         const TimeSettings &Time() const { return _data->time; }
         const OutputSettings &Output() const { return _data->output; }
         const std::vector<InterfaceSettings> &Interfaces() const { return _data->interfaces; }
+        bool RankLocalLinear() const { return _data->domains.front().settings.rankLocalLinear; }
         std::vector<DomainRankGroup> RankGroups() const;
     };
 }
