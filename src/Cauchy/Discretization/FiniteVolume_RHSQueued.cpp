@@ -49,11 +49,15 @@ namespace DNDS::Cauchy
 
         void PrepareWallModel(const WallModelSettings &settings, R::ExecutionContext context)
         {
-            DNDS_check_throw_info(controls.components == 5 && controls.dimension == 3 && controls.linear &&
+            mixedWallControls = {settings.referenceLength, settings.heatFluxFloor, settings.eta.value_or(-1), settings.lambda.value_or(-1)};
+            const bool equilibrium = mixedWallControls.PureEquilibrium();
+            DNDS_check_throw_info(controls.components == 5 && controls.dimension == 3 &&
+                                      (controls.linear || (!controls.direct && (equilibrium || owner->limitedVRGeometry))) &&
+                                      !controls.firstOrder &&
                                       controls.viscous && !controls.mechanical && !controls.primitiveGradient &&
                                       controls.fluxPolicy.isothermalWallInviscidMirror && !controls.fluxPolicy.noRsOnWall &&
                                       !owner->settings.execution.overlap && !owner->motion.At(0).moving,
-                                  "wallModel requires stationary 3-D CUDA direct P1 Navier–Stokes with mirrored isothermal walls and overlap disabled");
+                                  "wallModel requires stationary 3-D CUDA Navier–Stokes with mirrored isothermal walls and overlap disabled; mixed variational reconstruction requires LVR");
             const auto mpi = owner->mesh->getMPI();
             const auto original = owner->mesh->CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
             const auto ids = original->View();
@@ -68,8 +72,6 @@ namespace DNDS::Cauchy
             wallExchange.emplace(WallModel::WallTables::Read(settings.archive, mpi, owner->metrics.Communication(), owner->metrics.NumCell(), [&](index i)
                                                              { return ids(i, 0); }, validate, context));
             const auto &data = *wallExchange;
-            mixedWallControls = {settings.referenceLength, settings.heatFluxFloor, settings.eta.value_or(-1), settings.lambda.value_or(-1)};
-            const bool equilibrium = mixedWallControls.PureEquilibrium();
             const auto width = equilibrium ? WallModel::EquilibriumSegmentWidth : WallModel::MixedSegmentWidth;
             wallSend = R::Array<real>(R::RowLayout::Dense(data.route->SourceRows(), width), context.device);
             wallReceive = R::Array<real>(R::RowLayout::Dense(data.route->DestinationRows(), width), context.device);
@@ -459,11 +461,22 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(region == CFV::ReconstructionRegion::All && !controls.frame.moving,
                                   "wallModel requires a stationary full-region RHS");
             const auto &data = *pin->wallExchange;
-            const auto &wallGradient = pin->mixedWallControls.PureEquilibrium() ? meanInput : controls.distinctViscous ? visInput
-                                                                                                                       : recInput;
+            const R::Array<real> *wallGradient = &meanInput;
+            if (!pin->mixedWallControls.PureEquilibrium())
+            {
+                if (controls.direct)
+                    wallGradient = controls.distinctViscous ? &visInput : &recInput;
+                else
+                {
+                    // LVR already publishes limited physical P1 derivatives.
+                    // Modal coefficients are never used as gradients here.
+                    DNDS_check_throw_info(directGradients.size() == 1, "mixed wall model requires the LVR P1 target gradient");
+                    wallGradient = &directGradients.front().Owned();
+                }
+            }
             if (data.tasks.RowCount())
                 R::SubmitArrays(engine, stream, [pin](R::ExecutionContext context, auto tasks, auto positions, auto means, auto gradient, auto output)
-                                { CUDA::EvaluateWallDonors(context, pin->mixedWallControls, tasks, positions, pin->Parameters(), means, gradient, output); }, R::ReadAs<R::FixedRows<1>>(data.tasks), R::ReadAs<R::FixedRows<1>>(data.cells), R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(wallGradient), R::WriteAs<R::UniformTableRows>(pin->wallSend));
+                                { CUDA::EvaluateWallDonors(context, pin->mixedWallControls, tasks, positions, pin->Parameters(), means, gradient, output); }, R::ReadAs<R::FixedRows<1>>(data.tasks), R::ReadAs<R::FixedRows<1>>(data.cells), R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(*wallGradient), R::WriteAs<R::UniformTableRows>(pin->wallSend));
             if (pin->wallBinding)
             {
                 auto operation = pin->wallBinding->SubmitAfter(engine, stream, stream.Record());
@@ -473,7 +486,7 @@ namespace DNDS::Cauchy
                             {
                                 const WallModel::WallRows rows{local, exchanged, points, localRef, exchangedRef};
                                 CUDA::ApplyWallModel(context, *pin->geometry, pin->mixedWallControls, pin->Parameters(), rows, means, gradient,
-                                                     received, {high, lowFlux, force, status, {}}, low); }, R::ReadAs<R::FixedRows<1>>(data.local), R::ReadAs<R::FixedRows<1>>(data.exchanged), R::ReadAs<R::FixedRows<1>>(data.points), R::ReadAs<R::FixedRows<1>>(data.localReference), R::ReadAs<R::FixedRows<1>>(data.exchangedReference), R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(wallGradient), R::ReadAs<R::UniformTableRows>(pin->wallReceive), R::ReadWriteAs<R::TableRows>(faceFlux), R::ReadWriteAs<R::TableRows>(lowFace), R::ReadWriteAs<R::FixedRows<3>>(boundaryMomentumFlux), R::ReadWriteAs<R::FixedRows<1>>(pin->faceStatus));
+                                                     received, {high, lowFlux, force, status, {}}, low); }, R::ReadAs<R::FixedRows<1>>(data.local), R::ReadAs<R::FixedRows<1>>(data.exchanged), R::ReadAs<R::FixedRows<1>>(data.points), R::ReadAs<R::FixedRows<1>>(data.localReference), R::ReadAs<R::FixedRows<1>>(data.exchangedReference), R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(*wallGradient), R::ReadAs<R::UniformTableRows>(pin->wallReceive), R::ReadWriteAs<R::TableRows>(faceFlux), R::ReadWriteAs<R::TableRows>(lowFace), R::ReadWriteAs<R::FixedRows<3>>(boundaryMomentumFlux), R::ReadWriteAs<R::FixedRows<1>>(pin->faceStatus));
         }
         R::SubmitArrays(engine, stream, [pin, cellShape, low = controls.produceLow](R::ExecutionContext context, auto highFaces, auto lowFaces, auto faceStatus, auto high, auto lowValues, auto status, auto cells)
                         { CUDA::GatherFluxCells(context, *pin->geometry, highFaces, lowFaces, faceStatus, high, lowValues, status, {cellShape, cells}, low); }, R::ReadAs<R::TableRows>(faceFlux), R::ReadAs<R::TableRows>(lowFace), R::ReadAs<R::FixedRows<1>>(pin->faceStatus), R::WriteAs<R::TableRows>(output.CoupledField().Owned()), R::WriteAs<R::TableRows>(lowOutput), R::WriteAs<R::FixedRows<1>>(pin->cellStatus), R::ReadAs<R::FixedRows<1>>(cells));

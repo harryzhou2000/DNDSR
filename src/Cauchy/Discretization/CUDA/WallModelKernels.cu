@@ -33,11 +33,15 @@ namespace DNDS::Cauchy::CUDA
             const auto route = g.stencil.routing(face, 0);
             const auto &condition = g.conditions(route.zoneSlot, 0);
             const index row = route.auxiliaryFace;
-            DNDS_HD_assert(row >= 0 && condition.isothermal && condition.kind == BoundaryKind::NoSlipWall &&
-                           g.faceOffsets(face + 1, 0) - g.faceOffsets(face, 0) == 1);
+            const auto first = g.faceOffsets(face, 0);
+            const auto points = g.faceOffsets(face + 1, 0) - first;
+            DNDS_HD_assert(row >= 0 && condition.isothermal && condition.kind == BoundaryKind::NoSlipWall && points > 0);
             if (!output.status(row, 0))
                 return;
-            const auto sample = g.FaceAnchor(row);
+            // The closure supplies one integrated traction and heat per face.
+            // On a modal face, the first quadrature sample is not its center.
+            const auto sample = points == 1 ? g.FaceAnchor(row)
+                                            : g.stencil.FaceSample(face, 0, first, FaceEvaluationLocation::Center);
             Vector3 normal = sample.normal;
             const real magnitude = std::sqrt(Dot(normal, normal));
             DNDS_HD_assert(magnitude > 0);
@@ -54,15 +58,34 @@ namespace DNDS::Cauchy::CUDA
             for (int d = 0; d < 3; ++d)
                 normalMomentum += output.high(row, 1 + d) * normal[d];
             const real area = g.stencil.metric.GetFaceArea(face);
+            Vector3 momentumChange{};
             for (int d = 0; d < 3; ++d)
             {
                 const real next = normalMomentum * normal[d] - model.shear * model.direction[d] * area;
-                const real change = next - output.high(row, 1 + d);
+                momentumChange[d] = next - output.high(row, 1 + d);
                 output.high(row, 1 + d) = next;
                 if (produceLow)
-                    output.low(row, 1 + d) += change;
-                if (output.wallForce.RowCount())
-                    output.wallForce(sample.boundaryPoint, d) = -next;
+                    output.low(row, 1 + d) += momentumChange[d];
+            }
+            if (output.wallForce.RowCount())
+            {
+                if (points == 1)
+                    for (int d = 0; d < 3; ++d)
+                        output.wallForce(sample.boundaryPoint, d) = -output.high(row, 1 + d);
+                else
+                {
+                    DNDS_HD_assert(g.stencil.quadratureBoundaryValues && route.boundaryBegin >= 0);
+                    real totalWeight = 0;
+                    for (index q = 0; q < points; ++q)
+                        totalWeight += g.quadrature(first + q, 6);
+                    const real inverseWeight = 1 / totalWeight;
+                    for (index q = 0; q < points; ++q)
+                    {
+                        const real weight = g.quadrature(first + q, 6) * inverseWeight;
+                        for (int d = 0; d < 3; ++d)
+                            output.wallForce(route.boundaryBegin + q, d) -= weight * momentumChange[d];
+                    }
+                }
             }
             const real energy = -area * model.heat;
             if (produceLow)

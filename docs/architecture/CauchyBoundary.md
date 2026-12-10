@@ -96,10 +96,12 @@ mesh-bound reference frame.
 
 `numerics.wallModel.archive` enables the equilibrium/forced wall-column
 closure on selected stationary isothermal no-slip faces. It currently
-requires CUDA 3-D perfect-gas Navier–Stokes, direct P1 with a conservative
-viscous gradient, the isothermal inviscid mirror, and overlap and polynomial
-FAS disabled. The archive targets a fixed mesh partition. Its empty default
-leaves the regular face operator active.
+requires CUDA 3-D perfect-gas Navier–Stokes, conservative viscous
+reconstruction, the isothermal inviscid mirror, and overlap and polynomial
+FAS disabled. The mixed closure with variational reconstruction reuses
+the physical P1 target gradient published by LVR. The single-station Fu
+closure requires only cell means. The archive targets a fixed mesh
+partition. Its empty default leaves the regular face operator active.
 
 The same operator accepts the pressure-screen-free dense and sparse
 (`DNDSWMP1` modes 5 and 6) wall-ray layouts. Sparse archives cap the number
@@ -126,8 +128,11 @@ closest physical out-of-band station. The equilibrium-only dispatch
 reads no gradient or forced-column payload. An interval sends seven
 scalars on that route and 38 scalars on the mixed route.
 
-The wall column replaces tangential momentum and energy flux after the
-normal face operator and before the conservative cell gather. The
+The wall column replaces tangential momentum and energy flux once per face
+after RHS quadrature and before the conservative cell gather. For a
+multi-point face the tangential projection and first-cell fallback use
+the mean normal and reference center. The momentum increment is distributed
+across the wall-force samples in quadrature-weight proportions. The
 positivity low-order flux receives the same wall-model increment, while
 mass and normal momentum retain their face-operator contributions. The
 implicit Jacobian uses the underlying physical boundary approximation.
