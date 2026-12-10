@@ -10,16 +10,76 @@ namespace T = StaticOversetTest;
 namespace C = DNDS::Cauchy;
 static DNDS::MPIInfo mpi;
 
+namespace
+{
+    // Tiny-fixture oracle. Compare every sample by persistent cell identity
+    // across numbering changes. Production uses the sparse owner routes.
+    template <size_t N>
+    std::vector<std::array<T::I, N>> Gather(const std::vector<std::array<T::I, N>> &local)
+    {
+        const int count = int(local.size() * N);
+        std::vector<int> counts(mpi.size), offsets(mpi.size);
+        MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, mpi.comm);
+        std::exclusive_scan(counts.begin(), counts.end(), offsets.begin(), 0);
+        std::vector<std::array<T::I, N>> all((offsets.back() + counts.back()) / N);
+        MPI_Allgatherv(local.data(), count, MPI_INT64_T, all.data(), counts.data(), offsets.data(), MPI_INT64_T, mpi.comm);
+        std::sort(all.begin(), all.end());
+        return all;
+    }
+
+    using Signature = std::array<T::I, 7>;
+    std::vector<Signature> Samples(const C::Simulation &simulation)
+    {
+        using Address = std::array<T::I, 3>;
+        std::vector<std::array<T::I, 4>> local;
+        for (const auto d : simulation.Placement().LocalDomains())
+        {
+            const auto ids = C::CheckpointMetadata::CellIds(simulation.GetDomain(d));
+            const auto read = ids.Read();
+            for (T::I i = 0; i < ids.RowCount(); ++i)
+                local.push_back({d, mpi.rank, i, read.View()(i, 0)});
+        }
+        std::map<Address, T::I> persistent;
+        for (auto [d, rank, row, id] : Gather(local))
+            persistent.emplace(Address{d, rank, row}, id);
+        std::vector<Signature> samples;
+        const auto donors = simulation.LocalInterfaceDonors();
+        for (const auto d : simulation.Placement().LocalDomains())
+        {
+            const auto &fv = simulation.GetDomain(d).Discretization();
+            const auto centers = fv.BoundaryFaces(), points = fv.BoundaryPoints();
+            for (const auto &edge : donors)
+                if (edge.receiver == d)
+                {
+                    const auto &p = (edge.center ? centers : points).at(edge.packetRow);
+                    samples.push_back({d, persistent.at({d, mpi.rank, p.cell}), edge.center,
+                                       std::llround(p.point[0] * 1e10), std::llround(p.point[1] * 1e10),
+                                       edge.donor, persistent.at({edge.donor, edge.donorRank, edge.donorOwnedCell})});
+                }
+        }
+        return Gather(samples);
+    }
+}
+
 TEST_CASE("Static overset preserves active receivers across retained and weighted placements")
 {
     std::vector<T::I> reference;
-    for (int mode = 0; mode < 3; ++mode)
+    std::vector<Signature> expected;
+    for (int mode = 0; mode < 4; ++mode)
     {
         CAPTURE(mode);
         const bool split = mode == 1;
         if (split && mpi.size < 2)
             continue;
         auto input = T::Input(mpi.size, split, mode == 2);
+        if (mode == 3)
+        {
+            if (mpi.size < 4)
+                continue;
+            input["domains"][0]["ranks"] = {2, 1, 0};
+            input["domains"][1]["ranks"] = {3, 0};
+            input["domains"][2]["ranks"] = {1, 3, 2};
+        }
         C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
         const auto &setup = simulation.GetOversetDiagnostics();
         CHECK(setup.repartitioned == (mode == 2));
@@ -71,6 +131,10 @@ TEST_CASE("Static overset preserves active receivers across retained and weighte
         if (!mode)
             reference = all;
         CHECK(reference == all);
+        const auto samples = Samples(simulation);
+        if (!mode)
+            expected = samples;
+        CHECK(samples == expected);
         REQUIRE(simulation.Advance(.0001).accepted);
         CHECK(simulation.GetInterfaceDiagnostics().mapBuilds == 4);
     }

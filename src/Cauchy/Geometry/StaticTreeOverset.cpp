@@ -227,6 +227,14 @@ namespace DNDS::Cauchy
             diagnostics.imbalance = epoch.Placement().imbalance;
             diagnostics.rhoBefore = epoch.BeforePlacement().rho;
             diagnostics.rho = epoch.Placement().rho;
+            diagnostics.rhoAnchorBefore = epoch.BeforePlacement().rhoAnchor;
+            diagnostics.rhoAnchor = epoch.Placement().rhoAnchor;
+            const auto &counters = epoch.Counters();
+            for (const auto &pass : counters.overlays)
+                diagnostics.overlayBytes += pass.headers.sentBytes + pass.geometrySentBytes;
+            for (const auto &pass : counters.partitionPasses)
+                diagnostics.partitionBytes += pass.anchorWeights.sentBytes + pass.anchorCodeSentBytes;
+            diagnostics.solidAndBackgroundBytes = counters.solidMigration.sentBytes + counters.backgroundMigration.sentBytes;
             const auto active = O::ActiveAssembly<dim>::Build(epoch, farZones);
             // A large requested overlap can make the whole-cell cover
             // certificate fail even deep inside a body. Reject an unresolved
