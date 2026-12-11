@@ -14,6 +14,7 @@
 #include "Cauchy/Config/RedistributionSettings.hpp"
 #include "Cauchy/Config/CartesianMeshSettings.hpp"
 #include "Cauchy/Config/BodyForcingSettings.hpp"
+#include "Cauchy/Config/WallRaySearchSettings.hpp"
 #include <map>
 #include <optional>
 
@@ -323,11 +324,13 @@ namespace DNDS::Cauchy
     struct WallModelSettings
     {
         std::string archive;
+        WallRaySearchSettings search;
         real referenceLength = 1, heatFluxFloor = 1e-5;
         std::optional<real> eta, lambda;
         DNDS_DECLARE_CONFIG(WallModelSettings)
         {
-            DNDS_FIELD(archive, "Rank-local wall-ray archive directory; empty disables the wall model. Dense and sparse stations use the same closure.");
+            DNDS_FIELD(archive, "Legacy precomputed rank-local wall-ray archive. Mutually exclusive with search.");
+            config.field_section(&T::search, "search", "Build wall-normal station lists in memory on the active partition during startup.");
             DNDS_FIELD(referenceLength, "Reference length in solver coordinates for the short-column confidence taper.");
             DNDS_FIELD(heatFluxFloor, "Positive reference heat flux in solver units for the forcing and shape-disagreement indicators.");
             config.field_optional(&T::eta, "eta", "Override the instantaneous equilibrium-to-forced weight in [0,1]. Set eta and lambda to zero for the single-station Fu equilibrium closure.");

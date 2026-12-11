@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Boundary/ACMBoundary.hpp"
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "DNDS/Algebra/BlockMatrixStorage.hpp"
@@ -109,11 +110,11 @@ namespace DNDS::Cauchy::ACM
     /// Whole-cell holes get identity before state/tau/source reads; component
     /// selection remains a separate projection of active physical rows.
     template <int C, bool ScalarColumns = false, class Request, class Stencil>
-    DNDS_DEVICE_CALLABLE NumericalStatus AssembleRow(const Request &request, const Stencil &stencil, index cell)
+    DNDS_DEVICE_CALLABLE NumericalStatus AssembleRow(const Request &request, const Stencil &stencil, index cell, JacobianAssemblyMap mapping = {})
     {
         using State = std::array<real, C>;
         const auto &metric = stencil.metric;
-        const index target = request.mapping.Row(cell);
+        const index target = mapping.Row(cell);
         if (target < 0)
             return {};
         auto diagonal = DenseBlock<C>(request.diagonal[target], request.offDiagonal.rowMajorBlocks);
@@ -161,7 +162,7 @@ namespace DNDS::Cauchy::ACM
             const auto sample = stencil.JacobianSample(cell, entry);
             const auto &bc = request.conditions[sample.zoneSlot];
             const bool boundary = sample.other == UnInitIndex;
-            if (boundary && request.mapping && bc.kind == BoundaryKind::Interface)
+            if (boundary && mapping && bc.kind == BoundaryKind::Interface)
                 continue;
             const real weight = request.residualScale * metric.GetFaceArea(sample.face);
             if (boundary && !request.physicalBoundary)
@@ -234,7 +235,7 @@ namespace DNDS::Cauchy::ACM
                 {
                     if (sample.jacobianColumn < 0)
                         return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
-                    auto block = DenseBlock<C>(request.offDiagonal(target, request.mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
+                    auto block = DenseBlock<C>(request.offDiagonal(target, mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
                     const auto rightFlux = [&](const State &q, State &out)
                     { return flux(own, q, out); };
                     if (const auto st = AddACMFluxDerivative<C, 4>(own, weight, leftFlux, diagonal); !st)
@@ -264,7 +265,7 @@ namespace DNDS::Cauchy::ACM
             {
                 if (sample.jacobianColumn < 0)
                     return NumericalStatus{NumericalError::InvalidInput}.At(cell, sample.face);
-                auto block = DenseBlock<C>(request.offDiagonal(target, request.mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
+                auto block = DenseBlock<C>(request.offDiagonal(target, mapping.Slot(cell, sample.jacobianColumn)), request.offDiagonal.rowMajorBlocks);
                 if (const auto status = AddACMFluxDerivative<C>(remote, weight, rightFlux, block); !status)
                     return status.At(cell, sample.face);
             }

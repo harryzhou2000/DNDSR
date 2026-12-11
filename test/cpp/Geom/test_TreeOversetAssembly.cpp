@@ -44,11 +44,15 @@ TEST_CASE("Material wire layout preserves inactive slots and field error bits")
     for (auto role : {O::MaterialRole::Solid, O::MaterialRole::Foreground})
     {
         auto cell = Triangle(3, INT64_MAX, role, {0, 0, 0}, {1, 0, 0}, {0, 1, 0});
-        cell.coordinates[23] = -0.;
+        // This is a wire-format test. Fast math may fold signed-zero
+        // arithmetic, so inject and inspect its IEEE-754 representation.
+        const uint64_t negativeZero = uint64_t(1) << 63;
+        static_assert(sizeof(cell.coordinates[23]) == sizeof(negativeZero));
+        std::memcpy(&cell.coordinates[23], &negativeZero, sizeof(negativeZero));
         cell.distance[7] = 83;
         cell.nodalError[7] = .375;
         const auto packed = Payload::Encode(cell);
-        CHECK(std::signbit(packed[23]));
+        CHECK(std::memcmp(&packed[23], &negativeZero, sizeof(negativeZero)) == 0);
         CHECK(packed[31] == 83);
         CHECK(packed[39] == .375);
         CHECK(packed[40] == .015625);

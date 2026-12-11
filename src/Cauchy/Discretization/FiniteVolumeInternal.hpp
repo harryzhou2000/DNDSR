@@ -70,6 +70,10 @@ namespace DNDS::Cauchy
             bool axisymmetric = false;
         };
     }
+    namespace WallModel
+    {
+        struct WallTables;
+    }
     struct BoundaryOutputGeometry;
     struct FiniteVolume::Data
     {
@@ -84,6 +88,7 @@ namespace DNDS::Cauchy
         FiniteVolumeDetail::FluxKernelPolicy fluxPolicy;
         BoundarySystem boundary;
         CFV::FiniteVolumePlan metrics;
+        std::shared_ptr<const WallModel::WallTables> wallTables;
         NumericalReductions reductions{metrics.Communication()};
         /// Present only for the variational family. Constant/P0 and explicit
         /// physical-gradient P1 own no Taylor basis, VR matrices or modal plan.

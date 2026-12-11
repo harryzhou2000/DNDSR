@@ -12,6 +12,7 @@ namespace DNDS::Cauchy::WallModel
     struct RayRow
     {
         std::int32_t parent, zone, begin, end;
+        std::int32_t face = -1; ///< Native face slot; legacy archives identify a unique parent/zone pair.
     };
 
     struct PointRow

@@ -16,17 +16,21 @@ namespace DNDS::Cauchy::CUDA
         }
 
         template <class Select>
-        __device__ void ApplyOnFace(const RHSGeometry &g, index parent, int zone,
+        __device__ void ApplyOnFace(const RHSGeometry &g, WallModel::RayRow ray,
                                     RHSFaceOutputs output, bool produceLow, Select select)
         {
-            index face = UnInitIndex;
-            for (const auto candidate : g.stencil.topology.CellFaces(parent))
+            index face = ray.face;
+            if (face < 0)
             {
-                if (g.stencil.topology.GetFaceZone(candidate) == zone &&
-                    g.stencil.topology.FaceCells(candidate)[1] == UnInitIndex)
+                face = UnInitIndex;
+                for (const auto candidate : g.stencil.topology.CellFaces(ray.parent))
                 {
-                    DNDS_HD_assert(face == UnInitIndex);
-                    face = candidate;
+                    if (g.stencil.topology.GetFaceZone(candidate) == ray.zone &&
+                        g.stencil.topology.FaceCells(candidate)[1] == UnInitIndex)
+                    {
+                        DNDS_HD_assert(face == UnInitIndex);
+                        face = candidate;
+                    }
                 }
             }
             DNDS_HD_assert(face != UnInitIndex);
@@ -145,7 +149,7 @@ namespace DNDS::Cauchy::CUDA
             const auto wall = local ? rows.localReference(row, 0) : rows.exchangedReference(row, 0);
             const auto &g = geometry(0, 0);
             const auto &gas = physics(0, 0).physics.gas;
-            ApplyOnFace(g, ray.parent, ray.zone, output, produceLow, [&](Vector3 normal, real temperature, const Vector3 &point)
+            ApplyOnFace(g, ray, output, produceLow, [&](Vector3 normal, real temperature, const Vector3 &point)
                         {
                 DNDS_HD_assert(std::abs(std::abs(WallModel::Dot(normal, wall.normal)) - 1) < 1e-8 && std::abs(temperature - wall.temperature) < 1e-8);
                 if constexpr (EquilibriumOnly)

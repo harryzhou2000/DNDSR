@@ -74,8 +74,13 @@ namespace DNDS::Cauchy
                               "invalid CUDA device ordinal");
         const auto &numerics = settings.numerics;
         const auto &wallModel = numerics.wallModel;
-        if (!wallModel.archive.empty())
+        if (wallModel.search.enabled || !wallModel.archive.empty())
         {
+            if (wallModel.search.enabled)
+            {
+                DNDS_check_throw_info(wallModel.archive.empty(), "choose either native wall-ray search or a legacy archive");
+                wallModel.search.Validate();
+            }
             const auto weightValid = [](std::optional<real> weight)
             { return !weight || (std::isfinite(*weight) && *weight >= 0 && *weight <= 1); };
             DNDS_check_throw_info(std::isfinite(wallModel.referenceLength) && wallModel.referenceLength > 0 &&

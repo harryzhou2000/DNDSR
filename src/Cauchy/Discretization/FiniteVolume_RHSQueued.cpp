@@ -12,7 +12,6 @@
 #include "DNDS/Algebra/ArrayInputCache.hpp"
 #ifdef DNDS_USE_CUDA
 #    include "Cauchy/Discretization/CUDA/WallModelKernels.hpp"
-#    include <set>
 #endif
 
 namespace DNDS::Cauchy
@@ -42,7 +41,7 @@ namespace DNDS::Cauchy
         std::array<std::optional<Algebra::ArrayInputCache>, 6> inputCaches;
         CUDA::RHSKernelControls controls;
         std::array<std::optional<CUDA::RHSFacePackages>, 3> packages;
-        std::optional<WallModel::WallTables> wallExchange;
+        std::shared_ptr<const WallModel::WallTables> wallExchange;
         R::Array<real> wallSend, wallReceive;
         std::optional<R::TransferBinding> wallBinding;
         WallModel::MixedControls mixedWallControls;
@@ -58,19 +57,8 @@ namespace DNDS::Cauchy
                                       controls.fluxPolicy.isothermalWallInviscidMirror && !controls.fluxPolicy.noRsOnWall &&
                                       !owner->settings.execution.overlap && !owner->motion.At(0).moving,
                                   "wallModel requires stationary 3-D CUDA Navier–Stokes with mirrored isothermal walls and overlap disabled; mixed variational reconstruction requires LVR");
-            const auto mpi = owner->mesh->getMPI();
-            const auto original = owner->mesh->CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
-            const auto ids = original->View();
-            std::set<std::pair<std::int32_t, std::int32_t>> keys;
-            const auto validate = [&](WallModel::RayRow ray, WallModel::WallReference ref)
-            {
-                const auto &bc = owner->boundary.At(ray.zone);
-                DNDS_check_throw_info(bc.kind == BoundaryKind::NoSlipWall && bc.isothermal && bc.velocity == Vector3{} &&
-                                          std::abs(bc.temperature - ref.temperature) < 1e-8 && keys.emplace(ray.parent, ray.zone).second,
-                                      "invalid or duplicate isothermal wall-model ray");
-            };
-            wallExchange.emplace(WallModel::WallTables::Read(settings.archive, mpi, owner->metrics.Communication(), owner->metrics.NumCell(), [&](index i)
-                                                             { return ids(i, 0); }, validate, context));
+            const auto mpi = owner->geometry.UnstructuredOwner()->getMPI();
+            wallExchange = owner->wallTables;
             const auto &data = *wallExchange;
             const auto width = equilibrium ? WallModel::EquilibriumSegmentWidth : WallModel::MixedSegmentWidth;
             wallSend = R::Array<real>(R::RowLayout::Dense(data.route->SourceRows(), width), context.device);
@@ -192,7 +180,7 @@ namespace DNDS::Cauchy
                 view.hasWall = true;
             }
             geometry.emplace(view, context); });
-            if (!meanOnly && !n.wallModel.archive.empty())
+            if (!meanOnly && owner->wallTables)
                 PrepareWallModel(n.wallModel, context);
             if (!controls.mechanical)
             {

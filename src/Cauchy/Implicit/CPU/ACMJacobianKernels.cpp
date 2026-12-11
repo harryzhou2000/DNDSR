@@ -7,7 +7,7 @@ namespace DNDS::Cauchy::CPU
     static NumericalStatus Assemble(const ACMJacobianPreparationT<Stencil> &request)
     {
         return OMP::ForRowsStatus(0, request.rows.RowCount(), [&](index slot)
-                                  { return ACM::AssembleRow<C>(request, request.stencil, request.rows.RowAt(slot)); });
+                                  { return ACM::AssembleRow<C>(request, request.stencil, request.rows.RowAt(slot), request.mapping); });
     }
     template <class Stencil>
     NumericalStatus PrepareACMFluxJacobian(const ACMJacobianPreparationT<Stencil> &request) noexcept

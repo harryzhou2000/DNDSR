@@ -15,6 +15,119 @@
       ],
       "default": 1
     },
+    "treeOverset": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Static CPU volume coupling",
+      "properties": {
+        "background": {
+          "type": "string",
+          "default": "",
+          "description": "Cartesian background domain"
+        },
+        "foreground": {
+          "type": "array",
+          "description": "Ordered foreground domains",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string",
+                "default": "",
+                "description": "Stationary unstructured body"
+              },
+              "wallZones": {
+                "type": "array",
+                "default": [],
+                "description": "Closed wall enclosing the solid kernel point"
+              },
+              "farZones": {
+                "type": "array",
+                "default": [],
+                "description": "Exterior faces receiving background values"
+              },
+              "solidPoint": {
+                "type": "array",
+                "default": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "description": "Interior point visible from every wall facet"
+              },
+              "nodalDistanceError": {
+                "type": "number",
+                "default": 0.0,
+                "description": "Additional absolute uncertainty in the supplied wall distances"
+              }
+            }
+          }
+        },
+        "placement": {
+          "type": "string",
+          "default": "retain",
+          "description": "Initial ownership",
+          "enum": [
+            "retain",
+            "weightedSFC"
+          ]
+        },
+        "forceCuts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Apply the proposed weighted cuts regardless of current load"
+        },
+        "foregroundPolicy": {
+          "type": "string",
+          "default": "B",
+          "description": "Staircase A or repaired shared Q1 B",
+          "enum": [
+            "A",
+            "B"
+          ]
+        },
+        "interfaceZone": {
+          "type": "integer",
+          "default": 10001,
+          "description": "Positive synthetic zone for BG fluid receivers"
+        },
+        "exposedWallZone": {
+          "type": "integer",
+          "default": 0,
+          "description": "Physical wall BC for completely solid BG patches, zero rejects exposure"
+        },
+        "overlap": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Stationary BG collar width"
+        },
+        "clearance": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Minimum separation between active foregrounds"
+        },
+        "loadTolerance": {
+          "type": "number",
+          "default": 0.1,
+          "description": "Soft relative load trigger for joint cuts"
+        },
+        "localityTolerance": {
+          "type": "number",
+          "default": 0.2,
+          "description": "Soft remote support trigger for joint cuts"
+        }
+      }
+    },
+    "linearCoupling": {
+      "type": "string",
+      "enum": [
+        "perDomain",
+        "rankLocal"
+      ],
+      "default": "perDomain",
+      "description": "Implicit correction scope for stationary CPU domains"
+    },
     "profiles": {
       "type": "object",
       "additionalProperties": {
@@ -329,6 +442,32 @@
               }
             }
           },
+          "bodyForcing": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Optional static-solid cell-mean mechanical relaxation",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false,
+                "description": "Enable cell-mean relaxation on the active Cartesian solid forcing band"
+              },
+              "relaxationTime": {
+                "type": "number",
+                "default": 1.0,
+                "description": "Positive finite relaxation time in code units; independent of time-step size"
+              },
+              "wallVelocity": {
+                "type": "array",
+                "default": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "description": "Uniform target velocity in solver coordinates; no geometry motion is implied"
+              }
+            }
+          },
           "execution": {
             "type": "object",
             "additionalProperties": false,
@@ -520,6 +659,391 @@
             "additionalProperties": false,
             "description": "Mesh input",
             "properties": {
+              "kind": {
+                "type": "string",
+                "default": "unstructured",
+                "description": "Concrete domain geometry source",
+                "enum": [
+                  "unstructured",
+                  "cartesian"
+                ]
+              },
+              "cartesian": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Cartesian root, analytical sizing and closed solid ingress",
+                "properties": {
+                  "excludeSolidInteriorFromSizing": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Use background sizing inside certified solids. Balance may still split interior cells"
+                  },
+                  "wallResolution": {
+                    "type": "number",
+                    "default": 0.0,
+                    "description": "Optional positive contact size for analytical and imported solids. A positive imported body size overrides it"
+                  },
+                  "origin": {
+                    "type": "array",
+                    "default": [
+                      0.0,
+                      0.0,
+                      0.0
+                    ],
+                    "description": "World coordinate of normalized root corner zero"
+                  },
+                  "axes": {
+                    "type": "array",
+                    "default": [
+                      [
+                        1.0,
+                        0.0,
+                        0.0
+                      ],
+                      [
+                        0.0,
+                        1.0,
+                        0.0
+                      ],
+                      [
+                        0.0,
+                        0.0,
+                        1.0
+                      ]
+                    ],
+                    "description": "Orthonormal root axes, world component then root axis; 2D preserves XY"
+                  },
+                  "side": {
+                    "type": "number",
+                    "default": 1.0,
+                    "description": "Positive isotropic root side"
+                  },
+                  "baseSize": {
+                    "type": "number",
+                    "default": 0.125,
+                    "description": "Positive background side request, min blended with region and wall caps"
+                  },
+                  "minimumSide": {
+                    "type": "number",
+                    "default": 0.0,
+                    "description": "Optional positive refinement floor; zero leaves only maximumLevel"
+                  },
+                  "height": {
+                    "type": "integer",
+                    "default": 16,
+                    "description": "Logical tree height; at most 31 in 2D and 21 in 3D"
+                  },
+                  "maximumLevel": {
+                    "type": "integer",
+                    "default": 12,
+                    "description": "Maximum realized refinement level, no greater than height"
+                  },
+                  "ordering": {
+                    "type": "string",
+                    "default": "hilbert",
+                    "description": "Distributed space-filling curve",
+                    "enum": [
+                      "morton",
+                      "hilbert"
+                    ]
+                  },
+                  "balance": {
+                    "type": "string",
+                    "default": "face",
+                    "description": "Contact classes constrained to 2:1",
+                    "enum": [
+                      "face",
+                      "faceEdge",
+                      "full"
+                    ]
+                  },
+                  "periodicAxes": {
+                    "type": "array",
+                    "default": [
+                      false,
+                      false,
+                      false
+                    ],
+                    "description": "Pair opposite root sides by translation, including refinement/coarsening balance and numerical neighbors; third axis must be false in 2D"
+                  },
+                  "boundaryZones": {
+                    "type": "array",
+                    "default": [
+                      2,
+                      2,
+                      2,
+                      2,
+                      2,
+                      2
+                    ],
+                    "description": "Root physical zones, lower/upper per axis; periodic sides and last two entries in 2D are unused"
+                  },
+                  "sizeRegions": {
+                    "type": "array",
+                    "description": "Independent analytic refinement regions; no implicit solid geometry",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "region": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "description": "Region receiving this size cap; not a solid body",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "default": "sphere",
+                              "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                              "enum": [
+                                "box",
+                                "sphere",
+                                "cylinder"
+                              ]
+                            },
+                            "center": {
+                              "type": "array",
+                              "default": [
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "description": "Solver-frame center"
+                            },
+                            "axes": {
+                              "type": "array",
+                              "default": [
+                                [
+                                  1.0,
+                                  0.0,
+                                  0.0
+                                ],
+                                [
+                                  0.0,
+                                  1.0,
+                                  0.0
+                                ],
+                                [
+                                  0.0,
+                                  0.0,
+                                  1.0
+                                ]
+                              ],
+                              "description": "Orthonormal axes, indexed world component then local axis"
+                            },
+                            "halfExtents": {
+                              "type": "array",
+                              "default": [
+                                0.1,
+                                0.1,
+                                0.0
+                              ],
+                              "description": "Positive box half extents; inactive third component is zero in 2D"
+                            },
+                            "radius": {
+                              "type": "number",
+                              "default": 0.1,
+                              "description": "Sphere or cylinder radius"
+                            },
+                            "halfLength": {
+                              "type": "number",
+                              "default": 0.1,
+                              "description": "Cylinder axial half length"
+                            }
+                          }
+                        },
+                        "size": {
+                          "type": "number",
+                          "default": 0.0625,
+                          "description": "Positive requested cell side inside the region"
+                        }
+                      }
+                    }
+                  },
+                  "solids": {
+                    "type": "array",
+                    "description": "Analytical closed solids",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "default": 0,
+                          "description": "Unique nonnegative body identity"
+                        },
+                        "zone": {
+                          "type": "integer",
+                          "default": 2,
+                          "description": "Positive physical wall boundary zone"
+                        },
+                        "region": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "description": "Closed solid; whole-cell certificates remove interior cells",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "default": "sphere",
+                              "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                              "enum": [
+                                "box",
+                                "sphere",
+                                "cylinder"
+                              ]
+                            },
+                            "center": {
+                              "type": "array",
+                              "default": [
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "description": "Solver-frame center"
+                            },
+                            "axes": {
+                              "type": "array",
+                              "default": [
+                                [
+                                  1.0,
+                                  0.0,
+                                  0.0
+                                ],
+                                [
+                                  0.0,
+                                  1.0,
+                                  0.0
+                                ],
+                                [
+                                  0.0,
+                                  0.0,
+                                  1.0
+                                ]
+                              ],
+                              "description": "Orthonormal axes, indexed world component then local axis"
+                            },
+                            "halfExtents": {
+                              "type": "array",
+                              "default": [
+                                0.1,
+                                0.1,
+                                0.0
+                              ],
+                              "description": "Positive box half extents; inactive third component is zero in 2D"
+                            },
+                            "radius": {
+                              "type": "number",
+                              "default": 0.1,
+                              "description": "Sphere or cylinder radius"
+                            },
+                            "halfLength": {
+                              "type": "number",
+                              "default": 0.1,
+                              "description": "Cylinder axial half length"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "wall": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Distributed bare-boundary CGNS ingress and optional wall sizing",
+                    "properties": {
+                      "file": {
+                        "type": "string",
+                        "default": "",
+                        "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                      },
+                      "readerRank": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Domain rank that reads the CGNS file"
+                      },
+                      "maximumRequestsPerRound": {
+                        "type": "integer",
+                        "default": 256,
+                        "description": "Receiver-credit bound for distributed point queries"
+                      },
+                      "maximumFacetsPerRound": {
+                        "type": "integer",
+                        "default": 256,
+                        "description": "Receiver-credit bound for distributed wall contacts"
+                      },
+                      "bodies": {
+                        "type": "array",
+                        "description": "Closed bodies selected from CGNS zones/sections/BC labels",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "type": "integer",
+                              "default": 0,
+                              "description": "Unique body identity across analytical and imported solids"
+                            },
+                            "zone": {
+                              "type": "integer",
+                              "default": 2,
+                              "description": "Common wall zone; patch-specific union labels are not admitted yet"
+                            },
+                            "name": {
+                              "type": "string",
+                              "default": "",
+                              "description": "Body name used by the bare-boundary importer"
+                            },
+                            "patches": {
+                              "type": "array",
+                              "description": "Imported labels whose complete union forms this closed body",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                  "id": {
+                                    "type": "integer",
+                                    "default": -1,
+                                    "description": "Stable imported label ID; -1 selects by nameOrPath"
+                                  },
+                                  "nameOrPath": {
+                                    "type": "string",
+                                    "default": "",
+                                    "description": "Unique short label name or exact escaped source path; mutually exclusive with id"
+                                  }
+                                }
+                              }
+                            },
+                            "size": {
+                              "type": "number",
+                              "default": 0.0,
+                              "description": "Positive body-specific wall cap, or zero to inherit wallResolution"
+                            },
+                            "band": {
+                              "type": "number",
+                              "default": 0.0,
+                              "description": "Physical wall proximity band for the size cap; zero means surface contact"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "maximumHoleVolumeFraction": {
+                    "type": "number",
+                    "default": 0.95,
+                    "description": "Reject broader certified holes than this root-volume fraction"
+                  },
+                  "minimumActiveVolumeFraction": {
+                    "type": "number",
+                    "default": 0.05,
+                    "description": "Reject smaller retained fluid/boundary volume than this fraction"
+                  },
+                  "requiredFluidProbes": {
+                    "type": "array",
+                    "default": [],
+                    "description": "Solver-frame points that must remain outside every solid"
+                  }
+                }
+              },
               "file": {
                 "type": "string",
                 "default": "",
@@ -857,7 +1381,92 @@
                   "archive": {
                     "type": "string",
                     "default": "",
-                    "description": "Rank-local wall-ray archive directory; empty disables the wall model. Dense and sparse stations use the same closure."
+                    "description": "Legacy precomputed rank-local wall-ray archive. Mutually exclusive with search."
+                  },
+                  "search": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Build wall-normal station lists in memory on the active partition during startup.",
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Generate wall sampling templates at solver startup."
+                      },
+                      "zones": {
+                        "type": "array",
+                        "default": [],
+                        "description": "Wall zone IDs to model. Empty selects all stationary isothermal no-slip boundaries."
+                      },
+                      "regions": {
+                        "type": "array",
+                        "description": "First matching zone and box overrides the default height interval for that ray.",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "zone": {
+                              "type": "integer",
+                              "default": -1,
+                              "description": "Boundary zone ID, or -1 for any selected zone."
+                            },
+                            "lower": {
+                              "type": "array",
+                              "default": [
+                                -1e+30,
+                                -1e+30,
+                                -1e+30
+                              ],
+                              "description": "Inclusive lower Cartesian bounds on the wall origin divided by referenceLength."
+                            },
+                            "upper": {
+                              "type": "array",
+                              "default": [
+                                1e+30,
+                                1e+30,
+                                1e+30
+                              ],
+                              "description": "Inclusive upper Cartesian bounds on the wall origin divided by referenceLength."
+                            },
+                            "minHeight": {
+                              "type": "number",
+                              "default": 0.0,
+                              "description": "Minimum station height divided by referenceLength."
+                            },
+                            "maxHeight": {
+                              "type": "number",
+                              "default": 0.01,
+                              "description": "Maximum ray reach divided by referenceLength."
+                            }
+                          }
+                        }
+                      },
+                      "minHeight": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Default minimum station height divided by referenceLength."
+                      },
+                      "maxHeight": {
+                        "type": "number",
+                        "default": 0.01,
+                        "description": "Default maximum ray reach divided by referenceLength."
+                      },
+                      "maxCenterOffset": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Maximum transverse distance of a cell center from its ray divided by referenceLength."
+                      },
+                      "skipLayers": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Number of intersected cells to skip from the wall; zero admits the wall-adjacent cell."
+                      },
+                      "stations": {
+                        "type": "integer",
+                        "default": 5,
+                        "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                      }
+                    }
                   },
                   "referenceLength": {
                     "type": "number",
@@ -1027,7 +1636,12 @@
                   "coreFirst": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Use conservative node-star core before dependent cells for ordered SOR"
+                    "description": "Use the prepared dependency core before dependent cells for ordered SOR"
+                  },
+                  "sorBlockCells": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "SOR cells per logical original-row block; zero preserves legacy unstructured workers or one rank-local Cartesian block"
                   },
                   "HQMWeights": {
                     "type": "boolean",
@@ -3242,6 +3856,32 @@
             }
           }
         },
+        "bodyForcing": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional static-solid cell-mean mechanical relaxation",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "Enable cell-mean relaxation on the active Cartesian solid forcing band"
+            },
+            "relaxationTime": {
+              "type": "number",
+              "default": 1.0,
+              "description": "Positive finite relaxation time in code units; independent of time-step size"
+            },
+            "wallVelocity": {
+              "type": "array",
+              "default": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "description": "Uniform target velocity in solver coordinates; no geometry motion is implied"
+            }
+          }
+        },
         "execution": {
           "type": "object",
           "additionalProperties": false,
@@ -3433,6 +4073,391 @@
           "additionalProperties": false,
           "description": "Mesh input",
           "properties": {
+            "kind": {
+              "type": "string",
+              "default": "unstructured",
+              "description": "Concrete domain geometry source",
+              "enum": [
+                "unstructured",
+                "cartesian"
+              ]
+            },
+            "cartesian": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Cartesian root, analytical sizing and closed solid ingress",
+              "properties": {
+                "excludeSolidInteriorFromSizing": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Use background sizing inside certified solids. Balance may still split interior cells"
+                },
+                "wallResolution": {
+                  "type": "number",
+                  "default": 0.0,
+                  "description": "Optional positive contact size for analytical and imported solids. A positive imported body size overrides it"
+                },
+                "origin": {
+                  "type": "array",
+                  "default": [
+                    0.0,
+                    0.0,
+                    0.0
+                  ],
+                  "description": "World coordinate of normalized root corner zero"
+                },
+                "axes": {
+                  "type": "array",
+                  "default": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ],
+                  "description": "Orthonormal root axes, world component then root axis; 2D preserves XY"
+                },
+                "side": {
+                  "type": "number",
+                  "default": 1.0,
+                  "description": "Positive isotropic root side"
+                },
+                "baseSize": {
+                  "type": "number",
+                  "default": 0.125,
+                  "description": "Positive background side request, min blended with region and wall caps"
+                },
+                "minimumSide": {
+                  "type": "number",
+                  "default": 0.0,
+                  "description": "Optional positive refinement floor; zero leaves only maximumLevel"
+                },
+                "height": {
+                  "type": "integer",
+                  "default": 16,
+                  "description": "Logical tree height; at most 31 in 2D and 21 in 3D"
+                },
+                "maximumLevel": {
+                  "type": "integer",
+                  "default": 12,
+                  "description": "Maximum realized refinement level, no greater than height"
+                },
+                "ordering": {
+                  "type": "string",
+                  "default": "hilbert",
+                  "description": "Distributed space-filling curve",
+                  "enum": [
+                    "morton",
+                    "hilbert"
+                  ]
+                },
+                "balance": {
+                  "type": "string",
+                  "default": "face",
+                  "description": "Contact classes constrained to 2:1",
+                  "enum": [
+                    "face",
+                    "faceEdge",
+                    "full"
+                  ]
+                },
+                "periodicAxes": {
+                  "type": "array",
+                  "default": [
+                    false,
+                    false,
+                    false
+                  ],
+                  "description": "Pair opposite root sides by translation, including refinement/coarsening balance and numerical neighbors; third axis must be false in 2D"
+                },
+                "boundaryZones": {
+                  "type": "array",
+                  "default": [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  "description": "Root physical zones, lower/upper per axis; periodic sides and last two entries in 2D are unused"
+                },
+                "sizeRegions": {
+                  "type": "array",
+                  "description": "Independent analytic refinement regions; no implicit solid geometry",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "region": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Region receiving this size cap; not a solid body",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "default": "sphere",
+                            "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                            "enum": [
+                              "box",
+                              "sphere",
+                              "cylinder"
+                            ]
+                          },
+                          "center": {
+                            "type": "array",
+                            "default": [
+                              0.0,
+                              0.0,
+                              0.0
+                            ],
+                            "description": "Solver-frame center"
+                          },
+                          "axes": {
+                            "type": "array",
+                            "default": [
+                              [
+                                1.0,
+                                0.0,
+                                0.0
+                              ],
+                              [
+                                0.0,
+                                1.0,
+                                0.0
+                              ],
+                              [
+                                0.0,
+                                0.0,
+                                1.0
+                              ]
+                            ],
+                            "description": "Orthonormal axes, indexed world component then local axis"
+                          },
+                          "halfExtents": {
+                            "type": "array",
+                            "default": [
+                              0.1,
+                              0.1,
+                              0.0
+                            ],
+                            "description": "Positive box half extents; inactive third component is zero in 2D"
+                          },
+                          "radius": {
+                            "type": "number",
+                            "default": 0.1,
+                            "description": "Sphere or cylinder radius"
+                          },
+                          "halfLength": {
+                            "type": "number",
+                            "default": 0.1,
+                            "description": "Cylinder axial half length"
+                          }
+                        }
+                      },
+                      "size": {
+                        "type": "number",
+                        "default": 0.0625,
+                        "description": "Positive requested cell side inside the region"
+                      }
+                    }
+                  }
+                },
+                "solids": {
+                  "type": "array",
+                  "description": "Analytical closed solids",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Unique nonnegative body identity"
+                      },
+                      "zone": {
+                        "type": "integer",
+                        "default": 2,
+                        "description": "Positive physical wall boundary zone"
+                      },
+                      "region": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Closed solid; whole-cell certificates remove interior cells",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "default": "sphere",
+                            "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                            "enum": [
+                              "box",
+                              "sphere",
+                              "cylinder"
+                            ]
+                          },
+                          "center": {
+                            "type": "array",
+                            "default": [
+                              0.0,
+                              0.0,
+                              0.0
+                            ],
+                            "description": "Solver-frame center"
+                          },
+                          "axes": {
+                            "type": "array",
+                            "default": [
+                              [
+                                1.0,
+                                0.0,
+                                0.0
+                              ],
+                              [
+                                0.0,
+                                1.0,
+                                0.0
+                              ],
+                              [
+                                0.0,
+                                0.0,
+                                1.0
+                              ]
+                            ],
+                            "description": "Orthonormal axes, indexed world component then local axis"
+                          },
+                          "halfExtents": {
+                            "type": "array",
+                            "default": [
+                              0.1,
+                              0.1,
+                              0.0
+                            ],
+                            "description": "Positive box half extents; inactive third component is zero in 2D"
+                          },
+                          "radius": {
+                            "type": "number",
+                            "default": 0.1,
+                            "description": "Sphere or cylinder radius"
+                          },
+                          "halfLength": {
+                            "type": "number",
+                            "default": 0.1,
+                            "description": "Cylinder axial half length"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "wall": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Distributed bare-boundary CGNS ingress and optional wall sizing",
+                  "properties": {
+                    "file": {
+                      "type": "string",
+                      "default": "",
+                      "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                    },
+                    "readerRank": {
+                      "type": "integer",
+                      "default": 0,
+                      "description": "Domain rank that reads the CGNS file"
+                    },
+                    "maximumRequestsPerRound": {
+                      "type": "integer",
+                      "default": 256,
+                      "description": "Receiver-credit bound for distributed point queries"
+                    },
+                    "maximumFacetsPerRound": {
+                      "type": "integer",
+                      "default": 256,
+                      "description": "Receiver-credit bound for distributed wall contacts"
+                    },
+                    "bodies": {
+                      "type": "array",
+                      "description": "Closed bodies selected from CGNS zones/sections/BC labels",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "default": 0,
+                            "description": "Unique body identity across analytical and imported solids"
+                          },
+                          "zone": {
+                            "type": "integer",
+                            "default": 2,
+                            "description": "Common wall zone; patch-specific union labels are not admitted yet"
+                          },
+                          "name": {
+                            "type": "string",
+                            "default": "",
+                            "description": "Body name used by the bare-boundary importer"
+                          },
+                          "patches": {
+                            "type": "array",
+                            "description": "Imported labels whose complete union forms this closed body",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "type": "integer",
+                                  "default": -1,
+                                  "description": "Stable imported label ID; -1 selects by nameOrPath"
+                                },
+                                "nameOrPath": {
+                                  "type": "string",
+                                  "default": "",
+                                  "description": "Unique short label name or exact escaped source path; mutually exclusive with id"
+                                }
+                              }
+                            }
+                          },
+                          "size": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Positive body-specific wall cap, or zero to inherit wallResolution"
+                          },
+                          "band": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Physical wall proximity band for the size cap; zero means surface contact"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "maximumHoleVolumeFraction": {
+                  "type": "number",
+                  "default": 0.95,
+                  "description": "Reject broader certified holes than this root-volume fraction"
+                },
+                "minimumActiveVolumeFraction": {
+                  "type": "number",
+                  "default": 0.05,
+                  "description": "Reject smaller retained fluid/boundary volume than this fraction"
+                },
+                "requiredFluidProbes": {
+                  "type": "array",
+                  "default": [],
+                  "description": "Solver-frame points that must remain outside every solid"
+                }
+              }
+            },
             "file": {
               "type": "string",
               "default": "",
@@ -3770,7 +4795,92 @@
                 "archive": {
                   "type": "string",
                   "default": "",
-                  "description": "Rank-local wall-ray archive directory; empty disables the wall model. Dense and sparse stations use the same closure."
+                  "description": "Legacy precomputed rank-local wall-ray archive. Mutually exclusive with search."
+                },
+                "search": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Build wall-normal station lists in memory on the active partition during startup.",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Generate wall sampling templates at solver startup."
+                    },
+                    "zones": {
+                      "type": "array",
+                      "default": [],
+                      "description": "Wall zone IDs to model. Empty selects all stationary isothermal no-slip boundaries."
+                    },
+                    "regions": {
+                      "type": "array",
+                      "description": "First matching zone and box overrides the default height interval for that ray.",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "zone": {
+                            "type": "integer",
+                            "default": -1,
+                            "description": "Boundary zone ID, or -1 for any selected zone."
+                          },
+                          "lower": {
+                            "type": "array",
+                            "default": [
+                              -1e+30,
+                              -1e+30,
+                              -1e+30
+                            ],
+                            "description": "Inclusive lower Cartesian bounds on the wall origin divided by referenceLength."
+                          },
+                          "upper": {
+                            "type": "array",
+                            "default": [
+                              1e+30,
+                              1e+30,
+                              1e+30
+                            ],
+                            "description": "Inclusive upper Cartesian bounds on the wall origin divided by referenceLength."
+                          },
+                          "minHeight": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Minimum station height divided by referenceLength."
+                          },
+                          "maxHeight": {
+                            "type": "number",
+                            "default": 0.01,
+                            "description": "Maximum ray reach divided by referenceLength."
+                          }
+                        }
+                      }
+                    },
+                    "minHeight": {
+                      "type": "number",
+                      "default": 0.0,
+                      "description": "Default minimum station height divided by referenceLength."
+                    },
+                    "maxHeight": {
+                      "type": "number",
+                      "default": 0.01,
+                      "description": "Default maximum ray reach divided by referenceLength."
+                    },
+                    "maxCenterOffset": {
+                      "type": "number",
+                      "default": 1.0,
+                      "description": "Maximum transverse distance of a cell center from its ray divided by referenceLength."
+                    },
+                    "skipLayers": {
+                      "type": "integer",
+                      "default": 0,
+                      "description": "Number of intersected cells to skip from the wall; zero admits the wall-adjacent cell."
+                    },
+                    "stations": {
+                      "type": "integer",
+                      "default": 5,
+                      "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                    }
+                  }
                 },
                 "referenceLength": {
                   "type": "number",
@@ -3940,7 +5050,12 @@
                 "coreFirst": {
                   "type": "boolean",
                   "default": false,
-                  "description": "Use conservative node-star core before dependent cells for ordered SOR"
+                  "description": "Use the prepared dependency core before dependent cells for ordered SOR"
+                },
+                "sorBlockCells": {
+                  "type": "integer",
+                  "default": 0,
+                  "description": "SOR cells per logical original-row block; zero preserves legacy unstructured workers or one rank-local Cartesian block"
                 },
                 "HQMWeights": {
                   "type": "boolean",
@@ -6180,6 +7295,32 @@
                   }
                 }
               },
+              "bodyForcing": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Optional static-solid cell-mean mechanical relaxation",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable cell-mean relaxation on the active Cartesian solid forcing band"
+                  },
+                  "relaxationTime": {
+                    "type": "number",
+                    "default": 1.0,
+                    "description": "Positive finite relaxation time in code units; independent of time-step size"
+                  },
+                  "wallVelocity": {
+                    "type": "array",
+                    "default": [
+                      0.0,
+                      0.0,
+                      0.0
+                    ],
+                    "description": "Uniform target velocity in solver coordinates; no geometry motion is implied"
+                  }
+                }
+              },
               "execution": {
                 "type": "object",
                 "additionalProperties": false,
@@ -6371,6 +7512,391 @@
                 "additionalProperties": false,
                 "description": "Mesh input",
                 "properties": {
+                  "kind": {
+                    "type": "string",
+                    "default": "unstructured",
+                    "description": "Concrete domain geometry source",
+                    "enum": [
+                      "unstructured",
+                      "cartesian"
+                    ]
+                  },
+                  "cartesian": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Cartesian root, analytical sizing and closed solid ingress",
+                    "properties": {
+                      "excludeSolidInteriorFromSizing": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Use background sizing inside certified solids. Balance may still split interior cells"
+                      },
+                      "wallResolution": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Optional positive contact size for analytical and imported solids. A positive imported body size overrides it"
+                      },
+                      "origin": {
+                        "type": "array",
+                        "default": [
+                          0.0,
+                          0.0,
+                          0.0
+                        ],
+                        "description": "World coordinate of normalized root corner zero"
+                      },
+                      "axes": {
+                        "type": "array",
+                        "default": [
+                          [
+                            1.0,
+                            0.0,
+                            0.0
+                          ],
+                          [
+                            0.0,
+                            1.0,
+                            0.0
+                          ],
+                          [
+                            0.0,
+                            0.0,
+                            1.0
+                          ]
+                        ],
+                        "description": "Orthonormal root axes, world component then root axis; 2D preserves XY"
+                      },
+                      "side": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Positive isotropic root side"
+                      },
+                      "baseSize": {
+                        "type": "number",
+                        "default": 0.125,
+                        "description": "Positive background side request, min blended with region and wall caps"
+                      },
+                      "minimumSide": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Optional positive refinement floor; zero leaves only maximumLevel"
+                      },
+                      "height": {
+                        "type": "integer",
+                        "default": 16,
+                        "description": "Logical tree height; at most 31 in 2D and 21 in 3D"
+                      },
+                      "maximumLevel": {
+                        "type": "integer",
+                        "default": 12,
+                        "description": "Maximum realized refinement level, no greater than height"
+                      },
+                      "ordering": {
+                        "type": "string",
+                        "default": "hilbert",
+                        "description": "Distributed space-filling curve",
+                        "enum": [
+                          "morton",
+                          "hilbert"
+                        ]
+                      },
+                      "balance": {
+                        "type": "string",
+                        "default": "face",
+                        "description": "Contact classes constrained to 2:1",
+                        "enum": [
+                          "face",
+                          "faceEdge",
+                          "full"
+                        ]
+                      },
+                      "periodicAxes": {
+                        "type": "array",
+                        "default": [
+                          false,
+                          false,
+                          false
+                        ],
+                        "description": "Pair opposite root sides by translation, including refinement/coarsening balance and numerical neighbors; third axis must be false in 2D"
+                      },
+                      "boundaryZones": {
+                        "type": "array",
+                        "default": [
+                          2,
+                          2,
+                          2,
+                          2,
+                          2,
+                          2
+                        ],
+                        "description": "Root physical zones, lower/upper per axis; periodic sides and last two entries in 2D are unused"
+                      },
+                      "sizeRegions": {
+                        "type": "array",
+                        "description": "Independent analytic refinement regions; no implicit solid geometry",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "region": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "description": "Region receiving this size cap; not a solid body",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "default": "sphere",
+                                  "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                                  "enum": [
+                                    "box",
+                                    "sphere",
+                                    "cylinder"
+                                  ]
+                                },
+                                "center": {
+                                  "type": "array",
+                                  "default": [
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                  ],
+                                  "description": "Solver-frame center"
+                                },
+                                "axes": {
+                                  "type": "array",
+                                  "default": [
+                                    [
+                                      1.0,
+                                      0.0,
+                                      0.0
+                                    ],
+                                    [
+                                      0.0,
+                                      1.0,
+                                      0.0
+                                    ],
+                                    [
+                                      0.0,
+                                      0.0,
+                                      1.0
+                                    ]
+                                  ],
+                                  "description": "Orthonormal axes, indexed world component then local axis"
+                                },
+                                "halfExtents": {
+                                  "type": "array",
+                                  "default": [
+                                    0.1,
+                                    0.1,
+                                    0.0
+                                  ],
+                                  "description": "Positive box half extents; inactive third component is zero in 2D"
+                                },
+                                "radius": {
+                                  "type": "number",
+                                  "default": 0.1,
+                                  "description": "Sphere or cylinder radius"
+                                },
+                                "halfLength": {
+                                  "type": "number",
+                                  "default": 0.1,
+                                  "description": "Cylinder axial half length"
+                                }
+                              }
+                            },
+                            "size": {
+                              "type": "number",
+                              "default": 0.0625,
+                              "description": "Positive requested cell side inside the region"
+                            }
+                          }
+                        }
+                      },
+                      "solids": {
+                        "type": "array",
+                        "description": "Analytical closed solids",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "type": "integer",
+                              "default": 0,
+                              "description": "Unique nonnegative body identity"
+                            },
+                            "zone": {
+                              "type": "integer",
+                              "default": 2,
+                              "description": "Positive physical wall boundary zone"
+                            },
+                            "region": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "description": "Closed solid; whole-cell certificates remove interior cells",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "default": "sphere",
+                                  "description": "Analytical box, sphere/disk, or capped cylinder/2D axial section",
+                                  "enum": [
+                                    "box",
+                                    "sphere",
+                                    "cylinder"
+                                  ]
+                                },
+                                "center": {
+                                  "type": "array",
+                                  "default": [
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                  ],
+                                  "description": "Solver-frame center"
+                                },
+                                "axes": {
+                                  "type": "array",
+                                  "default": [
+                                    [
+                                      1.0,
+                                      0.0,
+                                      0.0
+                                    ],
+                                    [
+                                      0.0,
+                                      1.0,
+                                      0.0
+                                    ],
+                                    [
+                                      0.0,
+                                      0.0,
+                                      1.0
+                                    ]
+                                  ],
+                                  "description": "Orthonormal axes, indexed world component then local axis"
+                                },
+                                "halfExtents": {
+                                  "type": "array",
+                                  "default": [
+                                    0.1,
+                                    0.1,
+                                    0.0
+                                  ],
+                                  "description": "Positive box half extents; inactive third component is zero in 2D"
+                                },
+                                "radius": {
+                                  "type": "number",
+                                  "default": 0.1,
+                                  "description": "Sphere or cylinder radius"
+                                },
+                                "halfLength": {
+                                  "type": "number",
+                                  "default": 0.1,
+                                  "description": "Cylinder axial half length"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "wall": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Distributed bare-boundary CGNS ingress and optional wall sizing",
+                        "properties": {
+                          "file": {
+                            "type": "string",
+                            "default": "",
+                            "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                          },
+                          "readerRank": {
+                            "type": "integer",
+                            "default": 0,
+                            "description": "Domain rank that reads the CGNS file"
+                          },
+                          "maximumRequestsPerRound": {
+                            "type": "integer",
+                            "default": 256,
+                            "description": "Receiver-credit bound for distributed point queries"
+                          },
+                          "maximumFacetsPerRound": {
+                            "type": "integer",
+                            "default": 256,
+                            "description": "Receiver-credit bound for distributed wall contacts"
+                          },
+                          "bodies": {
+                            "type": "array",
+                            "description": "Closed bodies selected from CGNS zones/sections/BC labels",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "type": "integer",
+                                  "default": 0,
+                                  "description": "Unique body identity across analytical and imported solids"
+                                },
+                                "zone": {
+                                  "type": "integer",
+                                  "default": 2,
+                                  "description": "Common wall zone; patch-specific union labels are not admitted yet"
+                                },
+                                "name": {
+                                  "type": "string",
+                                  "default": "",
+                                  "description": "Body name used by the bare-boundary importer"
+                                },
+                                "patches": {
+                                  "type": "array",
+                                  "description": "Imported labels whose complete union forms this closed body",
+                                  "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "id": {
+                                        "type": "integer",
+                                        "default": -1,
+                                        "description": "Stable imported label ID; -1 selects by nameOrPath"
+                                      },
+                                      "nameOrPath": {
+                                        "type": "string",
+                                        "default": "",
+                                        "description": "Unique short label name or exact escaped source path; mutually exclusive with id"
+                                      }
+                                    }
+                                  }
+                                },
+                                "size": {
+                                  "type": "number",
+                                  "default": 0.0,
+                                  "description": "Positive body-specific wall cap, or zero to inherit wallResolution"
+                                },
+                                "band": {
+                                  "type": "number",
+                                  "default": 0.0,
+                                  "description": "Physical wall proximity band for the size cap; zero means surface contact"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "maximumHoleVolumeFraction": {
+                        "type": "number",
+                        "default": 0.95,
+                        "description": "Reject broader certified holes than this root-volume fraction"
+                      },
+                      "minimumActiveVolumeFraction": {
+                        "type": "number",
+                        "default": 0.05,
+                        "description": "Reject smaller retained fluid/boundary volume than this fraction"
+                      },
+                      "requiredFluidProbes": {
+                        "type": "array",
+                        "default": [],
+                        "description": "Solver-frame points that must remain outside every solid"
+                      }
+                    }
+                  },
                   "file": {
                     "type": "string",
                     "default": "",
@@ -6708,7 +8234,92 @@
                       "archive": {
                         "type": "string",
                         "default": "",
-                        "description": "Rank-local wall-ray archive directory; empty disables the wall model. Dense and sparse stations use the same closure."
+                        "description": "Legacy precomputed rank-local wall-ray archive. Mutually exclusive with search."
+                      },
+                      "search": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Build wall-normal station lists in memory on the active partition during startup.",
+                        "properties": {
+                          "enabled": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Generate wall sampling templates at solver startup."
+                          },
+                          "zones": {
+                            "type": "array",
+                            "default": [],
+                            "description": "Wall zone IDs to model. Empty selects all stationary isothermal no-slip boundaries."
+                          },
+                          "regions": {
+                            "type": "array",
+                            "description": "First matching zone and box overrides the default height interval for that ray.",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "zone": {
+                                  "type": "integer",
+                                  "default": -1,
+                                  "description": "Boundary zone ID, or -1 for any selected zone."
+                                },
+                                "lower": {
+                                  "type": "array",
+                                  "default": [
+                                    -1e+30,
+                                    -1e+30,
+                                    -1e+30
+                                  ],
+                                  "description": "Inclusive lower Cartesian bounds on the wall origin divided by referenceLength."
+                                },
+                                "upper": {
+                                  "type": "array",
+                                  "default": [
+                                    1e+30,
+                                    1e+30,
+                                    1e+30
+                                  ],
+                                  "description": "Inclusive upper Cartesian bounds on the wall origin divided by referenceLength."
+                                },
+                                "minHeight": {
+                                  "type": "number",
+                                  "default": 0.0,
+                                  "description": "Minimum station height divided by referenceLength."
+                                },
+                                "maxHeight": {
+                                  "type": "number",
+                                  "default": 0.01,
+                                  "description": "Maximum ray reach divided by referenceLength."
+                                }
+                              }
+                            }
+                          },
+                          "minHeight": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Default minimum station height divided by referenceLength."
+                          },
+                          "maxHeight": {
+                            "type": "number",
+                            "default": 0.01,
+                            "description": "Default maximum ray reach divided by referenceLength."
+                          },
+                          "maxCenterOffset": {
+                            "type": "number",
+                            "default": 1.0,
+                            "description": "Maximum transverse distance of a cell center from its ray divided by referenceLength."
+                          },
+                          "skipLayers": {
+                            "type": "integer",
+                            "default": 0,
+                            "description": "Number of intersected cells to skip from the wall; zero admits the wall-adjacent cell."
+                          },
+                          "stations": {
+                            "type": "integer",
+                            "default": 5,
+                            "description": "Maximum retained stations per ray, keeping up to three nearest, then separated adjacent pairs in log height. Zero retains all."
+                          }
+                        }
                       },
                       "referenceLength": {
                         "type": "number",
@@ -6878,7 +8489,12 @@
                       "coreFirst": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Use conservative node-star core before dependent cells for ordered SOR"
+                        "description": "Use the prepared dependency core before dependent cells for ordered SOR"
+                      },
+                      "sorBlockCells": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "SOR cells per logical original-row block; zero preserves legacy unstructured workers or one rank-local Cartesian block"
                       },
                       "HQMWeights": {
                         "type": "boolean",
@@ -9210,6 +10826,11 @@
           "type": "boolean",
           "default": true,
           "description": "Reference immutable shared VTKHDF topology and point files from field snapshots"
+        },
+        "visualizationIncludeHoles": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show inactive material cells in visualization; false retains fields and marks holes hidden"
         },
         "checkpointReconstruction": {
           "type": "boolean",

@@ -65,6 +65,7 @@ set(CPPS
     Motion/RigidMotion.cpp
 
     Discretization/FiniteVolume_InterfaceInputs.cpp
+    Boundary/WallRaySearch.cpp
     Boundary/BoundarySystem.cpp
     Boundary/BoundarySystem_Operators.cpp
     Boundary/BoundaryPointOperator.cpp

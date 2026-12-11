@@ -64,6 +64,8 @@ namespace DNDS::Cauchy
         {
             for (auto &[zone, condition] : settings.at("boundaries").items())
                 CompleteObjectDefaults(condition, BoundarySettings{}, path + "/boundaries/" + Escape(zone), origins);
+            CompleteArrayDefaults(settings.at("numerics").at("wallModel").at("search").at("regions"), WallRayRegion{},
+                                  path + "/numerics/wallModel/search/regions", origins);
             auto &cartesian = settings.at("mesh").at("cartesian");
             const auto base = path + "/mesh/cartesian";
             CompleteArrayDefaults(cartesian.at("sizeRegions"), CartesianSizeRegionSettings{}, base + "/sizeRegions", origins);

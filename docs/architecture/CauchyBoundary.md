@@ -94,25 +94,54 @@ mesh-bound reference frame.
 
 ## Wall-column closure
 
-`numerics.wallModel.archive` enables the equilibrium/forced wall-column
-closure on selected stationary isothermal no-slip faces. It currently
-requires CUDA 3-D perfect-gas Navier–Stokes, conservative viscous
+Set `numerics.wallModel.search.enabled` to build wall-normal sampling columns
+in memory during CUDA placement, after mesh partitioning and before the first
+RHS evaluation. The closure supports stationary body-fitted 3-D perfect-gas
+Navier–Stokes on linear unstructured cells, with conservative viscous
 reconstruction, the isothermal inviscid mirror, and overlap and polynomial
-FAS disabled. The mixed closure with variational reconstruction reuses
-the physical P1 target gradient published by LVR. The single-station Fu
-closure requires only cell means. The archive targets a fixed mesh
-partition. Its empty default leaves the regular face operator active.
+FAS disabled. The mixed closure with variational reconstruction uses the
+physical P1 target gradient published by LVR. The Fu closure uses cell means.
 
-The same operator accepts the pressure-screen-free dense and sparse
-(`DNDSWMP1` modes 5 and 6) wall-ray layouts. Sparse archives cap the number
-of stations per ray in their preparation step. Samples use original owned
-cell IDs, positive wall-normal heights in mesh coordinates and a flag for
-true adjacency. Each rank file supplies its local rays, donor intervals
-and the ordered interval receive slots of partition-crossing rays. The
-reader checks those ranges, prescribed wall temperature, and IDs before
-binding the Runtime Array exchange. A partition change requires a newly
-prepared archive. Pressure enters the thermodynamics and the tangential
-forcing term. There is no cumulative pressure-screen exchange or test.
+For example, the following section selects two wall zones and gives zone 23
+a shorter reach. Lengths and region coordinates in `search` are fractions
+of `referenceLength` in solver coordinates.
+
+```json
+"wallModel": {
+  "referenceLength": 10,
+  "eta": 0,
+  "lambda": 0,
+  "search": {
+    "enabled": true,
+    "zones": [23, 24],
+    "minHeight": 0.0003,
+    "maxHeight": 0.0075,
+    "maxCenterOffset": 0.007,
+    "skipLayers": 0,
+    "stations": 5,
+    "regions": [{"zone": 23, "minHeight": 0.0003, "maxHeight": 0.002}]
+  }
+}
+```
+
+The wall owner launches one ray per selected face along its inward mean
+normal from its vertex center. The search intersects triangles and
+four-triangle center fans on quadrilaterals, walks adjacent cells and
+exchanges unfinished rays in batches at partition boundaries. A physical
+or periodic boundary ends the column. A missing geometric exit produces
+an error with the originating ray and cell. A cell contributes a station
+when its center projects into its traversed interval and satisfies the
+height and transverse offset limits. An empty region list uses the global
+height interval. Otherwise the first matching region takes precedence.
+Zero stations requests dense sampling. Sparse sampling keeps up to three
+near stations, then favors adjacent pairs in uncovered log-height intervals.
+The setup summary counts empty columns, boundary stops and partition crossings.
+
+The wall owner binds a Runtime Array exchange for ordered donor intervals.
+Only the resulting template is retained for subsequent updates. Native setup
+does not read or write ray files. Existing cases can explicitly select a
+partition-specific `DNDSWMP1` directory with `wallModel.archive`. The two
+input modes are mutually exclusive. Omitting both leaves the wall model off.
 
 The equilibrium column uses semi-local mixing-length damping and total
 energy including viscous work. The mixed route compares neighboring
