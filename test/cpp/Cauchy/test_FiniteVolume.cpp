@@ -2674,6 +2674,7 @@ TEST_CASE("Pressure stencil blends the final rotated flux toward the selected fa
     using Blend = C::Riemann::PressureBlendFlux;
     auto target = Blend::LLF;
     SUBCASE("LLF") { target = Blend::LLF; }
+    SUBCASE("HLL") { target = Blend::HLL; }
     SUBCASE("HLLE") { target = Blend::HLLE; }
     const auto mesh = CFVTest::CartesianHexes(mpi, 4);
     for (const bool generic : {false, true})
@@ -2687,7 +2688,9 @@ TEST_CASE("Pressure stencil blends the final rotated flux toward the selected fa
                 settings.boundaries["7"].kind = "extrapolate";
                 settings.numerics.reconstruction = "gradient";
                 settings.numerics.cfv.maxOrder = 1;
-                settings.numerics.flux = direct ? (target == Blend::LLF ? "rusanov" : "HLLE") : "HLLC";
+                settings.numerics.flux = direct ? (target == Blend::LLF ? "rusanov" : target == Blend::HLL ? "HLL"
+                                                                                                           : "HLLE")
+                                                : "HLLC";
                 auto &riemann = settings.numerics.riemann;
                 riemann.useStencil = false;
                 if (!direct)

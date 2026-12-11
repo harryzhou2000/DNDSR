@@ -353,6 +353,12 @@ namespace DNDS::Cauchy::Riemann::Math
         return result;
     }
 
+    template <class Scalar>
+    DNDS_DEVICE_CALLABLE inline WaveBoundsT<Scalar> HLLBounds(Scalar uL, Scalar uR, Scalar aL, Scalar aR) noexcept
+    {
+        return {DNDS::Math::ScalarMin(uL - aL, uR - aR), DNDS::Math::ScalarMax(uL + aL, uR + aR)};
+    }
+
     /// Clip the wave speeds at zero so the same formula covers both
     /// supersonic limits and the intermediate HLL state.
     template <class Scalar>
@@ -403,8 +409,7 @@ namespace DNDS::Cauchy::Riemann::Math
             const Scalar uL = NormalSpeed(input.left, input), uR = NormalSpeed(input.right, input);
             const auto bounds = solver == Solver::HLLE
                                     ? *input.outerWaves
-                                    : WaveBoundsT<Scalar>{DNDS::Math::ScalarMin(uL - input.left.soundSpeed, uR - input.right.soundSpeed),
-                                                          DNDS::Math::ScalarMax(uL + input.left.soundSpeed, uR + input.right.soundSpeed)};
+                                    : HLLBounds(uL, uR, input.left.soundSpeed, input.right.soundSpeed);
             result.flux = TwoWaveFlux(input.left, input.right, fluxLeft, fluxRight, bounds);
             result.acousticMinus = DNDS::Math::ScalarAbs(bounds.left);
             result.contact = DNDS::Math::ScalarAbs(Scalar(.5) * (uL + uR));

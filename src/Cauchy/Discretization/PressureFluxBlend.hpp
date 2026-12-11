@@ -56,6 +56,15 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
         FlowState shockFlux;
         switch (kind)
         {
+        case Riemann::PressureBlendFlux::HLL:
+        {
+            const auto uL = Riemann::Math::Dot(Riemann::Math::Relative(Riemann::Math::Velocity(left), grid), normal);
+            const auto uR = Riemann::Math::Dot(Riemann::Math::Relative(Riemann::Math::Velocity(right), grid), normal);
+            shockFlux = Riemann::Math::TwoWaveFlux(left, right, Riemann::PhysicalFlux(left.flow, normal, grid),
+                                                   Riemann::PhysicalFlux(right.flow, normal, grid),
+                                                   Riemann::Math::HLLBounds(uL, uR, left.soundSpeed, right.soundSpeed));
+            break;
+        }
         case Riemann::PressureBlendFlux::HLLE:
             shockFlux = Riemann::Math::TwoWaveFlux(left, right,
                                                    Riemann::PhysicalFlux(left.flow, normal, grid),

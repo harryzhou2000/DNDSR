@@ -207,7 +207,7 @@ namespace DNDS::Cauchy
         NLOHMANN_JSON_SERIALIZE_ENUM(DissipationMode,
                                      {{DissipationMode::Unknown, nullptr}, {DissipationMode::FullUpwind, "fullUpwind"}, {DissipationMode::Constant, "constant"}, {DissipationMode::DES, "DES"}, {DissipationMode::FullUpwind, 0}, {DissipationMode::Constant, 1}, {DissipationMode::DES, 2}})
         NLOHMANN_JSON_SERIALIZE_ENUM(PressureBlendFlux,
-                                     {{PressureBlendFlux::Unknown, nullptr}, {PressureBlendFlux::None, "none"}, {PressureBlendFlux::LLF, "LLF"}, {PressureBlendFlux::HLLE, "HLLE"}})
+                                     {{PressureBlendFlux::Unknown, nullptr}, {PressureBlendFlux::None, "none"}, {PressureBlendFlux::LLF, "LLF"}, {PressureBlendFlux::HLLE, "HLLE"}, {PressureBlendFlux::HLL, "HLL"}})
     }
 
     struct RiemannSettings
@@ -242,7 +242,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(dissipationCoefficient, "Smooth-region multiplier in constant mode or the unshielded DES region. Pressure jumps restore full canonical upwinding", DNDS::Config::range(0.0, 1.0));
             config.field_schema(&T::pressureBlendFlux, "pressureBlendFlux", "Blend the final Flow5 flux toward this face-normal flux using the pressure stencil ratio, independently of useStencil",
                                 []() -> Json
-                                { return {{"type", "string"}, {"default", "none"}, {"enum", {"none", "LLF", "HLLE"}}}; });
+                                { return {{"type", "string"}, {"default", "none"}, {"enum", {"none", "LLF", "HLLE", "HLL"}}}; });
             DNDS_FIELD(pressureRatioStart, "Stencil max/min pressure ratio where full-upwind recovery and optional shock-local flux blending begin");
             DNDS_FIELD(pressureRatioFull, "Stencil max/min pressure ratio where canonical dissipation is fully restored and optional shock-local flux blending reaches one");
             DNDS_FIELD(rotation, "Rotated flux axis: none, velocityJump (cell mean velocities), or faceNormal (face-center normal)");

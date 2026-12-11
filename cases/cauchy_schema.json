@@ -2099,7 +2099,8 @@
                     "enum": [
                       "none",
                       "LLF",
-                      "HLLE"
+                      "HLLE",
+                      "HLL"
                     ],
                     "description": "Blend the final Flow5 flux toward this face-normal flux using the pressure stencil ratio, independently of useStencil"
                   },
@@ -5513,7 +5514,8 @@
                   "enum": [
                     "none",
                     "LLF",
-                    "HLLE"
+                    "HLLE",
+                    "HLL"
                   ],
                   "description": "Blend the final Flow5 flux toward this face-normal flux using the pressure stencil ratio, independently of useStencil"
                 },
@@ -8952,7 +8954,8 @@
                         "enum": [
                           "none",
                           "LLF",
-                          "HLLE"
+                          "HLLE",
+                          "HLL"
                         ],
                         "description": "Blend the final Flow5 flux toward this face-normal flux using the pressure stencil ratio, independently of useStencil"
                       },

@@ -162,6 +162,7 @@ TEST_CASE("Flow dissipation and pressure flux blending leave RANS convection unc
     using Blend = C::Riemann::PressureBlendFlux;
     auto target = Blend::LLF;
     SUBCASE("LLF") { target = Blend::LLF; }
+    SUBCASE("HLL") { target = Blend::HLL; }
     SUBCASE("HLLE") { target = Blend::HLLE; }
     auto mesh = CFVTest::CartesianHexes(mpi, 4);
     mesh->BuildNodeWallDist([](auto)

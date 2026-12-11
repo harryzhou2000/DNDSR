@@ -182,7 +182,7 @@ namespace DNDS::Cauchy
     void RiemannSettings::ValidatePressureBlend(bool compressible, bool perfectGas) const
     {
         using Flux = Riemann::PressureBlendFlux;
-        DNDS_check_throw_info(pressureBlendFlux == Flux::None || pressureBlendFlux == Flux::LLF || pressureBlendFlux == Flux::HLLE,
+        DNDS_check_throw_info(pressureBlendFlux == Flux::None || pressureBlendFlux == Flux::LLF || pressureBlendFlux == Flux::HLLE || pressureBlendFlux == Flux::HLL,
                               "unknown pressure blend flux");
         DNDS_check_throw_info(pressureBlendFlux == Flux::None || compressible, "pressure flux blending requires compressible flow");
         DNDS_check_throw_info(pressureBlendFlux != Flux::HLLE || perfectGas, "HLLE pressure flux blending requires a perfect-gas equation");

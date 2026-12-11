@@ -69,7 +69,8 @@ namespace DNDS::Cauchy::Riemann
         Unknown = -1,
         None,
         LLF,
-        HLLE
+        HLLE,
+        HLL
     };
 
     enum class RotationMode
