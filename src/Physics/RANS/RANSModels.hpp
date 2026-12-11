@@ -195,6 +195,38 @@ namespace DNDS::Physics::RANS
         }
     };
 
+    enum class SSTHybridMode
+    {
+        Unknown,
+        F2Shielded,
+        IDDES,
+        WMLES
+    };
+
+    /// RANS fraction in the simplified SST-IDDES length (Gritskevich et al.,
+    /// 2012, Appendix 2, Eq. 10). sqrt((S² + Omega²)/2) is ||grad u||_F.
+    DNDS_DEVICE_CALLABLE inline real SSTIDDESShield(real d, real hMax, real nuTur, real gradUNorm,
+                                                    SSTHybridMode mode)
+    {
+        const real alpha = .25 - d / hMax;
+        const real fB = std::min(2 * std::exp(-9 * sqr(alpha)), 1.0);
+        if (mode == SSTHybridMode::WMLES)
+            return fB;
+        const real rdt = nuTur / (sqr(.41 * d) * std::max(smallReal, gradUNorm) + verySmallReal);
+        return std::max(fB, std::tanh(cube(20 * rdt)));
+    }
+
+    /// Simplified SST-IDDES (Appendix 2, Eq. 12), with optional scaling of
+    /// the published LES length and the elevation function set to zero.
+    DNDS_DEVICE_CALLABLE inline real SSTIDDESLength(real lRANS, real F1, real d, real hMax,
+                                                    real scale, real nuTur, real gradUNorm, SSTHybridMode mode)
+    {
+        const real delta = std::min(.15 * std::max(d, hMax), hMax);
+        const real lLES = scale * (.78 * F1 + .61 * (1 - F1)) * delta;
+        const real shield = SSTIDDESShield(d, hMax, nuTur, gradUNorm, mode);
+        return shield * lRANS + (1 - shield) * lLES;
+    }
+
     /** @brief Realizable k-epsilon kernel configuration. */
     struct RKEConfig
     {
@@ -747,11 +779,16 @@ namespace DNDS::Physics::RANS
      * @param lLES      LES length scale for DES/DDES shielding (set to a large value to disable DES).
      * @param[out] source  Output source vector; entries at I4+1 and I4+2 are set.
      * @param mode      Source computation mode: 0 = full source, 1 = nonnegative implicit diagonal.
+     * @param iddesHMax Positive cell length used by the IDDES and WMLES branches.
+     * @param iddesScale Multiplier on the published IDDES LES length.
+     * @param hybrid Selects the legacy F2 shielding, SST-IDDES or geometric WMLES mode.
      */
     template <int dim, class TU, class TDiffU, class TSource>
     DNDS_DEVICE_CALLABLE void GetSource_SST(TU &&UMeanXy, TDiffU &&DiffUxy, real muf, real d, real lLES,
                                             TSource &source, int mode, const KOmegaSSTConfig &config,
-                                            SSTProduction production = SSTProduction::FullStress)
+                                            SSTProduction production = SSTProduction::FullStress,
+                                            real iddesHMax = 0, real iddesScale = 1,
+                                            SSTHybridMode hybrid = SSTHybridMode::F2Shielded)
     {
         const auto I4 = dim + 1;
         const auto floor = std::pow(verySmallReal, 1. / 4);
@@ -776,10 +813,14 @@ namespace DNDS::Physics::RANS
         const real F1 = SSTF1(rho, k, omega, nu, d, gradientProduct);
         const real F2 = SSTF2(k, omega, nu, d);
         const real lRANS = std::sqrt(k) / (betaStar * omega);
-        const real FDES = std::max(1.0, lRANS / (lLES + verySmallReal) * (1 - F2));
         const real eddyDenominator = SSTViscosityDenominator(omega, std::sqrt(strainSquared), F2);
         const real modeledMut = rhoK / eddyDenominator;
         const real mut = std::min(modeledMut, config.turbulentViscosityLimit * muf);
+        const real FDES = hybrid == SSTHybridMode::F2Shielded
+                              ? std::max(1.0, lRANS / (lLES + verySmallReal) * (1 - F2))
+                          : iddesScale > 100
+                              ? 1
+                              : lRANS / SSTIDDESLength(lRANS, F1, d, iddesHMax, iddesScale, mut / rho, diffU.norm(), hybrid);
         const real gamma = (5. / 9.) * F1 + .44 * (1 - F1);
         const real beta = .075 * F1 + .0828 * (1 - F1);
         const real crossDiffusion = 2 * (1 - F1) * rho * sigmaOmega2 / omega * gradientProduct;

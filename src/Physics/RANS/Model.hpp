@@ -11,6 +11,8 @@ namespace DNDS::Physics::RANS
                                  {{SADensityCorrection::Unknown, nullptr}, {SADensityCorrection::None, "None"}, {SADensityCorrection::CatrisAupoixCons, "CatrisAupoixCons"}})
     NLOHMANN_JSON_SERIALIZE_ENUM(SAHybridMode,
                                  {{SAHybridMode::Unknown, nullptr}, {SAHybridMode::DDES, "DDES"}, {SAHybridMode::IDDES, "IDDES"}, {SAHybridMode::WMLES, "WMLES"}, {SAHybridMode::DES97, "DES97"}, {SAHybridMode::DDES, 0}, {SAHybridMode::IDDES, 1}, {SAHybridMode::WMLES, 2}, {SAHybridMode::DES97, 3}})
+    NLOHMANN_JSON_SERIALIZE_ENUM(SSTHybridMode,
+                                 {{SSTHybridMode::Unknown, nullptr}, {SSTHybridMode::F2Shielded, "F2Shielded"}, {SSTHybridMode::IDDES, "IDDES"}, {SSTHybridMode::WMLES, "WMLES"}})
 
     /// Physical closure controls, independent of mesh, equation allocation and
     /// nonlinear iteration. Existing kernel configurations retain their defaults.
@@ -26,6 +28,7 @@ namespace DNDS::Physics::RANS
         SAConfig sa;
         KOmegaConfig kOmega;
         KOmegaSSTConfig sst;
+        SSTHybridMode sstHybridMode = SSTHybridMode::F2Shielded;
         RKEConfig realizableKE;
         DNDS_DECLARE_CONFIG(ModelSettings)
         {
@@ -33,7 +36,7 @@ namespace DNDS::Physics::RANS
             DNDS_FIELD(viscosityReference, "SA conservative variable scale: nuTilde = rhoNuTilde * viscosityReference / rho, in code units");
             DNDS_FIELD(turbulentPrandtl, "Turbulent heat conductivity uses cp*mu_t/Pr_t");
             DNDS_FIELD(turbulentSchmidt, "Turbulent species diffusivity uses mu_t/(rho*Sc_t)");
-            DNDS_FIELD(desScale, "Euler DES scale; greater than 100 disables SA DES, also multiplies SST cell length");
+            DNDS_FIELD(desScale, "SA DES coefficient, legacy SST cell-length multiplier, or multiplier on the published SST-IDDES LES length. Above 100 disables SA DES and the SST IDDES and WMLES branches");
             config.field_schema(&T::desMode, "desMode", "SA hybrid mode; legacy integers 0 through 3 use the same order",
                                 []() -> nlohmann::ordered_json
                                 {
@@ -50,6 +53,9 @@ namespace DNDS::Physics::RANS
             config.field_section(&T::sa, "sa", "Spalart-Allmaras kernel controls");
             config.field_section(&T::kOmega, "kOmega", "Wilcox kernel controls");
             config.field_section(&T::sst, "sst", "Menter SST kernel controls");
+            config.field_schema(&T::sstHybridMode, "sstHybridMode", "SST hybrid length: legacy F2 shielding, simplified SST-IDDES, or its geometric WMLES branch",
+                                []() -> nlohmann::ordered_json
+                                { return {{"type", "string"}, {"enum", {"F2Shielded", "IDDES", "WMLES"}}, {"default", "F2Shielded"}}; });
             config.field_section(&T::realizableKE, "realizableKE", "Realizable k-epsilon kernel controls");
         }
     };

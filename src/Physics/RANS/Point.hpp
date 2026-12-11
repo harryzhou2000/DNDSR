@@ -50,6 +50,12 @@ namespace DNDS::Physics::RANS
         KOmegaConfig kOmega;
         KOmegaSSTConfig sst;
         SSTProduction sstProduction = SSTProduction::FullStress;
+        SSTHybridMode sstHybridMode = SSTHybridMode::F2Shielded;
+
+        DNDS_DEVICE_CALLABLE bool UsesSSTHybridLength() const noexcept
+        {
+            return kind == ModelKind::KOmegaSST && sstHybridMode != SSTHybridMode::F2Shielded && desScale <= 100;
+        }
 
         DNDS_DEVICE_CALLABLE bool Supported() const noexcept
         {

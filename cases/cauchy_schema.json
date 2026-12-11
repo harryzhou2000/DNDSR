@@ -318,7 +318,7 @@
                   "desScale": {
                     "type": "number",
                     "default": 3e+200,
-                    "description": "Euler DES scale; greater than 100 disables SA DES, also multiplies SST cell length"
+                    "description": "SA DES coefficient, legacy SST cell-length multiplier, or multiplier on the published SST-IDDES LES length. Above 100 disables SA DES and the SST IDDES and WMLES branches"
                   },
                   "desMode": {
                     "default": "IDDES",
@@ -424,6 +424,16 @@
                         "description": "Add nonnegative frozen-coefficient SST source sink derivatives to the implicit diagonal; does not change the RHS"
                       }
                     }
+                  },
+                  "sstHybridMode": {
+                    "type": "string",
+                    "enum": [
+                      "F2Shielded",
+                      "IDDES",
+                      "WMLES"
+                    ],
+                    "default": "F2Shielded",
+                    "description": "SST hybrid length: legacy F2 shielding, simplified SST-IDDES, or its geometric WMLES branch"
                   },
                   "realizableKE": {
                     "type": "object",
@@ -3733,7 +3743,7 @@
                 "desScale": {
                   "type": "number",
                   "default": 3e+200,
-                  "description": "Euler DES scale; greater than 100 disables SA DES, also multiplies SST cell length"
+                  "description": "SA DES coefficient, legacy SST cell-length multiplier, or multiplier on the published SST-IDDES LES length. Above 100 disables SA DES and the SST IDDES and WMLES branches"
                 },
                 "desMode": {
                   "default": "IDDES",
@@ -3839,6 +3849,16 @@
                       "description": "Add nonnegative frozen-coefficient SST source sink derivatives to the implicit diagonal; does not change the RHS"
                     }
                   }
+                },
+                "sstHybridMode": {
+                  "type": "string",
+                  "enum": [
+                    "F2Shielded",
+                    "IDDES",
+                    "WMLES"
+                  ],
+                  "default": "F2Shielded",
+                  "description": "SST hybrid length: legacy F2 shielding, simplified SST-IDDES, or its geometric WMLES branch"
                 },
                 "realizableKE": {
                   "type": "object",
@@ -7173,7 +7193,7 @@
                       "desScale": {
                         "type": "number",
                         "default": 3e+200,
-                        "description": "Euler DES scale; greater than 100 disables SA DES, also multiplies SST cell length"
+                        "description": "SA DES coefficient, legacy SST cell-length multiplier, or multiplier on the published SST-IDDES LES length. Above 100 disables SA DES and the SST IDDES and WMLES branches"
                       },
                       "desMode": {
                         "default": "IDDES",
@@ -7279,6 +7299,16 @@
                             "description": "Add nonnegative frozen-coefficient SST source sink derivatives to the implicit diagonal; does not change the RHS"
                           }
                         }
+                      },
+                      "sstHybridMode": {
+                        "type": "string",
+                        "enum": [
+                          "F2Shielded",
+                          "IDDES",
+                          "WMLES"
+                        ],
+                        "default": "F2Shielded",
+                        "description": "SST hybrid length: legacy F2 shielding, simplified SST-IDDES, or its geometric WMLES branch"
                       },
                       "realizableKE": {
                         "type": "object",

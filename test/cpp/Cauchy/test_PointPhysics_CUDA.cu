@@ -303,6 +303,10 @@ TEST_CASE("SA and k-omega CUDA point closures agree with canonical CPU source tr
             settings.sa.useFt2 = densityCorrection == P::SADensityCorrection::None;
             settings.desScale = desMode == 0 ? DNDS::veryLargeReal : .65;
             settings.desMode = static_cast<DNDS::Physics::RANS::SAHybridMode>(desMode);
+            if (settings.model == "KOmegaSST" && desMode == 1)
+                settings.sstHybridMode = P::SSTHybridMode::IDDES;
+            if (settings.model == "KOmegaSST" && desMode == 2)
+                settings.sstHybridMode = P::SSTHybridMode::WMLES;
             settings.sst.implicitAdditionalSinks = true;
             const P::Model model(settings);
             const auto parameters = model.KernelParameters();

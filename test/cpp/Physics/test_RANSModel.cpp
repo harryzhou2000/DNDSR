@@ -213,6 +213,59 @@ TEST_CASE("SST-2003 source blends inner and outer production coefficients")
     }
 }
 
+TEST_CASE("Simplified SST-IDDES blends the RANS and LES destruction lengths")
+{
+    R::ModelSettings settings;
+    settings.model = "KOmegaSST";
+    settings.sstHybridMode = R::SSTHybridMode::IDDES;
+    settings.desScale = 1;
+    auto point = Fixture();
+    point.state << 1, 0, 0, 0, 3, .01, 10;
+    point.gradient.setZero();
+    point.gradient(1, 1) = 100;
+    point.molecularViscosity = 1e-5;
+    point.cellLength = .05;
+    const R::Model iddes(settings, R::SSTProduction::StrainSquared);
+    settings.desScale = DNDS::veryLargeReal;
+    const R::Model rans(settings, R::SSTProduction::StrainSquared);
+    for (double distance : {.005, 1.})
+    {
+        point.wallDistance = distance;
+        const double alpha = .25 - distance / point.cellLength;
+        const double nuT = iddes.Transport(point).viscosity;
+        const double rdt = nuT / (std::pow(.41 * distance, 2) * 100);
+        const double shield = std::max(std::min(2 * std::exp(-9 * alpha * alpha), 1.0),
+                                       std::tanh(std::pow(20 * rdt, 3)));
+        const double f1 = R::SSTF1(1, .01, 10, 1e-5, distance, 0);
+        const double les = (.61 + .17 * f1) * std::min(.15 * std::max(distance, .05), .05);
+        const double ransLength = .1 / (.09 * 10);
+        const double length = shield * ransLength + (1 - shield) * les;
+        const auto source = iddes.TrySource(point);
+        const auto diagonal = iddes.TrySource(point, 1);
+        const auto preparedShield = R::TryDESShield(iddes.KernelParameters(), point);
+        REQUIRE(source);
+        REQUIRE(diagonal);
+        REQUIRE(preparedShield);
+        Near(preparedShield.value, shield);
+        Near(source.value[0] - rans.Source(point)[0], -.001 * (1 / length - 1 / ransLength));
+        Near(source.value[1], rans.Source(point)[1]);
+        Near(diagonal.value[0], .1 / length);
+    }
+    settings.desScale = 1;
+    settings.sstHybridMode = R::SSTHybridMode::WMLES;
+    const R::Model wmles(settings, R::SSTProduction::StrainSquared);
+    point.wallDistance = point.cellLength;
+    point.gradient.setZero();
+    const double geometricShield = 2 * std::exp(-9 * .75 * .75);
+    const auto geometric = R::TryDESShield(wmles.KernelParameters(), point);
+    const auto full = R::TryDESShield(iddes.KernelParameters(), point);
+    REQUIRE(geometric);
+    REQUIRE(full);
+    Near(geometric.value, geometricShield);
+    Near(full.value, 1);
+    CHECK(wmles.Source(point)[0] < iddes.Source(point)[0]);
+}
+
 TEST_CASE("Status-returning RANS point math preserves the CPU closure and reports missing source geometry")
 {
     const Eigen::Vector3d normal(.6, .8, 0);

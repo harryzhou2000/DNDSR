@@ -30,13 +30,17 @@ namespace DNDS::Physics::RANS
         DNDS_check_throw_info(_settings.desMode >= SAHybridMode::DDES && _settings.desMode <= SAHybridMode::DES97 &&
                                   (_settings.saVersion == 0 || _settings.saVersion == 1 || _settings.saVersion == 9001),
                               "invalid SA variant or DES mode");
+        DNDS_check_throw_info(_settings.sstHybridMode == SSTHybridMode::F2Shielded ||
+                                  (_kind == ModelKind::KOmegaSST &&
+                                   (_settings.sstHybridMode == SSTHybridMode::IDDES || _settings.sstHybridMode == SSTHybridMode::WMLES)),
+                              "SST hybrid mode requires KOmegaSST and a valid selector");
         DNDS_check_throw_info(nonnegative(_settings.sa.productionLimit) && nonnegative(_settings.kOmega.productionLimit) &&
                                   nonnegative(_settings.kOmega.turbulentViscosityLimit) && nonnegative(_settings.sst.productionLimit) &&
                                   nonnegative(_settings.sst.turbulentViscosityLimit) && nonnegative(_settings.realizableKE.turbulentViscosityLimit),
                               "invalid RANS kernel limit");
         _parameters = {_kind, _settings.viscosityReference, _settings.turbulentPrandtl, _settings.turbulentSchmidt,
                        _settings.desScale, _settings.desMode, _settings.saVersion, _settings.saRotationCorrection,
-                       _settings.sa, _settings.kOmega, _settings.sst, sstProduction, _settings.saDensityCorrection};
+                       _settings.sa, _settings.kOmega, _settings.sst, sstProduction, _settings.sstHybridMode, _settings.saDensityCorrection};
     }
     std::array<const char *, 2> Model::ComponentNames() const
     {
@@ -194,7 +198,8 @@ namespace DNDS::Physics::RANS
             break;
         case ModelKind::KOmegaSST:
             GetSource_SST<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance,
-                             point.cellLength * _settings.desScale, source, mode, _settings.sst, _parameters.sstProduction);
+                             point.cellLength * _settings.desScale, source, mode, _settings.sst, _parameters.sstProduction,
+                             point.cellLength, _settings.desScale, _settings.sstHybridMode);
             break;
         case ModelKind::RealizableKE:
             GetSource_RealizableKe<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance, source, mode, _settings.realizableKE);

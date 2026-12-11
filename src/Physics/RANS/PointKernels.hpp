@@ -41,8 +41,7 @@ namespace DNDS::Physics::RANS
 
     /// RANS fraction used by the active hybrid source, sampled at the cell
     /// mean. DDES and SST keep full shielding when the DES length does not
-    /// activate. SST's existing hybrid source uses F2, independently of the
-    /// SA-only desMode selector.
+    /// activate in the F2-shielded path. SST-IDDES uses its own shielding.
     DNDS_DEVICE_CALLABLE inline NumericalResult<real> TryDESShield(const PointParameters &parameters, const Point &point) noexcept
     {
         const auto status = CheckPoint(parameters, point);
@@ -56,6 +55,17 @@ namespace DNDS::Physics::RANS
         const real lesLength = parameters.desScale * point.cellLength;
         if (parameters.kind == ModelKind::KOmegaSST)
         {
+            if (parameters.UsesSSTHybridLength())
+            {
+                if (parameters.sstHybridMode == SSTHybridMode::WMLES)
+                    return SSTIDDESShield(point.wallDistance, point.cellLength, 0, 0, parameters.sstHybridMode);
+                const Eigen::Vector3d velocity = point.state.template segment<3>(1) / rho;
+                const Eigen::Matrix3d gradU =
+                    (point.gradient.template block<3, 3>(0, 1) - point.gradient.col(0) * velocity.transpose()) / rho;
+                const real mut = GetMut_SST<3, const Eigen::Matrix<real, 7, 1> &, const Eigen::Matrix<real, 3, 7> &, false>(
+                    point.state, point.gradient, point.molecularViscosity, point.wallDistance, parameters.sst);
+                return SSTIDDESShield(point.wallDistance, point.cellLength, mut / rho, gradU.norm(), parameters.sstHybridMode);
+            }
             const real floor = std::pow(verySmallReal, 1. / 4.);
             const real k = std::max(point.state[5] / rho, floor);
             const real omega = std::max(point.state[6] / rho, floor);
@@ -206,7 +216,8 @@ namespace DNDS::Physics::RANS
             break;
         case ModelKind::KOmegaSST:
             GetSource_SST<3>(point.state, point.gradient, point.molecularViscosity, point.wallDistance,
-                             point.cellLength * parameters.desScale, source, mode, parameters.sst, parameters.sstProduction);
+                             point.cellLength * parameters.desScale, source, mode, parameters.sst, parameters.sstProduction,
+                             point.cellLength, parameters.desScale, parameters.sstHybridMode);
             break;
         default:
             break;

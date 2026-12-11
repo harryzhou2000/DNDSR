@@ -18,6 +18,8 @@ namespace DNDS::Cauchy::CheckpointMetadata
             model.erase("saDensityCorrection");
         if (model.contains("desMode"))
             model["desMode"] = model["desMode"].get<Physics::RANS::SAHybridMode>();
+        if (model.is_object() && model.value("sstHybridMode", std::string{}) == "F2Shielded")
+            model.erase("sstHybridMode");
     }
     nlohmann::json CompatibleEquationMetadata(Json value)
     {
