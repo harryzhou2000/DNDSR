@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
+#include "Cauchy/Boundary/RANSWallFunction.hpp"
+#include "Cauchy/Discretization/RANSWallProjection.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePointKernels.hpp"
@@ -24,6 +26,40 @@ namespace R = DNDS::Runtime;
 namespace A = DNDS::Algebra;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("First-cell Allmaras-Knopp projection constrains only SST omega")
+{
+    struct Table
+    {
+        double values[1][4]{};
+        double &operator()(I row, I column) { return values[row][column]; }
+        double operator()(I row, I column) const { return values[row][column]; }
+    } flow, rans;
+    flow(0, 0) = 1;
+    flow(0, 1) = 1;
+    flow(0, 2) = .2;
+    flow(0, 3) = 0;
+    rans(0, 0) = .03;
+    rans(0, 1) = .4;
+    C::FiniteVolumeDetail::RANSWallProjectionParameters parameters{};
+    parameters.acm = true;
+    parameters.sst = true;
+    parameters.acmKinematicViscosity = .001;
+    C::FiniteVolumeDetail::RANSWallProjectionRow wall{};
+    wall.cell = 0;
+    wall.distance = .01;
+    wall.law = C::WallFunctionKind::AllmarasKnopp;
+    wall.normal = {0, 1, 0};
+    C::FiniteVolumeDetail::ProjectRANSWallTarget(wall, parameters, flow, rans);
+    const auto expected = C::EvaluateRANSWallFunction(C::WallFunctionKind::AllmarasKnopp, true,
+                                                      std::hypot(1., .2), .01, 1, .001, .001, 1, 1, 1, 1, false);
+    REQUIRE(expected.valid);
+    CHECK(rans(0, 0) == doctest::Approx(.03));
+    CHECK(rans(0, 1) == doctest::Approx(expected.omega));
+    CHECK(flow(0, 0) == doctest::Approx(1));
+    CHECK(flow(0, 1) == doctest::Approx(1));
+}
+
 TEST_CASE("Matrix-free gradient WBAP keeps dense tables only for modal consumers")
 {
     const auto mesh = CFVTest::CartesianHexes(mpi, 4);
@@ -493,7 +529,7 @@ TEST_CASE("Finite-volume admissibility includes the prepared RANS mean policy")
 
 TEST_CASE("ACM wall-bounded first implicit correction transports the velocity and turbulence blocks")
 {
-    for (const auto *name : {"SA", "KOmegaWilcox", "KOmegaSST", "resolvedSST"})
+    for (const auto *name : {"SA", "KOmegaWilcox", "KOmegaSST", "resolvedSST", "wallLawSA", "wallLawSST"})
     {
         CAPTURE(name);
         auto settings = Settings();
@@ -503,7 +539,12 @@ TEST_CASE("ACM wall-bounded first implicit correction transports the velocity an
         settings.equation.transport = "Newtonian";
         settings.equation.referenceScales = {{"rho0", 1}, {"U0", 1}, {"L0", 1}, {"T0", 300}};
         const bool resolved = std::string(name) == "resolvedSST";
-        settings.equation.rans.model = resolved ? "KOmegaSST" : name;
+        const bool modeledSA = std::string(name) == "wallLawSA";
+        const bool modeledSST = std::string(name) == "wallLawSST";
+        settings.equation.rans.model = resolved || modeledSST ? "KOmegaSST" : modeledSA ? "SA"
+                                                                                        : name;
+        if (modeledSA || modeledSST)
+            settings.boundaries["7"].wallFunction = "allmarasKnopp";
         settings.numerics.resolvedCellOmega = resolved;
         settings.equation.rans.viscosityReference = .001;
         settings.boundaries["7"].kind = "noSlipWall";
@@ -544,6 +585,27 @@ TEST_CASE("ACM wall-bounded first implicit correction transports the velocity an
                     const auto distance = access.HostView().cellMean(cell, 0);
                     CHECK(rans(cell, 1) == doctest::Approx(80 * settings.equation.viscosity / (distance * distance)));
                 }
+        }
+        if (modeledSST)
+        {
+            // Middle of the y-min face has a unique closest wall. Use the
+            // accepted flow to check the actual projected omega.
+            const auto &metrics = domain.Discretization().Metrics();
+            int checked = 0;
+            for (I cell = 0; cell < flow.RowCount(); ++cell)
+            {
+                const auto x = metrics.GetCellCent(cell);
+                if (std::abs(x[0] - .5) > 1e-9 || std::abs(x[2] - .5) > 1e-9 || x[1] > .2)
+                    continue;
+                const double nu = settings.equation.viscosity;
+                const auto target = C::EvaluateRANSWallFunction(C::WallFunctionKind::AllmarasKnopp, true,
+                                                                std::hypot(flow(cell, 0), flow(cell, 2)), x[1], 1, nu, nu, 1, 1, 1, 1, false);
+                REQUIRE(target.valid);
+                CHECK(rans(cell, 1) == doctest::Approx(target.omega).epsilon(1e-8));
+                ++checked;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &checked, 1, MPI_INT, MPI_SUM, mpi.comm);
+            CHECK(checked == 1);
         }
         MPI_Allreduce(MPI_IN_PLACE, changes.data(), 2, MPI_DOUBLE, MPI_SUM, mpi.comm);
         CHECK(std::isfinite(changes[0]));
@@ -779,6 +841,55 @@ TEST_CASE("Explicit RANS repairs scalars separately from the uncompressed flow5 
                 }
         }
     }
+}
+
+TEST_CASE("A modeled cold wall supplies the wall-law shear and heat to the conservative face flux")
+{
+    auto mesh = CFVTest::CartesianHexes(mpi, 2, true);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 8; });
+    auto settings = Settings();
+    settings.mesh.dimension = 3;
+    settings.equation.rans.model = "SA";
+    settings.equation.rans.viscosityReference = .01;
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    const auto &gas = equation.Gas();
+    auto &bc = settings.boundaries["8"];
+    bc.kind = "noSlipWall";
+    bc.wallFunction = "nicholsNelson";
+    bc.thermal = "isothermal";
+    bc.temperature = .9;
+    // A reflected tangential velocity jump presented to LLF would generate
+    // artificial drag even at a stationary impermeable wall.
+    settings.numerics.flux = "rusanov";
+    settings.numerics.noRsOnWall = false;
+    C::FiniteVolume fv(mesh, settings, equation);
+    auto state = State(fv, true);
+    const auto uniform = gas.Conservative({1, 1, 0, 0, 1});
+    {
+        auto write = state.WriteOwned();
+        const auto flow = write.Block("flow"), sa = write.Block("rans");
+        for (I i = 0; i < flow.RowCount(); ++i)
+        {
+            for (int j = 0; j < 5; ++j)
+                flow(i, j) = uniform[j];
+            sa(i, 0) = .02;
+        }
+    }
+    auto residual = C::EquationDofOperations::NewVector(state);
+    auto reconstruction = fv.BuildReconstructionState(state);
+    auto work = fv.BuildWorkspace(state, std::nullopt, C::FiniteVolume::WorkspaceOptions(C::FiniteVolume::RHSKernelPolicy::Auto, true));
+    R::EagerEngine engine;
+    fv.Evaluate(state, residual, *reconstruction, *work, engine, engine.CreateCPUStream());
+    const auto flux = fv.LastBoundaryFluxIntegrals(*work, {8});
+    REQUIRE(flux.size() == 1);
+    const auto law = C::EvaluateRANSWallFunction(C::WallFunctionKind::NicholsNelson, false, 1, .25, 1,
+                                                 .9 * gas.viscosity, gas.viscosity, 1, .9, gas.gamma * gas.gasConstant / (gas.gamma - 1), gas.prandtl, true);
+    REQUIRE(law.valid);
+    CHECK(flux[0].area == doctest::Approx(1));
+    CHECK(std::abs(flux[0].flux[0]) < 1e-12);
+    CHECK(flux[0].flux[1] == doctest::Approx(-law.shear));
+    CHECK(flux[0].flux[4] == doctest::Approx(-law.heat));
 }
 
 TEST_CASE("RANS wall force uses the completed RHS momentum flux with the physical pressure sign")

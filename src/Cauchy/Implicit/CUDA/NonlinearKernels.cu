@@ -41,6 +41,11 @@ namespace DNDS::Cauchy::CUDA
                 }
                 for (index j = 0; j < n; ++j)
                 {
+                    if (selection.wall.Prescribed(iCell, j))
+                    {
+                        output(iCell, j) = 0;
+                        continue;
+                    }
                     const real value = Accumulation == PhysicalAccumulationKind::ConstantDensityVelocityPressure && j == 3
                                            ? rhsScale * residual(iCell, j) + volume * constant(iCell, j)
                                            : rhsScale * residual(iCell, j) + volume * (constant(iCell, j) - inverseDt * mean(iCell, j));
@@ -114,7 +119,7 @@ namespace DNDS::Cauchy::CUDA
             }
         }
         template <bool MeasureContinuity, class Cells>
-        __global__ void RateNorm(Cells cells, LinearReadRows rate, LinearReadRows reference, LinearReadRows spatial, int order, NonlinearSummaryOutput scratch)
+        __global__ void RateNorm(Cells cells, LinearReadRows rate, LinearReadRows reference, LinearReadRows spatial, int order, NonlinearSummaryOutput scratch, WallConstraintView wall)
         {
             NonlinearSummary local;
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < rate.RowCount(); iCell += index(gridDim.x) * blockDim.x)
@@ -130,6 +135,8 @@ namespace DNDS::Cauchy::CUDA
                 }
                 for (index j = 0; j < rate.Width(); ++j)
                 {
+                    if (wall.Prescribed(iCell, j))
+                        continue;
                     const real value = rate(iCell, j) - (reference.RowCount() ? reference(iCell, j) : 0);
                     if ((!std::isfinite(value) || !(volume > 0)) && local.status)
                         local.status = {NumericalError::InvalidState, 1, iCell};
@@ -254,7 +261,7 @@ namespace DNDS::Cauchy::CUDA
     }
     template <class Cells>
     void MeasureRateNorm(R::ExecutionContext context, Cells cells, LinearReadRows rate,
-                         LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate)
+                         LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate, WallConstraintView wall)
     {
         D::CheckInput(context, rate);
         D::CheckCells(context, cells, rate.RowCount());
@@ -262,16 +269,16 @@ namespace DNDS::Cauchy::CUDA
         if (reference.RowCount())
             D::CheckRows(context, reference, rate.RowCount(), rate.Width());
         DNDS_check_throw_info(normOrder == 1 || normOrder == 2, "invalid CUDA rate norm order");
-        R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearReadRows, LinearReadRows, int, NonlinearSummaryOutput>();
+        R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearReadRows, LinearReadRows, int, NonlinearSummaryOutput, WallConstraintView>();
         const auto stream = R::CUDAStream(context);
         if (rawACMRate.RowCount())
         {
             DNDS_check_throw_info(rate.Width() >= 4 && rate.Width() <= 6, "CUDA continuity observation needs an ACM row");
             D::CheckRows(context, rawACMRate, rate.RowCount(), rate.Width());
-            RateNorm<true><<<unsigned(scratch.RowCount()), D::Threads, 0, stream>>>(cells, rate, reference, rawACMRate, normOrder, scratch);
+            RateNorm<true><<<unsigned(scratch.RowCount()), D::Threads, 0, stream>>>(cells, rate, reference, rawACMRate, normOrder, scratch, wall);
         }
         else
-            RateNorm<false><<<unsigned(scratch.RowCount()), D::Threads, 0, stream>>>(cells, rate, reference, {}, normOrder, scratch);
+            RateNorm<false><<<unsigned(scratch.RowCount()), D::Threads, 0, stream>>>(cells, rate, reference, {}, normOrder, scratch, wall);
         D::Finish(context, scratch, result);
     }
     template <class Cells>
@@ -336,9 +343,9 @@ namespace DNDS::Cauchy::CUDA
         MeasureMeanState(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, mean, scratch, result);
     }
     void MeasureRateNorm(R::ExecutionContext context, NonlinearCells cells, LinearReadRows rate,
-                         LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate)
+                         LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate, WallConstraintView wall)
     {
-        MeasureRateNorm(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, rate, reference, normOrder, scratch, result, rawACMRate);
+        MeasureRateNorm(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, rate, reference, normOrder, scratch, result, rawACMRate, wall);
     }
     template void AssembleDefect(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells, LinearReadRows mean, LinearReadRows residual,
                                  LinearReadRows constant, LinearWriteRows output, NonlinearSelection selection, real inverseDt, real rhsScale,
@@ -375,9 +382,9 @@ namespace DNDS::Cauchy::CUDA
     template void MeasureMeanState(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells, LinearReadRows mean,
                                    NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
     template void MeasureRateNorm(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells, LinearReadRows rate,
-                                  LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate);
+                                  LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate, WallConstraintView wall);
     template void MeasureRateNorm(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<2> cells, LinearReadRows rate,
-                                  LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate);
+                                  LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate, WallConstraintView wall);
     template void MeasureRateNorm(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells, LinearReadRows rate,
-                                  LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate);
+                                  LinearReadRows reference, int normOrder, NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate, WallConstraintView wall);
 }

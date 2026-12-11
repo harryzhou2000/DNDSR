@@ -258,7 +258,8 @@ namespace DNDS::Cauchy
                         {
                             if (cached)
                                 cached->stateStamp.reset();
-                            const auto [limited, alpha] = relax->ApplyCorrection(u, delta, settings.multigrid.damping, settings.multigrid.updateComponents);
+                            const auto [limited, alpha] = relax->ApplyCorrection(u, delta, settings.multigrid.damping,
+                                                                                 settings.multigrid.updateComponents, time);
                             report->incrementLimited += limited;
                             report->minimumIncrementAlpha = std::min(report->minimumIncrementAlpha, alpha);
                         },

@@ -22,6 +22,7 @@ namespace DNDS::Cauchy
         FlowProfileParameters profile;
         std::array<real, 2> prescribedRANS{}, totalRANSPrimitive{};
         std::array<real, 5> totalCondition{};
+        WallFunctionKind wallFunction = WallFunctionKind::Resolved;
     };
     static_assert(std::is_trivially_copyable_v<PerfectGasBoundaryParameters>);
 

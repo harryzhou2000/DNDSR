@@ -305,11 +305,33 @@ namespace DNDS::Cauchy::CUDA
                 state(cell.cell, column) = coefficient / sqr(cell.distance);
             }
         }
+        __global__ void ProjectWallFunction(RANSWallTargetRows selected, RANSWallOutputRows flow,
+                                            RANSWallOutputRows rans,
+                                            FiniteVolumeDetail::RANSWallProjectionParameters parameters)
+        {
+            const index i = index(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i < selected.RowCount())
+                FiniteVolumeDetail::ProjectRANSWallTarget(selected(i, 0), parameters, flow, rans);
+        }
     }
     void SetResolvedCellOmega(R::ExecutionContext context, WallCellRows selected, OmegaStateRows state, index column, real coefficient)
     {
         R::ValidateViewDevices(context.device, selected, state);
         SetWallOmega<<<unsigned((selected.RowCount() + 127) / 128), 128, 0, R::CUDAStream(context)>>>(selected, state, column, coefficient);
+        D::CheckLaunch();
+    }
+    void ApplyRANSWallFunction(R::ExecutionContext context, RANSWallTargetRows selected, RANSWallOutputRows flow,
+                               RANSWallOutputRows rans, FiniteVolumeDetail::RANSWallProjectionParameters parameters)
+    {
+        R::ValidateViewDevices(context.device, selected, flow, rans);
+        DNDS_check_throw_info(selected.RowCount() == 0 ||
+                                  (flow.Width() >= parameters.flowFirst + (parameters.acm ? 4 : 5) &&
+                                   rans.Width() >= parameters.ransFirst + (parameters.sst ? 2 : 1)),
+                              "wall-function projection row width mismatch");
+        if (!selected.RowCount())
+            return;
+        ProjectWallFunction<<<unsigned((selected.RowCount() + 127) / 128), 128, 0, R::CUDAStream(context)>>>(
+            selected, flow, rans, parameters);
         D::CheckLaunch();
     }
     template <class Cells>

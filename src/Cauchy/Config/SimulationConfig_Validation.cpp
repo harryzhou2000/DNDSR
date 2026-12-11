@@ -162,6 +162,17 @@ namespace DNDS::Cauchy
                                       (equation.eos != "perfectGas" && (condition.kind == "farfield" || condition.kind == "analytic")),
                                   "boundary mass fractions require a prescribed mixture state");
             validateProfile(condition.profile);
+            if (condition.wallFunction != "resolved")
+            {
+                const bool acm = equation.system == "incompressibleACM";
+                DNDS_check_throw_info(condition.wallFunction == "allmarasKnopp" ||
+                                          (condition.wallFunction == "nicholsNelson" && !acm),
+                                      "zone " + zone + ": invalid wallFunction for this equation family");
+                DNDS_check_throw_info(condition.kind == "noSlipWall" &&
+                                          (equation.rans.model == "SA" || equation.rans.model == "KOmegaSST") &&
+                                          (acm || equation.eos == "perfectGas") && equation.viscosity > 0,
+                                      "zone " + zone + ": wallFunction requires a viscous SA or SST no-slip wall");
+            }
             if (condition.kind == "totalConditionInlet")
                 DNDS_check_throw_info(!condition.state.is_null() &&
                                           Physics::StateInput::Parse(condition.state).form == Physics::StateInput::Form::TotalPT,

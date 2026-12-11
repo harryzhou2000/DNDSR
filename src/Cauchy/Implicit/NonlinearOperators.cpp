@@ -40,8 +40,15 @@ namespace DNDS::Cauchy
         Unavailable{}();
 #endif
     }
-    NonlinearOperators::NonlinearOperators(CFV::FiniteVolumePlan geometry, AdmissibilityPolicy policy, R::ExecutionContext context, std::optional<NumericalReductions> reductions, bool globalAlpha)
-        : _data(std::make_shared<Data>(std::move(geometry), std::move(policy), context, std::move(reductions), globalAlpha)) {}
+    NonlinearOperators::NonlinearOperators(CFV::FiniteVolumePlan geometry, AdmissibilityPolicy policy, R::ExecutionContext context,
+                                           std::optional<NumericalReductions> reductions, bool globalAlpha, R::MetadataBuffer<uint8_t> wallConstraints)
+        : _data(std::make_shared<Data>(std::move(geometry), std::move(policy), context, std::move(reductions), globalAlpha))
+    {
+        DNDS_check_throw_info(wallConstraints.empty() || (wallConstraints.GetDevice() == context.device &&
+                                                          index(wallConstraints.size()) == _data->geometry.NumCell() && _data->ransFirst >= 0),
+                              "invalid wall-function constraint layout");
+        _data->wallConstraints = std::move(wallConstraints);
+    }
     void NonlinearOperators::Data::Check(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
     {
         state.Validate();
@@ -119,20 +126,25 @@ namespace DNDS::Cauchy
         auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
         const bool onHost = stream.Context().device == R::Device::Host();
         const auto accumulation = mean.Schema().AccumulationKind();
-        auto host = [geometry = onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, r, b, y, selection, accumulation, inverseDt, rhsScale, normOrder, measureNorm](auto input, auto output, Result &result)
+        const auto masks = _data->wallConstraints;
+        const auto first = _data->ransFirst;
+        auto host = [geometry = onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, r, b, y, selection, masks, first, accumulation, inverseDt, rhsScale, normOrder, measureNorm](auto input, auto output, Result &result)
         {
             const auto mean = u.Layout(input), residual = r.Layout(input), constant = b.Layout(input);
             const auto target = y.Layout(output);
             result.status = geometry->VisitCells([&](auto cells)
                                                  { return CPU::AssembleDefect(mean.Descriptor(), residual.Descriptor(), constant.Descriptor(), target.Descriptor(),
                                                                               cells, accumulation, inverseDt, rhsScale, selection.HostView(), normOrder, measureNorm,
-                                                                              {result.norms.data(), index(result.norms.size())}, {result.workerSums.data(), index(result.workerSums.size())}); });
+                                                                              {result.norms.data(), index(result.norms.size())}, {result.workerSums.data(), index(result.workerSums.size())},
+                                                                              {masks.empty() ? nullptr : masks.data(), first}); });
         };
 #ifdef DNDS_USE_CUDA
-        auto device = [geometry = !onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, r, b, y, selection, accumulation, inverseDt, rhsScale, normOrder, measureNorm](auto context, auto input, auto output, auto scratch, auto summary)
-        { geometry->VisitCells([&](auto cells)
+        auto device = [geometry = !onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, r, b, y, selection, masks, first, accumulation, inverseDt, rhsScale, normOrder, measureNorm](auto context, auto input, auto output, auto scratch, auto summary)
+        { auto selected = DeviceSelection(selection);
+          selected.wall = {masks.empty() ? nullptr : masks.View(context.device).data(), first};
+          geometry->VisitCells([&](auto cells)
                                { return CUDA::AssembleDefect(context, cells, Table(input[u.firstSlot]), Table(input[r.firstSlot]), Table(input[b.firstSlot]),
-                                                             Table(output[y.firstSlot]), DeviceSelection(selection), inverseDt, rhsScale, normOrder, measureNorm, scratch, summary,
+                                                             Table(output[y.firstSlot]), selected, inverseDt, rhsScale, normOrder, measureNorm, scratch, summary,
                                                              accumulation); }); };
 #else
         Unavailable device;
@@ -270,7 +282,7 @@ namespace DNDS::Cauchy
         const auto raw = rawACMRate ? std::optional(AddInput(*rawACMRate, inputs)) : std::nullopt;
         auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
         const bool onHost = stream.Context().device == R::Device::Host();
-        auto host = [geometry = onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, ref, raw, normOrder](auto input, auto, Result &result)
+        auto host = [geometry = onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, ref, raw, normOrder, masks = _data->wallConstraints, first = _data->ransFirst](auto input, auto, Result &result)
         {
             const auto values = u.Components<const real>(input);
             const auto reference = ref ? std::optional(ref->Components<const real>(input)) : std::nullopt;
@@ -279,14 +291,16 @@ namespace DNDS::Cauchy
                                                  { return CPU::MeasureRateNorm(values.View(), reference ? reference->View() : Algebra::DofComponentView<const real>{},
                                                                                cells, normOrder, {result.norms.data(), index(result.norms.size())},
                                                                                {result.workerSums.data(), index(result.workerSums.size())},
-                                                                               spatial ? spatial->View() : Algebra::DofComponentView<const real>{}); });
+                                                                               spatial ? spatial->View() : Algebra::DofComponentView<const real>{},
+                                                                               {masks.empty() ? nullptr : masks.data(), first}); });
         };
 #ifdef DNDS_USE_CUDA
-        auto device = [geometry = !onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, ref, raw, normOrder](auto context, auto input, auto, auto scratch, auto summary)
+        auto device = [geometry = !onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, ref, raw, normOrder, masks = _data->wallConstraints, first = _data->ransFirst](auto context, auto input, auto, auto scratch, auto summary)
         { geometry->VisitCells([&](auto cells)
                                { return CUDA::MeasureRateNorm(context, cells, Table(input[u.firstSlot]),
                                                               ref ? Table(input[ref->firstSlot]) : CUDA::LinearReadRows{}, normOrder, scratch, summary,
-                                                              raw ? Table(input[raw->firstSlot]) : CUDA::LinearReadRows{}); }); };
+                                                              raw ? Table(input[raw->firstSlot]) : CUDA::LinearReadRows{},
+                                                              {masks.empty() ? nullptr : masks.View(context.device).data(), first}); }); };
 #else
         Unavailable device;
 #endif

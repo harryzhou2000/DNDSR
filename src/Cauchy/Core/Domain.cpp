@@ -102,6 +102,9 @@ namespace DNDS::Cauchy
                 EquationDofOperations::Copy(engine, lane, _state.trial, _state.accepted);
             }
         }
+        if (_problem.finiteVolume.HasRANSWallFunctionTargets())
+            _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
+                                                        _state.accepted, _state.time);
         DNDS_check_throw_info(Admissible(_state.accepted), "Cauchy initial means violate density or minimum-temperature internal-energy bounds");
         ConfigureTimeStep(time, settings.implicit.positivity.compressionPower);
         InitializeImplicit(settings, time);
@@ -530,9 +533,13 @@ namespace DNDS::Cauchy
         {
             if (auto chem = FinishChemicalStep(); !chem)
                 return chem;
+            const real candidateTime = _steady ? _state.time : _state.time + _state.trialDt;
+            if (_problem.finiteVolume.HasRANSWallFunctionTargets())
+                _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
+                                                            _state.trial, candidateTime);
             if (!Admissible(_state.trial))
                 return StepResult::Rejected("coordinated candidate is inadmissible");
-            _state.trialTime = _steady ? _state.time : _state.time + _state.trialDt;
+            _state.trialTime = candidateTime;
             _state.trialReady = true;
         }
         return {};

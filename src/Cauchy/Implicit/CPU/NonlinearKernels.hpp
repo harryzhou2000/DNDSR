@@ -88,7 +88,7 @@ namespace DNDS::Cauchy::CPU
     template <PhysicalAccumulationKind Accumulation, int Width, class Mean, class Residual, class Constant, class Output, class Metric, class Active, class Norm>
     NumericalStatus AssembleDefectRows(Mean mean, Residual residual, Constant constant, Output output,
                                        const Metric &metric, index components, real inverseDt, real rhsScale, const Active &active,
-                                       int normOrder, bool measureNorm, Norm &norm, SpanView<real> partials = {}) noexcept
+                                       int normOrder, bool measureNorm, Norm &norm, SpanView<real> partials = {}, WallConstraintView wall = {}) noexcept
     {
         const auto row = [&](index iCell, SpanView<real> sum) -> NumericalStatus
         {
@@ -103,6 +103,11 @@ namespace DNDS::Cauchy::CPU
                 sum[components] += volume;
             const auto publish = [&](index j, real value) -> NumericalStatus
             {
+                if (wall.Prescribed(iCell, j))
+                {
+                    output(iCell, j) = 0;
+                    return {};
+                }
                 if (!(std::isfinite(value)))
                     return NumericalStatus{NumericalError::InvalidState, 1, iCell};
                 output(iCell, j) = active(j) ? value : 0;
@@ -187,13 +192,13 @@ namespace DNDS::Cauchy::CPU
     NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
                                     Algebra::DofComponentView<const real> reference, Cells metric,
                                     int normOrder, SpanView<real> sum, SpanView<real> partials = {},
-                                    Algebra::DofComponentView<const real> rawACMRate = {}) noexcept;
+                                    Algebra::DofComponentView<const real> rawACMRate = {}, WallConstraintView wall = {}) noexcept;
     template <class Cells>
     NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
                                    EquationLayoutView<const real> constant, EquationLayoutView<real> output,
                                    Cells metric, PhysicalAccumulationKind accumulation,
                                    real inverseDt, real rhsScale, SpanView<const uint8_t> active,
-                                   int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials = {}) noexcept;
+                                   int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials = {}, WallConstraintView wall = {}) noexcept;
 
     template <class Cells>
     struct PseudoTimeRequestT

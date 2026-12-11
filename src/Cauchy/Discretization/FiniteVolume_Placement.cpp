@@ -60,6 +60,9 @@ namespace DNDS::Cauchy
             }
         }
         placed->metrics = _data->metrics.Placed(device, context);
+        placed->preparedRANSWallTargets = _data->preparedRANSWallTargets.To(device, context);
+        if (!_data->wallFunctionConstraintMasks.empty())
+            placed->wallFunctionConstraintMasks = _data->wallFunctionConstraintMasks.CopyTo(device, context);
         if (placed->settings.execution.nonlinearReduction == "nccl")
             placed->reductions = NumericalReductions(placed->metrics.Communication(), device);
         if (placed->settings.execution.communication == "nccl")
@@ -125,7 +128,7 @@ namespace DNDS::Cauchy
                                                       _data->boundaryConditions.size(), [&](index i)
                                                       {
                     const auto &bc = _data->boundaryConditions[i];
-                    return ACM::BoundaryParameters{bc.kind, bc.acmState, bc.velocity, bc.wallMovesWithMesh}; })
+                    return ACM::BoundaryParameters{bc.kind, bc.acmState, bc.velocity, bc.wallMovesWithMesh, bc.wallFunction}; })
                                                       .CopyTo(device, context);
             placed->deviceACMBoundaryConditions.SetDiagnosticName("Cauchy/ACM/boundaryConditions", DNDS_ALLOCATION_SITE());
             ACM::SpatialParameters parameters{_data->equation.ACMParameters(), {}};

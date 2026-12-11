@@ -6,7 +6,7 @@ namespace DNDS::Cauchy::CPU
     NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
                                     Algebra::DofComponentView<const real> reference, Cells metric,
                                     int normOrder, SpanView<real> sum, SpanView<real> partials,
-                                    Algebra::DofComponentView<const real> rawACMRate) noexcept
+                                    Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept
     {
         const auto accumulate = [&](auto measureContinuity)
         {
@@ -22,6 +22,7 @@ namespace DNDS::Cauchy::CPU
             }
             for (index j = 0; j < rate.ComponentNumber(); ++j)
             {
+                if (wall.Prescribed(iCell, j)) continue;
                 const real value = rate(iCell, j) - (reference.RowCount() ? reference(iCell, j) : 0);
                 if (!std::isfinite(value) || !(volume > 0)) return {NumericalError::InvalidState, 1, iCell};
                 local[j] += normOrder == 1 ? volume * std::abs(value) : volume * value * value;
@@ -35,14 +36,14 @@ namespace DNDS::Cauchy::CPU
                                    EquationLayoutView<const real> constant, EquationLayoutView<real> output,
                                    Cells metric, PhysicalAccumulationKind accumulation,
                                    real inverseDt, real rhsScale, SpanView<const uint8_t> active,
-                                   int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials) noexcept
+                                   int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept
     {
         const auto selected = [&](index j)
         { return active.empty() || active[j]; };
         return DispatchStageShape(accumulation, mean.ComponentNumber(), [&](auto kind, auto width)
                                   { return DispatchCPUEquationLayouts([&](auto u, auto r, auto b, auto y)
                                                                       { return AssembleDefectRows<decltype(kind)::value, decltype(width)::value>(u, r, b, y, metric, mean.ComponentNumber(),
-                                                                                                                                                 inverseDt, rhsScale, selected, normOrder, measureNorm, norm, partials); }, mean, residual, constant, output); });
+                                                                                                                                                 inverseDt, rhsScale, selected, normOrder, measureNorm, norm, partials, wall); }, mean, residual, constant, output); });
     }
 
     // Keep these helpers at namespace scope: clangd 21.1.0 and 23.1.0
@@ -366,39 +367,39 @@ namespace DNDS::Cauchy::CPU
     template NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
                                              Algebra::DofComponentView<const real> reference, CFV::FiniteVolumeHostView metric,
                                              int normOrder, SpanView<real> sum, SpanView<real> partials,
-                                             Algebra::DofComponentView<const real> rawACMRate) noexcept;
+                                             Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept;
     template NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
                                              Algebra::DofComponentView<const real> reference, CFV::StoredFiniteVolumeCellView metric,
                                              int normOrder, SpanView<real> sum, SpanView<real> partials,
-                                             Algebra::DofComponentView<const real> rawACMRate) noexcept;
+                                             Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept;
     template NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
                                              Algebra::DofComponentView<const real> reference, CFV::CartesianFiniteVolumeCellView<2> metric,
                                              int normOrder, SpanView<real> sum, SpanView<real> partials,
-                                             Algebra::DofComponentView<const real> rawACMRate) noexcept;
+                                             Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept;
     template NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
                                              Algebra::DofComponentView<const real> reference, CFV::CartesianFiniteVolumeCellView<3> metric,
                                              int normOrder, SpanView<real> sum, SpanView<real> partials,
-                                             Algebra::DofComponentView<const real> rawACMRate) noexcept;
+                                             Algebra::DofComponentView<const real> rawACMRate, WallConstraintView wall) noexcept;
     template NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
                                             EquationLayoutView<const real> constant, EquationLayoutView<real> output,
                                             CFV::FiniteVolumeHostView metric, PhysicalAccumulationKind accumulation,
                                             real inverseDt, real rhsScale, SpanView<const uint8_t> active,
-                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials) noexcept;
+                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept;
     template NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
                                             EquationLayoutView<const real> constant, EquationLayoutView<real> output,
                                             CFV::StoredFiniteVolumeCellView metric, PhysicalAccumulationKind accumulation,
                                             real inverseDt, real rhsScale, SpanView<const uint8_t> active,
-                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials) noexcept;
+                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept;
     template NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
                                             EquationLayoutView<const real> constant, EquationLayoutView<real> output,
                                             CFV::CartesianFiniteVolumeCellView<2> metric, PhysicalAccumulationKind accumulation,
                                             real inverseDt, real rhsScale, SpanView<const uint8_t> active,
-                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials) noexcept;
+                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept;
     template NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
                                             EquationLayoutView<const real> constant, EquationLayoutView<real> output,
                                             CFV::CartesianFiniteVolumeCellView<3> metric, PhysicalAccumulationKind accumulation,
                                             real inverseDt, real rhsScale, SpanView<const uint8_t> active,
-                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials) noexcept;
+                                            int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials, WallConstraintView wall) noexcept;
     template NumericalResult<CorrectionResult> ApplyCorrection(CFV::FiniteVolumeHostView cells, const CorrectionControls &control,
                                                                Algebra::DofComponentView<const real> inputMean, Algebra::DofComponentView<const real> inputDelta,
                                                                Algebra::DofComponentView<real> output, CorrectionWorkspace workspace) noexcept;

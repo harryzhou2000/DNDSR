@@ -3394,6 +3394,15 @@
                   "default": "adiabatic",
                   "description": "Wall thermal law: adiabatic or isothermal"
                 },
+                "wallFunction": {
+                  "type": "string",
+                  "enum": [
+                    "resolved",
+                    "nicholsNelson",
+                    "allmarasKnopp"
+                  ],
+                  "description": "Smooth-wall SA/SST treatment on this no-slip zone. nicholsNelson uses a compressible velocity-temperature law; allmarasKnopp uses the model-dependent low-speed law for ACM or perfect gas."
+                },
                 "wallVelocityFrame": {
                   "type": "string",
                   "default": "mesh",
@@ -6818,6 +6827,15 @@
                 "type": "string",
                 "default": "adiabatic",
                 "description": "Wall thermal law: adiabatic or isothermal"
+              },
+              "wallFunction": {
+                "type": "string",
+                "enum": [
+                  "resolved",
+                  "nicholsNelson",
+                  "allmarasKnopp"
+                ],
+                "description": "Smooth-wall SA/SST treatment on this no-slip zone. nicholsNelson uses a compressible velocity-temperature law; allmarasKnopp uses the model-dependent low-speed law for ACM or perfect gas."
               },
               "wallVelocityFrame": {
                 "type": "string",
@@ -10268,6 +10286,15 @@
                       "type": "string",
                       "default": "adiabatic",
                       "description": "Wall thermal law: adiabatic or isothermal"
+                    },
+                    "wallFunction": {
+                      "type": "string",
+                      "enum": [
+                        "resolved",
+                        "nicholsNelson",
+                        "allmarasKnopp"
+                      ],
+                      "description": "Smooth-wall SA/SST treatment on this no-slip zone. nicholsNelson uses a compressible velocity-temperature law; allmarasKnopp uses the model-dependent low-speed law for ACM or perfect gas."
                     },
                     "wallVelocityFrame": {
                       "type": "string",

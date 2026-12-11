@@ -2,6 +2,7 @@
 #include "Cauchy/Discretization/CUDA/FiniteVolumeACMFluxKernels.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Inputs.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Reconstruction.hpp"
+#include "Cauchy/Discretization/RANSWallFunctionFlux.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include "Physics/Transport/NewtonianFourier.hpp"
@@ -38,13 +39,55 @@ namespace DNDS::Cauchy::CUDA::Detail
         ReconstructPoint<C>(geometry, physics, controls, fields, sample, false, left, unusedFallbacks,
                             separateViscous ? &leftViscous : nullptr);
         BoundaryKind kind = BoundaryKind::Interior;
+        RANSWallResult wallLaw{};
+        bool hasWallLaw = false;
+        RANSWallFaceKinematics wallKinematics;
+        Vector3 wallVelocity{};
+        const auto &boundary = geometry.acmBC(sample.zoneSlot, 0);
+        const bool modelledWall = sample.other == UnInitIndex && boundary.kind == BoundaryKind::NoSlipWall &&
+                                  boundary.wallFunction != WallFunctionKind::Resolved;
+        if (modelledWall)
+        {
+            if (!controls.viscous)
+                return NumericalStatus{NumericalError::InvalidInput, 6250}.At(sample.cell, entry);
+            if constexpr (C > 4)
+            {
+                const Vector3 normal{sample.normal[0], sample.normal[1], sample.normal[2]};
+                const auto grid = controls.frame.GridVelocity(sample.ownPoint);
+                for (int d = 0; d < 3; ++d)
+                    wallVelocity[d] = controls.frame.moving
+                                          ? (boundary.wallMovesWithMesh ? boundary.velocity[d] + grid[d]
+                                                                        : controls.frame.LocalVector(boundary.velocity)[d])
+                                          : boundary.velocity[d];
+                const auto owner = fields.mean[sample.cell];
+                const Vector3 ownerVelocity{owner[0], owner[1], owner[2]};
+                wallKinematics = PrepareRANSWallFaceKinematics(ownerVelocity, wallVelocity, normal);
+                real height = 0;
+                const auto center = geometry.CellCenter(sample.cell);
+                for (int d = 0; d < 3; ++d)
+                    height += (center[d] - sample.ownPoint[d]) * normal[d];
+                height = std::abs(height);
+                if (!(height > 0 && std::isfinite(height)))
+                    return NumericalStatus{NumericalError::InvalidInput, 6251}.At(sample.cell, entry);
+                const auto result = EvaluateRANSWallFunction(boundary.wallFunction,
+                                                             physics.rans.kind == Physics::RANS::ModelKind::KOmegaSST,
+                                                             wallKinematics.speed, height, 1, physics.flow.kinematicViscosity,
+                                                             physics.flow.kinematicViscosity, 1, 1, 1, 1, false, false);
+                if (!result.valid)
+                    return NumericalStatus{NumericalError::InvalidState, 6252}.At(sample.cell, entry);
+                wallLaw = result;
+                hasWallLaw = true;
+            }
+            else
+                return NumericalStatus{NumericalError::InvalidInput, 6250}.At(sample.cell, entry);
+        }
         if (sample.other != UnInitIndex)
             ReconstructPoint<C>(geometry, physics, controls, fields, sample, true, right, unusedFallbacks,
                                 separateViscous ? &rightViscous : nullptr);
         else
         {
             right = left;
-            const auto &bc = geometry.acmBC(sample.zoneSlot, 0);
+            const auto &bc = boundary;
             kind = bc.kind;
             real omega = 0;
             if constexpr (C == 6)
@@ -81,6 +124,12 @@ namespace DNDS::Cauchy::CUDA::Detail
         std::array<real, C> flux{};
         const auto grid = controls.frame.GridVelocity(sample.ownPoint);
         ACM::NumericalFlux(physics.flow, left.values, right.values, sample.normal, flux, C, ACM::NormalSpeed(grid, sample.normal));
+        if (hasWallLaw)
+        {
+            const real transport = flux[3] - ACM::NormalSpeed(grid, sample.normal);
+            for (int d = 0; d < 3; ++d)
+                flux[d] = transport * wallVelocity[d] + .5 * (left.values[3] + right.values[3]) * sample.normal[d];
+        }
         // Slip walls keep only the inviscid flux, even with a nonzero interior gradient.
         if (controls.viscous && kind != BoundaryKind::SlipWall)
         {
@@ -119,6 +168,9 @@ namespace DNDS::Cauchy::CUDA::Detail
             // Cauchy omits the former isotropic 2*rho*k/3 normal stress.
             for (int d = 0; d < 3; ++d)
                 flux[d] -= traction[d];
+            if (hasWallLaw)
+                ApplyRANSWallFunctionTraction(flux, 0, Vector3{sample.normal[0], sample.normal[1], sample.normal[2]},
+                                              Vector3{traction[0], traction[1], traction[2]}, wallKinematics, wallLaw);
         }
         const real weight = geometry.FaceWeight(entry);
         if (output.wallForce.RowCount() && sample.boundaryPoint != UnInitIndex)

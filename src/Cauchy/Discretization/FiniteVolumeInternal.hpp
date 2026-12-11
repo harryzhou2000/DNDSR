@@ -3,6 +3,7 @@
 #include "Cauchy/IO/BoundaryOutputGeometry.hpp"
 
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
+#include "Cauchy/Discretization/RANSWallProjection.hpp"
 #include "Cauchy/Boundary/ACMBoundary.hpp"
 #include "Cauchy/Discretization/ACMKernelPoint.hpp"
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
@@ -88,6 +89,9 @@ namespace DNDS::Cauchy
         FiniteVolumeDetail::FluxKernelPolicy fluxPolicy;
         BoundarySystem boundary;
         CFV::FiniteVolumePlan metrics;
+        mutable Runtime::Array<FiniteVolumeDetail::RANSWallProjectionRow> preparedRANSWallTargets{Runtime::RowLayout::Dense(0, 1)};
+        mutable Runtime::MetadataBuffer<uint8_t> wallFunctionConstraintMasks;
+        mutable bool hasModeledWallFunction = false;
         std::shared_ptr<const WallModel::WallTables> wallTables;
         NumericalReductions reductions{metrics.Communication()};
         /// Present only for the variational family. Constant/P0 and explicit

@@ -20,9 +20,30 @@ TEST_CASE("Boundary map overrides complete new zones and preserve existing prove
     CHECK(conditions.at("5").kind == "slipWall");
     CHECK(conditions.at("5").integrateFlux);
     CHECK(conditions.at("5").thermal == C::BoundarySettings{}.thermal);
+    CHECK(conditions.at("3").wallFunction == "resolved");
     CHECK(config.Provenance().at(path + "/3/kind") == "solver defaults");
     CHECK(config.Provenance().at(path + "/5/kind") == "CLI " + path);
     CHECK(config.Provenance().at(path + "/5/profile/period") == "schema default");
+}
+
+TEST_CASE("RANS wall functions are selected per viscous SA or SST wall")
+{
+    C::Json input;
+    auto &s = input["defaults"];
+    s["equation"] = {{"transport", "NewtonianFourier"}, {"viscosity", 1e-5}, {"rans", {{"model", "SA"}}}};
+    s["numerics"] = {{"faceFallback", false}, {"viscousGradient", "polynomial"}};
+    s["boundaries"] = {{"2", {{"kind", "noSlipWall"}, {"wallFunction", "nicholsNelson"}}},
+                       {"3", {{"kind", "noSlipWall"}}}};
+    auto settings = C::SimulationConfig::Resolve(input, 1).Domains().at(0).settings;
+    CHECK(settings.boundaries.at("2").wallFunction == "nicholsNelson");
+    CHECK(settings.boundaries.at("3").wallFunction == "resolved");
+    s["boundaries"]["2"]["wallFunction"] = "allmarasKnopp";
+    CHECK_NOTHROW(C::SimulationConfig::Resolve(input, 1));
+    s["boundaries"]["2"]["kind"] = "slipWall";
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
+    s["boundaries"]["2"]["kind"] = "noSlipWall";
+    s["equation"]["rans"]["model"] = "none";
+    CHECK_THROWS(C::SimulationConfig::Resolve(input, 1));
 }
 
 TEST_CASE("Cartesian dynamic config entries expand nested typed defaults with CLI provenance")

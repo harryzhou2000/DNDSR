@@ -6,11 +6,17 @@
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Cauchy/Implicit/PositivityReduction.hpp"
 #include "Cauchy/Discretization/CellKernelViews.hpp"
+#include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
 
 namespace DNDS::Cauchy::CUDA
 {
     using OmegaStateRows = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     void SetResolvedCellOmega(Runtime::ExecutionContext, WallCellRows, OmegaStateRows, index column, real coefficient);
+    using RANSWallTargetRows = Runtime::ArrayView<const FiniteVolumeDetail::RANSWallProjectionRow,
+                                                  Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+    using RANSWallOutputRows = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
+    void ApplyRANSWallFunction(Runtime::ExecutionContext, RANSWallTargetRows, RANSWallOutputRows,
+                               RANSWallOutputRows, FiniteVolumeDetail::RANSWallProjectionParameters);
     using NonlinearCells = Runtime::ArrayView<const real, false, Runtime::FixedRows<1>>;
 
     /** @brief Compact per-block/final nonlinear reduction, never per-cell scratch.
@@ -37,6 +43,7 @@ namespace DNDS::Cauchy::CUDA
     struct NonlinearSelection
     {
         std::array<uint8_t, 7> active{1, 1, 1, 1, 1, 1, 1};
+        WallConstraintView wall;
     };
     /// Integrated defect = rhsScale*R + volume*(resOther-inverseDt*(M U)).
     /// Norms use the unmasked defect, matching CPU; the output masks inactive
@@ -113,7 +120,7 @@ namespace DNDS::Cauchy::CUDA
     /// reference omits subtraction. No payload staging or host observation.
     void MeasureRateNorm(Runtime::ExecutionContext, NonlinearCells, LinearReadRows rate,
                          LinearReadRows reference, int normOrder,
-                         NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate = {});
+                         NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate = {}, WallConstraintView wall = {});
     template <class Cells>
     void AssembleDefect(Runtime::ExecutionContext, Cells, LinearReadRows mean,
                         LinearReadRows residual, LinearReadRows constant, LinearWriteRows output,
@@ -152,5 +159,5 @@ namespace DNDS::Cauchy::CUDA
     template <class Cells>
     void MeasureRateNorm(Runtime::ExecutionContext, Cells, LinearReadRows rate,
                          LinearReadRows reference, int normOrder,
-                         NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate = {});
+                         NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate = {}, WallConstraintView wall = {});
 }

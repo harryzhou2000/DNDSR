@@ -876,6 +876,13 @@ namespace DNDS::Cauchy
         /// Project the corrected first-layer ACM SST omega mean after a nonlinear update.
         /// The defect, assembled Jacobian and wall-face omega retain their own definitions.
         void ApplyResolvedCellOmega(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &candidate) const;
+        /// Project first-cell wall-function turbulence targets before residual
+        /// evaluation and after nonlinear corrections. `time` selects the
+        /// moving-wall frame for this stage.
+        void ApplyRANSWallFunction(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &state, real time) const;
+        void BuildRANSWallFunctionTargets();
+        const Runtime::MetadataBuffer<uint8_t> &WallFunctionConstraintMasks() const;
+        bool HasRANSWallFunctionTargets() const;
         /// Prepare the complete equation mean-state predicate. Mixtures require
         /// their retained worker pool exactly once here; subsequent row checks
         /// perform no EOS inversion or worker acquisition.

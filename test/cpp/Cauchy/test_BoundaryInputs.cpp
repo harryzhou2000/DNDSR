@@ -7,12 +7,62 @@
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Input/StateInput.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
+#include "Cauchy/Boundary/RANSWallFunction.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Equilibrium SA and SST wall functions recover independent wall-unit profiles" * doctest::test_suite("rank-local"))
+{
+    using Law = C::WallFunctionKind;
+    // SA references integrate dU+/dy+ directly (AJS eq. 30). SST references
+    // independently invert Spalding and blend the two curves (Knopp eq. 15).
+    const double y[] = {1, 10, 30, 100, 1000};
+    const double sa[] = {.9999842122926746, 8.954466961363435, 13.381478631828129, 16.32021607571029, 21.887511876791972};
+    const double sst[] = {.9998443943914377, 8.362799271617462, 13.001450104815714, 16.332073235024893, 21.948183607273506};
+    for (bool twoEquation : {false, true})
+        for (int i = 0; i < 5; ++i)
+        {
+            const auto result = C::EvaluateRANSWallFunction(Law::AllmarasKnopp, twoEquation, twoEquation ? sst[i] : sa[i],
+                                                            y[i], 1, 1, 1, 1, 1, 1, .72, false);
+            REQUIRE(result.valid);
+            CHECK(result.uTau == doctest::Approx(1).epsilon(1e-8));
+            CHECK(result.heat == 0);
+        }
+    const auto kader = C::EvaluateRANSWallFunction(Law::AllmarasKnopp, true, sst[2], 30, 1, 1, 1, 1.1, 1, 2, .72, true);
+    REQUIRE(kader.valid);
+    CHECK(kader.omega == doctest::Approx(.3598915989159892));
+    CHECK(kader.heat == doctest::Approx(.020273326109255637));
+    // Isobaric cold-wall case. The independent reference integrates
+    // (T/Tw)^(-1/2) in velocity and solves the implicit momentum law.
+    for (bool twoEquation : {false, true})
+    {
+        const auto result = C::EvaluateRANSWallFunction(Law::NicholsNelson, twoEquation, 240, .01, 1.1, 1e-5, 1.4e-5,
+                                                        340, 265, 1005, .72, true);
+        REQUIRE(result.valid);
+        CHECK(result.shear == doctest::Approx(90.11369216).epsilon(1e-8));
+        CHECK(result.heat == doctest::Approx(52768.60238).epsilon(1e-8));
+        if (twoEquation)
+        {
+            CHECK(result.k == doctest::Approx(241.0941051).epsilon(1e-8));
+            CHECK(result.omega == doctest::Approx(6658.886237).epsilon(1e-8));
+        }
+        else
+            CHECK(result.nuTilde == doctest::Approx(.03620637168).epsilon(1e-8));
+    }
+    for (auto law : {Law::AllmarasKnopp, Law::NicholsNelson})
+    {
+        const auto stationary = C::EvaluateRANSWallFunction(law, true, 0, .5, 1, .01, .01, 1, 2, 2, 1, true);
+        REQUIRE(stationary.valid);
+        CHECK(stationary.shear == 0);
+        CHECK(stationary.heat == doctest::Approx(-.02));
+        CHECK(stationary.omega == doctest::Approx(3.2));
+        CHECK_FALSE(C::EvaluateRANSWallFunction(law, false, 1, 0, 1, .01, .01, 1, 1, 1, 1, false).valid);
+    }
+}
 
 TEST_CASE("Analytic boundary numerical failures return status through both equation entries" * doctest::test_suite("rank-local"))
 {

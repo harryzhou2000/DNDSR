@@ -7,6 +7,8 @@ namespace DNDS::Cauchy
     namespace R = Runtime;
     StepResult Domain::UpdateStage(real dt, real historyWeight, real stageWeight, real stageTime)
     {
+        if (_problem.finiteVolume.HasRANSWallFunctionTargets())
+            _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(), _state.trial, stageTime);
         _problem.finiteVolume.Execute(_state.trial, *_state.reconstruction, *_execution.workspace, _execution.Context(),
                                       FiniteVolumeEvaluation::Spatial(_state.residual, stageTime));
         _lastFallbacks += _problem.finiteVolume.LastFaceFallbacks(*_execution.workspace);
@@ -18,6 +20,8 @@ namespace DNDS::Cauchy
         {
             _execution.timeStages->UpdateExtended(_execution.Engine(), _execution.ComputeStream(),
                                                   _state.initial, _state.residual, _state.trial, _problem.admissibility->RANS(), coefficients);
+            if (_problem.finiteVolume.HasRANSWallFunctionTargets())
+                _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(), _state.trial, stageTime);
             if (!Admissible(_state.trial))
                 return StepResult::Rejected("Cauchy explicit extended-equation stage is inadmissible; accepted state unchanged");
             return {};
@@ -68,6 +72,8 @@ namespace DNDS::Cauchy
                                      : OptionalRef<const EquationDofs>{};
         _execution.timeStages->UpdateFlow(_execution.Engine(), _execution.ComputeStream(),
                                           _state.initial, _state.residual, _state.trial, low, alpha, coefficients);
+        if (_problem.finiteVolume.HasRANSWallFunctionTargets())
+            _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(), _state.trial, stageTime);
         if (!Admissible(_state.trial))
             return StepResult::Rejected("Cauchy SSPRK3 stage is inadmissible; accepted state unchanged");
         return {};

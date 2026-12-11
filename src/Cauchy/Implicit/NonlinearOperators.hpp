@@ -56,7 +56,8 @@ namespace DNDS::Cauchy
 
     public:
         NonlinearOperators(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext,
-                           std::optional<NumericalReductions> reductions = {}, bool globalAlpha = false);
+                           std::optional<NumericalReductions> reductions = {}, bool globalAlpha = false,
+                           Runtime::MetadataBuffer<uint8_t> wallConstraints = {});
         void ValidateMeans(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
         void SubmitMeanCheck(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, IterationChecks &) const;
 

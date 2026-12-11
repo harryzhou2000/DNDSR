@@ -140,7 +140,8 @@ namespace DNDS::Cauchy
               defect(EquationDofOperations::NewVector(state)), candidate(EquationDofOperations::NewVector(state)),
               inversePseudoTime(R::RowLayout::Dense(fv.Metrics().NumCell(), 1), state.Device()), sourceDerivative(fv.BuildSourceDerivative(state)), workers(std::move(pool)),
               admissibility(fv.PrepareAdmissibility(workers)),
-              operators(fv.Metrics(), admissibility, stream.Context(), fv.Reductions(), controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity),
+              operators(fv.Metrics(), admissibility, stream.Context(), fv.Reductions(), controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity,
+                        fv.WallFunctionConstraintMasks()),
               problem(controls.rankLocalLinear ? nullptr : fv.BuildLinearProblem(state, settings.diagonal == "block" ? DiagonalStorage::Block : DiagonalStorage::Entries, (settings.jacobianAction == "directEvaluated" || settings.jacobianAction == "semiMatrixFree") ? OffDiagonalStorage::DirectEvaluated : OffDiagonalStorage::Assembled, NonlinearDetail::ResolveMatrixStorage(settings.linear))),
               resolvedCellOmega(controls.numerics.resolvedCellOmega),
               positivity(controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity), reconstructionTolerance(settings.requireConvergedReconstruction && controls.numerics.reconstruction == "variational" ? controls.numerics.reconstructionTolerance : 0)
@@ -222,6 +223,7 @@ namespace DNDS::Cauchy
                              R::EagerEngine &fallbackEngine, OptionalRef<R::Array<real>> derivative,
                              SpatialPublication &publication, std::function<void()> submitResidualConsumer = {})
         {
+            discrete.ApplyRANSWallFunction(fallbackEngine, stream, state, time);
             if (executionOwner)
             {
                 auto evaluation = FiniteVolumeEvaluation::Spatial(spatial, time, std::ref(auxiliary), derivative);
@@ -631,7 +633,7 @@ namespace DNDS::Cauchy
             report.linearIterations += linear.iterations;
             DNDS_check_throw_info(linear.usable, "equation implicit linear correction is unusable");
             const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::Correction);
-            const auto result = NonlinearSolver(active->owner).ApplyCorrectionImpl(active->state, increment, data.settings.relaxation, active->selection.Indices(), bool(data.executionOwner));
+            const auto result = NonlinearSolver(active->owner).ApplyCorrectionImpl(active->state, increment, data.settings.relaxation, active->selection.Indices(), active->time, bool(data.executionOwner));
             if (data.positivity)
             {
                 report.incrementLimited += result.first;
@@ -809,7 +811,7 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(report.lastLinear.usable, "equation implicit linear correction is unusable");
                 }
                 const NonlinearDetail::PhaseTimer timer(profile, NonlinearProfile::Correction);
-                const auto result = ApplyCorrectionImpl(state, data.linear->Solution(), data.settings.relaxation, selection.Indices(), control.queuedPublication || bool(data.checks));
+                const auto result = ApplyCorrectionImpl(state, data.linear->Solution(), data.settings.relaxation, selection.Indices(), time, control.queuedPublication || bool(data.checks));
                 if (data.positivity)
                 {
                     report.rhsLimited += rhsLimited; report.minimumRHSAlpha = std::min(report.minimumRHSAlpha, rhsAlpha);
@@ -904,7 +906,7 @@ namespace DNDS::Cauchy
         return _data->reconstructionTolerance;
     }
     std::pair<index, real> NonlinearSolver::ApplyCorrectionImpl(EquationDofs &state, const EquationDofs &increment, real scale,
-                                                                const std::vector<index> &updateComponents, bool queuedPublication)
+                                                                const std::vector<index> &updateComponents, real time, bool queuedPublication)
     {
         DNDS_check_throw_info(_data, "nonlinear session was moved");
         auto &data = *_data;
@@ -932,6 +934,7 @@ namespace DNDS::Cauchy
         if (data.resolvedCellOmega &&
             (updateComponents.empty() || std::find(updateComponents.begin(), updateComponents.end(), data.ransFirst + 1) != updateComponents.end()))
             data.discrete.ApplyResolvedCellOmega(engine, data.stream, data.candidate);
+        data.discrete.ApplyRANSWallFunction(engine, data.stream, data.candidate, time);
         // A free gauge is projected to the domain's fixed mean when this
         // correction is allowed to change pressure.
         if (data.pressureGauge && (updateComponents.empty() ||
@@ -993,11 +996,12 @@ namespace DNDS::Cauchy
         _nestedSession = lease;
         return lease;
     }
-    std::pair<index, real> NonlinearSolver::ApplyCorrection(EquationDofs &state, const EquationDofs &increment, real scale, const std::vector<index> &components)
+    std::pair<index, real> NonlinearSolver::ApplyCorrection(EquationDofs &state, const EquationDofs &increment,
+                                                            real scale, const std::vector<index> &components, real time)
     {
         DNDS_check_throw_info(_data, "nonlinear session was moved");
         auto lease = _data->session.Acquire(_nestedSession.lock());
-        return ApplyCorrectionImpl(state, increment, scale, components);
+        return ApplyCorrectionImpl(state, increment, scale, components, time);
     }
 
     void NonlinearSolver::UpdateImplicitSettings(const ImplicitSettings &settings)

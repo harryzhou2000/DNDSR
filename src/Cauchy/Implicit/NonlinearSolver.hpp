@@ -170,7 +170,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<Data> _data;
         std::weak_ptr<const Runtime::SessionAccess::Ticket> _nestedSession;
         explicit NonlinearSolver(std::shared_ptr<Data> data) : _data(std::move(data)) {}
-        std::pair<index, real> ApplyCorrectionImpl(EquationDofs &state, const EquationDofs &increment, real scale, const std::vector<index> &components, bool queuedPublication = false);
+        std::pair<index, real> ApplyCorrectionImpl(EquationDofs &state, const EquationDofs &increment, real scale, const std::vector<index> &components, real time, bool queuedPublication = false);
         NonlinearSession Start(EquationDofs &state, const EquationDofs &source,
                                real mass, real rhsScale, real time, int stage,
                                NonlinearSolveControl control,
@@ -267,7 +267,7 @@ namespace DNDS::Cauchy
         /// model bounds after the optional common compression. Old RANS means
         /// must be admissible, and nonfinite corrections are never repaired.
         std::pair<index, real> ApplyCorrection(EquationDofs &state, const EquationDofs &correction, real scale = 1,
-                                               const std::vector<index> &updateComponents = {});
+                                               const std::vector<index> &updateComponents = {}, real time = 0);
         std::pair<int, real> ReconstructionStats() const;
         void UpdateImplicitSettings(const ImplicitSettings &settings);
         LinearWork Work() const;

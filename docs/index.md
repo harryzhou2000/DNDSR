@@ -115,6 +115,7 @@ snapping and nonlinear checkpoints.
 | Python Cauchy logical-state, FV and linear operator composition | [Python Cauchy operators](guides/python_cauchy_operators.md) |
 | Canonical and compatibility source paths | [Source organization](architecture/source_organization.md) |
 | Cauchy CPU kernel ownership, layout and read/write effects | [Kernel I/O contracts](architecture/CauchyKernelContracts.md) |
+| Zone-selectable equilibrium shear and heating for SA and SST | [Cauchy RANS wall functions](guides/cauchy_rans_wall_functions.md) |
 | OpenMP policy, worker ownership and mesh preprocessing | [CPU threading](architecture/CPUThreading.md) |
 | Mesh Python access and operations | [Python mesh guide](guides/python_geom_guide.md) |
 

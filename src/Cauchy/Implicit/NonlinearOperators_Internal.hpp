@@ -63,6 +63,7 @@ namespace DNDS::Cauchy
         AdmissibilityPolicy policy;
         NumericalReductions reductions;
         bool globalAlpha;
+        Runtime::MetadataBuffer<uint8_t> wallConstraints;
         std::shared_ptr<NonlinearNormSum> pressureSlot;
         std::optional<index> globalActiveCells;
         std::shared_ptr<const Runtime::GlobalReductionBinding> limitedSum, alphaMin;

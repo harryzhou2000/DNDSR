@@ -479,6 +479,7 @@ namespace DNDS::Cauchy
     struct BoundarySettings
     {
         std::string kind = "extrapolate", thermal = "adiabatic";
+        std::string wallFunction = "resolved";
         std::string wallVelocityFrame = "mesh";
         std::array<real, 5> primitive{1, 0, 0, 0, 1};
         Json state = nullptr;
@@ -498,6 +499,10 @@ namespace DNDS::Cauchy
         {
             DNDS_FIELD(kind, "extrapolate, farfield, slipWall, noSlipWall; ACM velocityInlet or pressureOutlet; compressible totalConditionInlet, analytic, doubleMachBottom or interface");
             DNDS_FIELD(thermal, "Wall thermal law: adiabatic or isothermal");
+            config.field_schema(&T::wallFunction, "wallFunction",
+                                "Smooth-wall SA/SST treatment on this no-slip zone. nicholsNelson uses a compressible velocity-temperature law; allmarasKnopp uses the model-dependent low-speed law for ACM or perfect gas.",
+                                []
+                                { return Json{{"type", "string"}, {"enum", {"resolved", "nicholsNelson", "allmarasKnopp"}}}; });
             DNDS_FIELD(wallVelocityFrame, "mesh: velocity relative to moving wall; ground: prescribed absolute ground velocity");
             DNDS_FIELD(primitive, "Farfield rho,u,v,w,p; three velocities on any geometry");
             config.field_json_schema(&T::state, "state", "Complete tagged prescribed state; null uses primitive and scalar fields", Physics::StateInput::Schema);

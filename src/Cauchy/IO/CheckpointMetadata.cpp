@@ -161,6 +161,8 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 for (auto &condition : settings["boundaries"])
                 {
                     condition.erase("integrateFlux"); // Diagnostics, not the physical boundary state.
+                    if (condition.value("wallFunction", std::string("resolved")) == "resolved")
+                        condition.erase("wallFunction");
                     if (condition.value("wallVelocityFrame", std::string("mesh")) == "mesh")
                         condition.erase("wallVelocityFrame");
                     // Old flow5 archives predate species boundary input.

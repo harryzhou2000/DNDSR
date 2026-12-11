@@ -9,6 +9,7 @@
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
 #include "Physics/Incompressible/RANSPoint.hpp"
 #include "Cauchy/Physics/ACMFlux.hpp"
+#include "Cauchy/Discretization/RANSWallFunctionFlux.hpp"
 #include "Cauchy/Physics/ViscousFlux.hpp"
 #include "Cauchy/Boundary/PerfectGasBoundary.hpp"
 #include "Cauchy/Discretization/PressureFluxBlend.hpp"
@@ -276,6 +277,54 @@ namespace DNDS::Cauchy::CPU
                 const bool internal = sample.other != UnInitIndex;
                 const auto boundaryKind = sample.boundary.kind;
                 const real weight = metric.GetFaceWeight(sample.point);
+                const bool modelledWall = !internal && boundaryKind == BoundaryKind::NoSlipWall &&
+                                          sample.boundary.wallFunction != WallFunctionKind::Resolved;
+                std::optional<RANSWallResult> wallLaw;
+                RANSWallFaceKinematics wallKinematics;
+                Vector3 wallVelocity{};
+                if (modelledWall)
+                {
+                    if (!ransModel || !viscous)
+                        return NumericalStatus{NumericalError::InvalidInput, 6250, iCell, sample.point};
+                    wallVelocity = sample.boundary.WallVelocityAt(
+                        {sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]}, OptionalRef<const RigidFrame>(frame));
+                    const Vector3 normal{sample.normal[0], sample.normal[1], sample.normal[2]};
+                    real height = 0;
+                    const auto center = metric.GetCellCent(iCell);
+                    for (int d = 0; d < 3; ++d)
+                        height += (center[d] - sample.ownPoint[d]) * normal[d];
+                    height = std::abs(height);
+                    if (!(std::isfinite(height) && height > 0))
+                        return NumericalStatus{NumericalError::InvalidInput, 6251, iCell, sample.point};
+                    if (acm)
+                    {
+                        gatherMean(iCell, cellMean);
+                        const Vector3 ownerVelocity{cellMean.values[0], cellMean.values[1], cellMean.values[2]};
+                        wallKinematics = PrepareRANSWallFaceKinematics(ownerVelocity, wallVelocity, normal);
+                        const auto &parameters = equation.ACMParameters();
+                        auto result = EvaluateRANSWallFunction(sample.boundary.wallFunction,
+                                                               ransModel->Kind() == Physics::RANS::ModelKind::KOmegaSST,
+                                                               wallKinematics.speed, height, 1, parameters.kinematicViscosity,
+                                                               parameters.kinematicViscosity, 1, 1, 1, 1, false, false);
+                        if (!result.valid)
+                            return NumericalStatus{NumericalError::InvalidState, 6252, iCell, sample.point};
+                        wallLaw = result;
+                    }
+                    else
+                    {
+                        gatherMean(iCell, cellMean);
+                        const auto ownerFlow = cellMean.Flow(request.flowFirst);
+                        const Vector3 ownerVelocity{ownerFlow[1] / ownerFlow[0], ownerFlow[2] / ownerFlow[0], ownerFlow[3] / ownerFlow[0]};
+                        wallKinematics = PrepareRANSWallFaceKinematics(ownerVelocity, wallVelocity, normal);
+                        auto result = EvaluateCompressibleRANSWallFunction(sample.boundary.wallFunction,
+                                                                           ransModel->Kind() == Physics::RANS::ModelKind::KOmegaSST,
+                                                                           wallKinematics.speed, height, equation.Gas(), ownerFlow,
+                                                                           sample.boundary.temperature, sample.boundary.isothermal, false);
+                        if (!result.valid)
+                            return NumericalStatus{NumericalError::InvalidState, 6253, iCell, sample.point};
+                        wallLaw = result;
+                    }
+                }
                 reconstruct(iCell, sample, sample.side, left);
 #ifdef USE_FIX_ZERO_SA_NUT_AT_WALL
                 real wallSAViscousInterior = 0;
@@ -348,6 +397,13 @@ namespace DNDS::Cauchy::CPU
                     params.roe = !rusanovFlux;
                     const auto grid = frame.GridVelocity({sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]});
                     ACM::NumericalFlux(params, left.values, right.values, sample.normal, flux, int(width), ACM::NormalSpeed(grid, sample.normal));
+                    if (wallLaw)
+                    {
+                        const real transport = flux[3] - ACM::NormalSpeed(grid, sample.normal);
+                        for (int d = 0; d < 3; ++d)
+                            flux[d] = transport * wallVelocity[d] +
+                                      .5 * (left.values[3] + right.values[3]) * sample.normal[d];
+                    }
                     // An ACM slip wall has inviscid pressure flux only. The copied
                     // interior gradient would otherwise leak shear and RANS diffusion.
                     if (viscous && boundaryKind != BoundaryKind::SlipWall)
@@ -381,6 +437,9 @@ namespace DNDS::Cauchy::CPU
                         // Cauchy omits the former isotropic 2*rho*k/3 normal stress.
                         for (int d = 0; d < 3; ++d)
                             flux[d] -= traction[d];
+                        if (wallLaw)
+                            ApplyRANSWallFunctionTraction(flux, 0, Vector3{sample.normal[0], sample.normal[1], sample.normal[2]},
+                                                          traction, wallKinematics, *wallLaw);
                     }
                     if (sample.boundaryPoint != UnInitIndex)
                         for (int d = 0; d < 3; ++d)
@@ -394,10 +453,9 @@ namespace DNDS::Cauchy::CPU
                     continue;
                 }
                 auto leftFlow = left.Flow(request.flowFirst), rightFlow = right.Flow(request.flowFirst);
-                const bool wallFluxState = noRsOnWall && !internal && boundaryKind == BoundaryKind::NoSlipWall;
+                const bool wallFluxState = (noRsOnWall || modelledWall) && !internal && boundaryKind == BoundaryKind::NoSlipWall;
                 const bool mirrorIsothermal = fluxPolicy.isothermalWallInviscidMirror && !wallFluxState &&
                                               !internal && boundaryKind == BoundaryKind::NoSlipWall && sample.boundary.isothermal;
-                Vector3 wallVelocity{};
                 if (mirrorIsothermal)
                 {
                     wallVelocity = sample.boundary.WallVelocityAt({sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]}, OptionalRef<const RigidFrame>(frame));
@@ -682,6 +740,16 @@ namespace DNDS::Cauchy::CPU
                             flux[request.flowFirst + j] -= diffusion[j];
                             if (request.produceLow)
                                 lowFlux[request.flowFirst + j] -= diffusion[j];
+                        }
+                        if (wallLaw)
+                        {
+                            Vector3 resolvedTraction{diffusion[1], diffusion[2], diffusion[3]};
+                            const Vector3 normal{sample.normal[0], sample.normal[1], sample.normal[2]};
+                            ApplyRANSWallFunctionFlux(flux, request.flowFirst, normal, wallVelocity,
+                                                      wallKinematics, resolvedTraction, diffusion[4], *wallLaw);
+                            if (request.produceLow)
+                                ApplyRANSWallFunctionFlux(lowFlux, request.flowFirst, normal, wallVelocity,
+                                                          wallKinematics, resolvedTraction, diffusion[4], *wallLaw);
                         }
                         for (int k = 0; k < independent; ++k)
                             flux[request.speciesFirst + k] -= speciesFlux[k];

@@ -14,6 +14,7 @@ namespace DNDS::Cauchy::ACM
         std::array<real, 6> acmState{};
         std::array<real, 3> velocity{};
         bool wallMovesWithMesh = true;
+        WallFunctionKind wallFunction = WallFunctionKind::Resolved;
     };
     /// Generate the ACM Riemann exterior in the current local axes. Slip and
     /// Dirichlet data are reflected across the trace. Farfield imports only

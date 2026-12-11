@@ -7,6 +7,7 @@
 #include "Cauchy/Riemann/RiemannFluxMath.hpp"
 #include "Cauchy/Riemann/RiemannCompute.hpp"
 #include "Cauchy/Physics/PerfectGasCompute.hpp"
+#include "Cauchy/Discretization/RANSWallFunctionFlux.hpp"
 
 namespace DNDS::Cauchy::CUDA::Detail
 {
@@ -127,15 +128,52 @@ namespace DNDS::Cauchy::CUDA::Detail
         const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         const bool internal = sample.other != UnInitIndex;
         const bool wall = !internal && condition.kind == BoundaryKind::NoSlipWall;
+        const bool modelledWall = wall && condition.wallFunction != WallFunctionKind::Resolved;
         const bool interfaceFace = !internal && condition.kind == BoundaryKind::Interface;
-        const bool wallFluxState = wall && controls.fluxPolicy.noRsOnWall;
+        const bool wallFluxState = wall && (controls.fluxPolicy.noRsOnWall || modelledWall);
         const bool mirrorIsothermal = wall && condition.isothermal && controls.fluxPolicy.isothermalWallInviscidMirror && !wallFluxState;
         const auto wallVelocity = mirrorIsothermal ? PrepareWallVelocity(condition, sample.ownPoint, controls.frame) : Vector3{};
+        RANSWallResult wallLaw{};
+        bool hasWallLaw = false;
+        RANSWallFaceKinematics wallKinematics;
+        Vector3 modeledWallVelocity{};
         PerfectGasKernelPoint<Components> left, right, face;
         std::array<real, Components> leftViscous{}, rightViscous{};
         const bool separateViscous = controls.viscous && controls.distinctViscous && !controls.primitiveGradient;
         ReconstructPoint<Components, PolynomialScalar>(geometry, parameters, controls, fields, sample, false, left, fallbacks,
                                                        separateViscous ? &leftViscous : nullptr);
+        if (modelledWall)
+        {
+            if (!controls.viscous)
+                return NumericalStatus{NumericalError::InvalidInput, 6250}.At(sample.cell, sample.point);
+            if constexpr (Components > 5)
+            {
+                const Vector3 normal{sample.normal[0], sample.normal[1], sample.normal[2]};
+                modeledWallVelocity = PrepareWallVelocity(condition, sample.ownPoint, controls.frame);
+                PerfectGasKernelPoint<Components> owner;
+                MeanPoint(fields, sample.cell, owner);
+                const auto ownerFlow = owner.Flow();
+                const Vector3 ownerVelocity{ownerFlow[1] / ownerFlow[0], ownerFlow[2] / ownerFlow[0], ownerFlow[3] / ownerFlow[0]};
+                wallKinematics = PrepareRANSWallFaceKinematics(ownerVelocity, modeledWallVelocity, normal);
+                real height = 0;
+                const auto center = geometry.CellCenter(sample.cell);
+                for (int d = 0; d < 3; ++d)
+                    height += (center[d] - sample.ownPoint[d]) * normal[d];
+                height = std::abs(height);
+                if (!(height > 0 && std::isfinite(height)))
+                    return NumericalStatus{NumericalError::InvalidInput, 6251}.At(sample.cell, sample.point);
+                const auto result = EvaluateCompressibleRANSWallFunction(condition.wallFunction,
+                                                                         parameters.physics.rans.kind == Physics::RANS::ModelKind::KOmegaSST,
+                                                                         wallKinematics.speed, height, gas, ownerFlow,
+                                                                         condition.temperature, condition.isothermal, false);
+                if (!result.valid)
+                    return NumericalStatus{NumericalError::InvalidState, 6253}.At(sample.cell, sample.point);
+                wallLaw = result;
+                hasWallLaw = true;
+            }
+            else
+                return NumericalStatus{NumericalError::InvalidInput, 6250}.At(sample.cell, sample.point);
+        }
         if (internal)
             ReconstructPoint<Components, PolynomialScalar>(geometry, parameters, controls, fields, sample, true, right, fallbacks,
                                                            separateViscous ? &rightViscous : nullptr);
@@ -361,6 +399,15 @@ namespace DNDS::Cauchy::CUDA::Detail
                 if (controls.produceLow)
                     for (int j = 0; j < 5; ++j)
                         low[j] -= diffusion.value[j];
+                if (hasWallLaw)
+                {
+                    const Vector3 resolvedTraction{diffusion.value[1], diffusion.value[2], diffusion.value[3]};
+                    ApplyRANSWallFunctionFlux(flux, 0, sample.normal, modeledWallVelocity,
+                                              wallKinematics, resolvedTraction, diffusion.value[4], wallLaw);
+                    if (controls.produceLow)
+                        ApplyRANSWallFunctionFlux(low, 0, sample.normal, modeledWallVelocity,
+                                                  wallKinematics, resolvedTraction, diffusion.value[4], wallLaw);
+                }
             }
         }
         // Experimental narrower arithmetic has a narrower exponent range

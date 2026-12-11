@@ -187,6 +187,10 @@ namespace DNDS::Cauchy
             data->limitedVRGeometry = std::make_shared<LimitedVRGeometry>(*data);
         }
         _data = std::move(data);
+        if (_data->equation.HasRANS())
+            Metrics().Communication()->LocalStage([&]
+                                                  { BuildRANSWallFunctionTargets(); },
+                                                  "RANS wall-function target setup failed on another rank");
     }
     const CFV::FiniteVolumePlan &FiniteVolume::Metrics() const { return _data->metrics; }
     const NumericalReductions &FiniteVolume::Reductions() const { return _data->reductions; }
@@ -274,7 +278,7 @@ namespace DNDS::Cauchy
     }
     void FiniteVolume::ApplyResolvedCellOmega(R::EagerEngine &engine, const R::ExecutionStream &stream, EquationDofs &candidate) const
     {
-        if (!_data->settings.numerics.resolvedCellOmega)
+        if (!_data->settings.numerics.resolvedCellOmega || _data->hasModeledWallFunction)
             return;
         const auto &cells = _data->metrics.WallDistance()->FirstLayerCells();
         if (!cells.RowCount())
@@ -296,6 +300,175 @@ namespace DNDS::Cauchy
 #endif
                         },
                         R::ReadAs<R::FixedRows<1>>(cells), R::ReadWriteAs<R::UniformTableRows>(candidate.PhysicalField(block.physicalField).Owned()));
+    }
+    void FiniteVolume::BuildRANSWallFunctionTargets()
+    {
+        if (!_data->equation.HasRANS())
+            return;
+        const bool legacyResolved = _data->settings.numerics.resolvedCellOmega;
+        const auto kind = _data->equation.RANS().Kind();
+        const bool sst = kind == Physics::RANS::ModelKind::KOmegaSST;
+        _data->hasModeledWallFunction = false;
+        for (const auto &condition : _data->boundaryConditions)
+            _data->hasModeledWallFunction = _data->hasModeledWallFunction ||
+                                            condition.wallFunction == WallFunctionKind::NicholsNelson ||
+                                            (condition.wallFunction == WallFunctionKind::AllmarasKnopp && sst);
+        // Preserve the historical first-layer-cell selector and arithmetic
+        // exactly when only the resolved omega option is active.
+        if (!_data->hasModeledWallFunction)
+            return;
+
+        struct Candidate
+        {
+            index cell = -1;
+            real distance = 0;
+            std::array<real, 3> point{}, normal{};
+            int zone = 0;
+        };
+        std::map<index, Candidate> selected;
+        auto faceRead = ReadBoundaryFaces();
+        const auto faces = faceRead.View<R::FixedRows<1>>();
+        const auto metricRead = _data->metrics.AcquireRead();
+        metricRead.VisitTyped([&](const auto &view)
+                              {
+            for (index i = 0; i < faces.RowCount(); ++i)
+            {
+                const auto face = faces(i, 0);
+                if (face.interface)
+                    continue;
+                const auto &condition = _data->boundary.At(face.zone);
+                if (condition.kind != BoundaryKind::NoSlipWall ||
+                    (condition.wallFunction == WallFunctionKind::AllmarasKnopp && !sst) ||
+                    (condition.wallFunction == WallFunctionKind::Resolved && !legacyResolved))
+                    continue;
+                const index cell = index(face.cell);
+                const auto center = view.GetCellCent(cell);
+                real signedDistance = 0;
+                for (int d = 0; d < 3; ++d)
+                    signedDistance += (center[d] - face.point[d]) * face.normal[d];
+                const real distance = std::abs(signedDistance);
+                DNDS_check_throw_info(std::isfinite(distance) && distance > 0,
+                                      "wall-function first-cell normal distance is invalid");
+                Candidate row{cell, distance, {face.point[0], face.point[1], face.point[2]},
+                              {face.normal[0], face.normal[1], face.normal[2]}, face.zone};
+                const auto found = selected.find(cell);
+                const auto lexicographicallyBefore = [&](const Candidate &old)
+                {
+                    if (face.zone != old.zone)
+                        return face.zone < old.zone;
+                    for (int d = 0; d < 3; ++d)
+                        if (face.point[d] != old.point[d])
+                            return face.point[d] < old.point[d];
+                    return false;
+                };
+                if (found == selected.end() || distance < found->second.distance ||
+                    (distance == found->second.distance && lexicographicallyBefore(found->second)))
+                    selected[cell] = row;
+            } });
+        std::vector<uint8_t> constraintMasks(size_t(_data->metrics.Space().OwnedRows()), 0);
+        std::vector<FiniteVolumeDetail::RANSWallProjectionRow> projectionRows;
+        projectionRows.reserve(selected.size());
+        if (!selected.empty())
+        {
+            for (const auto &[cell, candidate] : selected)
+            {
+                const auto &condition = _data->boundary.At(candidate.zone);
+                FiniteVolumeDetail::RANSWallProjectionRow row{};
+                row.cell = candidate.cell;
+                row.distance = candidate.distance;
+                row.wallTemperature = condition.temperature;
+                row.law = condition.wallFunction;
+                row.point = candidate.point;
+                row.normal = candidate.normal;
+                row.isothermal = condition.isothermal;
+                row.wallMovesWithMesh = condition.wallMovesWithMesh;
+                for (int d = 0; d < 3; ++d)
+                    row.velocity[d] = condition.velocity[d];
+                projectionRows.push_back(row);
+                const auto law = condition.wallFunction;
+                if (law == WallFunctionKind::NicholsNelson)
+                    constraintMasks[size_t(cell)] = sst ? uint8_t(3) : uint8_t(1);
+                else if (law == WallFunctionKind::AllmarasKnopp && sst)
+                    constraintMasks[size_t(cell)] = uint8_t(2);
+            }
+        }
+        _data->preparedRANSWallTargets = R::Array<FiniteVolumeDetail::RANSWallProjectionRow>(
+            R::RowLayout::Dense(index(projectionRows.size()), 1));
+        if (!projectionRows.empty())
+        {
+            auto write = _data->preparedRANSWallTargets.Write();
+            const auto rows = write.View<R::FixedRows<1>>();
+            for (index i = 0; i < index(projectionRows.size()); ++i)
+                rows(i, 0) = projectionRows[size_t(i)];
+        }
+        _data->preparedRANSWallTargets.SetName("Cauchy/RANS/wallFunctionTargets", DNDS_ALLOCATION_SITE());
+        const bool hasConstraint = std::any_of(constraintMasks.begin(), constraintMasks.end(), [](uint8_t bits)
+                                               { return bits != 0; });
+        if (hasConstraint)
+            _data->wallFunctionConstraintMasks = R::MetadataBuffer<uint8_t>(constraintMasks);
+    }
+    const R::MetadataBuffer<uint8_t> &FiniteVolume::WallFunctionConstraintMasks() const
+    {
+        return _data->wallFunctionConstraintMasks;
+    }
+    bool FiniteVolume::HasRANSWallFunctionTargets() const
+    {
+        return _data->preparedRANSWallTargets.RowCount() != 0;
+    }
+    void FiniteVolume::ApplyRANSWallFunction(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                             EquationDofs &state, real time) const
+    {
+        if (!_data->preparedRANSWallTargets.RowCount())
+            return;
+        DNDS_check_throw_info(std::isfinite(time), "wall-function projection time is nonfinite");
+        const auto flow = state.LocateBlock("flow");
+        const auto rans = state.LocateBlock("rans");
+        const bool sst = _data->equation.RANS().Kind() == Physics::RANS::ModelKind::KOmegaSST;
+        const bool sa = _data->equation.RANS().Kind() == Physics::RANS::ModelKind::SA;
+        DNDS_check_throw_info(sst || sa, "first-cell wall functions require SA or SST");
+        FiniteVolumeDetail::RANSWallProjectionParameters parameters{};
+        parameters.acm = _data->equation.IsACM();
+        parameters.sst = sst;
+        parameters.legacyOmega = _data->settings.numerics.resolvedCellOmega;
+        parameters.frame = Motion().At(time).KernelParameters();
+        parameters.flowFirst = flow.firstComponent;
+        parameters.ransFirst = rans.firstComponent;
+        parameters.viscosityReference = _data->equation.RANS().Settings().viscosityReference;
+        if (parameters.acm)
+            parameters.acmKinematicViscosity = _data->equation.ACMParameters().kinematicViscosity;
+        else
+            parameters.gas = _data->equation.Gas();
+        if (flow.physicalField == rans.physicalField)
+        {
+            auto &field = state.PhysicalField(flow.physicalField).Owned();
+            R::SubmitArrays(engine, stream, [parameters](R::ExecutionContext context, auto selected, auto state)
+                            {
+                                if (context.device == R::Device::Host())
+                                    for (index i = 0; i < selected.RowCount(); ++i)
+                                        FiniteVolumeDetail::ProjectRANSWallTarget(selected(i, 0), parameters, state, state);
+#ifdef DNDS_USE_CUDA
+                                else
+                                    CUDA::ApplyRANSWallFunction(context, selected, state, state, parameters);
+#endif
+                            },
+                            R::ReadAs<R::FixedRows<1>>(_data->preparedRANSWallTargets), R::ReadWriteAs<R::UniformTableRows>(field));
+        }
+        else
+        {
+            auto &flowField = state.PhysicalField(flow.physicalField).Owned();
+            auto &ransField = state.PhysicalField(rans.physicalField).Owned();
+            R::SubmitArrays(engine, stream, [parameters](R::ExecutionContext context, auto selected, auto flow, auto rans)
+                            {
+                                if (context.device == R::Device::Host())
+                                    for (index i = 0; i < selected.RowCount(); ++i)
+                                        FiniteVolumeDetail::ProjectRANSWallTarget(selected(i, 0), parameters, flow, rans);
+#ifdef DNDS_USE_CUDA
+                                else
+                                    CUDA::ApplyRANSWallFunction(context, selected, flow, rans, parameters);
+#endif
+                            },
+                            R::ReadAs<R::FixedRows<1>>(_data->preparedRANSWallTargets), R::ReadWriteAs<R::UniformTableRows>(flowField), R::ReadWriteAs<R::UniformTableRows>(ransField));
+        }
     }
     AdmissibilityPolicy FiniteVolume::PrepareAdmissibility(
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers) const
