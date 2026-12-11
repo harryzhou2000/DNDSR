@@ -89,15 +89,16 @@ namespace DNDS::Cauchy
                                   "wallModel needs finite positive reference scales and weights in [0,1]");
             const bool fu = wallModel.eta == 0 && wallModel.lambda == 0;
             const bool supportedReconstruction = numerics.reconstruction == "gradient" ||
-                                                 (numerics.reconstruction == "variational" && (fu || numerics.limiter == "LVR"));
-            DNDS_check_throw_info(settings.execution.device == "cuda" && !settings.execution.overlap &&
+                                                 (numerics.reconstruction == "variational" &&
+                                                  (fu || (numerics.limiter == "LVR" && numerics.limitedVR.Active())));
+            DNDS_check_throw_info(!settings.execution.overlap &&
                                       settings.mesh.dimension == 3 && equation.system == "compressible" &&
                                       equation.eos == "perfectGas" && equation.rans.model == "none" && equation.viscosity > 0 &&
                                       equation.transport != "inviscid" && supportedReconstruction &&
                                       numerics.viscousGradient == "polynomial" && !numerics.firstOrderConvection &&
                                       numerics.isothermalWallInviscidMirror && !numerics.noRsOnWall &&
                                       settings.implicit.multigrid.levels == 0,
-                                  "wallModel needs nonoverlapping CUDA 3-D perfect-gas Navier–Stokes, conservative viscosity, and isothermal wall mirroring; mixed variational reconstruction requires LVR's limited P1 gradient");
+                                  "wallModel needs nonoverlapping 3-D perfect-gas Navier–Stokes, conservative viscosity, and isothermal wall mirroring; mixed variational reconstruction requires LVR's limited P1 gradient");
         }
         DNDS_check_throw_info(std::isfinite(numerics.wallDistanceFloor) && numerics.wallDistanceFloor >= 0,
                               "wallDistanceFloor must be finite and nonnegative");

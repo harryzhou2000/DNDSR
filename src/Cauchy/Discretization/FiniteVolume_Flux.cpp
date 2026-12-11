@@ -81,6 +81,13 @@ namespace DNDS::Cauchy
         auto evaluator = _data->equation.MakePointEvaluator(work.workers ? work.workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{},
                                                             {true, true, true, false, false});
         work.ApplyRHS(state, residual, region, evaluator, time, auxiliary, faceOutput, incoming);
+        if (work.hostWallColumns)
+        {
+            R::EagerEngine engine;
+            work.SubmitHostWallColumns(engine, engine.CreateCPUStream(), state, residual,
+                                       faceOutput ? *faceOutput : work.faceFlux, region);
+            engine.Synchronize();
+        }
         work.boundaryMomentumCurrent = region == CFV::ReconstructionRegion::All;
         work.boundaryFacialFluxCurrent = work.boundaryMomentumCurrent && work.captureBoundaryFlux && !faceOutput;
     }

@@ -438,7 +438,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(noGRPOnWall, "Disable the polynomial normal jump penalty on no-slip walls, retaining the polynomial gradient");
             DNDS_FIELD(noRsOnWall, "Euler wall option: use the same physical wall state on both convective sides, retaining the previously formed viscous gradient");
             DNDS_FIELD(isothermalWallInviscidMirror, "Match inviscid states at an isothermal no-slip wall by reflecting the exterior velocity into the interior Riemann state");
-            config.field_section(&T::wallModel, "wallModel", "Optional isothermal-wall flux closure for direct P1 CUDA Navier–Stokes.");
+            config.field_section(&T::wallModel, "wallModel", "Optional isothermal-wall flux closure for 3-D perfect-gas Navier–Stokes on CPU or CUDA. Mixed variational runs require the shared limited P1 gradient.");
             DNDS_FIELD(positivity, "Mean-preserving reconstruction and implicit correction PP; flow5 SSPRK also uses conservative flux blending");
             DNDS_FIELD(temperatureFloor, "Minimum temperature enforced through the equation's internal-energy bound");
             DNDS_FIELD(positivityBetaCutoff, "Set numerically tiny reconstruction beta to zero; matches legacy's mean fallback");

@@ -75,6 +75,7 @@ set(CPPS
     Interface/CPU/InterfaceSamplingKernels.cpp
 
     Discretization/FiniteVolume.cpp
+    Discretization/FiniteVolume_HostWallColumns.cpp
     Discretization/FiniteVolume_Placement.cpp
     Discretization/FiniteVolumeInternal_SourceQuadrature.cpp
     Discretization/FiniteVolumeInternal_Stencil.cpp

@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/CUDA/WallModelKernels.hpp"
+#include "Cauchy/Boundary/WallModelEvaluation.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 
 namespace DNDS::Cauchy::CUDA
@@ -97,28 +98,6 @@ namespace DNDS::Cauchy::CUDA
             output.high(row, 4) = energy;
         }
 
-        __device__ WallModel::MixedSegment ReduceMixed(WallModel::MixedControls controls, const PerfectGas &gas, WallModel::WallReference wall,
-                                                       int begin, int end, Rows<WallModel::PointRow> points, Means means,
-                                                       Means gradient)
-        {
-            const auto gasColumn = WallModel::ColumnGas(gas);
-            return WallModel::EvaluateMixedSegment(end - begin, controls, gasColumn, wall, [&](int j)
-                                                   { return points(begin + j, 0); }, [&](index j)
-                                                   { return WallModel::ReadState(means, j); }, [&](const WallModel::CellState &u)
-                                                   { return WallModel::CellPressure(gas, u); }, [&](index j, const WallModel::CellState &u, real p, real h, WallModel::StationFlux equilibrium)
-                                                   { return WallModel::EvaluateShort(gasColumn, controls, wall, u, p, h, gas.gamma, [&](int col)
-                                                                                     { return gradient(j, col); }, false, equilibrium); });
-        }
-
-        __device__ WallModel::MixedStation ReduceEquilibrium(const PerfectGas &gas, WallModel::WallReference wall,
-                                                             int begin, int end, Rows<WallModel::PointRow> points, Means means)
-        {
-            return WallModel::EvaluateEquilibriumSegment(end - begin, WallModel::ColumnGas(gas), wall, [&](int j)
-                                                         { return points(begin + j, 0); }, [&](index j)
-                                                         { return WallModel::ReadState(means, j); }, [&](const WallModel::CellState &u)
-                                                         { return WallModel::CellPressure(gas, u); });
-        }
-
         template <bool EquilibriumOnly>
         __global__ void WallDonors(WallModel::MixedControls controls, Rows<WallModel::DonorRow> tasks,
                                    Rows<WallModel::PointRow> points, Rows<RHSKernelParameters> physics, Means means,
@@ -152,51 +131,11 @@ namespace DNDS::Cauchy::CUDA
             ApplyOnFace(g, ray, output, produceLow, [&](Vector3 normal, real temperature, const Vector3 &point)
                         {
                 DNDS_HD_assert(std::abs(std::abs(WallModel::Dot(normal, wall.normal)) - 1) < 1e-8 && std::abs(temperature - wall.temperature) < 1e-8);
-                if constexpr (EquilibriumOnly)
-                {
-                    WallModel::MixedStation best;
-                    if (local)
-                        best = ReduceEquilibrium(gas, wall, ray.begin, ray.end, rows.points, means);
-                    else
-                        for (int j = ray.begin; j < ray.end; ++j)
-                            WallModel::PreferBand(best, WallModel::ReadStation(received, j, 0));
-                    if (best.equilibrium.height > 0)
-                        return best.equilibrium;
-                }
                 real height = 0;
                 for (int d = 0; d < 3; ++d)
                     height += (g.cellBary(ray.parent, d) - point[d]) * wall.normal[d];
-                const auto gasColumn = WallModel::ColumnGas(gas);
-                const auto state = WallModel::ReadState(means, ray.parent);
-                const auto p = WallModel::CellPressure(gas, state);
-                const auto molecular = WallModel::MatchStation<false>(gasColumn, wall, state, p, height,
-                                                                      {WallModel::Damping::Molecular});
-                if constexpr (EquilibriumOnly)
-                    return molecular;
-                else
-                {
-                    if (!(molecular.height > 0))
-                        return molecular;
-                    WallModel::MixedSegment selected;
-                    if (local)
-                        selected = ReduceMixed(controls, gas, wall, ray.begin, ray.end, rows.points, means, gradient);
-                    else
-                        for (int j = ray.begin; j < ray.end; ++j)
-                            WallModel::MergeMixedSegment(selected, WallModel::ReadMixed(received, j));
-                    WallModel::ShortColumn first;
-                    if (controls.NeedsShortColumn() && !(selected.closest.height > 0))
-                        first = WallModel::EvaluateShort(gasColumn, controls, wall, state, p, height, gas.gamma,
-                            [&](int col) { return gradient(ray.parent, col); });
-                    WallModel::MixedWallState wallState;
-                    if (controls.lambdaOverride > 0 && controls.NeedsShortColumn())
-                    {
-                        const auto laminar = WallModel::EvaluateShort(gasColumn, controls, wall, state, p, height, gas.gamma,
-                            [&](int col) { return gradient(ray.parent, col); }, true);
-                        wallState.forcedMolecularConfidence = laminar.confidence;
-                        wallState.forcedMolecular = laminar.turbulent;
-                    }
-                    return WallModel::BlendWall(selected, molecular, first, wallState, controls);
-                } });
+                return WallModel::SelectWallFlux<EquilibriumOnly>(gas, controls, wall, ray, local, height,
+                                                                   rows.points, means, gradient, received); });
         }
     }
 

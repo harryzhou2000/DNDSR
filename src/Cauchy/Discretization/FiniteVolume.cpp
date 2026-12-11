@@ -186,6 +186,8 @@ namespace DNDS::Cauchy
             auto setupStage = progress.Stage("FV/limited-VR");
             data->limitedVRGeometry = std::make_shared<LimitedVRGeometry>(*data);
         }
+        if (data->settings.execution.device == "cpu")
+            data->PrepareWallColumns({});
         _data = std::move(data);
         if (_data->equation.HasRANS())
             Metrics().Communication()->LocalStage([&]

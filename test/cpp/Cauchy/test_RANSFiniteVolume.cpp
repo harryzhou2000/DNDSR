@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
+#include "Cauchy/Boundary/WallRaySearch.hpp"
 #include "Cauchy/Boundary/RANSWallFunction.hpp"
 #include "Cauchy/Discretization/RANSWallProjection.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
@@ -20,6 +21,7 @@
 #include "CartesianFixture.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include <limits>
+#include <map>
 
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
@@ -890,6 +892,174 @@ TEST_CASE("A modeled cold wall supplies the wall-law shear and heat to the conse
     CHECK(std::abs(flux[0].flux[0]) < 1e-12);
     CHECK(flux[0].flux[1] == doctest::Approx(-law.shear));
     CHECK(flux[0].flux[4] == doctest::Approx(-law.heat));
+}
+
+TEST_CASE("CPU Fu wall RHS preserves native-ray donor exchange and area-scaled fluxes")
+{
+    auto mesh = CFVTest::CartesianHexes(mpi, 4);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 7; });
+    auto base = Settings();
+    base.mesh.dimension = 3;
+    base.equation.gamma = 1.4;
+    base.equation.gasConstant = 2.3610278222016489e-4;
+    base.equation.viscosityModel = "sutherland";
+    base.equation.viscosity = 3.183248494125077e-6;
+    base.equation.viscosityReferenceTemperature = 273.15;
+    base.equation.sutherlandConstant = 110.4;
+    base.equation.prandtl = .72;
+    auto &wall = base.boundaries["7"];
+    wall.kind = "noSlipWall";
+    wall.thermal = "isothermal";
+    wall.temperature = 295.56;
+    base.numerics.reconstruction = "gradient";
+    base.numerics.isothermalWallInviscidMirror = true;
+    base.numerics.noRsOnWall = false;
+    base.execution.overlap = false;
+    base.numerics.wallModel.referenceLength = 1;
+    base.numerics.wallModel.search.enabled = true;
+    base.numerics.wallModel.search.zones = {7};
+    base.numerics.wallModel.search.maxHeight = .75;
+    base.numerics.wallModel.search.maxCenterOffset = .1;
+
+    const auto equation = C::EquationSystem::Resolve(base.equation);
+    const auto conservative = equation.Gas().Conservative({1., 0., .4, 0., .084});
+    using CellState = C::WallModel::CellState;
+    const CellState uniform{conservative[0], conservative[1], conservative[2], conservative[3], conservative[4]};
+    struct Captured
+    {
+        C::BoundaryFluxIntegral integral;
+        std::map<I, std::array<double, 5>> faces;
+    };
+    const auto run = [&](int mode)
+    {
+        auto settings = base;
+        settings.numerics.wallModel.search.enabled = mode != 0;
+        if (mode == 1)
+        {
+            settings.numerics.wallModel.eta = 0;
+            settings.numerics.wallModel.lambda = 0;
+        }
+        else if (mode == 2)
+        {
+            settings.numerics.wallModel.eta.reset();
+            settings.numerics.wallModel.lambda.reset();
+        }
+        C::FiniteVolume fv(mesh, settings, equation);
+        auto state = C::EquationDofs::Coupled(equation.Schema(), fv.Metrics().BuildField(5));
+        {
+            auto values = state.CoupledField().Owned().Write();
+            for (I cell = 0; cell < values.View().RowCount(); ++cell)
+                for (int j = 0; j < 5; ++j)
+                    values.View()(cell, j) = conservative[j];
+        }
+        auto residual = C::EquationDofOperations::NewVector(state);
+        auto reconstruction = fv.BuildReconstructionState(state);
+        auto work = fv.BuildWorkspace(state, std::nullopt,
+                                      C::FiniteVolume::WorkspaceOptions(C::FiniteVolume::RHSKernelPolicy::Auto, true));
+        R::EagerEngine engine;
+        const auto stream = engine.CreateCPUStream();
+        fv.Evaluate(state, residual, *reconstruction, *work, engine, stream);
+        engine.Synchronize();
+        Captured result;
+        const auto integrals = fv.LastBoundaryFluxIntegrals(*work, {7});
+        REQUIRE(integrals.size() == 1);
+        result.integral = integrals[0];
+        const auto faces = fv.AuxiliaryFaces();
+        const auto read = work->faceFlux.Read();
+        const auto flux = read.View<R::TableRows>();
+        for (I row = 0; row < flux.RowCount(); ++row)
+        {
+            std::array<double, 5> value{};
+            for (int j = 0; j < 5; ++j)
+                value[j] = flux(row, j);
+            result.faces.emplace(faces[size_t(row)], value);
+        }
+        return result;
+    };
+
+    C::BoundarySystem boundary({{"7", wall}});
+    auto metrics = DNDS::CFV::FiniteVolumePlan::ConstructMetrics(mesh);
+    const auto metricsRead = metrics.AcquireRead();
+    const auto geometry = metricsRead.HostView();
+    const auto rays = C::WallModel::BuildWallRayTables(*mesh, metrics, boundary,
+                                                       base.numerics.wallModel.search, 1);
+    I localTasks = rays.route->SourceRows(), donorTasks = 0;
+    MPI_Allreduce(&localTasks, &donorTasks, 1, MPI_INT64_T, MPI_SUM, mpi.comm);
+    const bool expectedDonors = mpi.size == 1 ? donorTasks == 0 : donorTasks > 0;
+    CHECK(expectedDonors);
+
+    const auto resolved = run(0), equilibrium = run(1), automatic = run(2);
+    const auto gas = C::WallModel::ColumnGas(equation.Gas());
+    std::array<double, 5> expectedSum{};
+    for (bool local : {true, false})
+    {
+        const auto rayRead = (local ? rays.local : rays.exchanged).Read();
+        const auto refRead = (local ? rays.localReference : rays.exchangedReference).Read();
+        const auto rayRows = rayRead.View<R::FixedRows<1>>();
+        const auto refs = refRead.View<R::FixedRows<1>>();
+        for (I i = 0; i < rayRows.RowCount(); ++i)
+        {
+            const auto ray = rayRows(i, 0);
+            const auto reference = refs(i, 0);
+            if (local)
+                CHECK(ray.end - ray.begin == 3);
+            const std::array<C::WallModel::PointRow, 3> analyticPoints{{{0, false, .125}, {0, true, .375}, {0, true, .625}}};
+            const auto pointAt = [&](int j)
+            { return analyticPoints[size_t(j)]; };
+            const auto stateAt = [&](I)
+            { return uniform; };
+            const auto pressureOf = [&](const CellState &state)
+            { return C::WallModel::CellPressure(equation.Gas(), state); };
+            const auto selected = C::WallModel::EvaluateEquilibriumSegment(int(analyticPoints.size()), gas, reference,
+                                                                           pointAt, stateAt, pressureOf);
+            const auto mean = geometry.GetCellBary(ray.parent);
+            const DNDS::Geom::tPoint displacement = mean - geometry.GetFaceCent(ray.face);
+            const double height = displacement[0] * reference.normal[0] + displacement[1] * reference.normal[1] +
+                                  displacement[2] * reference.normal[2];
+            const auto molecular = C::WallModel::MatchStation<false>(gas, reference, uniform, pressureOf(uniform),
+                                                                     height, {C::WallModel::Damping::Molecular});
+            const auto normalArea = geometry.GetFaceMeanNorm(ray.face);
+            const double area = geometry.GetFaceArea(ray.face);
+            const auto normal = normalArea.normalized();
+            const auto &baseline = resolved.faces.at(ray.face);
+            const double normalMomentum = baseline[1] * normal[0] + baseline[2] * normal[1] + baseline[3] * normal[2];
+            const auto &actual = equilibrium.faces.at(ray.face);
+            const auto expected = selected.equilibrium.height > 0 ? selected.equilibrium : molecular;
+            for (int d = 0; d < 3; ++d)
+                CHECK(actual[1 + d] == doctest::Approx(normalMomentum * normal[d] - area * expected.shear * expected.direction[d]).epsilon(2e-9).scale(1));
+            CHECK(actual[4] == doctest::Approx(-area * expected.heat).epsilon(2e-9).scale(1));
+            CHECK(actual[0] == doctest::Approx(baseline[0]).epsilon(2e-12).scale(1));
+            expectedSum[0] += baseline[0];
+            for (int d = 0; d < 3; ++d)
+                expectedSum[1 + d] += normalMomentum * normal[d] - area * expected.shear * expected.direction[d];
+            expectedSum[4] -= area * expected.heat;
+            if (std::abs(reference.normal[1]) > .999999)
+            {
+                const auto &actual = automatic.faces.at(ray.face);
+                for (int d = 0; d < 3; ++d)
+                    CHECK(actual[1 + d] == doctest::Approx(normalMomentum * normal[d] - area * molecular.shear * molecular.direction[d]).epsilon(2e-9).scale(1));
+                CHECK(actual[4] == doctest::Approx(-area * molecular.heat).epsilon(2e-9).scale(1));
+                CHECK(actual[4] / area == doctest::Approx(-molecular.heat).epsilon(2e-9).scale(1));
+                CHECK(std::abs(actual[0]) < 1e-12);
+            }
+        }
+    }
+    std::array<double, 5> globalExpected{};
+    MPI_Allreduce(expectedSum.data(), globalExpected.data(), 5, MPI_DOUBLE, MPI_SUM, mpi.comm);
+    for (int j = 0; j < 5; ++j)
+    {
+        CHECK(equilibrium.integral.flux[j] == doctest::Approx(globalExpected[j]).epsilon(2e-9).scale(1));
+        CHECK(automatic.integral.flux[j] == doctest::Approx(equilibrium.integral.flux[j]).epsilon(2e-9).scale(1));
+        CHECK(automatic.integral.flux[j] / automatic.integral.area ==
+              doctest::Approx(equilibrium.integral.flux[j] / equilibrium.integral.area).epsilon(2e-9).scale(1));
+    }
+    CHECK(equilibrium.integral.area == doctest::Approx(resolved.integral.area).epsilon(2e-12));
+    CHECK(automatic.integral.area == doctest::Approx(equilibrium.integral.area).epsilon(2e-12));
+    if (mpi.rank == 0)
+        std::cout << "FU_CPU_FIXTURE np=" << mpi.size << " donorTasks=" << donorTasks
+                  << " area=" << equilibrium.integral.area << " eta0Energy=" << equilibrium.integral.flux[4]
+                  << " autoEnergy=" << automatic.integral.flux[4] << std::endl;
 }
 
 TEST_CASE("RANS wall force uses the completed RHS momentum flux with the physical pressure sign")

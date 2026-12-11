@@ -258,9 +258,9 @@ namespace DNDS::Cauchy
             pin->incoming = addRead(*incoming);
         if (pin->fixed)
         {
-            if (faceOutput || captureBoundaryFlux)
+            if (faceOutput || captureBoundaryFlux || hostWallColumns)
                 pin->faces = addWrite(faceOutput ? *faceOutput : faceFlux);
-            if (captureBoundaryFlux)
+            if (captureBoundaryFlux || hostWallColumns)
                 pin->wallFlux = addWrite(boundaryMomentumFlux);
         }
         else
@@ -434,6 +434,8 @@ namespace DNDS::Cauchy
                 });
             }
             result->completed.store(true, std::memory_order_release); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->FaceValues() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellMeans() : owner->deviceEmpty)));
+        if (hostWallColumns)
+            SubmitHostWallColumns(engine, stream, state, output, faceOutput ? *faceOutput : faceFlux, region, result);
         EndQueuedPhase(engine, stream, timing);
         return result;
     }

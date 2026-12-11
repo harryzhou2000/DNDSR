@@ -8,6 +8,36 @@
 
 namespace DNDS::Cauchy
 {
+    void FiniteVolume::Data::PrepareWallColumns(Runtime::ExecutionContext context)
+    {
+        const auto &wall = settings.numerics.wallModel;
+        if (wall.search.enabled || !wall.archive.empty())
+        {
+            DNDS_check_throw_info(!motion.At(0).moving && !geometry.IsCartesian() && !geometry.Activity(),
+                                  "wall-model columns require a stationary body-fitted unstructured domain");
+            auto &mesh = *geometry.UnstructuredOwner();
+            if (wall.search.enabled)
+                wallTables = std::make_shared<WallModel::WallTables>(
+                    WallModel::BuildWallRayTables(mesh, metrics, boundary, wall.search, wall.referenceLength, context));
+            else
+            {
+                const auto original = mesh.CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
+                const auto ids = original->View();
+                std::set<std::pair<int, int>> keys;
+                const auto validate = [&](WallModel::RayRow ray, WallModel::WallReference ref)
+                {
+                    const auto &bc = boundary.At(ray.zone);
+                    DNDS_check_throw_info(bc.kind == BoundaryKind::NoSlipWall && bc.isothermal && bc.velocity == Vector3{} &&
+                                              std::abs(bc.temperature - ref.temperature) < 1e-8 && keys.emplace(ray.parent, ray.zone).second,
+                                          "invalid or duplicate isothermal wall-model ray");
+                };
+                wallTables = std::make_shared<WallModel::WallTables>(WallModel::WallTables::Read(
+                    wall.archive, mesh.getMPI(), metrics.Communication(), mesh.NumCell(), [&](index i)
+                    { return ids(i, 0); }, validate, context));
+            }
+        }
+    }
+
     FiniteVolume FiniteVolume::Placed(Runtime::Device device, Runtime::ExecutionContext context) const
     {
         namespace R = Runtime;
@@ -33,32 +63,7 @@ namespace DNDS::Cauchy
         // host-owned; replaced numerical payloads do not retain CPU duplicates.
         auto placed = std::make_shared<Data>(*_data);
         ResolveAutomaticCUDAKernels(placed->settings, GetCUDAKernelDeviceProfile(device), !_data->equation.HasRANS());
-        const auto &wall = placed->settings.numerics.wallModel;
-        if (wall.search.enabled || !wall.archive.empty())
-        {
-            DNDS_check_throw_info(!placed->geometry.IsCartesian() && !placed->geometry.Activity(),
-                                  "wall-model columns require a stationary body-fitted unstructured domain");
-            auto &mesh = *placed->geometry.UnstructuredOwner();
-            if (wall.search.enabled)
-                placed->wallTables = std::make_shared<WallModel::WallTables>(
-                    WallModel::BuildWallRayTables(mesh, _data->metrics, placed->boundary, wall.search, wall.referenceLength, context));
-            else
-            {
-                const auto original = mesh.CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
-                const auto ids = original->View();
-                std::set<std::pair<int, int>> keys;
-                const auto validate = [&](WallModel::RayRow ray, WallModel::WallReference ref)
-                {
-                    const auto &bc = placed->boundary.At(ray.zone);
-                    DNDS_check_throw_info(bc.kind == BoundaryKind::NoSlipWall && bc.isothermal && bc.velocity == Vector3{} &&
-                                              std::abs(bc.temperature - ref.temperature) < 1e-8 && keys.emplace(ray.parent, ray.zone).second,
-                                          "invalid or duplicate isothermal wall-model ray");
-                };
-                placed->wallTables = std::make_shared<WallModel::WallTables>(WallModel::WallTables::Read(
-                    wall.archive, mesh.getMPI(), _data->metrics.Communication(), mesh.NumCell(), [&](index i)
-                    { return ids(i, 0); }, validate, context));
-            }
-        }
+        placed->PrepareWallColumns(context);
         placed->metrics = _data->metrics.Placed(device, context);
         placed->preparedRANSWallTargets = _data->preparedRANSWallTargets.To(device, context);
         if (!_data->wallFunctionConstraintMasks.empty())

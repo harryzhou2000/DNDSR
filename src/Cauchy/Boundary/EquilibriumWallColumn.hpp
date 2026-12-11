@@ -61,8 +61,8 @@ namespace DNDS::Cauchy::WallModel
     /// Given lagged transport coefficients, integrate the two resistances and
     /// solve both matching constraints directly. The Picard iteration only
     /// updates temperature-dependent properties and the mixing-length closure.
-    template <int Intervals = 48>
-    DNDS_WALL_COLUMN_CALLABLE ColumnFlux SolveColumn(const GasProperties &gas, const ColumnOptions &options, const ColumnInput &input)
+    template <int Intervals>
+    DNDS_WALL_COLUMN_CALLABLE ColumnFlux SolveColumnPicard(const GasProperties &gas, const ColumnOptions &options, const ColumnInput &input, double relaxation, int limit)
     {
         static_assert(Intervals >= 8);
         const auto positive = [](double value)
@@ -77,7 +77,7 @@ namespace DNDS::Cauchy::WallModel
               std::isfinite(options.vonKarman) && options.vonKarman >= 0))
             return {};
 
-        std::array<double, Intervals> y, dy, temperature, momentumResistance, thermalResistance, speedMid;
+        std::array<double, Intervals> y, dy, temperature, momentumMid, thermalResistance;
         const double stretch = 6, logExtent = std::expm1(stretch);
         double previous = 0;
         for (int i = 0; i < Intervals; ++i)
@@ -94,9 +94,9 @@ namespace DNDS::Cauchy::WallModel
         double shear = shearScale, heat = 0;
         const double temperatureScale = std::max(input.wallTemperature, input.sampleTemperature);
 
-        for (int iteration = 1; iteration <= 100; ++iteration)
+        for (int iteration = 1; iteration <= limit; ++iteration)
         {
-            double momentum = 0, thermal = 0;
+            double momentum = 0, thermal = 0, work = 0;
             for (int i = 0; i < Intervals; ++i)
             {
                 const double density = input.pressure / (gas.gasConstant * temperature[i]);
@@ -110,29 +110,26 @@ namespace DNDS::Cauchy::WallModel
                     const double damping = -std::expm1(-y[i] * scale / options.dampingConstant);
                     eddy = options.vonKarman * y[i] * std::sqrt(density * shear) * damping * damping;
                 }
-                momentumResistance[i] = dy[i] / (mu + eddy);
+                const double resistance = dy[i] / (mu + eddy);
+                // U_mid = tau * cumulative midpoint resistance. Accumulate
+                // its thermal moment before the two endpoint solves.
+                momentumMid[i] = momentum + .5 * resistance;
                 thermalResistance[i] = dy[i] / (gas.specificHeat * (mu / gas.prandtl + eddy / options.turbulentPrandtl));
-                momentum += momentumResistance[i];
+                momentum += resistance;
                 thermal += thermalResistance[i];
+                work += momentumMid[i] * thermalResistance[i];
             }
             const double nextShear = input.tangentialSpeed / momentum;
-            double speed = 0, work = 0;
-            for (int i = 0; i < Intervals; ++i)
-            {
-                const double increment = nextShear * momentumResistance[i];
-                speedMid[i] = speed + 0.5 * increment;
-                work += nextShear * speedMid[i] * thermalResistance[i];
-                speed += increment;
-            }
-            heat = (input.sampleTemperature - input.wallTemperature + work) / thermal;
+            const double shearSquared = nextShear * nextShear;
+            heat = (input.sampleTemperature - input.wallTemperature + shearSquared * work) / thermal;
             double deltaTemperature = 0;
             double edgeTemperature = input.wallTemperature;
             for (int i = 0; i < Intervals; ++i)
             {
-                const double increment = (heat - nextShear * speedMid[i]) * thermalResistance[i];
+                const double increment = (heat - shearSquared * momentumMid[i]) * thermalResistance[i];
                 const double midpoint = edgeTemperature + 0.5 * increment;
                 deltaTemperature = std::max(deltaTemperature, std::abs(midpoint - temperature[i]));
-                temperature[i] += 0.65 * (midpoint - temperature[i]);
+                temperature[i] += relaxation * (midpoint - temperature[i]);
                 edgeTemperature += increment;
             }
             if (!std::isfinite(heat) || !std::isfinite(nextShear) || !std::isfinite(deltaTemperature))
@@ -140,9 +137,20 @@ namespace DNDS::Cauchy::WallModel
             if (deltaTemperature <= 1e-8 * temperatureScale &&
                 std::abs(nextShear - shear) <= 1e-8 * std::max(nextShear, shearScale))
                 return {nextShear, heat, iteration, true};
-            shear += 0.65 * (nextShear - shear);
+            shear += relaxation * (nextShear - shear);
         }
         return {};
+    }
+
+    template <int Intervals = 48>
+    DNDS_WALL_COLUMN_CALLABLE ColumnFlux SolveColumn(const GasProperties &gas, const ColumnOptions &options, const ColumnInput &input)
+    {
+        // Start from the molecular estimate each time. A failed full Picard
+        // update retries with the original underrelaxation and iteration cap.
+        const auto fast = SolveColumnPicard<Intervals>(gas, options, input, 1., 50);
+        if (fast.converged)
+            return fast;
+        return SolveColumnPicard<Intervals>(gas, options, input, .65, 100);
     }
 }
 

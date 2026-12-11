@@ -22,7 +22,7 @@ namespace DNDS::Cauchy::WallModel
     };
 
     template <int N>
-    DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumn(const GasProperties &gas, const double *options, const double *input, int power)
+    DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumnPicard(const GasProperties &gas, const double *options, const double *input, int power, double relaxation, int limit)
     {
         const double h = input[0], p = input[1], tw = input[2], th = input[3];
         if (!(h > 0 && p > 0 && tw > 0 && th > 0 &&
@@ -57,7 +57,7 @@ namespace DNDS::Cauchy::WallModel
             shear[k] = muWall * input[4 + k] / h;
             reference = std::max(reference, std::abs(shear[k]));
         }
-        for (int iteration = 1; iteration <= 160; ++iteration)
+        for (int iteration = 1; iteration <= limit; ++iteration)
         {
             const double shearMagnitude = std::sqrt(shear[0] * shear[0] + shear[1] * shear[1] + shear[2] * shear[2]);
             ForcedVector forcedMomentum{};
@@ -103,7 +103,7 @@ namespace DNDS::Cauchy::WallModel
                 if (!(midpoint > 0 && edgeTemperature > 0 && std::isfinite(midpoint) && std::isfinite(edgeTemperature)))
                     return {};
                 error = std::max(error, std::abs(midpoint - temperature[i]));
-                temperature[i] += 0.65 * (midpoint - temperature[i]);
+                temperature[i] += relaxation * (midpoint - temperature[i]);
             }
             double shearError2 = 0;
             for (int k = 0; k < 3; ++k)
@@ -115,9 +115,20 @@ namespace DNDS::Cauchy::WallModel
             if (error <= 1e-8 * std::max(tw, th) && shearError <= 1e-8 * std::max(reference, shearMagnitude))
                 return {nextShear, heat, iteration};
             for (int k = 0; k < 3; ++k)
-                shear[k] += 0.65 * (nextShear[k] - shear[k]);
+                shear[k] += relaxation * (nextShear[k] - shear[k]);
         }
         return {{}, 0, -2};
+    }
+
+    template <int N>
+    DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumn(const GasProperties &gas, const double *options, const double *input, int power)
+    {
+        // Start from the molecular estimate each time. A failed full Picard
+        // update retries with the original underrelaxation and iteration cap.
+        const auto fast = SolveForcedColumnPicard<N>(gas, options, input, power, 1., 80);
+        if (fast.status > 0)
+            return fast;
+        return SolveForcedColumnPicard<N>(gas, options, input, power, .65, 160);
     }
 }
 

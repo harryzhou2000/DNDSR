@@ -93,6 +93,7 @@ namespace DNDS::Cauchy
         mutable Runtime::MetadataBuffer<uint8_t> wallFunctionConstraintMasks;
         mutable bool hasModeledWallFunction = false;
         std::shared_ptr<const WallModel::WallTables> wallTables;
+        void PrepareWallColumns(Runtime::ExecutionContext context);
         NumericalReductions reductions{metrics.Communication()};
         /// Present only for the variational family. Constant/P0 and explicit
         /// physical-gradient P1 own no Taylor basis, VR matrices or modal plan.

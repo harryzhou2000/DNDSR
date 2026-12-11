@@ -81,13 +81,13 @@ namespace DNDS::Cauchy
             scope.lowOrder.emplace(lowOrderResidual->PhysicalField(0).Owned().Write());
             scope.output.lowOrder = scope.lowOrder->View<RHSFlowRows>();
         }
-        if (faceOutput || captureBoundaryFlux)
+        if (faceOutput || captureBoundaryFlux || hostWallColumns)
         {
             scope.face.emplace((faceOutput ? *faceOutput : faceFlux).Write());
             scope.output.faceFlux = scope.face->View<RHSFlowRows>();
             scope.output.boundaryFacesOnly = !faceOutput;
         }
-        if (captureBoundaryFlux)
+        if (captureBoundaryFlux || hostWallColumns)
         {
             scope.boundaryMomentum.emplace(boundaryMomentumFlux.Write());
             scope.output.boundaryMomentum = scope.boundaryMomentum->View<R::FixedRows<3>>();

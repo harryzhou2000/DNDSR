@@ -145,6 +145,8 @@ namespace DNDS::Cauchy
         std::shared_ptr<Workspace> result;
         Metrics().Communication()->LocalStage([&]
                                               { result = std::make_shared<Workspace>(_data, state, std::move(workers), meanOnly, options.captureBoundaryFlux); });
+        if (state.Device() == R::Device::Host() && !meanOnly && _data->wallTables)
+            result->PrepareHostWallColumns();
         result->observeSpatialResidual = options.observeSpatialResidual;
         if (!meanOnly && _data->reconstruction && n.reconstructionTolerance > 0)
             result->PrepareReconstructionNorm();

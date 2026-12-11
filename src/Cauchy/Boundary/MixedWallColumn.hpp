@@ -228,7 +228,11 @@ namespace DNDS::Cauchy::WallModel
                                              fq / (std::abs(equilibrium.heat) + fq + controls.heatFloor));
             }
         }
-        if (!molecular && controls.lambdaOverride == 1)
+        // The height factor is exactly zero beyond the outer blend endpoint.
+        // Keep departure and direction for eta, but neither forced solve can
+        // contribute to the traction or heat at zero confidence.
+        const double heightConfidence = 1 - Smooth(height / controls.referenceLength, .005, .015);
+        if (heightConfidence == 0 || (!molecular && controls.lambdaOverride == 1))
             return out;
         const double input[]{height, p, wall.temperature, temp, tangent[0], tangent[1], tangent[2],
                              gp[0], gp[1], gp[2], acceleration[0], acceleration[1], acceleration[2], energy};
@@ -243,7 +247,7 @@ namespace DNDS::Cauchy::WallModel
         const double stressError = Norm(delta) / (std::max(Norm(linear.shear), Norm(square.shear)) + 5e-5);
         const double heatError = std::abs(linear.heat - square.heat) / (std::max(std::abs(linear.heat), std::abs(square.heat)) + controls.heatFloor);
         out.confidence = (1 - Smooth(std::max(stressError, heatError), .10, .35)) *
-                         (1 - Smooth(height / controls.referenceLength, .005, .015));
+                         heightConfidence;
         out.turbulent = {linear.shear, linear.heat};
         return out;
     }

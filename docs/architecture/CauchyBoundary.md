@@ -95,8 +95,8 @@ mesh-bound reference frame.
 ## Wall-column closure
 
 Set `numerics.wallModel.search.enabled` to build wall-normal sampling columns
-in memory during CUDA placement, after mesh partitioning and before the first
-RHS evaluation. The closure supports stationary body-fitted 3-D perfect-gas
+in memory after mesh partitioning and before the first RHS evaluation. CPU
+setup and CUDA placement use the same search. The closure supports stationary body-fitted 3-D perfect-gas
 Navier–Stokes on linear unstructured cells, with conservative viscous
 reconstruction, the isothermal inviscid mirror, and overlap and polynomial
 FAS disabled. The mixed closure with variational reconstruction uses the
@@ -144,7 +144,12 @@ partition-specific `DNDSWMP1` directory with `wallModel.archive`. The two
 input modes are mutually exclusive. Omitting both leaves the wall model off.
 
 The equilibrium column uses semi-local mixing-length damping and total
-energy including viscous work. The mixed route compares neighboring
+energy including viscous work. Each Picard iteration integrates 48 intervals
+with lagged transport coefficients and solves for shear and heat flux from the
+outer matching conditions. The equilibrium and forced columns first try a full
+Picard update, then restart from the original estimate with relaxation 0.65 if
+that attempt fails. Both use a relative convergence tolerance of $10^{-8}$.
+The mixed route compares neighboring
 equilibrium estimates, plus signed short forced columns and a first-cell
 molecular column. The optional `eta` overrides instantaneous forcing
 weight. The optional `lambda` supplies the molecular/intermittency weight,
@@ -158,7 +163,9 @@ reads no gradient or forced-column payload. An interval sends seven
 scalars on that route and 38 scalars on the mixed route.
 
 The wall column replaces tangential momentum and energy flux once per face
-after RHS quadrature and before the conservative cell gather. For a
+after RHS quadrature. CUDA applies the change before the conservative cell
+gather. CPU evaluates columns in parallel and adds the same integrated change
+to the face flux and its parent residual in wall-face order. For a
 multi-point face the tangential projection and first-cell fallback use
 the mean normal and reference center. The momentum increment is distributed
 across the wall-force samples in quadrature-weight proportions. The

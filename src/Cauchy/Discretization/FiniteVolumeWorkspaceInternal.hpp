@@ -123,6 +123,10 @@ namespace DNDS::Cauchy
         };
         const bool meanOnly;
         const bool captureBoundaryFlux;
+        struct HostWallColumns;
+        std::shared_ptr<HostWallColumns> hostWallColumns;
+        void PrepareHostWallColumns();
+
         mutable std::optional<BoundaryForceReduction> boundaryForceReduction;
         mutable std::optional<BoundaryFluxReduction> boundaryFluxReduction;
         index componentNumber = 0, physicalFieldNumber = 0;
@@ -519,6 +523,9 @@ namespace DNDS::Cauchy
             std::atomic<bool> completed{false};
             bool published = false; ///< Controller-only publication guard.
         };
+        void SubmitHostWallColumns(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &state,
+                                   EquationDofs &residual, R::Array<real> &faceValues, CFV::ReconstructionRegion region,
+                                   std::shared_ptr<const RHSSubmission> canonical = {});
         /// Backend-local flux dispatch with submission-time Array operands.
         /// CPU returns retained diagnostics to publish after the enclosing
         /// segment drains. CUDA uses the workspace's device status segment and
