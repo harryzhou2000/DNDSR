@@ -1,6 +1,8 @@
 #include "Geom/Access/CellFaceIncidence.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Unstructured/UnstructuredMeshSnapshot.hpp"
+#include "Geom/TreeOverset/ActiveCellFaces.hpp"
+#include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include <mutex>
 
 namespace DNDS::Geom
@@ -82,6 +84,75 @@ namespace DNDS::Geom
                                                                   state.semantics.isPeriodic ? state.cellFacesPbi : std::nullopt,
                                                                   state.relations[size_t(MeshRelation::CellFaceCells)]);
         return CellFaceIncidenceStorage(std::move(data));
+    }
+
+    CellFaceIncidenceStorage CellFaceIncidenceStorage::ActiveProjection(
+        const TreeOverset::ActiveCellFaces &activity, int interfaceZone) const
+    {
+        DNDS_check_throw_info(_data && _data->device == Runtime::Device::Host() && interfaceZone > 0,
+                              "active incidence needs host topology and a positive interface zone");
+        const auto material = AcquireRead();
+        const auto read = activity.AcquireRead();
+        const auto active = read.HostView();
+        const auto view = material.View();
+        DNDS_check_throw_info(activity.Cells().SameOrder(_data->source->Entities(EntityKind::Cell)),
+                              "active incidence cell order differs from the mesh");
+
+        // Keep both material slot numbers, even for a cut with active parent 1.
+        // The active owner publishes one numerical boundary. Both inactive
+        // parents leave an unused face, with no work in either cell row.
+        auto cells = _data->cellFaces.values;
+        auto faces = _data->faceCells.values;
+        auto info = _data->faceInfo.values;
+        const auto cellWidth = [&](size_t cell)
+        { return active.CellFaces(cell).size(); };
+        cells.owned = Runtime::BuildArrayRows<index>(active.ownedCells, cellWidth, [&](size_t cell, auto out)
+                                                     {
+            for (const auto &item : active.CellFaces(cell))
+            {
+                DNDS_check_throw_info(item.face == view.CellFaces(cell)[item.slot] &&
+                                          item.back == view.CellIsFaceBack(cell, item.face, item.slot),
+                                      "active face differs from its material slot");
+                out[item.slot] = item.face;
+            } });
+        Runtime::ArrayPair<index> neighbors{
+            Runtime::BuildArrayRows<index>(active.ownedCells, cellWidth, [&](size_t cell, auto out)
+                                           {
+                for (const auto &item : active.CellFaces(cell))
+                    out[item.slot] = item.neighbor; }),
+            Runtime::Array<index>(Runtime::RowLayout::Dense(0, 1))};
+        const auto replace = [&](Runtime::Array<index> &parents, Runtime::Array<ElemInfo> &zones, index begin)
+        {
+            const auto count = parents.RowCount();
+            const auto masked = [&](index cell)
+            {
+                DNDS_check_throw_info(cell == UnInitIndex || (cell >= 0 && cell < active.localCells),
+                                      "active topology needs full parent closure");
+                return cell == UnInitIndex || !active.IsActive(cell) ? UnInitIndex : cell;
+            };
+            parents = Runtime::BuildArrayRows<index>(count, [](size_t)
+                                                     { return size_t(2); }, [&](size_t i, auto out)
+                                                     {
+                const auto raw = view.FaceCells(begin + i);
+                out[0] = masked(raw[0]);
+                out[1] = masked(raw[1]); }, 2);
+            zones = Runtime::BuildArrayRows<ElemInfo>(count, [](size_t)
+                                                      { return size_t(1); }, [&](size_t i, auto out)
+                                                      {
+                const auto face = begin + i;
+                const auto raw = view.FaceCells(face);
+                out[0] = view.faceInfo(face, 0);
+                if (raw[1] != UnInitIndex && (masked(raw[0]) == UnInitIndex) != (masked(raw[1]) == UnInitIndex))
+                    out[0].zone = interfaceZone; }, 1);
+        };
+        replace(faces.owned, info.owned, 0);
+        replace(faces.ghost, info.ghost, faces.owned.RowCount());
+        std::optional<Runtime::ArrayPair<NodePeriodicBits>> images;
+        if (_data->bits)
+            images = _data->bits->values;
+        return CellFaceIncidenceStorage(std::make_shared<CellFaceIncidenceRead::Data>(
+            _data->source, _data->stamp, _data->device, std::move(cells), std::move(faces), std::move(info),
+            std::move(images), std::move(neighbors)));
     }
 
     CellFaceIncidenceStorage CellFaceIncidenceStorage::Placed(Runtime::Device device, Runtime::ExecutionContext context) const

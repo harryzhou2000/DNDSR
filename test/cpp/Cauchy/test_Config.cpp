@@ -8,6 +8,80 @@
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 
 namespace C = DNDS::Cauchy;
+TEST_CASE("Boundary map overrides complete new zones and preserve existing provenance")
+{
+    C::Json input;
+    input["defaults"]["boundaries"]["3"]["kind"] = "farfield";
+    const std::string path = "/domains/0/settings/boundaries";
+    const C::Json patch{{"5", {{"kind", "slipWall"}, {"integrateFlux", true}}}};
+    const auto config = C::SimulationConfig::Resolve(input, 1, {{path, patch}});
+    const auto &conditions = config.Domains()[0].settings.boundaries;
+    CHECK(conditions.at("3").kind == "farfield");
+    CHECK(conditions.at("5").kind == "slipWall");
+    CHECK(conditions.at("5").integrateFlux);
+    CHECK(conditions.at("5").thermal == C::BoundarySettings{}.thermal);
+    CHECK(config.Provenance().at(path + "/3/kind") == "solver defaults");
+    CHECK(config.Provenance().at(path + "/5/kind") == "CLI " + path);
+    CHECK(config.Provenance().at(path + "/5/profile/period") == "schema default");
+}
+
+TEST_CASE("Cartesian dynamic config entries expand nested typed defaults with CLI provenance")
+{
+    C::Json input{{"defaults", {{"mesh", {{"kind", "cartesian"}, {"dimension", 2}}}}}};
+    auto &cartesian = input["defaults"]["mesh"]["cartesian"];
+    cartesian["sizeRegions"] = C::Json::array({{{"region", {{"kind", "sphere"}, {"radius", .2}}}, {"size", .05}}});
+    cartesian["solids"] = C::Json::array({{{"id", 7}, {"region", {{"kind", "sphere"}, {"center", {.5, .5, 0}}}}}});
+    cartesian["wall"] = {{"file", "not-opened-by-config.cgns"},
+                         {"bodies", C::Json::array({{{"id", 9}, {"name", "wall"}, {"patches", C::Json::array({{{"nameOrPath", "WALL"}}, {{"id", 17}}})}}})}};
+    const auto configured = C::SimulationConfig::Resolve(input, 1);
+    const auto &mesh = configured.Domains()[0].settings.mesh.cartesian;
+    REQUIRE(mesh.sizeRegions.size() == 1);
+    REQUIRE(mesh.solids.size() == 1);
+    REQUIRE(mesh.wall.bodies.size() == 1);
+    CHECK(mesh.sizeRegions[0].region.axes == C::CartesianRegionSettings{}.axes);
+    CHECK(mesh.sizeRegions[0].region.radius == .2);
+    CHECK(mesh.solids[0].zone == 2);
+    CHECK(mesh.solids[0].region.radius == C::CartesianRegionSettings{}.radius);
+    CHECK(mesh.wall.bodies[0].size == 0);
+    REQUIRE(mesh.wall.bodies[0].patches.size() == 2);
+    CHECK(mesh.wall.bodies[0].patches[0].id == -1);
+    CHECK(mesh.wall.bodies[0].patches[1].nameOrPath.empty());
+    const std::string base = "/domains/0/settings/mesh/cartesian/sizeRegions/0/region/";
+    CHECK(configured.Provenance().at(base + "axes/0/0") == "schema default");
+    CHECK(configured.Provenance().at(base + "radius") == "solver defaults");
+
+    // Defaults are materialized before CLI pointer lookup, including a field
+    // omitted from the original nested object. Explicit CLI values win.
+    const auto cli = C::SimulationConfig::Resolve(input, 1, {{base + "radius", .3}});
+    CHECK(cli.Domains()[0].settings.mesh.cartesian.sizeRegions[0].region.radius == .3);
+    CHECK(cli.Provenance().at(base + "radius") == "CLI " + base + "radius");
+    const auto missing = C::SimulationConfig::Resolve(input, 1, {{base + "halfLength", .7}});
+    CHECK(missing.Domains()[0].settings.mesh.cartesian.sizeRegions[0].region.halfLength == .7);
+
+    // Replacing the entire array through CLI introduces new partial entries;
+    // they receive defaults without replacing the explicit rotated frame.
+    const C::Json axes = {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}};
+    const C::Json replacement = C::Json::array({{{"size", .03},
+                                                 {"region", {{"kind", "box"}, {"halfExtents", {.3, .2, 0}}, {"axes", axes}}}}});
+    const auto replaced = C::SimulationConfig::Resolve(input, 1,
+                                                       {{"/domains/0/settings/mesh/cartesian/sizeRegions", replacement}});
+    const auto &region = replaced.Domains()[0].settings.mesh.cartesian.sizeRegions[0].region;
+    CHECK(region.kind == "box");
+    CHECK(region.axes[0][1] == -1);
+    CHECK(region.center == C::CartesianRegionSettings{}.center);
+    CHECK(replaced.Provenance().at(base + "center/0") == "schema default");
+    CHECK(replaced.Provenance().at(base + "axes/0/1") == "CLI /domains/0/settings/mesh/cartesian/sizeRegions");
+
+    auto invalid = input;
+    invalid["defaults"]["mesh"]["cartesian"]["sizeRegions"][0]["region"]["unknown"] = 1;
+    CHECK_THROWS(C::SimulationConfig::Resolve(invalid, 1));
+    invalid = input;
+    invalid["defaults"]["mesh"]["cartesian"]["solids"] = 1;
+    CHECK_THROWS(C::SimulationConfig::Resolve(invalid, 1));
+    invalid = input;
+    invalid["defaults"]["mesh"]["cartesian"]["sizeRegions"][0]["region"]["axes"] = axes;
+    CHECK_THROWS(C::SimulationConfig::Resolve(invalid, 1)); // sphere axes must remain identity
+}
 TEST_CASE("Output and partition archives configure independent chunking and compression")
 {
     const auto defaults = C::SimulationConfig::Resolve(C::Json::object(), 1);

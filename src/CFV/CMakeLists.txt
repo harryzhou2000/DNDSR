@@ -4,6 +4,18 @@
 
 set(LIBNAME cfv)
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(Math/CartesianTaylorBasis.cpp Detail/CartesianReconstructionBank.cpp
+        Prepare/FiniteVolumePlan_Cartesian.cpp Prepare/FiniteVolumePlan_CartesianReconstruction.cpp
+        Detail/CartesianSweepStorage.cpp Prepare/CartesianReconstructionLaunch.cpp
+        Prepare/FiniteVolumePlan_Redistribution.cpp Prepare/ReconstructionAMGPlan.cpp CPU/ReconstructionAMGKernels.cpp
+        Prepare/CellQuadrature.cpp
+        Operators/CartesianReconstruction.cpp Operators/CartesianLimiter.cpp Operators/CartesianLinear.cpp Prepare/ReconstructionBasisRead.cpp
+        Prepare/PolynomialSamplingPlan.cpp Operators/PolynomialSamplingPlan_Cartesian.cpp
+        Prepare/GradientPlan_Cartesian.cpp Operators/CartesianGradient.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
 set(LINKS geom)
 
 set(LINKS_SHARED
@@ -13,10 +25,19 @@ ${DNDS_EXTERNAL_LIBS}
 )
 
 set(CPPS
+Math/CartesianTaylorBasis.cpp
+Detail/CartesianReconstructionBank.cpp
+Detail/CartesianSweepStorage.cpp
 Legacy/FiniteVolume.cpp
 Legacy/VariationalReconstruction.cpp
 Legacy/ModelEvaluator.cpp
 Prepare/FiniteVolumePlan.cpp
+Prepare/FiniteVolumePlan_Read.cpp
+Prepare/FiniteVolumePlan_Cartesian.cpp
+Prepare/FiniteVolumePlan_CartesianReconstruction.cpp
+Prepare/CartesianReconstructionLaunch.cpp
+Prepare/FiniteVolumePlan_Redistribution.cpp
+Prepare/ReconstructionBasisRead.cpp
 Prepare/WallDistanceSamples.cpp
 Prepare/CellQuadrature.cpp
 Prepare/CellPolynomialSampling.cpp
@@ -26,6 +47,7 @@ Prepare/ReconstructionAMGPlan.cpp
 Detail/ReconstructionData_FaceBasis.cpp
 Prepare/FiniteVolumePlan_Placement.cpp
 Prepare/GradientPlan.cpp
+Prepare/GradientPlan_Cartesian.cpp
 Prepare/GradientPlan_Placement.cpp
 Prepare/LimitedVRPlan.cpp
 Prepare/LimitedVRPlan_Placement.cpp
@@ -33,9 +55,11 @@ Operators/GradientPlan_Operators.cpp
 Operators/GradientPlan_Queued.cpp
 Operators/GradientPlan_Conversion.cpp
 Operators/GradientPlan_Limiter.cpp
+Operators/CartesianGradient.cpp
 CPU/GradientKernels.cpp
 CPU/LimitedVRKernels.cpp
 Operators/PolynomialSamplingPlan.cpp
+Operators/PolynomialSamplingPlan_Cartesian.cpp
 CPU/PolynomialSamplingKernels.cpp
 CPU/PolynomialSamplingKernels_Values.cpp
 CPU/PolynomialSamplingKernels_ValueGradient.cpp
@@ -52,10 +76,17 @@ CPU/ReconstructionKernels.cpp
 CPU/ReconstructionAMGKernels.cpp
 CPU/ReconstructionKernels_Linear.cpp
 Operators/FiniteVolumePlan_Reconstruction.cpp
+Operators/CartesianReconstruction.cpp
+Operators/CartesianLimiter.cpp
+Operators/CartesianLinear.cpp
 Operators/FiniteVolumePlan_Linear.cpp
 )
 if (DNDS_USE_CUDA)
-list(APPEND CPPS Operators/CUDA/CharacteristicKernels_CUDA.cu Operators/CUDA/GradientKernels_CUDA.cu Operators/CUDA/LimitedVRKernels_CUDA.cu Operators/CUDA/PolynomialSamplingKernels_CUDA.cu Operators/CUDA/ReconstructionDevice.cu Operators/CUDA/ReconstructionTensorCore.cu)
+set_source_files_properties(Operators/CUDA/CartesianGradient.cu Operators/CUDA/CartesianLinear.cu
+    Operators/CUDA/CartesianReconstruction.cu Operators/CUDA/ReconstructionAMGKernels_CUDA.cu
+    PROPERTIES COMPILE_OPTIONS "--ftz=false;--fmad=false")
+list(APPEND CPPS Operators/CUDA/CartesianGradient.cu)
+list(APPEND CPPS Operators/CUDA/CharacteristicKernels_CUDA.cu Operators/CUDA/GradientKernels_CUDA.cu Operators/CUDA/LimitedVRKernels_CUDA.cu Operators/CUDA/PolynomialSamplingKernels_CUDA.cu Operators/CUDA/ReconstructionDevice.cu Operators/CUDA/ReconstructionTensorCore.cu Operators/CUDA/CartesianReconstruction.cu Operators/CUDA/CartesianPolynomialSampling.cu Operators/CUDA/CartesianLimiter.cu Operators/CUDA/CartesianLinear.cu)
 option(DNDS_CFV_CUDA_ENABLE_V1_KERNELS "Build historical CFV CUDA sweep comparison kernels" OFF)
 list(APPEND CPPS Operators/CUDA/ReconstructionDeviceKernels_Staged.cu Operators/CUDA/ReconstructionDevice_General_FP64.cu
     Operators/CUDA/ReconstructionSweepV2.cu)

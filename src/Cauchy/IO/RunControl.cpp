@@ -334,6 +334,12 @@ namespace DNDS::Cauchy
         for (index d = 0; d < domainCount; ++d)
         {
             const auto &imp = candidate["domains"][size_t(d)]["settings"]["implicit"];
+            if (candidate.value("linearCoupling", "perDomain") == "rankLocal")
+            {
+                const auto &first = candidate["domains"][0]["settings"]["implicit"];
+                if (imp["linear"] != first["linear"] || imp["iterations"] != first["iterations"])
+                    return {false, "rankLocal linear settings and iteration limits must change together on every domain"};
+            }
             const int64_t iters = imp.at("iterations").get<int64_t>();
             const int64_t minIters = imp.at("minIterations").get<int64_t>();
             if (minIters > iters)

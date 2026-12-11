@@ -238,10 +238,10 @@ namespace DNDS::Cauchy
                             { DNDS_check_throw_info(internalCheckpoint->TrialEpoch().acceptedStep == uint64_t(step),
                                                     "internal checkpoint trial belongs to another accepted step"); });
         }
+        std::unique_ptr<ConnectedPressureGauge> restoredGauge;
         if (_interfaces)
         {
-            if (!resume)
-                _pressureGauge->ProjectRestartMeans();
+            restoredGauge = _pressureGauge->PrepareRestart(checkpoints, resume);
             // Complete the restored donor halos on the domain communicator. The
             // exchange is collective and must propagate failure directly.
             std::vector<InterfaceDomainInput> ports;
@@ -288,7 +288,10 @@ namespace DNDS::Cauchy
         if (internalCheckpoint)
             GetDomain(0).CommitInternalCheckpoint(*internalCheckpoint);
         if (_interfaces)
+        {
             _interfaces->Commit();
+            _pressureGauge.swap(restoredGauge);
+        }
         _time = time;
         _step = uint64_t(step);
         _restoredOutputController = std::move(outputController);

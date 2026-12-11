@@ -35,6 +35,11 @@ namespace DNDS::Cauchy
      * or commits a candidate. Submission retains every Array/metadata owner;
      * CPU-inline, CPU-worker and CUDA use the same controller call sequence.
      * Numerical leaves take views and POD policies, without MPI or leases.
+     * Inactive cells contribute no reductions; defect, equation, rate and
+     * inverse pseudo-time outputs are zero there (deferred alpha is one).
+     * Correction candidates copy their input mean at holes, without reading
+     * increments or evaluating admissibility. Component selection is separate
+     * from this numerical-domain activity.
      *
      * Methods returning host values explicitly drain the engine before reading
      * compact summaries. These are nonlinear acceptance/convergence boundaries,
@@ -59,10 +64,13 @@ namespace DNDS::Cauchy
         std::function<std::vector<real>()> SubmitPressureSum(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, std::shared_ptr<NonlinearNormSum>) const;
 
     public:
-        /// Observe the volume-weighted domain mean of the ACM pressure.
+        /// Observe the active-volume-weighted domain mean of ACM pressure.
+        /// A globally empty active domain is rejected before mutation.
         real PressureMean(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
         /// Shift the candidate by target minus its current domain pressure mean.
-        /// Only the scalar reduction is observed on the host.
+        /// Holes retain their current pressure. A supplied reduction slot keeps
+        /// the device path queued; the immutable domain's active count is
+        /// admitted collectively once, before any pressure writer.
         void ProjectPressureMean(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &, real target, std::shared_ptr<NonlinearNormSum> = {}) const;
         /// Integrated residual, with raw L1 or volume-weighted L2 contributions
         /// followed by volume and, when measuring ACM, the squared spatial

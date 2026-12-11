@@ -9,14 +9,16 @@ namespace DNDS::CFV::Math
     DNDS_DEVICE_CALLABLE void BuildLimitedVRSeedCell(Stencil stencil, Input scalar, Input gate, History previous,
                                                      Output output, LimitedVRKernelParameters settings, index iCell) noexcept
     {
+        if (!stencil.IsActive(iCell))
+            return;
         std::array<LimitedVRExtremumStencil, 2> extrema;
         for (auto &entry : extrema)
-            entry.boundary = stencil.boundary(iCell, 0);
+            entry.boundary = stencil.BoundaryAdjacent(iCell);
         real weak = output.Width() == 4 ? gate(iCell, 3) : 0;
         if ((settings.pressureCorrection && settings.alphaMax > 0) ||
             (settings.contactCorrection && settings.contactAlphaMax > 0))
-            for (index entry = stencil.offsets(iCell, 0); entry < stencil.offsets(iCell + 1, 0); ++entry)
-                if (const auto other = stencil.neighbors(entry, 0); other != UnInitIndex)
+            for (index slot = 0; slot < stencil.FaceCount(iCell); ++slot)
+                if (const auto other = stencil.Neighbor(iCell, slot); other != UnInitIndex)
                 {
                     extrema[0].Observe(scalar(iCell, 0), scalar(other, 0), gate(other, 0), settings.equalityTolerance);
                     extrema[1].Observe(scalar(iCell, 1), scalar(other, 1), gate(other, 2), settings.equalityTolerance);
@@ -42,11 +44,13 @@ namespace DNDS::CFV::Math
                                                    std::array<bool, 4> active, bool excludeBoundary, bool saturatedOnly,
                                                    std::array<real, 4> caps, Base base, unsigned mergeMask) noexcept
     {
+        if (!stencil.IsActive(iCell))
+            return;
         for (int column = 0; column < output.Width(); ++column)
             output(iCell, column) = input(iCell, column);
-        const bool excludeCorrection = excludeBoundary && stencil.boundary(iCell, 0);
-        for (index entry = stencil.offsets(iCell, 0); entry < stencil.offsets(iCell + 1, 0); ++entry)
-            if (const auto other = stencil.neighbors(entry, 0); other != UnInitIndex)
+        const bool excludeCorrection = excludeBoundary && stencil.BoundaryAdjacent(iCell);
+        for (index slot = 0; slot < stencil.FaceCount(iCell); ++slot)
+            if (const auto other = stencil.Neighbor(iCell, slot); other != UnInitIndex)
                 for (int column = 0; column < output.Width(); ++column)
                     if (active[column] && (!excludeCorrection || column == 3))
                     {

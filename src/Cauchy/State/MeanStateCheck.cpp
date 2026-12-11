@@ -16,6 +16,7 @@ namespace DNDS::Cauchy
         AdmissibilityPolicy policy;
         R::ExecutionContext context;
         R::Array<uint8_t> activeRows;
+        std::optional<CFV::FiniteVolumePlan> metrics;
 #ifdef DNDS_USE_CUDA
         R::Array<CUDA::StateReductionValue> summary;
 #endif
@@ -45,6 +46,13 @@ namespace DNDS::Cauchy
     MeanStateCheck::MeanStateCheck(Algebra::DofSpace space, AdmissibilityPolicy policy, R::ExecutionContext context,
                                    std::optional<R::Array<uint8_t>> activeRows)
         : _data(std::make_shared<Data>(std::move(space), std::move(policy), context, std::move(activeRows))) {}
+    MeanStateCheck::MeanStateCheck(CFV::FiniteVolumePlan metrics, AdmissibilityPolicy policy, R::ExecutionContext context)
+        : _data(std::make_shared<Data>(metrics.Space(), std::move(policy), context, std::nullopt))
+    {
+        metrics.Validate();
+        DNDS_check_throw_info(metrics.Device() == context.device, "mean-state metric placement differs");
+        _data->metrics.emplace(std::move(metrics));
+    }
     NumericalStatus MeanStateCheck::Evaluate(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
     {
         return EvaluateImpl(engine, stream, state, {});
@@ -64,13 +72,17 @@ namespace DNDS::Cauchy
                               "mean-state check stream, placement, space or width differs");
         Inputs inputs;
         const auto binding = AddInput(state, inputs);
+        const auto geometry = retained->metrics ? std::make_shared<CFV::FiniteVolumeRead>(retained->metrics->AcquireRead(stream.Context())) : nullptr;
         if (retained->context.device == R::Device::Host())
         {
             const auto status = std::make_shared<NumericalStatus>();
-            R::SubmitArrayBatch(engine, stream, [retained, binding, status](auto, auto input, auto, auto active)
+            R::SubmitArrayBatch(engine, stream, [retained, geometry, binding, status](auto, auto input, auto, auto active)
                                 {
                 const auto layout = binding.Layout(input);
-                *status = CPU::ValidateMeanState(layout.Descriptor(), retained->policy.View(), active); }, std::move(inputs), Outputs{}, std::make_tuple(R::ReadAs<R::FixedRows<1>>(retained->activeRows)));
+                if (geometry)
+                    *status = geometry->VisitCells([&](auto cells) { return CPU::ValidateMeanState(layout.Descriptor(), retained->policy.View(), cells); });
+                else
+                    *status = CPU::ValidateMeanState(layout.Descriptor(), retained->policy.View(), active); }, std::move(inputs), Outputs{}, std::make_tuple(R::ReadAs<R::FixedRows<1>>(retained->activeRows)));
             if (checks)
             {
                 checks->CaptureHost(IterationPhase::Candidate, [status]
@@ -83,8 +95,12 @@ namespace DNDS::Cauchy
 #ifdef DNDS_USE_CUDA
         DNDS_check_throw_info(state.CoupledField().Owned().Layout().Kind() == R::RowLayoutKind::Table,
                               "CUDA mean-state check requires combined AoS");
-        R::SubmitArrayBatch(engine, stream, [retained, binding](auto context, auto input, auto, auto summary, auto active)
-                            { CUDA::AdmissibleMeans(context, Table(input[binding.firstSlot]), retained->policy.View(), summary, active); }, std::move(inputs), Outputs{}, std::make_tuple(R::WriteAs<R::FixedRows<1>>(retained->summary), R::ReadAs<R::FixedRows<1>>(retained->activeRows)));
+        R::SubmitArrayBatch(engine, stream, [retained, geometry, binding](auto context, auto input, auto, auto summary, auto active)
+                            {
+            if (geometry)
+                geometry->VisitCells([&](auto cells) { CUDA::AdmissibleMeans(context, Table(input[binding.firstSlot]), retained->policy.View(), summary, cells); });
+            else
+                CUDA::AdmissibleMeans(context, Table(input[binding.firstSlot]), retained->policy.View(), summary, active); }, std::move(inputs), Outputs{}, std::make_tuple(R::WriteAs<R::FixedRows<1>>(retained->summary), R::ReadAs<R::FixedRows<1>>(retained->activeRows)));
         if (checks)
         {
             auto row = R::Array<index>::FromStorage(R::RowLayout::Dense(1, 1), retained->summary.Storage().Subspan(offsetof(CUDA::StateReductionValue, firstInvalid), sizeof(index)));

@@ -1,14 +1,19 @@
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Implicit/NonlinearOperators_Internal.hpp"
+#include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
 
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     using namespace NonlinearOperatorDetail;
     NonlinearOperators::Data::Data(CFV::FiniteVolumePlan metrics, AdmissibilityPolicy bounds, R::ExecutionContext where, std::optional<NumericalReductions> backend, bool globalAlphaIn)
-        : context(where), geometry(std::move(metrics)), policy(std::move(bounds)), reductions(backend.value_or(NumericalReductions(geometry.Communication()))), globalAlpha(globalAlphaIn), meanCheck(geometry.Space(), policy, context)
+        : context(where), geometry(std::move(metrics)), policy(std::move(bounds)), reductions(backend.value_or(NumericalReductions(geometry.Communication()))), globalAlpha(globalAlphaIn), meanCheck(geometry, policy, context),
+          emptySmoothScale(R::RowLayout::Dense(0, 1), context.device)
     {
         DNDS_check_throw_info(context.device == geometry.Device(), "nonlinear operator geometry placement differs");
+        emptySmoothScale.SetName("nonlinear/optional/smoothScale", DNDS_ALLOCATION_SITE());
+        if (geometry.IsCartesian() && geometry.CellSmoothScaleIterations())
+            cartesianSmoothScale.emplace(BuildCartesianPseudoTimeScale(geometry, context));
         const auto view = policy.View();
         flowFirst = view.thermal.flowFirst;
         speciesFirst = view.thermal.speciesFirst;
@@ -61,6 +66,23 @@ namespace DNDS::Cauchy
                                   !array.Layout().IsVariable() && array.Layout().Width() == 1,
                               "nonlinear scalar field shape or placement differs");
     }
+    void NonlinearOperators::Data::RequirePressureDomain(const R::ExecutionStream &stream)
+    {
+        if (!globalActiveCells)
+        {
+            // Immutable publication metadata, including on CUDA: no activity
+            // array transfer or per-cell scan is needed for this admission.
+            const auto read = geometry.AcquireRead(stream.Context());
+            const index local = read.VisitTyped([&](const auto &view) -> index
+                                                {
+                if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CFV::FiniteVolumeHostView>)
+                    return geometry.NumCell();
+                else
+                    return view.activeFaces.owned.RowCount(); });
+            globalActiveCells = reductions.Value<R::Reduction::Sum>(local);
+        }
+        DNDS_check_throw_info(*globalActiveCells > 0, "pressure gauge requires a nonempty global active domain");
+    }
     void NonlinearOperators::ValidateMeans(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
     {
         _data->Check(engine, stream, state);
@@ -101,15 +123,17 @@ namespace DNDS::Cauchy
         {
             const auto mean = u.Layout(input), residual = r.Layout(input), constant = b.Layout(input);
             const auto target = y.Layout(output);
-            result.status = CPU::AssembleDefect(mean.Descriptor(), residual.Descriptor(), constant.Descriptor(), target.Descriptor(),
-                                                geometry->HostView(), accumulation, inverseDt, rhsScale, selection.HostView(), normOrder, measureNorm,
-                                                {result.norms.data(), index(result.norms.size())}, {result.workerSums.data(), index(result.workerSums.size())});
+            result.status = geometry->VisitCells([&](auto cells)
+                                                 { return CPU::AssembleDefect(mean.Descriptor(), residual.Descriptor(), constant.Descriptor(), target.Descriptor(),
+                                                                              cells, accumulation, inverseDt, rhsScale, selection.HostView(), normOrder, measureNorm,
+                                                                              {result.norms.data(), index(result.norms.size())}, {result.workerSums.data(), index(result.workerSums.size())}); });
         };
 #ifdef DNDS_USE_CUDA
         auto device = [geometry = !onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, r, b, y, selection, accumulation, inverseDt, rhsScale, normOrder, measureNorm](auto context, auto input, auto output, auto scratch, auto summary)
-        { CUDA::AssembleDefect(context, geometry->View().cellVolume, Table(input[u.firstSlot]), Table(input[r.firstSlot]), Table(input[b.firstSlot]),
-                               Table(output[y.firstSlot]), DeviceSelection(selection), inverseDt, rhsScale, normOrder, measureNorm, scratch, summary,
-                               accumulation); };
+        { geometry->VisitCells([&](auto cells)
+                               { return CUDA::AssembleDefect(context, cells, Table(input[u.firstSlot]), Table(input[r.firstSlot]), Table(input[b.firstSlot]),
+                                                             Table(output[y.firstSlot]), DeviceSelection(selection), inverseDt, rhsScale, normOrder, measureNorm, scratch, summary,
+                                                             accumulation); }); };
 #else
         Unavailable device;
 #endif
@@ -130,18 +154,20 @@ namespace DNDS::Cauchy
         auto host = [geometry = onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, pressure](auto input, auto, Result &result)
         {
             const auto field = pressure.Components(input);
-            const auto metric = geometry->HostView();
-            result.status = OMP::SumRows(field.View().RowCount(), SpanView<real>{result.norms.data(), 2},
-                                         {result.workerSums.data(), index(result.workerSums.size())}, [&](index i, SpanView<real> sums) -> NumericalStatus
-                                         {
+            result.status = geometry->VisitCells([&](auto metric)
+                                                 { return OMP::SumRows(field.View().RowCount(), SpanView<real>{result.norms.data(), 2},
+                                                                       {result.workerSums.data(), index(result.workerSums.size())}, [&](index i, SpanView<real> sums) -> NumericalStatus
+                                                                       {
+                    if (!metric.IsActive(i)) return {};
                     const real volume = metric.GetCellVol(i);
                     sums[0] += volume * field.View()(i, 3);
                     sums[1] += volume;
-                    return {}; });
+                    return {}; }); });
         };
 #ifdef DNDS_USE_CUDA
         auto device = [geometry = !onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, pressure](auto context, auto input, auto, auto scratch, auto summary)
-        { CUDA::PressureGaugeSum(context, geometry->View().cellVolume, Table(input[pressure.firstSlot]), scratch, summary); };
+        { geometry->VisitCells([&](auto cells)
+                               { return CUDA::PressureGaugeSum(context, cells, Table(input[pressure.firstSlot]), scratch, summary); }); };
 #else
         Unavailable device;
 #endif
@@ -151,6 +177,8 @@ namespace DNDS::Cauchy
     }
     real NonlinearOperators::PressureMean(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
     {
+        _data->Check(engine, stream, state);
+        _data->RequirePressureDomain(stream);
         if (!_data->pressureSlot)
             _data->pressureSlot = std::make_shared<NonlinearNormSum>(2, _data->reductions, MPIInfo(_data->geometry.Communicator()).size, stream, stream);
         auto sum = SubmitPressureSum(engine, stream, state, _data->pressureSlot)();
@@ -161,29 +189,33 @@ namespace DNDS::Cauchy
     void NonlinearOperators::ProjectPressureMean(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                  EquationDofs &candidate, real pressureMean, std::shared_ptr<NonlinearNormSum> global) const
     {
+        _data->Check(engine, stream, candidate);
+        DNDS_check_throw_info(std::isfinite(pressureMean), "pressure target must be finite");
+        _data->RequirePressureDomain(stream);
         if (global)
         {
             (void)SubmitPressureSum(engine, stream, candidate, global);
             const auto &sum = global->Consume(engine, stream);
             const auto flow = candidate.LocateBlock("flow");
-            R::SubmitArrays(engine, stream, [target = pressureMean, column = flow.firstComponent + 3](auto where, auto integral, auto means)
-                            {
-                                if (where.device == R::Device::Host())
-                                {
-                                    const real offset = integral(0, 1) > 0 ? target - integral(0, 0) / integral(0, 1) : std::numeric_limits<real>::quiet_NaN();
-                                    OMP::ForRows(0, means.RowCount(), [&](index i)
-                                                 { means(i, column) += offset; });
-                                }
+            auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
+            R::SubmitArrays(engine, stream, [geometry, target = pressureMean, column = flow.firstComponent + 3](auto where, auto integral, auto means)
+                            { geometry->VisitCells([&](auto cells)
+                                                   {
+                                                       if (where.device == R::Device::Host())
+                                                       {
+                                                           const real offset = integral(0, 1) > 0 ? target - integral(0, 0) / integral(0, 1) : std::numeric_limits<real>::quiet_NaN();
+                                                           OMP::ForRows(0, means.RowCount(), [&](index i)
+                                                                        { if (cells.IsActive(i)) means(i, column) += offset; });
+                                                       }
 #ifdef DNDS_USE_CUDA
-                                else
-                                    CUDA::ShiftPressure(where, Table(means), target, Table(integral));
+                                                       else
+                                                           CUDA::ShiftPressure(where, cells, Table(means), target, Table(integral));
 #endif
-                            },
-                            R::ReadAs<R::UniformTableRows>(sum), R::ReadWriteAs<R::UniformTableRows>(candidate.PhysicalField(flow.physicalField).Owned()));
+                                                   }); }, R::ReadAs<R::UniformTableRows>(sum), R::ReadWriteAs<R::UniformTableRows>(candidate.PhysicalField(flow.physicalField).Owned()));
             return;
         }
         const real offset = pressureMean - PressureMean(engine, stream, candidate);
-        SubmitPressureOffset(engine, stream, candidate, offset);
+        SubmitPressureOffset(engine, stream, candidate, offset, _data->geometry);
     }
     std::vector<real> NonlinearOperators::MeasureMeanState(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &mean, std::shared_ptr<NonlinearNormSum> global) const
     {
@@ -195,12 +227,14 @@ namespace DNDS::Cauchy
         auto host = [geometry = onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u](auto input, auto, Result &result)
         {
             const auto layout = u.Components<const real>(input);
-            CPU::AccumulateMeanScale(layout.View(), geometry->HostView(), index(u.columns.size()),
-                                     {result.norms.data(), index(result.norms.size())}, {result.workerSums.data(), index(result.workerSums.size())});
+            geometry->VisitCells([&](auto cells)
+                                 { return CPU::AccumulateMeanScale(layout.View(), cells, index(u.columns.size()),
+                                                                   {result.norms.data(), index(result.norms.size())}, {result.workerSums.data(), index(result.workerSums.size())}); });
         };
 #ifdef DNDS_USE_CUDA
         auto device = [geometry = !onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u](auto context, auto input, auto, auto scratch, auto summary)
-        { CUDA::MeasureMeanState(context, geometry->View().cellVolume, Table(input[u.firstSlot]), scratch, summary); };
+        { geometry->VisitCells([&](auto cells)
+                               { return CUDA::MeasureMeanState(context, cells, Table(input[u.firstSlot]), scratch, summary); }); };
 #else
         Unavailable device;
 #endif
@@ -241,16 +275,18 @@ namespace DNDS::Cauchy
             const auto values = u.Components<const real>(input);
             const auto reference = ref ? std::optional(ref->Components<const real>(input)) : std::nullopt;
             const auto spatial = raw ? std::optional(raw->Components<const real>(input)) : std::nullopt;
-            result.status = CPU::MeasureRateNorm(values.View(), reference ? reference->View() : Algebra::DofComponentView<const real>{},
-                                                 geometry->HostView(), normOrder, {result.norms.data(), index(result.norms.size())},
-                                                 {result.workerSums.data(), index(result.workerSums.size())},
-                                                 spatial ? spatial->View() : Algebra::DofComponentView<const real>{});
+            result.status = geometry->VisitCells([&](auto cells)
+                                                 { return CPU::MeasureRateNorm(values.View(), reference ? reference->View() : Algebra::DofComponentView<const real>{},
+                                                                               cells, normOrder, {result.norms.data(), index(result.norms.size())},
+                                                                               {result.workerSums.data(), index(result.workerSums.size())},
+                                                                               spatial ? spatial->View() : Algebra::DofComponentView<const real>{}); });
         };
 #ifdef DNDS_USE_CUDA
         auto device = [geometry = !onHost ? std::move(geometry) : std::shared_ptr<CFV::FiniteVolumeRead>{}, u, ref, raw, normOrder](auto context, auto input, auto, auto scratch, auto summary)
-        { CUDA::MeasureRateNorm(context, geometry->View().cellVolume, Table(input[u.firstSlot]),
-                                ref ? Table(input[ref->firstSlot]) : CUDA::LinearReadRows{}, normOrder, scratch, summary,
-                                raw ? Table(input[raw->firstSlot]) : CUDA::LinearReadRows{}); };
+        { geometry->VisitCells([&](auto cells)
+                               { return CUDA::MeasureRateNorm(context, cells, Table(input[u.firstSlot]),
+                                                              ref ? Table(input[ref->firstSlot]) : CUDA::LinearReadRows{}, normOrder, scratch, summary,
+                                                              raw ? Table(input[raw->firstSlot]) : CUDA::LinearReadRows{}); }); };
 #else
         Unavailable device;
 #endif
@@ -273,13 +309,13 @@ namespace DNDS::Cauchy
             {
                 const auto from = x.Components<const real>(input);
                 const auto to = y.Components<real>(output);
-                if (multiply) CPU::ScaleRateByVolume(from.View(), to.View(), geometry->HostView(), index(x.columns.size()));
-                else CPU::NormalizeRateByVolume(from.View(), to.View(), geometry->HostView(), index(x.columns.size()));
+                if (multiply) geometry->VisitCells([&](auto cells) { return CPU::ScaleRateByVolume(from.View(), to.View(), cells, index(x.columns.size())); });
+                else geometry->VisitCells([&](auto cells) { return CPU::NormalizeRateByVolume(from.View(), to.View(), cells, index(x.columns.size())); });
             }
             else
             {
 #ifdef DNDS_USE_CUDA
-                CUDA::ScaleRateByVolume(context, geometry->View().cellVolume, Table(input[x.firstSlot]), Table(output[y.firstSlot]), multiply);
+                geometry->VisitCells([&](auto cells) { return CUDA::ScaleRateByVolume(context, cells, Table(input[x.firstSlot]), Table(output[y.firstSlot]), multiply); });
 #else
                 Unavailable{}();
 #endif
@@ -317,21 +353,21 @@ namespace DNDS::Cauchy
                     if (rateBinding)
                     {
                         const auto rate = rateBinding->Components<real>(output);
-                        status = CPU::AssembleEquationRows<StageAssembly::EquationAndRate, decltype(kind)::value, decltype(width)::value>(
-                            mean.View(), residual.View(), target.View(), rate.View(), geometry->HostView(), index(u.columns.size()), inverseDt, rhsScale);
+                        status = geometry->VisitCells([&](auto cells) { return CPU::AssembleEquationRows<StageAssembly::EquationAndRate, decltype(kind)::value, decltype(width)::value>(
+                            mean.View(), residual.View(), target.View(), rate.View(), cells, index(u.columns.size()), inverseDt, rhsScale); });
                     }
                     else
-                        status = CPU::AssembleEquationRows<StageAssembly::Equation, decltype(kind)::value, decltype(width)::value>(
-                            mean.View(), residual.View(), target.View(), nullptr, geometry->HostView(), index(u.columns.size()), inverseDt, rhsScale);
+                        status = geometry->VisitCells([&](auto cells) { return CPU::AssembleEquationRows<StageAssembly::Equation, decltype(kind)::value, decltype(width)::value>(
+                            mean.View(), residual.View(), target.View(), nullptr, cells, index(u.columns.size()), inverseDt, rhsScale); });
                 });
                 DNDS_check_throw_info(status, "nonlinear equation row assembly failed");
             }
             else
             {
 #ifdef DNDS_USE_CUDA
-                CUDA::AssembleEquation(context, geometry->View().cellVolume, Table(input[u.firstSlot]), Table(input[r.firstSlot]),
+                geometry->VisitCells([&](auto cells) { return CUDA::AssembleEquation(context, cells, Table(input[u.firstSlot]), Table(input[r.firstSlot]),
                     Table(output[y.firstSlot]), rateBinding ? Table(output[rateBinding->firstSlot]) : CUDA::LinearWriteRows{}, inverseDt, rhsScale,
-                    accumulation);
+                    accumulation); });
 #else
                 Unavailable{}();
 #endif

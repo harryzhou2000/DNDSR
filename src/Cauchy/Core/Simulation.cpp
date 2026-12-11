@@ -1,9 +1,11 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
+#include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/IO/ProgressOutput.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
 #include <fmt/format.h>
 
@@ -12,6 +14,15 @@ namespace DNDS::Cauchy
 
     Simulation::Simulation(SimulationConfig config, MPI_Comm comm,
                            const MeshFactory &factory)
+        : Simulation(std::move(config), comm, factory ? GeometryFactory([factory](index id, const DomainConfig &domain, const MPIInfo &mpi)
+                                                                        {
+            auto mesh = factory(id, domain, mpi);
+            return PrepareUnstructuredDomainGeometry(std::move(mesh), mpi.comm, domain.settings.implicit.collectiveChecks); })
+                                                      : GeometryFactory{},
+                     GeometryFactoryTag{}) {}
+
+    Simulation::Simulation(SimulationConfig config, MPI_Comm comm,
+                           const GeometryFactory &factory, GeometryFactoryTag)
         : _config(std::move(config)),
           _placement(comm, _config.RankGroups()),
           _domains(size_t(_placement.DomainNumber())), _setupTimings(_domains.size())
@@ -55,6 +66,8 @@ namespace DNDS::Cauchy
         const int observedWorkers = Diagnostics::SetupProgress::ObservedWorkers(requestedWorkers);
         const int ingressWorkers = OMP::IngressThreads();
         const int observedIngress = Diagnostics::SetupProgress::ObservedWorkers(ingressWorkers);
+        std::vector<std::optional<PreparedDomainGeometry>> sources(_domains.size());
+        std::vector<std::optional<Diagnostics::SetupProgress>> progressByDomain(_domains.size());
         for (auto iDomain : _placement.LocalDomains())
         {
             const auto &domain = _config.Domains()[iDomain];
@@ -96,20 +109,40 @@ namespace DNDS::Cauchy
             const real started = MPI_Wtime();
             if (factory)
                 OMP::set_full_parallel_OMP();
-            auto mesh = factory ? factory(iDomain, domain, mpi)
-                                : ReadDomainMesh(domain, mpi,
-                                                 _placement.Context(iDomain), _setupTimings[iDomain], progress);
+            auto geometry = factory ? factory(iDomain, domain, mpi)
+                                    : ReadDomainGeometry(domain, mpi,
+                                                         _placement.Context(iDomain), _setupTimings[iDomain], progress);
+            // Factories own any collectives they perform. Only their returned
+            // local source is admitted here, before entering Domain setup.
+            Runtime::CommunicationDetail::AgreePolicy(mpi.comm, domain.settings.implicit.collectiveChecks);
+            Runtime::CommunicationDetail::LocalStage(mpi.comm, domain.settings.implicit.collectiveChecks, [&]
+                                                     {
+                geometry.Validate();
+                int relation = MPI_UNEQUAL;
+                DNDS_check_throw_info(geometry.Communicator() != MPI_COMM_NULL &&
+                    MPI_Comm_compare(mpi.comm, geometry.Communicator(), &relation) == MPI_SUCCESS &&
+                    (relation == MPI_IDENT || relation == MPI_CONGRUENT),
+                    "factory geometry communicator differs from its assigned domain"); }, "invalid domain factory geometry on another rank");
             if (factory)
                 _setupTimings[iDomain].meshIngress = MPI_Wtime() - started;
+            sources[iDomain].emplace(std::move(geometry));
+            progressByDomain[iDomain].emplace(std::move(progress));
+        }
+        auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset);
+        for (auto iDomain : _placement.LocalDomains())
+        {
+            const auto &domain = _config.Domains()[iDomain];
+            auto &geometry = *sources[iDomain];
+            auto &progress = *progressByDomain[iDomain];
             const real domainStarted = MPI_Wtime();
             _domains[iDomain] = std::make_unique<Domain>(
-                domain.placement.name, std::move(mesh), domain.settings,
+                domain.placement.name, std::move(geometry), domain.settings,
                 _config.Time(), progress);
             _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted;
         }
         if (_domains.size() == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
             _controlReductions = _domains[0]->Discretization().Reductions();
-        if (!_config.Interfaces().empty())
+        if (!_config.Interfaces().empty() || _config.TreeOverset())
         {
             std::vector<std::optional<FiniteVolume>> local(_domains.size());
             std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>>
@@ -121,8 +154,7 @@ namespace DNDS::Cauchy
                     workers[iDomain] = _domains[iDomain]->ChemicalWorkers();
                 }
             _interfaces = std::make_unique<InterfaceCoupling>(
-                _config, _placement.ControlContext(), local, workers);
-            _pressureGauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, _domains);
+                _config, _placement.ControlContext(), local, workers, std::move(volume));
 
             // Establish accepted-time traces before CFL/diagnostics or the
             // first trial. Domain trial fields initially equal accepted means.
@@ -150,12 +182,30 @@ namespace DNDS::Cauchy
                                 *input);
             };
             initialize(false);
+            _pressureGauge = std::make_unique<ConnectedPressureGauge>(_config, _placement, _domains, _interfaces->DonorRows());
+            // The pressure graph uses actual matched samples. Refresh the donor
+            // means in the admitted gauge before reconstructing the first trace.
+            if (_pressureGauge->Enabled())
+                initialize(false);
             initialize(true);
             _interfaces->Commit();
         }
+        if (_config.RankLocalLinear())
+            _rankLinear = std::make_unique<RankLinearSystem>(_config, _placement,
+                                                             _interfaces ? _interfaces->DonorRows() : std::vector<InterfaceDonorRow>{});
     }
 
     Simulation::~Simulation() = default;
+
+    LinearWork Simulation::RankLinearWork() const
+    {
+        return _rankLinear ? _rankLinear->Work() : LinearWork{};
+    }
+
+    std::vector<InterfaceDonorRow> Simulation::LocalInterfaceDonors() const
+    {
+        return _interfaces ? _interfaces->DonorRows() : std::vector<InterfaceDonorRow>{};
+    }
 
     InterfaceDiagnostics Simulation::GetInterfaceDiagnostics() const
     {
@@ -189,6 +239,8 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(iDomain >= 0 && iDomain < index(_domains.size()),
                               "invalid Cauchy domain index");
+        if (_rankLinear && iDomain == 0)
+            _rankLinear->UpdateTolerances(settings.linear);
         if (!Local(iDomain))
             return;
         _domains[size_t(iDomain)]->UpdateImplicitSettings(settings);

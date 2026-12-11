@@ -83,6 +83,11 @@ namespace DNDS::Cauchy
         }
         std::optional<Runtime::Array<real>> reconstruction;
         const auto entries = serializer->ListCurrentPath();
+        std::optional<Runtime::Array<index>> pressure, activity;
+        if (entries.count("pressure_components"))
+            pressure.emplace(Runtime::ReadArray<index, Runtime::FixedRows<4>>(serializer, "pressure_components", mpi, shard));
+        if (entries.count("overset_activity"))
+            activity.emplace(Runtime::ReadArray<index>(serializer, "overset_activity", mpi, shard));
         if (!meansOnly && entries.count("last_accepted_dt"))
             serializer->ReadReal("last_accepted_dt", lastDt);
         if (!meansOnly && entries.count("reconstruction_guess"))
@@ -208,6 +213,59 @@ namespace DNDS::Cauchy
                 MPI::LocalStage(mpi, [&]
                                 { destination.CopyFrom(*host, _execution.ComputeStream().Context()).Wait(); });
         };
+        const auto currentActivity = OversetActivity(_problem.finiteVolume);
+        DNDS_check_throw_info(bool(currentActivity) == bool(activity), "restart changes overset participation");
+        if (activity)
+        {
+            Runtime::Array<index> mapped(route.DestinationLayout(activity->Layout()));
+            transfer(*activity, mapped);
+            MPI::LocalStage(mpi, [&]
+                            {
+                auto left=currentActivity->Read(),right=mapped.Read();
+                for (index i=0;i<mapped.RowCount();++i)
+                {
+                    const auto a=left.View()[i],b=right.View()[i];
+                    DNDS_check_throw_info(a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin()),
+                                          "restart changes active cells or effective boundary roles");
+                } });
+        }
+        DNDS_check_throw_info(!pressure || _state.pressureComponents, "restart has an unexpected pressure graph");
+        if (_state.pressureComponents)
+        {
+            const auto &current = *_state.pressureComponents;
+            auto &mapped = checkpoint->pressureComponents.emplace(current.Layout());
+            if (pressure)
+            {
+                transfer(*pressure, mapped);
+                MPI::LocalStage(mpi, [&]
+                                {
+                    auto left=current.Read(),right=mapped.Read();
+                    for (index i=0;i<mapped.RowCount();++i)
+                    {
+                        real target;
+                        std::memcpy(&target, &right.View()(i,3), sizeof(target));
+                        DNDS_check_throw_info(left.View()(i,0)<0 || left.View()(i,2) || std::isfinite(target),
+                                              "nonfinite checkpoint pressure component target");
+                        for (int j=0;j<3;++j)
+                            DNDS_check_throw_info(left.View()(i,j)==right.View()(i,j),"restart changes pressure component membership or reference");
+                    } });
+            }
+            else
+            {
+                // Legacy surface archives store a scalar only on the anchor.
+                // Use it as a contribution to the coordinated target reduction.
+                DNDS_check_throw_info(!currentActivity, "overset checkpoint lacks its pressure graph");
+                auto left = current.Read();
+                auto right = mapped.Write();
+                for (index i = 0; i < mapped.RowCount(); ++i)
+                {
+                    for (int j = 0; j < 3; ++j)
+                        right.View()(i, j) = left.View()(i, j);
+                    const real value = metadata.value("acm_pressure_mean", std::numeric_limits<real>::quiet_NaN());
+                    std::memcpy(&right.View()(i, 3), &value, sizeof(value));
+                }
+            }
+        }
         MeshEnvelope envelope;
         MPI::LocalStage(mpi, [&]
                         { envelope = DescribeMesh(*this, version < 6); });
@@ -270,7 +328,7 @@ namespace DNDS::Cauchy
                     operators.ProjectPressureMean(engine, lane, _state.trial, *requested);
             }
             else
-                DNDS_check_throw_info(gauge == metadata.end(), "checkpoint specifies a pressure gauge on an anchored equation");
+                DNDS_check_throw_info(gauge == metadata.end() || (_state.pressureComponents && !pressure), "checkpoint specifies a pressure gauge on an anchored equation");
             DNDS_check_throw_info(Admissible(_state.trial), "Cauchy restart contains inadmissible equation states");
             std::optional<EquationDofs> guess;
             if (_problem.finiteVolume.PolynomialReconstruction())

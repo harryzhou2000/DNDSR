@@ -7,6 +7,11 @@
 #include <memory>
 #include <vector>
 
+namespace DNDS::CFV
+{
+    class FiniteVolumePlan;
+}
+
 namespace DNDS::Cauchy
 {
     /// Reusable per-zone boundary conservative-flux, tangential-force, and area
@@ -26,7 +31,7 @@ namespace DNDS::Cauchy
                                         const std::vector<BoundaryOutputRow> &allBoundaryRows,
                                         const Runtime::Array<real> &faceFlux,
                                         const Runtime::Array<real> &boundaryMomentum,
-                                        const Runtime::Array<real> &faceQuadrature,
+                                        const CFV::FiniteVolumePlan &metrics,
                                         const std::vector<int> &zones);
     };
 }

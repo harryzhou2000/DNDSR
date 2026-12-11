@@ -51,14 +51,10 @@ in the same `Simulation` collective call sequence.
 Interfaces are directed point-interpolation connections; use two entries for a
 two-way connection. The donor and receiver zone numbers need not be equal.
 Connected domains must agree on the equation, material properties and code-unit
-scales. ACM patches must be reciprocal. A physical outlet or farfield anywhere
-in the component sets its datum. In a closed component, the first configured
-member supplies the target pressure mean. The simulation shifts every member
-by the same amount. Each ACM domain must contain one connected fluid region.
-Setup checks the reciprocal patch graph and actual pressure boundaries; the
-mesh producer is responsible for connectivity within each domain. Use separate
-domains for disconnected fluid regions requiring independent pressure data.
-Reference mesh coordinates
+scales. ACM resolves pressure references on the active-cell graph. A pressure
+outlet or pressure-fixing farfield must reach every island in its connected
+component through the directed samples. Closed components require strong
+connectivity and receive one independent target each. Reference mesh coordinates
 stay fixed. At an interface, absolute momentum (compressible) or absolute
 velocity (ACM) is rotated into the receiver axes. Pressure and turbulence
 variables transfer as scalars. See the [ACM qualification cases](../architecture/CauchyACM.md).
@@ -70,7 +66,59 @@ domain, this search misses that wall. Relative motion can also change which
 wall is nearest. Include this limitation when interpreting turbulence sources
 near a moving interface. The moving-disk SA/SST qualification covers wall-free transport.
 
-## CUDA halo exchanges and reductions
+## Static TreeOverset
+
+Multidomain execution requires CPU kernels on every domain. Supply the
+simulation communicator and give each domain its ordered subset of ranks.
+Use the root `treeOverset` object in place of surface `interfaces` for one
+Cartesian BG and stationary P1 unstructured FGs. For example, these settings
+refer to two domain names and the FG's physical wall and outer boundary zones.
+
+```json
+{
+  "linearCoupling": "rankLocal",
+  "treeOverset": {
+    "background": "fluid",
+    "foreground": [
+      {"domain": "collar", "wallZones": [101], "farZones": [102],
+       "solidPoint": [0, 0, 0], "nodalDistanceError": 0}
+    ],
+    "placement": "weightedSFC",
+    "foregroundPolicy": "B",
+    "overlap": 0.08
+  }
+}
+```
+
+Use `retain` for independent, partially shared or disjoint rank lists. Joint
+`weightedSFC` requires identical ordered groups. It uses the BG ordering,
+active weights and configured load and locality thresholds. `forceCuts`
+applies the proposed initial cuts unconditionally. The final owner map,
+holes, donor assignments and sampling plans stay fixed through advancement.
+
+Use closed, consistently oriented, star-shaped walls with a supplied interior
+point visible from all wall facets. Configure those zones as slip or no-slip
+walls. A single filled interpolation patch can use an empty wall list. With
+multiple foregrounds, all need distance data. Supply the additional nodal
+distance uncertainty in mesh units. The setup also bounds interpolation over
+each P1 cell. Choose overlap and clearance in the same units. Setup rejects
+an unresolved active BG center in a solid, a missing donor or a mixed
+solid/fluid receiver face. The optional `exposedWallZone` selects a physical
+wall condition for fully exposed solid patches. The default BG receiver zone
+is 10001. Setup assigns interface conditions to receiver zones.
+
+Use the [implicit controls](../architecture/CauchyImplicit.md) for assembled
+ILU, SGS or Jacobi. The default `perDomain` solver keeps interface values
+frozen during each correction. `rankLocal` adds the directed receiver-to-donor
+matrix blocks. Observe per-domain linear work with `Domain::LocalLinearWork`
+and the combined solve once with `Simulation::RankLinearWork`. Both return
+local snapshots for the current solver instance. Matrix and ILU bytes count
+numeric tables, including both native ILU value buffers. Increment and frozen
+mean bytes count logical incoming halo values. The collective
+`GetInterfaceDiagnostics` reports cumulative remote sample bytes separately.
+These counts exclude MPI protocol overhead.
+
+## Single-domain CUDA halo exchanges and reductions
 
 Each domain selects its halo transport with `execution.communication` and its
 numerical reduction backend with `execution.nonlinearReduction`. Set both to
@@ -110,8 +158,14 @@ Geom provides native HDF mesh archive readers:
 contiguous repartition reads are supported; a later mesh transition can apply
 the desired computing partition. These readers can feed the mesh factory.
 Set `time.partitionMeshOnly=true` or pass `--partition-mesh-only` to
-`cauchy.exe` to partition a CGNS mesh on each domain's ranks and exit before
-FV setup. The default filename follows Euler, for example
+`cauchy.exe` to prepare each domain's mesh and exit before FV setup.
+For [Cartesian input](../architecture/CartesianDomain.md#generate-a-static-mesh),
+including bare-BC CGNS, this writes the compact tree and solid snapshot to
+`<output.prefix>-D<domain index>.dnds.h5` or `mesh.partitionOutput`.
+The geometry archive contains no solution state. The following partition
+and wall-distance controls apply to unstructured meshes.
+
+For unstructured CGNS, the default filename follows Euler, for example
 `cylinder.cgns_part_2.dnds.h5` on two ranks. Set `mesh.partitionOutput` to
 choose another archive path. Domains writing the same source with the same
 rank count need distinct destinations.

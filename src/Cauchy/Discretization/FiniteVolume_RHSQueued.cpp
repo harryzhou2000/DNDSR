@@ -27,7 +27,7 @@ namespace DNDS::Cauchy
         CFV::FiniteVolumeRead metric;
         FiniteVolumeStencilStorage::ReadAccess stencil;
         std::optional<R::ReadAccess> conditions;
-        std::optional<CFV::ReconstructionResidentRead> basis;
+        std::optional<CFV::ReconstructionBasisRead> basis;
         std::optional<WallDistanceRead> walls;
         std::optional<CUDA::RHSGeometryPublication> geometry;
         R::MetadataBuffer<CUDA::RHSKernelParameters> parameters;
@@ -95,8 +95,6 @@ namespace DNDS::Cauchy
         {
             const auto device = owner->metrics.Device();
             const R::ExecutionContext context{device, nullptr};
-            const auto metrics = metric.View();
-            const auto incidence = stencil.View();
             const auto &n = owner->settings.numerics;
             controls.fluxPolicy = owner->fluxPolicy;
             controls.solver = owner->flux.Kind();
@@ -130,14 +128,14 @@ namespace DNDS::Cauchy
                                        std::all_of(owner->boundaryZones.begin(), owner->boundaryZones.end(), [&](int zone)
                                                    { return owner->boundary.At(zone).kind == BoundaryKind::Extrapolate; });
             if (!controls.mechanical && !controls.direct && !controls.firstOrder && controls.viscous && !controls.primitiveGradient &&
-                !controls.distinctViscous && !controls.produceLow && !n.cfv.cacheDiffBase &&
+                !controls.distinctViscous && !controls.produceLow && (owner->metrics.IsCartesian() || !n.cfv.cacheDiffBase) &&
                 !controls.positivity && !controls.faceFallback && !controls.fluxPolicy.settings.rotation.Enabled() &&
                 (!controls.useStencil || !controls.fluxPolicy.transverseSignal) &&
                 !controls.fluxPolicy.NeedsPressureBounds(controls.useStencil) &&
                 controls.fluxPolicy.dissipationCoefficient == 1 && !controls.fluxPolicy.UsesDESDissipation() &&
                 controls.solver == Riemann::Solver::Roe_M1 && !owner->hasInterfaces && !owner->hasRotatedFrames &&
                 !owner->motion.At(0).moving && !owner->settings.execution.overlap &&
-                !owner->equation.HasMixture() && owner->mesh->getMPI().size == 1 && owner->rhsUniformFacePoints > 0 &&
+                !owner->equation.HasMixture() && MPIInfo(owner->metrics.Communicator()).size == 1 && owner->rhsUniformFacePoints > 0 &&
                 ((owner->rhsPeriodic && owner->boundaryZones.empty()) || extrapolation))
                 profile.emplace(RHSKernelProfile{owner->settings.equation.rans.model,
                                                  extrapolation ? "extrapolation" : "periodic", controls.components, controls.modes,
@@ -154,12 +152,19 @@ namespace DNDS::Cauchy
             controls.doubleBuffer = launch.doubleBuffer;
             controls.hoistFaceRows = launch.hoistFaceRows;
             controls.Validate();
-            CUDA::RHSGeometry view;
+            stencil.VisitTyped([&](const auto &incidence)
+                               {
+            using Stencil = std::decay_t<decltype(incidence)>;
+            const auto &metrics = incidence.metric;
+            CUDA::RHSGeometryT<Stencil> view;
             view.stencil = incidence;
-            view.faceOffsets = metrics.faceOffsets;
-            view.cellCent = metrics.cellCent;
-            view.cellBary = metrics.cellBary;
-            view.quadrature = metrics.quadrature;
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+            {
+                view.faceOffsets = metrics.faceOffsets;
+                view.cellCent = metrics.cellCent;
+                view.cellBary = metrics.cellBary;
+                view.quadrature = metrics.quadrature;
+            }
             if (controls.mechanical)
             {
                 view.acm = R::MetadataArrayView(owner->deviceACMPhysics, device);
@@ -173,8 +178,8 @@ namespace DNDS::Cauchy
             }
             if (owner->reconstruction)
             {
-                basis.emplace(owner->reconstruction->AcquireResidentRead());
-                view.basis = basis->PointBasisView();
+                basis.emplace(owner->reconstruction->AcquireBasisRead(context));
+                view.basis = ReadStencilPointBasis<Stencil>(*basis);
                 view.hasBasis = true;
             }
             if (owner->metrics.WallDistance())
@@ -186,7 +191,7 @@ namespace DNDS::Cauchy
                 view.wallFaces = wall.faces;
                 view.hasWall = true;
             }
-            geometry.emplace(view, context);
+            geometry.emplace(view, context); });
             if (!meanOnly && !n.wallModel.archive.empty())
                 PrepareWallModel(n.wallModel, context);
             if (!controls.mechanical)
@@ -199,7 +204,7 @@ namespace DNDS::Cauchy
                 parameters.SetDiagnosticName("Cauchy/rhsPolicy", DNDS_ALLOCATION_SITE());
                 parameterRead.emplace(parameters.Read(context));
             }
-            const index cells = owner->metrics.NumCell(), faces = incidence.stencilFaces.RowCount();
+            const index cells = owner->metrics.NumCell(), faces = owner->stencil.stencilFaces.RowCount();
             const auto &kernels = owner->settings.execution.kernels;
             const index ghosts = owner->metrics.NumCellProc() - cells;
             const index components = controls.components;
@@ -237,20 +242,30 @@ namespace DNDS::Cauchy
                 // when a direct midpoint consumer has a different face rule
                 // from the parent metric/source integration degree. Download
                 // only these compact index arrays, never geometry or states.
-                const auto hostFaces = owner->stencil.stencilFaces.To(R::Device::Host(), context);
-                const auto hostOffsets = owner->metrics.FaceOffsets().To(R::Device::Host(), context);
-                const auto read = hostFaces.Read();
-                const auto offsetsRead = hostOffsets.Read();
-                const auto ids = read.View<R::FixedRows<1>>();
-                const auto offsets = offsetsRead.View<R::FixedRows<1>>();
                 std::vector<index> counts(static_cast<size_t>(faces));
-                for (index iFace = 0; iFace < faces; ++iFace)
-                    counts[size_t(iFace)] = offsets(ids(iFace, 0) + 1, 0) - offsets(ids(iFace, 0), 0);
+                if (owner->metrics.IsCartesian())
+                {
+                    geometry->VisitHostDescriptor([&](const auto &view)
+                                                  {
+                        if constexpr (!std::is_same_v<std::decay_t<decltype(view)>, CUDA::RHSGeometry>)
+                            std::fill(counts.begin(), counts.end(), view.stencil.metric.Geometry().faceRule.RowCount()); });
+                }
+                else
+                {
+                    const auto hostFaces = owner->stencil.stencilFaces.To(R::Device::Host(), context);
+                    const auto hostOffsets = owner->metrics.FaceOffsets().To(R::Device::Host(), context);
+                    const auto read = hostFaces.Read();
+                    const auto offsetsRead = hostOffsets.Read();
+                    const auto ids = read.View<R::FixedRows<1>>();
+                    const auto offsets = offsetsRead.View<R::FixedRows<1>>();
+                    for (index iFace = 0; iFace < faces; ++iFace)
+                        counts[size_t(iFace)] = offsets(ids(iFace, 0) + 1, 0) - offsets(ids(iFace, 0), 0);
+                }
                 const SpanView<const index> ruleCounts{counts.data(), index(counts.size())};
                 packages[0].emplace(CUDA::RHSFacePackages::Prepare(emptySelection, ruleCounts, controls, context, R::RowSelectionShape::AllRows(faces)));
-                packages[1].emplace(CUDA::RHSFacePackages::Prepare(owner->stencil.rhsCoreFaces, ruleCounts, controls, context, incidence.rhsRegions.coreFaces));
-                packages[2].emplace(CUDA::RHSFacePackages::Prepare(owner->stencil.rhsDependentFaces, ruleCounts, controls, context, incidence.rhsRegions.dependentFaces));
-                if (reportSetup && owner->mesh->getMPI().rank == 0)
+                packages[1].emplace(CUDA::RHSFacePackages::Prepare(owner->stencil.rhsCoreFaces, ruleCounts, controls, context, owner->stencil.rhsRegions.coreFaces));
+                packages[2].emplace(CUDA::RHSFacePackages::Prepare(owner->stencil.rhsDependentFaces, ruleCounts, controls, context, owner->stencil.rhsRegions.dependentFaces));
+                if (reportSetup && MPIInfo(owner->metrics.Communicator()).rank == 0)
                 {
                     const real seconds = std::chrono::duration<real>(std::chrono::steady_clock::now() - started).count();
                     std::fprintf(stdout, "CAUCHY_RHS_PACKAGE_SETUP faces=%lld seconds=%.9f\n",
@@ -426,9 +441,10 @@ namespace DNDS::Cauchy
         const bool hasWave = auxiliary && bool(auxiliary->cellWaveJump), hasPressure = auxiliary && bool(auxiliary->cellPressureMinimum);
         auto &lowFace = lowOrderFaceFlux ? *lowOrderFaceFlux : faceFlux;
         auto &lowOutput = lowOrderResidual ? lowOrderResidual->CoupledField().Owned() : output.CoupledField().Owned();
-        const auto &stencil = deviceFlux->geometry->HostDescriptor().stencil;
-        const auto faceShape = stencil.RHSRows(region, true, owner->metrics.NumCell()).shape;
-        const auto cellShape = stencil.RHSRows(region, false, owner->metrics.NumCell()).shape;
+        const auto shapes = deviceFlux->stencil.VisitTyped([&](const auto &stencil)
+                                                           { return std::make_pair(stencil.RHSRows(region, true, owner->metrics.NumCell()).shape,
+                                                                                   stencil.RHSRows(region, false, owner->metrics.NumCell()).shape); });
+        const auto faceShape = shapes.first, cellShape = shapes.second;
         const auto &faces = faceShape.form == R::RowSelectionForm::IndexList
                                 ? (region == CFV::ReconstructionRegion::Core ? owner->stencil.rhsCoreFaces : owner->stencil.rhsDependentFaces)
                                 : deviceFlux->emptySelection;

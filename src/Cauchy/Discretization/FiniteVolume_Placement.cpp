@@ -23,8 +23,8 @@ namespace DNDS::Cauchy
 #ifndef DNDS_USE_CUDA
         DNDS_check_throw_info(false, "CUDA spatial placement is unavailable in this build");
 #endif
-        // Resolve physics and every physical boundary before allocating any
-        // resident publication. This is not a permissive capability fallback.
+        DNDS_check_throw_info(!_data->equation.HasRANS() || _data->equation.RANS().KernelParameters().Supported(),
+                              "the RANS closure has no CUDA point kernel");
         // Copy the semantic facade, then replace numerical owners. No second
         // backend-specific public plan/workspace class is introduced. This
         // source plan stays usable. Runtime topology/control metadata remain
@@ -44,15 +44,9 @@ namespace DNDS::Cauchy
             if (solver.UsesAMG())
             {
                 solver.Validate();
-                Algebra::AmgXSettings settings;
-                settings.cycles = solver.amgxCycles;
-                placed->reconstructionAMG = CFV::ReconstructionAMGPlan::Prepare(
-                    *_data->reconstruction, context,
-                    solver.amgxStorage == "native" ? CFV::ReconstructionAMGStorage::NativeStorage
-                                                   : CFV::ReconstructionAMGStorage::PublicUpload,
-                    settings, &placed->metrics);
-                // AMG owns the projected matrix. Keep only polynomial sampling
-                // and optional WBAP data in the ordinary resident publication.
+                // AMG owns the projected matrix. The ordinary publication
+                // omits U sweep tables and shares the bounded Cartesian bank
+                // needed by arithmetic defect evaluation and other consumers.
                 options.sweeps = false;
             }
             options.retainHostPayloads = false;
@@ -75,6 +69,16 @@ namespace DNDS::Cauchy
                                        placed->reconstructionKernel == CFV::ReconstructionDeviceKernel::FP64Pipelined),
                                   "LVR requires general fp64 or production fp64Pipelined reconstruction");
             placed->reconstruction = _data->reconstruction->Place(device, context, options, &placed->metrics);
+            if (solver.UsesAMG())
+            {
+                Algebra::AmgXSettings settings;
+                settings.cycles = solver.amgxCycles;
+                placed->reconstructionAMG = CFV::ReconstructionAMGPlan::Prepare(
+                    *_data->reconstruction, context,
+                    solver.amgxStorage == "native" ? CFV::ReconstructionAMGStorage::NativeStorage
+                                                   : CFV::ReconstructionAMGStorage::PublicUpload,
+                    settings, &placed->metrics, &*placed->reconstruction);
+            }
             DNDS_check_throw_info(solver.UsesAMG() || placed->reconstruction->SupportsKernel(placed->reconstructionKernel),
                                   "requested CFV reconstruction kernel is unsupported on this device/build (legacy selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS)");
         }

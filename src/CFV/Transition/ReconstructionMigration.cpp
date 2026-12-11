@@ -108,6 +108,13 @@ namespace DNDS::CFV
                                                                               DerivedDataTransfer &transfer, DerivedDataPolicy policy, Diagnostics::SetupProgress progress, bool packRawMatricesOnHost) const
     {
         Validate();
+        DNDS_check_throw_info(MigrationMetrics().IsCartesian() == transfer.IsCartesian() && metrics.IsCartesian() == transfer.IsCartesian(),
+                              "VR redistribution geometry kind differs");
+        if (transfer.IsCartesian())
+        {
+            transfer.Record("CFV/Cartesian/VR/operators", 0, false, "rebuild bounded shared template palette for destination incidence classes");
+            return ConstructRecCoeff(std::move(metrics), Settings(), Capabilities(), std::move(progress), packRawMatricesOnHost);
+        }
         // Face-coupled and quantized normalized maps need a separate
         // correspondence/export adapter. Rebuild explicitly instead
         // of reinterpreting a partition-dependent table with equal extents.

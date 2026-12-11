@@ -1,5 +1,6 @@
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include "CFV/Detail/ReconstructionData.hpp"
+#include "CFV/Detail/CartesianReconstruction.hpp"
 #include "CFV/CPU/ReconstructionBasisKernels.hpp"
 #include "CFV/CPU/ReconstructionKernels.hpp"
 #include "DNDS/Algebra/EigenView.hpp"
@@ -52,7 +53,7 @@ namespace DNDS::CFV
             Detail::ValidateVectorBlocks(work.components, work.periodicVectorStarts);
             data.metrics.ValidateField(mean, work.components);
             DNDS_check_throw_info(boundary.plan == data.identity, "boundary quadrature values belong to another plan");
-            CheckArray(boundary.values, data.boundaryPoints.RowCount(), work.components);
+            CheckArray(boundary.values, data.Unstructured().boundaryPoints.RowCount(), work.components);
             R::TableRows::Validate(boundary.values.Layout());
             CheckRegion(data, region);
             for (const auto *source : {&input.Owned(), &input.Ghost(), &mean.Owned(), &mean.Ghost(), &boundary.values})
@@ -115,8 +116,11 @@ namespace DNDS::CFV
                                       const ReconstructionWorkspace &work, ReconstructionRegion region)
                 : data(std::move(values)), mesh(std::move(meshRead)), vectorStarts(work.periodicVectorStarts)
             {
-                const auto &rows = region == ReconstructionRegion::Core ? data->workPartition->Core() : data->workPartition->HaloDependent();
-                selection.rows.shape = region == ReconstructionRegion::All    ? R::RowSelectionShape::AllRows(data->metrics.NumCell())
+                const auto *active = data->metrics.OversetRows();
+                const auto &rows = region == ReconstructionRegion::Core            ? (active ? active->core : data->workPartition->Core())
+                                   : region == ReconstructionRegion::All && active ? active->all
+                                                                                   : data->workPartition->HaloDependent();
+                selection.rows.shape = region == ReconstructionRegion::All    ? (active ? active->allShape : R::RowSelectionShape::AllRows(data->metrics.NumCell()))
                                        : region == ReconstructionRegion::Core ? data->coreRows
                                                                               : data->dependentRows;
                 if (selection.rows.shape.form == R::RowSelectionForm::IndexList)
@@ -130,6 +134,7 @@ namespace DNDS::CFV
                 selection.all = region == ReconstructionRegion::All;
                 selection.core = region == ReconstructionRegion::Core;
                 selection.coreFirst = !selection.all || data->settings.coreFirst;
+                selection.fixedSORBlocks = data->settings.sorBlockCells > 0;
             }
             CPU::ReconstructionSweepView SweepPolicy(index components) const
             {
@@ -172,33 +177,33 @@ namespace DNDS::CFV
             HostReconstructionRead(std::shared_ptr<const Detail::ReconstructionData> values, Geom::MeshReadAccess meshRead,
                                    const ReconstructionWorkspace &work, ReconstructionRegion region, bool limiter)
                 : HostReconstructionContext(std::move(values), std::move(meshRead), work, region),
-                  offsets(data->metrics.CellFaceOffsets().Read()), neighbors(data->neighbors.Read()), rotations(data->neighborRotation.Read()),
-                  rotationActive(data->neighborRotationActive.Read())
+                  offsets(data->metrics.CellFaceOffsets().Read()), neighbors(data->Unstructured().neighbors.Read()), rotations(data->Unstructured().neighborRotation.Read()),
+                  rotationActive(data->Unstructured().neighborRotationActive.Read())
             {
                 if (limiter)
                 {
-                    faces.emplace(data->faces.Read());
-                    secondary.emplace(data->secondary->Read());
+                    faces.emplace(data->Unstructured().faces.Read());
+                    secondary.emplace(data->Unstructured().secondary->Read());
                 }
                 else
                 {
-                    boundaryOffsets.emplace(data->boundaryOffsets.Read());
-                    if (data->rawMatrixB32)
-                        matrices32.emplace(data->rawMatrixB32->Read());
+                    boundaryOffsets.emplace(data->Unstructured().boundaryOffsets.Read());
+                    if (data->Unstructured().rawMatrixB32)
+                        matrices32.emplace(data->Unstructured().rawMatrixB32->Read());
                     else
                         matrices.emplace(data->SweepMatrices().Read());
                     vectors.emplace(data->SweepVectors().Read());
                     injection.emplace(data->SweepInjection().Read());
                     if (data->settings.storage.Raw())
                     {
-                        if (data->localInverse32)
-                            inverse32.emplace(data->localInverse32->Read());
+                        if (data->Unstructured().localInverse32)
+                            inverse32.emplace(data->Unstructured().localInverse32->Read());
                         else
-                            inverse.emplace(data->localInverse->Read());
+                            inverse.emplace(data->Unstructured().localInverse->Read());
                         if (data->settings.storage.faceCoupling)
                         {
-                            faces.emplace(data->faces.Read());
-                            faceSides.emplace(data->rawFaceSide->Read());
+                            faces.emplace(data->Unstructured().faces.Read());
+                            faceSides.emplace(data->Unstructured().rawFaceSide->Read());
                         }
                     }
                 }
@@ -328,26 +333,26 @@ namespace DNDS::CFV
                                     DNDS_check_throw_info(status, "reconstruction penalty alpha must be finite and in [0,1]"); };
             const auto submit = [&](const auto &matrices, auto... inverse)
             {
-                auto operands = std::make_tuple(R::ReadAs<R::FixedRows<1>>(data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(data->neighbors),
-                                                R::ReadAs<R::FixedRows<1>>(data->boundaryOffsets), R::ReadAs<R::UniformTableRows>(matrices),
+                auto operands = std::make_tuple(R::ReadAs<R::FixedRows<1>>(data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(data->Unstructured().neighbors),
+                                                R::ReadAs<R::FixedRows<1>>(data->Unstructured().boundaryOffsets), R::ReadAs<R::UniformTableRows>(matrices),
                                                 R::ReadAs<R::UniformTableRows>(data->SweepVectors()), R::ReadAs<R::UniformTableRows>(data->SweepInjection()),
-                                                R::ReadAs<R::FixedRows<9>>(data->neighborRotation), R::ReadAs<R::FixedRows<1>>(data->neighborRotationActive), inverse...);
+                                                R::ReadAs<R::FixedRows<9>>(data->Unstructured().neighborRotation), R::ReadAs<R::FixedRows<1>>(data->Unstructured().neighborRotationActive), inverse...);
                 if (view.faceCoupling)
-                    R::SubmitArrayBatch(engine, stream, launch, std::move(reads), std::move(writes), std::tuple_cat(std::move(operands), std::make_tuple(R::ReadAs<R::FixedRows<1>>(data->faces), R::ReadAs<R::FixedRows<1>>(*data->rawFaceSide))));
+                    R::SubmitArrayBatch(engine, stream, launch, std::move(reads), std::move(writes), std::tuple_cat(std::move(operands), std::make_tuple(R::ReadAs<R::FixedRows<1>>(data->Unstructured().faces), R::ReadAs<R::FixedRows<1>>(*data->Unstructured().rawFaceSide))));
                 else
                     R::SubmitArrayBatch(engine, stream, launch, std::move(reads), std::move(writes), std::move(operands));
             };
             const auto submitSweep = [&](const auto &matrices)
             {
-                if (data->localInverse32)
-                    submit(matrices, R::ReadAs<R::UniformTableRows>(*data->localInverse32));
+                if (data->Unstructured().localInverse32)
+                    submit(matrices, R::ReadAs<R::UniformTableRows>(*data->Unstructured().localInverse32));
                 else if (view.raw)
-                    submit(matrices, R::ReadAs<R::UniformTableRows>(*data->localInverse));
+                    submit(matrices, R::ReadAs<R::UniformTableRows>(*data->Unstructured().localInverse));
                 else
                     submit(matrices);
             };
-            if (data->rawMatrixB32)
-                submitSweep(*data->rawMatrixB32);
+            if (data->Unstructured().rawMatrixB32)
+                submitSweep(*data->Unstructured().rawMatrixB32);
             else
                 submitSweep(data->SweepMatrices());
         }
@@ -395,6 +400,8 @@ namespace DNDS::CFV
     ReconstructionStorageReport VariationalReconstructionPlan::StorageReport() const
     {
         Validate();
+        if (_data && _data->IsCartesian())
+            return Detail::CartesianStorage(_data);
         if (!_data)
             return PlacementStorageReport();
         ReconstructionStorageReport result;
@@ -427,7 +434,7 @@ namespace DNDS::CFV
             else
                 result.tables.push_back({name, false, 0, 0});
         };
-#define DNDS_REC_STORAGE(name) add(#name, _data->name)
+#define DNDS_REC_STORAGE(name) add(#name, _data->Unstructured().name)
         DNDS_REC_STORAGE(moments);
         if (_data->settings.cacheDiffBase)
             DNDS_REC_STORAGE(faceBasis);
@@ -442,7 +449,7 @@ namespace DNDS::CFV
         DNDS_REC_STORAGE(neighborRotationActive);
         DNDS_REC_STORAGE(boundaryPoints);
 #undef DNDS_REC_STORAGE
-#define DNDS_REC_OPTIONAL_STORAGE(name) optional(#name, _data->name)
+#define DNDS_REC_OPTIONAL_STORAGE(name) optional(#name, _data->Unstructured().name)
         DNDS_REC_OPTIONAL_STORAGE(rawFaceSide);
         DNDS_REC_OPTIONAL_STORAGE(matrixAInvB);
         DNDS_REC_OPTIONAL_STORAGE(vectorAInvB);
@@ -471,9 +478,11 @@ namespace DNDS::CFV
     {
         Require(ReconstructionOperation::InverseDiagnostics);
         Validate();
-        DNDS_check_throw_info(_data && _data->inverseConditions, "per-cell inverse diagnostics require retained host payloads");
+        if (_data && _data->IsCartesian())
+            return Detail::CartesianInverseDiagnostics(_data, iCell);
+        DNDS_check_throw_info(_data && _data->Unstructured().inverseConditions, "per-cell inverse diagnostics require retained host payloads");
         DNDS_check_throw_info(iCell >= 0 && iCell < Metrics().NumCell(), "inverse diagnostic cell is not owned");
-        auto read = _data->inverseConditions->Read();
+        auto read = _data->Unstructured().inverseConditions->Read();
         const auto values = read.View<Runtime::FixedRows<4>>();
         return {_data->n, Eigen::Index(values(iCell, 0)), values(iCell, 3), values(iCell, 1), values(iCell, 2)};
     }
@@ -491,6 +500,9 @@ namespace DNDS::CFV
         const auto n = NRecDOF();
         DNDS_check_throw_info(components > 0 && components <= INT_MAX / n, "invalid reconstruction component count");
         Detail::ValidateVectorBlocks(components, periodicVectorStarts);
+        if (_data && _data->IsCartesian())
+            return Detail::CartesianWorkspace(_data, components, R::RowLayout::Dense(Metrics().NumCell(), n * components),
+                                              std::move(periodicVectorStarts));
         if (_device)
             return BuildDeviceWorkspace(components, R::RowLayout::Dense(PlacementOwnedRows(), n * components),
                                         std::move(periodicVectorStarts));
@@ -506,6 +518,8 @@ namespace DNDS::CFV
                                   prototype.Width() == n * components,
                               "reconstruction physical prototype width mismatch");
         Detail::ValidateVectorBlocks(components, periodicVectorStarts);
+        if (_data && _data->IsCartesian())
+            return Detail::CartesianWorkspace(_data, components, std::move(prototype), std::move(periodicVectorStarts));
         if (_device)
             return BuildDeviceWorkspace(components, std::move(prototype), std::move(periodicVectorStarts));
         return {Metrics().BuildField(prototype),
@@ -539,15 +553,19 @@ namespace DNDS::CFV
     }
     index VariationalReconstructionPlan::NumBoundaryQuadrature() const
     {
-        return _data ? _data->boundaryPoints.RowCount() : PlacementBoundaryPoints();
+        if (_data && _data->IsCartesian())
+            return _data->Cartesian()->boundaryFaces.RowCount() * _data->Cartesian()->nq;
+        return _data ? _data->Unstructured().boundaryPoints.RowCount() : PlacementBoundaryPoints();
     }
     BoundaryQuadraturePoint VariationalReconstructionPlan::GetBoundaryQuadrature(index iPoint) const
     {
         Validate();
+        if (_data && _data->IsCartesian())
+            return Detail::CartesianBoundaryPoint(_data, iPoint);
         DNDS_check_throw_info(!_device, "boundary quadrature geometry is a host setup query");
-        auto indices = _data->boundaryPoints.Read();
+        auto indices = _data->Unstructured().boundaryPoints.Read();
         const auto entry = indices.View<R::FixedRows<4>, true>()[iPoint];
-        auto geometry = Metrics()._data->faceQuadrature.Read();
+        auto geometry = Metrics()._data->Unstructured().faceQuadrature.Read();
         const auto values = geometry.View<R::FixedRows<7>>()[entry[3]];
         return {entry[0], entry[1], int(entry[2]), {values[0], values[1], values[2]}, {values[3], values[4], values[5]}};
     }
@@ -555,7 +573,7 @@ namespace DNDS::CFV
     {
         Require(ReconstructionOperation::WBAP);
         Validate();
-        DNDS_check_throw_info(!_device,
+        DNDS_check_throw_info(Device() == R::Device::Host(),
                               "build mutable characteristic transforms on the host plan, then place them on the selected backend");
         DNDS_check_throw_info(first >= 0 && count >= 0 && count <= 64, "invalid characteristic component range");
         if (count == 0)
@@ -579,7 +597,7 @@ namespace DNDS::CFV
     {
         Require(ReconstructionOperation::WBAP);
         Validate();
-        DNDS_check_throw_info(!_device, "finalize characteristic transforms before backend placement");
+        DNDS_check_throw_info(Device() == R::Device::Host(), "finalize characteristic transforms before backend placement");
         DNDS_check_throw_info(transform.validation == CharacteristicValidation::Frozen, "queued characteristics do not use host version finalization");
         transform.forwardVersion = transform.inverseVersion = 0;
         DNDS_check_throw_info(transform.plan == _identity && transform.first >= 0 && transform.count >= 0 && transform.count <= 64,
@@ -595,15 +613,20 @@ namespace DNDS::CFV
         CheckArray(transform.inverse, Metrics().NumFaceProc(), count * count);
         if (checkInverses)
         {
-            auto forward = transform.forward.Read(), inverse = transform.inverse.Read();
-            const auto left = forward.View<R::TableRows>(), right = inverse.View<R::TableRows>();
-            OMP::ForSetupRows(0, Metrics().NumFaceProc(), [&](index iFace)
-                              {
+            if (_data && _data->IsCartesian())
+                Detail::CartesianFinalizeCharacteristics(_data, transform);
+            else
+            {
+                auto forward = transform.forward.Read(), inverse = transform.inverse.Read();
+                const auto left = forward.View<R::TableRows>(), right = inverse.View<R::TableRows>();
+                OMP::ForSetupRows(0, Metrics().NumFaceProc(), [&](index iFace)
+                                  {
                 Matrix product(count, count);
                 const ConstMap L(left[iFace].data(), count, count), R(right[iFace].data(), count, count);
                 product.noalias() = L * R;
                 DNDS_check_throw_info(L.allFinite() && R.allFinite() && product.isApprox(Matrix::Identity(count, count), 1e-10),
                                       "face characteristic matrices must be finite mutual inverses"); });
+            }
         }
         transform.forwardVersion = transform.forward.Version();
         transform.inverseVersion = transform.inverse.Version();
@@ -613,6 +636,16 @@ namespace DNDS::CFV
     void VariationalReconstructionPlan::DoReconstructionIterTo(const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
                                                                const ReconstructionBoundaryValues &boundary, ReconstructionRegion region) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            SubmitReconstructionIterTo(engine, stream, mean, input, work, boundary, region, ReconstructionDeviceKernel::FP64);
+            engine.Synchronize();
+            CheckStatus(work);
+            return;
+        }
         if (_device)
         {
             R::EagerEngine engine;
@@ -629,6 +662,16 @@ namespace DNDS::CFV
                                                                       const ReconstructionBoundaryValues &boundary, const FVField &target,
                                                                       const R::Array<real> &alpha, ReconstructionRegion region) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            SubmitReconstructionIterLimitedTo(engine, stream, mean, input, work, boundary, target, alpha, region);
+            engine.Synchronize();
+            CheckStatus(work);
+            return;
+        }
         if (_device)
         {
             R::EagerEngine engine;
@@ -645,6 +688,12 @@ namespace DNDS::CFV
         ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, ReconstructionRegion region,
         ReconstructionDeviceKernel kernel) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            Validate();
+            Detail::CartesianSubmitSweep(_data, engine, stream, mean, input, work, boundary, region, kernel);
+            return;
+        }
         if (_device)
         {
             SubmitDeviceReconstructionIterTo(engine, stream, mean, input, work, boundary, region, kernel);
@@ -656,7 +705,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == R::Device::Host(),
                               "CPU reconstruction submission needs a matching host stream");
         SubmitHostSweep(engine, stream, _data,
-                        Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
+                        Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
                         mean, input, work, boundary, region, nullptr, nullptr);
     }
     void VariationalReconstructionPlan::SubmitReconstructionIterLimitedTo(
@@ -664,6 +713,12 @@ namespace DNDS::CFV
         ReconstructionWorkspace &work, const ReconstructionBoundaryValues &boundary, const FVField &target,
         const R::Array<real> &alpha, ReconstructionRegion region, ReconstructionDeviceKernel kernel) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            Validate();
+            Detail::CartesianSubmitSweep(_data, engine, stream, mean, input, work, boundary, region, kernel, &target, &alpha);
+            return;
+        }
         if (_device)
         {
             SubmitDeviceReconstructionIterLimitedTo(engine, stream, mean, input, work, boundary, target, alpha, region, kernel);
@@ -675,7 +730,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == R::Device::Host(),
                               "CPU limited reconstruction submission needs a matching host stream");
         SubmitHostSweep(engine, stream, _data,
-                        Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
+                        Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
                         mean, input, work, boundary, region, &target, &alpha);
     }
     void VariationalReconstructionPlan::DoReconstructionIterImpl(const FVField &mean, const FVField &input, ReconstructionWorkspace &work,
@@ -686,7 +741,7 @@ namespace DNDS::CFV
         Validate();
         CheckSweep(*_data, mean, input, work, boundary, region, target, alpha);
         HostReconstructionRead retained(_data,
-                                        Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
+                                        Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
                                         work, region, false);
         auto view = retained.Sweep(work.components);
         auto meanOwned = mean.Owned().Read(), recOwned = input.Owned().Read(), boundaryRead = boundary.values.Read();
@@ -720,6 +775,17 @@ namespace DNDS::CFV
                                                              const ReconstructionBoundaryValues &boundary,
                                                              ReconstructionDeviceKernel kernel) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            SubmitReconstructionIterTo(engine, stream, mean, coefficients, work, boundary, ReconstructionRegion::All, kernel);
+            SubmitCommitReconstruction(engine, stream, coefficients, work);
+            engine.Synchronize();
+            CheckStatus(work);
+            return;
+        }
         if (_device)
         {
             R::EagerEngine engine;
@@ -737,6 +803,16 @@ namespace DNDS::CFV
     }
     void VariationalReconstructionPlan::CommitReconstruction(FVField &coefficients, ReconstructionWorkspace &work) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            SubmitCommitReconstruction(engine, stream, coefficients, work);
+            engine.Synchronize();
+            CheckStatus(work);
+            return;
+        }
         if (_device)
         {
             R::EagerEngine engine;
@@ -746,7 +822,7 @@ namespace DNDS::CFV
             CheckStatus(work);
             return;
         }
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         CheckWorkspace(_data.get(), work, coefficients);
         auto source = work.temporary.Owned().Read();
         auto destination = coefficients.Owned().Write();
@@ -758,6 +834,12 @@ namespace DNDS::CFV
         R::EagerEngine &engine, const R::ExecutionStream &stream, FVField &coefficients,
         ReconstructionWorkspace &work) const
     {
+        if (_data && _data->IsCartesian())
+        {
+            Validate();
+            Detail::CartesianSubmitCommit(_data, engine, stream, coefficients, work);
+            return;
+        }
         if (_device)
         {
             SubmitDeviceCommitReconstruction(engine, stream, coefficients, work);
@@ -768,7 +850,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == R::Device::Host(),
                               "CPU reconstruction commit needs a matching host stream");
         auto mesh = std::make_shared<Geom::MeshReadAccess>(
-            Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()));
+            Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()));
         R::SubmitArrays(engine, stream, [plan = _data, mesh](R::ExecutionContext, auto source, auto destination)
                         { CPU::CommitReconstruction(source, destination); }, R::ReadAs<R::UniformTableRows>(work.temporary.Owned()), R::WriteAs<R::UniformTableRows>(coefficients.Owned()));
     }
@@ -778,6 +860,16 @@ namespace DNDS::CFV
                                                                LimiterIndicatorRef indicator, real threshold) const
     {
         const auto *indicatorArray = indicator ? &indicator->get() : nullptr;
+        if (_data && _data->IsCartesian())
+        {
+            R::EagerEngine engine;
+            const auto stream = Device() == R::Device::Host() ? engine.CreateCPUStream()
+                                                              : engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+            SubmitLimiterWBAP_3OrderTo(engine, stream, coefficients, work, order, transform, region, indicator, threshold);
+            engine.Synchronize();
+            CheckStatus(work);
+            return;
+        }
         if (_device)
         {
             R::EagerEngine engine;
@@ -791,7 +883,7 @@ namespace DNDS::CFV
         Validate();
         CheckLimiter(*_data, coefficients, work, order, transform, region, indicatorArray, threshold);
         HostReconstructionRead retained(_data,
-                                        Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
+                                        Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()),
                                         work, region, true);
         auto view = retained.Limiter(work.components, order);
         auto owned = coefficients.Owned().Read();
@@ -829,6 +921,12 @@ namespace DNDS::CFV
         LimiterIndicatorRef indicator, real threshold) const
     {
         const auto *indicatorArray = indicator ? &indicator->get() : nullptr;
+        if (_data && _data->IsCartesian())
+        {
+            Require(ReconstructionOperation::WBAP);
+            Detail::CartesianSubmitLimiter(_data, engine, stream, coefficients, work, order, transform, region, indicatorArray, threshold);
+            return;
+        }
         if (_device)
         {
             SubmitDeviceLimiterWBAP_3OrderTo(engine, stream, coefficients, work, order, transform, region, indicatorArray, threshold);
@@ -840,7 +938,7 @@ namespace DNDS::CFV
         DNDS_check_throw_info(engine.Owns(stream) && stream.Context().device == R::Device::Host(),
                               "CPU WBAP submission needs a matching host stream");
         auto retained = std::make_shared<HostReconstructionContext>(_data,
-                                                                    Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()), work, region);
+                                                                    Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux()), work, region);
         auto view = retained->LimiterPolicy(work.components, order);
         view.threshold = threshold;
         std::vector<ReadOperand> reads{R::ReadAs<R::UniformTableRows>(coefficients.Owned())};
@@ -895,7 +993,7 @@ namespace DNDS::CFV
                                 view.output = outputs[0];
                                 view.scratch = TableView(outputs[1]);
                                 const auto status = CPU::ReconstructionLimiterWBAP(view, retained->selection);
-                                DNDS_check_throw_info(status, "limiter indicator must be finite"); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::FixedRows<1>>(_data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_data->neighbors), R::ReadAs<R::FixedRows<1>>(_data->faces), R::ReadAs<R::TableRows>(*_data->secondary), R::ReadAs<R::FixedRows<9>>(_data->neighborRotation), R::ReadAs<R::FixedRows<1>>(_data->neighborRotationActive)));
+                                DNDS_check_throw_info(status, "limiter indicator must be finite"); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::FixedRows<1>>(_data->metrics.CellFaceOffsets()), R::ReadAs<R::FixedRows<1>>(_data->Unstructured().neighbors), R::ReadAs<R::FixedRows<1>>(_data->Unstructured().faces), R::ReadAs<R::TableRows>(*_data->Unstructured().secondary), R::ReadAs<R::FixedRows<9>>(_data->Unstructured().neighborRotation), R::ReadAs<R::FixedRows<1>>(_data->Unstructured().neighborRotationActive)));
     }
     void VariationalReconstructionPlan::DoLimiterWBAP_3Order(FVField &coefficients,
                                                              ReconstructionWorkspace &work, int order,
@@ -913,7 +1011,13 @@ namespace DNDS::CFV
                                                            const R::Array<index> &cells, const R::Array<real> &points,
                                                            R::Array<real> &values, int derivative) const
     {
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        if (_data && _data->IsCartesian())
+        {
+            Validate();
+            Detail::CartesianEvaluate(_data, mean, coefficients, cells, points, values, derivative);
+            return;
+        }
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         const index nv = mean.Width(), n = NRecDOF();
         DNDS_check_throw_info(derivative >= 0 && derivative <= n, "polynomial derivative ordinal outside basis");
         Metrics().ValidateField(mean, nv), Metrics().ValidateField(coefficients, n * nv);
@@ -925,7 +1029,7 @@ namespace DNDS::CFV
                           { DNDS_check_throw_info(ids(iPoint, 0) >= 0 && ids(iPoint, 0) < Metrics().NumCellProc(), "sampling cell outside prepared closure"); });
         auto mo = mean.Owned().Read(), mg = mean.Ghost().Read(), co = coefficients.Owned().Read(), cg = coefficients.Ghost().Read();
         R::PairReadView<real, R::AccessBoundsChecks, R::UniformTableRows> u{mo.View<R::UniformTableRows>(), mg.View<R::UniformTableRows>()}, rec{co.View<R::UniformTableRows>(), cg.View<R::UniformTableRows>()};
-        auto pRead = points.Read(), centRead = Metrics()._data->cellCent.Read(), scaleRead = Metrics()._data->cellScale.Read(), momentRead = _data->moments.Read();
+        auto pRead = points.Read(), centRead = Metrics()._data->Unstructured().cellCent.Read(), scaleRead = Metrics()._data->Unstructured().cellScale.Read(), momentRead = _data->Unstructured().moments.Read();
         auto output = values.Write();
         const auto p = pRead.View<R::FixedRows<3>>();
         const auto cellCent = centRead.View<R::FixedRows<3>>();
@@ -948,57 +1052,47 @@ namespace DNDS::CFV
     }
     Eigen::MatrixXd VariationalReconstructionPlan::GetCachedFaceBasis(index iFace, int side, int iQuadrature) const
     {
-        auto meshRead = Metrics()._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        if (_data && _data->IsCartesian())
+        {
+            const auto source = _data->metrics.Device() == R::Device::Host() ? _data : _data->Cartesian()->hostSource;
+            DNDS_check_throw_info(source && iFace >= 0 &&
+                                      iFace < source->metrics.NumFaceProc() && (side == 0 || side == 1),
+                                  "Cartesian basis cache query requires retained host payloads and a valid face/side");
+            auto read = VariationalReconstructionPlan(source).AcquireBasisRead();
+            return read.VisitTyped([&](const auto &basis) -> Eigen::MatrixXd
+                                   {
+                if constexpr (std::is_same_v<std::decay_t<decltype(basis)>, ReconstructionPointBasisView>)
+                {
+                    DNDS_check_throw_info(false, "Cartesian basis query received a stored basis");
+                    return {};
+                }
+                else
+                {
+                    const index cell = basis.mesh.FaceCells(iFace)[side];
+                    DNDS_check_throw_info(cell != UnInitIndex && basis.IsActive(cell) &&
+                                              iQuadrature >= 0 && iQuadrature < basis.facePoints,
+                                          "Cartesian basis query requires an active face parent and valid quadrature ordinal");
+                    Eigen::MatrixXd result(basis.cachedDerivatives, basis.modes);
+                    const auto row = basis.PrepareFaceRow(cell, iFace * basis.facePoints + iQuadrature, side, basis.cachedDerivatives);
+                    for (int mode = 0; mode < basis.modes; ++mode)
+                        for (int derivative = 0; derivative < basis.cachedDerivatives; ++derivative)
+                            result(derivative, mode) = basis.EvaluateFaceRow(cell, row, derivative, mode);
+                    return result;
+                } });
+        }
+        auto meshRead = Metrics()._data->Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         DNDS_check_throw_info(Settings().cacheDiffBase && iFace >= 0 && iFace < Metrics().NumFaceProc() && (side == 0 || side == 1),
                               "basis cache disabled or face/side outside prepared data");
         DNDS_check_throw_info(meshRead.HostView().FaceCells(iFace)[side] != UnInitIndex, "exterior face parent has no basis cache");
         const auto parents = meshRead.HostView().FaceCells(iFace);
         DNDS_check_throw_info(parents[0] < Metrics().NumCell() || (parents[1] != UnInitIndex && parents[1] < Metrics().NumCell()),
                               "face basis outside owned cell stencils was not prepared");
-        auto offsets = Metrics()._data->faceOffsets.Read();
+        auto offsets = Metrics()._data->Unstructured().faceOffsets.Read();
         const auto offset = offsets.View<R::FixedRows<1>>();
         const index begin = offset(iFace, 0), end = offset(iFace + 1, 0);
         DNDS_check_throw_info(iQuadrature >= 0 && iQuadrature < end - begin, "basis cache quadrature outside face");
-        auto read = _data->faceBasis.Read();
+        auto read = _data->Unstructured().faceBasis.Read();
         const auto view = read.View<R::TableRows>();
         return ConstMap(view[2 * (begin + iQuadrature) + side].data(), _data->cachedDerivatives, NRecDOF());
-    }
-    ReconstructionBasisRead::ReconstructionBasisRead(std::shared_ptr<const Detail::ReconstructionData> data)
-        : _data(std::move(data)), _geometry(_data->metrics.AcquireRead()), _moments(_data->moments.Read()),
-          _meshRead(std::make_shared<Geom::MeshReadAccess>(_data->metrics._data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux())))
-    {
-        if (_data->settings.cacheDiffBase)
-        {
-            _basis.emplace(_data->faceBasis.Read());
-            _basisView = _basis->View<R::TableRows>();
-        }
-        // Freeze plain pointers once while the enclosing read scopes pin both
-        // metadata and allocations. Face queries acquire no new Array views.
-        _momentView = _moments.View<R::TableRows>();
-        _evaluation = {_basisView, _momentView, _geometry.HostView(),
-                       _meshRead->HostView(), _data->metrics.Dimension(),
-                       _data->settings.maxOrder, _data->n,
-                       _data->cachedDerivatives};
-    }
-    ReconstructionBasisHostView ReconstructionBasisRead::HostView() const
-    {
-        DNDS_check_throw_info(bool(_basis), "face basis caching was disabled");
-        return {_basisView, _geometry.HostView().faceOffsets, _data->n, _data->cachedDerivatives};
-    }
-    Math::ReconstructionBasisView ReconstructionBasisRead::FaceBasis(index face, int side, index point,
-                                                                     int derivativeOrder, Math::SmallMatrix &scratch) const
-    {
-        return CPU::EvaluateFaceBasis(EvaluationView(), face, side, point,
-                                      derivativeOrder, scratch);
-    }
-    const ReconstructionBasisEvaluationView &ReconstructionBasisRead::EvaluationView() const
-    {
-        return _evaluation;
-    }
-    ReconstructionBasisRead VariationalReconstructionPlan::AcquireBasisRead() const
-    {
-        Validate();
-        DNDS_check_throw_info(_data, "host basis read requires retained host payloads");
-        return ReconstructionBasisRead(_data);
     }
 }

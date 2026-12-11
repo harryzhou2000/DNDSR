@@ -5,6 +5,7 @@
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "Cauchy/Implicit/PositivityReduction.hpp"
+#include "Cauchy/Discretization/CellKernelViews.hpp"
 
 namespace DNDS::Cauchy::CUDA
 {
@@ -111,6 +112,45 @@ namespace DNDS::Cauchy::CUDA
     /// Local integral of abs(rate-reference) or its square. An unbound empty
     /// reference omits subtraction. No payload staging or host observation.
     void MeasureRateNorm(Runtime::ExecutionContext, NonlinearCells, LinearReadRows rate,
+                         LinearReadRows reference, int normOrder,
+                         NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate = {});
+    template <class Cells>
+    void AssembleDefect(Runtime::ExecutionContext, Cells, LinearReadRows mean,
+                        LinearReadRows residual, LinearReadRows constant, LinearWriteRows output,
+                        NonlinearSelection, real inverseDt, real rhsScale, int normOrder, bool measureNorm,
+                        NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, PhysicalAccumulationKind accumulation = PhysicalAccumulationKind::Identity);
+    template <class Cells>
+    void PrepareSpectralPseudoTime(Runtime::ExecutionContext, Cells, LinearReadRows spectral, LinearReadRows smoothScale,
+                                   LinearWriteRows inverseTau, real cfl);
+    template <class Cells>
+    void PressureGaugeSum(Runtime::ExecutionContext, Cells, LinearReadRows candidate,
+                          NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template <class Cells>
+    void ShiftPressure(Runtime::ExecutionContext, Cells, LinearWriteRows candidate, real offset, LinearReadRows integral = {});
+    template <class Cells>
+    void PreparePseudoTime(Runtime::ExecutionContext, Cells, LinearReadRows mean,
+                           LinearWriteRows defect, LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau,
+                           LinearWriteRows alpha, PseudoTimeParameters,
+                           NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template <class Cells>
+    void ApplyAgreedRHSAlpha(Runtime::ExecutionContext, Cells, LinearReadRows alpha, LinearWriteRows inverseTau,
+                             LinearWriteRows defect, real minimum, AlphaReduction, bool compressRHS);
+    template <class Cells>
+    void ApplyCorrection(Runtime::ExecutionContext, Cells, LinearReadRows mean, LinearReadRows increment,
+                         LinearWriteRows candidate, CorrectionParameters,
+                         NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template <class Cells>
+    void ScaleRateByVolume(Runtime::ExecutionContext, Cells, LinearReadRows input,
+                           LinearWriteRows output, bool multiply);
+    template <class Cells>
+    void AssembleEquation(Runtime::ExecutionContext, Cells, LinearReadRows mean,
+                          LinearReadRows residual, LinearWriteRows output, LinearWriteRows rate,
+                          real inverseDt, real rhsScale, PhysicalAccumulationKind accumulation = PhysicalAccumulationKind::Identity);
+    template <class Cells>
+    void MeasureMeanState(Runtime::ExecutionContext, Cells, LinearReadRows mean,
+                          NonlinearSummaryOutput scratch, NonlinearSummaryOutput result);
+    template <class Cells>
+    void MeasureRateNorm(Runtime::ExecutionContext, Cells, LinearReadRows rate,
                          LinearReadRows reference, int normOrder,
                          NonlinearSummaryOutput scratch, NonlinearSummaryOutput result, LinearReadRows rawACMRate = {});
 }

@@ -30,6 +30,7 @@ namespace DNDS::Geom
 
 namespace DNDS::Cauchy
 {
+    class PreparedDomainGeometry;
     class DomainExecutionContext;
     class OutputStaging;
     struct QueuedEvaluationDependency;
@@ -182,12 +183,14 @@ namespace DNDS::Cauchy
         struct Data;
         struct LimitedVRGeometry;
         struct LimitedVRWorkspace;
+        template <class GeometryView>
         struct MatrixFreeJacobian;
+        template <class GeometryView>
         struct JacobianData;
         struct PositivityWorkspace;
         std::shared_ptr<const Data> _data;
         explicit FiniteVolume(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
-        FiniteVolume(ssp<Geom::UnstructuredMesh>, const DomainSettings &, const EquationSystem &,
+        FiniteVolume(PreparedDomainGeometry, const DomainSettings &, const EquationSystem &,
                      Diagnostics::SetupProgress, std::optional<CFV::FiniteVolumePlan>,
                      std::optional<CFV::VariationalReconstructionPlan> = {}, const FiniteVolume *source = nullptr,
                      CFV::DerivedDataTransfer *transfer = nullptr);
@@ -675,6 +678,8 @@ namespace DNDS::Cauchy
             OptionalRef<const AuxiliaryValues> auxiliary = {}, OptionalRef<Runtime::Array<real>> sourceDerivative = {}) const;
         void AddSource(const EquationDofs &state, EquationDofs &residual,
                        const ReconstructionState &reconstruction, Workspace &workspace, real time = 0) const;
+        /// Domain-local slots in the same order used by JacobianSample.
+        std::vector<std::vector<index>> JacobianColumns() const;
         /// Allocate a fixed cell-face-cell matrix stencil using the prototype's
         /// native row space. No payload is copied from the prototype. Evaluated
         /// mode omits off-diagonal storage; PrepareJacobian supplies its frozen
@@ -714,6 +719,11 @@ namespace DNDS::Cauchy
                              std::optional<JacobianContext> context = std::nullopt) const;
         FiniteVolume(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const EquationSystem &equation,
                      Diagnostics::SetupProgress progress = {});
+        /// Shared setup with explicit Cartesian physical-solid activity or the
+        /// existing unstructured no-hole geometry. Numerical dispatch remains
+        /// below this facade; a new geometry never selects another schedule.
+        FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
+                     Diagnostics::SetupProgress progress = {});
         /// Construct a detached destination with fresh routing and workspaces.
         FiniteVolume Redistribute(CFV::DerivedDataTransfer &, CFV::DerivedDataPolicy,
                                   Runtime::ExecutionContext, Diagnostics::SetupProgress = {}) const;
@@ -742,9 +752,13 @@ namespace DNDS::Cauchy
         const DomainSettings &Settings() const;
         /// Whether an active boundary on any domain rank fixes ACM pressure.
         bool HasPressureBoundary() const;
+        /// Resolved BC semantics shared by domain component/gauge admission.
+        bool IsPressureAnchorZone(int zone) const;
         /// Variational-only polynomial publication. P0 and explicit P1 return
         /// an empty borrow and construct no hidden Taylor/VR plan.
         OptionalRef<const CFV::VariationalReconstructionPlan> PolynomialReconstruction() const;
+        const PreparedDomainGeometry &PreparedGeometry() const;
+        /// Checked access to the unstructured specialization.
         const Geom::UnstructuredMesh &Mesh() const;
         /// Managed host geometry access for setup/reporting operators. Retains
         /// the mesh generation and requested arrays; no unmanaged borrow escapes.
@@ -970,6 +984,10 @@ namespace DNDS::Cauchy
         /// numerical CPU/CUDA dispatch does not alter the enclosing schedule.
         MeanGradients BuildMeanGradientsImpl(EquationDofs &, OptionalRef<Workspace>) const;
         void EnsureMeanGradientWorkspace(EquationDofs &, Workspace &) const;
+        /// CFV preserves inactive outputs. Cauchy publishes neutral auxiliary
+        /// gradient rows without reading solid states; all-active plans skip it.
+        void SubmitInactiveGradientRows(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                        Runtime::Array<real> &) const;
         void SubmitMeanGradientRows(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                     const EquationDofs &, MeanGradients &, CFV::ReconstructionRegion,
                                     OptionalRef<CFV::FVField> barthOutput = {}) const;
@@ -993,9 +1011,9 @@ namespace DNDS::Cauchy
                                          AuxiliaryPreparation &) const;
         /// Established fixed perfect-gas Roe leaf selected by the equation
         /// Jacobian resolver. It is not a second public state API.
-        void PrepareFlow5Jacobian(const CFV::FVField &state, const AuxiliaryValues &auxiliary,
+        void PrepareFlow5Jacobian(const EquationDofs &state, const AuxiliaryValues &auxiliary,
                                   const Runtime::Array<real> &inversePseudoTime, LinearProblemContext &output,
-                                  JacobianPreparation controls, real time, OptionalRef<IterationChecks> checks) const;
+                                  JacobianPreparation controls, real time, const JacobianContext &context) const;
         /// @see docs/architecture/CauchyDispatch.md (CUDA flux Jacobian).
         void PrepareDeviceJacobian(const EquationDofs &, const AuxiliaryValues &, const Runtime::Array<real> &inversePseudoTime,
                                    LinearProblemContext &, JacobianPreparation, real time, const JacobianContext &) const;
@@ -1023,7 +1041,7 @@ namespace DNDS::Cauchy
                                        const JacobianContext &context,
                                        const Runtime::Array<real>::WriteLease &diagonal, DiagonalStorage storage,
                                        real scale, PointEvaluator &evaluator,
-                                       OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization = {}, bool rowMajorBlocks = false) const;
+                                       OptionalRef<const EquationFVDetail::MeanLinearizationOutput> linearization = {}, bool rowMajorBlocks = false, JacobianAssemblyMap mapping = {}) const;
         index PrepareFaceCharacteristicMatrices(const EquationDofs &state,
                                                 Runtime::Array<real> &forward,
                                                 Runtime::Array<real> &inverse,

@@ -69,8 +69,8 @@ namespace
         const auto context = nonDefaultStream.Context();
         auto faceRows = Table<I>(cells, 0, [](I, I)
                                  { return I(0); });
-        auto offsets = Table<C::LocalIndex>(cells + 1, 1, [](I i, I)
-                                            { return 2 * i; });
+        auto offsets = Table<DNDS::CFV::LocalIndex>(cells + 1, 1, [](I i, I)
+                                                    { return 2 * i; });
         auto basis = Table<real>(2 * cells, old.modes, [](I q, I mode)
                                  { return (q % 2 ? -1. : 1.) / (mode + 1); });
         R::Array<real> points(R::RowLayout::Dense(0, 3)), empty(R::RowLayout::Dense(0, 0)),

@@ -6,6 +6,11 @@
 #include "DNDS/Core/NumericalStatus.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 
+namespace DNDS::CFV
+{
+    class FiniteVolumePlan;
+}
+
 namespace DNDS::Cauchy
 {
     class IterationChecks;
@@ -16,7 +21,7 @@ namespace DNDS::Cauchy
      * physically invalid mean is an ordinary InvalidState result, allowing a
      * controller's explicit step rejection; shape/residency misuse still fails
      * at the host wrapper. CPU includes mixture/segmented layouts, CUDA only
-     * combined AoS perfect-gas flow5/SA/2EQ. Caller supplies its matching physics
+     * combined AoS ACM flow4 or perfect-gas flow5 with optional RANS. Caller supplies its matching physics
      * policy, serializes evaluations, and agrees acceptance on the domain comm.
      */
     class MeanStateCheck
@@ -30,6 +35,9 @@ namespace DNDS::Cauchy
         /// skips an intentionally unused row; shape/device are checked once.
         MeanStateCheck(Algebra::DofSpace, AdmissibilityPolicy, Runtime::ExecutionContext,
                        std::optional<Runtime::Array<uint8_t>> activeRows = std::nullopt);
+        /// Mesh means use the exact retained FV activity publication. No copied
+        /// mask is allocated; the acquired read remains alive through execution.
+        MeanStateCheck(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext);
         void Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, IterationChecks &) const;
         NumericalStatus Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
     };

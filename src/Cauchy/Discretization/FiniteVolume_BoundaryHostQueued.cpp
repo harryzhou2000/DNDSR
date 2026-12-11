@@ -134,8 +134,11 @@ namespace DNDS::Cauchy
             for (const auto &location : pin->coefficients) coefficients.push_back(block(location, pin->coefficientFirst));
             for (const auto &location : pin->targets)
                 targets.push_back({outputs[location.physicalField], location.firstComponent, location.componentNumber});
-            CPU::BoundaryTraceRequest request;
-            request.stencil = pin->stencil.View();
+            pin->stencil.VisitTyped([&](const auto &stencil)
+            {
+            using Stencil = std::decay_t<decltype(stencil)>;
+            CPU::BoundaryTraceRequestT<Stencil> request;
+            request.stencil = stencil;
             request.faces = pin->faces.View<R::FixedRows<1>>();
             request.means = {means.data(), index(means.size())};
             request.coefficients = {coefficients.data(), index(coefficients.size())};
@@ -145,7 +148,7 @@ namespace DNDS::Cauchy
             request.polynomial = bool(pin->basis);
             request.allowPointFallback = pin->owner->settings.numerics.positivity || pin->owner->settings.numerics.faceFallback;
             request.thermal = pin->thermal.View();
-            if (pin->basis) request.basis = pin->basis->EvaluationView();
+            if (pin->basis) request.basis = ReadStencilHostBasis<Stencil>(*pin->basis);
             if (pin->ransMean)
             {
                 const auto &rans = pin->owner->equation.RANS();
@@ -174,7 +177,7 @@ namespace DNDS::Cauchy
             fill();
             if (pin->primitiveOutput >= 0)
             {
-                CPU::PrimitiveBoundaryRequest primitive;
+                CPU::PrimitiveBoundaryRequestT<Stencil> primitive;
                 primitive.stencil = request.stencil;
                 primitive.faces = request.faces;
                 primitive.means = request.means;
@@ -186,7 +189,8 @@ namespace DNDS::Cauchy
                 primitive.flowFirst = pin->flowFirst;
                 primitive.time = time;
                 RequireNumericalSuccess(CPU::FillPrimitiveBoundary(primitive, conditions), "queued primitive center boundary");
-            } }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellMeans() : owner->deviceEmpty)));
+            }
+            }); }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellMeans() : owner->deviceEmpty)));
         EndQueuedPhase(engine, stream, timing);
     }
 }

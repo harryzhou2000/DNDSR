@@ -32,7 +32,8 @@ namespace DNDS::CFV::Detail
         {
             using MatrixRows = R::FixedRows<N * N>;
             using InverseRows = R::FixedRows<Triangle ? N *(N + 1) / 2 : N * N>;
-            Table<index, R::FixedRows<1>> offsets, neighbors, faces, boundaryOffsets;
+            Table<LocalIndex, R::FixedRows<1>> offsets, faces, boundaryOffsets;
+            Table<index, R::FixedRows<1>> neighbors;
             Table<uint8_t, R::FixedRows<1>> rotationActive, faceSide;
             Table<Storage, MatrixRows> matrices;
             Table<Storage, R::FixedRows<N>> vectors, injection;

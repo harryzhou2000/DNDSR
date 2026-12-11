@@ -1,135 +1,370 @@
-#include "Cauchy/Core/ConnectedPressureGauge.hpp"
-#include "Cauchy/Implicit/ACMPressureGauge.hpp"
-#include <set>
-#include <tuple>
+#include "ConnectedPressureGauge.hpp"
+#include "PressureComponents.hpp"
+#include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 
 namespace DNDS::Cauchy
 {
-    std::unique_ptr<ConnectedPressureGauge> ConnectedPressureGauge::Rebound(const std::vector<std::unique_ptr<Domain>> &next) const
+    namespace R = Runtime;
+    namespace
     {
-        auto result = std::make_unique<ConnectedPressureGauge>(*this);
-        for (auto &component : result->_components)
-            if (const auto &anchor = next.at(size_t(component.domains.front())))
-                component.measurement.emplace(anchor->_problem.finiteVolume.Metrics(), *anchor->_problem.admissibility,
-                                              anchor->_execution.ComputeStream().Context(), anchor->_problem.finiteVolume.Reductions());
-        // Preserve the datum. Construction must not project or change any of
-        // the active/accepted fields at this already-published boundary.
-        return result;
-    }
-    ConnectedPressureGauge::ConnectedPressureGauge(const SimulationConfig &config, const DomainPlacement &placement,
-                                                   const std::vector<std::unique_ptr<Domain>> &domains)
-        : _placement(placement), _domains(domains)
-    {
-        std::map<std::string, index> ids;
-        for (index i = 0; i < placement.DomainNumber(); ++i)
-            ids.emplace(placement.Group(i).name, i);
-        std::set<std::tuple<index, int, index, int>> patches;
-        for (const auto &edge : config.Interfaces())
+        using Key = std::pair<index, index>;
+        struct Sum
         {
-            const auto donor = ids.at(edge.donor);
-            if (config.Domains()[donor].settings.equation.system == "incompressibleACM")
-                patches.emplace(donor, edge.donorZone, ids.at(edge.receiver), edge.receiverZone);
-        }
-        if (patches.empty())
-            return;
-
-        std::vector<std::vector<index>> neighbors(domains.size());
-        for (const auto &[a, zoneA, b, zoneB] : patches)
-        {
-            DNDS_check_throw_info(patches.count({b, zoneB, a, zoneA}), "one-way ACM pressure coupling requires a qualified gauge policy");
-            neighbors[a].push_back(b);
-        }
-        std::vector<int> referenced(domains.size());
-        for (auto i : placement.LocalDomains())
-            referenced[i] = domains[i]->Discretization().HasPressureBoundary();
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{referenced.data(), referenced.size()}, placement.Control());
-
-        std::vector<bool> visited(domains.size());
-        for (index i = 0; i < placement.DomainNumber(); ++i)
-        {
-            if (visited[i] || neighbors[i].empty())
-                continue;
-            Component component{{i}, {}};
-            visited[i] = true;
-            bool physical = false;
-            for (size_t cursor = 0; cursor < component.domains.size(); ++cursor)
+            real integral = 0, volume = 0;
+            real lower = std::numeric_limits<real>::max(), upper = -std::numeric_limits<real>::max();
+            void Add(real target)
             {
-                const auto member = component.domains[cursor];
-                physical |= bool(referenced[member]);
-                for (auto neighbor : neighbors[member])
-                    if (!visited[neighbor])
-                    {
-                        component.domains.push_back(neighbor);
-                        visited[neighbor] = true;
-                    }
+                lower = std::min(lower, target);
+                upper = std::max(upper, target);
             }
-            if (physical)
-                continue;
-            if (auto &anchor = domains[i])
-                component.measurement.emplace(anchor->_problem.finiteVolume.Metrics(), *anchor->_problem.admissibility,
-                                              anchor->_execution.ComputeStream().Context(), anchor->_problem.finiteVolume.Reductions());
-            _components.push_back(std::move(component));
+        };
+
+        // One request per local free component. A hash owner collects only
+        // that component's contributing ranks. The reverse route sends the
+        // reduction to the same participants, including non-anchor domains.
+        class Reduction
+        {
+            std::shared_ptr<R::CommunicationContext> context;
+            std::optional<R::RowTransferPlan> route;
+            std::vector<index> slots;
+            index count = 0, global = 0;
+
+        public:
+            Reduction(const DomainPlacement &placement, const std::vector<Key> &keys)
+                : context(placement.ControlContext())
+            {
+                const auto size = placement.Size();
+                std::vector<std::vector<index>> targets(size);
+                R::Array<index> ids(R::RowLayout::Dense(keys.size(), 2));
+                {
+                    auto write = ids.Write();
+                    for (size_t i = 0; i < keys.size(); ++i)
+                    {
+                        const auto [d, cell] = keys[i];
+                        uint64_t hash = (uint64_t(cell) ^ ((uint64_t(d) + 1) * 0x9e3779b97f4a7c15ULL));
+                        hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                        hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebULL;
+                        targets[(hash ^ (hash >> 31)) % size].push_back(i);
+                        write.View()(i, 0) = d;
+                        write.View()(i, 1) = cell;
+                    }
+                }
+                auto batch = R::SparseBatchExchange::Build(context, ids.RowCount(), std::move(targets));
+                auto received = batch.Exchange(ids);
+                auto read = received.Read();
+                std::map<Key, index> owners;
+                for (index i = 0; i < received.RowCount(); ++i)
+                {
+                    const Key key{read.View()(i, 0), read.View()(i, 1)};
+                    slots.push_back(owners.emplace(key, index(owners.size())).first->second);
+                }
+                count = index(owners.size());
+                global = MPI::AllreduceValue<MPI::Reduction::Sum>(count, placement.Control());
+                if (global > 1)
+                    route = batch.Route();
+            }
+            bool Empty() const { return global == 0; }
+            void Apply(std::vector<Sum> &values, bool checkTargets) const
+            {
+                if (!global)
+                    return;
+                if (global == 1)
+                {
+                    Sum s = values.empty() ? Sum{} : values.front();
+                    real pair[]{s.integral, s.volume};
+                    MPI_Allreduce(MPI_IN_PLACE, pair, 2, MPI_DOUBLE, MPI_SUM, context->Communicator());
+                    s.integral = pair[0];
+                    s.volume = pair[1];
+                    if (checkTargets)
+                    {
+                        real bounds[]{s.lower, -s.upper};
+                        MPI_Allreduce(MPI_IN_PLACE, bounds, 2, MPI_DOUBLE, MPI_MIN, context->Communicator());
+                        s.lower = bounds[0];
+                        s.upper = -bounds[1];
+                    }
+                    if (!values.empty())
+                        values.front() = s;
+                    return;
+                }
+                R::Array<real> local(R::RowLayout::Dense(values.size(), 4)), incoming(R::RowLayout::Dense(slots.size(), 4));
+                const auto pack = [](auto view, index i, const Sum &s)
+                {
+                    view(i, 0) = s.integral;
+                    view(i, 1) = s.volume;
+                    view(i, 2) = s.lower;
+                    view(i, 3) = s.upper;
+                };
+                {
+                    auto write = local.Write();
+                    for (size_t i = 0; i < values.size(); ++i)
+                        pack(write.View(), i, values[i]);
+                }
+                const auto exchange = [](const R::RowTransferPlan &plan, const auto &from, auto &to)
+                {
+                    R::PayloadPlan(plan, from.Layout(), to.Layout(), R::ElementSchema::For<real>())
+                        .Bind(from, to, R::TransferTransport::Direct, {R::TransferMode::Transient})
+                        .Begin()
+                        .Wait();
+                };
+                exchange(*route, local, incoming);
+                std::vector<Sum> sums(count);
+                {
+                    auto read = incoming.Read();
+                    const auto v = read.View();
+                    for (size_t i = 0; i < slots.size(); ++i)
+                    {
+                        auto &s = sums[slots[i]];
+                        s.integral += v(i, 0);
+                        s.volume += v(i, 1);
+                        s.lower = std::min(s.lower, v(i, 2));
+                        s.upper = std::max(s.upper, v(i, 3));
+                    }
+                }
+                {
+                    auto write = incoming.Write();
+                    for (size_t i = 0; i < slots.size(); ++i)
+                        pack(write.View(), i, sums[slots[i]]);
+                }
+                exchange(route->Reverse(), incoming, local);
+                auto read = local.Read();
+                const auto v = read.View();
+                for (size_t i = 0; i < values.size(); ++i)
+                    values[i] = {v(i, 0), v(i, 1), v(i, 2), v(i, 3)};
+            }
+        };
+
+        void Offset(EquationDofs &state, const std::vector<index> &slots, const std::vector<real> &delta)
+        {
+            if (slots.empty())
+                return;
+            const auto flow = state.LocateBlock("flow");
+            auto write = state.PhysicalField(flow.physicalField).Owned().Write();
+            const auto values = write.View<R::UniformTableRows>();
+            DNDS_check_throw_info(values.RowCount() == index(slots.size()), "pressure publication changed row order");
+            for (size_t row = 0; row < slots.size(); ++row)
+                if (slots[row] >= 0)
+                    values(row, flow.firstComponent + 3) += delta[slots[row]];
         }
-        Project(Phase::Initial);
+
+        real Decode(index bits)
+        {
+            static_assert(sizeof(real) == sizeof(index));
+            real result;
+            std::memcpy(&result, &bits, sizeof(result));
+            return result;
+        }
     }
 
-    void ConnectedPressureGauge::Project(Phase phase, int stage)
+    struct ConnectedPressureGauge::Data
     {
-        using NonlinearOperatorDetail::SubmitPressureOffset;
-        const auto state = [phase, stage](Domain &domain) -> EquationDofs &
+        struct Local
+        {
+            Domain *domain = nullptr;
+            std::vector<index> cells, centers, points;
+        };
+        DomainPlacement placement;
+        std::vector<Local> local;
+        std::vector<Key> keys;
+        std::vector<std::optional<real>> configured;
+        std::vector<real> targets;
+        std::shared_ptr<const Reduction> reduce;
+        Data(const DomainPlacement &p, const std::vector<std::unique_ptr<Domain>> &domains,
+             std::vector<std::optional<real>> requested)
+            : placement(p), local(domains.size()), configured(std::move(requested))
+        {
+            std::map<Key, index> slots;
+            for (auto d : placement.LocalDomains())
+            {
+                auto &domain = *domains[d];
+                if (!domain._state.pressureComponents)
+                    continue;
+                auto &map = local[d];
+                map.domain = &domain;
+                auto input = domain._state.pressureComponents->Read();
+                const auto rows = input.View();
+                map.cells.assign(rows.RowCount(), -1);
+                for (index cell = 0; cell < rows.RowCount(); ++cell)
+                {
+                    if (rows(cell, 0) < 0 || rows(cell, 2))
+                        continue;
+                    const Key key{rows(cell, 0), rows(cell, 1)};
+                    auto [slot, added] = slots.emplace(key, index(keys.size()));
+                    if (added)
+                    {
+                        keys.push_back(key);
+                        targets.push_back(Decode(rows(cell, 3)));
+                    }
+                    map.cells[cell] = slot->second;
+                }
+                const auto packet = [&](const auto &points, auto &indices)
+                {
+                    for (const auto &point : points)
+                        indices.push_back(point.interface ? map.cells.at(point.cell) : -1);
+                };
+                if (domain.Discretization().HasInterfaces())
+                {
+                    packet(domain.Discretization().BoundaryFaces(), map.centers);
+                    packet(domain.Discretization().BoundaryPoints(), map.points);
+                }
+            }
+            reduce = std::make_shared<Reduction>(placement, keys);
+        }
+    };
+
+    ConnectedPressureGauge::ConnectedPressureGauge(const SimulationConfig &config, const DomainPlacement &placement,
+                                                   const std::vector<std::unique_ptr<Domain>> &domains, const std::vector<InterfaceDonorRow> &samples)
+    {
+        std::vector<std::optional<real>> requested;
+        bool enabled = false;
+        for (const auto &domain : config.Domains())
+        {
+            enabled |= domain.settings.connectedPressure;
+            requested.push_back(domain.settings.equation.acmPressureMean);
+        }
+        if (!enabled)
+            return;
+        const auto membership = Pressure::Resolve(config, placement, domains, samples);
+        for (auto d : placement.LocalDomains())
+        {
+            if (!config.Domains()[d].settings.connectedPressure)
+                continue;
+            const auto &rows = membership[d];
+            auto &table = domains[d]->_state.pressureComponents.emplace(R::RowLayout::Dense(rows.size(), 4));
+            auto write = table.Write();
+            for (size_t i = 0; i < rows.size(); ++i)
+            {
+                write.View()(i, 0) = rows[i].domain;
+                write.View()(i, 1) = rows[i].cell;
+                write.View()(i, 2) = rows[i].referenced;
+                write.View()(i, 3) = 0;
+            }
+        }
+        _data = std::make_shared<Data>(placement, domains, std::move(requested));
+        Project(Phase::Initial, 0);
+    }
+
+    std::unique_ptr<ConnectedPressureGauge> ConnectedPressureGauge::Rebound(const std::vector<std::unique_ptr<Domain>> &domains) const
+    {
+        auto next = std::unique_ptr<ConnectedPressureGauge>(new ConnectedPressureGauge());
+        if (_data)
+            next->_data = std::make_shared<Data>(_data->placement, domains, _data->configured);
+        return next;
+    }
+
+    std::unique_ptr<ConnectedPressureGauge> ConnectedPressureGauge::PrepareRestart(Candidates &candidates, bool resume) const
+    {
+        auto next = std::unique_ptr<ConnectedPressureGauge>(new ConnectedPressureGauge());
+        if (_data)
+        {
+            next->_data = std::make_shared<Data>(*_data);
+            next->Project(resume ? Phase::Resume : Phase::Means, 0, &candidates);
+        }
+        return next;
+    }
+
+    void ConnectedPressureGauge::Project(Phase phase, int stage, Candidates *candidates)
+    {
+        if (!_data || _data->reduce->Empty())
+            return;
+        auto &data = *_data;
+        const auto state = [&](Domain &domain) -> EquationDofs &
         {
             if (phase == Phase::Stage)
                 return domain._state.timeStepper->GroupState(*domain._state.stageGroup, domain._state.trial, stage);
             return phase == Phase::Initial ? domain._state.accepted : domain._state.trial;
         };
-        for (const auto &component : _components)
+        const auto records = [&](index d) -> R::Array<index> &
         {
-            const auto anchorId = component.domains.front();
-            real offset = 0;
-            if (auto &anchor = _domains[anchorId])
-            {
-                const real mean = component.measurement->PressureMean(anchor->_execution.Engine(), anchor->_execution.ComputeStream(), state(*anchor));
-                const auto requested = anchor->_problem.finiteVolume.Settings().equation.acmPressureMean;
-                if (phase == Phase::Initial)
-                    anchor->_state.pressureGauge = std::make_shared<real>(requested.value_or(mean));
-                // A means-only load chooses a fresh target unless explicitly configured.
-                const real target = phase == Phase::RestartMeans ? requested.value_or(mean) : *anchor->_state.pressureGauge;
-                offset = target - mean;
-            }
-            MPI_Bcast(&offset, 1, MPI_DOUBLE, _placement.SimulationRank(anchorId, 0), _placement.Control());
-            if (!offset)
+            if (candidates)
+                return (*candidates)[d]->PressureComponents();
+            return *data.local[d].domain->_state.pressureComponents;
+        };
+        std::vector<Sum> sums(data.keys.size());
+        for (auto d : data.placement.LocalDomains())
+        {
+            const auto &map = data.local[d];
+            if (!map.domain)
                 continue;
-            for (auto i : component.domains)
-                if (auto &domain = _domains[i])
+            auto &domain = *map.domain;
+            domain._execution.Synchronize();
+            auto &field = state(domain);
+            const auto flow = field.LocateBlock("flow");
+            const auto values = field.PhysicalField(flow.physicalField).Owned().Read();
+            const auto means = values.View<R::UniformTableRows>();
+            const auto geometry = domain.Discretization().Metrics().AcquireRead();
+            std::optional<R::Array<index>::ReadLease> archive;
+            if (phase == Phase::Resume)
+                archive.emplace(records(d).Read());
+            geometry.VisitCells([&](auto cells)
+                                {
+                for (size_t row=0;row<map.cells.size();++row)
                 {
-                    auto &engine = domain->_execution.Engine();
-                    const auto &lane = domain->_execution.ComputeStream();
-                    SubmitPressureOffset(engine, lane, state(*domain), offset);
-                    if (phase == Phase::Initial)
-                        SubmitPressureOffset(engine, lane, domain->_state.trial, offset);
-                    if (phase == Phase::Stage)
-                        ShiftReceiver(*domain, stage, offset);
-                    else
-                        lane.Record().WaitHost();
-                }
+                    const auto slot=map.cells[row];
+                    if (slot<0) continue;
+                    if (archive) sums[slot].Add(Decode(archive->View()(row,3)));
+                    if (data.keys[slot].first!=d) continue;
+                    const real volume=cells.GetCellVol(row);
+                    sums[slot].integral+=volume*means(row,flow.firstComponent+3);
+                    sums[slot].volume+=volume;
+                } });
         }
-    }
-
-    void ConnectedPressureGauge::ShiftReceiver(Domain &domain, int stage, real offset)
-    {
-        // Preserve the accepted or earlier-stage publication used for rollback.
-        // A frozen stage still needs the new datum, but keeps exactly its last
-        // sampled velocity, RANS values, epoch and donor provenance.
-        const auto &fv = domain._problem.finiteVolume;
-        const auto &packets = *domain._execution.interfaces;
-        const auto &old = domain._state.stageGroup->coupledStages == 2 ? packets.coupled.at(stage) : packets.active;
-        DNDS_check_throw_info(old, "connected pressure projection requires a published stage packet");
-        auto &engine = domain._execution.Engine();
-        const auto &lane = domain._execution.ComputeStream();
-        auto next = fv.CopyBoundaryRows(*old, engine, lane);
-        NonlinearOperatorDetail::SubmitPressureOffset(engine, lane, next.FaceCenterValues(), offset);
-        NonlinearOperatorDetail::SubmitPressureOffset(engine, lane, next.QuadratureValues(), offset);
-        fv.PublishBoundaryInputs(next, old->Time(), old->Epoch(), old->InterfaceSources(), lane);
-        domain.BindInterfaceInputs(next, stage);
+        data.reduce->Apply(sums, phase == Phase::Resume);
+        std::vector<real> delta(sums.size());
+        data.placement.ControlContext()->LocalStage([&]
+                                                    {
+            for (size_t i=0;i<sums.size();++i)
+            {
+                const auto &s=sums[i];
+                DNDS_check_throw_info(s.volume>0 && std::isfinite(s.integral),"empty or invalid component pressure integral");
+                const real mean=s.integral/s.volume;
+                const auto requested=data.configured[data.keys[i].first];
+                if (phase==Phase::Resume)
+                {
+                    DNDS_check_throw_info(s.lower==s.upper && std::isfinite(s.lower) && (!requested || *requested==s.lower),
+                                          "inconsistent checkpoint pressure component target");
+                    data.targets[i]=s.lower;
+                }
+                else if (phase!=Phase::Stage) data.targets[i]=requested.value_or(mean);
+                delta[i]=data.targets[i]-mean;
+                DNDS_check_throw_info(std::isfinite(delta[i]),"invalid component pressure shift");
+            } });
+        if (phase == Phase::Resume)
+            return;
+        for (auto d : data.placement.LocalDomains())
+        {
+            const auto &map = data.local[d];
+            if (!map.domain)
+                continue;
+            auto &domain = *map.domain;
+            if (phase != Phase::Stage)
+            {
+                auto write = records(d).Write();
+                for (size_t row = 0; row < map.cells.size(); ++row)
+                    if (map.cells[row] >= 0)
+                    {
+                        const real target = data.targets[map.cells[row]];
+                        std::memcpy(&write.View()(row, 3), &target, sizeof(target));
+                    }
+            }
+            // Empty shards must still participate in the packet copy and
+            // publication on their domain communicator.
+            Offset(state(domain), map.cells, delta);
+            if (phase == Phase::Initial)
+                Offset(domain._state.trial, map.cells, delta);
+            if (phase != Phase::Stage || !domain.Discretization().HasInterfaces())
+                continue;
+            const auto &fv = domain.Discretization();
+            const auto &packets = *domain._execution.interfaces;
+            const auto &old = domain._state.stageGroup->coupledStages == 2 ? packets.coupled.at(stage) : packets.active;
+            DNDS_check_throw_info(old, "missing stage packet during pressure projection");
+            auto &engine = domain._execution.Engine();
+            const auto &lane = domain._execution.ComputeStream();
+            auto next = fv.CopyBoundaryRows(*old, engine, lane);
+            lane.Record().WaitHost();
+            Offset(next.FaceCenterValues(), map.centers, delta);
+            Offset(next.QuadratureValues(), map.points, delta);
+            fv.PublishBoundaryInputs(next, old->Time(), old->Epoch(), old->InterfaceSources(), lane);
+            domain.BindInterfaceInputs(next, stage);
+        }
     }
 }

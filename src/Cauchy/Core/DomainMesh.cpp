@@ -1,5 +1,9 @@
 #include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/IO/DomainGeometryArchive.hpp"
+#include "Geom/Cartesian/StaticMesh.hpp"
+#include "DNDS/Serializer/SerializerH5.hpp"
 #include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -102,6 +106,7 @@ namespace DNDS::Cauchy
                                                const std::shared_ptr<Runtime::CommunicationContext> &communication, DomainSetupTimings &timings,
                                                Diagnostics::SetupProgress progress)
     {
+        DNDS_check_throw_info(domain.settings.mesh.kind == "unstructured", "ReadDomainMesh requires unstructured input; use ReadDomainGeometry for Cartesian input");
         auto mesh = ReadPartition(domain, mpi, communication, timings, progress);
         const real started = MPI_Wtime();
         const auto &settings = domain.settings.mesh;
@@ -119,6 +124,23 @@ namespace DNDS::Cauchy
         }
         timings.meshPreparation += MPI_Wtime() - started;
         return mesh;
+    }
+
+    PreparedDomainGeometry ReadDomainGeometry(const DomainConfig &domain, const MPIInfo &mpi,
+                                              const std::shared_ptr<Runtime::CommunicationContext> &communication, DomainSetupTimings &timings,
+                                              Diagnostics::SetupProgress progress)
+    {
+        if (domain.settings.mesh.kind == "unstructured")
+        {
+            auto mesh = ReadDomainMesh(domain, mpi, communication, timings, progress);
+            return PrepareUnstructuredDomainGeometry(std::move(mesh), mpi.comm, domain.settings.implicit.collectiveChecks);
+        }
+        DNDS_check_throw_info(domain.settings.mesh.kind == "cartesian", "unknown domain geometry kind");
+        const real started = MPI_Wtime();
+        auto result = PrepareCartesianDomainGeometry(domain.settings.mesh.dimension, domain.settings.mesh.cartesian,
+                                                     communication->WithPreflight(domain.settings.implicit.collectiveChecks), progress);
+        timings.meshPreparation = MPI_Wtime() - started;
+        return result;
     }
 
     ssp<Geom::UnstructuredMesh> EnsureDomainWallDistance(
@@ -154,13 +176,18 @@ namespace DNDS::Cauchy
         for (const auto &domain : config.Domains())
         {
             const auto &mesh = domain.settings.mesh;
-            DNDS_check_throw_info(!mesh.file.empty() && !IsArchive(mesh.file),
-                                  "partitionMeshOnly requires a CGNS input mesh for each domain");
-            const auto base = mesh.partitionOutput.empty()
-                                  ? Geom::MeshH5Path(mesh.file, int(domain.placement.ranks.size()), mesh.elevation, mesh.bisect)
-                                  : ArchiveBase(mesh.partitionOutput);
+            const bool cartesian = mesh.kind == "cartesian";
+            DNDS_check_throw_info(cartesian || (!mesh.file.empty() && !IsArchive(mesh.file)),
+                                  "unstructured partitionMeshOnly requires CGNS input");
+            DNDS_check_throw_info(!cartesian || !mesh.partitionWallDistance, "Cartesian partition output does not support unstructured wall distance");
+            auto base = ArchiveBase(mesh.partitionOutput);
+            if (mesh.partitionOutput.empty())
+                base = cartesian ? config.Output().prefix + "-D" + std::to_string(bases.size()) : Geom::MeshH5Path(mesh.file, int(domain.placement.ranks.size()), mesh.elevation, mesh.bisect);
             DNDS_check_throw_info(!base.empty() && destinations.insert(std::filesystem::weakly_canonical(base + std::string(archiveSuffix))).second,
                                   "partition archive paths must be distinct; set mesh.partitionOutput for domains sharing an input mesh");
+            if (cartesian && !mesh.cartesian.wall.file.empty() && std::filesystem::exists(base + std::string(archiveSuffix)))
+                DNDS_check_throw_info(!std::filesystem::equivalent(base + std::string(archiveSuffix), mesh.cartesian.wall.file),
+                                      "Cartesian archive would overwrite the input wall");
             bases.push_back(base);
         }
         for (const auto id : placement.LocalDomains())
@@ -169,13 +196,32 @@ namespace DNDS::Cauchy
             const auto context = placement.Context(id);
             const MPIInfo mpi(context->Communicator());
             DomainSetupTimings timings;
-            auto mesh = ReadPartition(domain, mpi, context, timings, {});
-            if (domain.settings.mesh.partitionWallDistance)
-                EnsureDomainWallDistance(mesh, domain.settings, {});
-            auto writer = Geom::DefaultPartitionedMeshWriter();
             const auto &settings = domain.settings.mesh;
             const auto compression = SelectHDFOutput(mpi.comm, settings.hdfChunkSize, settings.hdfDeflateLevel,
                                                      settings.hdfBitshuffleLZ4, settings.hdfCompression);
+            if (settings.kind == "cartesian")
+            {
+                auto geometry = ReadDomainGeometry(domain, mpi, context, timings, {});
+                auto archive = DomainGeometryArchive::Capture(geometry, Geom::Cartesian::StaticBalance(settings.cartesian));
+                auto writer = std::make_shared<Serializer::SerializerH5>(mpi);
+                writer->SetChunkAndCompression(compression.chunkSize, {settings.hdfDeflateLevel, settings.hdfBitshuffleLZ4,
+                                                                       compression.filter, settings.hdfCompressionLevel});
+                const auto path = bases[id] + std::string(archiveSuffix);
+                context->LocalStage([&]
+                                    {
+                    if (!mpi.rank && std::filesystem::path(path).has_parent_path())
+                        std::filesystem::create_directories(std::filesystem::path(path).parent_path()); });
+                writer->OpenFile(path, false);
+                archive.Write(context, writer);
+                writer->CloseFile();
+                if (!mpi.rank)
+                    log() << "Cartesian mesh " << domain.placement.name << ": " << path << std::endl;
+                continue;
+            }
+            auto mesh = ReadPartition(domain, mpi, context, timings, {});
+            if (settings.partitionWallDistance)
+                EnsureDomainWallDistance(mesh, domain.settings, {});
+            auto writer = Geom::DefaultPartitionedMeshWriter();
             writer.hdfChunkSize = compression.chunkSize;
             writer.hdfDeflateLevel = settings.hdfDeflateLevel;
             writer.hdfBitshuffleLZ4 = settings.hdfBitshuffleLZ4;

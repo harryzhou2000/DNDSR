@@ -112,7 +112,8 @@ namespace DNDS::Cauchy
         mean.emplace(meanValues);
         input.emplace(inputValues);
         output.emplace(outputValues);
-        geometry = plan.boundaryLayout->stamp;
+        geometry = plan.geometry;
+        numericalDomain = plan.metrics;
         boundary.reset();
         if (plan.hasInterfaces)
         {
@@ -133,7 +134,8 @@ namespace DNDS::Cauchy
         const auto meanRead = meanValues.Read({meanValues.GetDevice(), nullptr});
         const auto inputRead = inputValues.Read({inputValues.GetDevice(), nullptr});
         const auto outputRead = outputValues.Read({outputValues.GetDevice(), nullptr});
-        if (time != stageTime || !geometry.Valid() || reconstruction != plan.settings.numerics.reconstruction ||
+        if (time != stageTime || !geometry || !geometry->IsCurrent() || !numericalDomain ||
+            !numericalDomain->SameNumericalDomain(plan.metrics) || reconstruction != plan.settings.numerics.reconstruction ||
             gradient != plan.settings.numerics.gradient || limiter != plan.settings.numerics.limiter ||
             !mean || !mean->Current(meanValues) || !input->Current(inputValues) || !output->Current(outputValues))
             return false;

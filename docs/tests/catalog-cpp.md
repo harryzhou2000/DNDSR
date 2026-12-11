@@ -554,7 +554,7 @@ Each heading is a build target. The table gives the minimum CI level of each CTe
 | Level | CTest registrations |
 |---|---|
 | 0 | `dnds_cauchy_multidomain_np4` |
-| 2 | `dnds_cauchy_acm_interface_cuda`, `dnds_cauchy_multidomain_np1`, `dnds_cauchy_multidomain_np2`, `dnds_cauchy_multidomain_np8` |
+| 2 | `dnds_cauchy_multidomain_np1`, `dnds_cauchy_multidomain_np2`, `dnds_cauchy_multidomain_np8` |
 
 [test_Multidomain.cpp](../../test/cpp/Cauchy/test_Multidomain.cpp)
 

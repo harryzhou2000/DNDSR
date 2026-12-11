@@ -282,9 +282,28 @@ namespace DNDS::Geom
             return current->values;
         }
 
-        /// Register this association for detached migration. Compact CSR is the
-        /// default; request PreserveStorage or an explicit table/padded shape
-        /// when physical stride/capacity matters to subsequent accessors.
+        /// Independent CPU publication slot, retaining the same value storage
+        /// and schema. Migration of the fork does not publish into this field.
+        /// This is NOT a deep value copy: callers must not write shared values
+        /// while using the fork as a detached transition source.
+        EntityField ForkHostSlot(const EntitySpace &space) const
+        {
+            const auto current = _slot ? _slot->current.Load() : nullptr;
+            DNDS_check_throw_info(current, "entity field was moved");
+            current->Validate(space);
+            return EntityField(current->space, current->values, current->schema, current->HostContext());
+        }
+
+        /// A registration retains its original slot even if this field wrapper
+        /// is moved or rebound. Check the live wrapper separately at publication.
+        bool OwnsRegistration(const CompanionAttachment &attachment) const
+        {
+            return _slot && _slot.get() == attachment.destination;
+        }
+
+        /// Register this association for detached migration. The default
+        /// preserves the source storage family and stride/capacity; compaction
+        /// or a different table/padded shape must be requested explicitly.
         CompanionEntry Register(std::string name, Runtime::TransferLayout destinationLayout = {},
                                 std::optional<Runtime::ExecutionStream> stream = std::nullopt)
         {

@@ -19,6 +19,23 @@ namespace DNDS::Cauchy
         std::lock_guard<std::mutex> lock(boundaryOutputMutex.mutex);
         if (boundaryOutputGeometry)
             return boundaryOutputGeometry;
+        if (geometry.IsCartesian() || geometry.Activity())
+        {
+            std::vector<std::pair<int, std::string>> names;
+            for (const auto zone : zoneIds)
+            {
+                const auto begin = names.size();
+                for (const auto &[name, id] : settings.mesh.boundaryIds)
+                    if (zone == id)
+                        names.emplace_back(zone, name);
+                if (names.size() == begin)
+                    names.emplace_back(zone, "");
+            }
+            boundaryOutputGeometry = std::make_shared<const BoundaryOutputGeometry>(
+                BoundaryOutputGeometry::FromActiveFaces(geometry, boundaryOutputRows, std::move(names)));
+            return boundaryOutputGeometry;
+        }
+        const auto &mesh = geometry.UnstructuredOwner();
         auto extracted = mesh->ExtractBoundary();
         const MPIInfo mpi(metrics.Communicator());
         R::Array<BoundaryOutputRow> rows;
@@ -188,11 +205,16 @@ namespace DNDS::Cauchy
             // To() completes its placement copy before returning. Stage the
             // immutable row map before launching either numerical producer.
             auto rows = capture ? std::make_optional(boundary->rows.To(Device(), stream.Context())) : std::nullopt;
-            outputFields = OutputFields::Submit(engine, stream, state, equation, workers);
+            outputFields = OutputFields::Submit(engine, stream, Metrics(), state, equation, workers);
             if (rows)
             {
                 R::Array<real> packed(R::RowLayout::Dense(rows->RowCount(), state.ComponentNumber() + 3), Device());
                 packed.SetName("Cauchy/output/frozenBoundaryFlux", DNDS_ALLOCATION_SITE());
+                // Planar Cartesian patches use their exact arithmetic normal
+                // and area. Momentum flux already includes numerical weights;
+                // no stored face quadrature table is required for projection.
+                const auto quadrature = Metrics().IsCartesian()
+                    ? R::Array<real>(R::RowLayout::Dense(0, 0), Device()) : Metrics().FaceQuadrature();
                 R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto rows, auto flux, auto momentum, auto quadrature, auto output)
                 {
 #ifdef DNDS_USE_CUDA
@@ -205,7 +227,7 @@ namespace DNDS::Cauchy
                     for (index iRow = 0; iRow < rows.RowCount(); ++iRow)
                         BoundaryOutputDetail::GatherFace(rows(iRow, 0), flux, momentum, quadrature, output, iRow);
                 }, R::ReadAs<R::FixedRows<1>>(*rows), R::ReadAs<R::TableRows>(workspace.faceFlux),
-                R::ReadAs<R::FixedRows<3>>(workspace.boundaryMomentumFlux), R::ReadAs<R::TableRows>(Metrics().FaceQuadrature()),
+                R::ReadAs<R::FixedRows<3>>(workspace.boundaryMomentumFlux), R::ReadAs<R::TableRows>(quadrature),
                 R::WriteAs<R::TableRows>(packed));
                 boundaryFluxes.emplace(std::move(packed));
             }
@@ -222,8 +244,8 @@ namespace DNDS::Cauchy
         const int compressionLevel = _data->settings.visualizationCompressionLevel;
         if (chunkRows == 0 && (hdfDeflateLevel > 0 || bitshuffleLZ4 || (compression != "none" && compression != "auto")))
             chunkRows = Serializer::HDF5Compression::defaultChunkSize;
-        return PreparedVisualization(_data->mesh, std::move(hostFields), std::move(names), std::move(boundary),
+        return PreparedVisualization(_data->geometry, std::move(hostFields), std::move(names), std::move(boundary),
                                      std::move(boundaryFluxes), std::move(fluxNames), time, hdfDeflateLevel, _data->settings.visualizationSharedMesh,
-                                     chunkRows, bitshuffleLZ4, compression, compressionLevel);
+                                     chunkRows, bitshuffleLZ4, compression, compressionLevel, _data->settings.visualizationIncludeHoles);
     }
 }

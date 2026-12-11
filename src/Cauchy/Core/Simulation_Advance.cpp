@@ -200,6 +200,7 @@ namespace DNDS::Cauchy
             {
                 const TimelineScope stageTimeline("Cauchy/Stage", description.stage);
                 NonlinearSolveGroup group;
+                group.rankLinear = _rankLinear.get();
                 group.communication = _placement.ControlContext();
                 group.reductions = &_controlReductions;
                 group.policy = _updatePolicy;

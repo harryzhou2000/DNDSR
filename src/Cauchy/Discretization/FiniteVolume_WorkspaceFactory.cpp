@@ -36,6 +36,8 @@ namespace DNDS::Cauchy
             for (auto &value : fractions) value *= primitive[0];
             auto evaluator = _data->equation.MakePointEvaluator(workers ? workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}, {});
             const auto value = _data->motion.At(0).LocalState(evaluator.FromPrimitive(primitive, {fractions.data(), int(fractions.size())}, temperature));
+            if (Metrics().IsCartesian())
+                DNDS_check_throw_info(PrepareAdmissibility(workers).View().Admissible(value), "Cartesian initialization baseline is inadmissible");
             // Resolve/validate EOS input before obtaining any state writer.
             auto output = state.WriteOwned();
             const auto flow = output.Block("flow");
@@ -135,7 +137,7 @@ namespace DNDS::Cauchy
             }
             else DNDS_check_throw_info(!workers, "perfect-gas FV does not require chemistry workers");
             operationControls = Json{{"meanOnly", meanOnly}, {"rhsKernel", int(options.rhsKernel)}, {"boundaryFlux", options.captureBoundaryFlux},
-                {"numerics", _data->settings.numerics}, {"equation", _data->settings.equation},
+                {"numerics", _data->settings.numerics}, {"equation", _data->settings.equation}, {"bodyForcing", _data->settings.bodyForcing},
                 {"motion", _data->settings.motion}, {"boundaries", _data->settings.boundaries}, {"overlap", _data->settings.execution.overlap},
                 {"collectiveChecks", _data->settings.implicit.collectiveChecks}, {"properties", _data->equation.PropertyKey().parameters},
                 {"rans", _data->equation.HasRANS() ? Json(_data->equation.RANS().Settings()) : Json()}}.dump(); });

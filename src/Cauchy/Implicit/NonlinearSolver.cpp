@@ -18,6 +18,7 @@
 #include "Cauchy/Core/LocalStage.hpp"
 #include "Cauchy/Implicit/LinearScaling.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
+#include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include <exception>
 #include <fmt/format.h>
 
@@ -140,9 +141,7 @@ namespace DNDS::Cauchy
               inversePseudoTime(R::RowLayout::Dense(fv.Metrics().NumCell(), 1), state.Device()), sourceDerivative(fv.BuildSourceDerivative(state)), workers(std::move(pool)),
               admissibility(fv.PrepareAdmissibility(workers)),
               operators(fv.Metrics(), admissibility, stream.Context(), fv.Reductions(), controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity),
-              problem(fv.BuildLinearProblem(state, settings.diagonal == "block" ? DiagonalStorage::Block : DiagonalStorage::Entries,
-                                            (settings.jacobianAction == "directEvaluated" || settings.jacobianAction == "semiMatrixFree") ? OffDiagonalStorage::DirectEvaluated : OffDiagonalStorage::Assembled,
-                                            NonlinearDetail::ResolveMatrixStorage(settings.linear))),
+              problem(controls.rankLocalLinear ? nullptr : fv.BuildLinearProblem(state, settings.diagonal == "block" ? DiagonalStorage::Block : DiagonalStorage::Entries, (settings.jacobianAction == "directEvaluated" || settings.jacobianAction == "semiMatrixFree") ? OffDiagonalStorage::DirectEvaluated : OffDiagonalStorage::Assembled, NonlinearDetail::ResolveMatrixStorage(settings.linear))),
               resolvedCellOmega(controls.numerics.resolvedCellOmega),
               positivity(controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity), reconstructionTolerance(settings.requireConvergedReconstruction && controls.numerics.reconstruction == "variational" ? controls.numerics.reconstructionTolerance : 0)
         {
@@ -344,7 +343,7 @@ namespace DNDS::Cauchy
                             { data = std::make_shared<Data>(discrete, state, std::move(reconstruction), std::move(workspace), engine, std::move(stream), settings, std::move(implicit), std::move(workers)); });
             MPI::LocalStage(mpi, [&]
                             { data->ValidateMeans(state); });
-            if (discrete.Equation().IsACM() && !discrete.HasPressureBoundary() && !discrete.HasInterfaces())
+            if (discrete.Equation().IsACM() && !settings.connectedPressure && !discrete.HasPressureBoundary() && !discrete.HasInterfaces())
             {
                 if (!pressureGauge)
                 {
@@ -369,6 +368,7 @@ namespace DNDS::Cauchy
                              engine, std::move(stream), settings, residualSelection,
                              std::move(workers), std::move(pressureGauge)))
     {
+        DNDS_check_throw_info(!settings.rankLocalLinear, "rank-local corrections require Simulation ownership");
         _data->PrepareLinear(state, settings.execution.overlap);
     }
 
@@ -383,13 +383,14 @@ namespace DNDS::Cauchy
                              context.Engine(), context.ComputeStream(), settings, residualSelection,
                              context.ChemicalWorkers(), std::move(pressureGauge)))
     {
-        if (!settings.implicit.immediateNumericalChecks && settings.implicit.linear.method == "jacobi" &&
+        if (!settings.rankLocalLinear && !settings.implicit.immediateNumericalChecks && settings.implicit.linear.method == "jacobi" &&
             settings.implicit.linear.stopping == "fixedCount" && !settings.implicit.multigrid.levels && !_data->positivity)
             _data->checks = context.NonlinearChecks();
         _data->executionOwner.emplace(std::move(context));
         if (settings.execution.nonlinearReduction == "nccl")
             _data->NormSlot(0, state.ComponentNumber() + 1 + discrete.Equation().IsACM());
-        _data->PrepareLinear(state, settings.execution.overlap);
+        if (!settings.rankLocalLinear)
+            _data->PrepareLinear(state, settings.execution.overlap);
     }
 
     void NonlinearSolver::ObservePendingChecks() const
@@ -601,57 +602,67 @@ namespace DNDS::Cauchy
                 data.discrete.LastReconstructionIterations(*data.workspace),
                 data.discrete.LastReconstructionUpdate(*data.workspace));
         };
-        const auto advance = [active](auto &report)
+        const auto prepare = [active](auto &report, LinearProblemContext &matrix, JacobianAssemblyMap mapping)
         {
             auto &data = *active->owner;
             if (data.checks)
                 data.checks->Begin(report.iterations + 1, active->stage);
-            index rhsLimited = 0;
-            real rhsAlpha = 1;
             {
-                const NonlinearDetail::PhaseTimer timer(
-                    active->profile, NonlinearProfile::PseudoTimePP);
+                const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::PseudoTimePP);
                 const auto statistics = data.PreparePseudoTime(active->state, report.pseudoCFL);
-                rhsLimited = statistics.limited;
-                rhsAlpha = statistics.minimum;
+                if (data.positivity)
+                {
+                    report.rhsLimited += statistics.limited;
+                    report.minimumRHSAlpha = std::min(report.minimumRHSAlpha, statistics.minimum);
+                }
             }
-            {
-                const NonlinearDetail::PhaseTimer timer(
-                    active->profile, NonlinearProfile::Jacobian);
-                data.Stage([&]
-                           { data.discrete.PrepareJacobian(
-                                 active->state, data.auxiliary,
-                                 data.inversePseudoTime, *data.problem,
-                                 {active->mass, active->rhsScale, data.settings.roeDissipation,
-                                  active->selection.Indices(), data.settings.boundaryJacobian != "eulerScalar"},
-                                 active->time, data.workers,
-                                 data.JacobianInput(data.CorrectionDerivative())); });
-            }
-            {
-                const NonlinearDetail::PhaseTimer timer(
-                    active->profile, NonlinearProfile::LinearSolve);
-                const auto scales = data.LinearScales(active->state);
-                report.lastLinear =
-                    data.linear->Solve(data.defect, {}, scales, data.QueuedChecks());
-                report.linearIterations += report.lastLinear.iterations;
-                DNDS_check_throw_info(
-                    report.lastLinear.usable,
-                    "equation implicit linear correction is unusable");
-            }
-            const NonlinearDetail::PhaseTimer timer(
-                active->profile, NonlinearProfile::Correction);
-            // The prepared record retains Data, not the movable facade that
-            // created it. This private alias reuses the already-held session.
-            const auto result = NonlinearSolver(active->owner).ApplyCorrectionImpl(active->state, data.linear->Solution(), data.settings.relaxation, active->selection.Indices(), bool(data.executionOwner));
+            const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::Jacobian);
+            data.Stage([&]
+                       { data.discrete.PrepareJacobian(
+                             active->state, data.auxiliary, data.inversePseudoTime, matrix,
+                             {active->mass, active->rhsScale, data.settings.roeDissipation,
+                              active->selection.Indices(), data.settings.boundaryJacobian != "eulerScalar", mapping},
+                             active->time, data.workers, data.JacobianInput(data.CorrectionDerivative())); });
+        };
+        const auto apply = [active](auto &report, const EquationDofs &increment, const Linear::LinearIterationReport &linear)
+        {
+            auto &data = *active->owner;
+            report.lastLinear = linear;
+            report.linearIterations += linear.iterations;
+            DNDS_check_throw_info(linear.usable, "equation implicit linear correction is unusable");
+            const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::Correction);
+            const auto result = NonlinearSolver(active->owner).ApplyCorrectionImpl(active->state, increment, data.settings.relaxation, active->selection.Indices(), bool(data.executionOwner));
             if (data.positivity)
             {
-                report.rhsLimited += rhsLimited;
-                report.minimumRHSAlpha =
-                    std::min(report.minimumRHSAlpha, rhsAlpha);
                 report.incrementLimited += result.first;
-                report.minimumIncrementAlpha =
-                    std::min(report.minimumIncrementAlpha, result.second);
+                report.minimumIncrementAlpha = std::min(report.minimumIncrementAlpha, result.second);
             }
+        };
+        const auto advance = [active, prepare, apply](auto &report)
+        {
+            auto &data = *active->owner;
+            DNDS_check_throw_info(data.linear, "rank-local correction requires a simulation solve group");
+            prepare(report, *data.problem, {});
+            const auto linear = [&]
+            {
+                const NonlinearDetail::PhaseTimer timer(active->profile, NonlinearProfile::LinearSolve);
+                return data.linear->Solve(data.defect, {}, data.LinearScales(active->state), data.QueuedChecks());
+            }();
+            apply(report, data.linear->Solution(), linear);
+        };
+        const auto contribute = [active, prepare, apply](NonlinearIterationReport &report, bool correcting)
+        {
+            auto &data = *active->owner;
+            DNDS_check_throw_info(active->selection.All(), "rank-local linearization requires all equation components");
+            DomainLinearRows rows{data.discrete, active->state, data.defect, data.auxiliary, data.settings, active->rhsScale, {}, {}};
+            if (correcting)
+            {
+                rows.assemble = [prepare, &report](auto &matrix, JacobianAssemblyMap mapping)
+                { prepare(report, matrix, mapping); };
+                rows.apply = [apply, &report](const auto &increment, const auto &linear)
+                { apply(report, increment, linear); };
+            }
+            return rows;
         };
         return NonlinearSession::Prepare(
             setup, stage,
@@ -664,7 +675,8 @@ namespace DNDS::Cauchy
                      advance(report); },
              {},
              [active]
-             { return active->continuityRatio; }});
+             { return active->continuityRatio; },
+             contribute});
     }
 
     AuxiliaryValues NonlinearSolver::PreparedAuxValues() const
@@ -678,6 +690,7 @@ namespace DNDS::Cauchy
                                                           OptionalRef<const R::Array<real>> cachedDerivative)
     {
         DNDS_check_throw_info(_data, "nonlinear session was moved");
+        DNDS_check_throw_info(_data->linear, "CorrectOnce needs a domain-local solver");
         control.correctionLimit = 1;
         auto session = _data->session.Acquire(_nestedSession.lock());
         if (_data->checks)
@@ -851,6 +864,11 @@ namespace DNDS::Cauchy
     {
         return {_data->discrete.LastReconstructionIterations(*_data->workspace), _data->discrete.LastReconstructionUpdate(*_data->workspace)};
     }
+    LinearWork NonlinearSolver::Work() const
+    {
+        return _data->linear ? _data->linear->Work() : LinearWork{};
+    }
+
     const NonlinearSolveState &NonlinearSolver::State() const
     {
         DNDS_check_throw_info(_data, "nonlinear session was moved");

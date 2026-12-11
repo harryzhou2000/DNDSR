@@ -1,5 +1,6 @@
 #include "CFV/Plans/GradientPlan.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
+#include "CFV/Detail/CartesianGradient.hpp"
 #include "CFV/Detail/CharacteristicKernels.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
@@ -55,7 +56,7 @@ namespace DNDS::CFV
     GradientPlan::BuildSharedQueuedFaceTransforms(const VariationalReconstructionPlan &modalPlan, index first, index count) const
     {
         _data->metrics.Validate();
-        DNDS_check_throw_info(Device() == modalPlan.Device() && _data->metrics.Space().Same(modalPlan.Space()),
+        DNDS_check_throw_info(Device() == modalPlan.Device() && _data->metrics.SameNumericalDomain(modalPlan.MigrationMetrics()),
                               "shared WBAP characteristics require matching gradient and modal mesh spaces and devices");
         auto modal = modalPlan.BuildQueuedFaceTransform(first, count);
         GradientFaceCharacteristicTransform gradient{first, count, modal.forward, modal.inverse, _data->identity};
@@ -84,6 +85,11 @@ namespace DNDS::CFV
                               "gradient device validation status shape differs");
         for (const auto *array : {&transform.forward, &transform.inverse})
             DNDS_check_throw_info(!Algebra::Detail::Overlaps(array->Storage(), workspace.deviceStatus.Storage()), "characteristic matrices alias validation status");
+        if (IsCartesian())
+        {
+            Detail::SubmitCartesianGradientValidateCharacteristics(_data->Cartesian(), _data->metrics, engine, stream, transform, workspace);
+            return;
+        }
 #ifdef DNDS_USE_CUDA
         R::SubmitArrays(engine, stream, [first = transform.first, count = transform.count](R::ExecutionContext c, auto left, auto right, auto status)
                         { Detail::LaunchValidateCharacteristics(c, {left, right, first, count}, status); }, R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(workspace.deviceStatus));
@@ -170,7 +176,7 @@ namespace DNDS::CFV
                 disjoint(value.inverse);
             }
         }
-        if (Device().space == R::MemorySpace::CUDA)
+        if (Device().space == R::MemorySpace::CUDA && !IsCartesian())
             for (const auto *array : {&input.Owned(), &input.Ghost(), &output.Owned()})
                 DNDS_check_throw_info(array->Layout().Kind() == R::RowLayoutKind::Table, "CUDA gradient limiter requires combined AoS fields");
     }
@@ -182,7 +188,7 @@ namespace DNDS::CFV
         // Synchronous CPU convenience API preserves its input diagnostic.
         // Queued producers cannot be inspected on the controller. CPU leaves
         // assert this precondition; device validation reports through status.
-        if (indicator && Device() == R::Device::Host())
+        if (indicator && Device() == R::Device::Host() && !IsCartesian())
         {
             const auto read = indicator->get().Read();
             const auto values = read.View<R::FixedRows<1>>();
@@ -230,6 +236,14 @@ namespace DNDS::CFV
             DNDS_check_throw_info(workspace.limiterScratch.Identity() != array->Identity() &&
                                       !Algebra::Detail::Overlaps(workspace.limiterScratch.Storage(), array->Storage()),
                                   "gradient limiter scratch aliases an operand");
+        if (IsCartesian())
+        {
+            DNDS_check_throw_info(workspace.limiterScratch.RowCount() > 0 && workspace.limiterScratch.Layout().Width() >= 6 * input.Width(),
+                                  "Cartesian gradient limiter worker scratch is incomplete");
+            Detail::SubmitCartesianGradientLimiter(_data->Cartesian(), _data->metrics, _data->regionRows.Get(region), engine, stream,
+                                                   input, output, workspace, transform, region, indicator, threshold, centerWeight);
+            return;
+        }
         auto geometry = std::make_shared<FiniteVolumeTopologyRead>(_data->metrics.AcquireTopologyRead());
         const auto &selected = _data->regionRows.Get(region);
         R::SubmitArrays(engine, stream, [geometry, flags = _data->metrics.BoundaryFlags(), shape = selected.shape, dimension, first, count, threshold, centerWeight, activated = bool(indicator)](R::ExecutionContext context, auto offsets, auto codes, auto parameters, auto rows, auto starts, auto owned, auto ghost, auto forward, auto inverse, auto activation, auto output, auto scratch, auto status)

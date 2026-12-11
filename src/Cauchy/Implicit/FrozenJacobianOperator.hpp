@@ -18,7 +18,9 @@ namespace DNDS::Cauchy
      * I/O operands. Shared immutable stencil/CFV publications stay alive with
      * geometry; no MPI operation, mutable EOS worker or live equation field
      * participates in an evaluated action.
-     * The initial provider supports CUDA combined-AoS perfect-gas 5/6/7 only.
+     * Typed U/Cartesian stencils share the CUDA perfect-gas 5/6/7 provider.
+     * Physical-solid rows retain their identity action without evaluating
+     * frozen hole means; only active-to-active incidences enter off-diagonals.
      * Its host block methods reject use rather than performing device copies.
      */
     class FrozenJacobianOperator final : public OffDiagonalEvaluator,

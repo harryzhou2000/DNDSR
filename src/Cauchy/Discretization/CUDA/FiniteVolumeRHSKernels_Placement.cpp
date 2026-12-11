@@ -7,9 +7,12 @@
 namespace DNDS::Cauchy::CUDA
 {
     namespace R = Runtime;
-    void RHSGeometry::ValidateDevice(R::Device device) const
+    template <class Stencil>
+    void RHSGeometryT<Stencil>::ValidateDevice(R::Device device) const
     {
-        R::ValidateViewDevices(device, stencil, faceOffsets, cellCent, cellBary, quadrature);
+        R::ValidateViewDevices(device, stencil);
+        if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+            R::ValidateViewDevices(device, faceOffsets, cellCent, cellBary, quadrature);
         if (acm.RowCount())
             R::ValidateViewDevices(device, acm, acmBC);
         else
@@ -19,43 +22,88 @@ namespace DNDS::Cauchy::CUDA
         if (hasWall)
             R::ValidateViewDevices(device, wallMean, wallFaces);
     }
-    struct RHSGeometryPublication::Data
+    template <class Geometry>
+    struct RHSGeometryStorage
     {
-        RHSGeometry host;
-        R::Array<RHSGeometry> storage;
-        std::optional<R::Array<RHSGeometry>::ReadLease> read;
-        int multiprocessors = 0;
-        Data(RHSGeometry geometry, R::ExecutionContext context) : host(geometry)
+        Geometry host;
+        R::Array<Geometry> storage;
+        std::optional<typename R::Array<Geometry>::ReadLease> read;
+        RHSGeometryStorage(Geometry geometry, R::ExecutionContext context) : host(geometry)
         {
             host.ValidateDevice(context.device);
-#ifdef DNDS_USE_CUDA
-            cudaDeviceProp properties;
-            DNDS_check_throw_info(cudaGetDeviceProperties(&properties, context.device.ordinal) == cudaSuccess, "RHS placement device query failed");
-            multiprocessors = properties.multiProcessorCount;
-#endif
             DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && host.stencil.jacobianOffsets.RowCount() > 0 &&
-                                      host.stencil.jacobianOffsets.RowCount() - 1 <= host.cellCent.RowCount() &&
-                                      host.cellBary.RowCount() == host.cellCent.RowCount(),
+                                      host.stencil.jacobianOffsets.RowCount() - 1 <= host.LocalCells(),
                                   "invalid CUDA RHS geometry publication");
-            R::Array<RHSGeometry> staging(R::RowLayout::Dense(1, 1));
+            if constexpr (std::is_same_v<Geometry, RHSGeometry>)
+                DNDS_check_throw_info(host.stencil.jacobianOffsets.RowCount() - 1 <= host.cellCent.RowCount() &&
+                                          host.cellBary.RowCount() == host.cellCent.RowCount(),
+                                      "invalid CUDA stored RHS cell geometry");
+            R::Array<Geometry> staging(R::RowLayout::Dense(1, 1));
             {
                 auto write = staging.Write();
-                write.View<R::FixedRows<1>>()(0, 0) = host;
+                write.View()(0, 0) = host;
             }
             storage = staging.To(context.device, context);
             storage.SetName("Cauchy/RHSGeometryArguments", DNDS_ALLOCATION_SITE());
             read.emplace(storage.Read(context));
         }
     };
+    struct RHSGeometryPublication::Data
+    {
+        std::variant<std::shared_ptr<RHSGeometryStorage<RHSGeometry>>,
+                     std::shared_ptr<RHSGeometryStorage<CartesianRHSGeometry<2>>>,
+                     std::shared_ptr<RHSGeometryStorage<CartesianRHSGeometry<3>>>>
+            payload;
+        int multiprocessors = 0;
+        R::Device device;
+        template <class Geometry>
+        Data(Geometry geometry, R::ExecutionContext context) : device(context.device)
+        {
+#ifdef DNDS_USE_CUDA
+            cudaDeviceProp properties;
+            DNDS_check_throw_info(cudaGetDeviceProperties(&properties, context.device.ordinal) == cudaSuccess, "RHS placement device query failed");
+            multiprocessors = properties.multiProcessorCount;
+#endif
+            payload = std::make_shared<RHSGeometryStorage<Geometry>>(geometry, context);
+        }
+        template <class Geometry>
+        const auto &Get() const
+        {
+            return *std::get<std::shared_ptr<RHSGeometryStorage<Geometry>>>(payload);
+        }
+    };
     RHSGeometryPublication::RHSGeometryPublication(RHSGeometry geometry, R::ExecutionContext context)
         : _data(std::make_shared<Data>(geometry, context)) {}
-    const RHSGeometry &RHSGeometryPublication::HostDescriptor() const { return _data->host; }
+    template <int dim>
+    RHSGeometryPublication::RHSGeometryPublication(CartesianRHSGeometry<dim> geometry, R::ExecutionContext context)
+        : _data(std::make_shared<Data>(geometry, context)) {}
+    const RHSGeometry &RHSGeometryPublication::HostDescriptor() const { return _data->Get<RHSGeometry>().host; }
     R::ArrayView<const RHSGeometry, R::AccessBoundsChecks, R::FixedRows<1>> RHSGeometryPublication::View() const
     {
-        return _data->read->View<R::FixedRows<1>>();
+        return _data->Get<RHSGeometry>().read->template View<R::FixedRows<1>>();
     }
-    R::Device RHSGeometryPublication::Device() const { return _data->storage.GetDevice(); }
+    template <int dim>
+    const CartesianRHSGeometry<dim> &RHSGeometryPublication::CartesianHostDescriptor() const
+    {
+        return _data->Get<CartesianRHSGeometry<dim>>().host;
+    }
+    template <int dim>
+    R::ArrayView<const CartesianRHSGeometry<dim>, R::AccessBoundsChecks, R::FixedRows<1>> RHSGeometryPublication::CartesianView() const
+    {
+        return _data->Get<CartesianRHSGeometry<dim>>().read->template View<R::FixedRows<1>>();
+    }
+    R::Device RHSGeometryPublication::Device() const { return _data->device; }
     int RHSGeometryPublication::MultiprocessorCount() const { return _data->multiprocessors; }
+    int RHSGeometryPublication::CartesianDimension() const { return _data->payload.index() ? int(_data->payload.index()) + 1 : 0; }
+    template struct RHSGeometryT<FiniteVolumeStencilView>;
+    template struct RHSGeometryT<CartesianFiniteVolumeStencilView<2>>;
+    template struct RHSGeometryT<CartesianFiniteVolumeStencilView<3>>;
+    template RHSGeometryPublication::RHSGeometryPublication(CartesianRHSGeometry<2>, R::ExecutionContext);
+    template RHSGeometryPublication::RHSGeometryPublication(CartesianRHSGeometry<3>, R::ExecutionContext);
+    template const CartesianRHSGeometry<2> &RHSGeometryPublication::CartesianHostDescriptor<2>() const;
+    template const CartesianRHSGeometry<3> &RHSGeometryPublication::CartesianHostDescriptor<3>() const;
+    template R::ArrayView<const CartesianRHSGeometry<2>, R::AccessBoundsChecks, R::FixedRows<1>> RHSGeometryPublication::CartesianView<2>() const;
+    template R::ArrayView<const CartesianRHSGeometry<3>, R::AccessBoundsChecks, R::FixedRows<1>> RHSGeometryPublication::CartesianView<3>() const;
     void RHSKernelParameters::Validate(int components) const
     {
         physics.Validate(components);

@@ -29,9 +29,7 @@ namespace DNDS::Cauchy
                     group.FinishInterfaces();
                     complete = group.AgreeTerminal();
                     if (!complete)
-                        for (auto reference : group.domains)
-                            if (!reference.get().LocalTerminal())
-                                reference.get().AdvanceStage(0);
+                        group.Correct();
                     complete = group.PublishIteration(complete);
                 }
             }

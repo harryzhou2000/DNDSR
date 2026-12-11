@@ -8,13 +8,13 @@ namespace DNDS::CFV::Detail
         if (!data.settings.cacheDiffBase)
             return;
         namespace R = Runtime;
-        auto meshRead = geometry.mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto meshRead = geometry.Unstructured().mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         const auto mesh = meshRead.HostView();
-        auto centRead = geometry.cellCent.Read();
-        auto scaleRead = geometry.cellScale.Read();
-        auto offsetRead = geometry.faceOffsets.Read();
-        auto pointRead = geometry.faceQuadrature.Read();
-        auto momentRead = data.moments.Read();
+        auto centRead = geometry.Unstructured().cellCent.Read();
+        auto scaleRead = geometry.Unstructured().cellScale.Read();
+        auto offsetRead = geometry.Unstructured().faceOffsets.Read();
+        auto pointRead = geometry.Unstructured().faceQuadrature.Read();
+        auto momentRead = data.Unstructured().moments.Read();
         const auto cellCent = centRead.View<R::FixedRows<3>>();
         const auto cellScale = scaleRead.View<R::FixedRows<1>>();
         const auto offsets = offsetRead.View<R::FixedRows<1>>();
@@ -26,9 +26,9 @@ namespace DNDS::CFV::Detail
         // numbering also contains ghost-only faces; retain their zero rows so
         // cache indexing stays identical across all sampling consumers.
         const auto basisRows = IndexBounds::Multiply<LocalIndex>(points.RowCount(), 2, "CFV two-sided face basis rows");
-        data.faceBasis = R::Array<real>(R::RowLayout::Dense(basisRows, data.cachedDerivatives * data.n));
-        data.faceBasis.SetName("CFV/quadrature/face/basis", DNDS_ALLOCATION_SITE());
-        auto cacheWrite = data.faceBasis.Write();
+        data.Unstructured().faceBasis = R::Array<real>(R::RowLayout::Dense(basisRows, data.cachedDerivatives * data.n));
+        data.Unstructured().faceBasis.SetName("CFV/quadrature/face/basis", DNDS_ALLOCATION_SITE());
+        auto cacheWrite = data.Unstructured().faceBasis.Write();
         const auto cache = cacheWrite.View<R::TableRows>();
         OMP::ForSetupRows(0, cache.RowCount(), [&](index iRow)
                           { std::fill(cache[iRow].begin(), cache[iRow].end(), 0.); });

@@ -48,8 +48,9 @@ namespace DNDS::Cauchy
         {
             std::shared_ptr<const Data> owner;
             FiniteVolumeStencilStorage::ReadAccess stencil;
-            Geom::MeshReadAccess geometry;
-            bool walls = false;
+            VolumeSourceGeometryRead geometry;
+            std::optional<WallDistanceRead> walls;
+            std::optional<R::Array<real>::ReadLease> lengths;
             R::MetadataBuffer<index> logicalFirst;
             R::MetadataBuffer<EquationBlockLocation> locations;
             std::shared_ptr<PointEvaluator> evaluator;
@@ -58,16 +59,20 @@ namespace DNDS::Cauchy
             std::vector<index> meanSlots, coefficientSlots, resultSlots;
             std::vector<std::array<index, 3>> gradientSlots;
             std::optional<EquationBlockLocation> ransMean, ransOutput, speciesOutput;
+            EquationBlockLocation flowMean, flowOutput;
+            std::optional<EquationBlockLocation> lowFlowOutput;
+            std::optional<index> lowFlowSlot;
             index components = 0, flowFirst = -1, speciesFirst = -1, ransFirst = -1;
             bool chemical = false, interleavedGradients = false;
             std::optional<index> derivativeSlot;
-            std::array<index, 5> basisSlots{};
-            VolumeSourceBasis basis;
-            explicit Inputs(std::shared_ptr<const Data> data)
-                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})), geometry(owner->metrics.AcquireMeshRead(bool(owner->metrics.WallDistance()))) {}
+            explicit Inputs(std::shared_ptr<const Data> data, const CFV::CellPolynomialSampling *sampling)
+                : owner(std::move(data)), stencil(owner->stencil.Read({owner->metrics.Device(), nullptr})),
+                  geometry(owner->metrics, sampling, owner->settings.numerics.RHSIntegrationOrder(),
+                           owner->quadrature.constitutive, {owner->metrics.Device(), nullptr}) {}
         };
-        auto pin = std::make_shared<Inputs>(owner);
-        const auto rows = pin->stencil.View().RHSRows(region, false, owner->metrics.NumCell());
+        auto pin = std::make_shared<Inputs>(owner, sourceSampling);
+        const auto rows = pin->stencil.VisitTyped([&](const auto &stencil)
+                                                  { return stencil.RHSRows(region, false, owner->metrics.NumCell()); });
         pin->evaluator = std::move(evaluator);
         pin->workers = workers;
         const bool viscous = !meanOnly && owner->equation.Viscous();
@@ -101,7 +106,12 @@ namespace DNDS::Cauchy
         }
         if (sourceSampling)
             sourceSampling->Validate();
-        pin->walls = bool(owner->metrics.WallDistance());
+        if (ransFirst >= 0)
+        {
+            pin->walls.emplace(owner->metrics.WallDistance()->AcquireRead());
+            if (!owner->metrics.IsCartesian())
+                pin->lengths.emplace(owner->metrics.CellMaxLenScale().Read());
+        }
         pin->logicalFirst = logicalFirst;
         pin->locations = R::MetadataBuffer<EquationBlockLocation>::Generate(state.BlockNumber(),
                                                                             [&](index iBlock)
@@ -112,6 +122,10 @@ namespace DNDS::Cauchy
         pin->ransFirst = ransFirst;
         pin->chemical = chemical;
         pin->interleavedGradients = !sourceSampling;
+        pin->flowMean = state.LocateBlock("flow");
+        pin->flowOutput = result.LocateBlock("flow");
+        if (lowOrder)
+            pin->lowFlowOutput = lowOrder->LocateBlock("flow");
         if (ransFirst >= 0)
         {
             pin->ransMean = state.LocateBlock("rans");
@@ -131,9 +145,6 @@ namespace DNDS::Cauchy
             pin->meanSlots.push_back(read(state.PhysicalField(iField).Owned()));
         if (sourceSampling)
         {
-            pin->basis.polynomial = sourceSampling->BasisParameters();
-            pin->basis.cachedDerivatives = sourceSampling->CachedDerivativeNumber();
-            pin->basisSlots = {read(sourceSampling->PointStorage()), read(sourceSampling->BasisStorage()), read(sourceSampling->MomentStorage()), read(sourceSampling->CellCenterStorage()), read(sourceSampling->CellScaleStorage())};
             for (index f = 0; f < state.PhysicalFieldNumber(); ++f)
                 pin->coefficientSlots.push_back(read(FluxCoefficients().PhysicalField(f).Owned()));
         }
@@ -148,12 +159,17 @@ namespace DNDS::Cauchy
             pin->resultSlots.push_back(index(outputs.size()));
             outputs.push_back(R::ReadWriteAs<R::UniformTableRows>(result.PhysicalField(iField).Owned()));
         }
+        if (pin->lowFlowOutput)
+        {
+            pin->lowFlowSlot = index(outputs.size());
+            outputs.push_back(R::ReadWriteAs<R::UniformTableRows>(lowOrder->PhysicalField(pin->lowFlowOutput->physicalField).Owned()));
+        }
         if (sourceDerivative)
         {
             pin->derivativeSlot = index(outputs.size());
             outputs.push_back(R::WriteAs<R::UniformTableRows>(*sourceDerivative));
         }
-        R::SubmitArrayBatch(engine, stream, [pin, rows, region, submission](R::ExecutionContext, auto inputs, auto outputs, auto offsets, auto weights, auto lengths, auto wallCells)
+        R::SubmitArrayBatch(engine, stream, [pin, rows, region, submission](R::ExecutionContext, auto inputs, auto outputs)
                             {
             const TimelineScope execution("Cauchy/CPU/VolumeSource", int(region));
             // Reserve a chemistry worker only after predecessors execute.
@@ -167,15 +183,14 @@ namespace DNDS::Cauchy
                     gradients[iField][d] = {inputs[pin->gradientSlots[iField][d]],
                         pin->interleavedGradients ? pin->owner->metrics.Dimension() : 1,
                         pin->interleavedGradients ? d : 0};
-            CPU::SourceKernelRequest request;
-            request.offsets = offsets;
-            request.weights = weights;
-            if (pin->ransFirst >= 0)
-                request.lengths = {lengths.data, lengths.offsets, lengths.rows, lengths.width, lengths.stride, lengths.sizes, lengths.kind, lengths.device};
-            if (pin->walls)
+            pin->geometry.VisitTyped([&](const auto &geometry)
             {
-                request.walls.cells = {wallCells.data, offsets.data, offsets.rows - 1, wallCells.device};
-            }
+            CPU::SourceKernelRequestT<std::decay_t<decltype(geometry)>> request;
+            request.geometry = geometry;
+            request.forcing = pin->owner->settings.bodyForcing.KernelParameters();
+            request.constitutive = pin->owner->quadrature.constitutive;
+            if (pin->lengths) request.lengths = pin->lengths->template View<R::FixedRows<1>>();
+            if (pin->walls) request.walls = pin->walls->HostView();
             request.rows = rows;
             request.components = pin->components;
             request.dimension = pin->owner->metrics.Dimension();
@@ -194,15 +209,7 @@ namespace DNDS::Cauchy
             request.logicalFirst = pin->logicalFirst.HostView();
             std::vector<RHSScalarView> coefficients;
             for(const index slot:pin->coefficientSlots) coefficients.push_back(inputs[slot]);
-            if(!coefficients.empty())
-            {
-                auto basis=pin->basis;
-                basis.points=inputs[pin->basisSlots[0]]; basis.cached=inputs[pin->basisSlots[1]];
-                basis.moments=inputs[pin->basisSlots[2]]; basis.cellCent=inputs[pin->basisSlots[3]];
-                basis.cellScale=inputs[pin->basisSlots[4]];
-                request.basis=basis;
-                request.coefficients={coefficients.data(),index(coefficients.size())};
-            }
+            request.coefficients={coefficients.data(),index(coefficients.size())};
             request.samples = {samples.data(), index(samples.size())};
             request.gradients = {gradients.data(), index(gradients.size())};
             const auto outputBlock = [&](EquationBlockLocation location)
@@ -211,6 +218,11 @@ namespace DNDS::Cauchy
             };
             if (pin->speciesOutput) request.speciesOutput = outputBlock(*pin->speciesOutput);
             if (pin->ransOutput) request.ransOutput = outputBlock(*pin->ransOutput);
+            request.flowOutput = outputBlock(pin->flowOutput);
+            if (pin->lowFlowOutput)
+                request.lowFlowOutput = {outputs[*pin->lowFlowSlot], pin->lowFlowOutput->firstComponent, pin->lowFlowOutput->componentNumber};
+            request.flowMean = {{inputs[pin->meanSlots[pin->flowMean.physicalField]], pin->flowMean.firstComponent, pin->flowMean.componentNumber},
+                                {{}, pin->flowMean.firstComponent, pin->flowMean.componentNumber}};
             if (pin->ransMean)
             {
                 const auto location = *pin->ransMean;
@@ -228,7 +240,8 @@ namespace DNDS::Cauchy
                     SpanView<CPU::SourceWorkerScratch>{workers.data(), index(workers.size())});
             }
             if (submission) submission->sourceStatus = status;
-            else RequireNumericalSuccess(status, "queued volume source"); }, std::move(inputs), std::move(outputs), std::make_tuple(R::ReadAs<R::FixedRows<1>>(SourceOffsets()), R::ReadAs<R::FixedRows<1>>(SourceWeights()), R::ReadAs<R::RowLayout>(ransFirst >= 0 ? owner->metrics.CellMaxLenScale() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellValues() : owner->deviceEmpty)));
+            else RequireNumericalSuccess(status, "queued volume source");
+            }); }, std::move(inputs), std::move(outputs));
         EndQueuedPhase(engine, stream, timing);
     }
 }

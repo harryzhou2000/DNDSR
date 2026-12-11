@@ -15,6 +15,8 @@ namespace DNDS::Cauchy::Detail
     {
         std::optional<ModalPositivityQuadrature> positivity;
         bool source = false;
+        /// RANS/chemistry require quadrature; body forcing uses the cell mean.
+        bool constitutive = false;
         std::optional<CFV::CellPolynomialSampling> volumeSampling;
     };
 }

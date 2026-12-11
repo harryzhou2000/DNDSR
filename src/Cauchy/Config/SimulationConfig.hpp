@@ -12,6 +12,8 @@
 #include "Physics/Chemistry/ReactorStepSettings.hpp"
 #include "Cauchy/Config/RestartSettings.hpp"
 #include "Cauchy/Config/RedistributionSettings.hpp"
+#include "Cauchy/Config/CartesianMeshSettings.hpp"
+#include "Cauchy/Config/BodyForcingSettings.hpp"
 #include <map>
 #include <optional>
 
@@ -159,6 +161,8 @@ namespace DNDS::Cauchy
     };
     struct MeshSettings
     {
+        std::string kind = "unstructured";
+        CartesianMeshSettings cartesian;
         std::string file, partitionOutput;
         Geom::PartitionOptions partition;
         bool partitionWallDistance = false, repartition = false;
@@ -174,6 +178,8 @@ namespace DNDS::Cauchy
         std::map<std::string, int> boundaryIds;
         DNDS_DECLARE_CONFIG(MeshSettings)
         {
+            DNDS_FIELD(kind, "Concrete domain geometry source", Config::enum_values({"unstructured", "cartesian"}));
+            config.field_section(&T::cartesian, "cartesian", "Cartesian root, analytical sizing and closed solid ingress");
             DNDS_FIELD(file, "CGNS file or distributed .dnds.h5 mesh archive; an injected mesh needs no file");
             DNDS_FIELD(partition, "Cell graph partitioning options for CGNS import and distributed mesh repartition");
             DNDS_FIELD(partitionOutput, "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming");
@@ -793,6 +799,7 @@ namespace DNDS::Cauchy
     struct DomainSettings
     {
         EquationSettings equation;
+        BodyForcingSettings bodyForcing;
         ExecutionSettings execution;
         MeshSettings mesh;
         RigidMotionSettings motion;
@@ -808,7 +815,12 @@ namespace DNDS::Cauchy
         std::map<std::string, BoundarySettings> boundaries;
         /// Resolved from global output controls by the Simulation frontend.
         bool boundaryFacialFluxes = false;
+        /// Resolved by SimulationConfig. The simulation owns the combined solver.
+        bool rankLocalLinear = false;
+        /// Simulation alone resolves the pressure datum of connected ACM domains.
+        bool connectedPressure = false;
         bool checkpointFullMesh = false, restartCheckCoordinates = true, visualizationSharedMesh = true;
+        bool visualizationIncludeHoles = false;
         index visualizationChunkSize = 0;
         bool visualizationBitshuffleLZ4 = false;
         std::string visualizationCompression = "none";
@@ -825,6 +837,7 @@ namespace DNDS::Cauchy
         DNDS_DECLARE_CONFIG(DomainSettings)
         {
             config.field_section(&T::equation, "equation", "Equation and constitutive laws");
+            config.field_section(&T::bodyForcing, "bodyForcing", "Optional static-solid cell-mean mechanical relaxation");
             config.field_section(&T::execution, "execution", "Explicit execution capabilities");
             config.field_section(&T::mesh, "mesh", "Mesh input");
             config.field_section(&T::motion, "motion", "Prescribed rigid frame and mesh velocity; absolute flow state in mesh axes");
@@ -1026,6 +1039,7 @@ namespace DNDS::Cauchy
         bool finalSnapshot = true;
         bool restartCheckCoordinates = true;
         bool visualizationSharedMesh = true;
+        bool visualizationIncludeHoles = false;
         bool asynchronous = false;
         std::vector<int> forceZones;
         ImplicitOutputSettings implicit;
@@ -1065,6 +1079,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(finalSnapshot, "Write the final checkpoint and visualization; false keeps histories, diagnostics and scheduled snapshots");
             DNDS_FIELD(restartCheckCoordinates, "Validate mesh coordinates on restart; topology and persistent IDs are always checked");
             DNDS_FIELD(visualizationSharedMesh, "Reference immutable shared VTKHDF topology and point files from field snapshots");
+            DNDS_FIELD(visualizationIncludeHoles, "Show inactive material cells in visualization; false retains fields and marks holes hidden");
             DNDS_FIELD(checkpointReconstruction, "Store optional compatible polynomial warm guesses for exact finite-sweep continuation; default omits them");
             DNDS_FIELD(asynchronous, "Bounded background accepted-step and internal output with MPI_THREAD_MULTIPLE. Final output and shutdown drain the queue");
             DNDS_FIELD(forceZones, "Boundary zones on which pressure and viscous body force are integrated");
@@ -1099,6 +1114,43 @@ namespace DNDS::Cauchy
             DNDS_FIELD(maxGap, "Maximum physical point-to-surface projection distance");
         }
     };
+    struct TreeForegroundSettings
+    {
+        std::string domain;
+        std::vector<int> wallZones, farZones;
+        Vector3 solidPoint{};
+        real nodalDistanceError = 0;
+        DNDS_DECLARE_CONFIG(TreeForegroundSettings)
+        {
+            DNDS_FIELD(domain, "Stationary unstructured body");
+            DNDS_FIELD(wallZones, "Closed wall enclosing the solid kernel point");
+            DNDS_FIELD(farZones, "Exterior faces receiving background values");
+            DNDS_FIELD(solidPoint, "Interior point visible from every wall facet");
+            DNDS_FIELD(nodalDistanceError, "Additional absolute uncertainty in the supplied wall distances");
+        }
+    };
+    struct TreeOversetSettings
+    {
+        std::string background, placement = "retain", foregroundPolicy = "B";
+        std::vector<TreeForegroundSettings> foreground;
+        int interfaceZone = 10001, exposedWallZone = 0;
+        real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
+        bool forceCuts = false;
+        DNDS_DECLARE_CONFIG(TreeOversetSettings)
+        {
+            DNDS_FIELD(background, "Cartesian background domain");
+            config.field_array_of<TreeForegroundSettings>(&T::foreground, "foreground", "Ordered foreground domains");
+            DNDS_FIELD(placement, "Initial ownership", Config::enum_values({"retain", "weightedSFC"}));
+            DNDS_FIELD(forceCuts, "Apply the proposed weighted cuts regardless of current load");
+            DNDS_FIELD(foregroundPolicy, "Staircase A or repaired shared Q1 B", Config::enum_values({"A", "B"}));
+            DNDS_FIELD(interfaceZone, "Positive synthetic zone for BG fluid receivers");
+            DNDS_FIELD(exposedWallZone, "Physical wall BC for completely solid BG patches, zero rejects exposure");
+            DNDS_FIELD(overlap, "Stationary BG collar width");
+            DNDS_FIELD(clearance, "Minimum separation between active foregrounds");
+            DNDS_FIELD(loadTolerance, "Soft relative load trigger for joint cuts");
+            DNDS_FIELD(localityTolerance, "Soft remote support trigger for joint cuts");
+        }
+    };
     struct ConfigOverride
     {
         std::string pointer;
@@ -1125,6 +1177,7 @@ namespace DNDS::Cauchy
             TimeSettings time;
             OutputSettings output;
             std::vector<InterfaceSettings> interfaces;
+            std::optional<TreeOversetSettings> treeOverset;
         };
         /// Check a resolved domain before constructing collective resources.
         static void ValidateDomain(const DomainConfig &domain, int simulationSize);
@@ -1148,6 +1201,8 @@ namespace DNDS::Cauchy
         const TimeSettings &Time() const { return _data->time; }
         const OutputSettings &Output() const { return _data->output; }
         const std::vector<InterfaceSettings> &Interfaces() const { return _data->interfaces; }
+        const auto &TreeOverset() const { return _data->treeOverset; }
+        bool RankLocalLinear() const { return _data->domains.front().settings.rankLocalLinear; }
         std::vector<DomainRankGroup> RankGroups() const;
     };
 }

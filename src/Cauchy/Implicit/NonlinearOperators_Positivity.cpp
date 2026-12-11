@@ -18,7 +18,10 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(std::isfinite(controls.cfl) && controls.cfl > 0 && std::isfinite(controls.forecastScale) && controls.forecastScale >= 0 &&
                                   std::isfinite(controls.relax) && controls.relax >= 0 && controls.relax <= 1 && controls.compressionPower > 0,
                               "invalid nonlinear pseudo-time controls");
-        const auto &smoothScale = _data->geometry.CellSmoothScaleFactors();
+        const auto &preparedScale = _data->cartesianSmoothScale ? *_data->cartesianSmoothScale : _data->geometry.CellSmoothScaleFactors();
+        // Even absent operands must match the scheduled execution device.
+        // The zero-row view retains the kernel's arithmetic factor-one rule.
+        const auto &smoothScale = preparedScale.RowCount() ? preparedScale : _data->emptySmoothScale;
         if (mean.Schema().AccumulationKind() == PhysicalAccumulationKind::ConstantDensityVelocityPressure)
         {
             DNDS_check_throw_info(!controls.positivity && !alpha, "ACM pseudo-time uses uncompressed spectral steps");
@@ -26,11 +29,11 @@ namespace DNDS::Cauchy
             R::SubmitArrays(engine, stream, [geometry, cfl = controls.cfl](R::ExecutionContext context, auto spectrum, auto scale, auto step)
                             {
                 if (context.device == R::Device::Host())
-                    CPU::PrepareSpectralPseudoTime(geometry->HostView(), spectrum, scale, step, cfl);
+                    geometry->VisitCells([&](auto cells) { return CPU::PrepareSpectralPseudoTime(cells, spectrum, scale, step, cfl); });
                 else
                 {
 #ifdef DNDS_USE_CUDA
-                    CUDA::PrepareSpectralPseudoTime(context, geometry->View().cellVolume, Table(spectrum), Table(scale), Table(step), cfl);
+                    geometry->VisitCells([&](auto cells) { return CUDA::PrepareSpectralPseudoTime(context, cells, Table(spectrum), Table(scale), Table(step), cfl); });
 #else
                     Unavailable{}();
 #endif
@@ -58,9 +61,10 @@ namespace DNDS::Cauchy
         {
             const auto mean = u.Components<const real>(input);
             const auto defect = d.Components<real>(output);
-            const auto statistics = CPU::PreparePseudoTime({geometry->HostView(), mean.View(), defect.View(), input[spectralSlot], input[scaleSlot], output[inverseSlot],
-                                                            alphaSlot >= 0 ? std::optional(output[alphaSlot]) : std::nullopt, retained->policy.View().thermal,
-                                                            controls.cfl, controls.forecastScale, controls.relax, real(controls.compressionPower), controls.positivity, controls.compressRHS});
+            const auto statistics = geometry->VisitCells([&](auto cells)
+                                                         { return CPU::PreparePseudoTime(CPU::PseudoTimeRequestT<decltype(cells)>{cells, mean.View(), defect.View(), input[spectralSlot], input[scaleSlot], output[inverseSlot],
+                                                                                                                                  alphaSlot >= 0 ? std::optional(output[alphaSlot]) : std::nullopt, retained->policy.View().thermal,
+                                                                                                                                  controls.cfl, controls.forecastScale, controls.relax, real(controls.compressionPower), controls.positivity, controls.compressRHS}); });
             result.status = statistics.status;
             if (statistics)
                 result.alpha = statistics.value;
@@ -70,8 +74,9 @@ namespace DNDS::Cauchy
         {
             const CUDA::PseudoTimeParameters parameters{retained->policy.View().thermal, controls.cfl, controls.forecastScale, controls.relax,
                                                         controls.compressionPower, controls.positivity, controls.compressRHS, alphaSlot >= 0};
-            CUDA::PreparePseudoTime(context, geometry->View().cellVolume, Table(input[u.firstSlot]), Table(output[d.firstSlot]), Table(input[spectralSlot]), Table(input[scaleSlot]),
-                                    Table(output[inverseSlot]), alphaSlot >= 0 ? Table(output[alphaSlot]) : CUDA::LinearWriteRows{}, parameters, scratch, summary);
+            geometry->VisitCells([&](auto cells)
+                                 { return CUDA::PreparePseudoTime(context, cells, Table(input[u.firstSlot]), Table(output[d.firstSlot]), Table(input[spectralSlot]), Table(input[scaleSlot]),
+                                                                  Table(output[inverseSlot]), alphaSlot >= 0 ? Table(output[alphaSlot]) : CUDA::LinearWriteRows{}, parameters, scratch, summary); });
         };
 #else
         const Unavailable device;
@@ -89,17 +94,18 @@ namespace DNDS::Cauchy
         Inputs inputs{R::ReadAs<R::UniformTableRows>(alpha)};
         Outputs outputs{R::ReadWriteAs<R::UniformTableRows>(inverse)};
         const auto d = AddOutput(defect, outputs, true);
-        R::SubmitArrayBatch(engine, stream, [d, minimum, reduction, compressRHS](R::ExecutionContext context, auto input, auto output)
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
+        R::SubmitArrayBatch(engine, stream, [geometry, d, minimum, reduction, compressRHS](R::ExecutionContext context, auto input, auto output)
                             {
             if (context.device == R::Device::Host())
             {
                 const auto defect = d.Components<real>(output);
-                CPU::ApplyAgreedRHSAlpha(input[0], output[0], defect.View(), minimum, reduction, compressRHS);
+                geometry->VisitCells([&](auto cells) { CPU::ApplyAgreedRHSAlpha(cells, input[0], output[0], defect.View(), minimum, reduction, compressRHS); });
             }
             else
             {
 #ifdef DNDS_USE_CUDA
-                CUDA::ApplyAgreedRHSAlpha(context, Table(input[0]), Table(output[0]), Table(output[d.firstSlot]), minimum, reduction, compressRHS);
+                geometry->VisitCells([&](auto cells) { CUDA::ApplyAgreedRHSAlpha(context, cells, Table(input[0]), Table(output[0]), Table(output[d.firstSlot]), minimum, reduction, compressRHS); });
 #else
                 Unavailable{}();
 #endif
@@ -134,17 +140,17 @@ namespace DNDS::Cauchy
             hostScratch->species.resize(size_t(partitions * retained->independent));
             hostScratch->partials.resize(size_t(partitions));
         }
-        const auto host = [retained, u, d, y, selection, controls, hostScratch](auto input, auto output, Result &result)
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
+        const auto host = [retained, geometry, u, d, y, selection, controls, hostScratch](auto input, auto output, Result &result)
         {
             const auto mean = u.Components<const real>(input), increment = d.Components<const real>(input);
             const auto candidate = y.Components<real>(output);
             const auto view = retained->policy.View();
-            const auto correction = CPU::ApplyCorrection({view.thermal, view.rans, selection.HostView(),
-                                                          index(u.columns.size()), retained->flowFirst, retained->speciesFirst, retained->ransFirst, int(retained->independent),
-                                                          controls.scale, controls.relax, real(controls.compressionPower), controls.positivity, controls.ransRelaxation},
-                                                         mean.View(), increment.View(), candidate.View(),
-                                                         {{hostScratch->species.data(), index(hostScratch->species.size())},
-                                                          {hostScratch->partials.data(), index(hostScratch->partials.size())}});
+            const auto correction = geometry->VisitCells([&](auto cells)
+                                                         { return CPU::ApplyCorrection(cells, {view.thermal, view.rans, selection.HostView(), index(u.columns.size()), retained->flowFirst, retained->speciesFirst, retained->ransFirst, int(retained->independent), controls.scale, controls.relax, real(controls.compressionPower), controls.positivity, controls.ransRelaxation},
+                                                                                       mean.View(), increment.View(), candidate.View(),
+                                                                                       {{hostScratch->species.data(), index(hostScratch->species.size())},
+                                                                                        {hostScratch->partials.data(), index(hostScratch->partials.size())}}); });
             result.status = correction.status;
             if (correction)
             {
@@ -153,11 +159,12 @@ namespace DNDS::Cauchy
             }
         };
 #ifdef DNDS_USE_CUDA
-        const auto device = [retained, u, d, y, selection, controls, requireFrozen = bool(checks)](auto context, auto input, auto output, auto scratch, auto summary)
+        const auto device = [retained, geometry, u, d, y, selection, controls, requireFrozen = bool(checks)](auto context, auto input, auto output, auto scratch, auto summary)
         {
             const CUDA::CorrectionParameters parameters{retained->policy.View(), DeviceSelection(selection),
                                                         controls.scale, controls.relax, controls.compressionPower, controls.positivity, controls.ransRelaxation, requireFrozen};
-            CUDA::ApplyCorrection(context, Table(input[u.firstSlot]), Table(input[d.firstSlot]), Table(output[y.firstSlot]), parameters, scratch, summary);
+            geometry->VisitCells([&](auto cells)
+                                 { CUDA::ApplyCorrection(context, cells, Table(input[u.firstSlot]), Table(input[d.firstSlot]), Table(output[y.firstSlot]), parameters, scratch, summary); });
         };
 #else
         const Unavailable device;

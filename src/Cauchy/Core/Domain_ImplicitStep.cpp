@@ -53,7 +53,7 @@ namespace DNDS::Cauchy
                     {"method_stopping_residual", false}};
         return _execution.nonlinearSetup->policy->Descriptor().Metadata();
     }
-    void Domain::InitializeImplicit(const DomainSettings &settings, const TimeSettings &time, const ssp<Geom::UnstructuredMesh> &mesh)
+    void Domain::InitializeImplicit(const DomainSettings &settings, const TimeSettings &time)
     {
         _steady = time.steady;
         _coupledReconstructionTolerance = settings.implicit.requireConvergedReconstruction &&
@@ -93,7 +93,7 @@ namespace DNDS::Cauchy
                                   ditr ? NonlinearDetail::ResidualObservation::AfterUpdate
                                        : NonlinearDetail::ResidualObservation::BeforeUpdate,
                                   ditr}); });
-        _execution.coupledFactory = [this, mesh, settings, mpi](EquationDofs &middle)
+        _execution.coupledFactory = [this, settings, mpi](EquationDofs &middle)
         {
             const auto reconstruction = _problem.finiteVolume.BuildReconstructionState(middle);
             // Endpoint and midpoint solves are serialized by the coupled DITR
@@ -107,7 +107,7 @@ namespace DNDS::Cauchy
             std::shared_ptr<PolynomialMultigrid> multigrid;
             if (settings.implicit.multigrid.levels)
                 multigrid = std::make_shared<PolynomialMultigrid>(
-                    mesh, _problem.finiteVolume, middle, *solver, _execution.Context(), settings);
+                    _problem.finiteVolume, middle, *solver, _execution.Context(), settings);
             return DomainCoupledStageOperator{
                 [this, solver](auto &state, auto &rate, real time, int stage, index iteration)
                 {
@@ -143,7 +143,7 @@ namespace DNDS::Cauchy
             Algebra::ComponentSelection(_state.trial.ComponentNumber(), _ditrComponents), _state.pressureGauge);
         if (settings.implicit.multigrid.levels)
             _execution.multigrid = std::make_unique<PolynomialMultigrid>(
-                mesh, _problem.finiteVolume, _state.trial, *_execution.implicit, _execution.Context(), settings);
+                _problem.finiteVolume, _state.trial, *_execution.implicit, _execution.Context(), settings);
     }
     void Domain::UpdateImplicitSettings(const ImplicitSettings &settings)
     {

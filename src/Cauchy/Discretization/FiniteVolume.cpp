@@ -41,7 +41,12 @@ namespace DNDS::Cauchy
     namespace R = Runtime;
     FiniteVolume::FiniteVolume(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const EquationSystem &equation,
                                Diagnostics::SetupProgress progress)
-        : FiniteVolume(std::move(mesh), settings, equation, std::move(progress), {}) {}
+        : FiniteVolume(PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL,
+                                                         settings.implicit.collectiveChecks),
+                       settings, equation, std::move(progress), {}) {}
+    FiniteVolume::FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
+                               Diagnostics::SetupProgress progress)
+        : FiniteVolume(std::move(geometry), settings, equation, std::move(progress), {}) {}
     FiniteVolume FiniteVolume::Redistribute(CFV::DerivedDataTransfer &transfer, CFV::DerivedDataPolicy policy,
                                             Runtime::ExecutionContext context, Diagnostics::SetupProgress progress) const
     {
@@ -50,7 +55,11 @@ namespace DNDS::Cauchy
         if (_data->reconstruction)
             reconstruction = _data->reconstruction->Redistribute(metrics, transfer, policy, progress,
                                                                  _data->settings.execution.device == "cpu");
-        FiniteVolume result(transfer.Mesh().DestinationMesh(), _data->settings, _data->equation, progress,
+        auto destination = transfer.IsCartesian()
+                               ? transfer.VisitCartesian([](const auto &geometry)
+                                                         { return PreparedDomainGeometry(geometry.destinationSpace, geometry.destinationSolid); })
+                               : PreparedDomainGeometry(transfer.Mesh().DestinationMesh());
+        FiniteVolume result(std::move(destination), _data->settings, _data->equation, progress,
                             std::move(metrics), std::move(reconstruction), policy == CFV::DerivedDataPolicy::Migrate ? this : nullptr, &transfer);
         transfer.Record("CFV/gradient/operators", 0, false, "rebuild destination incidence weights and boundary slots");
         if (_data->limitedVRGeometry)
@@ -58,20 +67,37 @@ namespace DNDS::Cauchy
         transfer.Record("Cauchy/routing-workspace-linear", 0, false, "partition-dependent setup");
         return context.device == R::Device::Host() ? result : result.Placed(context.device, context);
     }
-    FiniteVolume::FiniteVolume(ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const EquationSystem &equation,
+    FiniteVolume::FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
                                Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics,
                                std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
                                const FiniteVolume *source, CFV::DerivedDataTransfer *transfer)
     {
         // Agree the actual selection before optional stages can diverge. The
         // metric plan retains this immutable policy for subsequent operators.
-        R::CommunicationDetail::AgreePolicy(mesh->getMPI().comm, settings.implicit.collectiveChecks);
-        R::CommunicationDetail::LocalStage(mesh->getMPI().comm, settings.implicit.collectiveChecks, [&]
+        R::CommunicationDetail::AgreePolicy(geometry.Communicator(), settings.implicit.collectiveChecks);
+        R::CommunicationDetail::LocalStage(geometry.Communicator(), settings.implicit.collectiveChecks, [&]
                                            {
-            RequireBuiltEquation(equation.IsACM(), mesh->getDim());
-            auto required = Geom::MeshReadRequirements::CellFlux();
-            required.allFaceCellsLocal = true;
-            const auto closure = mesh->AcquireRead(required);
+            geometry.Validate();
+            settings.bodyForcing.Validate();
+            DNDS_check_throw_info(!settings.bodyForcing.enabled || geometry.IsCartesian(),
+                                  "body forcing requires Cartesian solid classification");
+            RequireBuiltEquation(equation.IsACM(), geometry.Dimension());
+            if (geometry.IsCartesian())
+            {
+                DNDS_check_throw_info(settings.mesh.dimension == geometry.Dimension(), "domain dimension differs from prepared geometry");
+                DNDS_check_throw_info((settings.numerics.reconstruction == "constant" || settings.numerics.reconstruction == "gradient" ||
+                                      settings.numerics.reconstruction == "variational") &&
+                                      !RigidMotion(settings.motion, geometry.Dimension()).At(0).moving,
+                                      "Cartesian Cauchy requires a supported stationary reconstruction policy");
+                for (const auto &[zone, condition] : settings.boundaries)
+                    DNDS_check_throw_info(condition.kind != "interface" || geometry.Activity(), "Cartesian interfaces require a settled overset assembly");
+            }
+            else
+            {
+                auto required = Geom::MeshReadRequirements::CellFlux();
+                required.allFaceCellsLocal = true;
+                const auto closure = geometry.UnstructuredOwner()->AcquireRead(required);
+            }
             settings.numerics.riemann.ValidateDissipation(!equation.IsACM(),
                 equation.HasRANS() ? std::string_view(equation.RANS().Settings().model) : "none",
                 equation.HasRANS() ? equation.RANS().Settings().desScale : veryLargeReal);
@@ -99,8 +125,9 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(settings.initialState.is_null() && settings.referenceState.is_null(),
                                   "resolve tagged physical inputs before constructing FiniteVolume directly");
             if (equation.HasRANS())
-                DNDS_check_throw_info(std::isfinite(settings.numerics.wallDistanceFloor) && settings.numerics.wallDistanceFloor >= 0 && mesh->HasNodeWallDist(),
-                                      "RANS FV requires a published nodal wall field and a finite nonnegative wallDistanceFloor");
+                DNDS_check_throw_info(std::isfinite(settings.numerics.wallDistanceFloor) && settings.numerics.wallDistanceFloor >= 0 &&
+                                          (geometry.IsCartesian() || geometry.UnstructuredOwner()->HasNodeWallDist()),
+                                      "RANS FV requires a wall-distance source and a finite nonnegative wallDistanceFloor");
             settings.numerics.limitedVR.Validate();
             DNDS_check_throw_info(!NumericsSettings::IsP1OnlyLimiter(settings.numerics.limiter) ||
                                       settings.numerics.reconstruction == "gradient" ||
@@ -111,11 +138,13 @@ namespace DNDS::Cauchy
                                   "WBAP needs gradient or variational reconstruction");
             DNDS_check_throw_info(!equation.HasMixture() || settings.numerics.limiter != "LVR",
                                   "mixture LVR policy is not connected yet");
+            DNDS_check_throw_info(!equation.IsACM() || settings.numerics.limiter != "LVR" || !settings.numerics.limitedVR.Active(),
+                                  "the active Cauchy LVR physical policy requires a compressible equation");
             DNDS_check_throw_info(settings.numerics.limiter != "LVR" || (settings.numerics.reconstruction == "variational" && settings.numerics.cfv.maxOrder >= 2),
                                   "LVR requires degree2/3 variational reconstruction");
             DNDS_check_throw_info(settings.numerics.viscousGradient == "primitive" || settings.numerics.viscousGradient == "polynomial",
                                   "unknown Cauchy viscous gradient scheme"); }, "invalid Cauchy finite-volume setup");
-        auto data = std::make_shared<Data>(std::move(mesh), ResolveSweepOrdering(settings), equation, progress,
+        auto data = std::make_shared<Data>(std::move(geometry), ResolveSweepOrdering(settings), equation, progress,
                                            std::move(preparedMetrics), std::move(preparedReconstruction));
         if (equation.HasRANS())
         {
@@ -165,16 +194,22 @@ namespace DNDS::Cauchy
     const EquationSystem &FiniteVolume::Equation() const { return _data->equation; }
     const DomainSettings &FiniteVolume::Settings() const { return _data->settings; }
     bool FiniteVolume::HasPressureBoundary() const { return _data->hasPressureBoundary; }
+    bool FiniteVolume::IsPressureAnchorZone(int zone) const
+    {
+        const auto kind = _data->boundary.At(zone).kind;
+        return kind == BoundaryKind::PressureOutlet || kind == BoundaryKind::Farfield;
+    }
     OptionalRef<const CFV::VariationalReconstructionPlan> FiniteVolume::PolynomialReconstruction() const
     {
         return _data->reconstruction ? OptionalRef<const CFV::VariationalReconstructionPlan>(*_data->reconstruction)
                                      : OptionalRef<const CFV::VariationalReconstructionPlan>();
     }
-    const Geom::UnstructuredMesh &FiniteVolume::Mesh() const { return *_data->mesh; }
+    const PreparedDomainGeometry &FiniteVolume::PreparedGeometry() const { return _data->geometry; }
+    const Geom::UnstructuredMesh &FiniteVolume::Mesh() const { return *_data->geometry.UnstructuredOwner(); }
     Geom::MeshReadAccess FiniteVolume::AcquireMeshRead(Geom::MeshReadRequirements requirements) const
     {
         Metrics().Validate();
-        return _data->mesh->AcquireRead(requirements);
+        return _data->geometry.UnstructuredOwner()->AcquireRead(requirements);
     }
     const RigidMotion &FiniteVolume::Motion() const { return _data->motion; }
 
@@ -197,17 +232,35 @@ namespace DNDS::Cauchy
     }
     void FiniteVolume::Initialize(EquationDofs &state, const FlowProfileSettings &profile, const FlowState &primitive) const
     {
-        state.RequireSchema(_data->equation.Schema());
-        DNDS_check_throw_info(!_data->equation.HasMixture() && !_data->equation.HasRANS() && state.ComponentNumber() == 5,
-                              "analytic flow-profile initialization currently requires a pure flow5 equation");
         Metrics().Communication()->LocalStage([&]
                                               {
-            auto meshRead = _data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-            const auto mesh = meshRead.HostView();
-            auto write = state.WriteOwned();
-            const auto flow = write.Block("flow");
+            state.RequireSchema(_data->equation.Schema());
+            DNDS_check_throw_info(!_data->equation.HasMixture() && !_data->equation.HasRANS() && state.ComponentNumber() == 5,
+                                  "analytic flow-profile initialization currently requires a pure flow5 equation");
+            DNDS_check_throw_info(Device() == R::Device::Host() && state.Device() == Device() &&
+                                      state.Space().Same(Metrics().Space()),
+                                  "flow profile initialization requires matching host geometry and state");
             const auto frame = _data->motion.At(0);
-            RequireNumericalSuccess(CPU::InitializeFlowProfile(mesh, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization"); });
+            if (_data->geometry.IsCartesian())
+            {
+                const auto baseline = frame.LocalState(_data->equation.Gas().Conservative(primitive));
+                DNDS_check_throw_info(_data->equation.Gas().Admissible(baseline), "flow profile baseline is not admissible");
+                constexpr int order = Geom::Elem::INT_ORDER_MAX;
+                const auto prepared = Metrics().WithCellQuadratures({{order, false, true, true}});
+                const auto quadrature = prepared.AcquireVolumeQuadratureRead(order);
+                auto write = state.WriteOwned();
+                const auto flow = write.Block("flow");
+                quadrature.VisitTyped([&](const auto &rule)
+                                      { RequireNumericalSuccess(CPU::InitializeFlowProfile(rule, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization"); });
+            }
+            else
+            {
+                auto meshRead = _data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+                const auto mesh = meshRead.HostView();
+                auto write = state.WriteOwned();
+                const auto flow = write.Block("flow");
+                RequireNumericalSuccess(CPU::InitializeFlowProfile(mesh, flow, profile, primitive, _data->equation.Gas(), frame), "flow profile initialization");
+            } });
     }
     std::array<FlowState, 3> FiniteVolume::Error(const EquationDofs &state, const FlowProfileSettings &profile, const FlowState &primitive, real time,
                                                  std::optional<R::ExecutionStream> stream) const
@@ -305,7 +358,7 @@ namespace DNDS::Cauchy
 #else
             else DNDS_check_throw_info(false, "CUDA admissibility is not compiled");
 #endif
-            MeanStateCheck check(state.Space(), policy, stream.Context());
+            MeanStateCheck check(Metrics(), policy, stream.Context());
             valid = bool(check.Evaluate(engine, stream, state)); });
         valid = Reductions().Value<R::Reduction::Min>(valid);
         return valid;

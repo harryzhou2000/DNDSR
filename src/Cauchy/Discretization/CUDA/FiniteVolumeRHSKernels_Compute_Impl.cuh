@@ -17,8 +17,8 @@ namespace DNDS::Cauchy::CUDA::Detail
      * stream completion. There is no host synchronization or allocation here.
      */
     template <int Components, class PolynomialScalar = real, class FluxScalar = real,
-              class DissipationScalar = real, class Fields, class Outputs>
-    __global__ void FluxFaces(RHSGeometryView published, RHSParametersView parameters, RHSKernelControls controls,
+              class DissipationScalar = real, class Fields, class Outputs, class GeometryView>
+    __global__ void FluxFaces(GeometryView published, RHSParametersView parameters, RHSKernelControls controls,
                               Fields fields, Outputs output, RHSIndices selected)
     {
         const auto &geometry = published(0, 0);
@@ -48,7 +48,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         Runtime::CheckKernelArgumentBudget<RHSGeometryView, RHSParametersView, RHSKernelControls, Fields, Outputs, RHSIndices>();
         const unsigned blocks = unsigned(std::min<index>((selected.RowCount() + controls.blockSize - 1) / controls.blockSize,
                                                          controls.gridBlocks ? index(controls.gridBlocks) : index(1024)));
-        FluxFaces<Components, PolynomialScalar, FluxScalar, DissipationScalar><<<blocks, controls.blockSize, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
-            geometry.View(), parameters, controls, fields, output, selected);
+        geometry.VisitView([&](auto publication)
+                           { FluxFaces<Components, PolynomialScalar, FluxScalar, DissipationScalar><<<blocks, controls.blockSize, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
+                                 publication, parameters, controls, fields, output, selected); });
     }
 }

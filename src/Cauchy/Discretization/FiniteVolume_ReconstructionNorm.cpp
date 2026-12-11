@@ -39,20 +39,23 @@ namespace DNDS::Cauchy
         }
         std::vector<R::ArrayOperand<real, true, R::FixedRows<2>>> writes{
             R::WriteAs<R::FixedRows<2>>(reconstructionNorm->partial), R::WriteAs<R::FixedRows<2>>(reconstructionNorm->result)};
-        R::SubmitArrayBatch(engine, stream, [](R::ExecutionContext context, auto inputs, auto outputs)
+        const auto geometry = std::make_shared<CFV::FiniteVolumeRead>(owner->metrics.AcquireRead(stream.Context()));
+        R::SubmitArrayBatch(engine, stream, [geometry](R::ExecutionContext context, auto inputs, auto outputs)
                             {
             if (context.device == R::Device::Host())
             {
                 std::array<real, 2> norms{};
                 for (index iField = 0; iField < inputs.size() / 2; ++iField)
-                    CPU::AccumulateReconstructionUpdateNorm(inputs[2 * iField], inputs[2 * iField + 1], {norms.data(), 2}, outputs[0]);
+                    geometry->VisitCells([&](const auto &cells)
+                    { CPU::AccumulateReconstructionUpdateNorm(cells, inputs[2 * iField], inputs[2 * iField + 1], {norms.data(), 2}, outputs[0]); });
                 for (int j = 0; j < 2; ++j) outputs[1](0, j) = norms[j];
             }
             else
             {
 #ifdef DNDS_USE_CUDA
                 DNDS_check_throw_info(inputs.size() == 2, "CUDA reconstruction norm requires one combined field");
-                CUDA::ReconstructionUpdateNorm(context, inputs[0], inputs[1], outputs[0], outputs[1]);
+                geometry->VisitCells([&](const auto &cells)
+                { CUDA::ReconstructionUpdateNorm(context, cells, inputs[0], inputs[1], outputs[0], outputs[1]); });
 #else
                 DNDS_check_throw_info(false, "CUDA reconstruction norms are not built");
 #endif

@@ -166,6 +166,53 @@ def test_hub_offline_bookkeeping_history_boundaries_and_auth(tmp_path):
     assert (watch_dir / "airfoil-run-manifest.json").is_file()
 
 
+def test_hub_snapshot_forwards_memory_and_legacy_defaults(tmp_path, monkeypatch):
+    watch_dir = tmp_path / "runs_out"
+    watch_dir.mkdir()
+    _write_fake_finished_run(watch_dir)
+    catalog = RunCatalog(
+        watch_dirs=[watch_dir], registry_dir=tmp_path / "reg",
+        state_file=tmp_path / "state.json",
+    )
+    runs = catalog.list_runs()
+    assert len(runs) == 1
+    run_id = runs[0]["runId"]
+    calls = []
+
+    def query_live(record, method, endpoint, body=None):
+        calls.append((method, endpoint, body))
+        return 202, {"state": "pending", "patch": body}
+
+    monkeypatch.setattr(catalog, "_query_live", query_live)
+    client = create_app(catalog=catalog).test_client()
+    legacy = {"checkpoint": True, "visualization": True,
+              "memory": False, "applyAt": "step"}
+    cases = [
+        ({}, legacy),
+        ({"memory": True}, {"checkpoint": False, "visualization": False,
+                            "memory": True, "applyAt": "step"}),
+        ({"memory": True, "checkpoint": True, "applyAt": "iteration"},
+         {"checkpoint": True, "visualization": False,
+          "memory": True, "applyAt": "iteration"}),
+        ({"checkpoint": False, "visualization": True, "applyAt": "iteration"},
+         {"checkpoint": False, "visualization": True,
+          "memory": False, "applyAt": "iteration"}),
+    ]
+    for request_body, expected in cases:
+        response = client.post(
+            f"/api/runs/{run_id}/snapshot", json=request_body)
+        assert response.status_code == 202
+        assert response.get_json()["patch"] == expected
+        assert calls[-1] == ("POST", "/api/v1/snapshot", expected)
+    assert len(calls) == len(cases)
+
+    # Direct callers retain the catalog's original field-output defaults too.
+    code, data = catalog.send_snapshot(run_id)
+    assert code == 202
+    assert data["patch"] == legacy
+    assert calls[-1] == ("POST", "/api/v1/snapshot", legacy)
+
+
 @pytest.mark.skipif(not CAUCHY_EXE.is_file(), reason="cauchy.exe not built")
 def test_hub_live_cauchy_steering_and_graceful_stop_e2e(tmp_path):
     """Launch real cauchy.exe, discover via registry, steer live config, and stop gracefully."""

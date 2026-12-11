@@ -1,6 +1,7 @@
 #pragma once
 #include "Cauchy/Physics/PerfectGasPoint.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
+#include "CFV/Plans/FiniteVolumeCellView.hpp"
 #include <limits>
 #include <optional>
 
@@ -30,4 +31,9 @@ namespace DNDS::Cauchy::CUDA
     /// Publish interleaved (-min,max) pairs over the owned combined row view.
     void MeasureStateBounds(Runtime::ExecutionContext, DiagnosticInput mean, BoundsOutput partial,
                             BoundsOutput result, DiagnosticCounter);
+    template <class Cells>
+    void AccumulateStateDiagnostics(Runtime::ExecutionContext, DiagnosticInput, DiagnosticInput, Cells,
+                                    std::optional<PerfectGas>, DiagnosticOutput, DiagnosticOutput, DiagnosticCounter);
+    template <class Cells>
+    void MeasureStateBounds(Runtime::ExecutionContext, DiagnosticInput, Cells, BoundsOutput, BoundsOutput, DiagnosticCounter);
 }

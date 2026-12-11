@@ -179,6 +179,56 @@ TEST_CASE("RunControl live config allow-list separates output-only and steering 
     }
 }
 
+TEST_CASE("RunControl coalesces memory and field snapshots without changing legacy defaults")
+{
+    const C::Json input{
+        {"defaults", {{"mesh", {{"dimension", 2}}}}},
+        {"output", {{"prefix", "snapshot-queue"}, {"diagnostics", {{"allocations", true}}}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    C::RunControl control(config, mpi.rank);
+
+    const auto step = control.EnqueueSnapshot(true, false);
+    const auto memory = control.EnqueueSnapshot(false, false, C::ControlBoundary::Iteration, true);
+    const auto visualization = control.EnqueueSnapshot(false, true, C::ControlBoundary::Iteration);
+    const auto checkpoint = control.EnqueueSnapshot(true, false, C::ControlBoundary::Iteration);
+    CHECK(step.applyAt == "step");
+    CHECK(step.patch.at("memory") == false);
+    CHECK(visualization.patch.at("memory") == false);
+    CHECK(memory.patch.at("memory") == true);
+    CHECK(memory.state == "pending");
+
+    const auto merged = control.TakePendingSnapshot(C::ControlBoundary::Iteration);
+    REQUIRE(merged.has_value());
+    CHECK(merged->id == checkpoint.revision);
+    CHECK(merged->checkpoint);
+    CHECK(merged->visualization);
+    CHECK(merged->memory);
+    CHECK_FALSE(control.TakePendingSnapshot(C::ControlBoundary::Iteration).has_value());
+
+    auto updates = control.RecentUpdates();
+    REQUIRE(updates.size() == 4);
+    CHECK(updates[0].at("state") == "pending"); // The step request is not due yet.
+    CHECK(updates[1].at("state") == "coalesced");
+    CHECK(updates[2].at("state") == "coalesced");
+    CHECK(updates[3].at("state") == "pending");
+    control.RecordAppliedSnapshot(merged->id, 2, 0, 3);
+    updates = control.RecentUpdates();
+    CHECK(updates[3].at("state") == "applied");
+    CHECK(updates[3].at("appliedStep") == 2);
+    CHECK(updates[3].at("appliedStage") == 0);
+    CHECK(updates[3].at("appliedIteration") == 3);
+
+    const auto remaining = control.TakePendingSnapshot(C::ControlBoundary::Step);
+    REQUIRE(remaining.has_value());
+    CHECK(remaining->id == step.revision);
+    CHECK(remaining->checkpoint);
+    CHECK_FALSE(remaining->visualization);
+    CHECK_FALSE(remaining->memory);
+    control.RecordAppliedSnapshot(remaining->id, 2, -1, -1);
+    CHECK(control.RecentUpdates()[0].at("state") == "applied");
+    CHECK_FALSE(control.TakePendingSnapshot(C::ControlBoundary::Step).has_value());
+}
+
 TEST_CASE("ControlServer scans from 53000, handles bind failure non-fatally, and enforces bearer auth")
 {
     const auto dir = UniqueTempDir("http");
@@ -412,6 +462,13 @@ TEST_CASE("Live memory-only snapshots write one allocation report per rank at ea
         {"defaults", {{"mesh", {{"dimension", 2}}}, {"implicit", {{"iterations", 4}, {"minIterations", 4}}}}},
         {"time", {{"method", "bdf1"}, {"dt", 0.002}, {"steps", 2}}},
         {"output", {{"prefix", prefix}, {"finalSnapshot", false}, {"diagnostics", {{"allocations", false}}}}}};
+    DNDS::index firstIteration = 1;
+    SUBCASE("BDF1 reports the completed before-update correction") {}
+    SUBCASE("DITR reports its initial after-update observation")
+    {
+        input["time"]["method"] = "ditr";
+        firstIteration = 0; // DITR's round zero observes both stages before a correction.
+    }
     {
         const auto disabled = C::SimulationConfig::ResolveCollective(input, mpi.comm);
         C::RunControl control(disabled, mpi.rank);
@@ -435,16 +492,19 @@ TEST_CASE("Live memory-only snapshots write one allocation report per rank at ea
         CHECK_FALSE(simulation.Advance(0.002).interrupted);
         outputs.FlushPending();
         const auto memoryPrefix = dir + "/memory/run-memory-R" + std::to_string(mpi.rank);
-        outputs.CompleteAcceptedStep(0.002, 0, {}, false, false);
-        CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S1.txt"));
-        for (int iteration = 1; iteration <= 4; ++iteration)
-            CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S1_0_" + std::to_string(iteration) + ".txt"));
-        outputs.BeginAttempt(0.002, 0, 0.004);
-        CHECK_FALSE(simulation.Advance(0.002).interrupted);
-        outputs.FlushPending();
-        CHECK(std::filesystem::exists(memoryPrefix + "-S2_0_1.txt"));
-        CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S2_0_2.txt"));
-        for (const auto *token : {"-S0-live1", "-S1_0_1-live2"})
+        if (firstIteration == 1)
+        {
+            outputs.CompleteAcceptedStep(0.002, 0, {}, false, false);
+            CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S1.txt"));
+            for (int iteration = 1; iteration <= 4; ++iteration)
+                CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S1_0_" + std::to_string(iteration) + ".txt"));
+            outputs.BeginAttempt(0.002, 0, 0.004);
+            CHECK_FALSE(simulation.Advance(0.002).interrupted);
+            outputs.FlushPending();
+            CHECK(std::filesystem::exists(memoryPrefix + "-S2_0_1.txt"));
+            CHECK_FALSE(std::filesystem::exists(memoryPrefix + "-S2_0_2.txt"));
+        }
+        for (const auto &token : std::vector<std::string>{"-S0-live1", "-S1_0_" + std::to_string(firstIteration) + "-live2"})
         {
             std::ifstream report(memoryPrefix + token + ".txt");
             std::string header;
@@ -457,7 +517,9 @@ TEST_CASE("Live memory-only snapshots write one allocation report per rank at ea
             REQUIRE(updates.size() == 2);
             CHECK(updates[0].at("state") == "applied");
             CHECK(updates[1].at("state") == "applied");
-            CHECK(updates[1].at("appliedIteration") == 1);
+            CHECK(updates[1].at("appliedStep") == 1);
+            CHECK(updates[1].at("appliedStage") == 0);
+            CHECK(updates[1].at("appliedIteration") == firstIteration);
             for (const auto &entry : std::filesystem::recursive_directory_iterator(dir))
                 if (entry.path().filename().string().find("-live") != std::string::npos)
                     CHECK(entry.path().parent_path() == std::filesystem::path(dir) / "memory");

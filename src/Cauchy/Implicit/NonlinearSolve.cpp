@@ -1,4 +1,5 @@
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
+#include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include "Cauchy/Implicit/ResidualConvergence.hpp"
@@ -199,6 +200,18 @@ namespace DNDS::Cauchy
                                                    : Data::Phase::Observing;
         else
             data.phase = Data::Phase::Updating;
+    }
+
+    DomainLinearRows NonlinearSession::PrepareLinearRows()
+    {
+        DNDS_check_throw_info(_data, "nonlinear session was moved");
+        auto &data = *_data;
+        DNDS_check_throw_info(data.problem.prepareLinear && ObservationBeforeUpdate() &&
+                                  data.phase == (data.localTerminal ? Data::Phase::AwaitFinish : Data::Phase::ReadyForUpdate),
+                              "rank correction requires a completed ordinary stage observation");
+        auto result = data.problem.prepareLinear(data.report, !data.localTerminal);
+        data.phase = Data::Phase::AwaitFinish;
+        return result;
     }
 
     void NonlinearSession::SubmitObservation()
@@ -464,6 +477,22 @@ namespace DNDS::Cauchy
             domain.get().SubmitObservation();
         for (auto domain : domains)
             domain.get().Observe();
+    }
+
+    void NonlinearSolveGroup::Correct()
+    {
+        if (!rankLinear)
+        {
+            for (NonlinearSession &session : domains)
+                if (!session.LocalTerminal())
+                    session.AdvanceStage(0);
+            return;
+        }
+        std::vector<DomainLinearRows> rows;
+        rows.reserve(domains.size());
+        for (NonlinearSession &session : domains)
+            rows.push_back(session.PrepareLinearRows());
+        rankLinear->Correct(rows);
     }
 
     bool NonlinearSolveGroup::AgreeTerminal() const

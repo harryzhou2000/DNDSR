@@ -12,6 +12,7 @@ namespace DNDS::Runtime
 
 namespace DNDS::CFV
 {
+    class FiniteVolumePlan;
     class DerivedDataTransfer;
     namespace Detail
     {
@@ -36,9 +37,9 @@ namespace DNDS::CFV
     class WallDistanceRead
     {
         std::shared_ptr<const Detail::WallDistanceData> _data;
-        Geom::MeshReadAccess _mesh;
+        std::optional<Geom::MeshReadAccess> _mesh;
         Runtime::Array<real>::ReadLease _cells, _faces, _mean;
-        Runtime::Array<LocalIndex>::ReadLease _cellOffsets, _faceOffsets;
+        std::optional<Runtime::Array<LocalIndex>::ReadLease> _cellOffsets, _faceOffsets;
         explicit WallDistanceRead(std::shared_ptr<const Detail::WallDistanceData> data, Runtime::ExecutionContext context);
         friend class WallDistanceSamples;
 
@@ -94,6 +95,11 @@ namespace DNDS::CFV
             : _data(std::move(data)) {}
 
     public:
+        /// Distance to selected represented Cartesian staircase patches.
+        /// Deduplicate local corners, use bounded distributed nearest search,
+        /// then P1 interpolation and the ordinary first-layer policy. No full
+        /// wall replica or stored Cartesian metric/basis table is created.
+        static WallDistanceSamples ConstructCartesian(const FiniteVolumePlan &geometry, const WallDistanceOptions &options);
         /// Mark cells incident to a selected wall zone and transfer the flags
         /// to their ghost copies. The predicate is evaluated during host setup.
         static Runtime::ArrayPair<uint8_t> BuildFirstLayerMask(

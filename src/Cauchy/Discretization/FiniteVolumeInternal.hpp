@@ -11,6 +11,7 @@
 // Private shared preparation data. Public callers use FiniteVolume and explicit
 // Workspace/AuxiliaryValues owners; this header is not a mesh or solver API.
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "CFV/Plans/ReconstructionAMGPlan.hpp"
 #include "Cauchy/Discretization/FiniteVolumeQuadrature.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
@@ -60,8 +61,7 @@ namespace DNDS::Cauchy
     {
         struct BoundaryPointLayout
         {
-            std::weak_ptr<Geom::UnstructuredMesh> mesh;
-            Runtime::VersionStamp stamp;
+            std::optional<PreparedDomainGeometry> geometry;
             Runtime::Array<BoundaryFaceRange> faces{Runtime::RowLayout::Dense(0, 1)};
             std::optional<Runtime::Array<BoundaryFaceRange>> deviceFaces;
             index quadratureRows = 0;
@@ -73,7 +73,7 @@ namespace DNDS::Cauchy
     struct BoundaryOutputGeometry;
     struct FiniteVolume::Data
     {
-        ssp<Geom::UnstructuredMesh> mesh;
+        PreparedDomainGeometry geometry;
         DomainSettings settings;
         std::shared_ptr<Runtime::CommunicationWorker> communicationWorker;
         std::shared_ptr<Runtime::TransferProvider> haloProvider;
@@ -199,7 +199,7 @@ namespace DNDS::Cauchy
                 options.preflight = Runtime::TransferPreflight::AbortOnFailure;
             return options;
         }
-        static CFV::FiniteVolumeMetricOptions MetricOptions(const DomainSettings &settings, const EquationSystem &equation,
+        static CFV::FiniteVolumeMetricOptions MetricOptions(const DomainSettings &settings, const EquationSystem &equation, bool cartesian,
                                                             Diagnostics::SetupProgress progress)
         {
             CFV::FiniteVolumeMetricOptions options;
@@ -212,8 +212,8 @@ namespace DNDS::Cauchy
             const bool source = equation.HasRANS() ||
                                 (settings.equation.source == "chemical" && equation.Mixture().SpeciesNumber() > 1);
             const bool modal = settings.numerics.reconstruction == "variational";
-            const bool cachedVolume = settings.numerics.cfv.cacheDiffBase &&
-                                      settings.numerics.cfv.cacheDiffBaseOrder >= (equation.HasRANS() ? 1 : 0);
+            const bool cachedVolume = cartesian || (settings.numerics.cfv.cacheDiffBase &&
+                                                    settings.numerics.cfv.cacheDiffBaseOrder >= (equation.HasRANS() ? 1 : 0));
             if (source || (modal && settings.numerics.positivity && !equation.IsACM()))
                 options.cellQuadratures.push_back({settings.numerics.RHSIntegrationOrder(), false, modal && !cachedVolume, source});
             if (equation.HasRANS())
@@ -237,6 +237,20 @@ namespace DNDS::Cauchy
             options.progress = std::move(progress);
             return options;
         }
+        static CFV::FiniteVolumePlan PrepareMetrics(const PreparedDomainGeometry &geometry,
+                                                    const DomainSettings &settings, const EquationSystem &equation,
+                                                    Diagnostics::SetupProgress progress)
+        {
+            auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
+            options.activity = geometry.Activity();
+            options.interfaceZone = geometry.InterfaceZone();
+            return geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan
+                                        {
+                if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                    return CFV::FiniteVolumePlan::ConstructMetrics(source, options);
+                else
+                    return CFV::FiniteVolumePlan::ConstructMetrics(source.space, source.solid, options); });
+        }
         static std::vector<int> GradientExtrapolatedZones(const DomainSettings &settings)
         {
             std::vector<int> zones;
@@ -253,21 +267,21 @@ namespace DNDS::Cauchy
                 "fixed-flow thermal policy is unavailable for this equation");
             return *fixedFlowThermalBounds;
         }
-        Data(ssp<Geom::UnstructuredMesh> source, DomainSettings controls, EquationSystem physics,
+        Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics,
              Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics = {},
              std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction = {})
-            : mesh(std::move(source)), settings(std::move(controls)), equation(std::move(physics)), boundaryPoint(equation), motion(settings.motion, settings.mesh.dimension), flux(Riemann::RiemannFlux::Resolve(settings.numerics.flux)),
+            : geometry(std::move(source)), settings(std::move(controls)), equation(std::move(physics)), boundaryPoint(equation), motion(settings.motion, settings.mesh.dimension), flux(Riemann::RiemannFlux::Resolve(settings.numerics.flux)),
               fluxPolicy(FiniteVolumeDetail::ResolveFluxKernelPolicy(settings, flux)),
-              boundary(settings.boundaries, equation), metrics(preparedMetrics ? std::move(*preparedMetrics) : CFV::FiniteVolumePlan::ConstructMetrics(mesh, MetricOptions(settings, equation, progress))),
+              boundary(settings.boundaries, equation), metrics(preparedMetrics ? std::move(*preparedMetrics) : PrepareMetrics(geometry, settings, equation, progress)),
               // Only the variational family owns Taylor bases, reconstruction
               // matrices and modal coefficient storage. Direct P0/P1 consume
               // means or physical gradients without a compatibility plan.
               reconstruction(preparedReconstruction ? std::move(preparedReconstruction) : settings.numerics.reconstruction == "variational" ? std::make_optional(CFV::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings.numerics.cfv,
                                                                                                                                                                                                                        // LVR's P1 WBAP uses GradientPlan. Only modal WBAP reads the secondary matrices.
-                                                                                                                                                                                                                       CFV::ReconstructionCapabilities::ForSweeps(settings.numerics.limiter == "WBAP"), progress, settings.execution.device == "cpu"))
+                                                                                                                                                                                                                       CFV::ReconstructionCapabilities::ForSweeps(settings.numerics.limiter == "WBAP"), progress, settings.execution.device == "cpu" && (settings.numerics.cfv.storage.PackedRawB() || settings.numerics.cfv.storage.PackedInverse())))
                                                                                                                                             : std::nullopt),
-              gradient(CFV::GradientPlan::Prepare(*mesh, metrics, settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
-                                                                                                                                                                                      : CFV::GradientMethod::LeastSquares,
+              gradient(CFV::GradientPlan::Prepare(metrics, settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
+                                                                                                                                                                               : CFV::GradientMethod::LeastSquares,
                                                   1e-13, progress, settings.numerics.leastSquares, GradientExtrapolatedZones(settings))),
               partition(metrics.CellWorkPartition())
         {

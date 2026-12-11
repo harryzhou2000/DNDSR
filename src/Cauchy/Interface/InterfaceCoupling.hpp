@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Cauchy/Geometry/StaticTreeOverset.hpp"
+
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
@@ -85,7 +87,8 @@ namespace DNDS::Cauchy
         InterfaceCoupling &operator=(InterfaceCoupling &&) noexcept = default;
         InterfaceCoupling(const SimulationConfig &config, std::shared_ptr<Runtime::CommunicationContext> coupling,
                           const std::vector<std::optional<FiniteVolume>> &localDomains,
-                          const std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> &workers = {});
+                          const std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> &workers = {},
+                          std::vector<VolumeConnection> volume = {});
         /// Whether values are refreshed once per coordinated nonlinear round.
         /// Topology/route still remain frozen for the complete physical stage.
         bool RefreshEveryNonlinearIteration() const;
@@ -106,6 +109,7 @@ namespace DNDS::Cauchy
         /// Collective diagnostic reduction on the coupling communicator.
         /// Does not refresh traces, synchronize kernels or mutate trajectories.
         InterfaceDiagnostics Diagnostics() const;
+        std::vector<InterfaceDonorRow> DonorRows(int slot = 0) const;
         /// Retain the currently published packets as accepted traces. The next
         /// round uses separate scratch allocations; rejected trials can restore
         /// accepted packets without copying their payload or changing its epoch.

@@ -1,9 +1,13 @@
 #pragma once
 #include "Cauchy/Config/SimulationConfig.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 
 namespace DNDS::Cauchy
 {
     struct DomainSetupTimings;
+    /// Default geometry ingress; dispatch stays below the one domain setup loop.
+    PreparedDomainGeometry ReadDomainGeometry(const DomainConfig &, const MPIInfo &,
+                                              const std::shared_ptr<Runtime::CommunicationContext> &, DomainSetupTimings &, Diagnostics::SetupProgress);
     /// Load the domain-owned mesh and apply its solver-frame geometry transform once.
     ssp<Geom::UnstructuredMesh> ReadDomainMesh(const DomainConfig &, const MPIInfo &,
                                                const std::shared_ptr<Runtime::CommunicationContext> &, DomainSetupTimings &, Diagnostics::SetupProgress);

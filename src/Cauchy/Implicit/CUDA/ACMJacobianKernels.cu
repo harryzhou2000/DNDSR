@@ -28,31 +28,32 @@ namespace DNDS::Cauchy::CUDA
                 return (*this)(row, slot)[Algebra::DenseBlockEntry(i, j, C, rowMajorBlocks)];
             }
         };
-        template <int C>
-        struct FixedRequest : ACMJacobianInput
+        template <int C, class Stencil>
+        struct FixedRequest : ACMJacobianInputT<Stencil>
         {
             R::PairReadView<real, R::AccessBoundsChecks, R::FixedRows<C, C>> input;
             R::ArrayView<real, R::AccessBoundsChecks, R::FixedRows<C * C, C * C>> diagonal;
             FixedBlocks<C> offDiagonal;
-            __device__ explicit FixedRequest(const ACMJacobianInput &source)
-                : ACMJacobianInput(source), input{TightRows<C>(source.input.owned), TightRows<C>(source.input.ghost)},
+            __device__ explicit FixedRequest(const ACMJacobianInputT<Stencil> &source)
+                : ACMJacobianInputT<Stencil>(source), input{TightRows<C>(source.input.owned), TightRows<C>(source.input.ghost)},
                   diagonal(TightRows<C * C>(source.diagonal)),
                   offDiagonal{TightRows<C * C>(source.offDiagonal.values), source.offDiagonal.offsets, source.offDiagonal.rowMajorBlocks, source.offDiagonal.partition} {}
         };
-        template <int C, bool ScalarColumns = false>
-        __global__ void AssembleACMFluxJacobianRows(ACMJacobianInput request, LocalRowSelection rows, ACMJacobianStatusRows status, bool tight)
+        template <int C, bool ScalarColumns = false, class Stencil>
+        __global__ void AssembleACMFluxJacobianRows(ACMJacobianInputT<Stencil> request, LocalRowSelection rows, ACMJacobianStatusRows status, bool tight)
         {
             for (index slot = index(blockIdx.x) * blockDim.x + threadIdx.x; slot < rows.RowCount(); slot += index(blockDim.x) * gridDim.x)
             {
                 const index cell = rows.RowAt(slot);
                 if (tight)
-                    status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(FixedRequest<C>(request), request.stencil(0, 0), cell);
+                    status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(FixedRequest<C, Stencil>(request), request.stencil(0, 0), cell);
                 else
                     status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(request, request.stencil(0, 0), cell);
             }
         }
     }
-    void PrepareACMFluxJacobian(R::ExecutionContext context, const ACMJacobianInput &q, LocalRowSelection rows, ACMJacobianStatusRows status)
+    template <class Stencil>
+    void PrepareACMFluxJacobian(R::ExecutionContext context, const ACMJacobianInputT<Stencil> &q, LocalRowSelection rows, ACMJacobianStatusRows status)
     {
         const index cells = q.diagonal.RowCount(), width = q.input.owned.Width();
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && width >= 4 && width <= 6 &&
@@ -71,7 +72,7 @@ namespace DNDS::Cauchy::CUDA
         if (width > 4)
             R::ValidateViewDevices(context.device, q.wallMean);
         rows.ValidateDevice(context.device);
-        R::CheckKernelArgumentBudget<ACMJacobianInput, LocalRowSelection, ACMJacobianStatusRows, bool>();
+        R::CheckKernelArgumentBudget<ACMJacobianInputT<Stencil>, LocalRowSelection, ACMJacobianStatusRows, bool>();
         if (!rows.RowCount())
             return;
         // Compact AoS uses compile-time row width and pitch; padded tables keep
@@ -94,4 +95,7 @@ namespace DNDS::Cauchy::CUDA
             AssembleACMFluxJacobianRows<6><<<blocks, threads, 0, stream>>>(q, rows, status, tight);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA ACM sparse assembly launch failed");
     }
+    template void PrepareACMFluxJacobian(R::ExecutionContext, const ACMJacobianInputT<FiniteVolumeStencilView> &, LocalRowSelection, ACMJacobianStatusRows);
+    template void PrepareACMFluxJacobian(R::ExecutionContext, const ACMJacobianInputT<CartesianFiniteVolumeStencilView<2>> &, LocalRowSelection, ACMJacobianStatusRows);
+    template void PrepareACMFluxJacobian(R::ExecutionContext, const ACMJacobianInputT<CartesianFiniteVolumeStencilView<3>> &, LocalRowSelection, ACMJacobianStatusRows);
 }

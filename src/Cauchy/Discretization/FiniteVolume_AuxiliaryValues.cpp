@@ -2,6 +2,7 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Core/OperatorSchedule.hpp"
+#include "Cauchy/Core/TimeStageOperators.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeStateKernels.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Discretization/FiniteVolumeAuxiliaryInternal.hpp"
@@ -97,11 +98,16 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(state.PhysicalFieldNumber() == 1, "fused Barth needs a combined gradient field");
             _data->gradient.EvaluateBarth(engine, stream, state.PhysicalField(0), work.boundary[0],
                                           gradients.fields[0], *barthOutput, work.execution[0], region);
+            SubmitInactiveGradientRows(engine, stream, gradients.fields[0].Owned());
+            SubmitInactiveGradientRows(engine, stream, barthOutput->Owned());
             return;
         }
         for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
+        {
             _data->gradient.Evaluate(engine, stream, state.PhysicalField(iField), work.boundary[iField],
                                      gradients.fields[iField], work.execution[iField], region);
+            SubmitInactiveGradientRows(engine, stream, gradients.fields[iField].Owned());
+        }
     }
     void FiniteVolume::PrepareAuxValues(EquationDofs &state, AuxiliaryValues &output, MeanGradients &gradients,
                                         Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream, real time,
@@ -256,9 +262,16 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(std::isfinite(cfl) && cfl > 0, "positive CFL required");
             ValidateAuxValues(state, values, time);
             DNDS_check_throw_info(values.cellSpectralSum, "CFL selection requires prepared cell spectral sums");
-            const auto geometry = Metrics().AcquireRead(); const auto metric = geometry.HostView();
-            const auto read = values.cellSpectralSum->Owned().Read(); const auto sums = read.View<R::UniformTableRows>();
-            dt = RequireNumericalSuccess(CPU::MinimumStableStep(sums, metric, cfl), "MinimumStableStep"); });
+            R::EagerEngine engine;
+            R::ExecutionStream stream;
+            if (Device() == R::Device::Host()) stream = engine.CreateCPUStream();
+#ifdef DNDS_USE_CUDA
+            else stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(Device().ordinal));
+#else
+            else DNDS_check_throw_info(false, "CUDA stable-step selection is not compiled");
+#endif
+            const TimeStageOperators operation(Metrics(), stream.Context());
+            dt = operation.MinimumStableStep(engine, stream, values.cellSpectralSum->Owned(), cfl); });
         dt = Reductions().Value<Runtime::Reduction::Min>(dt);
         return dt;
     }
@@ -325,6 +338,7 @@ namespace DNDS::Cauchy
             if (derived)
             {
                 DNDS_check_throw_info(derived->GhostPart() == bool(part), "equation derived row part differs");
+                derived->ValidateFor(Metrics());
                 (void)derived->Current(state, _data->equation);
             }
         }

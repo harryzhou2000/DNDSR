@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 
@@ -11,8 +12,10 @@
 
 namespace DNDS::Cauchy::CUDA
 {
-    struct ACMJacobianInput
+    template <class Stencil>
+    struct ACMJacobianInputT
     {
+        static constexpr JacobianAssemblyMap mapping{};
         struct Means
         {
             LinearReadRows owned, ghost;
@@ -21,7 +24,7 @@ namespace DNDS::Cauchy::CUDA
                 return row < owned.RowCount() ? owned(row, j) : ghost(row - owned.RowCount(), j);
             }
         } input;
-        Runtime::ArrayView<const FiniteVolumeStencilView, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
         struct BoundaryCollection
         {
             Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> rows;
@@ -39,9 +42,17 @@ namespace DNDS::Cauchy::CUDA
         bool sstScalarColumns = false;
         RigidFrameParameters frame;
         LinearReadRows incoming;
+        bool sourcePrepared = false;
     };
+    using ACMJacobianInput = ACMJacobianInputT<FiniteVolumeStencilView>;
     using ACMJacobianStatusRows = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     /// One independent thread assembles one complete owned sparse row in its
     /// physical component frame. Every operand is resident through completion.
-    void PrepareACMFluxJacobian(Runtime::ExecutionContext, const ACMJacobianInput &, LocalRowSelection, ACMJacobianStatusRows);
+    template <class Stencil>
+    void PrepareACMFluxJacobian(Runtime::ExecutionContext, const ACMJacobianInputT<Stencil> &, LocalRowSelection, ACMJacobianStatusRows);
+    inline void PrepareACMFluxJacobian(Runtime::ExecutionContext context, const ACMJacobianInput &request,
+                                       LocalRowSelection rows, ACMJacobianStatusRows status)
+    {
+        PrepareACMFluxJacobian<FiniteVolumeStencilView>(context, request, rows, status);
+    }
 }

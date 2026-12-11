@@ -252,8 +252,9 @@ using Geom distributed matching and CFV direct polynomial interpolation.
 
 The physical CPU multi-domain stage controller supports serial local domains
 on shared ranks and concurrent local solves on disjoint/reversed communicator
-groups. Nonmembers hold descriptors/routes and no dummy mesh/field. Root
-`interfaces` entries select donor/receiver names and boundary zones, routing
+groups. Nonmembers hold descriptors/routes and no dummy mesh/field. The [multidomain guide](../guides/cauchy_multidomain.md) covers CPU placement,
+static FG/BG volume coupling and the rank-local implicit option. For ordinary
+surface coupling, root `interfaces` entries select donor/receiver names and boundary zones, routing
 (`coarseBoxes` or `allGatherBoundary`), coarse box count and maximum projection
 gap. A receiver zone has exactly one incoming connection and an `interface` BC;
 two-way connections use two directed entries. The initial flow5 profile requires
@@ -269,7 +270,7 @@ flowchart TD
   C --> D[Publish receiver-frame traces]
   D --> E[Prepare current VR and limiter polynomials]
   E --> F[Resample and freeze stage traces]
-  F --> G[Local explicit update or decoupled implicit solve]
+  F --> G[Explicit update or per-domain or rank-local implicit correction]
   G --> H[Complete every time stage]
   H --> I{Final stage?}
   I -->|no| A
@@ -875,7 +876,8 @@ rejection and timestep retry remain explicit numerical results, not exceptions.
 
 Basis values are borrowed from CFV's canonical face cache through a retained
 `ReconstructionBasisRead`, with only an incidence-to-face mapping in Cauchy.
-There is no solver-owned duplicate basis table. `cacheDiffBaseOrder=1` retains
+Cartesian quadrature uses [shared reference tables](QuadratureBasis.md#cartesian-reference-tables)
+through the full polynomial degree. On unstructured meshes `cacheDiffBaseOrder=1` retains
 values/first derivatives by default; cache-off and requests beyond retained
 coverage evaluate the same zero-mean polynomial in bounded per-call scratch.
 Boundary-polynomial refresh and surface output use this same read facility.

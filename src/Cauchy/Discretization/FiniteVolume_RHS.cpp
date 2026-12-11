@@ -133,8 +133,6 @@ namespace DNDS::Cauchy
                                                    EquationLayoutView<real> destination, EquationLayoutView<real> lowDestination, bool produceLow,
                                                    OptionalRef<R::Array<real>> faceOutput, RHSScalarView incoming)
     {
-        auto geometry = owner->metrics.AcquireRead();
-        const auto metric = geometry.HostView();
         std::optional<CFV::ReconstructionBasisRead> basisRead;
         const bool direct = owner->settings.numerics.reconstruction != "variational";
         if (!direct)
@@ -232,11 +230,13 @@ namespace DNDS::Cauchy
         std::optional<WallDistanceRead> wallRead;
         if (owner->metrics.WallDistance())
             wallRead.emplace(owner->metrics.WallDistance()->AcquireRead());
-        CPU::EquationRHSRequest request;
-        request.stencil = stencilRead.View();
-        request.metric = metric;
+        stencilRead.VisitTyped([&](const auto &stencil)
+                               {
+        CPU::EquationRHSRequestT<std::decay_t<decltype(stencil)>> request;
+        request.stencil = stencil;
+        request.metric = stencil.metric;
         if (basisRead)
-            request.basis = basisRead->EvaluationView();
+                request.basis = ReadStencilHostBasis<std::decay_t<decltype(stencil)>>(*basisRead);
         request.conditions = {owner->boundaryConditions.data(), index(owner->boundaryConditions.size())};
         const R::MetadataBuffer<EquationBlockReadView> meanMetadata(meanBlocks), recMetadata(recBlocks), viscousMetadata(viscousRecBlocks);
         const R::MetadataBuffer<EquationBlockLocation> locationMetadata(directLocations);
@@ -301,6 +301,6 @@ namespace DNDS::Cauchy
         const index slot = region == CFV::ReconstructionRegion::HaloDependent ? 1 : 0;
         faceFallbacks[slot] = result.value;
         if (region == CFV::ReconstructionRegion::All)
-            faceFallbacks[1] = 0;
+            faceFallbacks[1] = 0; });
     }
 }

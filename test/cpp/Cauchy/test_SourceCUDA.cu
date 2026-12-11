@@ -207,7 +207,8 @@ TEST_CASE("CUDA RANS quadrature sources and destruction diagonals match generic 
                 const auto params = parametersArray.Read(context);
                 const auto u = du.Read(context), q = dq.Read(context), w = dw.Read(context), len = dl.Read(context), wm = dm.Read(context), wp = dp.Read(context), geo = dg.Read(context);
                 const auto g0 = derivativeDevice[0].Read(context), g1 = derivativeDevice[1].Read(context), g2 = derivativeDevice[2].Read(context);
-                const auto off = offDevice.Read(context), rows = selected.Read(context);
+                const auto off = offDevice.Read(context);
+                const auto rows = selected.Read(context);
                 auto output = actual.Write(context);
                 auto errors = status.Write(context);
                 auto record = deviceDerivative.Write(context);

@@ -25,13 +25,24 @@ namespace DNDS::Cauchy::CUDA
                 return point.Auxiliary(input.acm(0, 0), input.hasWall ? input.wallMean(iCell, 0) : 1);
             else
                 return point.Auxiliary(input.parameters(0, 0), input.hasWall ? input.wallMean(iCell, 0) : 1,
-                                       shield ? input.cellLength(iCell, 0) : 0, shield);
+                                       shield ? input.CellLength(iCell) : 0, shield);
         }
         template <int Components, bool Mechanical = false>
         __global__ void Means(AuxiliaryStateInput input, AuxiliaryOutput output, AuxiliaryOutput viscosity, AuxiliaryStatus status, index first, index end)
         {
             for (index iCell = first + index(blockIdx.x) * blockDim.x + threadIdx.x; iCell < end; iCell += index(gridDim.x) * blockDim.x)
             {
+                if (!input.IsActive(iCell))
+                {
+                    if (output.RowCount())
+                        for (index j = 0; j < output.Width(); ++j)
+                            output(iCell, j) = 0;
+                    if (viscosity.RowCount())
+                        for (index j = 0; j < viscosity.Width(); ++j)
+                            viscosity(iCell, j) = 0;
+                    status(iCell, 0) = {};
+                    continue;
+                }
                 const bool des = viscosity.RowCount() && viscosity.Width() == 2;
                 real shield = 1;
                 const auto result = Properties<Components, Mechanical>(input, Load<Components, Mechanical>(input, iCell), iCell, des ? &shield : nullptr);
@@ -48,21 +59,24 @@ namespace DNDS::Cauchy::CUDA
                 }
             }
         }
-        template <int Components, bool Mechanical = false>
-        __device__ NumericalResult<std::array<real, 4>> Prepared(const AuxiliaryFaceRequest &request,
+        template <int Components, bool Mechanical = false, class Stencil>
+        __device__ NumericalResult<std::array<real, 4>> Prepared(const AuxiliaryFaceRequestT<Stencil> &request,
                                                                  const std::conditional_t<Mechanical, ACM::KernelPoint<Components>, PerfectGasKernelPoint<Components>> &point, index iCell)
         {
             if (request.preparedMeans.RowCount())
                 return std::array<real, 4>{request.preparedMeans(iCell, 0), request.preparedMeans(iCell, 1), request.preparedMeans(iCell, 2)};
             return Properties<Components, Mechanical>(request.state, point, iCell);
         }
-        template <int Components, bool Mechanical = false>
-        __device__ NumericalStatus Face(const AuxiliaryFaceRequest &request, index iAux)
+        template <int Components, bool Mechanical = false, class Stencil>
+        __device__ NumericalStatus Face(const AuxiliaryFaceRequestT<Stencil> &request, index iAux)
         {
             const auto &stencil = request.stencil(0, 0);
             const auto &metric = stencil.metric;
             const index iFace = stencil.stencilFaces(iAux, 0), first = metric.FaceQuadratureBegin(iFace);
-            const auto anchor = stencil.RHSFaceSample(iFace, 0, first);
+            const int side = stencil.EvaluationSide(iFace);
+            if (side < 0)
+                return NumericalStatus{NumericalError::InvalidInput}.At(iFace);
+            const auto anchor = stencil.RHSFaceSample(iFace, side, first);
             const auto left = Load<Components, Mechanical>(request.state, anchor.cell);
             const auto leftResult = Prepared<Components, Mechanical>(request, left, anchor.cell);
             if (!leftResult)
@@ -75,7 +89,7 @@ namespace DNDS::Cauchy::CUDA
             const auto count = metric.FaceQuadratureEnd(iFace) - first;
             for (index q = 0; q < count; ++q)
             {
-                const auto &sample = stencil.RHSFaceSample(iFace, 0, first + q);
+                const auto &sample = stencil.RHSFaceSample(iFace, side, first + q);
                 auto right = left;
                 bool interface = false;
                 if (sample.other == UnInitIndex)
@@ -173,8 +187,8 @@ namespace DNDS::Cauchy::CUDA
             }
             return {};
         }
-        template <int Components, bool Mechanical, class Rows>
-        __global__ void Faces(AuxiliaryFaceRequest request, index count, Rows faceAt)
+        template <int Components, bool Mechanical, class Stencil, class Rows>
+        __global__ void Faces(AuxiliaryFaceRequestT<Stencil> request, index count, Rows faceAt)
         {
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < count; iRow += index(gridDim.x) * blockDim.x)
             {
@@ -182,14 +196,27 @@ namespace DNDS::Cauchy::CUDA
                 request.status(iAux, 0) = Face<Components, Mechanical>(request, iAux);
             }
         }
-        template <class Rows>
-        __global__ void Cells(AuxiliaryCellRequest request, index count, Rows cellAt)
+        template <class Stencil, class Rows>
+        __global__ void Cells(AuxiliaryCellRequestT<Stencil> request, index count, Rows cellAt)
         {
             const auto &stencil = request.stencil(0, 0);
             const auto &metric = stencil.metric;
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < count; iRow += index(gridDim.x) * blockDim.x)
             {
                 const index iCell = cellAt(iRow);
+                if (!stencil.IsActive(iCell))
+                {
+                    if (request.spectralSum.RowCount())
+                        request.spectralSum(iCell, 0) = 0;
+                    if (request.waveMaximum.RowCount())
+                        request.waveMaximum(iCell, 0) = 0;
+                    if (request.pressureMinimum.RowCount())
+                    {
+                        request.pressureMinimum(iCell, 0) = 0;
+                        request.pressureMinimum(iCell, 1) = 0;
+                    }
+                    continue;
+                }
                 real sum = 0, wave = 0, minimum = std::numeric_limits<real>::max(), maximum = std::numeric_limits<real>::lowest();
                 for (index entry = stencil.auxiliaryCellOffsets(iCell, 0); entry < stencil.auxiliaryCellOffsets(iCell + 1, 0); ++entry)
                 {
@@ -205,7 +232,14 @@ namespace DNDS::Cauchy::CUDA
                     }
                 }
                 if (request.spectralSum.RowCount())
-                    request.spectralSum(iCell, 0) = sum + metric.GetCellVol(iCell) * request.angularSpeed;
+                {
+                    const real volume = metric.GetCellVol(iCell);
+                    real spectrum = sum + volume * request.angularSpeed;
+                    if (request.sourceRate.relaxationRate > 0)
+                        if (const real rate = request.sourceRate.Rate(iCell); rate > 0)
+                            spectrum += volume * rate;
+                    request.spectralSum(iCell, 0) = spectrum;
+                }
                 if (request.waveMaximum.RowCount())
                     request.waveMaximum(iCell, 0) = wave;
                 if (request.pressureMinimum.RowCount())
@@ -241,19 +275,34 @@ namespace DNDS::Cauchy::CUDA
         }
         if (hasWall)
             DNDS_check_throw_info(wallMean.RowCount() >= mean.RowCount(), "CUDA auxiliary wall mean is incomplete");
+        if (hasActivity)
+        {
+            activity.ValidateDevice(device);
+            DNDS_check_throw_info(activity.RowCount() >= mean.RowCount() && activity.Width() == 1,
+                                  "CUDA auxiliary activity is incomplete");
+        }
     }
     void PrepareAuxiliaryMeans(R::ExecutionContext context, const AuxiliaryStateInput &state,
                                AuxiliaryOutput output, AuxiliaryOutput viscosity, AuxiliaryStatus status, index first, index end)
     {
         state.Validate(context.device);
         R::ValidateViewDevices(context.device, output, viscosity, status, state.cellLength);
+        if (state.cartesianLevelColumn)
+        {
+            state.cartesianLengthKeys.ValidateDevice(context.device);
+            DNDS_check_throw_info((state.cartesianLevelColumn == 2 || state.cartesianLevelColumn == 3) &&
+                                      state.cartesianLengthKeys.Width() == state.cartesianLevelColumn + 1 &&
+                                      std::isfinite(state.cartesianLengthSide) && state.cartesianLengthSide > 0,
+                                  "invalid Cartesian auxiliary cell length projection");
+        }
         R::CheckKernelArgumentBudget<AuxiliaryStateInput, AuxiliaryOutput, AuxiliaryOutput, AuxiliaryStatus, index, index>();
         DNDS_check_throw_info(first >= 0 && first <= end && end <= state.mean.RowCount() && status.RowCount() >= end &&
                                   (!end || output.RowCount() || viscosity.RowCount()) &&
                                   (!output.RowCount() || (output.RowCount() >= end && output.Width() == 3)) &&
                                   (!viscosity.RowCount() || (viscosity.RowCount() >= end && (viscosity.Width() == 1 ||
                                                                                              (viscosity.Width() == 2 && !state.acm.RowCount() && state.components > 5 &&
-                                                                                              state.hasWall && state.hasGradient && state.cellLength.RowCount() >= end && state.cellLength.Width() == 1)))),
+                                                                                              state.hasWall && state.hasGradient && state.CellLengthRows() >= end &&
+                                                                                              (state.cartesianLevelColumn || state.cellLength.Width() == 1))))),
                               "CUDA auxiliary mean range/shape mismatch");
         if (first == end)
             return;
@@ -284,12 +333,13 @@ namespace DNDS::Cauchy::CUDA
         }
         CheckLaunch();
     }
-    void PrepareAuxiliaryFaces(R::ExecutionContext context, const AuxiliaryFaceRequest &request, AuxiliaryIndices faces)
+    template <class Stencil>
+    void PrepareAuxiliaryFaces(R::ExecutionContext context, const AuxiliaryFaceRequestT<Stencil> &request, AuxiliaryIndices faces)
     {
         request.state.Validate(context.device);
         R::ValidateViewDevices(context.device, request.stencil, request.conditions, request.wallFaces, request.preparedMeans, request.incoming,
                                request.spectral, request.wave, request.pressure, request.scratch, request.status, faces);
-        R::CheckKernelArgumentBudget<AuxiliaryFaceRequest, AuxiliaryIndices>();
+        R::CheckKernelArgumentBudget<AuxiliaryFaceRequestT<Stencil>, AuxiliaryIndices>();
         const auto rows = request.faceNumber;
         DNDS_check_throw_info(request.stencil.RowCount() == 1 && request.status.RowCount() == rows,
                               "CUDA auxiliary face shape mismatch");
@@ -336,21 +386,27 @@ namespace DNDS::Cauchy::CUDA
         } });
         CheckLaunch();
     }
-    void ReduceAuxiliaryCells(R::ExecutionContext context, const AuxiliaryCellRequest &request, AuxiliaryIndices cells)
+    template <class Stencil>
+    void ReduceAuxiliaryCells(R::ExecutionContext context, const AuxiliaryCellRequestT<Stencil> &request, AuxiliaryIndices cells)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && request.angularSpeed >= 0 && std::isfinite(request.angularSpeed), "invalid CUDA cell reduction context");
         R::ValidateViewDevices(context.device, request.stencil,
                                request.spectral, request.wave, request.pressure, request.scratch, request.spectralSum, request.waveMaximum, request.pressureMinimum, cells);
-        R::CheckKernelArgumentBudget<AuxiliaryCellRequest, AuxiliaryIndices>();
+        R::CheckKernelArgumentBudget<AuxiliaryCellRequestT<Stencil>, AuxiliaryIndices>();
         const index rows = request.ownedCells;
+        if (request.spectralSum.RowCount())
+            request.sourceRate.ValidateDevice(context.device, rows);
         DNDS_check_throw_info(rows >= 0 && request.stencil.RowCount() == 1, "CUDA auxiliary cell descriptor is incomplete");
         for (const auto output : {request.spectralSum, request.waveMaximum})
             CheckRows(output, rows, 1, false);
         CheckRows(request.pressureMinimum, rows, 2, false);
         const auto faceRows = request.faceNumber;
-        CheckRows(request.spectral, faceRows, 2, bool(request.spectralSum.RowCount()) && !request.scratch.RowCount());
-        CheckRows(request.wave, faceRows, 1, bool(request.waveMaximum.RowCount()) && !request.scratch.RowCount());
-        CheckRows(request.pressure, faceRows, 2, bool(request.pressureMinimum.RowCount()) && !request.scratch.RowCount());
+        // A solid-only rank still writes neutral cell outputs. It has no
+        // numerical faces from which to read either scratch or face fields.
+        const bool needFaceFields = faceRows > 0 && !request.scratch.RowCount();
+        CheckRows(request.spectral, faceRows, 2, needFaceFields && request.spectralSum.RowCount());
+        CheckRows(request.wave, faceRows, 1, needFaceFields && request.waveMaximum.RowCount());
+        CheckRows(request.pressure, faceRows, 2, needFaceFields && request.pressureMinimum.RowCount());
         CheckRows(request.scratch, faceRows, request.pressureMinimum.RowCount() && !request.pressure.RowCount() ? 4 : (request.scratch.Width() == 4 ? 4 : 3), false);
         if (!cells.RowCount())
             return;
@@ -358,4 +414,11 @@ namespace DNDS::Cauchy::CUDA
                     { Cells<<<Blocks(cells.RowCount()), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(request, cells.RowCount(), cellAt); });
         CheckLaunch();
     }
+#define DNDS_INSTANTIATE_AUXILIARY(Stencil)                                                                                   \
+    template void PrepareAuxiliaryFaces(Runtime::ExecutionContext, const AuxiliaryFaceRequestT<Stencil> &, AuxiliaryIndices); \
+    template void ReduceAuxiliaryCells(Runtime::ExecutionContext, const AuxiliaryCellRequestT<Stencil> &, AuxiliaryIndices);
+    DNDS_INSTANTIATE_AUXILIARY(FiniteVolumeStencilView)
+    DNDS_INSTANTIATE_AUXILIARY(CartesianFiniteVolumeStencilView<2>)
+    DNDS_INSTANTIATE_AUXILIARY(CartesianFiniteVolumeStencilView<3>)
+#undef DNDS_INSTANTIATE_AUXILIARY
 }

@@ -121,7 +121,7 @@ implementation for direct verification.
 
 ```mermaid
 flowchart TD
-    G["LimitedVRWorkspace::Build with finalized P1 gradients"] --> P["PrepareLVRScalarsAndTarget<br/>cell sensors and full-width modal target"]
+    G["LimitedVRWorkspace::Build with finalized P1 gradients"] --> P["PrepareLVRScalars + GradientPlan::ConvertToCoefficients<br/>cell sensors and full-width modal target"]
     P --> F["BuildLVRFaceSensors<br/>core then dependent when overlap is enabled"]
     F --> B["GatherLVRBranches into cell base and branch rows"]
     B --> S["BuildExtremumSeeds<br/>exchange branch data if pressure/contact correction needs it"]
@@ -137,6 +137,12 @@ The CPU/CUDA adapter selects the backend for scalar/target preparation, face
 sensors, cell gather and penalty publication. CFV owns the stencil operations.
 Zero configured layers bypass their propagation passes. The temporal settings
 control which weak-gate data are recomputed or retained at an implicit stage.
+Typed providers supply cell activity and either-parent boundary topology.
+Targets use CFV's existing physical-gradient conversion, including the Cartesian
+root transform and h/2 scaling. Inactive private targets and layer scratch are
+initialized once when holes exist and then preserved; current scalars and gates
+are neutral, while temporal history retains its held hole bytes. The physical
+Cauchy LVR policy is compressible-only; active ACM requests reject explicitly.
 [Gate build](../../src/Cauchy/Discretization/FiniteVolume_LimitedVRExecution.cpp) · [LVR definitions](CauchyLimitedVR.md).
 
 ## Variational reconstruction sweep
@@ -318,6 +324,10 @@ flowchart TD
 ```
 
 The boolean template arguments select residual and derivative output.
+Typed source geometry supplies arithmetic Cartesian metrics or existing stored
+metrics below this schedule. Optional [solid body forcing](CauchyBodyForcing.md)
+uses the cell mean and the borrowed Geom band record, independently of the
+constitutive source quadrature. It also contributes to the low-order residual.
 `rhsQuadrature` pairs the caller-owned integrated derivative with the
 spatial rate that produced it. The centered chemistry derivative uses the
 cell mean. The centered RANS derivative uses the physical mean gradient.
@@ -334,10 +344,10 @@ flowchart TD
     A["Workspace::SubmitDeviceVolumeSource"] --> R["AddRotationSource if the frame moves"]
     R --> Q{"Volume-source rows requested?"}
     Q -->|no| X["Return with flux and any frame term"]
-    Q -->|RANS| P["CUDA::AddRANSSources"]
+    Q -->|constitutive or body forcing| P["Typed CUDA volume-source dispatch"]
     P --> M{"R · physics and equation width"}
-    M -->|ACM SA or two-equation| C["S · LaunchCells〈ACM,5 or 6〉"]
-    M -->|perfect-gas SA or two-equation| G["S · LaunchCells〈PerfectGas,6 or 7〉"]
+    M -->|ACM| C["S · LaunchCells〈ACM,4–6〉"]
+    M -->|perfect-gas| G["S · LaunchCells〈PerfectGas,5–7〉"]
     C & G --> D["S · LaunchCells〈Model,C,D〉"]
     D --> L["S · LaunchVolumeSourceCells〈Model,C,D,M〉"]
     L --> K["S · EvaluateVolumeSourceCells〈Model,C,D,M〉"]
@@ -496,7 +506,80 @@ This illustrates the default descent/ascent. An explicit FAS operation schedule
 supplies the visit order instead. Levels share the physical mesh and have
 level-specific reconstruction, FV workspace and smoother controls. Each mean
 linear solve used by a smoother follows its own linear provider settings.
+The operations facade retains numerical activity and explicitly admits each
+level's field space after checking cell order, placement and solid publication.
+State/reference identity copies preserve hole bytes. Residual restriction and
+correction prolongation instead write zero at holes before reading their
+inputs. Correction combinations are neutral at holes; state additions preserve
+them. These rules apply with selected components and with all components,
+without changing the hierarchy or FAS controller.
 [Hierarchy and callbacks](../../src/Cauchy/Multigrid/PolynomialMultigrid.cpp) · [FAS operations](../../src/Cauchy/Multigrid/PolynomialMultigridOperations.cpp).
+
+## Cartesian spatial geometry
+
+`PreparedDomainGeometry` retains either the existing unstructured owner or a
+Cartesian cell space with its explicit physical-solid mask. The unstructured
+specialization has no hole path. The common `FiniteVolume` constructor prepares
+CFV metrics and gradient metadata, then publishes one numerical stencil. Its
+typed visitors select stored or arithmetic kernels before loops and launches;
+the existing `FiniteVolume::Execute` schedule remains shared.
+
+The Cartesian spatial library profile is stationary, laminar ACM
+or perfect gas with constant, direct-gradient or degree-one through degree-three
+variational reconstruction and
+`implicit.nIterCellSmoothScale=0`. CUDA currently admits FP64 thread
+mapping, including an automatic choice of that mapping; explicit unsupported
+CTA, precision, staging and row-hoisting requests reject before numerical
+writes. Direct P1 uses the common physical-gradient, Barth/WBAP, characteristic
+and positivity stages; both conservative and primitive laminar gradients use
+the same flux implementation. Auxiliary gradients on inactive rows are zeroed
+without reading their physical states. This Cauchy publication step leaves
+CFV's general preserve-inactive-output contract unchanged, and skips all-active
+plans using the existing owned-active count.
+
+Modal consumers retain a typed `ReconstructionBasisRead` through execution.
+CFV owns face-basis evaluation; Cauchy only associates the provider with its
+concrete stencil. Cartesian reconstruction always retains 12/30 shared reference
+face-patch classes in 2D/3D, with physical derivative scaling at evaluation.
+The cache is independent of cell count and levels and is reported as
+`Cartesian/referenceFaceBasis`. No per-cell basis or template IDs are stored.
+Cartesian volume quadrature uses a shared table per requested rule.
+Arbitrary-point evaluation uses the same root-centered arithmetic.
+Automatic Cartesian CUDA reconstruction selects the FP64 arithmetic kernel;
+explicit unsupported precision and reconstruction AMG requests still reject.
+
+Modal positivity combines typed face and volume sampling. It retains one
+geometry descriptor per workspace on CUDA, not one record per cell. Holes are
+excluded before physical-state or coefficient reads, contribute neutral
+statistics, and preserve the destination coefficients. Reconstruction stopping
+norms also exclude inactive rows before reading either coefficient field.
+The shared halo, sweep, limiter, positivity and commit schedule is unchanged.
+
+Cell/time/nonlinear library operators and P0 implicit preparation are available
+through the same facades, along with compressible LVR and activity-aware
+polynomial multigrid and optional cell-mean static-solid body forcing.
+Cartesian RANS/chemistry sources, reconstruction AMG,
+remaining numerical profiles, disconnected gauges and production
+output/restart integration are separate unfinished capabilities.
+Cartesian `Domain` evolution therefore rejects before numerical state setup.
+This spatial profile does not establish a completed Cartesian solver.
+
+Cartesian numerical parents preserve raw parent slots and remove solid
+neighbors from numerical field access. A physical wall evaluates from its
+active fluid side, including parent1. Cached-flux gather signs are relative
+to that evaluation side. Only faces incident to active owned cells require
+local flux work. A face with a ghost fluid parent and an owned hole parent
+has no local residual consumer. Hole residual and auxiliary reduction rows
+are zero; their geometric volumes stay positive.
+
+Boundary-center rows use the CFV gradient packet order. Packet provenance
+retains the current source mesh and solid publication, independently of
+reconstruction degree or numerical placement. Replacing a solid mask invalidates
+aliases even when field numbering is unchanged. Requested face order, rules and
+packet rows are checked separately. The layout retains no second metrics plan.
+Requested diagnostic snapshots are detached
+caller-owned arrays, derived from compact source geometry. Optional boundary
+integrals consume shared normal views without a Cartesian quadrature cache.
 
 ## Halo and reduction backends
 

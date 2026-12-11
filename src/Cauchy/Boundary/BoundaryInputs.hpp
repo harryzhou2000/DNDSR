@@ -37,6 +37,8 @@ namespace DNDS::Cauchy
         LocalIndex quadratureBegin = 0;
         LocalIndex quadratureCount = 0;
         bool interface = false;
+        LocalIndex cell = -1;
+        int zone = 0;
     };
     /// One completed inter-domain matching/sampling source retained by a
     /// boundary publication. Poses are exact values for this physical stage;

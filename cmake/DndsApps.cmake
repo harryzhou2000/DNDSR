@@ -47,6 +47,7 @@ elements_Test
 meshSerial_Test
 ofReader_Test
 partitionMeshSerial
+cartesian_mesh
 )
 
 set(DNDS_APPS_CFV

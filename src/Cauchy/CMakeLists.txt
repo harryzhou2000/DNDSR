@@ -1,4 +1,17 @@
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(Geometry/PreparedDomainGeometry.cpp
+        Geometry/PrepareCartesianDomainGeometry.cpp Geometry/StaticTreeOverset.cpp
+        Geometry/DomainGeometryAdmission.cpp Geometry/GeometryRedistribution.cpp
+        Core/ConnectedPressureGauge.cpp IO/Domain_CheckpointRead.cpp
+        IO/DomainGeometryArchive.cpp IO/RestartGeometry.cpp Implicit/CartesianPseudoTimeScale.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
 set(CPPS
+    Geometry/PreparedDomainGeometry.cpp
+    Geometry/PrepareCartesianDomainGeometry.cpp Geometry/StaticTreeOverset.cpp
+    Geometry/DomainGeometryAdmission.cpp
+    Geometry/GeometryRedistribution.cpp
     Core/DomainMesh.cpp
     Core/DomainPlacement.cpp
     Core/DomainExecutionContext.cpp
@@ -14,6 +27,7 @@ set(CPPS
     Core/Domain_ImplicitStep.cpp
     Core/Domain_TimeStep.cpp
     Core/ConnectedPressureGauge.cpp
+    Core/PressureComponents.cpp
     Core/Simulation.cpp
     Core/Simulation_Advance.cpp
     Core/Simulation_Migration.cpp
@@ -77,6 +91,7 @@ set(CPPS
     Discretization/FiniteVolume_GradientHostQueued.cpp
     Discretization/FiniteVolume_DirectGradientQueued.cpp
     Discretization/FiniteVolume_SourcePreparation.cpp
+    Discretization/VolumeSourceGeometry.cpp
     Discretization/FiniteVolume_SourceQueued.cpp
     Discretization/FiniteVolume_SourceHostQueued.cpp
     Discretization/FiniteVolume_Positivity.cpp
@@ -119,6 +134,7 @@ set(CPPS
     Discretization/PerfectGasKernelPoint.cpp
 
     Implicit/LinearPattern.cpp
+    Implicit/CartesianPseudoTimeScale.cpp
     Implicit/LinearProblem.cpp
     Implicit/LinearProblem_Queued.cpp
     Implicit/LinearProblem_Inverse.cpp
@@ -134,6 +150,7 @@ set(CPPS
     Implicit/LinearProblem_DofSGS.cpp
     Implicit/LinearProblem_ILU.cpp
     Implicit/LinearSolver.cpp
+    Implicit/RankLinearSystem.cpp
     Implicit/LocalAMGPreconditioner.cpp
     Implicit/NonlinearSolve.cpp
     Implicit/IterationChecks.cpp
@@ -168,6 +185,8 @@ set(CPPS
     IO/FiniteVolume_FieldOutput.cpp
     IO/OutputFields.cpp
     IO/PreparedCheckpoint.cpp
+    IO/DomainGeometryArchive.cpp
+    IO/RestartGeometry.cpp
     IO/OutputMeasurement.cpp
     IO/BoundaryOutputPlan.cpp
     IO/PreparedVisualization.cpp
@@ -188,6 +207,9 @@ dnds_generate_cauchy_rhs(_cpu_flux_sources _cpu_flux_include _cpu_flux_codegen c
 configure_file(Config/BuildFeatures.hpp.in "${_cpu_flux_include}/CauchyBuildFeatures.hpp" @ONLY)
 list(APPEND CPPS ${_cpu_flux_sources})
 if(DNDS_USE_CUDA)
+    list(APPEND CPPS Implicit/CUDA/CartesianPseudoTimeScale.cu)
+    set_property(SOURCE Implicit/CUDA/CartesianPseudoTimeScale.cu APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false;--fmad=false>")
     list(APPEND CPPS Interface/CUDA/InterfacePacketKernels.cu)
     list(APPEND CPPS Implicit/IterationChecks_CUDA.cu Implicit/CUDA/FrozenJacobianKernels.cu)
     list(APPEND CPPS Implicit/CUDA/FiniteVolumeJacobianKernels.cu)
@@ -206,6 +228,7 @@ if(DNDS_USE_CUDA)
     list(APPEND CPPS Discretization/CUDA/FiniteVolumeAuxiliaryKernels.cu Discretization/CUDA/FiniteVolumeBoundaryKernels.cu)
     list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSKernels.cu Discretization/CUDA/FiniteVolumeRHSKernels_Placement.cpp)
     list(APPEND CPPS Discretization/CUDA/WallModelKernels.cu)
+    list(APPEND CPPS Discretization/CUDA/CartesianFiniteVolumeRHSKernels.cu)
     # One manifest owns the valid C/M/D catalog. Generate one specialization
     # per CUDA TU in the build tree, shared by static and Python libraries.
     dnds_generate_cauchy_rhs(_rhs_sources _rhs_include _rhs_codegen cauchy_rhs)
@@ -256,16 +279,25 @@ if(DNDS_USE_CUDA)
     file(READ "${_source_shape_file}" _source_shapes)
     foreach(source_model IN LISTS _cauchy_families)
         if(source_model STREQUAL ACM)
-            set(_rans_widths 5 6)
+            set(_source_widths 4 5 6)
+            set(_source_flow_width 4)
         else()
-            set(_rans_widths 6 7)
+            set(_source_widths 5 6 7)
+            set(_source_flow_width 5)
         endif()
-        foreach(source_width IN LISTS _rans_widths)
+        foreach(source_width IN LISTS _source_widths)
             foreach(source_dim IN LISTS _cauchy_dimensions)
                 string(JSON _mode_count LENGTH "${_source_shapes}" modes_by_dimension ${source_dim})
                 math(EXPR _last_mode "${_mode_count} - 1")
                 foreach(_mode_index RANGE 0 ${_last_mode})
                     string(JSON source_modes GET "${_source_shapes}" modes_by_dimension ${source_dim} ${_mode_index})
+                    if(source_width EQUAL _source_flow_width AND NOT source_modes EQUAL 0)
+                        continue() # Laminar body forcing is cell-mean only.
+                    endif()
+                    set(source_body_only 0)
+                    if(source_width EQUAL _source_flow_width)
+                        set(source_body_only 1)
+                    endif()
                     set(_source_tu "${_rhs_include}/FiniteVolumeSourceKernels_${source_model}_C${source_width}_D${source_dim}_M${source_modes}.cu")
                     configure_file(Discretization/CUDA/FiniteVolumeSourceKernels_Shape.cu.in "${_source_tu}" @ONLY)
                     list(APPEND CPPS "${_source_tu}")

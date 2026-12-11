@@ -6,6 +6,7 @@
 namespace DNDS::Cauchy
 {
     struct NonlinearSolveGroup;
+    struct DomainLinearRows;
     /// Method-declared contract checked before an update policy is used. A
     /// policy cannot silently change the number/order of coupled unknowns or
     /// observe a residual at another point in the nonlinear iteration.
@@ -53,6 +54,7 @@ namespace DNDS::Cauchy
         /// Optional independent constraint/tolerance ratio, updated by measure.
         /// A ratio greater than one keeps a coupled nonlinear solve active.
         std::function<real()> constraintTargetRatio;
+        std::function<DomainLinearRows(NonlinearIterationReport &, bool)> prepareLinear;
         void Validate(const UpdatePolicyDescriptor &descriptor) const;
     };
 

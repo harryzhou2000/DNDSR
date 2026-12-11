@@ -235,6 +235,36 @@ TEST_CASE("Original operator and preconditioner profiles remain independent unde
     CHECK_THROWS(inverse.GetInverseDiagnostics());
 }
 
+TEST_CASE("Explicit single-cell SOR blocks retain Jacobi semantics across executor counts")
+{
+    const auto mpi = CapabilitiesMPI();
+    const auto mesh = G::OverlapTest::BuildNativeFixture(mpi, true, 4).mesh;
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(mesh);
+    C::ReconstructionSettings settings;
+    settings.maxOrder = 2;
+    settings.SORInstead = false;
+    const auto jacobi = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings);
+    settings.SORInstead = true;
+    settings.sorBlockCells = 1;
+    nlohmann::ordered_json encoded = settings;
+    const auto decoded = encoded.get<C::ReconstructionSettings>();
+    CHECK(decoded.sorBlockCells == 1);
+    CHECK(decoded.SORInstead);
+    const auto blocked = C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, decoded);
+    auto mean = metrics.BuildField(2), coefficients = jacobi.BuildCoefficients(2);
+    Fill(mean, *mesh);
+    Fill(coefficients, *mesh);
+    metrics.BindHalo(mean).Begin().Wait();
+    jacobi.BindHalo(coefficients).Begin().Wait();
+    auto reference = jacobi.BuildWorkspace(2), actual = blocked.BuildWorkspace(2);
+    const auto referenceBoundary = Boundary(jacobi, 2), blockBoundary = Boundary(blocked, 2);
+    jacobi.DoReconstructionIterTo(mean, coefficients, reference, referenceBoundary);
+    blocked.DoReconstructionIterTo(mean, coefficients, actual, blockBoundary);
+    Equal(reference.temporary, actual.temporary);
+    settings.sorBlockCells = -1;
+    CHECK_THROWS(C::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings));
+}
+
 TEST_CASE("Inverse-only preparation includes self-periodic diagonal corrections")
 {
     const auto mpi = CapabilitiesMPI();

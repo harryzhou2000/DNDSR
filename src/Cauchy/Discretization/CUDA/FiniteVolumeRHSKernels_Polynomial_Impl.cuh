@@ -18,9 +18,9 @@ namespace DNDS::Cauchy::CUDA::Detail
      * 512-thread bound is the maximum supported runtime width, not another
      * template axis. Shared staging/reduction preserves complete face order.
      */
-    template <int Components, int Modes, int Dimension>
+    template <int Components, int Modes, int Dimension, class GeometryView>
     __global__ __launch_bounds__(512) void PerfectGasFluxCTASegments(
-        RHSGeometryView publication, RHSParametersView parameters, RHSKernelControls controls,
+        GeometryView publication, RHSParametersView parameters, RHSKernelControls controls,
         RHSShapeFields<Components, Modes, Dimension> fields,
         RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output, RHSFacePackageView prepared)
     {
@@ -131,7 +131,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                 const index face = geometry.stencil.stencilFaces(segment.auxiliaryFace, 0);
                 const auto parents = geometry.stencil.topology.FaceCells(face);
                 staged = BindFaceStage(bank, prepared.shape, ownSlot, parents[0], controls, fields);
-                firstPoint = geometry.faceOffsets(face, 0);
+                firstPoint = geometry.FaceBegin(face);
             }
             std::array<real, Components> total{}, totalLow{};
             index totalFallback = 0;
@@ -324,8 +324,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         Prepared preparedMean;
     };
 
-    template <bool Bind, int C, int M, int D, class Output>
-    __device__ NumericalStatus EvaluateThreadFace(const RHSGeometry &geometry, const RHSKernelParameters &physics,
+    template <bool Bind, int C, int M, int D, class Output, class Geometry>
+    __device__ NumericalStatus EvaluateThreadFace(const Geometry &geometry, const RHSKernelParameters &physics,
                                                   RHSKernelControls controls, const RHSShapeFields<C, M, D> &input,
                                                   const Output &output, index face, index &fallbacks)
     {
@@ -336,9 +336,9 @@ namespace DNDS::Cauchy::CUDA::Detail
         return EvaluateFace<C>(geometry, physics, controls, point, output, face, fallbacks);
     }
 
-    template <int Components, int Modes, int Dimension, ReconstructionForm Form>
+    template <int Components, int Modes, int Dimension, ReconstructionForm Form, class GeometryView>
     __global__ void PerfectGasFluxFaceThreads(
-        RHSGeometryView publication, RHSParametersView parameters, RHSKernelControls controls,
+        GeometryView publication, RHSParametersView parameters, RHSKernelControls controls,
         RHSShapeFields<Components, Modes, Dimension> fields,
         RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output, RHSIndices selected)
     {
@@ -380,6 +380,8 @@ namespace DNDS::Cauchy::CUDA::Detail
                               "CUDA RHS static C/M/D launch does not match the validated profile");
         const auto fields = ProjectRHSShapeFields<Components, Modes, Dimension>(a.controls, a.fields);
         const auto output = ProjectRHSOutputs<Components>(a.output);
+        a.geometry.VisitDimensionView<Dimension>([&](auto publication)
+                                                 {
         if (a.controls.mapping == RHSFaceMapping::Thread)
         {
             Runtime::CheckKernelArgumentBudget<RHSGeometryView, RHSParametersView, RHSKernelControls,
@@ -390,7 +392,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             {
                 PerfectGasFluxFaceThreads<Components, Modes, Dimension, decltype(form)::value>
                     <<<unsigned(blocks), a.controls.blockSize, 0, Runtime::CUDAStream(a.context)>>>(
-                        a.geometry.View(), a.parameters, a.controls, fields, output, a.selected);
+                        publication, a.parameters, a.controls, fields, output, a.selected);
             };
             if constexpr (Modes > 0)
                 run(std::integral_constant<ReconstructionForm, ReconstructionForm::Modal>{});
@@ -404,6 +406,6 @@ namespace DNDS::Cauchy::CUDA::Detail
                                            decltype(fields), decltype(output), RHSFacePackageView>();
         PerfectGasFluxCTASegments<Components, Modes, Dimension><<<a.segmentBlocks, a.controls.blockSize, a.packages.sharedBytes,
                                                                   ::DNDS::Runtime::CUDAStream(a.context)>>>(
-            a.geometry.View(), a.parameters, a.controls, fields, output, a.packages);
+            publication, a.parameters, a.controls, fields, output, a.packages); });
     }
 }

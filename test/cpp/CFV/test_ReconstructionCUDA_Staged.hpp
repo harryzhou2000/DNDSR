@@ -220,9 +220,9 @@ TEST_CASE("Float-float VR preserves low limbs through a cancelling modal product
     // Deliberately independent of CFV setup matrices: [1,-1] dotted with
     // [1e8+.25,1e8] must recover .25. Rounding inputs/products to one float
     // instead produces zero, which a relative test on a large state can hide.
-    auto offsets = upload(std::vector<I>{0, 1}, 1);
+    auto offsets = upload(std::vector<C::LocalIndex>{0, 1}, 1);
     auto neighbors = upload(std::vector<I>{0}, 1);
-    auto boundaryOffsets = upload(std::vector<I>{0, 0}, 1);
+    auto boundaryOffsets = upload(std::vector<C::LocalIndex>{0, 0}, 1);
     constexpr I modes = 19;
     std::vector<double> entries(modes * modes, 0);
     entries[0] = 1, entries[modes] = -1;
@@ -237,7 +237,8 @@ TEST_CASE("Float-float VR preserves low limbs through a cancelling modal product
     auto output = upload(std::vector<double>(5 * modes, -7), 5 * modes);
     auto status = upload(std::vector<int>{0}, 1);
     {
-        auto offsetsRead = offsets.Read(context), neighborsRead = neighbors.Read(context), boundaryRead = boundaryOffsets.Read(context);
+        auto offsetsRead = offsets.Read(context), boundaryRead = boundaryOffsets.Read(context);
+        auto neighborsRead = neighbors.Read(context);
         auto matrixRead = matrix.Read(context), vectorRead = vector.Read(context), injectionRead = injection.Read(context);
         auto meanRead = mean.Read(context), coefficientsRead = coefficients.Read(context);
         auto statusWrite = status.Write(context);
@@ -246,9 +247,10 @@ TEST_CASE("Float-float VR preserves low limbs through a cancelling modal product
         plan.owned = 1, plan.n = modes, plan.relax = 1;
         plan.offsets = offsetsRead.View(), plan.neighbors = neighborsRead.View(), plan.boundaryOffsets = boundaryRead.View();
         plan.matrixAInvB = matrixRead.View(), plan.vectorAInvB = vectorRead.View(), plan.boundaryInjection = injectionRead.View();
-        D::LaunchStagedJacobi(context, plan, {{}, 1, false}, {}, {meanRead.View(), {}}, {coefficientsRead.View(), {}}, {},
+        const C::LocalRowSelection selection{R::RowSelectionShape::AllRows(1)};
+        D::LaunchStagedJacobi(context, plan, selection, {}, {meanRead.View(), {}}, {coefficientsRead.View(), {}}, {},
                               result.View(), statusWrite.View().ConstView(), {}, D::ReconstructionSweepArithmetic::FloatFloat);
-        D::LaunchValidateJacobiResult(context, {{}, 1, false}, result.View().ConstView(), statusWrite.View());
+        D::LaunchValidateJacobiResult(context, selection, result.View().ConstView(), statusWrite.View());
         REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
     }
     const auto host = output.To(R::Device::Host());

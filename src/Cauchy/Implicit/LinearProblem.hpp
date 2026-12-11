@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 
 #include "DNDS/Core/RowRanges.hpp"
 
@@ -91,6 +92,8 @@ namespace DNDS::Cauchy
         /// ACM applies it to the boundary part of its assembled Jacobian.
         /// Compressible Roe linearization and RHS BCs are independent of it.
         bool scalarBoundaryDerivative = true;
+        /// The combined CPU operator supplies both sides of interface fluxes.
+        JacobianAssemblyMap mapping{};
     };
 
     /// Frozen rank-owned block rows, including off-rank operator columns. The
@@ -418,6 +421,7 @@ namespace DNDS::Cauchy
         /// then factor numerically. No inverse/SGS state or MPI halo is changed.
         void FactorizeILU();
         bool ILUFactorsCurrent() const;
+        size_t ILUValueBytes() const;
         /// Dependency-safe ready rows from the conservative input core through
         /// both symbolic scans. Complete LU provides no bounded-core promise.
         std::vector<index> ILUForwardCore() const;

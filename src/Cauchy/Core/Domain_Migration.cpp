@@ -70,6 +70,11 @@ namespace DNDS::Cauchy
         _execution.interfaces->active = movePacket(source._execution.interfaces->active);
         for (size_t i = 0; i < _execution.interfaces->coupled.size(); ++i)
             _execution.interfaces->coupled[i] = movePacket(source._execution.interfaces->coupled[i]);
+        if (source._state.pressureComponents)
+        {
+            auto &rows = _state.pressureComponents.emplace(Runtime::RowLayout::Dense(_problem.finiteVolume.Metrics().NumCell(), 4));
+            transfer.CopyCells(*source._state.pressureComponents, rows, 4, _problem.name + "/pressureComponents");
+        }
         if (source._state.pressureGauge)
             _state.pressureGauge = std::make_shared<real>(*source._state.pressureGauge);
         *_state.coupledNonlinear = *source._state.coupledNonlinear;
@@ -82,7 +87,7 @@ namespace DNDS::Cauchy
             _state.limitedVRBackup.emplace(fields.Move(*source._state.limitedVRBackup, _problem.name + "/limitedVRBackup"));
         auto settings = _problem.finiteVolume.Settings();
         settings.implicit = source._implicitControls;
-        InitializeImplicit(settings, _timeSettings, transfer.Mesh().DestinationMesh());
+        InitializeImplicit(settings, _timeSettings);
         UpdateImplicitSettings(source._implicitControls);
         if (_state.timeStepper)
         {

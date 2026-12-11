@@ -10,13 +10,24 @@ namespace DNDS::Cauchy::CUDA
     namespace R = Runtime;
     namespace
     {
-        template <int N>
-        __global__ void Freeze(PerfectGas gas, VectorReadRows owned, VectorReadRows ghost,
+        template <int N, class Cells>
+        __global__ void Freeze(Cells cells, PerfectGas gas, VectorReadRows owned, VectorReadRows ghost,
                                R::ArrayView<real, R::AccessBoundsChecks, R::UniformTableRows> means, LinearWriteRows pressure, LinearWriteRows derivative, JacobianStatus status)
         {
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x;
                  iCell < means.RowCount(); iCell += index(gridDim.x) * blockDim.x)
             {
+                if (!cells.IsActive(iCell))
+                {
+                    pressure(iCell, 0) = 0;
+                    for (int j = 0; j < N; ++j)
+                    {
+                        means(iCell, j) = 0;
+                        derivative(iCell, j) = 0;
+                    }
+                    status(iCell, 0) = {};
+                    continue;
+                }
                 FlowState flow{};
                 NumericalStatus checked{};
                 bool prepared = false;
@@ -58,13 +69,16 @@ namespace DNDS::Cauchy::CUDA
                 status(iCell, 0) = checked;
             }
         }
-        __global__ void FreezeSignal(LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output)
+        template <class Cells>
+        __global__ void FreezeSignal(Cells cells, LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output)
         {
             for (index iCell = index(blockIdx.x) * blockDim.x + threadIdx.x;
                  iCell < output.RowCount(); iCell += index(gridDim.x) * blockDim.x)
-                output(iCell, 0) = iCell < owned.RowCount() ? owned(iCell, 0) : ghost(iCell - owned.RowCount(), 0);
+                output(iCell, 0) = !cells.IsActive(iCell) ? 0 : iCell < owned.RowCount() ? owned(iCell, 0)
+                                                                                         : ghost(iCell - owned.RowCount(), 0);
         }
-        __global__ void Initialize(JacobianCellMetrics cells, LinearReadRows inverseTau,
+        template <class Cells>
+        __global__ void Initialize(Cells cells, LinearReadRows inverseTau,
                                    MatrixWriteRows diagonal, JacobianStatus status, LocalRowSelection selected,
                                    RigidFrameParameters frame, real physicalMass, real scale, int components, bool fullBlock, bool rowMajorBlocks)
         {
@@ -77,7 +91,14 @@ namespace DNDS::Cauchy::CUDA
                  iRow < selected.RowCount(); iRow += index(gridDim.x) * blockDim.x)
             {
                 const index iCell = selected.RowAt(iRow);
-                const real volume = cells(iCell, 0), tau = inverseTau(iCell, 0);
+                if (!cells.IsActive(iCell))
+                {
+                    for (int j = 0; j < (fullBlock ? components * components : components); ++j)
+                        diagonal(iCell, j) = fullBlock ? real(j / components == j % components) : real(1);
+                    status(iCell, 0) = {};
+                    continue;
+                }
+                const real volume = cells.GetCellVol(iCell), tau = inverseTau(iCell, 0);
                 if (!(std::isfinite(volume) && volume > 0 && std::isfinite(tau) && tau >= 0))
                 {
                     for (int j = 0; j < (fullBlock ? components * components : components); ++j)
@@ -114,9 +135,23 @@ namespace DNDS::Cauchy::CUDA
                                        (view.kind == R::RowLayoutKind::TiledColMajorTable && view.stride == 32)),
                                   "Jacobian mean requires matching AoS or tiled32 input");
         }
+        template <class Cells>
+        void CheckLocalCells(R::ExecutionContext context, Cells cells, index rows)
+        {
+            cells.ValidateDevice(context.device);
+            const index available = [&]
+            {
+                if constexpr (std::is_same_v<Cells, CellKernelDetail::SelectedRows>)
+                    return cells.NumCell();
+                else
+                    return cells.NumCellProc();
+            }();
+            DNDS_check_throw_info(available >= rows, "Jacobian cell activity does not cover local rows");
+        }
         unsigned Blocks(index rows) { return unsigned(std::min<index>(65535, (rows + 127) / 128)); }
     }
-    void FreezeJacobianMeans(R::ExecutionContext context, const PerfectGas &gas,
+    template <class Cells>
+    void FreezeJacobianMeans(R::ExecutionContext context, Cells cells, const PerfectGas &gas,
                              VectorReadRows owned, VectorReadRows ghost, R::ArrayView<real, R::AccessBoundsChecks, R::UniformTableRows> means,
                              LinearWriteRows pressure, LinearWriteRows derivative, JacobianStatus status)
     {
@@ -124,6 +159,7 @@ namespace DNDS::Cauchy::CUDA
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && n >= 5 && n <= 7,
                               "CUDA Jacobian mean preparation requires a CUDA perfect-gas 5/6/7 profile");
         gas.Validate();
+        CheckLocalCells(context, cells, rows);
         R::ValidateViewDevices(context.device, owned, means, pressure, derivative, status);
         CheckVector(owned, owned.RowCount(), n);
         if (ghost.RowCount())
@@ -136,38 +172,41 @@ namespace DNDS::Cauchy::CUDA
         CheckTable(derivative, rows, n);
         DNDS_check_throw_info(status.RowCount() == rows, "CUDA Jacobian mean status shape differs");
         for (const auto *output : {means.data, pressure.data, derivative.data})
-            DNDS_check_throw_info(!output || (output != owned.data && output != ghost.data),
+            DNDS_check_throw_info(!output || (!CellKernelDetail::Aliases(cells, output) && output != owned.data && output != ghost.data),
                                   "CUDA Jacobian mean output aliases a live input");
         DNDS_check_throw_info(!means.data || (means.data != pressure.data && means.data != derivative.data && pressure.data != derivative.data),
                               "CUDA Jacobian mean outputs alias");
-        R::CheckKernelArgumentBudget<PerfectGas, VectorReadRows, VectorReadRows, decltype(means), LinearWriteRows, LinearWriteRows, JacobianStatus>();
+        R::CheckKernelArgumentBudget<Cells, PerfectGas, VectorReadRows, VectorReadRows, decltype(means), LinearWriteRows, LinearWriteRows, JacobianStatus>();
         if (!rows)
             return;
         const auto stream = ::DNDS::Runtime::CUDAStream(context);
         if (n == 5)
-            Freeze<5><<<Blocks(rows), 128, 0, stream>>>(gas, owned, ghost, means, pressure, derivative, status);
+            Freeze<5><<<Blocks(rows), 128, 0, stream>>>(cells, gas, owned, ghost, means, pressure, derivative, status);
         else if (n == 6)
-            Freeze<6><<<Blocks(rows), 128, 0, stream>>>(gas, owned, ghost, means, pressure, derivative, status);
+            Freeze<6><<<Blocks(rows), 128, 0, stream>>>(cells, gas, owned, ghost, means, pressure, derivative, status);
         else
-            Freeze<7><<<Blocks(rows), 128, 0, stream>>>(gas, owned, ghost, means, pressure, derivative, status);
+            Freeze<7><<<Blocks(rows), 128, 0, stream>>>(cells, gas, owned, ghost, means, pressure, derivative, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA Jacobian mean preparation launch failed");
     }
-    void FreezeJacobianSignal(R::ExecutionContext context, LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output)
+    template <class Cells>
+    void FreezeJacobianSignal(R::ExecutionContext context, Cells cells, LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output)
     {
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA, "CUDA Jacobian signal requires CUDA");
+        CheckLocalCells(context, cells, owned.RowCount() + ghost.RowCount());
         R::ValidateViewDevices(context.device, owned, ghost, output);
         CheckTable(owned, owned.RowCount(), 1);
         CheckTable(ghost, ghost.RowCount(), 1);
         CheckTable(output, owned.RowCount() + ghost.RowCount(), 1);
-        DNDS_check_throw_info(!output.data || (output.data != owned.data && output.data != ghost.data),
+        DNDS_check_throw_info(!output.data || (!CellKernelDetail::Aliases(cells, output.data) && output.data != owned.data && output.data != ghost.data),
                               "CUDA Jacobian signal output aliases its input");
-        R::CheckKernelArgumentBudget<LinearReadRows, LinearReadRows, LinearWriteRows>();
+        R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearReadRows, LinearWriteRows>();
         if (!output.RowCount())
             return;
-        FreezeSignal<<<Blocks(output.RowCount()), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(owned, ghost, output);
+        FreezeSignal<<<Blocks(output.RowCount()), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(cells, owned, ghost, output);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA Jacobian signal copy launch failed");
     }
-    void InitializePerfectGasFluxJacobianDiagonal(R::ExecutionContext context, JacobianCellMetrics cells,
+    template <class Cells>
+    void InitializePerfectGasFluxJacobianDiagonal(R::ExecutionContext context, Cells cells,
                                                   LinearReadRows inverseTau, MatrixWriteRows diagonal, JacobianStatus status,
                                                   LocalRowSelection selected, const RigidFrameParameters &frame,
                                                   real physicalMass, real scale, int components, bool fullBlock, bool rowMajorBlocks)
@@ -178,10 +217,10 @@ namespace DNDS::Cauchy::CUDA
         R::ValidateViewDevices(context.device, cells, inverseTau, diagonal, status, selected);
         CheckTable(inverseTau, diagonal.RowCount(), 1);
         CheckTable(diagonal, diagonal.RowCount(), fullBlock ? components * components : components);
-        DNDS_check_throw_info(cells.RowCount() >= diagonal.RowCount() && status.RowCount() == diagonal.RowCount() &&
-                                  (!diagonal.data || (diagonal.data != inverseTau.data && diagonal.data != cells.data)),
+        DNDS_check_throw_info(cells.NumCell() >= diagonal.RowCount() && status.RowCount() == diagonal.RowCount() &&
+                                  (!diagonal.data || (diagonal.data != inverseTau.data && !CellKernelDetail::Aliases(cells, diagonal.data))),
                               "CUDA Jacobian diagonal shape or alias differs");
-        R::CheckKernelArgumentBudget<JacobianCellMetrics, LinearReadRows, MatrixWriteRows, JacobianStatus, LocalRowSelection,
+        R::CheckKernelArgumentBudget<Cells, LinearReadRows, MatrixWriteRows, JacobianStatus, LocalRowSelection,
                                      RigidFrameParameters, real, real, int, bool, bool>();
         if (!selected.RowCount())
             return;
@@ -189,4 +228,49 @@ namespace DNDS::Cauchy::CUDA
             cells, inverseTau, diagonal, status, selected, frame, physicalMass, scale, components, fullBlock, rowMajorBlocks);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "CUDA Jacobian diagonal initialization launch failed");
     }
+    void FreezeJacobianMeans(R::ExecutionContext context, const PerfectGas &gas,
+                             VectorReadRows owned, VectorReadRows ghost, R::ArrayView<real, R::AccessBoundsChecks, R::UniformTableRows> means,
+                             LinearWriteRows pressure, LinearWriteRows derivative, JacobianStatus status)
+    {
+        FreezeJacobianMeans(context, CellKernelDetail::SelectedRows{{}, owned.RowCount() + ghost.RowCount()}, gas, owned, ghost, means, pressure, derivative, status);
+    }
+    void FreezeJacobianSignal(R::ExecutionContext context, LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output)
+    {
+        FreezeJacobianSignal(context, CellKernelDetail::SelectedRows{{}, owned.RowCount() + ghost.RowCount()}, owned, ghost, output);
+    }
+    void InitializePerfectGasFluxJacobianDiagonal(R::ExecutionContext context, JacobianCellMetrics cells,
+                                                  LinearReadRows inverseTau, MatrixWriteRows diagonal, JacobianStatus status,
+                                                  LocalRowSelection selected, const RigidFrameParameters &frame,
+                                                  real physicalMass, real scale, int components, bool fullBlock, bool rowMajorBlocks)
+    {
+        InitializePerfectGasFluxJacobianDiagonal(context, CFV::StoredFiniteVolumeCellView{cells, cells.RowCount()}, inverseTau, diagonal, status, selected, frame, physicalMass, scale, components, fullBlock, rowMajorBlocks);
+    }
+    template void FreezeJacobianMeans(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells, const PerfectGas &gas,
+                                      VectorReadRows owned, VectorReadRows ghost, R::ArrayView<real, R::AccessBoundsChecks, R::UniformTableRows> means,
+                                      LinearWriteRows pressure, LinearWriteRows derivative, JacobianStatus status);
+    template void FreezeJacobianMeans(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<2> cells, const PerfectGas &gas,
+                                      VectorReadRows owned, VectorReadRows ghost, R::ArrayView<real, R::AccessBoundsChecks, R::UniformTableRows> means,
+                                      LinearWriteRows pressure, LinearWriteRows derivative, JacobianStatus status);
+    template void FreezeJacobianMeans(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells, const PerfectGas &gas,
+                                      VectorReadRows owned, VectorReadRows ghost, R::ArrayView<real, R::AccessBoundsChecks, R::UniformTableRows> means,
+                                      LinearWriteRows pressure, LinearWriteRows derivative, JacobianStatus status);
+    template void FreezeJacobianMeans(R::ExecutionContext context, CellKernelDetail::SelectedRows cells, const PerfectGas &gas,
+                                      VectorReadRows owned, VectorReadRows ghost, R::ArrayView<real, R::AccessBoundsChecks, R::UniformTableRows> means,
+                                      LinearWriteRows pressure, LinearWriteRows derivative, JacobianStatus status);
+    template void FreezeJacobianSignal(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells, LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output);
+    template void FreezeJacobianSignal(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<2> cells, LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output);
+    template void FreezeJacobianSignal(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells, LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output);
+    template void FreezeJacobianSignal(R::ExecutionContext context, CellKernelDetail::SelectedRows cells, LinearReadRows owned, LinearReadRows ghost, LinearWriteRows output);
+    template void InitializePerfectGasFluxJacobianDiagonal(R::ExecutionContext context, CFV::StoredFiniteVolumeCellView cells,
+                                                           LinearReadRows inverseTau, MatrixWriteRows diagonal, JacobianStatus status,
+                                                           LocalRowSelection selected, const RigidFrameParameters &frame,
+                                                           real physicalMass, real scale, int components, bool fullBlock, bool rowMajorBlocks);
+    template void InitializePerfectGasFluxJacobianDiagonal(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<2> cells,
+                                                           LinearReadRows inverseTau, MatrixWriteRows diagonal, JacobianStatus status,
+                                                           LocalRowSelection selected, const RigidFrameParameters &frame,
+                                                           real physicalMass, real scale, int components, bool fullBlock, bool rowMajorBlocks);
+    template void InitializePerfectGasFluxJacobianDiagonal(R::ExecutionContext context, CFV::CartesianFiniteVolumeCellView<3> cells,
+                                                           LinearReadRows inverseTau, MatrixWriteRows diagonal, JacobianStatus status,
+                                                           LocalRowSelection selected, const RigidFrameParameters &frame,
+                                                           real physicalMass, real scale, int components, bool fullBlock, bool rowMajorBlocks);
 }

@@ -39,28 +39,29 @@ The default resolved ACM controls reject capped stages. Plain SSPRK3 cannot
 advance this singular physical system. The one-cycle vortex campaigns qualify
 individual implicit time methods separately.
 
-For reciprocal domain interfaces, an actual pressure outlet or farfield on any
-member supplies the datum for that connected component. The receiver consumes
-the interpolated pressure during its local solve. Applying a local mean shift
-at the receiver would erase physical pressure differences. All local solves, including coarse levels, use their receiver pressure.
-Startup checks the active mesh zones across the simulation communicator before
-publishing packets. When the component has a physical reference, it skips
-numerical anchoring entirely.
+For coupled domains the simulation identifies islands of active cells joined
+by ordinary faces, then adds directed donor-to-receiver edges from mapped
+samples. Each weak component with a physical pressure reference must be
+reachable from its actual pressure outlets or pressure-fixing farfield faces.
+Each free component must be strongly connected. Setup rejects unresolved
+one-way dependencies. The graph spans all participating ranks and can
+represent several islands in the same domain.
 
-For a closed reciprocal component with one pressure null mode, the first
-domain in configuration order owns the datum. Its target is
-`equation.acmPressureMean` in code units, or its volume-weighted initial
-pressure when omitted. After each coordinated nonlinear stage update, the
-anchor ranks measure their stage pressure on their domain communicator. The
-anchor root broadcasts the difference between target and mean. Each member
-adds this same offset to its stage pressure and both sections of its receiver
-packet. This preserves pressure jumps, velocity, turbulence scalars and
-the donor epoch of a stage-frozen packet. DITR projects its midpoint and
-endpoint separately. The anchor's named checkpoint stores the target for
-resume. A means-only restart uses the current configured target or the anchor's
-loaded mean before exchanging donor values. One-way ACM connections require a
-separate gauge policy. This component rule assumes each domain has a single
-connected fluid region.
+Each closed component uses active volume in its Cartesian background, or the
+first participating domain in configuration order for a surface component.
+The target is its anchor's `equation.acmPressureMean` or the initial weighted
+mean there. This convention avoids double-counting overlapping volume.
+After each coordinated nonlinear update the simulation shifts all participating
+stage pressures and copies both sections of their receiver packets with that
+same shift. The operation preserves velocity, pressure jumps, turbulence
+scalars and packet epochs. DITR projects its two slots separately where
+supported. Referenced components retain their physical pressure.
+
+Coordinated checkpoints store persistent component keys, physical reference
+flags and free targets. Static overset checkpoints also validate activity
+and receiver roles before publication. Exact restart restores the datum and
+rejects conflicting targets. Means-only restart uses the new configured
+target or the loaded anchor mean. Rejection preserves the accepted packets.
 
 An analytical solenoidal velocity can still have a nonzero discrete continuity
 residual because the numerical flux includes pressure dissipation. Trapz and

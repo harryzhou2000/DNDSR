@@ -64,8 +64,11 @@ namespace DNDS::Cauchy
         NumericalReductions reductions;
         bool globalAlpha;
         std::shared_ptr<NonlinearNormSum> pressureSlot;
+        std::optional<index> globalActiveCells;
         std::shared_ptr<const Runtime::GlobalReductionBinding> limitedSum, alphaMin;
         MeanStateCheck meanCheck;
+        Runtime::Array<real> emptySmoothScale;
+        std::optional<Runtime::Array<real>> cartesianSmoothScale;
         index flowFirst = 0, ransFirst = -1, speciesFirst = -1, independent = 0;
 #ifdef DNDS_USE_CUDA
         Runtime::Array<CUDA::NonlinearSummary> partial, summary;
@@ -75,6 +78,7 @@ namespace DNDS::Cauchy
         void Check(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
         void CheckPair(const EquationDofs &, const EquationDofs &) const;
         void CheckScalar(const Runtime::Array<real> &) const;
+        void RequirePressureDomain(const Runtime::ExecutionStream &);
         template <class Host, class Device>
         std::function<NonlinearOperatorDetail::Result()> SubmitReduction(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
                                                                          index components, NonlinearOperatorDetail::Inputs inputs, NonlinearOperatorDetail::Outputs outputs,

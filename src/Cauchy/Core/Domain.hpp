@@ -66,7 +66,7 @@ namespace DNDS::Cauchy
         void ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt);
         [[nodiscard]] StepResult FinishChemicalStep();
         void PublishTrial(real time, StateEpoch epoch);
-        void InitializeImplicit(const DomainSettings &settings, const TimeSettings &time, const ssp<Geom::UnstructuredMesh> &mesh);
+        void InitializeImplicit(const DomainSettings &settings, const TimeSettings &time);
         void ConfigureTimeStep(const TimeSettings &time, int compressionPower);
         void PrepareGroupOperators(bool resume);
         NonlinearSession CreateCoupledNonlinearSession(
@@ -78,9 +78,9 @@ namespace DNDS::Cauchy
         bool RecordImplicitStage(NonlinearIterationReport report);
         Json UpdatePolicyMetadata() const;
         bool Admissible(const EquationDofs &state) const;
-        Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
+        Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
                Diagnostics::SetupProgress progress);
-        Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
+        Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
                Diagnostics::SetupProgress progress);
         void BeginTrial(real dt);
         struct MigrationTag
@@ -153,6 +153,8 @@ namespace DNDS::Cauchy
             struct Data;
             std::unique_ptr<Data> _data;
             explicit CheckpointCandidate(std::unique_ptr<Data> data);
+            friend class ConnectedPressureGauge;
+            Runtime::Array<index> &PressureComponents();
             friend class Domain;
 
         public:
@@ -204,6 +206,11 @@ namespace DNDS::Cauchy
 
         Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time = {},
                Diagnostics::SetupProgress progress = {});
+        /// Geometry ownership adapter. Cartesian time/state/implicit consumers
+        /// remain a separate acceptance gate from public FiniteVolume Execute;
+        /// unsupported profiles reject before allocating numerical state.
+        Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time = {},
+               Diagnostics::SetupProgress progress = {});
         /// Pin one accepted generation for synchronous or asynchronous output.
         /// The returned zero-copy snapshot blocks accepted-state publication
         /// until all copies are released.
@@ -240,6 +247,7 @@ namespace DNDS::Cauchy
         /// simulation selects Strang for its chemical domains.
         bool UsesStrangSource() const { return _sourceStrang; }
         const StateEpoch &Epoch() const { return _state.epoch; }
+        LinearWork LocalLinearWork() const { return _execution.implicit ? _execution.implicit->Work() : LinearWork{}; }
         const std::vector<NonlinearIterationReport> &LastImplicitStages() const { return _lastImplicit; }
         /// Synchronous sink-neutral nonlinear progress callback. The callback
         /// may buffer/report locally but must not enter unrelated collectives.

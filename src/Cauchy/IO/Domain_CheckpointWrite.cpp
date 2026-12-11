@@ -10,21 +10,21 @@
 #include <set>
 
 #include "Cauchy/IO/CheckpointMetadata.hpp"
-#include "Geom/Transition/NativeMeshAssembler.hpp"
+#include "Cauchy/IO/DomainGeometryArchive.hpp"
 
 namespace DNDS::Cauchy
 {
     using namespace CheckpointMetadata;
     // CaptureOwned builds entity maps on the mesh communicator. Complete this
     // optional setup on the controller before a background writer can overlap it.
-    static std::shared_ptr<const Geom::NativeOwnedMeshData> CaptureArchive(const Domain &domain, const MPIInfo &mpi)
+    static std::shared_ptr<const DomainGeometryArchive> CaptureArchive(const Domain &domain, const MPIInfo &mpi)
     {
         const auto &fv = domain.Discretization();
         const int count = MPI::AllreduceValue<MPI::Reduction::Sum>(int(fv.Settings().checkpointFullMesh), mpi.comm);
         DNDS_check_throw_info(count == 0 || count == mpi.size, "checkpoint mesh storage option differs between ranks");
         if (!count)
             return {};
-        return std::make_shared<Geom::NativeOwnedMeshData>(Geom::NativeMeshAssembler::CaptureOwned(*fv.Mesh().CurrentNativeState(), mpi));
+        return std::make_shared<DomainGeometryArchive>(DomainGeometryArchive::Capture(fv.PreparedGeometry()));
     }
     void Domain::WriteCheckpoint(const std::string &path, const Json &resolved, bool includeReconstruction,
                                  const Json &outputController) const
@@ -62,6 +62,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(flags[0] == -flags[1] && flags[2] == -flags[3] && flags[4] == -flags[5], "checkpoint optional sections differ between ranks");
         Json metadata{{"schema_version", 1}, {"mesh_envelope", 3}, {"flow", EquationMetadata(_problem.equation)}, {"reconstruction", _problem.finiteVolume.ReconstructionMetadata()}, {"time_method", snapshot.TimeMethod()}, {"history", history}, {"limited_vr_history", limitedVRHistory}, {"limited_vr_history_schema", 1}, {"frame", FrameMetadata(_problem.finiteVolume, snapshot.Time())}};
         metadata["restart_scope"] = latestIterate ? "latest_iterate" : "accepted_step";
+        metadata["geometry_kind"] = _problem.finiteVolume.PreparedGeometry().IsCartesian() ? "cartesian" : "unstructured";
         if (auto gauge = snapshot.PressureGauge())
             metadata["acm_pressure_mean"] = *gauge;
         metadata["update_policy"] = snapshot.UpdatePolicy();
@@ -77,6 +78,8 @@ namespace DNDS::Cauchy
                         {
             auto ids = CellIds(*this);
             auto envelope = DescribeMesh(*this);
+            envelope.activity=OversetActivity(_problem.finiteVolume);
+            envelope.pressureComponents=_state.pressureComponents;
             envelope.archive = std::move(archive);
             result.emplace(PreparedCheckpoint(std::move(snapshot), std::move(metadata), std::move(ids),
                            std::move(envelope), std::move(communication), detached, {}, _execution.ComputeStream().Context(), staging)); });
@@ -174,6 +177,7 @@ namespace DNDS::Cauchy
                       {"source_integration", _sourceStrang ? "strang" : "coupled"}};
         if (acceptedSnapshot.Reconstruction())
             metadata["reconstruction_storage"] = DescribeEquationStorage(*acceptedSnapshot.Reconstruction());
+        metadata["geometry_kind"] = _problem.finiteVolume.PreparedGeometry().IsCartesian() ? "cartesian" : "unstructured";
         if (auto gauge = acceptedSnapshot.PressureGauge())
             metadata["acm_pressure_mean"] = *gauge;
         const auto context = _execution.ComputeStream().Context();
@@ -222,6 +226,8 @@ namespace DNDS::Cauchy
             }
             auto ids = CellIds(*this);
             auto envelope = DescribeMesh(*this);
+            envelope.activity=OversetActivity(_problem.finiteVolume);
+            envelope.pressureComponents=_state.pressureComponents;
             envelope.archive = std::move(archive);
             result.emplace(PreparedCheckpoint(std::move(acceptedSnapshot), std::move(metadata), std::move(ids),
                            std::move(envelope), std::move(communication), detach, std::move(internal), context, staging)); });

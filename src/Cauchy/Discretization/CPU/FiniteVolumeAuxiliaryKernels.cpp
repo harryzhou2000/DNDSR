@@ -8,7 +8,8 @@
 
 namespace DNDS::Cauchy::CPU
 {
-    void LoadGradients(const AuxiliaryKernelRequest &request, index iCell, EquationFVDetail::PointScratch &point)
+    template <class Stencil>
+    void LoadGradients(const AuxiliaryKernelRequestT<Stencil> &request, index iCell, EquationFVDetail::PointScratch &point)
     {
         if (request.gradients.empty())
             return;
@@ -19,7 +20,8 @@ namespace DNDS::Cauchy::CPU
                 for (int d = 0; d < dim; ++d)
                     point.gradient(first, d) = request.gradients[location.physicalField](iCell, (location.firstComponent + j) * dim + d);
     }
-    NumericalResult<std::array<real, 6>> Properties(const AuxiliaryKernelRequest &request, const EquationSystem &equation, EquationFVDetail::PointScratch &point, PointEvaluator &evaluator,
+    template <class Stencil>
+    NumericalResult<std::array<real, 6>> Properties(const AuxiliaryKernelRequestT<Stencil> &request, const EquationSystem &equation, EquationFVDetail::PointScratch &point, PointEvaluator &evaluator,
                                                     real wallDistance = 1, bool turbulent = true, real cellLength = 0,
                                                     real *shield = nullptr) noexcept
     {
@@ -68,7 +70,8 @@ namespace DNDS::Cauchy::CPU
         return std::array<real, 6>{result.thermo.pressure, result.thermo.soundSpeed, diffusion,
                                    (flow[4] + result.thermo.pressure) / flow[0], result.thermo.gasConstant / result.thermo.cv, eddy};
     }
-    NumericalStatus PrepareAuxiliaryMeans(const AuxiliaryKernelRequest &request, const EquationSystem &equation, SpanView<AuxiliaryWorkerScratch> workers, index first, index last) noexcept
+    template <class Stencil>
+    NumericalStatus PrepareAuxiliaryMeans(const AuxiliaryKernelRequestT<Stencil> &request, const EquationSystem &equation, SpanView<AuxiliaryWorkerScratch> workers, index first, index last) noexcept
     {
         if (!request.enabled[0] && !request.enabled[7])
             return {};
@@ -76,7 +79,7 @@ namespace DNDS::Cauchy::CPU
         const bool des = request.enabled[7] && request.values[7].Width() == 2;
         if (workers.empty() || (request.enabled[0] && request.values[0].Width() != baseWidth) ||
             (request.enabled[7] && request.values[7].Width() != 1 && !des) ||
-            (des && (request.wall.cellMean.RowCount() < last || request.gradients.empty() || request.cellLength.RowCount() < last)))
+            (des && (request.wall.cellMean.RowCount() < last || request.gradients.empty() || request.CellLengthRows() < last)))
             return NumericalStatus{NumericalError::InvalidInput};
         OMP::ForRows(0, workers.size(), [&](index iWorker)
                      {
@@ -88,11 +91,19 @@ namespace DNDS::Cauchy::CPU
           const index end = begin + quotient + (iWorker < remainder);
           for (index iCell = begin; iCell < end; ++iCell)
           {
+            if (!request.stencil.IsActive(iCell))
+            {
+                for (int output : {0, 7})
+                    if (request.enabled[output])
+                        for (index j = 0; j < request.values[output].Width(); ++j)
+                            request.values[output](iCell, j) = 0;
+                continue;
+            }
             EquationFVDetail::Gather(request.blocks, iCell, point);
             LoadGradients(request, iCell, point);
             real shield = 1;
             const auto result = Properties(request, equation, point, worker.evaluator, (request.hasWall || des) ? request.wall.cellMean(iCell, 0) : 1,
-                                            true, des ? request.cellLength(iCell, 0) : 0, des ? &shield : nullptr);
+                                            true, des ? request.CellLength(iCell) : 0, des ? &shield : nullptr);
             if (!result)
             {
                 worker.status = result.status.At(iCell);
@@ -111,12 +122,13 @@ namespace DNDS::Cauchy::CPU
                 return worker.status;
         return {};
     }
-    NumericalStatus PrepareAuxiliaryFaces(const AuxiliaryKernelRequest &request, const EquationSystem &equation, const BoundaryPointOperator &boundary, SpanView<AuxiliaryWorkerScratch> workers, LocalRowSelection faces) noexcept
+    template <class Stencil>
+    NumericalStatus PrepareAuxiliaryFaces(const AuxiliaryKernelRequestT<Stencil> &request, const EquationSystem &equation, const BoundaryPointOperator &boundary, SpanView<AuxiliaryWorkerScratch> workers, LocalRowSelection faces) noexcept
     {
         const bool spectral = request.enabled[1] || request.enabled[4], wave = request.enabled[2] || request.enabled[5], pressure = request.enabled[3] || request.enabled[6];
         if (!spectral && !wave && !pressure)
             return {};
-        const auto metric = request.metric;
+        const auto &metric = request.stencil.metric;
         const auto &derived = request.derived;
         if (workers.empty())
             return NumericalStatus{NumericalError::InvalidInput};
@@ -138,7 +150,10 @@ namespace DNDS::Cauchy::CPU
             {
                 const index iAux = faceAt(iRow);
                 const auto iFace = request.stencil.stencilFaces(iAux, 0), first = metric.FaceQuadratureBegin(iFace);
-                const auto &anchor = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, 0, first), request.conditions);
+                const int side = request.stencil.EvaluationSide(iFace);
+                if (side < 0)
+                    return NumericalStatus{NumericalError::InvalidInput}.At(iFace);
+                const auto &anchor = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, side, first), request.conditions);
                 EquationFVDetail::Gather(request.blocks, anchor.cell, left);
                 LoadGradients(request, anchor.cell, left);
                 const auto leftResult = prepared(anchor.cell, left);
@@ -152,7 +167,7 @@ namespace DNDS::Cauchy::CPU
                 const auto count = metric.FaceQuadratureEnd(iFace) - metric.FaceQuadratureBegin(iFace);
                 for (index q = 0; q < count; ++q)
                 {
-                    const auto &sample = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, 0, first + q), request.conditions);
+                    const auto &sample = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, side, first + q), request.conditions);
                     if (sample.other == UnInitIndex)
                     {
                         right.values = left.values;
@@ -266,16 +281,27 @@ namespace DNDS::Cauchy::CPU
                 return worker.status;
         return {};
     }
-    void ReduceAuxiliaryCells(const AuxiliaryKernelRequest &request, LocalRowSelection cells)
+    template <class Stencil>
+    void ReduceAuxiliaryCells(const AuxiliaryKernelRequestT<Stencil> &request, LocalRowSelection cells)
     {
         if (!request.enabled[4] && !request.enabled[5] && !request.enabled[6])
             return;
-        const auto metric = request.metric;
+        const auto &metric = request.stencil.metric;
+        if (request.enabled[4])
+            request.sourceRate.ValidateDevice(Runtime::Device::Host(), metric.NumCellProc());
         const real rotationBound = Geom::tPoint{request.frame.angularVelocity[0], request.frame.angularVelocity[1], request.frame.angularVelocity[2]}.norm();
         cells.Visit([&](auto cellAt)
                     { OMP::ForRows(0, cells.RowCount(), [&](index iRow)
                                    {
             const index iCell = cellAt(iRow);
+            if (!request.stencil.IsActive(iCell))
+            {
+                for (int output : {4, 5, 6})
+                    if (request.enabled[output])
+                        for (index j = 0; j < request.values[output].Width(); ++j)
+                            request.values[output](iCell, j) = 0;
+                return;
+            }
             real sum = 0, wave = 0, minimum = std::numeric_limits<real>::max(), maximum = std::numeric_limits<real>::lowest();
             for (index entry = request.stencil.auxiliaryCellOffsets(iCell, 0);
                  entry < request.stencil.auxiliaryCellOffsets(iCell + 1, 0); ++entry)
@@ -293,7 +319,16 @@ namespace DNDS::Cauchy::CPU
                 }
             }
             if (request.enabled[4])
-                request.values[4](iCell, 0) = sum + metric.GetCellVol(iCell) * rotationBound;
+            {
+                // Keep the source-free accumulation unchanged. The extra
+                // nonnegative cell term does not alter any face radius.
+                const real volume = metric.GetCellVol(iCell);
+                real spectrum = sum + volume * rotationBound;
+                if (request.sourceRate.relaxationRate > 0)
+                    if (const real rate = request.sourceRate.Rate(iCell); rate > 0)
+                        spectrum += volume * rate;
+                request.values[4](iCell, 0) = spectrum;
+            }
             if (request.enabled[5])
                 request.values[5](iCell, 0) = wave;
             if (request.enabled[6])
@@ -303,4 +338,12 @@ namespace DNDS::Cauchy::CPU
             } }); });
     }
 
+#define DNDS_INSTANTIATE_AUXILIARY(Stencil)                                                                                                                                                                        \
+    template NumericalStatus PrepareAuxiliaryMeans(const AuxiliaryKernelRequestT<Stencil> &, const EquationSystem &, SpanView<AuxiliaryWorkerScratch>, index, index) noexcept;                                     \
+    template NumericalStatus PrepareAuxiliaryFaces(const AuxiliaryKernelRequestT<Stencil> &, const EquationSystem &, const BoundaryPointOperator &, SpanView<AuxiliaryWorkerScratch>, LocalRowSelection) noexcept; \
+    template void ReduceAuxiliaryCells(const AuxiliaryKernelRequestT<Stencil> &, LocalRowSelection);
+    DNDS_INSTANTIATE_AUXILIARY(FiniteVolumeStencilView)
+    DNDS_INSTANTIATE_AUXILIARY(CartesianFiniteVolumeStencilView<2>)
+    DNDS_INSTANTIATE_AUXILIARY(CartesianFiniteVolumeStencilView<3>)
+#undef DNDS_INSTANTIATE_AUXILIARY
 }

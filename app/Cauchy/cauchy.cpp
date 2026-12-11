@@ -178,7 +178,8 @@ static int Run(int argc, char **argv, double started, const UserStopSignal &sign
                 DNDS::Cauchy::WritePartitionedMeshes(config, mpi.comm);
                 return 0;
             }
-            DNDS::Cauchy::Simulation simulation(config, mpi.comm);
+            DNDS::Cauchy::Simulation simulation(config, mpi.comm,
+                                                DNDS::Cauchy::Simulation::RestartGeometryFactory(config, restartPath, mpi.comm));
             if (!restartPath.empty())
                 simulation.ReadCheckpoint(restartPath, meansOnly ? DNDS::Cauchy::CheckpointLoadMode::MeansOnly
                                                                  : DNDS::Cauchy::CheckpointLoadMode::Resume);

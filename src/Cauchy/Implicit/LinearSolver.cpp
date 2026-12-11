@@ -378,11 +378,24 @@ namespace DNDS::Cauchy
                 RunLocalStage(mpi, execution.collectiveChecks,
                               std::forward<F>(run), "linear local phase failed");
             }
+            LinearWork work;
+            LinearWork Work() const
+            {
+                auto result = work;
+                result.rows = problem->Space().OwnedRows();
+                result.haloRows = problem->Space().GhostRows();
+                result.matrixBytes = problem->Diagonal().Layout().Elements() * sizeof(real);
+                if (problem->HasAssembledOffDiagonal())
+                    result.matrixBytes += problem->OffDiagonal().Values().Layout().Elements() * sizeof(real);
+                result.iluBytes = problem->ILUValueBytes();
+                return result;
+            }
             Input &Halo(Field &field)
             {
                 const auto found = std::find_if(inputs.begin(), inputs.end(), [&](const auto &input)
                                                 { return Ops::SameStorage(input.field, field); });
                 DNDS_check_throw_info(found != inputs.end(), "linear operator input has no prepared halo binding");
+                work.incrementBytes += problem->Space().GhostRows() * problem->Components() * sizeof(real);
                 return *found;
             }
             void Apply(Field &input, Field &output)
@@ -756,6 +769,8 @@ namespace DNDS::Cauchy
                         data.problem->CheckQueuedActions(engine, data.compute, checks);
                         if (!checks)
                             engine.Synchronize();
+                        ++data.work.solves;
+                        data.work.iterations += report.iterations;
                         data.profile.RecordSolve(data.mpi.rank, data.settings, report);
                         return report;
                     };
@@ -1052,6 +1067,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_data, "linear solver was moved");
         return _data->Solution();
     }
+    LinearWork LinearSolver::Work() const { return _data->Work(); }
+    LinearWork DofLinearSolver::Work() const { return _data->Work(); }
     Linear::LinearIterationReport LinearSolver::Solve(
         const Field &rhs, OptionalRef<const Field> initialGuess,
         const std::vector<real> &componentScales)
@@ -1068,14 +1085,23 @@ namespace DNDS::Cauchy
         auto session = _data->session.Acquire();
         return _data->Solve(rhs, initialGuess, componentScales, checks);
     }
-    void DofLinearSolver::UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance)
+    static void UpdateSolveLimits(LinearSolveSettings &settings, index maxIterations, real relativeTolerance, real absoluteTolerance)
     {
-        DNDS_check_throw_info(_data, "linear solver was moved");
         DNDS_check_throw_info(maxIterations >= 1 && std::isfinite(relativeTolerance) && relativeTolerance >= 0 &&
                                   std::isfinite(absoluteTolerance) && absoluteTolerance >= 0,
                               "invalid live linear solver tolerances");
-        _data->settings.maxIterations = maxIterations;
-        _data->settings.relativeTolerance = relativeTolerance;
-        _data->settings.absoluteTolerance = absoluteTolerance;
+        settings.maxIterations = maxIterations;
+        settings.relativeTolerance = relativeTolerance;
+        settings.absoluteTolerance = absoluteTolerance;
+    }
+    void LinearSolver::UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance)
+    {
+        DNDS_check_throw_info(_data, "linear solver was moved");
+        UpdateSolveLimits(_data->settings, maxIterations, relativeTolerance, absoluteTolerance);
+    }
+    void DofLinearSolver::UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance)
+    {
+        DNDS_check_throw_info(_data, "linear solver was moved");
+        UpdateSolveLimits(_data->settings, maxIterations, relativeTolerance, absoluteTolerance);
     }
 }

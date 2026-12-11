@@ -155,8 +155,9 @@ namespace DNDS::Cauchy
         if (nlohmann::json(selected) == nlohmann::json(Root()))
             return *this;
         Json input{{"time", selected.at("time")}, {"output", selected.at("output")}, {"restart", selected.at("restart")}, {"domains", Json::array()}};
-        if (selected.contains("interfaces"))
-            input["interfaces"] = selected.at("interfaces");
+        for (const auto *section : {"interfaces", "treeOverset", "linearCoupling"})
+            if (selected.contains(section))
+                input[section] = selected.at(section);
         for (const auto &domain : selected.at("domains"))
             input["domains"].push_back({{"name", domain.at("name")}, {"ranks", domain.at("ranks")}, {"overrides", domain.at("settings")}});
         return Resolve(input, simulationSize);

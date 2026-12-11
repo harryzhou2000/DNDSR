@@ -3,10 +3,14 @@
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include "Cauchy/Geometry/StaticTreeOverset.hpp"
+#include "Cauchy/Geometry/GeometryRedistribution.hpp"
 
 namespace DNDS::Cauchy
 {
     class InterfaceCoupling;
+    class RankLinearSystem;
     class ConnectedPressureGauge;
     /// Controller-local elapsed times, measured without added rank/device sync.
     struct DomainSetupTimings
@@ -22,13 +26,28 @@ namespace DNDS::Cauchy
     /// A rejected StepResult certifies a collectively agreed numerical retry.
     class Simulation
     {
+    public:
+        /// A factory may perform collective mesh preparation and is responsible
+        /// for coordinating failures within that work. The shared setup loop
+        /// collectively validates its returned source before domain setup;
+        /// it does not wrap an MPI-containing callback in a local-only stage.
+        using MeshFactory = std::function<ssp<Geom::UnstructuredMesh>(index, const DomainConfig &, const MPIInfo &)>;
+        using GeometryFactory = std::function<PreparedDomainGeometry(index, const DomainConfig &, const MPIInfo &)>;
+
+    private:
+        struct GeometryFactoryTag
+        {
+        };
+        Simulation(SimulationConfig config, MPI_Comm comm, const GeometryFactory &factory, GeometryFactoryTag);
         friend class OutputCoordinator;
         SimulationConfig _config;
         DomainPlacement _placement;
+        OversetDiagnostics _overset;
         NumericalReductions _controlReductions{_placement.Control()};
         std::vector<std::unique_ptr<Domain>> _domains;
         std::vector<DomainSetupTimings> _setupTimings;
         std::unique_ptr<InterfaceCoupling> _interfaces;
+        std::unique_ptr<RankLinearSystem> _rankLinear;
         std::unique_ptr<ConnectedPressureGauge> _pressureGauge;
         std::shared_ptr<const UpdatePolicy> _updatePolicy;
         bool _nonlinearCollectiveChecks = false;
@@ -39,7 +58,7 @@ namespace DNDS::Cauchy
         std::vector<std::optional<NonlinearSession>> *_activeSessions = nullptr;
         struct PendingRedistribution
         {
-            std::vector<Geom::ReorderInput> domains;
+            std::vector<DomainRedistributionInput> domains;
             index afterIteration = 1;
             int ghostLayers = 1;
         };
@@ -55,17 +74,34 @@ namespace DNDS::Cauchy
         /// including pressure projection and completed interface exchanges.
         /// No communication or allocations are added when no request is queued.
         void QueueRedistribution(std::vector<Geom::ReorderInput> domains, index afterIteration = 1, int ghostLayers = 1);
+        /// Typed geometry selection through the same quiescent transaction.
+        /// Tree weights are per owned leaf; explicit cuts must be leaf edges.
+        void QueueRedistribution(GeometryRedistributionRequest request, index afterIteration = 1, int ghostLayers = 1);
         const auto &RedistributionRecords() const { return _redistributionRecords; }
         void ApplyLiveImplicitSettings(index domain, const ImplicitSettings &settings, bool updatePseudoCFL = false);
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
-        using MeshFactory = std::function<ssp<Geom::UnstructuredMesh>(index, const DomainConfig &, const MPIInfo &)>;
         Simulation(SimulationConfig config, MPI_Comm comm, const MeshFactory &factory = {});
+        /// The constrained overload keeps legacy return-UnstructuredMesh
+        /// lambdas and an explicit empty third argument unambiguous. Both
+        /// factories feed the same setup and evolution schedule.
+        template <class Factory, std::enable_if_t<std::is_same_v<
+                                                      std::decay_t<std::invoke_result_t<Factory, index, const DomainConfig &, const MPIInfo &>>, PreparedDomainGeometry>,
+                                                  int> = 0>
+        Simulation(SimulationConfig config, MPI_Comm comm, const Factory &factory)
+            : Simulation(std::move(config), comm, GeometryFactory(factory), GeometryFactoryTag{}) {}
         /// Read only checkpoint metadata and select controls before setup.
         /// Collective on comm; supports direct archives and simulation manifests.
         static SimulationConfig ResolveRestartConfiguration(const SimulationConfig &config,
                                                             const std::string &path, MPI_Comm comm);
+        /// Optional authoritative Cartesian geometry ingress for a restart.
+        /// A complete embedded tree/solid snapshot is read before Domain setup;
+        /// otherwise ordinary configured ingress remains in force. Empty path
+        /// or unstructured-only input returns the ordinary empty factory.
+        static GeometryFactory RestartGeometryFactory(const SimulationConfig &config,
+                                                      const std::string &path, MPI_Comm comm);
         ~Simulation();
         const SimulationConfig &Config() const { return _config; }
+        const OversetDiagnostics &GetOversetDiagnostics() const { return _overset; }
         const DomainPlacement &Placement() const { return _placement; }
         bool Local(index domain) const;
         Domain &GetDomain(index domain);
@@ -74,6 +110,10 @@ namespace DNDS::Cauchy
         uint64_t Step() const { return _step; }
         /// Collective coupling counters and projection gap; no state refresh.
         InterfaceDiagnostics GetInterfaceDiagnostics() const;
+        /// Quiescent snapshots on this rank. Independent solvers expose
+        /// their work through Domain::LocalLinearWork().
+        LinearWork RankLinearWork() const;
+        std::vector<InterfaceDonorRow> LocalInterfaceDonors() const;
         /// Prepare all stage inputs, refresh frozen traces, then solve local
         /// domains. All accepted destinations are reserved before any domain
         /// publishes. Process failure recovery is unsupported. DITR prepares

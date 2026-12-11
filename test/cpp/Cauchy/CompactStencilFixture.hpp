@@ -2,6 +2,7 @@
 
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
+#include "DNDS/Core/IndexBounds.hpp"
 #include <algorithm>
 
 namespace CauchyTest
@@ -83,13 +84,14 @@ namespace CauchyTest
             DNDS_assert(input.cells.size() % 8 == 0 && input.faceMetrics.size() == faces * 7 &&
                         input.faceOffsets.size() == faces + 1 && input.quadrature.size() == input.faceOffsets.back() * 7);
             std::vector<size_t> lengths;
-            std::vector<CauchySlot> offsets{0}, columns(faces * 2, DNDS::Cauchy::FaceRouting::Absent), active;
+            std::vector<CFVSlot> offsets{0};
+            std::vector<CauchySlot> columns(faces * 2, DNDS::Cauchy::FaceRouting::Absent), active;
             std::vector<CompactIndex> parents;
             std::vector<DNDS::Geom::ElemInfo> info;
             for (const auto &row : input.cellFaces)
             {
                 lengths.push_back(row.size());
-                offsets.push_back(offsets.back() + CompactIndex(row.size()));
+                offsets.push_back(DNDS::IndexBounds::Add<CFVSlot>(offsets.back(), row.size(), "fixture CFV incidence prefix"));
             }
             _cellFaces = CompactR::Array<CompactIndex>(CompactR::RowLayout::Ragged(lengths));
             _bits = CompactR::Array<DNDS::Geom::NodePeriodicBits>(CompactR::RowLayout::Ragged(lengths));

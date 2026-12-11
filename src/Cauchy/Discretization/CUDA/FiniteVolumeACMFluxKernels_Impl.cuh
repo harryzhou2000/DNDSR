@@ -24,8 +24,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         CellCenterViscosityView centerViscosity;
     };
 
-    template <int C, class Fields, class Output>
-    __device__ NumericalStatus ACMFacePoint(const RHSGeometry &geometry, const RHSKernelControls &controls,
+    template <int C, class Fields, class Output, class Geometry>
+    __device__ NumericalStatus ACMFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
                                             const Fields &fields, const Output &output,
                                             index iFace, index first, index entry, std::array<real, C> &value)
     {
@@ -120,7 +120,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             for (int d = 0; d < 3; ++d)
                 flux[d] -= traction[d];
         }
-        const real weight = geometry.quadrature(entry, 6);
+        const real weight = geometry.FaceWeight(entry);
         if (output.wallForce.RowCount() && sample.boundaryPoint != UnInitIndex)
             for (int d = 0; d < 3; ++d)
                 output.wallForce(sample.boundaryPoint, d) =
@@ -134,12 +134,12 @@ namespace DNDS::Cauchy::CUDA::Detail
         return {};
     }
 
-    template <int C, class Fields, class Output>
-    __device__ NumericalStatus ACMFace(const RHSGeometry &geometry, const RHSKernelControls &controls,
+    template <int C, class Fields, class Output, class Geometry>
+    __device__ NumericalStatus ACMFace(const Geometry &geometry, const RHSKernelControls &controls,
                                        const Fields &fields, const Output &output, index iFace)
     {
         const auto anchor = geometry.FaceAnchor(iFace);
-        const index first = geometry.faceOffsets(anchor.face, 0), end = geometry.faceOffsets(anchor.face + 1, 0);
+        const index first = geometry.FaceBegin(anchor.face), end = geometry.FaceEnd(anchor.face);
         std::array<real, C> integrated{};
         for (index entry = first; entry < end; ++entry)
         {
@@ -155,8 +155,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         return {};
     }
 
-    template <int C, ReconstructionForm Form, class Fields, class Output>
-    __global__ void ACMFluxFaceThreads(ACMGeometryView geometry, RHSKernelControls controls, Fields fields,
+    template <int C, ReconstructionForm Form, class Fields, class Output, class GeometryView>
+    __global__ void ACMFluxFaceThreads(GeometryView geometry, RHSKernelControls controls, Fields fields,
                                        Output output, RHSIndices selected)
     {
         if constexpr (Form != ReconstructionForm::Generic)
@@ -180,8 +180,8 @@ namespace DNDS::Cauchy::CUDA::Detail
     // This mapping uses the same complete-face packages as the compressible
     // mapping. Each lane evaluates one quadrature point; its segment leader
     // integrates in rule order, preserving the thread-per-face sum.
-    template <int C, class Fields, class Output>
-    __global__ void ACMFluxCTASegments(ACMGeometryView publication, RHSKernelControls controls, Fields fields,
+    template <int C, class Fields, class Output, class GeometryView>
+    __global__ void ACMFluxCTASegments(GeometryView publication, RHSKernelControls controls, Fields fields,
                                        Output output, RHSFacePackageView prepared)
     {
         extern __shared__ real shared[];
@@ -212,7 +212,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             index first = 0;
             if (lane >= 0)
-                first = geometry.faceOffsets(geometry.FaceAnchor(segment.auxiliaryFace).face, 0);
+                first = geometry.FaceBegin(geometry.FaceAnchor(segment.auxiliaryFace).face);
             std::array<real, C> total{};
             NumericalStatus faceStatus;
             for (int tile = 0; tile < package.tiles; ++tile)
@@ -259,11 +259,13 @@ namespace DNDS::Cauchy::CUDA::Detail
     {
         const auto &controls = launch.controls;
         const auto stream = Runtime::CUDAStream(launch.context);
+        launch.geometry.VisitView([&](auto publication)
+                                  {
         if constexpr (Mapping == RHSFaceMapping::CTASegments)
         {
             Runtime::CheckKernelArgumentBudget<ACMGeometryView, RHSKernelControls, Fields, Output, RHSFacePackageView>();
             ACMFluxCTASegments<Components><<<launch.segmentBlocks, controls.blockSize, launch.packages.sharedBytes, stream>>>(
-                launch.geometry.View(), controls, fields, output, launch.packages);
+                publication, controls, fields, output, launch.packages);
         }
         else
         {
@@ -271,8 +273,8 @@ namespace DNDS::Cauchy::CUDA::Detail
             const unsigned blocks = unsigned(std::min<index>((launch.selected.RowCount() + controls.blockSize - 1) / controls.blockSize,
                                                              controls.gridBlocks ? controls.gridBlocks : 1024));
             ACMFluxFaceThreads<Components, Form><<<blocks, controls.blockSize, 0, stream>>>(
-                launch.geometry.View(), controls, fields, output, launch.selected);
-        }
+                publication, controls, fields, output, launch.selected);
+        } });
     }
 
     template <int Components>
@@ -295,7 +297,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                               "ACM flux launch differs from its prepared profile");
         if constexpr (C == 6 && M == 9 && D == 3 && Mapping == RHSFaceMapping::CTASegments &&
                       std::is_same_v<Fields, ACMPolynomialFields<C, M, D>>)
-            if (controls.blockSize == 128)
+            if (controls.blockSize == 128 && !launch.geometry.CartesianDimension())
             {
                 LaunchACMSSTP2RegisterRich(launch);
                 return;

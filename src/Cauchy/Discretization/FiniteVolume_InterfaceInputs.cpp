@@ -65,13 +65,80 @@ namespace DNDS::Cauchy
                 {
                     const auto &shape = Geom::Elem::GetCachedShapeAtQuadrature(element.type, centers ? 1 : layout.integrationOrder, q);
                     const Geom::tPoint point = Geom::Elem::PPhysicsCoordD01Nj(coords, shape);
-                    const Geom::tPoint normal = centers ? meanNormal : Geom::tPoint(normalAt(shape).normalized());
+                    Geom::tPoint normal = centers ? meanNormal : Geom::tPoint(normalAt(shape).normalized());
                     const index row = centers ? iBoundary : range.quadratureBegin + q;
-                    const int zone = topology.GetFaceZone(range.face);
-                    output(row, 0) = {static_cast<LocalIndex>(topology.FaceCells(range.face)[0]), range.face, centers ? -1 : q, zone, {point[0], point[1], point[2]}, {normal[0], normal[1], normal[2]}, range.interface};
+                    const auto parents = topology.FaceCells(range.face);
+                    DNDS_check_throw_info(parents[0] == range.cell || parents[1] == range.cell, "boundary receiver is not a face parent");
+                    if (parents[0] != range.cell)
+                        normal = -normal;
+                    output(row, 0) = {range.cell, range.face, centers ? -1 : q, range.zone, {point[0], point[1], point[2]}, {normal[0], normal[1], normal[2]}, range.interface};
                 }
             }
             return result;
+        }
+        template <int dim>
+        R::Array<BoundaryPoint> BoundarySnapshot(const CartesianDomainSource<dim> &source,
+                                                 const Detail::BoundaryPointLayout &layout, bool centers)
+        {
+            const auto geometry = source.space.Mesh().AcquireRead();
+            const auto mesh = geometry.View();
+            const auto faceRead = layout.faces.Read();
+            const auto faces = faceRead.View<R::FixedRows<1>>();
+            const Geom::Elem::Quadrature rule(Geom::Elem::Element{dim == 2 ? Geom::Elem::Line2 : Geom::Elem::Quad4}, layout.integrationOrder);
+            R::Array<BoundaryPoint> result(R::RowLayout::Dense(centers ? faces.RowCount() : layout.quadratureRows, 1));
+            auto write = result.Write();
+            const auto output = write.View<R::FixedRows<1>>();
+            for (index boundary = 0; boundary < faces.RowCount(); ++boundary)
+            {
+                const auto range = faces(boundary, 0);
+                if (!centers && !range.quadratureCount)
+                    continue;
+                const auto parents = mesh.FaceCells(range.face);
+                const index cell = range.cell;
+                const int side = parents[0] == cell ? 0 : 1;
+                DNDS_check_throw_info(cell >= 0 && cell < mesh.ownedCells && parents[side] == cell,
+                                      "boundary snapshot requires the owned receiver");
+                auto normal = mesh.FaceGeometry(range.face).normal;
+                if (side)
+                    for (auto &value : normal)
+                        value = -value;
+                const int count = centers ? 1 : int(range.quadratureCount);
+                DNDS_check_throw_info(centers || count == rule.GetNumPoints(), "boundary snapshot quadrature differs from its packet");
+                for (int q = 0; q < count; ++q)
+                {
+                    Geom::Cartesian::Point<dim - 1> reference{};
+                    if (!centers)
+                    {
+                        const auto [point, weight] = rule.GetQuadraturePointInfo(q);
+                        for (int axis = 0; axis < dim - 1; ++axis)
+                            reference[axis] = point[axis];
+                    }
+                    const auto coordinate = mesh.FacePointInParent(range.face, unsigned(side), reference);
+                    BoundaryPoint value{};
+                    value.cell = static_cast<LocalIndex>(cell);
+                    value.face = range.face;
+                    value.quadrature = centers ? -1 : q;
+                    value.zone = range.zone;
+                    for (int axis = 0; axis < dim; ++axis)
+                    {
+                        value.point[axis] = coordinate[axis];
+                        value.normal[axis] = normal[axis];
+                    }
+                    value.interface = range.interface;
+                    output(centers ? boundary : range.quadratureBegin + q, 0) = value;
+                }
+            }
+            return result;
+        }
+        R::Array<BoundaryPoint> BoundarySnapshot(const PreparedDomainGeometry &geometry,
+                                                 const Detail::BoundaryPointLayout &layout, bool centers)
+        {
+            return geometry.VisitSource([&](const auto &source)
+                                        {
+                if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                    return BoundarySnapshot(*source, layout, centers);
+                else
+                    return BoundarySnapshot(source, layout, centers); });
         }
         R::ExecutionStream PacketStream(R::EagerEngine &engine, R::Device device,
                                         const std::optional<R::ExecutionStream> &requested)
@@ -139,11 +206,11 @@ namespace DNDS::Cauchy
         std::vector<index> selected;
         MPI::LocalStage(MPIInfo(Metrics().Communicator()), [&]
                         {
-        auto read=_data->mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
+        auto read=_data->geometry.UnstructuredOwner()->AcquireRead(Geom::MeshReadRequirements::CellFlux());
         const auto view=read.HostView();
         for(index iBnd=0;iBnd<view.NumBnd();++iBnd)
             if(view.GetBndZone(iBnd)==zone) selected.push_back(iBnd); });
-        return Geom::BoundaryPatch::Create(_data->mesh, selected);
+        return Geom::BoundaryPatch::Create(_data->geometry.UnstructuredOwner(), selected);
     }
     std::vector<BoundaryPoint> FiniteVolume::BoundaryPoints() const
     {
@@ -168,12 +235,12 @@ namespace DNDS::Cauchy
     Runtime::Array<BoundaryPoint>::ReadLease FiniteVolume::ReadBoundaryPoints() const
     {
         Metrics().Validate();
-        return BoundarySnapshot(*_data->mesh, *_data->boundaryLayout, false).Read();
+        return BoundarySnapshot(_data->geometry, *_data->boundaryLayout, false).Read();
     }
     Runtime::Array<BoundaryPoint>::ReadLease FiniteVolume::ReadBoundaryFaces() const
     {
         Metrics().Validate();
-        return BoundarySnapshot(*_data->mesh, *_data->boundaryLayout, true).Read();
+        return BoundarySnapshot(_data->geometry, *_data->boundaryLayout, true).Read();
     }
     bool FiniteVolume::HasInterfaces() const { return _data->hasInterfaces; }
     BoundaryInputs FiniteVolume::BuildBoundaryInputs(
@@ -233,7 +300,7 @@ namespace DNDS::Cauchy
     void FiniteVolume::ValidateBoundaryLayout(const BoundaryInputs &input) const
     {
         Metrics().Validate();
-        DNDS_check_throw_info(input._layout && input._layout->stamp.Valid() &&
+        DNDS_check_throw_info(input._layout && input._layout->geometry && input._layout->geometry->IsCurrent() &&
                                   (input._layout == _data->boundaryLayout || input._consumerLayout == _data->boundaryLayout),
                               "boundary packet point order or geometry differs");
         DNDS_check_throw_info(input._property == _data->equation.PropertyKey() &&
@@ -388,8 +455,8 @@ namespace DNDS::Cauchy
     BoundaryInputs FiniteVolume::AliasBoundaryInputs(const BoundaryInputs &input) const
     {
         Metrics().Validate();
-        DNDS_check_throw_info(input._layout && input._layout->stamp.Valid() && input._layout->mesh.lock() == _data->mesh,
-                              "boundary alias requires the same live reference mesh");
+        DNDS_check_throw_info(input._layout && input._layout->geometry && input._layout->geometry->SameDomain(_data->geometry),
+                              "boundary alias requires the same live numerical domain");
         const auto read = input._quadrature.ReadOwned({Device(), nullptr});
         const auto faceRead = input._faceCenters.ReadOwned({Device(), nullptr});
         const auto publication = input.Published();

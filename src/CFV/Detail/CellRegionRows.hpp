@@ -32,8 +32,9 @@ namespace DNDS::CFV::Detail
     struct ReconstructionRegionRows
     {
         CellRegionRows all, core, dependent;
-        ReconstructionRegionRows(const Geom::EntityWorkPartition &partition, index owned)
-            : all{Runtime::RowSelectionShape::AllRows(owned)}, core(CellRegionRows::Prepare(partition.Core(), owned)),
+        ReconstructionRegionRows(const Geom::EntityWorkPartition &partition, index owned, const OversetCellRows *active = nullptr)
+            : all(active ? CellRegionRows::Prepare(active->all, owned) : CellRegionRows{Runtime::RowSelectionShape::AllRows(owned)}),
+              core(CellRegionRows::Prepare(active ? active->core : partition.Core(), owned)),
               dependent(CellRegionRows::Prepare(partition.HaloDependent(), owned)) {}
 
         const CellRegionRows &Get(ReconstructionRegion region) const

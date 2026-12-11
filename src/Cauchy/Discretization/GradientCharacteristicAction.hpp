@@ -1,7 +1,7 @@
 #pragma once
 #include "Cauchy/Physics/CompactGradientCharacteristics.hpp"
 #include "CFV/Math/GradientLimiting.hpp"
-#include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
+#include "Cauchy/Discretization/GradientStencilGeometry.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -62,22 +62,26 @@ namespace DNDS::Cauchy
     /// Prepare in the canonical face frame, identical on either cell visit.
     /// Means must already have their required halo; this helper communicates
     /// nothing and owns no face-sized storage.
-    template <class Means>
+    template <class Stencil, class Means>
     DNDS_DEVICE_CALLABLE NumericalResult<CompactGradientCharacteristics> PrepareCompactGradientFace(
-        const FiniteVolumeStencilView &stencil, Means means, index first,
+        const Stencil &stencil, Means means, index first,
         index face, PerfectGas gas, bool checkInverse) noexcept
     {
         const auto parents = stencil.topology.FaceCells(face);
+        const int side = stencil.EvaluationSide(face);
+        if (side < 0)
+            return NumericalStatus{NumericalError::InvalidInput};
+        const index own = parents[side], other = parents[1 - side];
         FlowState left{}, right{};
         for (int j = 0; j < 5; ++j)
         {
-            left[j] = means(parents[0], first + j);
-            right[j] = parents[1] == UnInitIndex ? left[j] : means(parents[1], first + j);
+            left[j] = means(own, first + j);
+            right[j] = other == UnInitIndex ? left[j] : means(other, first + j);
         }
-        const bool mirror = parents[1] == UnInitIndex && stencil.MirrorsBoundary(face);
-        if (mirror || (parents[1] != UnInitIndex && stencil.metric.periodic.Rotates(face)))
+        const bool mirror = other == UnInitIndex && stencil.MirrorsBoundary(face);
+        if (mirror || (other != UnInitIndex && stencil.metric.periodic.Rotates(face)))
         {
-            const auto rotation = mirror ? stencil.metric.boundaryFlags.Reflection(face) : stencil.metric.periodic.OtherRotation(face, 0);
+            const auto rotation = mirror ? GradientBoundaryReflection(stencil, face) : stencil.metric.periodic.OtherRotation(face, side);
             const auto original = right;
             for (int i = 0; i < 3; ++i)
             {
@@ -86,15 +90,15 @@ namespace DNDS::Cauchy
                     right[1 + i] += rotation(i, j) * original[1 + j];
             }
         }
-        const auto normal = stencil.metric.GetFaceMeanNorm(face);
+        const auto normal = stencil.FluxFaceNormal(face, side);
         return CompactGradientCharacteristics::TryPrepare(gas, left, right,
                                                           {normal[0], normal[1], normal[2]}, checkInverse);
     }
 
-    template <class Means>
+    template <class Means, class Stencil = FiniteVolumeStencilView>
     struct InlineCompactGradientAction
     {
-        const FiniteVolumeStencilView &stencil;
+        const Stencil &stencil;
         Means means;
         PerfectGas gas;
         index first, cell, owned;
@@ -107,10 +111,9 @@ namespace DNDS::Cauchy
             const auto result = PrepareCompactGradientFace(stencil, means, first, face, gas, checkInverse);
             if (!result && status)
                 status = result.status.At(cell, face);
-            const auto parents = stencil.topology.FaceCells(face);
             // Count each locally consumed face once, including a partition
             // face whose canonical first parent is a ghost on this rank.
-            if (result && result.value.value[14] == 0 && (parents[0] == cell || parents[0] >= owned))
+            if (result && result.value.value[14] == 0 && GradientCharacteristicCountOwner(stencil, face, cell, owned))
                 ++fallbacks;
             return {result.value};
         }

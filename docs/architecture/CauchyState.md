@@ -996,6 +996,35 @@ output rows were filled. Owned refresh acquires no ghost input lease and can
 run while separate ghost storage is being written. Public stale-temperature
 read scopes remain guess-only and do not expose stale pressure/transport fields.
 
+For Cartesian numerical domains, construct an optional cache with
+`DerivedFields(metrics, request, ghostPart)`. The cache retains the finite-volume
+geometry and exact solid-activity publication; `ValidateFor(metrics)` rejects a
+different publication or placement even if its row count matches. The legacy
+`DofSpace` constructor remains an all-active unstructured interface and cannot
+be attached to Cartesian auxiliary preparation. Owned rows use local cell
+indices starting at zero; ghost rows use the same activity view with an offset
+of `metrics.NumCell()`. Refresh skips inactive rows before reading their state
+or a temperature guess and writes zero auxiliary columns there. These zeros
+are neutral storage values, not physical thermodynamic states. Consumers still
+test activity before numerical evaluation.
+
+Both immediate and queued CPU refreshes retain a finite-volume read for the
+operation; cache read scopes retain that geometry alongside their value lease.
+The optional `DerivedFields` cache supports the existing CPU perfect-gas and
+ideal-mixture property profiles. CUDA auxiliary preparation instead uses its
+resident direct mean-thermodynamics packet and rejects an optional derived
+cache. It does not refresh the cache on the CPU or insert a device drain.
+This distinction concerns property storage, not a second execution schedule.
+
+Cartesian primitive boundary targets use the shared typed boundary operator
+and arithmetic face geometry. A physical solid boundary may have its active
+cell in either raw parent slot; the numerical stencil supplies that cell and
+the corresponding outward normal. No per-cell Cartesian metric arrays are
+introduced by boundary or derived-property preparation. Cartesian volume
+sources, RANS wall-distance production and the remaining Domain admission
+gates are separate capabilities; these library interfaces do not imply their
+availability.
+
 Focused MPI tests cover all three layouts, tile crossings, empty owners,
 direct halo overlap, exact field/segment oracles, rejected bindings and failed
 writer reservations, retained lifetimes, explicit device rejection, and exact
@@ -1076,6 +1105,14 @@ uncommitted destructor cancels untouched writers. `FiniteVolume` uses the same
 reservation, keeping its schema/finite-value rules in one implementation.
 The public reserved handle retains the workspace, source reads and destination
 writes; committing consumes it once and executes prevalidated scalar copies.
+A Cartesian reconstruction restore validates finite values and any component
+caps on active rows only, retaining that immutable activity publication through
+the transaction. Hole coefficients may contain arbitrary held payloads, which
+are copied without numerical interpretation. New warm and finalized fields
+start at zero; an explicitly supplied finalized field may hold different hole
+bytes from the warm field. Active-only commits and positivity preserve their
+destination hole bytes rather than importing temporary sweep rows. This is a
+library reconstruction contract, not admission of Cartesian checkpoint I/O.
 A held debug/Python reader on a later domain rejects the coordinated restore
 before any domain's means, history, warm guess or accepted version changes.
 Accepted allocations and `Domain` objects remain the same, preserving aliases.

@@ -8,6 +8,7 @@
 #include "Cauchy/Physics/ThermalAdmissibility.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "Cauchy/Implicit/PositivityReduction.hpp"
+#include "Cauchy/Discretization/CellKernelViews.hpp"
 
 #include <cmath>
 
@@ -20,6 +21,11 @@ namespace DNDS::Cauchy::CPU
     {
         OMP::ForRows(0, input.RowCount(), [&](index iCell)
                      {
+            if (!metric.IsActive(iCell))
+            {
+                for (index j = 0; j < components; ++j) output(iCell, j) = 0;
+                return;
+            }
             const real volume = metric.GetCellVol(iCell);
             for (index j = 0; j < components; ++j)
                 output(iCell, j) = volume * input(iCell, j); });
@@ -32,6 +38,11 @@ namespace DNDS::Cauchy::CPU
     {
         OMP::ForRows(0, input.RowCount(), [&](index iCell)
                      {
+            if (!metric.IsActive(iCell))
+            {
+                for (index j = 0; j < components; ++j) output(iCell, j) = 0;
+                return;
+            }
             const real inverseVolume = 1 / metric.GetCellVol(iCell);
             for (index j = 0; j < components; ++j)
                 output(iCell, j) = inverseVolume * input(iCell, j); });
@@ -81,6 +92,12 @@ namespace DNDS::Cauchy::CPU
     {
         const auto row = [&](index iCell, SpanView<real> sum) -> NumericalStatus
         {
+            if (!metric.IsActive(iCell))
+            {
+                for (index j = 0; j < components; ++j)
+                    output(iCell, j) = 0;
+                return {};
+            }
             const real volume = metric.GetCellVol(iCell);
             if (measureNorm)
                 sum[components] += volume;
@@ -117,6 +134,15 @@ namespace DNDS::Cauchy::CPU
     {
         return OMP::ForRowsStatus(0, mean.RowCount(), [&](index iCell)
                                   {
+            if (!metric.IsActive(iCell))
+            {
+                for (index j = 0; j < components; ++j)
+                {
+                    output(iCell, j) = 0;
+                    if constexpr (Op == StageAssembly::EquationAndRate) rate(iCell, j) = 0;
+                }
+                return NumericalStatus{};
+            }
             const real volume = metric.GetCellVol(iCell);
             return AssembleStageRow<Op, Accumulation, Width>(
                 iCell, components, volume, inverseDt, rhsScale, mean, residual, nullptr, rate,
@@ -153,22 +179,26 @@ namespace DNDS::Cauchy::CPU
     };
     /// Euler-compatible solved-increment compression, repaired species target,
     /// final thermal line search, then independent RANS repair. No MPI/access.
-    NumericalResult<CorrectionResult> ApplyCorrection(const CorrectionControls &,
+    template <class Cells>
+    NumericalResult<CorrectionResult> ApplyCorrection(Cells cells, const CorrectionControls &,
                                                       Algebra::DofComponentView<const real> mean, Algebra::DofComponentView<const real> delta,
                                                       Algebra::DofComponentView<real> candidate, CorrectionWorkspace) noexcept;
+    template <class Cells>
     NumericalStatus MeasureRateNorm(Algebra::DofComponentView<const real> rate,
-                                    Algebra::DofComponentView<const real> reference, CFV::FiniteVolumeHostView metric,
+                                    Algebra::DofComponentView<const real> reference, Cells metric,
                                     int normOrder, SpanView<real> sum, SpanView<real> partials = {},
                                     Algebra::DofComponentView<const real> rawACMRate = {}) noexcept;
+    template <class Cells>
     NumericalStatus AssembleDefect(EquationLayoutView<const real> mean, EquationLayoutView<const real> residual,
                                    EquationLayoutView<const real> constant, EquationLayoutView<real> output,
-                                   CFV::FiniteVolumeHostView metric, PhysicalAccumulationKind accumulation,
+                                   Cells metric, PhysicalAccumulationKind accumulation,
                                    real inverseDt, real rhsScale, SpanView<const uint8_t> active,
                                    int normOrder, bool measureNorm, SpanView<real> norm, SpanView<real> partials = {}) noexcept;
 
-    struct PseudoTimeRequest
+    template <class Cells>
+    struct PseudoTimeRequestT
     {
-        CFV::FiniteVolumeHostView metric;
+        Cells metric;
         Algebra::DofComponentView<const real> means;
         Algebra::DofComponentView<real> defect;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> spectral;
@@ -179,22 +209,37 @@ namespace DNDS::Cauchy::CPU
         real pseudoCFL, forecastScale, relax, compressionPower;
         bool positivity, compressRHS;
     };
-    NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequest &) noexcept;
+    using PseudoTimeRequest = PseudoTimeRequestT<CFV::FiniteVolumeHostView>;
+    template <class Cells>
+    NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequestT<Cells> &) noexcept;
+    inline NumericalResult<AlphaStatistics> PreparePseudoTime(const PseudoTimeRequest &request) noexcept
+    {
+        return PreparePseudoTime<CFV::FiniteVolumeHostView>(request);
+    }
     /// Uncompressed pseudo-time. Invalid spectra publish NaN, detected by
     /// matrix preparation alongside verification of the other assembled data.
-    template <class Read, class Write>
-    void PrepareSpectralPseudoTime(CFV::FiniteVolumeHostView metric, Read spectral, Read smoothScale, Write inverse, real cfl) noexcept
+    template <class Cells, class Read, class Write>
+    void PrepareSpectralPseudoTime(Cells metric, Read spectral, Read smoothScale, Write inverse, real cfl) noexcept
     {
         OMP::ForRows(0, inverse.RowCount(), [&](index iCell)
                      {
+            if (!metric.IsActive(iCell)) { inverse(iCell, 0) = 0; return; }
             const real volume = metric.GetCellVol(iCell);
             const real factor = smoothScale.RowCount() ? smoothScale(iCell, 0) : 1;
             const real value = spectral(iCell, 0) / (volume * cfl * factor);
             inverse(iCell, 0) = volume > 0 && value > 0 && std::isfinite(value)
                                     ? value : std::numeric_limits<real>::quiet_NaN(); });
     }
+    template <class Cells>
+    void ApplyAgreedRHSAlpha(Cells cells,
+                             Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
+                             Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
+                             Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS);
+    NumericalResult<CorrectionResult> ApplyCorrection(const CorrectionControls &,
+                                                      Algebra::DofComponentView<const real>, Algebra::DofComponentView<const real>,
+                                                      Algebra::DofComponentView<real>, CorrectionWorkspace) noexcept;
     void ApplyAgreedRHSAlpha(
-        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> alpha,
-        Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> inverse,
-        Algebra::DofComponentView<real> defect, real minimum, AlphaReduction reduction, bool compressRHS);
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>,
+        Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>,
+        Algebra::DofComponentView<real>, real, AlphaReduction, bool);
 }

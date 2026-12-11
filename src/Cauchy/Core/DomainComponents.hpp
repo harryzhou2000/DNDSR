@@ -17,6 +17,7 @@
 
 namespace DNDS::Cauchy
 {
+    class PreparedDomainGeometry;
     /// Long-lived physical/discretization definition of one domain. Mutable
     /// solution history and backend scratch deliberately do not live here.
     struct DomainProblem
@@ -27,6 +28,9 @@ namespace DNDS::Cauchy
         std::optional<AdmissibilityPolicy> admissibility;
 
         DomainProblem(std::string name, ssp<Geom::UnstructuredMesh> mesh,
+                      const DomainSettings &settings, const TimeSettings &time,
+                      EquationSystem equation, Diagnostics::SetupProgress progress = {});
+        DomainProblem(std::string name, PreparedDomainGeometry geometry,
                       const DomainSettings &settings, const TimeSettings &time,
                       EquationSystem equation, Diagnostics::SetupProgress progress = {});
         DomainProblem(std::string domainName, EquationSystem physics, FiniteVolume spatial)
@@ -43,6 +47,9 @@ namespace DNDS::Cauchy
         /// Domain-owned pressure target shared with the stage and pMG solvers.
         /// Only checkpoint publication can change its value after setup.
         std::shared_ptr<real> pressureGauge;
+        /// Owned rows [anchor domain, persistent anchor cell, physical, target bits].
+        /// Replaced atomically on restart. Negative domain marks a hole.
+        std::optional<Runtime::Array<index>> pressureComponents;
         std::shared_ptr<FiniteVolume::ReconstructionState> reconstruction;
         std::optional<EquationDofs> reconstructionBackup;
         std::optional<Runtime::Array<real>> limitedVRBackup;

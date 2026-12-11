@@ -76,6 +76,14 @@ namespace DNDS::Cauchy
         std::optional<Streams> streams;
         std::optional<NumericalReductions> reductions;
     };
+    /// Local to this solver instance. Logical inbound payloads exclude MPI
+    /// control traffic. Storage counts numerical tables, excluding scratch.
+    struct LinearWork
+    {
+        size_t rows = 0, haloRows = 0, matrixBytes = 0, iluBytes = 0;
+        uint64_t solves = 0, iterations = 0, incrementBytes = 0, meanBytes = 0;
+    };
+
     /// Domain-local shared CPU/CUDA linear orchestration. Owns reusable native vectors and
     /// persistent bindings; numerical matrices and kernels remain independent.
     /// All domain ranks construct and call Solve together with agreed controls.
@@ -107,6 +115,8 @@ namespace DNDS::Cauchy
         Linear::LinearIterationReport Solve(const Field &rhs,
                                             OptionalRef<const Field> initialGuess = {},
                                             const std::vector<real> &componentScales = {});
+        LinearWork Work() const;
+        void UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance);
         /// Sharing result handle; storage survives session destruction but may be
         /// overwritten by the next Solve. Copy values explicitly for history. Always inspect its
         /// report; finite fixed-count or iteration-limited results are usable
@@ -147,6 +157,7 @@ namespace DNDS::Cauchy
         Linear::LinearIterationReport Solve(const EquationDofs &rhs,
                                             OptionalRef<const EquationDofs> initialGuess = {},
                                             const std::vector<real> &componentScales = {}, OptionalRef<IterationChecks> checks = {});
+        LinearWork Work() const;
         void UpdateTolerances(index maxIterations, real relativeTolerance, real absoluteTolerance);
         EquationDofs Solution() const;
     };

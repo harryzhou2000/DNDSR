@@ -111,9 +111,9 @@ namespace DNDS::Cauchy
             std::shared_ptr<const Data> owner;
             ThermalPolicy thermal;
             R::MetadataBuffer<index> logicalFirst, vectorStarts;
-            Geom::MeshReadAccess geometry;
             FiniteVolumeStencilStorage::ReadAccess stencil;
-            bool basis = false, walls = false;
+            std::optional<CFV::ReconstructionBasisRead> basis;
+            bool walls = false;
             std::optional<RHSOperator> fixed;
             std::shared_ptr<PointEvaluator> evaluator;
             std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
@@ -136,7 +136,7 @@ namespace DNDS::Cauchy
                    R::MetadataBuffer<index> offsets, R::MetadataBuffer<index> vectors,
                    std::shared_ptr<PointEvaluator> pointEvaluator, const EquationDofs &state, EquationDofs &output)
                 : owner(std::move(data)), thermal(policy), logicalFirst(std::move(offsets)), vectorStarts(std::move(vectors)),
-                  geometry(owner->metrics.AcquireMeshRead(bool(owner->metrics.WallDistance()))), stencil(owner->stencil.Read()), evaluator(std::move(pointEvaluator)),
+                  stencil(owner->stencil.Read()), evaluator(std::move(pointEvaluator)),
                   means{state.NumericAlias(), {}}, result{output.NumericAlias(), {}} {}
         };
         auto pin = std::make_shared<Inputs>(owner, thermal, logicalFirst, vectorStarts, std::move(evaluator), state, output);
@@ -155,7 +155,7 @@ namespace DNDS::Cauchy
         if (!pin->fixed)
         {
             if (modal)
-                pin->basis = true;
+                pin->basis.emplace(owner->reconstruction->AcquireBasisRead());
             if (owner->metrics.WallDistance())
                 pin->walls = true;
         }
@@ -285,7 +285,7 @@ namespace DNDS::Cauchy
         result->region = region;
         const TimelineScope timeline("Cauchy/FV/RHS/HostSubmit");
         const auto timing = BeginQueuedPhase(engine, stream, RHSPhase);
-        R::SubmitArrayBatch(engine, stream, [pin, result, region, time](R::ExecutionContext, auto inputs, auto outputs, auto cached, auto moments, auto wallFaces, auto wallMean)
+        R::SubmitArrayBatch(engine, stream, [pin, result, region, time](R::ExecutionContext, auto inputs, auto outputs, auto wallFaces, auto wallMean)
                             {
             const TimelineScope execution("Cauchy/CPU/FluxRHS", int(region));
             if (pin->fixed)
@@ -348,16 +348,14 @@ namespace DNDS::Cauchy
                 std::vector<RHSFieldView> gradients, viscousGradients;
                 for (const auto &field : pin->gradients) gradients.push_back(field.View(inputs));
                 for (const auto &field : pin->viscousGradients) viscousGradients.push_back(field.View(inputs));
-                CPU::EquationRHSRequest request;
-                request.stencil = pin->stencil.View();
+                pin->stencil.VisitTyped([&](const auto &stencil)
+                {
+                using Stencil = std::decay_t<decltype(stencil)>;
+                CPU::EquationRHSRequestT<Stencil> request;
+                request.stencil = stencil;
                 request.metric = request.stencil.metric;
                 if (pin->basis)
-                {
-                    const auto &settings = pin->owner->reconstruction->Settings();
-                    request.basis = {cached, moments, request.metric, pin->geometry.HostView(),
-                                     pin->owner->metrics.Dimension(), settings.maxOrder, pin->owner->reconstruction->NRecDOF(),
-                                     settings.cacheDiffBase ? int(cached.width / pin->owner->reconstruction->NRecDOF()) : 0};
-                }
+                    request.basis = ReadStencilHostBasis<Stencil>(*pin->basis);
                 request.conditions = {pin->owner->boundaryConditions.data(), index(pin->owner->boundaryConditions.size())};
                 request.meanBlocks = {means.blocks.data(), index(means.blocks.size())};
                 request.recBlocks = {rec.blocks.data(), index(rec.blocks.size())};
@@ -383,7 +381,14 @@ namespace DNDS::Cauchy
                 request.genericFluxOracle = pin->genericFluxOracle;
                 if (pin->walls)
                 {
-                    request.wall.faces = {wallFaces.data, request.metric.faceOffsets.data, request.metric.faceOffsets.rows - 1, wallFaces.device};
+                    if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                        request.wall.faces = {wallFaces.data, request.metric.faceOffsets.data, request.metric.faceOffsets.rows - 1, wallFaces.device};
+                    else
+                    {
+                        const auto layout = request.metric.Geometry().facePoints;
+                        DNDS_check_throw_info(wallFaces.RowCount() == layout.TotalSamples(), "Cartesian wall samples and face quadrature disagree");
+                        request.wall.faces = {wallFaces.data, nullptr, layout.ParentCount(), wallFaces.device, layout.RowSize(0)};
+                    }
                     request.wall.cellMean = {wallMean.data, wallMean.offsets, wallMean.rows, wallMean.width, wallMean.stride, wallMean.sizes, wallMean.kind, wallMean.device};
                 }
                 request.thermal = pin->thermal.View();
@@ -426,8 +431,9 @@ namespace DNDS::Cauchy
                         lowLayout ? lowLayout->Descriptor() : output.Descriptor(), region);
                 result->fluxStatus = evaluated.status;
                 result->faceFallbacks = evaluated.value;
+                });
             }
-            result->completed.store(true, std::memory_order_release); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::TableRows>(pin->basis ? owner->reconstruction->SamplingFaceBasis() : owner->deviceEmpty), R::ReadAs<R::TableRows>(pin->basis ? owner->reconstruction->SamplingMoments() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->FaceValues() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellMeans() : owner->deviceEmpty)));
+            result->completed.store(true, std::memory_order_release); }, std::move(reads), std::move(writes), std::make_tuple(R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->FaceValues() : owner->deviceEmpty), R::ReadAs<R::RowLayout>(pin->walls ? owner->metrics.WallDistance()->CellMeans() : owner->deviceEmpty)));
         EndQueuedPhase(engine, stream, timing);
         return result;
     }

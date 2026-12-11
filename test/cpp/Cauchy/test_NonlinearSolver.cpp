@@ -298,6 +298,7 @@ TEST_CASE("Mean-state Krylov scaling uses volume averages and one common momentu
     }
     struct Metric
     {
+        bool IsActive(DNDS::index) const { return true; }
         DNDS::real GetCellVol(DNDS::index iCell) const { return 1 + .25 * iCell; }
     };
     const auto read = values.Read();

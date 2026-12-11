@@ -200,6 +200,12 @@ namespace DNDS::Cauchy
             }
         }
     }
+    size_t LinearProblemContext::ILUValueBytes() const
+    {
+        // NativeBlockLU retains separate, equally shaped source and factor tables.
+        return _ilu ? 2 * sizeof(real) * _ilu->factors->Matrix().Values().Layout().Elements() : 0;
+    }
+
     bool LinearProblemContext::ILUFactorsCurrent() const
     {
         try

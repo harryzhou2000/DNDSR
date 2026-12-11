@@ -12,6 +12,7 @@
 #include "Cauchy/Input/StateInput.hpp"
 #include "Cauchy/Operators/Source/ChemicalSource.hpp"
 #include "Cauchy/Implicit/NonlinearOperators.hpp"
+#include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -26,11 +27,13 @@ namespace DNDS::Cauchy
                 result.equation.source = "none";
             return result;
         }
-        PhysicsResources ResolveEquation(const std::string &name, const DomainSettings &settings, const MPIInfo &mpi)
+        PhysicsResources ResolveEquation(const std::string &name, const DomainSettings &settings, const PreparedDomainGeometry &geometry)
         {
+            const MPIInfo mpi(geometry.Communicator());
             std::optional<PhysicsResources> setup;
             MPI::LocalStage(mpi, [&]
                             {
+                geometry.Validate();
                 ResolvedExecutionPlan::Resolve({{name, {0}}, settings});
                 // Each numerical OMP worker needs an exclusive thermochemical
                 // context. Ordered engine lanes reuse this bounded team rather
@@ -54,13 +57,17 @@ namespace DNDS::Cauchy
     }
     Domain::Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time,
                    Diagnostics::SetupProgress progress)
-        : Domain(name, mesh, settings, time, ResolveEquation(name, settings, mesh->getMPI()), std::move(progress)) {}
-    Domain::Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
+        : Domain(std::move(name), PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL, settings.implicit.collectiveChecks),
+                 settings, time, std::move(progress)) {}
+    Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
                    Diagnostics::SetupProgress progress)
-        : Domain(name, mesh, ResolveInputs(settings, setup, mesh->getMPI()), time, setup, std::move(progress)) {}
-    Domain::Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
+        : Domain(name, geometry, settings, time, ResolveEquation(name, settings, geometry), std::move(progress)) {}
+    Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
                    Diagnostics::SetupProgress progress)
-        : _problem(std::move(name), mesh, inputs.settings, time,
+        : Domain(name, geometry, ResolveInputs(settings, setup, MPIInfo(geometry.Communicator())), time, setup, std::move(progress)) {}
+    Domain::Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
+                   Diagnostics::SetupProgress progress)
+        : _problem(std::move(name), std::move(geometry), inputs.settings, time,
                    std::move(setup.equation), progress),
           _state(_problem, inputs.settings, setup.workers,
                  inputs.initialConservative, progress),
@@ -82,7 +89,7 @@ namespace DNDS::Cauchy
         _problem.admissibility.emplace(_problem.finiteVolume.PrepareAdmissibility(_execution.ChemicalWorkers()));
         // A frozen interface trace supplies pressure during the local solve.
         // Simulation validates the reference across domains before the first exchange.
-        if (_problem.equation.IsACM() && !_problem.finiteVolume.HasPressureBoundary() && !_problem.finiteVolume.HasInterfaces())
+        if (_problem.equation.IsACM() && !settings.connectedPressure && !_problem.finiteVolume.HasPressureBoundary() && !_problem.finiteVolume.HasInterfaces())
         {
             auto &engine = _execution.Engine();
             const auto &lane = _execution.ComputeStream();
@@ -97,7 +104,7 @@ namespace DNDS::Cauchy
         }
         DNDS_check_throw_info(Admissible(_state.accepted), "Cauchy initial means violate density or minimum-temperature internal-energy bounds");
         ConfigureTimeStep(time, settings.implicit.positivity.compressionPower);
-        InitializeImplicit(settings, time, mesh);
+        InitializeImplicit(settings, time);
     }
     bool Domain::Admissible(const EquationDofs &state) const
     {
@@ -108,7 +115,7 @@ namespace DNDS::Cauchy
             _problem.finiteVolume.Reductions().LocalStage([&]
                                                           {
                 if (!_execution.meanCheck)
-                    _execution.meanCheck.emplace(_problem.finiteVolume.Metrics().Space(), *_problem.admissibility,
+                    _execution.meanCheck.emplace(_problem.finiteVolume.Metrics(), *_problem.admissibility,
                                                  _execution.ComputeStream().Context());
                 valid = bool(_execution.meanCheck->Evaluate(_execution.Engine(), _execution.ComputeStream(), state)); });
             return _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(valid);
@@ -121,6 +128,7 @@ namespace DNDS::Cauchy
     }
     bool Domain::RefreshDerived(DerivedFields &fields, bool onlyIfStale) const
     {
+        fields.ValidateFor(_problem.finiteVolume.Metrics());
         const auto &workers = _execution.ChemicalWorkers();
         return workers ? RefreshDerivedFields(_state.accepted, _problem.equation, fields, workers->Acquire(), onlyIfStale)
                        : RefreshDerivedFields(_state.accepted, _problem.equation, fields, onlyIfStale);
@@ -229,7 +237,7 @@ namespace DNDS::Cauchy
             _execution.Synchronize();
             const auto &workers = _execution.ChemicalWorkers();
             DNDS_check_throw_info(_problem.equation.HasMixture() && workers, "chemical source step requires its explicit mixture worker");
-            AdvanceChemicalSource(_problem.equation, input, output, *workers, dt, _reactorControls); });
+            AdvanceChemicalSource(_problem.finiteVolume.Metrics(), _problem.equation, input, output, *workers, dt, _reactorControls); });
     }
     StepResult Domain::FinishChemicalStep()
     {

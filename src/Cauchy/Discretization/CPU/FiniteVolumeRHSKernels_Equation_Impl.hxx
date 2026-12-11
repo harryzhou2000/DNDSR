@@ -19,8 +19,8 @@
 namespace DNDS::Cauchy::CPU
 {
     using namespace EquationFVDetail;
-    template <EquationPhysicsProfile Model, ReconstructionForm Form, int C, int D, int M, class Input, class Output>
-    NumericalResult<index> EvaluateEquationFluxRows(const EquationRHSRequest &request, const EquationSystem &equation,
+    template <EquationPhysicsProfile Model, ReconstructionForm Form, int C, int D, int M, class Input, class Output, class Stencil>
+    NumericalResult<index> EvaluateEquationFluxRows(const EquationRHSRequestT<Stencil> &request, const EquationSystem &equation,
                                                     const BoundaryPointOperator &boundary, const Riemann::RiemannFlux &fluxOperator,
                                                     PointEvaluator &evaluator, Input owned, Input remote,
                                                     Output destination, Output lowDestination, CFV::ReconstructionRegion region,
@@ -129,7 +129,7 @@ namespace DNDS::Cauchy::CPU
             }
             else if constexpr (Form == ReconstructionForm::Modal)
             {
-                const auto basis = CFV::CPU::EvaluateFaceBasis(*request.basis, sample.face, side, sample.point, viscous ? 1 : 0, basisScratch);
+                const auto basis = EvaluateStencilFaceBasis(request.stencil, *request.basis, sample.face, side, sample.point, viscous ? 1 : 0, basisScratch);
                 const auto modes = coefficients[iCell], viscousModes = viscousCoefficients[iCell];
                 for (int j = 0; j < C; ++j)
                     for (int mode = 0; mode < M; ++mode)
@@ -168,7 +168,7 @@ namespace DNDS::Cauchy::CPU
                     }
                     else
                     {
-                        const auto basis = CFV::CPU::EvaluateFaceBasis(*request.basis, sample.face, side, sample.point, viscous ? 1 : 0, basisScratch);
+                        const auto basis = EvaluateStencilFaceBasis(request.stencil, *request.basis, sample.face, side, sample.point, viscous ? 1 : 0, basisScratch);
                         for (index iBlock = 0; iBlock < index(request.meanBlocks.size()); ++iBlock)
                         {
                             const auto row = request.recBlocks[iBlock][iCell];
@@ -262,14 +262,17 @@ namespace DNDS::Cauchy::CPU
         {
             const index iFace = request.stencil.stencilFaces(iAux, 0);
             const index first = metric.FaceQuadratureBegin(iFace), end = metric.FaceQuadratureEnd(iFace);
-            const auto anchor = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, 0, first), request.conditions);
-            const index iCell = anchor.cell;
+            const int side = request.stencil.EvaluationSide(iFace);
+            const index iCell = request.stencil.topology.FaceCells(iFace)[side];
+            constexpr bool cartesian = !std::is_same_v<Stencil, FiniteVolumeStencilView>;
+            const real patchDistance = cartesian && viscous ? request.stencil.PenaltyDistance(iFace, first) : 0;
             std::fill(integrated.begin(), integrated.end(), 0);
             if (request.produceLow)
                 std::fill(integratedLow.begin(), integratedLow.end(), 0);
             for (index entry = first; entry < end; ++entry)
             {
-                const auto &sample = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, 0, entry), request.conditions);
+                const real distance = !cartesian && viscous ? request.stencil.PenaltyDistance(iFace, entry) : patchDistance;
+                const auto &sample = FiniteVolumeDetail::ExpandSample(request.stencil.RHSFaceSample(iFace, side, entry, distance), request.conditions);
                 const bool internal = sample.other != UnInitIndex;
                 const auto boundaryKind = sample.boundary.kind;
                 const real weight = metric.GetFaceWeight(sample.point);
@@ -729,7 +732,7 @@ namespace DNDS::Cauchy::CPU
             {
                 const auto sample = request.stencil.GradientSample(iCell, slot);
                 const index iAux = sample.auxiliaryFace;
-                const bool opposite = sample.side != 0;
+                const bool opposite = request.stencil.IsOppositeEvaluation(sample.face, sample.side);
                 const Eigen::Map<const Geom::tGPoint> rotation(sample.rotation.data());
                 for (index j = 0; j < width; ++j)
                 {

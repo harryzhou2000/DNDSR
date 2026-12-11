@@ -15,30 +15,52 @@ namespace DNDS::Cauchy
     using namespace CheckpointMetadata;
     void Domain::ReserveCheckpointRead(IO::DomainCheckpointRead &checkpoint, bool collectiveChecks)
     {
-        _execution.Synchronize();
+        bool started = false;
         const auto reserve = [&]
         {
             DNDS_check_throw_info(!checkpoint.committed && !checkpoint.destination, "checkpoint publication was already reserved or committed");
+            _execution.Synchronize();
+            started = true;
             checkpoint.source.emplace(_state.trial.ReadOwned(_execution.ComputeStream().Context()));
-            checkpoint.destination.emplace(_state.accepted.WriteOwned(_execution.ComputeStream().Context())); };
-        if (collectiveChecks)
-            MPI::LocalStage(MPIInfo(_problem.finiteVolume.Metrics().Communicator()), reserve);
-        else
-            reserve();
-        if (_problem.finiteVolume.PolynomialReconstruction())
-        {
+            checkpoint.destination.emplace(_state.accepted.WriteOwned(_execution.ComputeStream().Context()));
+            if (!_problem.finiteVolume.PolynomialReconstruction())
+                return;
             DNDS_check_throw_info(bool(checkpoint.equationGuess),
                                   "checkpoint lacks a unified equation reconstruction candidate");
+            // The enclosing domain or Simulation preflight covers all local writers.
             checkpoint.reconstruction.emplace(_problem.finiteVolume.ReserveReconstructionRestore(
                 _state.reconstruction, *checkpoint.equationGuess,
                 checkpoint.limitedVRHistory
                     ? OptionalRef<const Runtime::Array<real>>(*checkpoint.limitedVRHistory)
                     : OptionalRef<const Runtime::Array<real>>{},
-                collectiveChecks, _execution.ComputeStream()));
+                false, _execution.ComputeStream()));
+        };
+        try
+        {
+            if (collectiveChecks)
+                MPI::LocalStage(MPIInfo(_problem.finiteVolume.Metrics().Communicator()), reserve);
+            else
+                reserve();
+        }
+        catch (...)
+        {
+            // A peer can fail after this rank has acquired every lease. The
+            // caller can retain the candidate for a retry on the same Domain.
+            if (started)
+            {
+                checkpoint.reconstruction.reset();
+                if (checkpoint.destination)
+                    checkpoint.destination->CancelUnmodified();
+                checkpoint.destination.reset();
+                checkpoint.source.reset();
+            }
+            throw;
         }
     }
     void Domain::CommitCheckpointRead(IO::DomainCheckpointRead &checkpoint)
     {
+        DNDS_check_throw_info(!checkpoint.committed && checkpoint.source && checkpoint.destination,
+                              "checkpoint publication requires a successful reservation");
         // Every participating domain/rank has reserved before this point.
         // The retained scopes cover the copy on the ordinary engine lane. No
         // rank communication or host dereference of resident values occurs.
@@ -59,6 +81,8 @@ namespace DNDS::Cauchy
         if (checkpoint.stepper)
             _state.timeStepper.swap(checkpoint.stepper);
         _state.lastAcceptedDt = checkpoint.lastDt;
+        if (checkpoint.pressureComponents)
+            _state.pressureComponents.swap(checkpoint.pressureComponents);
         if (checkpoint.pressureGauge)
             *_state.pressureGauge = *checkpoint.pressureGauge;
         _state.nextTrial = 0;

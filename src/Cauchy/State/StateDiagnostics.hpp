@@ -8,11 +8,13 @@
 
 namespace DNDS::Cauchy
 {
-    /// Rank-local diagnostics over owned means and a completed spatial residual.
+    /// Rank-local diagnostics over active owned means and a completed spatial residual.
     /// Uses the same submission path on CPU-inline, CPU-worker and CUDA. Evaluate
     /// drains before returning scalar values; the caller owns domain reductions
     /// and normalization. CUDA supports combined AoS perfect-gas flow5/SA/2EQ;
     /// CPU retains general equation layouts and mixture worker ownership.
+    /// Holes are skipped before state/residual reads. Empty selected sets
+    /// contribute zero integrals and neutral minima; no per-cell geometry cache.
     class StateDiagnostics
     {
         struct Data;
@@ -28,7 +30,7 @@ namespace DNDS::Cauchy
         /// domain converts these into an RMS divergence and mean gauge pressure.
         std::array<real, 14> Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                       const EquationDofs &mean, const EquationDofs &residual) const;
-        /// Observe owned cell means in logical component order as interleaved
+        /// Observe active owned means in logical component order as interleaved
         /// (minimum, maximum) pairs over the domain communicator.
         void PrepareBounds() const;
         std::vector<real> MeasureBounds(Runtime::EagerEngine &, const Runtime::ExecutionStream &,

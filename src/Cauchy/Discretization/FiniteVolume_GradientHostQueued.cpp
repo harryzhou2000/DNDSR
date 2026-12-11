@@ -118,8 +118,10 @@ namespace DNDS::Cauchy
                 destination.push_back(writes[iField]);
                 source.push_back(inPlace ? destination.back().ConstView() : reads[pin->gradients[iField]]);
             }
-            CPU::GradientLimiterRequest request;
-            request.stencil = pin->stencil.View();
+            pin->stencil.VisitTyped([&](const auto &stencil)
+            {
+            CPU::GradientLimiterRequestT<std::decay_t<decltype(stencil)>> request;
+            request.stencil = stencil;
             request.metric = request.stencil.metric;
             request.means = {{columns.data(), index(columns.size())}, pin->owned, pin->ghost, pin->components};
             request.source = {source.data(), index(source.size())}; request.destination = {destination.data(), index(destination.size())};
@@ -131,7 +133,7 @@ namespace DNDS::Cauchy
             workers.reserve(size_t(count));
             for (index iWorker = 0; iWorker < count; ++iWorker)
                 workers.push_back(ScratchWindow(writes[index(destination.size())], 6 * iWorker, 6));
-            CPU::LimitPhysicalGradients(request, {workers.data(), index(workers.size())}); }, std::move(reads), std::move(writes));
+            CPU::LimitPhysicalGradients(request, {workers.data(), index(workers.size())}); }); }, std::move(reads), std::move(writes));
     }
 
     void FiniteVolume::Workspace::PrepareGradientStatistics(index partials)
@@ -229,8 +231,10 @@ namespace DNDS::Cauchy
             const auto columns = MeanColumns(reads, pin->means, pin->logicalField.HostView(), pin->logicalComponent.HostView());
             std::vector<WriteRows> gradients;
             for (index iField = 0; iField < index(pin->means.size()); ++iField) gradients.push_back(writes[iField]);
-            CPU::GradientPositivityRequest request;
-            request.stencil = pin->stencil.View();
+            pin->stencil.VisitTyped([&](const auto &stencil)
+            {
+            CPU::GradientPositivityRequestT<std::decay_t<decltype(stencil)>> request;
+            request.stencil = stencil;
             request.means = {{columns.data(), index(columns.size())}, pin->owner->metrics.NumCell(), 0, pin->components};
             request.gradients = {gradients.data(), index(gradients.size())};
             request.logicalField = pin->logicalField.HostView(); request.logicalComponent = pin->logicalComponent.HostView();
@@ -246,7 +250,7 @@ namespace DNDS::Cauchy
                 workers[iWorker].samples = ScratchWindow(writes[index(gradients.size())], points * iWorker, points);
             const auto value = RequireNumericalSuccess(CPU::LimitPositivePhysicalGradients(request,
                 SpanView<CPU::GradientPositivityWorkerScratch>{workers.data(), index(workers.size())}), "queued gradient positivity");
-            result->limited = value.limited; result->minimum = value.minimum;
+            result->limited = value.limited; result->minimum = value.minimum; });
             result->completed.store(true, std::memory_order_release); }, std::move(reads), std::move(writes));
         pendingGradientStatistics = result;
         return result;

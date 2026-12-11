@@ -92,6 +92,7 @@ namespace DNDS::CFV
             .def_readwrite("jacobiRelax", &ReconstructionSettings::jacobiRelax)
             .def_readwrite("SORInstead", &ReconstructionSettings::SORInstead)
             .def_readwrite("coreFirst", &ReconstructionSettings::coreFirst)
+            .def_readwrite("sorBlockCells", &ReconstructionSettings::sorBlockCells)
             .def_readwrite("HQMWeights", &ReconstructionSettings::HQMWeights)
             .def_readwrite("cacheDiffBase", &ReconstructionSettings::cacheDiffBase)
             .def_readwrite("cacheDiffBaseOrder", &ReconstructionSettings::cacheDiffBaseOrder)
@@ -130,7 +131,7 @@ namespace DNDS::CFV
             .def_readwrite("wbapMirrorZones", &FiniteVolumeMetricOptions::wbapMirrorZones,
                            "Physical mesh zone IDs with stationary slip-wall reflection in gradient and modal WBAP.");
         py::class_<FiniteVolumePlan>(m, "FiniteVolumePlan")
-            .def_static("ConstructMetrics", py::overload_cast<ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions>(&FiniteVolumePlan::ConstructMetrics),
+            .def_static("ConstructMetrics", static_cast<FiniteVolumePlan (*)(ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions)>(&FiniteVolumePlan::ConstructMetrics),
                         py::arg("mesh"), py::arg("options"), "Collective metric preparation with named options.")
             .def_static("ConstructMetrics", [](ssp<Geom::UnstructuredMesh> mesh, int intOrder, bool axisymmetric, bool collectivePreflight, int faceIntOrder)
                         {
