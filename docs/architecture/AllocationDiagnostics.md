@@ -131,6 +131,13 @@ details. Small entries are also accessible through the child list. The same
 export supports host/CUDA placement and setup comparisons without counting
 shared aliases twice.
 
+An **AmgX retained** tile supplements the Runtime capacity when provider
+counters are present. Its children show live device requests, unused private
+device pool capacity, and the used and unused pinned host pool. If request
+tracking is disabled, known used device pool capacity gives a lower bound.
+The detailed hierarchy panel still shows the borrowed fine matrix and other
+overlapping counters separately.
+
 Keep solver traces, compressed snapshot archives and generated HTML in the
 study/plan evidence repository, outside DNDSR's tracked source tree. DNDSR
 contains only the converter, its UI assets, tests and this guide. For example,

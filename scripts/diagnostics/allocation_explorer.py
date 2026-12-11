@@ -2,9 +2,9 @@
 """Parse process-local Runtime AllocationSnapshot dumps; render offline drilldown.
 
 Allocation identity is deduplicated within one process/snapshot, never across
-processes or successive snapshots. Aliases do not add bytes. Provider-private
-memory absent from the registry remains unknown and is never inferred from GPU
-usage reported by another tool or another process.
+processes or successive snapshots. Aliases do not add bytes. Recorded AmgX
+allocator counters supplement the registry. Other provider-private capacity
+remains unknown and is never inferred from external GPU measurements.
 """
 from __future__ import annotations
 import argparse

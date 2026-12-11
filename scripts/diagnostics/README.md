@@ -22,8 +22,9 @@ Click a rectangle or a child-list entry to descend; use Up, the path bar,
 Left Arrow or Escape to return. Hover/focus previews the exact byte count and
 path. Setup and placement controls preserve a matching navigation path when
 possible. Allocation leaves expose aliases, identity, device/provider, creation
-site and pending access counts. This is capacity accounting, excluding allocator
-pools, driver storage, provider-private allocations and unrelated processes.
+site and pending access counts. The map accounts for registered Runtime
+capacity and explicit AmgX counters. Driver storage, unrelated processes and
+unobserved provider allocations are outside its scope.
 
 Keep actual traces, compressed archives, generated HTML, screenshots and browser
 receipts in the plan or experiment evidence archive. Do not add them here.
@@ -33,10 +34,13 @@ IDs are deduplicated within one process/snapshot; an inconsistent duplicate is
 rejected, and a registry-sum mismatch remains visible. No small allocations
 are silently dropped to fit the HTML embedding budget.
 
-Cauchy snapshots with AmgX show its allocator and hierarchy counters in a
-separate panel. The treemap remains a view of registered Runtime allocations.
-The provider panel separates live requests and unused pool capacity and labels
-the fine-matrix values that AmgX shares with Runtime.
+Cauchy snapshots with AmgX show an **AmgX retained** tile at the root. Open it
+to see live device requests, unused private device pool capacity and pinned
+host pool capacity. With request tracking disabled, the tile uses known used
+device pool bytes as a lower bound. The separate allocator and hierarchy panel
+shows overlapping breakdowns, including the CUDA default pool counters. The
+borrowed fine matrix is counted once in Runtime, and provider counters have no
+Runtime allocation IDs.
 
 The three UI assets (`explorer.js`, `explorer.css`, `standalone-tooltips.js`)
 originate from the improved Plan 61-3 explorer. This directory is the maintained
