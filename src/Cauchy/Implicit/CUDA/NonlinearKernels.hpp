@@ -14,8 +14,9 @@ namespace DNDS::Cauchy::CUDA
     void SetResolvedCellOmega(Runtime::ExecutionContext, WallCellRows, OmegaStateRows, index column, real coefficient);
     using RANSWallTargetRows = Runtime::ArrayView<const FiniteVolumeDetail::RANSWallProjectionRow,
                                                   Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
+    using RANSWallInputRows = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     using RANSWallOutputRows = Runtime::ArrayView<real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
-    void ApplyRANSWallFunction(Runtime::ExecutionContext, RANSWallTargetRows, RANSWallOutputRows,
+    void ApplyRANSWallFunction(Runtime::ExecutionContext, RANSWallTargetRows, RANSWallInputRows,
                                RANSWallOutputRows, FiniteVolumeDetail::RANSWallProjectionParameters);
     using NonlinearCells = Runtime::ArrayView<const real, false, Runtime::FixedRows<1>>;
 

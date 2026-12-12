@@ -1254,8 +1254,9 @@ TEST_CASE("Cauchy matching-partition restart preserves layouts continuation and 
                     CHECK(left.View()(iCell, j) == right.View()(iCell, j));
         }
         REQUIRE(restored.PrepareStep(.001).accepted);
-        restored.Residual().CoupledField();
-        CHECK_THROWS(restored.CommitStep());
+        CHECK_THROWS(restored.Residual());
+        restored.CommitStep();
+        CHECK(restored.Epoch().acceptedStep == 3);
         const auto shifted = CauchyTest::PeriodicQuads(mpi, 4);
         shifted->ApplyAffineGeometryTransform(Eigen::Matrix3d::Identity(), DNDS::Geom::tPoint{.01, 0, 0});
         C::Domain different("flow", shifted, settings);
@@ -1391,7 +1392,10 @@ TEST_CASE("Cauchy observation cadence leaves a fixed-sweep P3 trajectory unchang
     const auto pending = observed.Diagnostics(settings, {});
     CHECK(pending[0] == accepted[0]); // Accepted means, last natural RHS.
     observed.DiscardStep();
-    CHECK(observed.Diagnostics(settings, {}) == pending);
+    const auto discarded = observed.Diagnostics(settings, {});
+    CHECK(std::isnan(discarded[4])); // The rejected RHS is no longer observable.
+    for (int j = 0; j < 4; ++j)
+        CHECK(discarded[j] == accepted[j]);
     REQUIRE(observed.Advance(.001).accepted);
     REQUIRE(control.Advance(.001).accepted);
     auto a = observed.Dofs().CoupledField().Owned().Read(), b = control.Dofs().CoupledField().Owned().Read();

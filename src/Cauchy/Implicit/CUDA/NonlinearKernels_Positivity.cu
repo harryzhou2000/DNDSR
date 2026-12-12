@@ -305,7 +305,7 @@ namespace DNDS::Cauchy::CUDA
                 state(cell.cell, column) = coefficient / sqr(cell.distance);
             }
         }
-        __global__ void ProjectWallFunction(RANSWallTargetRows selected, RANSWallOutputRows flow,
+        __global__ void ProjectWallFunction(RANSWallTargetRows selected, RANSWallInputRows flow,
                                             RANSWallOutputRows rans,
                                             FiniteVolumeDetail::RANSWallProjectionParameters parameters)
         {
@@ -320,7 +320,7 @@ namespace DNDS::Cauchy::CUDA
         SetWallOmega<<<unsigned((selected.RowCount() + 127) / 128), 128, 0, R::CUDAStream(context)>>>(selected, state, column, coefficient);
         D::CheckLaunch();
     }
-    void ApplyRANSWallFunction(R::ExecutionContext context, RANSWallTargetRows selected, RANSWallOutputRows flow,
+    void ApplyRANSWallFunction(R::ExecutionContext context, RANSWallTargetRows selected, RANSWallInputRows flow,
                                RANSWallOutputRows rans, FiniteVolumeDetail::RANSWallProjectionParameters parameters)
     {
         R::ValidateViewDevices(context.device, selected, flow, rans);

@@ -219,11 +219,12 @@ namespace DNDS::Cauchy
             input.checks = QueuedChecks();
             return input;
         }
+        // Owned means have already been prepared by the state-update stage.
+        // Evaluation may refresh halos but must leave these means unchanged.
         void EvaluateSpatial(EquationDofs &state, real time,
                              R::EagerEngine &fallbackEngine, OptionalRef<R::Array<real>> derivative,
                              SpatialPublication &publication, std::function<void()> submitResidualConsumer = {})
         {
-            discrete.ApplyRANSWallFunction(fallbackEngine, stream, state, time);
             if (executionOwner)
             {
                 auto evaluation = FiniteVolumeEvaluation::Spatial(spatial, time, std::ref(auxiliary), derivative);
@@ -914,6 +915,7 @@ namespace DNDS::Cauchy
         index limited = 0;
         real minimum = 1;
         bool frozen = true;
+        uint8_t wallColumns = 0;
         data.Stage([&]
                    {
             data.binding.Check(state);
@@ -921,6 +923,9 @@ namespace DNDS::Cauchy
             EquationDofOperations::RequireDistinct(state, increment);
             DNDS_check_throw_info(std::isfinite(scale) && scale > 0 && scale <= 1, "invalid equation correction scale");
             const Algebra::ComponentSelection selection(state.ComponentNumber(), updateComponents);
+            if (data.ransFirst >= 0)
+                wallColumns = uint8_t(selection.Includes(data.ransFirst)) |
+                              (uint8_t(selection.Includes(data.ransFirst + 1)) << 1);
             std::vector<uint8_t> active;
             if (!selection.All())
             {
@@ -931,10 +936,9 @@ namespace DNDS::Cauchy
                 {active.data(), index(active.size())}, {scale, data.settings.positivity.incrementRelax,
                     data.settings.positivity.compressionPower, data.positivity, data.settings.ransRelaxation}, data.positivity || !queuedPublication ? OptionalRef<IterationChecks>{} : data.QueuedChecks());
             limited = result.alpha.limited; minimum = result.alpha.minimum; frozen = result.frozen; });
-        if (data.resolvedCellOmega &&
-            (updateComponents.empty() || std::find(updateComponents.begin(), updateComponents.end(), data.ransFirst + 1) != updateComponents.end()))
+        if (data.resolvedCellOmega && (wallColumns & 2))
             data.discrete.ApplyResolvedCellOmega(engine, data.stream, data.candidate);
-        data.discrete.ApplyRANSWallFunction(engine, data.stream, data.candidate, time);
+        data.discrete.ApplyRANSWallFunction(engine, data.stream, data.candidate, time, wallColumns);
         // A free gauge is projected to the domain's fixed mean when this
         // correction is allowed to change pressure.
         if (data.pressureGauge && (updateComponents.empty() ||

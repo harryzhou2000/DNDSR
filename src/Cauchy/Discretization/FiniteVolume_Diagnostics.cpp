@@ -18,6 +18,12 @@ namespace DNDS::Cauchy
                 return {};
         return std::cref(*work.lastSpatialResidual);
     }
+    std::optional<real> FiniteVolume::LastBoundaryFluxTime(const Workspace &work) const
+    {
+        if (work.owner != _data || !work.boundaryFacialFluxCurrent || !work.rhsState)
+            return {};
+        return work.rhsState->time;
+    }
     void FiniteVolume::InvalidateSpatialObservation(Workspace &work) const
     {
         work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false;

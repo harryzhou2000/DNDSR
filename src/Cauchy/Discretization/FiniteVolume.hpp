@@ -876,10 +876,10 @@ namespace DNDS::Cauchy
         /// Project the corrected first-layer ACM SST omega mean after a nonlinear update.
         /// The defect, assembled Jacobian and wall-face omega retain their own definitions.
         void ApplyResolvedCellOmega(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &candidate) const;
-        /// Project first-cell wall-function turbulence targets before residual
-        /// evaluation and after nonlinear corrections. `time` selects the
-        /// moving-wall frame for this stage.
-        void ApplyRANSWallFunction(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &state, real time) const;
+        /// Project first-cell turbulence targets during state preparation or
+        /// correction. Bits 0 and 1 select SA/k and omega respectively.
+        void ApplyRANSWallFunction(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &state,
+                                   real time, uint8_t columns = 3) const;
         void BuildRANSWallFunctionTargets();
         const Runtime::MetadataBuffer<uint8_t> &WallFunctionConstraintMasks() const;
         bool HasRANSWallFunctionTargets() const;
@@ -963,12 +963,14 @@ namespace DNDS::Cauchy
     private:
         friend class Domain;
         OptionalRef<const EquationDofs> LastSpatialResidual(const Workspace &) const;
+        std::optional<real> LastBoundaryFluxTime(const Workspace &) const;
         void InvalidateSpatialObservation(Workspace &) const;
         /// Pack the observation and stage immutable host fields on the supplied lane.
         PreparedVisualization PackVisualization(const EquationDofs &, const ReconstructionState &, const Workspace &,
                                                 real time, int hdfDeflateLevel,
                                                 const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                                                Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &, bool useLastSpatialFlux = false) const;
+                                                Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
+                                                std::optional<BoundaryFluxOrigin> origin = {}) const;
 
     public:
         /// Complete numerical observation before returning immutable host file

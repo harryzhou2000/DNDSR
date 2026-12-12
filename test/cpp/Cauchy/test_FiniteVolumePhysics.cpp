@@ -1334,7 +1334,13 @@ TEST_CASE("Explicit mixture rejects inadmissible raw flow or species and retries
                                                                                 (values(iCell, j) + dt * rate(iCell, j) / fv.Metrics().GetCellVol(iCell));
         }
     }
+    // Unsafe math can reassociate the production stage update differently from
+    // this independent SSPRK expansion. The retry vs fresh solve stays exact.
+#    ifdef DNDS_TEST_UNSAFE_MATH_OPT
+    Compare(domain.Dofs(), oracle, 8 * std::numeric_limits<double>::epsilon());
+#    else
     Compare(domain.Dofs(), oracle, 0);
+#    endif
 }
 
 TEST_CASE("Configured mixture Domains advance every block through production time and publication paths")

@@ -110,6 +110,21 @@ manifests identify the boundary file and, when available, the observation
 time and flux convention. The writer consumes prepared host fields and
 works identically in synchronous and asynchronous modes.
 
+An accepted snapshot uses the last finest spatial RHS of the committed
+attempt or an idle recomputation on the current accepted means. An active
+trial can supply fluxes to an internal snapshot only. Discard and restart
+retire the observation. A subsequent write reservation on the accepted means
+also invalidates their association with the previous flux. Output never
+evaluates another RHS to recover missing data.
+
+The volume and boundary state keep the saved state time. Boundary VTKHDF
+`FieldData` records `flux_evaluation_time`, `flux_trial`, `flux_stage`,
+`flux_coupled_stage` and `flux_iteration` when a Domain exports fluxes.
+Stage indices are zero-based. An iteration of -1 denotes a rate outside the
+nonlinear loop. For example, SSPRK3 saves the state at $t+\Delta t$ with
+stage 2 fluxes evaluated at $t+\Delta t/2$. The manifest's
+`facialFluxes.observationTime` records this evaluation time.
+
 ## Controls
 
 The main controls are:
@@ -253,7 +268,10 @@ the modal and limited-VR publications required by the configured reconstruction.
 Warm and final modal coefficients sharing one buffer are stored once.
 
 Active time payload schema 3 reuses the accepted field as the method initial
-state unless a Strang source half-step changed it. BDF2 reuses the saved
+state unless a Strang source half-step or first-cell wall projection may
+have changed it. In those cases all ranks save the actual method initial
+field, including ranks with no modeled wall faces. Older files that omitted
+this field can only recover the accepted means. BDF2 reuses the saved
 accepted history. BDF and DIRK rebuild their equation sources from the method
 coefficients and saved fields. DIRK saves earlier stage rates and the current
 rate when the terminal observation has published it. DITR retains its midpoint,

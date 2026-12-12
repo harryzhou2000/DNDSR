@@ -525,8 +525,13 @@ run after exchange. The synchronous wrapper observes its own submitted prefix.
 SSPRK3 with physical boundary stage times `t,t+dt,t+dt/2`. All stage means are
 checked collectively. A rejected trial
 does not replace accepted values/time; a commit preflights destination leases
-collectively, cancelling unused accesses if a peer rejects. Residual inspection
-overwrites workspace and invalidates any prepared candidate. First-stage tests
+collectively, cancelling unused accesses if a peer rejects. Stepping, checkpoint
+input and residual recomputation share one exclusive trial slot. A prepared read
+holds the slot through reservation, including a failed reservation and retry,
+until publication or destruction. An exact restart restores a live trial.
+`Residual()` and Python `residual_fields()` require an idle domain. Commit or
+discard the step first. Recomputing can advance the warm VR state and overwrites
+residual scratch. Use `Diagnostics()` for passive observation. First-stage tests
 cover planar/3D geometry, all three table layouts, inline/worker execution, empty
 owners, periodic constants, spatial order, smooth transport, shear and retry.
 `Simulation::Advance` coordinates domain candidates and the accepted clock;

@@ -33,6 +33,12 @@ namespace DNDS::Cauchy
         DomainProblem _problem;
         DomainState _state;
         DomainExecution _execution;
+        // Stepping, checkpoint staging and idle recomputation reuse one trial.
+        Runtime::SessionAccess _trialSlot;
+        Runtime::SessionAccess::Lease _stepClaim;
+        std::optional<BoundaryFluxOrigin> _acceptedFlux;
+        std::vector<uint64_t> _fluxMeanEpochs;
+        void PublishFluxOrigin(bool fromTrial);
         TimeSettings _timeSettings;
         std::vector<NonlinearIterationReport> _lastImplicit;
         std::function<void(const NonlinearProgress &)> _progressObserver;
@@ -146,8 +152,8 @@ namespace DNDS::Cauchy
             CandidateReservation &operator=(const CandidateReservation &) = delete;
             ~CandidateReservation();
         };
-        /// Detached persistent-ID checkpoint candidate. File I/O and mapping
-        /// finish before return; accepted state changes only on CommitCheckpoint.
+        /// Persistent-ID candidate holding the exclusive trial slot until
+        /// CommitCheckpoint or destruction. Reservations may be retried.
         class CheckpointCandidate
         {
             struct Data;
@@ -319,12 +325,16 @@ namespace DNDS::Cauchy
         void CommitStep();
         void DiscardStep() noexcept
         {
+            if (!_stepClaim)
+                return;
+            _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
             _state.trialReady = false;
             _state.internalResume = false;
             _state.coordinatedPrepared = false;
             _state.stageGroup.reset();
             if (_state.timeStepper)
                 _state.timeStepper->Discard();
+            _stepClaim.reset();
         }
         [[nodiscard]] StepResult Advance(real dt)
         {
@@ -335,17 +345,16 @@ namespace DNDS::Cauchy
                 DiscardStep();
             return result;
         }
-        /// Recompute an owned integrated residual for inspection. The returned
-        /// workspace is overwritten at the next residual/stage; share/copy
-        /// explicitly if it must outlive that operation. Invalidates any
-        /// prepared trial because the reconstruction/trial workspace is reused.
-        /// Full logical integrated residual; shares overwriteable workspace
-        /// and invalidates any prepared candidate.
+        /// Recompute an integrated residual on an idle domain. May advance VR
+        /// warm work and returns overwriteable scratch. Commit or discard an
+        /// active step first. Use Diagnostics for passive observation.
         const EquationDofs &Residual();
         /// Collective diagnostics of accepted means and the last evaluated spatial RHS;
         /// no state/time update. Returns mass, energy, rho/p minima, residual L2,
         /// force xyz, VR sweeps/update, density L1/L2/Linf analytic errors, Tmin.
         std::array<real, 14> Diagnostics(const DomainSettings &settings, const std::vector<int> &forceZones);
+        /// Local provenance for the same snapshot used by both output paths.
+        std::optional<BoundaryFluxOrigin> VisualizationFluxOrigin(bool internal) const;
         void WriteVisualization(const std::string &prefix, int hdfDeflateLevel = 0);
         /// Observe the current nonlinear trial at a synchronous progress
         /// boundary. This uses the stage's already-finalized reconstruction and

@@ -162,6 +162,81 @@ TEST_CASE("ACM device correction matches CPU on flow4 and mechanical SA and SST"
     }
 }
 
+TEST_CASE("CUDA wall projection honors selected SST columns and read-only split flow")
+{
+    const auto mesh = CFVTest::CartesianHexes(mpi, 2, true);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 8; });
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.equation.transport = "NewtonianFourier";
+    settings.equation.viscosity = .001;
+    settings.equation.rans.model = "KOmegaSST";
+    settings.equation.rans.viscosityReference = .01;
+    settings.numerics.reconstruction = "constant";
+    settings.numerics.faceFallback = false;
+    settings.numerics.viscousGradient = "polynomial";
+    settings.boundaries["7"].kind = "extrapolate";
+    auto &wall = settings.boundaries["8"];
+    wall.kind = "noSlipWall";
+    wall.wallFunction = "nicholsNelson";
+    wall.thermal = "isothermal";
+    wall.temperature = .9;
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    const C::FiniteVolume host(mesh, settings, equation);
+    R::EagerEngine engine;
+    const auto cpu = engine.CreateCPUStream();
+    const auto stream = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    const auto context = stream.Context();
+    const auto gpu = host.Placed(context.device, context);
+    auto reference = C::EquationDofs::Coupled(equation.Schema(), host.Metrics().BuildField(7));
+    auto combined = C::EquationDofs::Coupled(equation.Schema(), gpu.Metrics().BuildField(7));
+    DNDS::Algebra::DofBundle fields(gpu.Metrics().Space());
+    fields.Add("flow", gpu.Metrics().BuildField(5));
+    fields.Add("rans", gpu.Metrics().BuildField(2));
+    C::EquationDofs split(equation.Schema(), std::move(fields), {{"flow", "flow", 0}, {"rans", "rans", 0}});
+    R::Array<double> flow(R::RowLayout::Dense(host.Metrics().NumCell(), 5));
+    R::Array<double> turbulence(R::RowLayout::Dense(host.Metrics().NumCell(), 2));
+    {
+        auto mean = reference.WriteOwned();
+        auto f = flow.Write(), t = turbulence.Write();
+        const auto value = equation.Gas().Conservative({1, 1, 0, 0, 1});
+        for (I i = 0; i < host.Metrics().NumCell(); ++i)
+        {
+            for (I j = 0; j < 5; ++j)
+                f.View()(i, j) = mean.Block("flow")(i, j) = value[j];
+            t.View()(i, 0) = mean.Block("rans")(i, 0) = .02;
+            t.View()(i, 1) = mean.Block("rans")(i, 1) = .1;
+        }
+    }
+    combined.CoupledField().Owned().CopyFrom(reference.CoupledField().Owned(), context).Wait();
+    split.PhysicalField(0).Owned().CopyFrom(flow, context).Wait();
+    split.PhysicalField(1).Owned().CopyFrom(turbulence, context).Wait();
+    const auto &input = split.PhysicalField(0).Owned();
+    const auto pin = input.Read(context);
+    const auto epoch = input.MutationEpoch();
+    for (const uint8_t columns : {1, 2})
+    {
+        host.ApplyRANSWallFunction(engine, cpu, reference, 0, columns);
+        gpu.ApplyRANSWallFunction(engine, stream, combined, 0, columns);
+        gpu.ApplyRANSWallFunction(engine, stream, split, 0, columns);
+        engine.Synchronize();
+        CHECK(input.MutationEpoch() == epoch);
+        const auto full = combined.CoupledField().Owned().To(R::Device::Host(), context);
+        const auto scalars = split.PhysicalField(1).Owned().To(R::Device::Host(), context);
+        const auto a = full.Read(), b = scalars.Read();
+        const auto expected = reference.ReadOwned();
+        for (I i = 0; i < host.Metrics().NumCell(); ++i)
+            for (I j = 0; j < 2; ++j)
+            {
+                CHECK(a.View()(i, j + 5) == b.View()(i, j));
+                CHECK(b.View()(i, j) == doctest::Approx(expected.Block("rans")(i, j)).epsilon(1e-10));
+                if (columns == 1 && j == 1)
+                    CHECK(b.View()(i, j) == .1);
+            }
+    }
+}
+
 TEST_CASE("ACM CUDA exports zero tangential slip-wall flux and nonzero no-slip shear")
 {
     C::DomainSettings settings;

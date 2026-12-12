@@ -25,6 +25,7 @@ namespace DNDS::Cauchy
         std::vector<std::string> names;
         std::shared_ptr<const BoundaryOutputGeometry> boundary;
         std::optional<R::Array<real>> flux;
+        std::optional<BoundaryFluxOrigin> origin;
         std::vector<std::string> fluxNames;
 
         real time;
@@ -100,11 +101,13 @@ namespace DNDS::Cauchy
     PreparedVisualization::PreparedVisualization(const PreparedDomainGeometry &geometry, R::Array<real> fields,
                                                  std::vector<std::string> names, std::shared_ptr<const BoundaryOutputGeometry> boundary,
                                                  std::optional<R::Array<real>> flux, std::vector<std::string> fluxNames, real time, int deflate, bool sharedMesh,
-                                                 index chunkSize, bool bitshuffleLZ4, std::string compression, int compressionLevel, bool includeHoles)
+                                                 index chunkSize, bool bitshuffleLZ4, std::string compression, int compressionLevel, bool includeHoles,
+                                                 std::optional<BoundaryFluxOrigin> origin)
         : _data(std::make_shared<Data>(geometry, std::move(fields), std::move(names), std::move(boundary),
                                        std::move(flux), std::move(fluxNames), time, deflate, sharedMesh, chunkSize, bitshuffleLZ4,
                                        std::move(compression), compressionLevel, includeHoles))
     {
+        _data->origin = origin;
     }
 
     void PreparedVisualization::Write(const std::string &prefix, std::shared_ptr<R::CommunicationContext> communication) const
@@ -215,6 +218,15 @@ namespace DNDS::Cauchy
         {
             extra.fieldIntegers.front().second.push_back(id);
             extra.fieldStrings.front().second.push_back(label);
+        }
+        if (data.flux && data.origin)
+        {
+            const auto &source = *data.origin;
+            extra.fieldReals.emplace_back("flux_evaluation_time", std::vector<real>{source.evaluationTime});
+            extra.fieldIntegers.push_back({"flux_stage", {int(source.epoch.stage)}});
+            extra.fieldIntegers.push_back({"flux_coupled_stage", {int(source.epoch.coupledStage)}});
+            extra.fieldStrings.push_back({"flux_trial", {std::to_string(source.epoch.trial)}});
+            extra.fieldStrings.push_back({"flux_iteration", {std::to_string(source.iteration)}});
         }
         const auto scalarName = [&](int i)
         { if (i >= nFields) return data.fluxNames.at(i - nFields);

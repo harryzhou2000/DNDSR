@@ -92,6 +92,7 @@ namespace DNDS::Cauchy
         mutable Runtime::Array<FiniteVolumeDetail::RANSWallProjectionRow> preparedRANSWallTargets{Runtime::RowLayout::Dense(0, 1)};
         mutable Runtime::MetadataBuffer<uint8_t> wallFunctionConstraintMasks;
         mutable bool hasModeledWallFunction = false;
+        mutable uint8_t wallProjectionColumns = 0;
         std::shared_ptr<const WallModel::WallTables> wallTables;
         void PrepareWallColumns(Runtime::ExecutionContext context);
         NumericalReductions reductions{metrics.Communication()};

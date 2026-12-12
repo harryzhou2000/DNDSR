@@ -48,6 +48,17 @@ namespace
                 write.View<R::UniformTableRows>()(iCell, j) = value[j];
         }
     }
+    void CompareEquation(const C::EquationDofs &a, const C::EquationDofs &b, double tolerance = 0)
+    {
+        const auto left = a.ReadOwned(), right = b.ReadOwned();
+        for (DNDS::index iBlock = 0; iBlock < a.BlockNumber(); ++iBlock)
+            for (DNDS::index iCell = 0; iCell < left.Block(iBlock).owned.RowCount(); ++iCell)
+                for (DNDS::index j = 0; j < left.Block(iBlock).ComponentNumber(); ++j)
+                    if (tolerance == 0)
+                        CHECK(left.Block(iBlock)(iCell, j) == right.Block(iBlock)(iCell, j));
+                    else
+                        CHECK(left.Block(iBlock)(iCell, j) == doctest::Approx(right.Block(iBlock)(iCell, j)).epsilon(tolerance));
+    }
     template <class T>
     std::vector<T> ReadVTKField(const std::string &path, const std::string &field, hid_t type)
     {
@@ -73,6 +84,188 @@ namespace
             for (const auto &path : paths)
                 CHECK(std::filesystem::remove(path));
         MPI_Barrier(mpi.comm);
+    }
+}
+
+TEST_CASE("Checkpoint staging excludes competing trial writers until commit or abandonment")
+{
+    const auto a = Path("cauchy-claim-a-"), b = Path("cauchy-claim-b-");
+    const auto mesh = CauchyTest::PeriodicQuads(mpi, 4);
+    C::DomainSettings settings;
+    C::TimeSettings time;
+    time.method = "bdf2";
+    settings.implicit.iterations = settings.implicit.minIterations = 2;
+    C::Domain source("claim", mesh, settings, time), target("claim", mesh, settings, time);
+    Initialize(source);
+    const C::Json config{{"test", "checkpoint claim"}};
+    REQUIRE(source.Advance(.001).accepted);
+    source.WriteCheckpoint(a, config);
+    target.WriteCheckpoint(b, config);
+    {
+        auto abandoned = target.PrepareCheckpoint(b, config);
+        CHECK_THROWS(target.PrepareCheckpoint(a, config));
+    }
+    auto prepared = target.PrepareCheckpoint(a, config);
+    auto candidate = std::move(prepared);
+    {
+        auto independent = source.PrepareCheckpoint(b, config);
+        CHECK_THROWS(target.PrepareCheckpoint(b, config));
+        CHECK_THROWS(target.Residual());
+        CHECK_THROWS((void)target.PrepareStep(.001));
+        std::optional<R::Array<double>::ReadLease> pin;
+        if (mpi.rank == 0)
+            pin.emplace(target.Dofs().CoupledField().Owned().Read());
+        CHECK_THROWS(target.ReserveCheckpoint(candidate));
+    }
+    CHECK_THROWS(target.Residual());
+    target.ReserveCheckpoint(candidate);
+    target.CommitCheckpoint(candidate);
+    CHECK(target.Time() == source.Time());
+    CHECK(target.Epoch().acceptedStep == source.Epoch().acceptedStep);
+    CompareEquation(target.Dofs(), source.Dofs());
+    REQUIRE(target.Advance(.001).accepted);
+    REQUIRE(source.Advance(.001).accepted);
+    CompareEquation(target.Dofs(), source.Dofs());
+    Remove({a, b});
+}
+
+TEST_CASE("Accepted boundary output excludes active and rolled back trials and records the actual SSPRK stage")
+{
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.boundaries["7"].kind = "slipWall";
+    settings.boundaryFacialFluxes = true;
+    settings.numerics.reconstruction = "constant";
+    C::TimeSettings time;
+    time.method = "ssprk3";
+    C::Domain domain("flux", CFVTest::CartesianHexes(mpi, 3), settings, time);
+    Initialize(domain);
+    const auto config = C::Json::object();
+    const auto restart = Path("cauchy-flux-source-");
+    domain.WriteCheckpoint(restart, config);
+    auto io = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto checkOutput = [&](const C::PreparedVisualization &frame, bool flux, double rhsTime = 0)
+    {
+        const auto prefix = Path("cauchy-flux-observation-");
+        frame.Write(prefix, io);
+        const auto boundary = prefix + "_bnd.vtkhdf";
+        const auto file = H5Fopen(boundary.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        REQUIRE(file >= 0);
+        for (const auto *name : {"CellData/force_tangential", "CellData/flux_rhoE_facial", "FieldData/flux_evaluation_time"})
+            CHECK(H5Lexists(file, (std::string("VTKHDF/") + name).c_str(), H5P_DEFAULT) == int(flux));
+        H5Fclose(file);
+        if (flux)
+        {
+            CHECK(ReadVTKField<double>(boundary, "FieldData/flux_evaluation_time", H5T_NATIVE_DOUBLE).at(0) == doctest::Approx(rhsTime));
+            CHECK(ReadVTKField<int>(boundary, "FieldData/flux_stage", H5T_NATIVE_INT).at(0) == (rhsTime ? 2 : 0));
+        }
+        Remove({prefix + ".vtkhdf", boundary});
+    };
+    domain.Residual();
+    checkOutput(domain.PrepareVisualization(0), true);
+    constexpr double dt = .001;
+    REQUIRE(domain.BeginStep(dt).accepted);
+    domain.PrepareGroup();
+    REQUIRE(domain.ApplyExplicitGroup().accepted);
+    REQUIRE(domain.CompleteGroup().accepted);
+    CHECK_THROWS(domain.Residual());
+    CHECK_THROWS(domain.PrepareCheckpoint(restart, config));
+    checkOutput(domain.PrepareVisualization(0), false);
+    domain.DiscardStep();
+    CHECK(domain.MeasureBoundaryFluxes({7}).empty());
+    checkOutput(domain.PrepareVisualization(0), false);
+    domain.Residual();
+    REQUIRE(domain.PrepareStep(dt).accepted);
+    CHECK_THROWS(domain.Residual());
+    domain.CommitStep();
+    auto accepted = domain.PrepareVisualization(0);
+    {
+        auto write = domain.Dofs().WriteOwned();
+        write.CancelUnmodified();
+    }
+    checkOutput(domain.PrepareVisualization(0), false);
+    domain.ReadCheckpoint(restart, config);
+    checkOutput(domain.PrepareVisualization(0), false);
+    checkOutput(accepted, true, .5 * dt);
+    Remove({restart});
+}
+
+TEST_CASE("Modeled-wall exact restart preserves the projected time input independently of accepted means")
+{
+    const auto mesh = CFVTest::CartesianHexes(mpi, 2, true);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 8; });
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.equation.transport = "NewtonianFourier";
+    settings.equation.viscosity = .001;
+    settings.equation.rans.model = "SA";
+    settings.equation.rans.viscosityReference = .01;
+    settings.numerics.reconstruction = "constant";
+    settings.numerics.faceFallback = false;
+    settings.numerics.viscousGradient = "polynomial";
+    settings.initialState = {{"type", "primRhoP"}, {"state", {1., 1., 0., 0., 1., .02}}};
+    settings.boundaries["7"].kind = "extrapolate";
+    auto &wall = settings.boundaries["8"];
+    wall.kind = "noSlipWall";
+    wall.wallFunction = "nicholsNelson";
+    wall.thermal = "isothermal";
+    wall.temperature = .9;
+    settings.implicit.iterations = settings.implicit.minIterations = 2;
+    C::OutputSettings output;
+    output.implicit.exactCheckpoint = true;
+    const C::Json config{{"test", "projected initial"}, {"output", output}};
+    for (const std::string method : {"bdf2", "esdirk3", "ditr"})
+    {
+        CAPTURE(method);
+        C::TimeSettings time;
+        time.method = method;
+        C::Domain direct("wall", mesh, settings, time), resumed("wall", mesh, settings, time);
+        const auto path = Path("cauchy-wall-internal-");
+        {
+            auto means = direct.Dofs().WriteOwned();
+            const auto sa = means.Block("rans");
+            for (DNDS::index cell = 0; cell < sa.RowCount(); ++cell)
+                sa(cell, 0) = .02;
+        }
+        bool written = false;
+        direct.SetQuiescentObserver([&](const C::NonlinearSolveState &cursor)
+                                    {
+            if (!written && !cursor.terminal)
+            {
+                direct.WriteInternalCheckpoint(path, config, cursor);
+                written = true;
+            } });
+        constexpr double dt = 1.e-4;
+        REQUIRE(direct.Advance(dt).accepted);
+        REQUIRE(written);
+        DNDS::Serializer::SerializerH5 file(mpi);
+        file.OpenFile(path, true);
+        std::string metadata;
+        file.ReadString("metadata_json", metadata);
+        file.CloseFile();
+        const auto stored = C::Json::parse(metadata).at("time_state");
+        CHECK_FALSE(stored.at("initial_from_accepted").get<bool>());
+        int initials = 0;
+        for (const auto &field : stored.at("payloads"))
+            if (field.at("name") == (method == "ditr" ? "ditr_initial" : "time_initial"))
+                ++initials;
+        CHECK(initials == 1);
+        resumed.ReadCheckpoint(path, config);
+        CHECK_THROWS(resumed.Residual());
+        REQUIRE(resumed.Advance(dt).accepted);
+        CompareEquation(direct.Dofs(), resumed.Dofs(), 2e-13);
+        if (method == "bdf2")
+        {
+            auto a = direct.CaptureStateSnapshot(false), b = resumed.CaptureStateSnapshot(false);
+            REQUIRE(a.PreviousState());
+            REQUIRE(b.PreviousState());
+            CompareEquation(*a.PreviousState(), *b.PreviousState());
+        }
+        REQUIRE(direct.Advance(dt).accepted);
+        REQUIRE(resumed.Advance(dt).accepted);
+        CompareEquation(direct.Dofs(), resumed.Dofs(), 2e-13);
+        Remove({path});
     }
 }
 
@@ -187,7 +380,7 @@ TEST_CASE("Shared VTK mesh reuses topology after coordinate motion and points ac
 TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation and MPI")
 {
     const auto prefix = Path("cauchy-async-");
-    const C::Json input{{"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}}}, {"output", {{"prefix", prefix}, {"asynchronous", true}}}};
+    const C::Json input{{"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}}}, {"output", {{"prefix", prefix}, {"asynchronous", true}, {"boundaryFacialFluxes", true}}}};
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     const auto factory = [](DNDS::index, const auto &, const auto &domainMPI)
     { return CFVTest::CartesianHexes(domainMPI, 2); };
@@ -212,6 +405,9 @@ TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation a
     const std::string token = "-S0";
     C::AsyncOutput output(source);
     const C::Json marker{{"schema", "test.completed-output"}, {"step", 0}};
+    REQUIRE(domain.PrepareStep(.001).accepted);
+    REQUIRE(domain.VisualizationFluxOrigin(true));
+    domain.DiscardStep();
     output.Submit(source, config, plan, token, true, true, {}, marker);
     {
         auto write = domain.Dofs().WriteOwned();
@@ -463,17 +659,6 @@ namespace
                     values(iCell, j) *= scale;
             }
         }
-    }
-    void CompareEquation(const C::EquationDofs &a, const C::EquationDofs &b, double tolerance = 0)
-    {
-        const auto left = a.ReadOwned(), right = b.ReadOwned();
-        for (DNDS::index iBlock = 0; iBlock < a.BlockNumber(); ++iBlock)
-            for (DNDS::index iCell = 0; iCell < left.Block(iBlock).owned.RowCount(); ++iCell)
-                for (DNDS::index j = 0; j < left.Block(iBlock).ComponentNumber(); ++j)
-                    if (tolerance == 0)
-                        CHECK(left.Block(iBlock)(iCell, j) == right.Block(iBlock)(iCell, j));
-                    else
-                        CHECK(left.Block(iBlock)(iCell, j) == doctest::Approx(right.Block(iBlock)(iCell, j)).epsilon(tolerance));
     }
 }
 TEST_CASE("Mixture restart redistributes every block and cold starts changed polynomial degree")

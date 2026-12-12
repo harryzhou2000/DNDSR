@@ -61,6 +61,7 @@ namespace DNDS::Cauchy
         real time = 0, trialTime = 0, trialDt = 0, lastAcceptedDt = 0,
              progressTime = 0;
         bool trialReady = false, internalResume = false;
+        bool separateInitial = false; ///< Initial time-method input may differ from accepted means.
         std::optional<EquationTimeStepper::StageGroup> stageGroup;
         int coordinatedStage = 0;
         bool coordinatedPrepared = false;

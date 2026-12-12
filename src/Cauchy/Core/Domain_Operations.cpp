@@ -188,7 +188,7 @@ namespace DNDS::Cauchy
     void Domain::CommitCandidate(CandidateReservation &reservation)
     {
         DNDS_check_throw_info(
-            reservation._data &&
+            _stepClaim && _state.trialReady && reservation._data &&
                 &reservation._data->domain.get() == this &&
                 !reservation._data->committed && reservation._data->destination &&
                 reservation._data->source,
@@ -223,8 +223,9 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(
             candidate._data &&
                 &candidate._data->domain.get() == this &&
-                candidate._data->candidate,
-            "interface checkpoint candidate belongs to another domain");
+                candidate._data->candidate && candidate._data->candidate->trialClaim &&
+                !candidate._data->candidate->source,
+            "interface donor requires this domain's unreserved checkpoint candidate");
         auto &guess = candidate._data->candidate->equationGuess;
         const auto restored = _execution.ComputeStream().Record();
         const auto exchange = [&](CFV::FVField &field)

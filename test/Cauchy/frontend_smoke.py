@@ -105,10 +105,18 @@ def main():
         assert Path(boundary["path"]).name == "first-D0-final_bnd.vtkhdf"
         assert not boundary["facialFluxes"]["available"]
         run(config, "--restart", folder / "first-D0-final.h5", "-k", "/output/prefix",
-            "-v", json.dumps(str(folder / "resumed")), "-k", "/time/steps", "-v", "1")
+            "-v", json.dumps(str(folder / "resumed")
+                             ), "-k", "/time/steps", "-v", "1",
+            "-k", "/output/boundaryFacialFluxes", "-v", "true")
         resumed = json.loads((folder / "resumed-summary.json").read_text())
         assert resumed["steps"] == 3 and math.isclose(resumed["time"], 3e-5)
         assert resumed["status"] == "target-reached"
+        snapshot = json.loads(
+            (folder / "resumed-final-manifest.json").read_text())
+        surface, = (
+            item for item in snapshot["artifacts"] if item["kind"] == "boundary")
+        assert surface["facialFluxes"]["available"]
+        assert math.isclose(surface["facialFluxes"]["observationTime"], 2.5e-5)
         exact = json.loads(config.read_text())
         exact["time"].update({"method": "bdf2", "steps": 1})
         exact["output"].update({

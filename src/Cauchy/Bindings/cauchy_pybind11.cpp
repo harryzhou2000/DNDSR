@@ -197,7 +197,7 @@ PYBIND11_MODULE(cauchy_pybind11, m)
         for (DNDS::index iField = 0; iField < value->PhysicalFieldNumber(); ++iField)
             result.emplace(value->Fields().Name(iField), R::PythonArray::Share(value->PhysicalField(iField).Owned()));
         return result;
-    }, "Collective integrated residual fields; shared overwriteable scratch. Invalidates any prepared candidate; release views before the next collective operation.")
+    }, "Collective idle-domain residual recomputation. May advance VR warm work. Commit or discard a step first and release scratch views before the next collective operation.")
         .def(
             "advance", &C::Domain::Advance, py::arg("dt"), py::call_guard<py::gil_scoped_release>(),
             "Collective configured time method. A rejected StepResult certifies a domain-wide numerical rejection: discard_step and retry with smaller dt. Other exceptions must terminate the MPI run immediately (for example MPI.COMM_WORLD.Abort(1)); do not catch locally and continue to MPI/finalization. SSPRK keeps raw flow5/species increments and separate RANS repair. maxRetries belongs to the C++ frontend.")

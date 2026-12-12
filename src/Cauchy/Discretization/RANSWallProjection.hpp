@@ -27,28 +27,36 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
         real acmKinematicViscosity = 0, viscosityReference = 1;
         index flowFirst = 0, ransFirst = 0;
         bool acm = false, sst = false, legacyOmega = false;
+        uint8_t columns = 3; ///< Bit 0 is SA or k, bit 1 is omega.
     };
+
+    DNDS_DEVICE_CALLABLE inline uint8_t WallProjectionColumns(WallFunctionKind law, bool sst, bool legacyOmega)
+    {
+        if (law == WallFunctionKind::NicholsNelson)
+            return sst ? 3 : 1;
+        return sst && (law == WallFunctionKind::AllmarasKnopp || legacyOmega) ? 2 : 0;
+    }
 
     template <class FlowRows, class RANSRows>
     DNDS_DEVICE_CALLABLE inline void ProjectRANSWallTarget(const RANSWallProjectionRow &wall,
                                                            const RANSWallProjectionParameters &parameters,
                                                            const FlowRows &flow, RANSRows &&rans)
     {
+        const auto columns = parameters.columns & WallProjectionColumns(wall.law, parameters.sst, parameters.legacyOmega);
+        if (!columns)
+            return;
         const index cell = wall.cell;
         const real rho = parameters.acm ? real(1) : flow(cell, parameters.flowFirst);
-        if (!(std::isfinite(rho) && rho > 0))
+        const auto invalidate = [&]()
         {
             const real invalid = std::numeric_limits<real>::quiet_NaN();
-            if (wall.law == WallFunctionKind::NicholsNelson)
-            {
+            if (columns & 1)
                 rans(cell, parameters.ransFirst) = invalid;
-                if (parameters.sst)
-                    rans(cell, parameters.ransFirst + 1) = invalid;
-            }
-            else if (wall.law == WallFunctionKind::AllmarasKnopp && parameters.sst)
+            if (columns & 2)
                 rans(cell, parameters.ransFirst + 1) = invalid;
-            return;
-        }
+        };
+        if (!(std::isfinite(rho) && rho > 0))
+            return invalidate();
         Vector3 velocity{};
         real temperature = 1, cp = 1, prandtl = 1;
         if (parameters.acm)
@@ -105,29 +113,10 @@ namespace DNDS::Cauchy::FiniteVolumeDetail
                                                           wall.wallTemperature, wall.isothermal, true);
         }
         if (!target.valid)
-        {
-            const real invalid = std::numeric_limits<real>::quiet_NaN();
-            if (wall.law == WallFunctionKind::NicholsNelson)
-            {
-                rans(cell, parameters.ransFirst) = invalid;
-                if (parameters.sst)
-                    rans(cell, parameters.ransFirst + 1) = invalid;
-            }
-            else if (wall.law == WallFunctionKind::AllmarasKnopp && parameters.sst)
-                rans(cell, parameters.ransFirst + 1) = invalid;
-            return;
-        }
-        if (wall.law == WallFunctionKind::NicholsNelson)
-        {
-            if (parameters.sst)
-            {
-                rans(cell, parameters.ransFirst) = rho * target.k;
-                rans(cell, parameters.ransFirst + 1) = rho * target.omega;
-            }
-            else
-                rans(cell, parameters.ransFirst) = rho * target.nuTilde / parameters.viscosityReference;
-        }
-        else if (wall.law == WallFunctionKind::AllmarasKnopp && parameters.sst)
+            return invalidate();
+        if (columns & 1)
+            rans(cell, parameters.ransFirst) = parameters.sst ? rho * target.k : rho * target.nuTilde / parameters.viscosityReference;
+        if (columns & 2)
             rans(cell, parameters.ransFirst + 1) = rho * target.omega;
     }
 }

@@ -40,7 +40,9 @@ namespace DNDS::Cauchy
         const bool meansOnly = mode == CheckpointLoadMode::MeansOnly;
         std::unique_ptr<IO::DomainCheckpointRead> checkpoint;
         MPI::LocalStage(mpi, [&]
-                        { checkpoint = std::make_unique<IO::DomainCheckpointRead>(); });
+                        {
+            checkpoint = std::make_unique<IO::DomainCheckpointRead>();
+            checkpoint->trialClaim = _trialSlot.Acquire(); });
         auto serializer = std::make_shared<Serializer::SerializerH5>(mpi);
         serializer->OpenFile(path, true);
         int version = 0;
@@ -300,7 +302,6 @@ namespace DNDS::Cauchy
                                           "restart mesh geometry mismatch: " + difference); });
             }
         }
-        _state.trialReady = false;
         // Extended state shares the same mesh/ID validation and publication
         // transaction as historical flow5. No accepted field is changed until
         // means, optional reconstruction and BDF history have all been checked.

@@ -168,7 +168,8 @@ namespace DNDS::Cauchy
     PreparedVisualization FiniteVolume::PackVisualization(const EquationDofs &state, const ReconstructionState &reconstruction,
                                                           const Workspace &workspace, real time, int hdfDeflateLevel,
                                                           const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                                                          R::EagerEngine &engine, const R::ExecutionStream &stream, OutputStaging &staging, bool useLastSpatialFlux) const
+                                                          R::EagerEngine &engine, const R::ExecutionStream &stream, OutputStaging &staging,
+                                                          std::optional<BoundaryFluxOrigin> origin) const
     {
         const MPIInfo mpi(Metrics().Communicator());
         const auto &equation = _data->equation;
@@ -176,8 +177,9 @@ namespace DNDS::Cauchy
         std::vector<std::string> names, fluxNames;
         OutputFields outputFields;
         std::optional<R::Array<real>> boundaryFluxes;
-        const bool compatible = workspace.boundaryFacialFluxCurrent && workspace.rhsState &&
-                                (useLastSpatialFlux || workspace.rhsState->Current(state, workspace.incoming, time));
+        const auto observed = LastBoundaryFluxTime(workspace);
+        const bool compatible = observed && (origin ? origin->evaluationTime == *observed
+                                                    : workspace.rhsState->Current(state, workspace.incoming, time));
         const bool capture = MPI::AllreduceValue<MPI::Reduction::Min>(int(compatible), mpi.comm) != 0;
         R::Array<real> hostFields;
         MPI::LocalStage(mpi, [&]
@@ -246,6 +248,6 @@ namespace DNDS::Cauchy
             chunkRows = Serializer::HDF5Compression::defaultChunkSize;
         return PreparedVisualization(_data->geometry, std::move(hostFields), std::move(names), std::move(boundary),
                                      std::move(boundaryFluxes), std::move(fluxNames), time, hdfDeflateLevel, _data->settings.visualizationSharedMesh,
-                                     chunkRows, bitshuffleLZ4, compression, compressionLevel, _data->settings.visualizationIncludeHoles);
+                                     chunkRows, bitshuffleLZ4, compression, compressionLevel, _data->settings.visualizationIncludeHoles, origin);
     }
 }

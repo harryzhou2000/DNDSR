@@ -102,7 +102,8 @@ namespace DNDS::Cauchy
                           "internal_time_" + std::to_string(result->time.fields.size()) + "_field_", payload.at("storage"));
         if (result->time.schemaVersion == 3)
         {
-            if (time.at("initial_from_accepted").get<bool>())
+            result->separateInitial = !time.at("initial_from_accepted").get<bool>();
+            if (!result->separateInitial)
             {
                 DNDS_check_throw_info(!_sourceStrang, "split source checkpoint requires its transport initial state");
                 readTimeField(result->time.method == "ditr" ? "ditr_initial" : "time_initial", "state_field_", metadata.at("state_storage"));

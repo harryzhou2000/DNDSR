@@ -311,6 +311,7 @@ namespace DNDS::Cauchy
         const auto kind = _data->equation.RANS().Kind();
         const bool sst = kind == Physics::RANS::ModelKind::KOmegaSST;
         _data->hasModeledWallFunction = false;
+        _data->wallProjectionColumns = 0;
         for (const auto &condition : _data->boundaryConditions)
             _data->hasModeledWallFunction = _data->hasModeledWallFunction ||
                                             condition.wallFunction == WallFunctionKind::NicholsNelson ||
@@ -387,11 +388,9 @@ namespace DNDS::Cauchy
                 for (int d = 0; d < 3; ++d)
                     row.velocity[d] = condition.velocity[d];
                 projectionRows.push_back(row);
-                const auto law = condition.wallFunction;
-                if (law == WallFunctionKind::NicholsNelson)
-                    constraintMasks[size_t(cell)] = sst ? uint8_t(3) : uint8_t(1);
-                else if (law == WallFunctionKind::AllmarasKnopp && sst)
-                    constraintMasks[size_t(cell)] = uint8_t(2);
+                // Legacy resolved omega is projected but has no modeled-wall defect mask.
+                _data->wallProjectionColumns |= FiniteVolumeDetail::WallProjectionColumns(row.law, sst, legacyResolved);
+                constraintMasks[size_t(cell)] = FiniteVolumeDetail::WallProjectionColumns(row.law, sst, false);
             }
         }
         _data->preparedRANSWallTargets = R::Array<FiniteVolumeDetail::RANSWallProjectionRow>(
@@ -418,9 +417,9 @@ namespace DNDS::Cauchy
         return _data->preparedRANSWallTargets.RowCount() != 0;
     }
     void FiniteVolume::ApplyRANSWallFunction(R::EagerEngine &engine, const R::ExecutionStream &stream,
-                                             EquationDofs &state, real time) const
+                                             EquationDofs &state, real time, uint8_t columns) const
     {
-        if (!_data->preparedRANSWallTargets.RowCount())
+        if (!(columns & _data->wallProjectionColumns))
             return;
         DNDS_check_throw_info(std::isfinite(time), "wall-function projection time is nonfinite");
         const auto flow = state.LocateBlock("flow");
@@ -431,6 +430,7 @@ namespace DNDS::Cauchy
         FiniteVolumeDetail::RANSWallProjectionParameters parameters{};
         parameters.acm = _data->equation.IsACM();
         parameters.sst = sst;
+        parameters.columns = columns;
         parameters.legacyOmega = _data->settings.numerics.resolvedCellOmega;
         parameters.frame = Motion().At(time).KernelParameters();
         parameters.flowFirst = flow.firstComponent;
@@ -447,10 +447,10 @@ namespace DNDS::Cauchy
                             {
                                 if (context.device == R::Device::Host())
                                     for (index i = 0; i < selected.RowCount(); ++i)
-                                        FiniteVolumeDetail::ProjectRANSWallTarget(selected(i, 0), parameters, state, state);
+                                        FiniteVolumeDetail::ProjectRANSWallTarget(selected(i, 0), parameters, state.ConstView(), state);
 #ifdef DNDS_USE_CUDA
                                 else
-                                    CUDA::ApplyRANSWallFunction(context, selected, state, state, parameters);
+                                    CUDA::ApplyRANSWallFunction(context, selected, state.ConstView(), state, parameters);
 #endif
                             },
                             R::ReadAs<R::FixedRows<1>>(_data->preparedRANSWallTargets), R::ReadWriteAs<R::UniformTableRows>(field));
@@ -469,7 +469,7 @@ namespace DNDS::Cauchy
                                     CUDA::ApplyRANSWallFunction(context, selected, flow, rans, parameters);
 #endif
                             },
-                            R::ReadAs<R::FixedRows<1>>(_data->preparedRANSWallTargets), R::ReadWriteAs<R::UniformTableRows>(flowField), R::ReadWriteAs<R::UniformTableRows>(ransField));
+                            R::ReadAs<R::FixedRows<1>>(_data->preparedRANSWallTargets), R::ReadAs<R::UniformTableRows>(flowField), R::ReadWriteAs<R::UniformTableRows>(ransField));
         }
     }
     AdmissibilityPolicy FiniteVolume::PrepareAdmissibility(

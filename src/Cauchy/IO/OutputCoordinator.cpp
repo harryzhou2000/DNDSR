@@ -12,13 +12,25 @@
 #include <climits>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 
 namespace DNDS::Cauchy
 {
     namespace
     {
-        Json BoundaryArtifact(const std::string &prefix, bool facialFluxes, real observationTime)
+        Json BoundaryArtifact(const std::string &prefix, const Domain *domain, bool internal, MPI_Comm comm)
         {
+            // The manifest writer may be outside this domain. Nonparticipants
+            // are neutral and any missing local observation vetoes the flux.
+            constexpr auto absent = std::numeric_limits<real>::lowest();
+            real observationTime = std::numeric_limits<real>::max();
+            if (domain)
+            {
+                const auto origin = domain->VisualizationFluxOrigin(internal);
+                observationTime = origin ? origin->evaluationTime : absent;
+            }
+            observationTime = MPI::AllreduceValue<MPI::Reduction::Min>(observationTime, comm);
+            const bool facialFluxes = observationTime != absent;
             Json artifact{{"kind", "boundary"}, {"path", prefix + "_bnd.vtkhdf"}, {"schema", "dndsr.cauchy.boundary.v1"}, {"facialFluxes", {{"available", facialFluxes}}}};
             if (facialFluxes)
                 artifact["facialFluxes"].update({{"observationTime", observationTime},
@@ -780,8 +792,7 @@ namespace DNDS::Cauchy
                     {{"kind", "volume"},
                      {"path", prefix + ".vtkhdf"},
                      {"schema", "dndsr.cauchy.visualization.v1"}});
-                artifacts.push_back(BoundaryArtifact(prefix, output.boundaryFacialFluxes,
-                                                     domain.InternalObservationTime()));
+                artifacts.push_back(BoundaryArtifact(prefix, &domain, true, domain.Communicator()));
             }
             const Json manifest{
                 {"schema", "dndsr.cauchy.internal-snapshot.v1"},
@@ -981,7 +992,8 @@ namespace DNDS::Cauchy
                          {"domain", iDomain},
                          {"path", prefix + ".vtkhdf"},
                          {"schema", "dndsr.cauchy.visualization.v1"}});
-                    auto boundary = BoundaryArtifact(prefix, output.boundaryFacialFluxes, simulation.Time());
+                    auto boundary = BoundaryArtifact(prefix, simulation.Local(iDomain) ? &simulation.GetDomain(iDomain) : nullptr,
+                                                     false, mpi.comm);
                     boundary["domain"] = iDomain;
                     artifacts.push_back(std::move(boundary));
                 }

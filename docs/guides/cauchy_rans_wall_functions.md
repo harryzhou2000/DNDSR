@@ -31,7 +31,9 @@ On a modeled compressible wall the convective flux uses the physical wall state 
 
 For a resolved thermal comparison, set `numerics.noRsOnWall` to `true` on the resolved control and check the wall mass flux. A dissipative Riemann flux between isothermal ghost and interior states can transport mass and total energy numerically. In that case the saved energy flux alone does not measure conductive heating.
 
-First-cell turbulence targets use face-center geometry. For a cell touching several eligible wall faces, the nearest in normal distance supplies the target. Zone ID and then face-center coordinates break ties. A prescribed scalar is excluded from the implicit transport defect and its convergence norm. The solver updates the target from the mean as the iteration progresses. Its implicit matrix remains an approximate preconditioner; it does not differentiate the nonlinear wall-law inversion.
+First-cell turbulence targets use face-center geometry. For a cell touching several eligible wall faces, the nearest in normal distance supplies the target. Zone ID and then face-center coordinates break ties. A prescribed scalar is excluded from the implicit transport defect and its convergence norm. The solver sets the target when it prepares a trial or stage state and when it applies a nonlinear correction. RHS and time-stage rate evaluations read the resulting owned means and may refresh the halos. The implicit preconditioner omits derivatives of the wall-law inversion.
+
+During a selected nonlinear correction or pMG sweep, the wall law may write only its prescribed components that are also selected. A momentum-only correction leaves SA, $k$ and $\omega$ frozen. The whole-state projection at trial initialization and finalization is a separate operation. With split storage the flow block supplies read-only input to the projection.
 
 ### How the point laws are evaluated
 

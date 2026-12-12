@@ -72,6 +72,7 @@ namespace DNDS::Cauchy
         checkpoint.source.reset();
         checkpoint.destination.reset();
         checkpoint.reconstruction.reset();
+        _acceptedFlux.reset();
         _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
         _state.time = checkpoint.time;
         _state.epoch = checkpoint.epoch;
@@ -86,9 +87,11 @@ namespace DNDS::Cauchy
         if (checkpoint.pressureGauge)
             *_state.pressureGauge = *checkpoint.pressureGauge;
         _state.nextTrial = 0;
+        checkpoint.trialClaim.reset();
     }
     void Domain::CommitInternalCheckpointRead(IO::DomainInternalCheckpointRead &checkpoint)
     {
+        auto claim = _trialSlot.Acquire();
         const bool polynomial = bool(_problem.finiteVolume.PolynomialReconstruction());
         DNDS_check_throw_info(_state.timeStepper &&
                                   (!polynomial || (checkpoint.endpointWarm && checkpoint.endpointFinal)) &&
@@ -155,6 +158,8 @@ namespace DNDS::Cauchy
         _state.trialReady = false;
         _state.restoreReconstruction = polynomial;
         _state.internalResume = true;
+        _state.separateInitial = checkpoint.separateInitial;
+        _stepClaim = std::move(claim);
         _state.coordinatedPrepared = false;
         _state.stageGroup.reset();
         _state.nextTrial = std::max(_state.nextTrial, _state.trialEpoch.trial);

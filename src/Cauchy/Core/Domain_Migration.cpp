@@ -24,6 +24,7 @@ namespace DNDS::Cauchy
           _timeSettings(source._timeSettings)
     {
         const FieldMigration fields(_problem.finiteVolume, transfer);
+        _fluxMeanEpochs.resize(_state.accepted.PhysicalFieldNumber());
         _lastImplicit = source._lastImplicit;
         _progressObserver = source._progressObserver;
         _stateBoundsHistoryInterval = source._stateBoundsHistoryInterval;
@@ -56,6 +57,9 @@ namespace DNDS::Cauchy
         _state.lastAcceptedDt = source._state.lastAcceptedDt;
         _state.progressTime = source._state.progressTime;
         _state.trialReady = source._state.trialReady;
+        _state.separateInitial = source._state.separateInitial;
+        if (source._stepClaim)
+            _stepClaim = _trialSlot.Acquire();
         _state.coordinatedStage = source._state.coordinatedStage;
         _state.coordinatedPrepared = source._state.coordinatedPrepared;
         _state.internalResume = source._state.coordinatedPrepared || source._state.internalResume;

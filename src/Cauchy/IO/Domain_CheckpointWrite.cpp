@@ -98,21 +98,22 @@ namespace DNDS::Cauchy
                                                          const NonlinearSolveState &state, bool detach, bool exact, OutputStaging &staging) const
     {
         const MPIInfo mpi(_problem.finiteVolume.Metrics().Communicator());
-        DNDS_check_throw_info(_state.timeStepper && _state.trialEpoch.trial && state.stage >= 0 && state.iteration >= 0,
+        DNDS_check_throw_info(_stepClaim && _state.timeStepper && _state.trialEpoch.trial && state.stage >= 0 && state.iteration >= 0,
                               "internal checkpoint needs an active implicit trial");
         if (!exact)
             return CaptureCheckpoint(std::move(communication), {false, detach}, staging, true);
         const bool polynomial = bool(_problem.finiteVolume.PolynomialReconstruction());
         auto acceptedSnapshot = CaptureStateSnapshot(polynomial);
+        // A Strang half-step or a modeled wall can change the initial field.
+        // A rank without wall rows must make the same archive decision.
+        const bool separateInitial = MPI::AllreduceValue<MPI::Reduction::Max>(int(_state.separateInitial), mpi.comm) != 0;
         std::optional<EquationTimeStepper::ActiveCheckpoint> active;
         MPI::LocalStage(mpi, [&]
                         {
             DNDS_check_throw_info(!polynomial || _state.restoreReconstruction,
                                   "exact internal checkpoint has no active reconstruction");
-            // A Strang half-step changes the transport initial state. In all
-            // other cases the accepted field is already its exact archive.
             active.emplace(_state.timeStepper->CaptureActive(_state.trial,
-                {_sourceStrang, !acceptedSnapshot.PreviousState(), state.terminal})); });
+                {separateInitial, !acceptedSnapshot.PreviousState(), state.terminal})); });
         // Method-owned snapshot copies use queued algebra, just like stepping.
         // Observe them before the host-only serializer acquires the payloads.
         _execution.Synchronize();
@@ -132,7 +133,7 @@ namespace DNDS::Cauchy
                        {"method", active->method},
                        {"pending_dt", active->pendingDt},
                        {"start_time", active->startTime},
-                       {"initial_from_accepted", !_sourceStrang},
+                       {"initial_from_accepted", !separateInitial},
                        {"pending_steady", active->pendingSteady},
                        {"stages_active", active->stagesActive},
                        {"stage_prepared", active->stagePrepared},

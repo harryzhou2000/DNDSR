@@ -58,6 +58,17 @@ TEST_CASE("First-cell Allmaras-Knopp projection constrains only SST omega")
     REQUIRE(expected.valid);
     CHECK(rans(0, 0) == doctest::Approx(.03));
     CHECK(rans(0, 1) == doctest::Approx(expected.omega));
+    parameters.columns = 1;
+    rans(0, 1) = .4;
+    C::FiniteVolumeDetail::ProjectRANSWallTarget(wall, parameters, flow, rans);
+    CHECK(rans(0, 1) == .4);
+    parameters.legacyOmega = true;
+    wall.law = C::WallFunctionKind::Resolved;
+    C::FiniteVolumeDetail::ProjectRANSWallTarget(wall, parameters, flow, rans);
+    CHECK(rans(0, 1) == .4);
+    parameters.columns = 2;
+    C::FiniteVolumeDetail::ProjectRANSWallTarget(wall, parameters, flow, rans);
+    CHECK(rans(0, 1) == doctest::Approx(800));
     CHECK(flow(0, 0) == doctest::Approx(1));
     CHECK(flow(0, 1) == doctest::Approx(1));
 }
@@ -892,6 +903,219 @@ TEST_CASE("A modeled cold wall supplies the wall-law shear and heat to the conse
     CHECK(std::abs(flux[0].flux[0]) < 1e-12);
     CHECK(flux[0].flux[1] == doctest::Approx(-law.shear));
     CHECK(flux[0].flux[4] == doctest::Approx(-law.heat));
+}
+
+TEST_CASE("Selected wall corrections honor logical SA and SST columns and split flow read leases")
+{
+    auto mesh = CFVTest::CartesianHexes(mpi, 2, true);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 8; });
+    for (const I count : {1, 2})
+    {
+        CAPTURE(count);
+        auto settings = Settings();
+        settings.mesh.dimension = 3;
+        settings.equation.rans.model = count == 1 ? "SA" : "KOmegaSST";
+        settings.equation.rans.viscosityReference = .01;
+        if (count == 2)
+            settings.numerics.ransState.referenceConservative = {{"rho", 1}, {"rhoK", .02}, {"rhoOmega", .1}};
+        auto &wall = settings.boundaries["8"];
+        wall.kind = "noSlipWall";
+        wall.wallFunction = "nicholsNelson";
+        wall.thermal = "isothermal";
+        wall.temperature = .9;
+        C::FiniteVolume fv(mesh, settings, C::EquationSystem::Resolve(settings.equation));
+        R::EagerEngine engine;
+        const auto stream = engine.CreateCPUStream();
+        // Permuted combined storage puts RANS first physically, last logically.
+        auto state = State(fv, false);
+        Fill(state, fv, true);
+        auto delta = C::EquationDofOperations::NewVector(state);
+        C::EquationDofOperations::Fill(delta, 0);
+        {
+            auto rows = delta.WriteOwned();
+            for (I i = 0; i < fv.Metrics().NumCell(); ++i)
+                rows.Block("flow")(i, 1) = .125;
+        }
+        C::NonlinearSolver solver(fv, state, fv.BuildReconstructionState(state), fv.BuildWorkspace(state),
+                                  engine, stream, settings, A::ComponentSelection(5 + count));
+        const auto initial = state.Clone();
+        solver.ApplyCorrection(state, delta, 1);
+        const auto full = state.Clone();
+        for (I selected = -1; selected < count; ++selected)
+        {
+            C::EquationDofOperations::Copy(state, initial);
+            std::vector<I> columns{1};
+            if (selected >= 0)
+                columns.push_back(5 + selected);
+            solver.ApplyCorrection(state, delta, 1, columns);
+            const auto before = initial.ReadOwned(), after = state.ReadOwned(), reference = full.ReadOwned();
+            for (I i = 0; i < fv.Metrics().NumCell(); ++i)
+            {
+                CHECK(after.Block("flow")(i, 1) == before.Block("flow")(i, 1) + .125);
+                for (I j = 0; j < count; ++j)
+                    CHECK(after.Block("rans")(i, j) == (j == selected ? reference : before).Block("rans")(i, j));
+            }
+        }
+        A::DofBundle fields(fv.Metrics().Space());
+        fields.Add("flow", fv.Metrics().BuildField(5));
+        fields.Add("rans", fv.Metrics().BuildField(count));
+        C::EquationDofs split(fv.Equation().Schema(), std::move(fields), {{"flow", "flow", 0}, {"rans", "rans", 0}});
+        Fill(split, fv, true);
+        {
+            auto rows = split.WriteOwned();
+            for (I i = 0; i < fv.Metrics().NumCell(); ++i)
+                rows.Block("flow")(i, 1) += .125;
+        }
+        const auto &flow = split.PhysicalField(0).Owned();
+        const auto pin = flow.Read();
+        const auto epoch = flow.MutationEpoch();
+        fv.ApplyRANSWallFunction(engine, stream, split, 0);
+        engine.Synchronize();
+        CHECK(epoch == flow.MutationEpoch());
+        const auto reference = full.ReadOwned(), actual = split.ReadOwned();
+        for (I i = 0; i < fv.Metrics().NumCell(); ++i)
+        {
+            for (I j = 0; j < 5; ++j)
+                CHECK(actual.Block("flow")(i, j) == reference.Block("flow")(i, j));
+            for (I j = 0; j < count; ++j)
+                CHECK(actual.Block("rans")(i, j) == reference.Block("rans")(i, j));
+        }
+    }
+}
+
+TEST_CASE("A selected pMG cycle changes momentum without reprojecting frozen wall SA")
+{
+    auto mesh = CFVTest::CartesianHexes(mpi, 3, true);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 8; });
+    auto settings = Settings();
+    settings.mesh.dimension = 3;
+    settings.equation.rans.model = "SA";
+    settings.equation.rans.viscosityReference = .01;
+    settings.boundaries["8"].kind = "noSlipWall";
+    settings.boundaries["8"].wallFunction = "nicholsNelson";
+    settings.numerics.reconstruction = "variational";
+    settings.numerics.cfv.maxOrder = 2;
+    settings.numerics.reconstructionIterations = 2;
+    settings.numerics.reconstructionTolerance = 0;
+    settings.implicit.multigrid.levels = 1;
+    settings.implicit.multigrid.updateComponents = {1};
+    C::FiniteVolume fv(mesh, settings, C::EquationSystem::Resolve(settings.equation));
+    auto u = C::EquationDofs::Coupled(fv.Equation().Schema(), fv.Metrics().BuildField(6));
+    Fill(u, fv, true);
+    R::EagerEngine engine;
+    const auto stream = engine.CreateCPUStream();
+    fv.ApplyRANSWallFunction(engine, stream, u, 0);
+    engine.Synchronize();
+    const auto initial = u.Clone();
+    C::NonlinearSolver solver(fv, u, fv.BuildReconstructionState(u), fv.BuildWorkspace(u),
+                              engine, stream, settings, A::ComponentSelection(6));
+    auto source = C::EquationDofOperations::NewVector(u);
+    solver.EvaluateEquation(u, source, 10000, .5, 0);
+    {
+        auto force = source.WriteOwned();
+        for (I i = 0; i < fv.Metrics().NumCell(); ++i)
+            force.Block("flow")(i, 1) += .01;
+    }
+    auto retained = solver.RetainForMultigrid();
+    C::PolynomialMultigrid hierarchy(mesh, fv, u, retained, engine, stream, settings);
+    hierarchy.ApplyCycle(source, 10000, .5, 0);
+    engine.Synchronize();
+    const auto before = initial.ReadOwned(), after = u.ReadOwned();
+    for (I i = 0; i < fv.Metrics().NumCell(); ++i)
+    {
+        CHECK(after.Block("rans")(i, 0) == before.Block("rans")(i, 0));
+        CHECK(after.Block("flow")(i, 1) != before.Block("flow")(i, 1));
+    }
+}
+
+TEST_CASE("ESDIRK3 updates modeled wall targets without changing accepted means during a trial")
+{
+    auto mesh = CFVTest::CartesianHexes(mpi, 2, true);
+    mesh->BuildNodeWallDist([](auto zone)
+                            { return zone == 8; });
+    auto settings = Settings();
+    settings.mesh.dimension = 3;
+    settings.equation.rans.model = "SA";
+    settings.equation.rans.viscosityReference = .01;
+    settings.initialState = {{"type", "primRhoP"}, {"state", {1., 1., 0., 0., 1., .02}}};
+    auto &bc = settings.boundaries["8"];
+    bc.kind = "noSlipWall";
+    bc.wallFunction = "nicholsNelson";
+    bc.thermal = "isothermal";
+    bc.temperature = .9;
+    settings.implicit.minIterations = settings.implicit.iterations = 1;
+    C::TimeSettings time;
+    time.method = "esdirk3";
+    C::Domain domain("wall", mesh, settings, time);
+    const auto metrics = domain.Discretization().Metrics().AcquireRead();
+    const auto geometry = metrics.HostView();
+    const auto isWallCell = [&](I cell)
+    { return geometry.GetCellCent(cell)[1] < .5; };
+    // Emulate starting from a checkpoint whose first-cell SA values are
+    // admissible but do not satisfy the current wall law.
+    constexpr double importedSA = .02;
+    {
+        auto means = domain.Dofs().WriteOwned();
+        const auto sa = means.Block("rans");
+        for (I cell = 0; cell < sa.RowCount(); ++cell)
+            if (isWallCell(cell))
+                sa(cell, 0) = importedSA;
+    }
+    const auto &owned = domain.Dofs().CoupledField().Owned();
+    const auto epoch = owned.MutationEpoch();
+    constexpr double dt = 1.e-4;
+    C::Domain reference("wall", mesh, settings, time);
+    {
+        auto means = reference.Dofs().WriteOwned();
+        for (I cell = 0; cell < means.Block("rans").RowCount(); ++cell)
+            if (isWallCell(cell))
+                means.Block("rans")(cell, 0) = importedSA;
+    }
+    REQUIRE(reference.Advance(dt).accepted);
+    bool inspected = false;
+    domain.SetQuiescentObserver([&](const C::NonlinearSolveState &cursor)
+                                {
+        if (cursor.terminal && cursor.stage == 3)
+        {
+            CHECK_THROWS(domain.Residual());
+            inspected = true;
+        } });
+    REQUIRE(domain.PrepareStep(dt).accepted);
+    CHECK(inspected);
+    CHECK_THROWS(domain.Residual());
+    CHECK(owned.MutationEpoch() == epoch);
+    CHECK(domain.Time() == 0);
+    CHECK(domain.LastImplicitStages().size() == 3);
+    domain.CommitStep();
+    CHECK(domain.Time() == doctest::Approx(dt));
+    for (size_t stage = 0; stage < domain.LastImplicitStages().size(); ++stage)
+        CHECK(domain.LastImplicitStages()[stage].residual == reference.LastImplicitStages()[stage].residual);
+    const auto means = domain.Dofs().ReadOwned();
+    const auto control = reference.Dofs().ReadOwned();
+    const auto flow = means.Block("flow"), sa = means.Block("rans");
+    for (I cell = 0; cell < sa.RowCount(); ++cell)
+    {
+        for (int j = 0; j < 5; ++j)
+            CHECK(flow(cell, j) == control.Block("flow")(cell, j));
+        CHECK(sa(cell, 0) == control.Block("rans")(cell, 0));
+    }
+    const auto &gas = domain.Equation().Gas();
+    for (I cell = 0; cell < sa.RowCount(); ++cell)
+        if (isWallCell(cell))
+        {
+            C::FlowState mean{};
+            for (int j = 0; j < 5; ++j)
+                mean[j] = flow(cell, j);
+            const auto u = gas.Primitive(mean).velocity;
+            const auto target = C::EvaluateCompressibleRANSWallFunction(
+                C::WallFunctionKind::NicholsNelson, false, std::hypot(u[0], u[2]), geometry.GetCellCent(cell)[1],
+                gas, mean, bc.temperature, true, true);
+            REQUIRE(target.valid);
+            CHECK(sa(cell, 0) == doctest::Approx(mean[0] * target.nuTilde / settings.equation.rans.viscosityReference));
+            CHECK(std::abs(sa(cell, 0) - importedSA) > 1.e-5);
+        }
 }
 
 TEST_CASE("CPU Fu wall RHS preserves native-ray donor exchange and area-scaled fluxes")

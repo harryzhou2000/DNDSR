@@ -85,6 +85,7 @@ namespace DNDS::Cauchy
         _reactorControls = time.reactor;
         _positivity = settings.numerics.positivity;
         _state.accepted.RequireSchema(_problem.equation.Schema());
+        _fluxMeanEpochs.resize(_state.accepted.PhysicalFieldNumber());
         DNDS_check_throw_info(_problem.finiteVolume.Metrics().Dimension() == settings.mesh.dimension, "Cauchy config/mesh dimension differs");
         _problem.admissibility.emplace(_problem.finiteVolume.PrepareAdmissibility(_execution.ChemicalWorkers()));
         // A frozen interface trace supplies pressure during the local solve.
@@ -193,7 +194,6 @@ namespace DNDS::Cauchy
     }
     void Domain::BeginTrial(real dt)
     {
-        _state.trialReady = false;
         int valid = std::isfinite(dt) && dt > 0 && (_steady || (std::isfinite(_state.time + dt) && _state.time + dt > _state.time));
         valid = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(valid);
         DNDS_check_throw_info(valid, "invalid Cauchy physical timestep");
@@ -202,6 +202,9 @@ namespace DNDS::Cauchy
         max = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Max>(max);
         DNDS_check_throw_info(min == max, "Cauchy timestep differs between domain ranks");
         DNDS_check_throw_info(Admissible(_state.accepted), "accepted Cauchy mean is inadmissible");
+        _acceptedFlux.reset();
+        _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
+        _state.separateInitial = _sourceStrang || _problem.finiteVolume.HasRANSWallFunctionTargets();
         // Owned read scopes may coexist with a retained accepted-state reader.
         // Drain earlier engine work, then queue both copies on the same lane.
         // Trial initialization is an explicit publication boundary before the
@@ -210,7 +213,12 @@ namespace DNDS::Cauchy
                                                       {
             _execution.Synchronize();
             EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.trial, _state.accepted);
-            EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.initial, _state.accepted);
+            // Establish the constraints on the new trial before taking any
+            // immutable time-history or rate bindings. A fresh checkpoint may
+            // have been written with a different wall-function setup.
+            _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
+                                                        _state.trial, _state.time);
+            EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), _state.initial, _state.trial);
             _execution.Synchronize(); });
         _lastFallbacks = 0;
         _lastAlpha = _lastBeta = 1;
@@ -288,6 +296,10 @@ namespace DNDS::Cauchy
     }
     StepResult Domain::BeginStep(real dt)
     {
+        // An exact restart already owns the restored trial. Keep ownership
+        // continuously, including between groups and after PrepareStep.
+        auto claim = _state.internalResume ? _stepClaim : _trialSlot.Acquire();
+        DNDS_check_throw_info(claim && !_state.coordinatedPrepared, "domain step already in progress");
         StepResult result;
         _execution.Context().ClearEvaluationDependency();
         if (_state.internalResume)
@@ -324,6 +336,7 @@ namespace DNDS::Cauchy
         _state.stageGroup.reset();
         for (auto &input : _execution.interfaces->coupled)
             input.reset();
+        _stepClaim = std::move(claim);
         return result;
     }
     void Domain::PrepareCoupledInterface(int coupledStage, bool reconstructed)
@@ -380,7 +393,7 @@ namespace DNDS::Cauchy
     {
         _execution.Context().ClearEvaluationDependency();
         DNDS_check_throw_info(
-            _state.coordinatedStage < GroupNumber() &&
+            _stepClaim && _state.coordinatedStage < GroupNumber() &&
                 !_state.coordinatedPrepared && !_state.trialReady,
             "domain group is out of order");
         _state.coordinatedPrepared = true;
@@ -406,6 +419,13 @@ namespace DNDS::Cauchy
         }
         if (!_state.internalResume)
         {
+            // Single-stage guesses and explicit stages need the wall targets
+            // at their evaluation time. The initial trial is already projected
+            // at the start time. DITR seeds both coupled guesses at that time
+            // and projects each correction at its own stage time.
+            if (group.coupledStages == 1 && group.times[0] != _state.time)
+                _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
+                                                            _state.trial, group.times[0]);
             _problem.finiteVolume.BeginLimitedVRStage(*_state.reconstruction);
             if (group.coupledStages == 2)
                 _problem.finiteVolume.BeginLimitedVRStage(*_coupledMiddle->state);
@@ -560,6 +580,8 @@ namespace DNDS::Cauchy
                 _state.timeStepper->ResetHistory();
         }
         _state.lastAcceptedDt = _state.trialDt;
+        PublishFluxOrigin(true);
+        _stepClaim.reset();
     }
     void Domain::CommitReserved(EquationDofs::WriteScope &destination, EquationDofs::ReadScope &source)
     {
@@ -581,6 +603,8 @@ namespace DNDS::Cauchy
                 _state.timeStepper->ResetHistory();
         }
         _state.lastAcceptedDt = _state.trialDt;
+        PublishFluxOrigin(true);
+        _stepClaim.reset();
     }
     void Domain::PublishTrial(real time, StateEpoch epoch)
     {
@@ -615,8 +639,10 @@ namespace DNDS::Cauchy
     }
     const EquationDofs &Domain::Residual()
     {
-        _state.trialReady = false;
+        const auto claim = _trialSlot.Acquire();
         DNDS_check_throw_info(Admissible(_state.accepted), "accepted Cauchy mean is inadmissible");
+        _acceptedFlux.reset();
+        _problem.finiteVolume.InvalidateSpatialObservation(*_execution.workspace);
         _problem.finiteVolume.Reductions().LocalStage([&]
                                                       {
             _execution.Synchronize();
@@ -626,6 +652,7 @@ namespace DNDS::Cauchy
                                       FiniteVolumeEvaluation::Spatial(_state.residual, _state.time));
         _lastFallbacks = _problem.finiteVolume.LastFaceFallbacks(*_execution.workspace);
         _lastCharacteristicFallbacks = _problem.finiteVolume.LastCharacteristicFallbacks(*_execution.workspace);
+        PublishFluxOrigin(false);
         return _state.residual;
     }
     void Domain::PrepareStateBounds()
@@ -705,11 +732,42 @@ namespace DNDS::Cauchy
         OutputStaging staging;
         return CaptureVisualization(hdfDeflateLevel, staging);
     }
+    void Domain::PublishFluxOrigin(bool fromTrial)
+    {
+        if (fromTrial)
+            _acceptedFlux = VisualizationFluxOrigin(true);
+        else if (auto time = _problem.finiteVolume.LastBoundaryFluxTime(*_execution.workspace))
+            _acceptedFlux = BoundaryFluxOrigin{_state.epoch, -1, *time};
+        if (!_acceptedFlux)
+            return;
+        for (index f = 0; f < _state.accepted.PhysicalFieldNumber(); ++f)
+            _fluxMeanEpochs[f] = _state.accepted.PhysicalField(f).Owned().MutationEpoch();
+    }
+    std::optional<BoundaryFluxOrigin> Domain::VisualizationFluxOrigin(bool internal) const
+    {
+        const auto time = _problem.finiteVolume.LastBoundaryFluxTime(*_execution.workspace);
+        if (!time || internal != bool(_stepClaim))
+            return {};
+        if (internal)
+        {
+            index iteration = -1;
+            if (_state.timeStepper)
+                iteration = _state.timeStepper->Method() == "ditr" ? _state.coupledNonlinear->iteration
+                                                                   : _execution.implicit->State().iteration;
+            return BoundaryFluxOrigin{_state.trialEpoch, iteration, *time};
+        }
+        if (!_acceptedFlux || _acceptedFlux->epoch.trial != _state.epoch.trial || _acceptedFlux->evaluationTime != *time)
+            return {};
+        for (index f = 0; f < _state.accepted.PhysicalFieldNumber(); ++f)
+            if (_fluxMeanEpochs[f] != _state.accepted.PhysicalField(f).Owned().MutationEpoch())
+                return {};
+        return _acceptedFlux;
+    }
     PreparedVisualization Domain::CaptureVisualization(int hdfDeflateLevel, OutputStaging &staging)
     {
         return _problem.finiteVolume.PackVisualization(_state.accepted, *_state.reconstruction, *_execution.workspace, _state.time,
                                                        hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
-                                                       _execution.ComputeStream(), staging, true);
+                                                       _execution.ComputeStream(), staging, VisualizationFluxOrigin(false));
     }
     void Domain::WriteInternalVisualization(const std::string &prefix, int hdfDeflateLevel)
     {
@@ -719,13 +777,13 @@ namespace DNDS::Cauchy
     PreparedVisualization Domain::CaptureInternalVisualization(int hdfDeflateLevel, OutputStaging &staging)
     {
         _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      { DNDS_check_throw_info(_state.timeStepper && _state.trialEpoch.trial &&
+                                                      { DNDS_check_throw_info(_stepClaim && _state.timeStepper && _state.trialEpoch.trial &&
                                                                                   (!_problem.finiteVolume.PolynomialReconstruction() || _state.restoreReconstruction) &&
                                                                                   std::isfinite(_state.progressTime),
                                                                               "Cauchy internal visualization has no active implicit trial"); });
         return _problem.finiteVolume.PackVisualization(_state.trial, *_state.reconstruction, *_execution.workspace, _state.progressTime,
                                                        hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
-                                                       _execution.ComputeStream(), staging, true);
+                                                       _execution.ComputeStream(), staging, VisualizationFluxOrigin(true));
     }
     DomainStateSnapshot Domain::CaptureStateSnapshot(
         bool includeReconstruction) const
