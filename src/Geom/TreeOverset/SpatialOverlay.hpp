@@ -3,6 +3,7 @@
 #include "MaterialGeometry.hpp"
 #include "RootGeometry.hpp"
 #include "Geom/Elements/Geometry/P1VolumeCoverage.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include <cstring>
 #include <set>
 #include <map>
@@ -103,20 +104,34 @@ namespace DNDS::Geom::TreeOverset
                 for (real radius : padding)
                     DNDS_check_throw_info(std::isfinite(radius) && radius >= 0, "invalid body support padding");
                 std::set<std::tuple<uint32_t, MaterialRole, index>> unique;
-                boxes.reserve(result->owned->size());
-                MaterialBounds posedBounds(result->poses);
-                result->ownedBounds.reserve(result->owned->size());
+                const size_t count = result->owned->size();
+                boxes.resize(count);
+                result->ownedBounds.resize(count);
                 for (const auto &cell : *result->owned)
                 {
                     cell.Validate(dim);
                     DNDS_check_throw_info(cell.body < padding.size(), "material body has no agreed support contract");
                     DNDS_check_throw_info(unique.emplace(cell.body, cell.role, cell.persistentId).second, "duplicate owned material identity");
-                    const auto status = ElementsGeometry::ValidateP1Geometry(cell.Geometry(), geometrySettings);
-                    DNDS_check_throw_info(status == ElementsGeometry::QueryStatus::Inside,
-                                          "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
-                    result->ownedBounds.push_back(posedBounds.Bounds(cell));
-                    boxes.push_back(*world.LatticeEnclosure(world.Expand(result->ownedBounds.back(), padding[cell.body]), true));
                 }
+                // Exact mapped-cell certification is independent of the
+                // routing pass. Vertex enclosures can only be cached within
+                // a worker, as adjacent ranges can share material nodes.
+                const int parts = int(std::min<size_t>(OMP::DistributedThreads(), 1 + count / 2048));
+                OMP::ForSetupRowsWithThreads(0, parts, parts, [&](index part)
+                {
+                    MaterialBounds posedBounds(result->poses);
+                    const size_t chunk = count / parts;
+                    const size_t end = part + 1 == parts ? count : (part + 1) * chunk;
+                    for (size_t row = part * chunk; row < end; ++row)
+                    {
+                        const auto &cell = (*result->owned)[row];
+                        const auto status = ElementsGeometry::ValidateP1Geometry(cell.Geometry(), geometrySettings);
+                        DNDS_check_throw_info(status == ElementsGeometry::QueryStatus::Inside,
+                                              "overlay needs a supported nondegenerate, correctly oriented P1 geometry certificate");
+                        result->ownedBounds[row] = posedBounds.Bounds(cell);
+                        boxes[row] = *world.LatticeEnclosure(world.Expand(result->ownedBounds[row], padding[cell.body]), true);
+                    }
+                });
                 geometry = Runtime::BuildArrayRows<real>(result->owned->size(), [](size_t) { return MaterialPayload::Width; },
                     [&](size_t row, auto out)
                     {

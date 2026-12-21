@@ -211,6 +211,46 @@ static void CheckLogicalDepthIndependence(D::SfcOrdering ordering)
     check(shallow.FaceLeafNeighbors(shallowFaces), deep.FaceLeafNeighbors(deepFaces));
 }
 
+TEST_CASE("Batched tree queries preserve local and remote order and accounting across setup workers")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 3, D::SfcOrdering::Hilbert);
+    std::vector<D::LatticeBox<2>> pattern;
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        D::LatticeBox<2> box;
+        box.lower = {i * 4u, 48};
+        box.upper = {i * 4u + 4, 64};
+        pattern.push_back(box);
+    }
+    const auto small = tree.IntersectBoxes(pattern);
+    constexpr size_t copies = 137;
+    std::vector<D::LatticeBox<2>> large;
+    for (size_t i = 0; i < copies; ++i)
+        large.insert(large.end(), pattern.begin(), pattern.end());
+    const auto batch = tree.IntersectBoxes(large);
+    CHECK(batch.localOnly == copies * small.localOnly);
+    CHECK(batch.counters.servedQueries == copies * small.counters.servedQueries);
+    CHECK(batch.counters.localNodeVisits == copies * small.counters.localNodeVisits);
+    CHECK(batch.counters.routeNodeVisits == copies * small.counters.routeNodeVisits);
+    const auto expected = small.leaves.Read(), actual = batch.leaves.Read();
+    for (size_t i = 0; i < large.size(); ++i)
+    {
+        const auto lhs = expected.BorrowRow(i % pattern.size());
+        const auto rhs = actual.BorrowRow(i);
+        REQUIRE(lhs.size() == rhs.size());
+        for (size_t j = 0; j < lhs.size(); ++j)
+        {
+            CHECK(lhs[j].key == rhs[j].key);
+            CHECK(lhs[j].local == rhs[j].local);
+            CHECK(lhs[j].owner == rhs[j].owner);
+        }
+    }
+    if (mpi.rank == 0)
+        large.back().upper[1] = 129;
+    CHECK_THROWS(tree.IntersectBoxes(large));
+}
+
 TEST_CASE("Logical maximum depth does not rasterize sparse tree queries")
 {
     for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})

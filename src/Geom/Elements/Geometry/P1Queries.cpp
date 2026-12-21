@@ -3124,6 +3124,62 @@ namespace DNDS::Geom::ElementsGeometry
                               "invalid P1 volume face approximation limits");
         ValidateExclusionSettings(exclusion);
     }
+    namespace
+    {
+        struct ReferenceFace
+        {
+            Elem::ElemType type;
+            int count;
+            std::array<int, 4> ids;
+        };
+
+        /// Winding follows the registry's reference cell. Neither coordinates
+        /// nor pose can affect it. Share the exact sign test across all rows.
+        std::vector<ReferenceFace> PrepareReferenceFaces(Elem::ElemType type)
+        {
+            std::vector<ReferenceFace> result;
+            const auto standard = Elem::GetStandardCoord(type);
+            ExactPoint referenceCenter{};
+            for (index node = 0; node < standard.cols(); ++node)
+                for (int axis = 0; axis < 3; ++axis)
+                    referenceCenter[axis] += Rational(standard(axis, node)) / standard.cols();
+            Elem::Element element{type};
+            const std::array<int, 8> identity{0, 1, 2, 3, 4, 5, 6, 7};
+            for (int faceIndex = 0; faceIndex < element.GetNumFaces(); ++faceIndex)
+            {
+                const auto faceType = element.ObtainFace(faceIndex).type;
+                const int count = element.ObtainFace(faceIndex).GetNumNodes();
+                DNDS_check_throw_info((faceType == Elem::Tri3 && count == 3) || (faceType == Elem::Quad4 && count == 4),
+                                      "P1 volume registry has an unsupported boundary face");
+                std::array<int, 4> ids{};
+                element.ExtractFaceNodes(faceIndex, identity, ids);
+                const auto a = Exact(standard.col(ids[0])), b = Exact(standard.col(ids[1])), c = Exact(standard.col(ids[2]));
+                const auto sign = Dot(Cross(Subtract(b, a), Subtract(c, a)), Subtract(a, referenceCenter));
+                DNDS_check_throw_info(sign != 0, "degenerate registry reference face");
+                if (sign < 0)
+                    std::reverse(ids.begin(), ids.begin() + count);
+                result.push_back({faceType, count, ids});
+            }
+            return result;
+        }
+
+        const std::vector<ReferenceFace> &ReferenceFaces(Elem::ElemType type)
+        {
+            static const auto faces = []()
+            {
+                std::array<std::vector<ReferenceFace>, Elem::ElemType_NUM> table;
+                for (int id = 1; id < Elem::ElemType_NUM; ++id)
+                {
+                    const auto element = Elem::ElemType(id);
+                    if (element == Elem::Tet4 || MappedVolumeType(element))
+                        table[id] = PrepareReferenceFaces(element);
+                }
+                return table;
+            }();
+            return faces.at(size_t(type));
+        }
+    }
+
     PreparedP1Volume PreparedP1Volume::Prepare(const PosedGeometryView &cell, P1VolumePreparationSettings settings)
     {
         settings.Validate();
@@ -3145,26 +3201,10 @@ namespace DNDS::Geom::ElementsGeometry
         if (data->status != QueryStatus::Inside)
             return PreparedP1Volume(std::move(data));
         const auto coordinates = cell.Reference().Coordinates();
-        const auto standard = Elem::GetStandardCoord(data->type);
-        ExactPoint referenceCenter{};
-        for (index node = 0; node < standard.cols(); ++node)
-            for (int axis = 0; axis < 3; ++axis)
-                referenceCenter[axis] += Rational(standard(axis, node)) / standard.cols();
-        Elem::Element element{data->type};
-        const std::array<int, 8> identity{0, 1, 2, 3, 4, 5, 6, 7};
-        for (int faceIndex = 0; faceIndex < element.GetNumFaces(); ++faceIndex)
+        const auto &reference = ReferenceFaces(data->type);
+        data->faces.reserve(reference.size());
+        for (const auto &[faceType, count, ids] : reference)
         {
-            const auto faceType = element.ObtainFace(faceIndex).type;
-            const int count = element.ObtainFace(faceIndex).GetNumNodes();
-            DNDS_check_throw_info((faceType == Elem::Tri3 && count == 3) || (faceType == Elem::Quad4 && count == 4),
-                                  "P1 volume registry has an unsupported boundary face");
-            std::array<int, 4> ids{};
-            element.ExtractFaceNodes(faceIndex, identity, ids);
-            const auto a = Exact(standard.col(ids[0])), b = Exact(standard.col(ids[1])), c = Exact(standard.col(ids[2]));
-            const auto sign = Dot(Cross(Subtract(b, a), Subtract(c, a)), Subtract(a, referenceCenter));
-            DNDS_check_throw_info(sign != 0, "degenerate registry reference face");
-            if (sign < 0)
-                std::reverse(ids.begin(), ids.begin() + count);
             tSmallCoords faceCoordinates(3, count);
             for (int node = 0; node < count; ++node)
                 faceCoordinates.col(node) = coordinates.col(ids[node]);
@@ -3174,6 +3214,8 @@ namespace DNDS::Geom::ElementsGeometry
             prepared.bounds = posedFace.Bounds();
             std::vector<GeometryPoint> worldNodes;
             std::vector<std::string> encoded;
+            worldNodes.reserve(count);
+            encoded.reserve(count);
             for (int node = 0; node < count; ++node)
             {
                 worldNodes.push_back(cell.Pose().Apply(GeometryPoint::FromCoordinates(faceCoordinates.col(node))));

@@ -100,8 +100,11 @@ namespace DNDS::Geom
         data->recordRead.emplace(data->records.Read());
         data->coordinateRead.emplace(data->coordinates.Read());
         data->errorRead.emplace(data->errors.Read());
-        const auto records = data->recordRead->View();
-        const auto errors = data->errorRead->View();
+        data->recordView = data->recordRead->View();
+        data->coordinateView = data->coordinateRead->View();
+        data->errorView = data->errorRead->View();
+        const auto &records = data->recordView;
+        const auto &errors = data->errorView;
         std::set<index> ids;
         for (index row = 0; row < rows; ++row)
         {
@@ -119,7 +122,7 @@ namespace DNDS::Geom
 
     bool BoundaryGeometry::SupportsClassification() const { return _data->supportsClassification; }
     int BoundaryGeometry::PhysicalDimension() const { return _data->dimension; }
-    index BoundaryGeometry::Size() const { return _data->records.RowCount(); }
+    index BoundaryGeometry::Size() const { return _data->recordView.RowCount(); }
     index BoundaryGeometry::GlobalPrimitiveCount() const { return _data->globalPrimitives; }
     index BoundaryGeometry::GlobalSourceElementCount() const { return _data->globalSourceElements; }
     const std::vector<BoundaryLabel> &BoundaryGeometry::Labels() const { return _data->labels; }
@@ -127,18 +130,18 @@ namespace DNDS::Geom
     BoundaryPrimitive BoundaryGeometry::Primitive(index row) const
     {
         DNDS_check_throw_info(row >= 0 && row < Size(), "boundary row outside snapshot");
-        const auto values = _data->recordRead->BorrowRow(row);
+        const auto values = _data->recordView[row];
         return {values[0], values[1], values[2], values[3], values[4], Elem::ElemType(values[5]), values[6]};
     }
     ElementGeometryView BoundaryGeometry::Geometry(index row) const
     {
         DNDS_check_throw_info(row >= 0 && row < Size(), "boundary row outside snapshot");
-        return {_data->dimension == 2 ? Elem::Line2 : Elem::Tri3, _data->coordinateRead->View()[row].data(), _data->dimension};
+        return {_data->dimension == 2 ? Elem::Line2 : Elem::Tri3, _data->coordinateView[row].data(), _data->dimension};
     }
     real BoundaryGeometry::RepresentationError(index row) const
     {
         DNDS_check_throw_info(row >= 0 && row < Size(), "boundary row outside snapshot");
-        return _data->errorRead->View()(row, 0);
+        return _data->errorView(row, 0);
     }
     const Runtime::Array<index> &BoundaryGeometry::Records() const { return _data->records; }
     const Runtime::Array<real> &BoundaryGeometry::Coordinates() const { return _data->coordinates; }

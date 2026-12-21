@@ -18,6 +18,10 @@ namespace DNDS::Geom::Detail
         Runtime::Array<real> coordinates, errors;
         std::optional<Runtime::Array<index>::ReadLease> recordRead;
         std::optional<Runtime::Array<real>::ReadLease> coordinateRead, errorRead;
+        // Immutable for the lifetime of the leases. A worker can inspect a
+        // candidate without reacquiring the buffer lock for every primitive.
+        Runtime::ArrayView<const index> recordView;
+        Runtime::ArrayView<const real> coordinateView, errorView;
     };
     struct BoundaryGeometryBuilder
     {

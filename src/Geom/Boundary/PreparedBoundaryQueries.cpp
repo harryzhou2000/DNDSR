@@ -1,5 +1,6 @@
 #include "PreparedBoundaryQueries.hpp"
 #include "NearestCandidates.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "Geom/Setup/ReceiverCredits.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include <algorithm>
@@ -370,18 +371,30 @@ namespace DNDS::Geom
                         }
                     }
                 measured.peakPointBytes = std::max(measured.peakPointBytes, bytes);
-                responses = R::BuildArrayRows<index>(size_t(incomingHeaders.RowCount()), [](size_t) { return 4; },
-                    [&](size_t ordinal, auto out)
+                // All MPI traffic stays outside this local pass. Each bounded
+                // request owns its answer and counters. Reduce in request order.
+                struct Work { uint64_t candidates = 0, tests = 0; };
+                const index count = incomingHeaders.RowCount();
+                std::vector<Work> work(static_cast<size_t>(count));
+                responses = R::Array<index>(R::RowLayout::Dense(count, 4));
+                auto write = responses.Write();
+                const auto answers = write.View();
+                const auto header = h.View();
+                const auto radius = r.View();
+                const auto pointsView = p.View();
+                const int workers = int(std::min<index>(OMP::DistributedThreads(), 1 + count / 32));
+                OMP::ForSetupRowsWithThreads(0, count, workers, [&](index row)
                     {
-                        const index row = index(ordinal);
-                        const auto payload = p.BorrowRow(row);
+                        auto out = answers[row];
+                        auto &stats = work[size_t(row)];
+                        const auto payload = pointsView[row];
                         DNDS_check_throw_info(payload.size() <= settings.maximumPointBytes, "received exact point exceeds cap");
                         const auto point = Q::GeometryPoint::FromCanonicalEncoding(std::string(payload.begin(), payload.end()), settings.maximumPointBytes);
-                        DNDS_check_throw_info(h.View()(row, 0) >= 0 && h.View()(row, 2) >= 0 && h.View()(row, 2) <= UINT_MAX,
+                        DNDS_check_throw_info(header(row, 0) >= 0 && header(row, 2) >= 0 && header(row, 2) <= UINT_MAX,
                                               "invalid boundary request identity/axis");
-                        const QueryRef query{h.View()(row, 1), &point, unsigned(h.View()(row, 2)), r.View()(row, 0)};
+                        const QueryRef query{header(row, 1), &point, unsigned(header(row, 2)), radius(row, 0)};
                         validate(query);
-                        out[0] = h.View()(row, 0);
+                        out[0] = header(row, 0);
                         out[1] = query.body;
                         out[2] = kind == QueryKind::Parity ? 0 : -1;
                         out[3] = kind == QueryKind::Parity ? 0 : -1;
@@ -390,13 +403,13 @@ namespace DNDS::Geom
                             candidates.emplace(point, query.radius);
                         localIndex->QueryBox(QueryBounds(query, kind), [&](index item)
                         {
-                            ++measured.localCandidates;
+                            ++stats.candidates;
                             const auto primitive = source.Primitive(ownedRows[size_t(item)]);
                             if (primitive.bodyId != query.body)
                                 return;
                             if (kind == QueryKind::Parity)
                             {
-                                ++measured.exactPrimitiveTests;
+                                ++stats.tests;
                                 const auto ray = simplices[size_t(item)].RayParity(point, source.PhysicalDimension(), query.axis);
                                 out[2] ^= index(ray.crosses);
                                 out[3] |= index(ray.originOnSurface);
@@ -407,7 +420,7 @@ namespace DNDS::Geom
                         if (candidates)
                         {
                             const auto ties = candidates->Closest([&](index i) -> const auto & { return simplices[size_t(i)]; },
-                                                                   measured.exactPrimitiveTests);
+                                                                   stats.tests);
                             for (const auto &entry : ties)
                             {
                                 const index local = ownedRows[entry.first];
@@ -419,7 +432,12 @@ namespace DNDS::Geom
                                 }
                             }
                         }
-                    }, 4); });
+                    });
+                for (const auto &stats : work)
+                {
+                    measured.localCandidates += stats.candidates;
+                    measured.exactPrimitiveTests += stats.tests;
+                } });
             const auto replies = Transfer(route.Route().Reverse(), responses);
             std::vector<R::RowRequest> requests;
             std::vector<index> replyToFetch;
