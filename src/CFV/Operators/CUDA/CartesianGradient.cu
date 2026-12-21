@@ -70,6 +70,105 @@ namespace DNDS::CFV::Detail
                 return result;
             }
         };
+        /// Axis-aligned Green--Gauss has just one nonzero component per
+        /// incidence. The signed area and normal distances depend only on
+        /// the two levels and the parent side. In particular a hole across a
+        /// finer patch still contributes the split area, at the boundary value.
+        template <int dim, int components>
+        __device__ void GreenGaussCell(const CartesianGradientView<dim> &plan, index cell, GradientField mean,
+                                       GradientInput boundary, GradientOutput raw)
+        {
+            if (!plan.IsActive(cell))
+                return;
+            const auto incidences = plan.activeFaces.CellFaces(cell);
+            const int level = plan.mesh.CellKey(cell).level;
+            const real h = plan.mesh.CellSide(cell);
+            const auto owner = mean.owned[cell];
+            real gradients[components][dim]{}, center[components];
+#pragma unroll
+            for (int c = 0; c < components; ++c)
+                center[c] = owner[c];
+#pragma unroll 1
+            for (rowsize slot = 0; slot < rowsize(incidences.size()); ++slot)
+            {
+                const auto link = incidences[slot];
+                const auto other = link.neighbor;
+                const bool prescribed = other == UnInitIndex;
+                index sample = -1;
+                if (prescribed)
+                {
+                    // Every immersed owner has a numerical boundary incidence.
+                    // Its sparse least-squares row consumes the whole stencil.
+                    if (plan.immersed.Find(cell) >= 0)
+                        return;
+                    sample = plan.BoundaryRow(cell, link.face, slot);
+                    if (sample < 0)
+                        continue;
+                }
+                const auto parent = plan.mesh.FaceInParent(link.face, link.back ? 0 : 1);
+                const auto material = prescribed ? plan.mesh.FaceCells(link.face)[link.back ? 1 : 0] : other;
+                const int adjacent = material == UnInitIndex ? level : int(plan.mesh.CellKey(material).level);
+                const real area = adjacent > level ? 1. / (1 << (dim - 1)) : 1.;
+                const real fraction = prescribed ? 1. : adjacent == level ? .5
+                                                    : adjacent > level    ? 2. / 3
+                                                                          : 1. / 3;
+                const auto values = prescribed ? boundary[sample] : mean[other];
+                const real weight = (parent.boxSide % 2 ? area : -area) * fraction / h;
+#pragma unroll
+                for (int c = 0; c < components; ++c)
+                {
+                    const real delta = values[c] - center[c];
+#pragma unroll
+                    for (int d = 0; d < dim; ++d)
+                        if (parent.boxSide / 2 == d)
+                            gradients[c][d] += weight * delta;
+                }
+            }
+            const auto result = raw[cell];
+#pragma unroll
+            for (int c = 0; c < components; ++c)
+#pragma unroll
+                for (int d = 0; d < dim; ++d)
+                    result[c * dim + d] = gradients[c][d];
+        }
+
+        template <int dim, int components>
+        __global__ void EvaluateGreenGauss(Arguments<dim> arguments, LocalRowSelection selection,
+                                           GradientField mean, GradientInput boundary, GradientOutput raw)
+        {
+            const auto view = arguments.Expand();
+            for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < selection.RowCount(); row += index(gridDim.x) * blockDim.x)
+                GreenGaussCell<dim, components>(view, selection.RowAt(row), mean, boundary, raw);
+        }
+
+        // Keeping the wall fit separate avoids allocating its register file
+        // on the entire volume. Indexed work lists may be in arbitrary order.
+        template <int dim>
+        __global__ void EvaluateImmersedGradient(Arguments<dim> arguments, LocalRowSelection selection, index count,
+                                                 GradientField mean, GradientInput boundary, GradientOutput raw)
+        {
+            const auto view = arguments.Expand();
+            const auto regions = selection.shape;
+            for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < count; row += index(gridDim.x) * blockDim.x)
+            {
+                index entry = row;
+                if (regions.form == R::RowSelectionForm::IndexList)
+                {
+                    entry = view.immersed.Find(selection.RowAt(row));
+                    if (entry < 0)
+                        continue;
+                }
+                else
+                {
+                    const auto cell = view.immersed.rows(entry, 0).cell;
+                    if (!(regions.first.begin <= cell && cell < regions.first.end) &&
+                        !(regions.second.begin <= cell && cell < regions.second.end))
+                        continue;
+                }
+                ImmersedGradient<dim>(view, entry, mean, boundary, raw);
+            }
+        }
+
         template <int dim>
         __global__ void Evaluate(Arguments<dim> arguments, LocalRowSelection selection, GradientVectorRanges vectors,
                                  GradientField mean, GradientInput boundary, GradientOutput raw, GradientOutput limited, bool barth)
@@ -127,6 +226,27 @@ namespace DNDS::CFV::Detail
         R::CheckKernelArgumentBudget<Arguments<dim>, LocalRowSelection, GradientVectorRanges, GradientField, GradientInput, GradientOutput, GradientOutput, bool>();
         if (!selection.RowCount())
             return;
+        const index width = mean.owned.Width();
+        if (view.identityAxes && !view.axisymmetric && view.method == GradientMethod::GreenGauss && !barth &&
+            (width == 4 || width == 5))
+        {
+            const auto arguments = Arguments<dim>(view);
+            const auto stream = R::CUDAStream(context);
+            const auto grid = unsigned(std::min<index>(4096, (selection.RowCount() + 127) / 128));
+            if (width == 4)
+                EvaluateGreenGauss<dim, 4><<<grid, 128, 0, stream>>>(arguments, selection, mean, boundary, raw);
+            else
+                EvaluateGreenGauss<dim, 5><<<grid, 128, 0, stream>>>(arguments, selection, mean, boundary, raw);
+            DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian Green-Gauss CUDA launch failed");
+            if (view.immersed.rows.RowCount())
+            {
+                R::CheckKernelArgumentBudget<Arguments<dim>, LocalRowSelection, index, GradientField, GradientInput, GradientOutput>();
+                const index count = selection.shape.form == R::RowSelectionForm::IndexList ? selection.RowCount() : view.immersed.rows.RowCount();
+                EvaluateImmersedGradient<<<Blocks(count), 128, 0, stream>>>(arguments, selection, count, mean, boundary, raw);
+                DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian immersed gradient CUDA launch failed");
+            }
+            return;
+        }
         Evaluate<<<Blocks(selection.RowCount()), 128, 0, R::CUDAStream(context)>>>(Arguments<dim>(view), selection, vectors, mean, boundary, raw, limited, barth);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian gradient CUDA launch failed");
     }
