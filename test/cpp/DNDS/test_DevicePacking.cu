@@ -69,6 +69,46 @@ TEST_CASE("Device packing preserves wire row order across layouts and persistent
                 }
             }
 }
+TEST_CASE("Device packing places self rows between peer slices on a non-world communicator")
+{
+    MPI_Comm reversed;
+    MPI_Comm_split(mpi.comm, 0, mpi.size - 1 - mpi.rank, &reversed);
+    {
+        const int self = mpi.size - 1 - mpi.rank;
+        R::Array<double> source(Shape(1, 8, 5), device), destination(Shape(2, 8, 5), device);
+        // The local slice need not start at the same offset in send and
+        // receive buffers. Repeat with new data to catch stale workspaces.
+        std::vector<R::RowRequest> rows{{self, 4, 6}, {self, 2, 3}};
+        if (self > 0)
+            rows.push_back({self - 1, 7, 0});
+        for (auto mode : {R::TransferMode::Persistent, R::TransferMode::Transient})
+        {
+            R::TransferOptions options;
+            options.mode = mode;
+            const R::RowTransferPlan route(reversed, 8, 8, rows);
+            auto binding = R::PayloadPlan(route, source.Layout(), destination.Layout(), R::ElementSchema::For<double>())
+                               .Bind(source, destination, R::TransferTransport::DevicePacked, options);
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                Fill(source, self + pass * mpi.size);
+                Fill(destination, -1);
+                auto op = binding.Begin(context);
+                op.WaitDestinationReady();
+                op.Wait();
+                const auto host = destination.To(R::Device::Host());
+                const auto read = host.Read();
+                for (int j = 0; j < 5; ++j)
+                {
+                    CHECK(read.View()(6, j) == Value(self + pass * mpi.size, 4, j));
+                    CHECK(read.View()(3, j) == Value(self + pass * mpi.size, 2, j));
+                    CHECK(read.View()(0, j) == (self ? Value(self - 1 + pass * mpi.size, 7, j) : Value(-1, 0, j)));
+                    CHECK(read.View()(1, j) == Value(-1, 1, j));
+                }
+            }
+        }
+    }
+    MPI_Comm_free(&reversed);
+}
 TEST_CASE("Device packing handles CSR zero rows empty source peers and distributed fanout")
 {
     auto shape = mpi.rank == 0 ? R::RowLayout::Ragged({0, 3, 7}) : R::RowLayout::Ragged({});

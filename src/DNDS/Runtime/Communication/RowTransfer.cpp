@@ -256,6 +256,19 @@ namespace DNDS::Runtime
         Buffer deviceSend, deviceReceive, packRows, unpackRows, packFields;
         std::vector<index> sendElements, receiveElements;
         index packRowCount = 0, unpackRowCount = 0, fieldCount = 0;
+        // Only DevicePacked on an intracommunicator reserves a local
+        // peer. All other bindings retain their full MPI request lists.
+        int devicePeer = -1;
+        bool localPackedOnly = false;
+        void RouteLocalPacket(ExecutionContext context) const
+        {
+            if (devicePeer < 0 || localPackedOnly)
+                return;
+            const int n = PackedCount(false, devicePeer);
+            if (n)
+                Detail::EnqueueCopyBytes(PackedPointer(false, devicePeer), context.device, PackedPointer(true, devicePeer), context.device,
+                                         size_t(n) * plan->schema.Extent(), context);
+        }
         void *PackedPointer(bool receive, int peer) const
         {
             auto *base = static_cast<uint8_t *>((receive ? deviceReceive : deviceSend).LegacyPointer());
@@ -497,12 +510,30 @@ namespace DNDS::Runtime
                     DNDS_check_throw_info(bytes <= size_t(INT64_MAX), "device-packed byte extent exceeds signed indexing");
                     return allocate ? Buffer::Allocate(bytes, device, AllocationOptions{p.schema.Alignment()}) : Buffer{};
                 };
-                state->deviceSend = compileRows(p.route.SendRows(), p.source, state->packRows, state->packRowCount, state->sendElements);
+                // Sending to ourselves through an otherwise CUDA-aware MPI
+                // may stage every chunk on the host. Keep the same row and
+                // reduction ordering and reserve the self slice on device.
+                int inter = 0;
+                MPI_Comm_test_inter(state->comm, &inter);
+                if (!inter)
+                {
+                    MPI_Comm_rank(state->comm, &state->devicePeer);
+                    state->localPackedOnly = true;
+                    for (int peer = 0; peer < int(p.route.SendRows().size()); ++peer)
+                        if (peer != state->devicePeer && (!p.route.SendRows()[peer].empty() || !p.route.ReceiveRows()[peer].empty()))
+                            state->localPackedOnly = false;
+                }
+                state->deviceSend = compileRows(p.route.SendRows(), p.source, state->packRows, state->packRowCount, state->sendElements, !state->localPackedOnly);
                 // Reduction contributions already use peer-major contiguous rows;
                 // retain their order and combine only after receive completion.
                 state->deviceReceive = compileRows(p.route.ReceiveRows(), p.destination, state->unpackRows, state->unpackRowCount, state->receiveElements, !state->reducer);
                 if (state->reducer)
                     state->deviceReceive = state->workspace;
+                if (state->devicePeer >= 0)
+                    DNDS_check_throw_info(state->PackedCount(false, state->devicePeer) == state->PackedCount(true, state->devicePeer),
+                                          "local packed transfer extent mismatch");
+                if (state->localPackedOnly)
+                    state->deviceSend = state->deviceReceive;
             }
             if (transport == TransferTransport::HostPacked)
             {
@@ -547,6 +578,8 @@ namespace DNDS::Runtime
         if (state->options.mode == TransferMode::Persistent)
             for (int peer = 0; peer < int(p.route.SendRows().size()); ++peer)
             {
+                if (peer == state->devicePeer)
+                    continue;
                 if (!p.route.ReceiveRows()[peer].empty())
                 {
                     state->receives.push_back(MPI_REQUEST_NULL);
@@ -686,6 +719,9 @@ namespace DNDS::Runtime
                 Detail::LaunchDevicePacking(context, op->source.View<uint8_t>().data, _state->deviceSend.LegacyPointer(),
                                             static_cast<const Detail::DevicePackRow *>(_state->packRows.LegacyPointer()), _state->packRowCount,
                                             static_cast<const Detail::DevicePackField *>(_state->packFields.LegacyPointer()), _state->fieldCount, index(_state->plan->schema.Extent()), false);
+                // Mixed routes copy between disjoint peer-major slices.
+                // The pack event covers this copy as well as the source read.
+                _state->RouteLocalPacket(context);
                 op->packedReady = Completion::Record(context);
             }
             else
@@ -761,6 +797,8 @@ namespace DNDS::Runtime
             b.sends.clear();
             for (int peer = 0; peer < int(p.route.SendRows().size()); ++peer)
             {
+                if (peer == b.devicePeer)
+                    continue;
                 if (!p.route.ReceiveRows()[peer].empty())
                 {
                     b.receives.push_back(MPI_REQUEST_NULL);
@@ -1249,7 +1287,7 @@ namespace DNDS::Runtime
             {
                 b.sends.clear();
                 for (int peer = 0; peer < int(b.plan->route.SendRows().size()); ++peer)
-                    if (!b.plan->route.SendRows()[peer].empty())
+                    if (peer != b.devicePeer && !b.plan->route.SendRows()[peer].empty())
                     {
                         b.sends.push_back(MPI_REQUEST_NULL);
                         MPI_Isend(b.PackedPointer(false, peer), b.PackedCount(false, peer), b.plan->schema.Type(), peer, b.options.tag, b.comm, &b.sends.back());
