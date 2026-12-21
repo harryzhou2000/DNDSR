@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/PublicationPin.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeBoundaryKernels.hpp"
@@ -519,8 +520,10 @@ namespace DNDS::Cauchy
     }
     void FiniteVolume::ValidateBoundaryInputs(const BoundaryInputs &input, real time) const
     {
-        const auto read = input._quadrature.ReadOwned({Device(), nullptr});
-        const auto faceRead = input._faceCenters.ReadOwned({Device(), nullptr});
+        const R::ExecutionContext context{Device(), nullptr};
+        const auto unused = R::Completion::FromExternalCompletion(context);
+        const Detail::PublicationPin read(input._quadrature.ReadOwned(context), unused);
+        const Detail::PublicationPin faceRead(input._faceCenters.ReadOwned(context), unused);
         ValidateBoundaryPublication(input, time);
     }
     void FiniteVolume::ValidateBoundaryPublication(const BoundaryInputs &input, real time) const

@@ -80,14 +80,15 @@ namespace DNDS::Cauchy
     void ResidentRankAssembly::Gather(const std::vector<DomainLinearRows> &domains, Field &means, Field &rhs, LinearProblemContext &problem)
     {
         auto blocks = problem.OffDiagonal().Values();
-        R::SubmitArrays(_engine, _compute, CUDA::Combined::Clear, R::WriteAs<One>(_error));
+        for (const auto &input : domains)
+            _compute.WaitFor(input.stream.Record());
+        R::SubmitArrays(_engine, _compute, CUDA::Combined::Clear, R::WriteAs<One>(_error), R::WriteAs<Table>(blocks));
         for (size_t k = 0; k < domains.size(); ++k)
         {
             const auto &input = domains[k];
-            _compute.WaitFor(input.stream.Record());
             const auto rows = _domains[k].rows.View(Context().device);
-            R::SubmitArrays(_engine, _compute, [rows, apply = bool(input.apply), partition = problem.OffDiagonal().Partition(), rowMajor = problem.RowMajorBlocks()](auto where, auto u, auto b, auto means, auto rhs, auto held, auto diagonal, auto values, auto offsets)
-                            { CUDA::Combined::Gather(where, rows, apply, u, b, means, rhs, held, diagonal, {values, offsets, means.Width(), rowMajor, partition.View(where.device)}); }, R::ReadAs<Table>(input.state.CoupledField().Owned()), R::ReadAs<Table>(input.defect.CoupledField().Owned()), R::ReadWriteAs<Table>(means.Owned()), R::ReadWriteAs<Table>(rhs.Owned()), R::ReadWriteAs<One>(_held), R::ReadWriteAs<Table>(problem.Diagonal()), R::ReadWriteAs<Table>(blocks), R::ReadAs<One>(problem.OffDiagonal().OffsetArray()));
+            R::SubmitArrays(_engine, _compute, [rows, apply = bool(input.apply)](auto where, auto u, auto b, auto means, auto rhs, auto held, auto diagonal)
+                            { CUDA::Combined::Gather(where, rows, apply, u, b, means, rhs, held, diagonal); }, R::ReadAs<Table>(input.state.CoupledField().Owned()), R::ReadAs<Table>(input.defect.CoupledField().Owned()), R::ReadWriteAs<Table>(means.Owned()), R::ReadWriteAs<Table>(rhs.Owned()), R::ReadWriteAs<One>(_held), R::ReadWriteAs<Table>(problem.Diagonal()));
         }
         const auto ready = _compute.Record();
         for (const auto &input : domains)

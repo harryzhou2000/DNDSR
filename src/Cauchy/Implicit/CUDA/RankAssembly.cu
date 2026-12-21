@@ -8,8 +8,17 @@ namespace DNDS::Cauchy::CUDA::Combined
         constexpr unsigned threads = 128;
         unsigned Grid(index n) { return unsigned(std::min<index>(65535, 1 + (n - 1) / threads)); }
         void Check() { DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "combined matrix launch failed"); }
+        __global__ void ClearBlocks(MatrixWriteRows blocks)
+        {
+            for (index i = index(blockIdx.x) * blockDim.x + threadIdx.x; i < blocks.RowCount(); i += index(gridDim.x) * blockDim.x)
+            {
+                const auto row = blocks[i];
+                for (index j = 0; j < row.size(); ++j)
+                    row[j] = 0;
+            }
+        }
         __global__ void GatherCells(SpanView<const index> rows, bool apply, VectorReadRows u, VectorReadRows b,
-                                    MatrixWriteRows means, MatrixWriteRows rhs, Flags<int> held, MatrixWriteRows diagonal, Blocks edges)
+                                    MatrixWriteRows means, MatrixWriteRows rhs, Flags<int> held, MatrixWriteRows diagonal)
         {
             for (index i = index(blockIdx.x) * blockDim.x + threadIdx.x; i < rows.size(); i += index(gridDim.x) * blockDim.x)
             {
@@ -25,10 +34,6 @@ namespace DNDS::Cauchy::CUDA::Combined
                 if (!apply)
                     for (index j = 0; j < n * n; ++j)
                         diagonal(row, j) = real(j / n == j % n);
-                // Includes all directed slots and structural reverse zeros.
-                for (index k = 0; k < edges.BlockNumber(row); ++k)
-                    for (index j = 0; j < n * n; ++j)
-                        edges(row, k)[j] = 0;
             }
         }
         __global__ void ScatterCells(SpanView<const index> rows, VectorReadRows x, MatrixWriteRows delta)
@@ -82,16 +87,32 @@ namespace DNDS::Cauchy::CUDA::Combined
                 }
         }
     }
-    void Clear(Runtime::ExecutionContext ctx, Flags<int> flag)
+    void Clear(Runtime::ExecutionContext ctx, Flags<int> flag, MatrixWriteRows blocks)
     {
-        DNDS_check_throw_info(cudaMemsetAsync(flag.data, 0, sizeof(int), Runtime::CUDAStream(ctx)) == cudaSuccess, "combined status reset failed");
+        const auto stream = Runtime::CUDAStream(ctx);
+        DNDS_check_throw_info(cudaMemsetAsync(flag.data, 0, sizeof(int), stream) == cudaSuccess, "combined status reset failed");
+        if (!blocks.RowCount())
+            return;
+        // The rank owns the complete off-diagonal allocation. Clear its
+        // directed and structural reverse entries once, independent of the
+        // sparse numbering. Preserve padding in other physical layouts.
+        if (blocks.kind == Runtime::RowLayoutKind::Table && blocks.stride == blocks.Width())
+        {
+            const auto bytes = size_t(blocks.RowCount()) * size_t(blocks.Width()) * sizeof(real);
+            DNDS_check_throw_info(cudaMemsetAsync(blocks.data, 0, bytes, stream) == cudaSuccess, "combined matrix reset failed");
+        }
+        else
+        {
+            ClearBlocks<<<Grid(blocks.RowCount()), threads, 0, stream>>>(blocks);
+            Check();
+        }
     }
     void Gather(Runtime::ExecutionContext ctx, SpanView<const index> rows, bool apply, VectorReadRows u, VectorReadRows b,
-                MatrixWriteRows means, MatrixWriteRows rhs, Flags<int> held, MatrixWriteRows diagonal, Blocks edges)
+                MatrixWriteRows means, MatrixWriteRows rhs, Flags<int> held, MatrixWriteRows diagonal)
     {
         if (!rows.size())
             return;
-        GatherCells<<<Grid(rows.size()), threads, 0, Runtime::CUDAStream(ctx)>>>(rows, apply, u, b, means, rhs, held, diagonal, edges);
+        GatherCells<<<Grid(rows.size()), threads, 0, Runtime::CUDAStream(ctx)>>>(rows, apply, u, b, means, rhs, held, diagonal);
         Check();
     }
     void Scatter(Runtime::ExecutionContext ctx, SpanView<const index> rows, VectorReadRows x, MatrixWriteRows delta)

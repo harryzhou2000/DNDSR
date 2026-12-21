@@ -1,5 +1,6 @@
 #include "Cauchy/Discretization/BoundaryFluxInput.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/PublicationPin.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Core/OperatorSchedule.hpp"
 #include "Cauchy/Core/TimeStageOperators.hpp"
@@ -390,7 +391,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(state.Space().Same(Metrics().Space()) && values._equationOrigin,
                               "equation auxiliary publication is missing or belongs to another path");
         const R::ExecutionContext context{state.Device(), nullptr};
-        const auto read = state.ReadWithGhost(context);
+        const auto unused = R::Completion::FromExternalCompletion(context);
+        const Detail::PublicationPin read(state.ReadWithGhost(context), unused);
         const auto &origin = *values._equationOrigin;
         DNDS_check_throw_info(origin.owner.lock().get() == _data.get() && origin.time == time, "equation auxiliary plan/time is stale");
         if (origin.boundary)
@@ -400,7 +402,7 @@ namespace DNDS::Cauchy
         origin.source.Check(state, true);
         for (index k = 0; k < index(origin.gradientInputs.size()); ++k)
         {
-            const auto read = origin.gradientInputs[k].Read(context);
+            const Detail::PublicationPin gradientRead(origin.gradientInputs[k].Read(context), unused);
             DNDS_check_throw_info(origin.gradientInputs[k].Version() == origin.gradientVersions[k][0] &&
                                       origin.gradientInputs[k].ShapeVersion() == origin.gradientVersions[k][1],
                                   "equation auxiliary gradient input changed");
@@ -414,7 +416,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(bool(stamp.storage) == bool(arrays[k]), "equation auxiliary selection changed");
             if (arrays[k])
             {
-                const auto pin = arrays[k]->Read(context);
+                const Detail::PublicationPin pin(arrays[k]->Read(context), unused);
                 DNDS_check_throw_info(stamp.storage == arrays[k]->SharedStorage() && stamp.version == arrays[k]->Version() && stamp.shape == arrays[k]->ShapeVersion(), "equation auxiliary output changed");
             }
         }
