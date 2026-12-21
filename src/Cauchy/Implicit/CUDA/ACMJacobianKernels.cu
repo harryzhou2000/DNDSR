@@ -45,25 +45,34 @@ namespace DNDS::Cauchy::CUDA
             for (index slot = index(blockIdx.x) * blockDim.x + threadIdx.x; slot < rows.RowCount(); slot += index(blockDim.x) * gridDim.x)
             {
                 const index cell = rows.RowAt(slot);
+                const index target = request.mapping.Row(cell);
+                if (target >= 0 && request.mapping && request.sourcePrepared)
+                    for (int j = 0; j < C * C; ++j)
+                        request.diagonal(target, j) = request.localSource(cell, j);
                 if (tight)
-                    status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(FixedRequest<C, Stencil>(request), request.stencil(0, 0), cell);
+                    status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(FixedRequest<C, Stencil>(request), request.stencil(0, 0), cell, request.mapping);
                 else
-                    status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(request, request.stencil(0, 0), cell);
+                    status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(request, request.stencil(0, 0), cell, request.mapping);
             }
         }
     }
     template <class Stencil>
     void PrepareACMFluxJacobian(R::ExecutionContext context, const ACMJacobianInputT<Stencil> &q, LocalRowSelection rows, ACMJacobianStatusRows status)
     {
-        const index cells = q.diagonal.RowCount(), width = q.input.owned.Width();
+        const index cells = q.input.owned.RowCount(), width = q.input.owned.Width();
         DNDS_check_throw_info(context.device.space == R::MemorySpace::CUDA && width >= 4 && width <= 6 &&
-                                  q.diagonal.Width() == width * width && q.input.owned.RowCount() == cells &&
+                                  q.diagonal.Width() == width * width && (q.mapping || q.diagonal.RowCount() == cells) &&
                                   q.input.ghost.Width() == width && q.offDiagonal.blockSize == width &&
-                                  q.offDiagonal.RowNumber() == cells && q.offDiagonal.values.Width() == width * width &&
+                                  q.offDiagonal.RowNumber() == q.diagonal.RowCount() && q.offDiagonal.values.Width() == width * width &&
                                   q.tau.RowCount() == cells && q.radius.Width() == 2 && q.tau.Width() == 1 &&
                                   status.RowCount() == cells && q.stencil.RowCount() == 1 &&
                                   (width == 4 || q.wallMean.RowCount() >= cells),
                               "invalid CUDA ACM Jacobian layout");
+        if (q.mapping && q.sourcePrepared)
+        {
+            q.localSource.ValidateDevice(context.device);
+            DNDS_check_throw_info(q.localSource.RowCount() == cells && q.localSource.Width() == width * width, "invalid mapped ACM source");
+        }
         R::ValidateViewDevices(context.device, q.input.owned, q.input.ghost, q.diagonal, q.offDiagonal, q.radius, q.tau, q.incoming, q.conditions.rows, q.stencil, status);
         DNDS_check_throw_info((q.profile == EquationPhysicsProfile::ACM && width == 4) ||
                                   (q.profile == EquationPhysicsProfile::ACMSA && width == 5) ||

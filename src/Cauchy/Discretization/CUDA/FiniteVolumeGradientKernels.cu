@@ -598,13 +598,13 @@ namespace DNDS::Cauchy::CUDA
                                   !CellKernelDetail::Aliases(cells, output.data),
                               "inactive gradient cell extent or alias differs");
         R::CheckKernelArgumentBudget<Cells, index, GradientOutput>();
-        if constexpr (!std::is_same_v<Cells, CFV::StoredFiniteVolumeCellView>)
-        {
-            if (!output.RowCount())
+        if constexpr (std::is_same_v<Cells, CFV::StoredFiniteVolumeCellView>)
+            if (!cells.active)
                 return;
-            ZeroInactive<<<Blocks(output.RowCount()), 128, 0, R::CUDAStream(context)>>>(cells, firstCell, output);
-            CheckLaunch();
-        }
+        if (!output.RowCount())
+            return;
+        ZeroInactive<<<Blocks(output.RowCount()), 128, 0, R::CUDAStream(context)>>>(cells, firstCell, output);
+        CheckLaunch();
     }
     template void ZeroInactiveGradientRows(R::ExecutionContext, CFV::StoredFiniteVolumeCellView, index, GradientOutput);
     template void ZeroInactiveGradientRows(R::ExecutionContext, CFV::CartesianFiniteVolumeCellView<2>, index, GradientOutput);

@@ -80,7 +80,7 @@ namespace DNDS::CFV
                         leases = std::make_shared<CartesianMetricRead<3>>(payload, context); }, data->payload);
                 data->Validate();
                 if (data->options.activity)
-                    activity.emplace(data->options.activity->AcquireRead(context));
+                    activity.emplace((data->placedActivity ? data->placedActivity : data->options.activity)->AcquireRead(context));
             }
             void Complete(R::Completion ready)
             {
@@ -154,7 +154,7 @@ namespace DNDS::CFV
                 _view = std::get<std::shared_ptr<Detail::CartesianMetricRead<3>>>(_source->leases)->View(payload); }, _source->data->payload);
         if (_source->activity)
         {
-            const auto active = _source->activity->HostView();
+            const auto active = _source->activity->View();
             std::visit([&](auto &view)
                        {
                 if constexpr (std::is_same_v<std::decay_t<decltype(view)>, FiniteVolumeHostView>)

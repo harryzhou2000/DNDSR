@@ -568,6 +568,8 @@ namespace DNDS::Cauchy
                 {
                     auto engine = compute.LockEngine();
                     localAMG->Apply(engine, compute, Ops::Owned(rhs), Ops::Owned(output));
+                    if (execution.projectCycle)
+                        execution.projectCycle(engine, compute, Ops::Owned(output));
                 }
                 else if (cpuAMG)
                 {

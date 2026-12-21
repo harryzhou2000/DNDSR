@@ -1,9 +1,11 @@
 #include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
 #include "Cauchy/Boundary/WallRaySearch.hpp"
+#include "Cauchy/Discretization/ImmersedColumns.hpp"
 #include <set>
 #include "Cauchy/Discretization/LimitedVRInternal.hpp"
 #include "Cauchy/Discretization/PerfectGasKernelPoint.hpp"
 #include "Cauchy/Config/CUDAKernelDefaults.hpp"
+#include "Cauchy/Implicit/JacobianGeometry.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
 
 namespace DNDS::Cauchy
@@ -67,6 +69,10 @@ namespace DNDS::Cauchy
         placed->metrics = _data->metrics.Placed(device, context);
         if (_data->shiftedWallSites)
             placed->shiftedWallSites.emplace(_data->shiftedWallSites->To(device, context));
+        if (_data->immersedColumns)
+            placed->immersedColumns = std::make_shared<ImmersedColumnPlan>(_data->immersedColumns->Placed(context));
+        if (_data->immersedObservations)
+            placed->immersedObservations = std::make_shared<const ImmersedObservations>(_data->immersedObservations->Placed(context));
         placed->preparedRANSWallTargets = _data->preparedRANSWallTargets.To(device, context);
         if (!_data->wallFunctionConstraintMasks.empty())
             placed->wallFunctionConstraintMasks = _data->wallFunctionConstraintMasks.CopyTo(device, context);
@@ -90,7 +96,7 @@ namespace DNDS::Cauchy
             options.retainHostPayloads = false;
             // Centered boundary consumers evaluate independently of the face
             // quadrature cache and therefore retain central moments/scale.
-            options.arbitraryPointSampling = _data->hasInterfaces ||
+            options.arbitraryPointSampling = _data->hasInterfaces || bool(_data->geometry.Activity()) || bool(_data->shiftedWallSites) ||
                                              _data->settings.numerics.reconstructionBoundaryFromPolynomial;
             options.basis = true;
             options.basisDerivativeOrder = 1;
@@ -121,6 +127,19 @@ namespace DNDS::Cauchy
                                   "requested CFV reconstruction kernel is unsupported on this device/build (legacy selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS)");
         }
         placed->stencil = _data->stencil.Placed(placed->metrics, context);
+        // Build symbolic incidence from the very same numerical rows that
+        // supplied the offsets. An inactive foreground row is empty even
+        // when its material cell has faces. Never reconstruct this map by
+        // downloading device offsets and joining them to material topology.
+        if (!_data->equation.IsACM())
+        {
+            const auto host = _data->stencil.Read();
+            const auto columns = _data->jacobianColumns->CopyColumns();
+            host.VisitTyped([&](const auto &view)
+                            { placed->placedJacobian = std::make_shared<JacobianGeometryStorage>(
+                                  placed->stencil.Read({device, nullptr}), columns, view.topology, view.jacobianOffsets,
+                                  !placed->hasRotatedFrames, context); });
+        }
         const auto moveField = [&](const auto &source, const char *name)
         {
             auto target = source.To(device, context);

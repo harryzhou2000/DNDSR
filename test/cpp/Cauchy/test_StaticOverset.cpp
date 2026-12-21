@@ -278,25 +278,7 @@ TEST_CASE("Static overset assembles one rank-local gas system through implicit s
 
 TEST_CASE("Static overset matches a three-dimensional shell across split Cartesian patches")
 {
-    auto input = T::Input(mpi.size, false, false);
-    input["domains"].erase(2);
-    input["treeOverset"]["foreground"].erase(1);
-    input["treeOverset"]["foreground"][0]["solidPoint"] = {0, 0, 0};
-    input["defaults"]["mesh"]["dimension"] = 3;
-    C::CartesianMeshSettings mesh;
-    mesh.origin = {-4, -4, -4};
-    mesh.side = 8;
-    mesh.baseSize = 1;
-    mesh.height = 7;
-    mesh.maximumLevel = 4;
-    mesh.periodicAxes = {true, true, true};
-    mesh.balance = "faceEdge";
-    C::CartesianSizeRegionSettings local;
-    local.region.center = {2., 0., 0.};
-    local.region.radius = .7;
-    local.size = .5;
-    mesh.sizeRegions.push_back(local);
-    input["domains"][0]["overrides"]["mesh"] = {{"kind", "cartesian"}, {"dimension", 3}, {"cartesian", mesh}};
+    auto input = T::ShellInput(mpi.size);
     C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::BoxShell);
     const auto &bg = simulation.GetDomain(0).Discretization();
     const auto &fg = simulation.GetDomain(1).Discretization();

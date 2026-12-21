@@ -599,6 +599,13 @@ namespace DNDS::Runtime
         std::lock_guard<std::mutex> lock(_state->mutex);
         return _state->mutationEpoch;
     }
+    bool Buffer::IsReadyForRead() const
+    {
+        if (!_state)
+            return false;
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        return !_state->failed && !_state->writer && !_state->pendingWriters;
+    }
     bool Buffer::IsIdle() const
     {
         if (!_state)

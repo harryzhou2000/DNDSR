@@ -191,6 +191,7 @@ namespace DNDS::Cauchy
         fv.Execute(state, *reconstruction, *workspace, _execution.Context(), FiniteVolumeEvaluation::Reconstruction(_state.time));
         _execution.Synchronize();
         const auto publication = fv.PublishInterfaceDonor(state, *reconstruction, *workspace, true);
-        return ImmersedObservations::Of(fv).Measure(fv, publication.SamplingInputs(0), body, workspace->immersedColumns.get());
+        return ImmersedObservations::Of(fv).Measure(fv, publication.SamplingInputs(0), body, workspace->immersedColumns.get(),
+                                                    _execution.ComputeStream().Context());
     }
 }

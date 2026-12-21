@@ -1,5 +1,10 @@
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Implicit/InterfaceLinearization.hpp"
+#include "Cauchy/Implicit/RankLinearGeometry.hpp"
+#include "Cauchy/Core/NumericalParticipants.hpp"
+#ifdef DNDS_USE_CUDA
+#    include "Cauchy/Implicit/ResidentRankAssembly.hpp"
+#endif
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
@@ -29,6 +34,7 @@ namespace DNDS::Cauchy
             std::vector<const index *> slotRows;
             std::vector<InterfaceSample> samples;
             std::optional<EquationDofs> increment;
+            std::shared_ptr<const RankLinearGeometry> geometry;
         };
 
         // Request each remote (domain, owned row) once per receiving rank.
@@ -72,13 +78,61 @@ namespace DNDS::Cauchy
             return R::RowTransferPlan::Known(context, owned, index(ghosts.size()), std::move(send), std::move(receive));
         }
 
-        R::TransferBinding Bind(const R::RowTransferPlan &route, Field &field)
+        R::TransferBinding Bind(const R::RowTransferPlan &route, Field &field, const NumericalParticipants &participants)
         {
-            return R::PayloadPlan(route, field.Owned().Layout(), field.Ghost().Layout(),
-                                  R::ElementSchema::Arithmetic<real>())
-                .Bind(field.Owned(), field.Ghost());
+            R::PayloadPlan payload(route, field.Owned().Layout(), field.Ghost().Layout(), R::ElementSchema::Arithmetic<real>());
+            if (!participants.UsesCUDA())
+                return payload.Bind(field.Owned(), field.Ghost());
+            R::TransferOptions options;
+            options.provider = participants.Provider();
+            return payload.Bind(field.Owned(), field.Ghost(), R::TransferTransport::DevicePacked, options);
         }
 
+        // Cross-domain interpolation is directed. Coarsening alone requires
+        // reciprocal owned graph edges. The reverse slot has no writer.
+        struct Strengths
+        {
+            std::map<std::pair<index, index>, real> area, weight;
+            std::vector<real> length;
+
+            std::vector<real> Close(std::vector<std::vector<index>> &columns)
+            {
+                const index n = columns.size();
+                for (const auto &[edge, a] : area)
+                {
+                    const auto [i, j] = edge;
+                    if (j >= n)
+                    {
+                        weight[edge] = a / length[i];
+                        continue;
+                    }
+                    auto value = 2 * a / (length[i] + length[j]);
+                    auto &x = weight[edge], &y = weight[{j, i}];
+                    x = y = std::max({x, y, value});
+                    columns[j].push_back(i);
+                }
+                std::vector<real> flat;
+                for (index i = 0; i < n; ++i)
+                {
+                    auto &row = columns[i];
+                    std::sort(row.begin(), row.end());
+                    row.erase(std::unique(row.begin(), row.end()), row.end());
+                    for (auto j : row)
+                    {
+                        const real value = weight.at({i, j});
+                        DNDS_check_throw_info(value > 0 && std::isfinite(value), "invalid combined AMG strength");
+                        if (j < n)
+                        {
+                            const auto back = weight.at({j, i});
+                            DNDS_check_throw_info(std::abs(value - back) <= 64 * std::numeric_limits<real>::epsilon() * std::max(value, back),
+                                                  "missing reciprocal combined strength");
+                        }
+                        flat.push_back(value);
+                    }
+                }
+                return flat;
+            }
+        };
     }
 
     struct RankLinearSystem::Data
@@ -90,6 +144,11 @@ namespace DNDS::Cauchy
         std::vector<RigidFrame> frames;
         ImplicitSettings controls;
         bool acm, extendedGas;
+        bool nccl, overlap, prepared = false;
+        std::optional<NumericalParticipants> participants;
+#ifdef DNDS_USE_CUDA
+        std::unique_ptr<ResidentRankAssembly> resident;
+#endif
         index width = 0, owned = 0;
         std::shared_ptr<LinearProblemContext> problem;
         std::optional<Field> rhs, means;
@@ -102,7 +161,9 @@ namespace DNDS::Cauchy
               donors(std::move(input)), controls(config.Domains().front().settings.implicit),
               acm(config.Domains().front().settings.equation.system == "incompressibleACM"),
               extendedGas(!acm && (config.Domains().front().settings.equation.rans.model != "none" ||
-                                   config.Domains().front().settings.equation.eos == "idealGasMixture"))
+                                   config.Domains().front().settings.equation.eos == "idealGasMixture")),
+              nccl(config.Domains().front().settings.execution.communication == "nccl"),
+              overlap(config.Domains().front().settings.execution.overlap)
         {
             for (const auto &domain : config.Domains())
                 frames.push_back(RigidMotion(domain.settings.motion, domain.settings.mesh.dimension).At(time));
@@ -119,6 +180,11 @@ namespace DNDS::Cauchy
             std::vector<Address> ghosts;
             std::vector<std::vector<index>> columns;
             std::vector<index> core;
+            const bool amgx = controls.linear.method == "amgx";
+            const auto device = domains.empty() ? R::Device::Host() : domains.front().state.Device();
+            participants.emplace(context, domains.empty() ? std::nullopt : std::optional<R::Device>{device}, nccl);
+            Strengths strengths;
+            std::vector<real> weights;
             context->LocalStage([&]
                                 {
                 for (size_t k = 0; k < domains.size(); ++k)
@@ -128,14 +194,18 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(input.state.ComponentNumber() == width,
                                           "incompatible rank-local domain matrix");
                     const auto &metrics = input.fv.Metrics();
-                    const auto read = metrics.AcquireRead();
-                    map.rows.assign(metrics.NumCell(), -1);
-                    read.VisitCells([&](const auto &view)
+                    if(!map.geometry)
                     {
-                        for (index i = 0; i < metrics.NumCell(); ++i)
-                            if (view.IsActive(i))
-                                map.rows[i] = owned++;
-                    });
+                        DNDS_check_throw_info(device==R::Device::Host(),"missing pre-placement rank geometry");
+                        map.geometry=std::make_shared<const RankLinearGeometry>(input.fv);
+                    }
+                    map.rows.assign(metrics.NumCell(), -1);
+                    for (index i=0;i<metrics.NumCell();++i)
+                        if(map.geometry->active.at(i))
+                        {
+                            map.rows[i]=owned++;
+                            if(amgx) strengths.length.push_back(map.geometry->length.at(i));
+                        }
                     map.increment.emplace(EquationDofOperations::NewVector(input.state));
                 }
                 columns.resize(owned);
@@ -174,16 +244,15 @@ namespace DNDS::Cauchy
                             other = column(placement.SimulationRank(domain, owner), domain, source);
                         }
                         columns[row] = map.slots[cell];
+                        if (amgx)
+                            for (size_t k=0;k<columns[row].size();++k)
+                                strengths.weight[{row,columns[row][k]}]=map.geometry->conductance.at(cell).at(k);
                     }
                     if (!fv.HasInterfaces())
                         continue;
                     const bool center = fv.Settings().numerics.reconstruction != "variational";
                     const auto points = center ? fv.BoundaryFaces() : fv.BoundaryPoints();
-                    const auto auxiliary = fv.AuxiliaryFaces();
-                    const auto read = fv.Metrics().AcquireRead();
                     std::vector<bool> assigned(points.size());
-                    read.VisitTyped([&](const auto &metric)
-                    {
                         for (const auto &edge : donors)
                         {
                             if (edge.receiver != domain || edge.center != center)
@@ -193,20 +262,24 @@ namespace DNDS::Cauchy
                             assigned[edge.packetRow] = true;
                             const auto row = map.rows.at(p.cell);
                             const auto target = column(edge.donorRank, edge.donor, edge.donorOwnedCell);
-                            const auto it = std::lower_bound(auxiliary.begin(), auxiliary.end(), p.face);
-                            DNDS_check_throw_info(row >= 0 && target != row && it != auxiliary.end() && *it == p.face,
+                            const auto &sample=map.geometry->samples.at(edge.packetRow);
+                            DNDS_check_throw_info(row >= 0 && target != row && sample.auxiliary>=0,
                                                   "invalid active interface face");
-                            const real weight = center ? metric.GetFaceArea(p.face) :
-                                metric.GetFaceWeight(metric.FaceQuadratureBegin(p.face) + p.quadrature);
+                            const real weight = sample.flux;
+                            if(amgx) strengths.area[{row,target}]+=sample.aggregation;
                             columns[row].push_back(target);
                             const auto &receiver = frames[domain];
                             const auto grid = receiver.GridVelocity(p.point);
-                            map.samples.push_back({row, target, -1, index(it - auxiliary.begin()),
+                            map.samples.push_back({row, target, -1, sample.auxiliary,
                                                    {p.normal, weight, grid, receiver.pose.rotation.transpose() * frames[edge.donor].pose.rotation}});
                         }
-                    });
                     for (size_t i = 0; i < points.size(); ++i)
                         DNDS_check_throw_info(points[i].interface == assigned[i], "missing interface derivative row");
+                }
+                if(amgx)
+                {
+                    weights=strengths.Close(columns);
+                    DNDS_check_throw_info(uint64_t(weights.size()+owned)<=uint64_t(INT32_MAX)/(width*width),"combined AmgX matrix exceeds int32");
                 }
                 for (index row = 0; row < owned; ++row)
                 {
@@ -223,6 +296,7 @@ namespace DNDS::Cauchy
                 };
                 for (auto &map : maps)
                 {
+                    map.geometry.reset();
                     for (size_t i = 0; i < map.rows.size(); ++i)
                         if (map.rows[i] >= 0)
                             for (auto &col : map.slots[i])
@@ -233,18 +307,53 @@ namespace DNDS::Cauchy
                     for (auto &sample : map.samples)
                         sample.slot = slot(sample.row, sample.column);
                 } });
-            const auto halo = BuildHalo(placement, maps, owned, ghosts);
+            auto halo = participants->Compact(BuildHalo(placement, maps, owned, ghosts));
+            LinearExecution execution;
             context->LocalStage([&]
                                 {
-                Algebra::DofSpace space(context, owned, ghosts.size(), "Cauchy combined active cells");
-                problem = std::make_shared<LinearProblemContext>(space, width, std::move(columns), std::move(core),
-                    DiagonalStorage::Block, OffDiagonalStorage::Assembled, R::Device::Host(), LinearSweepPartitions{},
-                    NonlinearDetail::ResolveMatrixStorage(controls.linear));
-                rhs.emplace(space, width);
-                means.emplace(space, width); });
-            meanHalo.emplace(Bind(halo, *means));
-            solver.emplace(problem, *rhs, [&](Field &field)
-                           { return Bind(halo, field); }, NonlinearDetail::ResolveLinear(controls));
+                                    if (!halo)
+                                        return;
+                                    Algebra::DofSpace space(participants->Context(), owned, ghosts.size(), "Cauchy combined active cells");
+                                    problem = std::make_shared<LinearProblemContext>(space, width, std::move(columns), std::move(core),
+                                                                                     DiagonalStorage::Block, OffDiagonalStorage::Assembled, device, LinearSweepPartitions{},
+                                                                                     NonlinearDetail::ResolveMatrixStorage(controls.linear));
+                                    rhs.emplace(space, width, 0, device);
+                                    means.emplace(space, width, 0, device);
+#ifdef DNDS_USE_CUDA
+                                    if (participants->UsesCUDA())
+                                    {
+                                        resident = std::make_unique<ResidentRankAssembly>(device, domains.size(), owned, width, domains.front().fv.Settings().execution.checkAccess);
+                                        if (amgx)
+                                        {
+                                            R::Array<real> host(R::RowLayout::Dense(weights.size(), 1));
+                                            if (!weights.empty())
+                                            {
+                                                auto write = host.Write();
+                                                std::copy(weights.begin(), weights.end(), write.BorrowData());
+                                            }
+                                            problem->SetGeometricWeights(host.To(device, resident->Context()));
+                                        }
+                                        for (size_t k = 0; k < domains.size(); ++k)
+                                        {
+                                            const auto &map = maps[local[k]];
+                                            std::vector<CUDA::Combined::Sample> samples;
+                                            for (const auto &s : map.samples)
+                                                samples.push_back({s.row, s.column, s.slot, s.auxiliary, s.geometry.Metric()});
+                                            resident->Place(k, map.rows, map.slots, std::move(samples), domains[k]);
+                                        }
+                                    }
+#endif
+                                });
+            context->LocalStage([&]
+                                {
+                if(!halo) return;
+#ifdef DNDS_USE_CUDA
+                if(resident) execution=resident->Execution(*participants,overlap,controls.collectiveChecks);
+#endif
+                meanHalo.emplace(Bind(*halo,*means,*participants));
+                solver.emplace(problem,*rhs,[&](Field &field){return Bind(*halo,field,*participants);},
+                               NonlinearDetail::ResolveLinear(controls),execution); });
+            prepared = true;
             donors = {};
         }
 
@@ -406,6 +515,11 @@ namespace DNDS::Cauchy
                                        std::vector<InterfaceDonorRow> rows, real stageTime)
         : _data(std::make_unique<Data>(config, placement, std::move(rows), stageTime)) {}
     RankLinearSystem::~RankLinearSystem() = default;
+    void RankLinearSystem::SetGeometry(index domain, std::shared_ptr<const RankLinearGeometry> geometry)
+    {
+        DNDS_check_throw_info(!_data->prepared && geometry, "rank geometry must precede graph publication");
+        _data->maps.at(domain).geometry = std::move(geometry);
+    }
 
     std::unique_ptr<RankLinearSystem> RankLinearSystem::WithDonors(
         const SimulationConfig &config, std::vector<InterfaceDonorRow> donors, real time) const
@@ -460,18 +574,40 @@ namespace DNDS::Cauchy
         auto &data = coupledStage == 1 && _endpoint ? *_endpoint : *_data;
         const auto context = data.placement.ControlContext();
         context->Preflight(domains.size() == data.local.size(), "rank correction membership changed");
-        if (!data.solver)
+        if (!data.prepared)
             data.Prepare(domains);
-        data.VisitDomains(domains, [&](const DomainLinearRows &input, const DomainMap &map)
-                          {
-            if (input.assemble)
-                input.assemble(*data.problem, JacobianAssemblyMap(input.fv, *data.problem, map.rows.data(), map.slotRows.data())); });
-        context->LocalStage([&]
-                            { data.FillRows(domains); });
-        data.meanHalo->Begin().Wait();
-        data.meanBytes += data.problem->Space().GhostRows() * data.problem->Components() * sizeof(real);
+#ifdef DNDS_USE_CUDA
         context->LocalStage([&]
                             {
+            if(data.resident) data.resident->Gather(domains,*data.means,*data.rhs,*data.problem); });
+#endif
+        data.VisitDomains(domains, [&](const DomainLinearRows &input, const DomainMap &map)
+                          {
+            if(!input.assemble) return;
+            const index *rows=map.rows.data();
+            const index *const *slots=map.slotRows.data();
+#ifdef DNDS_USE_CUDA
+            if (data.resident)
+            {
+                const auto k=&input-domains.data();
+                rows=data.resident->Rows(k);
+                slots=data.resident->Slots(k);
+            }
+#endif
+            input.assemble(*data.problem,JacobianAssemblyMap(input.fv,*data.problem,rows,slots)); });
+        context->LocalStage([&]
+                            { if (!data.participants->UsesCUDA()) data.FillRows(domains); });
+        if (!data.participants->UsesCUDA())
+            data.meanHalo->Begin().Wait();
+        if (data.problem)
+            data.meanBytes += data.problem->Space().GhostRows() * data.problem->Components() * sizeof(real);
+        context->LocalStage([&]
+                            {
+            if (!data.solver) return;
+#ifdef DNDS_USE_CUDA
+            if (data.resident) data.resident->Add(domains,*data.means,*data.meanHalo,*data.problem);
+            else
+#endif
             if (data.extendedGas)
                 data.AddExtendedGasInterfaces(domains);
             else if (data.width == 6)
@@ -480,10 +616,24 @@ namespace DNDS::Cauchy
                 data.AddInterfaces<4>(domains);
             else
                 data.AddInterfaces<5>(domains); });
-        const auto report = data.solver->Solve(*data.rhs);
-        context->Preflight(report.usable, "unusable rank-local correction");
+        Linear::LinearIterationReport report;
         context->LocalStage([&]
-                            { data.Scatter(domains); });
+                            {if(data.solver) report=data.solver->Solve(*data.rhs); });
+        context->Preflight(!data.solver || report.usable, "unusable rank-local correction");
+        context->LocalStage([&]
+                            {
+            if (!data.solver) return;
+#ifdef DNDS_USE_CUDA
+            if (data.resident)
+            {
+                const auto solution=data.solver->Solution();
+                for(size_t k=0;k<domains.size();++k)
+                    if(domains[k].apply)
+                        data.resident->Scatter(k,solution,*data.maps[data.local[k]].increment,domains[k].stream);
+                return;
+            }
+#endif
+            data.Scatter(domains); });
         data.VisitDomains(domains, [&](const DomainLinearRows &input, const DomainMap &map)
                           {
             if (input.apply)

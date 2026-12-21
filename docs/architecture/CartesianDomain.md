@@ -8,7 +8,7 @@ solid publication remain accessible through `PreparedDomainGeometry`.
 
 This page describes a stationary single domain with ACM or compressible
 equations. Every Cartesian domain has an activity publication, including
-the all-active case. In [TreeOverset](../guides/cauchy_multidomain.md#treeoverset-on-the-cpu)
+the all-active case. In [TreeOverset](../guides/cauchy_multidomain.md#treeoverset)
 the Cartesian background and the unstructured foregrounds both carry hole
 masks. That mode performs adaptation, transfer and reassembly together at
 an accepted time. Ordinary ownership redistribution below preserves the

@@ -1,4 +1,7 @@
 #include "ImmersedColumnKernels.hpp"
+#ifdef DNDS_USE_CUDA
+#    include "CUDA/ImmersedColumns.hpp"
+#endif
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
 #include "DNDS/Core/OMP.hpp"
 
@@ -20,15 +23,19 @@ namespace DNDS::Cauchy
     {
         R::PayloadPlan transfer(_plan->route, state.Layout(), R::ElementSchema::Arithmetic<real>());
         _means = R::Array<real>(transfer.DestinationLayout(), state.GetDevice());
-        _binding.emplace(transfer.Bind(state, _means, R::TransferTransport::Direct, std::move(options)));
+        _binding.emplace(transfer.Bind(state, _means, state.GetDevice() == R::Device::Host() ? R::TransferTransport::Direct : R::TransferTransport::DevicePacked, std::move(options)));
     }
 
     const R::Array<real> &ImmersedColumnWorkspace::Submit(R::EagerEngine &engine, const R::ExecutionStream &stream)
     {
-        auto transfer = _binding->SubmitAfter(engine, stream, stream.Record());
+        auto transfer = stream.Context().device == R::Device::Host() ? _binding->SubmitAfter(engine, stream, stream.Record()) : _binding->SubmitReady(engine, stream);
         transfer.EnqueueWait(stream);
         R::SubmitArrays(engine, stream, [gas = _gas](R::ExecutionContext context, auto columns, auto points, auto faces, auto means, auto matches, auto traces)
                         {
+#ifdef DNDS_USE_CUDA
+                if (context.device.space==R::MemorySpace::CUDA)
+                    return CUDA::EvaluateImmersedColumns(context,gas,columns,points,faces,means,matches,traces);
+#endif
                 DNDS_check_throw_info(context.device==R::Device::Host(),"immersed column backend unavailable");
                 OMP::ForRows(0,matches.RowCount(),[&](index i){
                     for (int j=0;j<6;++j) matches(i,j)=0;

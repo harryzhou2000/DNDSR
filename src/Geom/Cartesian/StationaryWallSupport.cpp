@@ -198,6 +198,16 @@ namespace DNDS::Geom::Cartesian
                 if (source.Primitive(i).bodyId == body)
                 {
                     const auto face = source.Geometry(i);
+                    // The root is convex and these facets are planar P1
+                    // simplices. Checking the owned vertices is sufficient
+                    // even for a long, concave body near one side of the root.
+                    for (int node=0;node<dim;++node)
+                    {
+                        Point<dim> point;
+                        std::copy_n(face.Coordinates().col(node).data(),dim,point.begin());
+                        for (const real x:mesh.Root().Normalized(point))
+                            DNDS_check_throw_info(x>0 && x<1,"stationary immersed surface touches or leaves a Cartesian root boundary");
+                    }
                     owned[i] = Q::PreparedSimplex::Prepare(Q::P1GeometryView(face.Type(), face.Coordinates().data(), dim));
                     ++data->counters.ownedFacets;
                 } });

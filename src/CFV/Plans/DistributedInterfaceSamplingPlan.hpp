@@ -133,7 +133,7 @@ namespace DNDS::CFV
                     metrics.emplace(reconstruction->Metrics());
                 map.Validate();
                 DNDS_check_throw_info(!map.HostOnly() || execution.device == Runtime::Device::Host(),
-                                      "volume overset sampling is CPU-only");
+                                      "donor route explicitly requires CPU evaluation");
                 DNDS_check_throw_info(bool(metrics) == map.HasLocalDonor(),
                                       "sampling donor-domain participation differs from the geometric map");
                 if (metrics)
@@ -187,6 +187,7 @@ namespace DNDS::CFV
         DistributedInterfaceSamplingPlan Placed(Runtime::Device, Runtime::ExecutionContext) const;
         /// Shared coupling owner for frontend input agreement, not a new namespace.
         std::shared_ptr<Runtime::CommunicationContext> Communication() const { return _data->returnRoute.Context(); }
+        const Runtime::RowTransferPlan &ReturnRoute() const { return _data->returnRoute; }
         void Validate() const
         {
             _data->map.Validate();

@@ -22,9 +22,9 @@ The same update policy schedules the local domains and coordinates acceptance.
 | Mode | Geometry and state during a step | Execution |
 |---|---|---|
 | Single unstructured or [static Cartesian](CartesianDomain.md) | Fixed topology. A Cartesian solid mask can disable rows. Static forcing uses a relaxation source. | CPU or supported single-domain CUDA profile |
-| Directed surface interfaces | Rigid poses change the projection between boundary patches. Each domain retains its cell set. | CPU, ordered rank subsets |
-| [TreeOverset](TreeOverset.md) | An unstructured foreground (FG) and a Cartesian background (BG) exchange volume samples at receiver faces. Each FG has its own BG connections. Hole masks and ownership stay fixed for the interval. | CPU, independent subsets or joint weighted SFC |
-| [Immersed wall](CartesianImmersedWall.md) | Fluid centers carry independent equations. Fixed walls use the owner polynomial. Moving walls use a projected extension and stage-specific masks. | One CPU domain. Stationary laminar ACM and perfect gas with direct P1 or VR. Motion uses Newtonian ACM and unlimited direct Green–Gauss P1. |
+| Directed surface interfaces | Rigid poses change the projection between boundary patches. Each domain retains its cell set. | CPU for motion. CPU or CUDA for stationary patches on ordered rank subsets. |
+| [TreeOverset](TreeOverset.md) | An unstructured foreground (FG) and a Cartesian background (BG) exchange volume samples at receiver faces. Each FG has its own BG connections. Hole masks and ownership stay fixed for the interval. | CPU for motion. CPU or CUDA for static independent subsets or joint weighted SFC. |
+| [Immersed wall](CartesianImmersedWall.md) | Fluid centers carry independent equations. Fixed walls use the owner polynomial. Moving walls use a projected extension and stage-specific masks. | One Cartesian domain. Stationary laminar ACM and perfect gas with direct P1 or VR on CPU or CUDA. Motion uses CPU Newtonian ACM and unlimited direct Green–Gauss P1. |
 
 **Moving fitted walls.** At an accepted time `PreparePhysicalInterval()`
 returns the available motion budget. When it expires, the simulation
@@ -286,9 +286,9 @@ frozen Jacobian action exactly, including rigid posing, and rejects incomplete
 or modified publication. `Interface/InterfaceCoupling` produces these packets
 using Geom distributed matching and CFV direct polynomial interpolation.
 
-The physical CPU multi-domain stage controller supports serial local domains
+The common multidomain stage controller supports serial local domains
 on shared ranks and concurrent local solves on disjoint/reversed communicator
-groups. Nonmembers hold descriptors/routes and no dummy mesh/field. The [multidomain guide](../guides/cauchy_multidomain.md) covers CPU placement,
+groups. Nonmembers hold descriptors/routes and no dummy mesh/field. The [multidomain guide](../guides/cauchy_multidomain.md) covers CPU and CUDA placement,
 stationary and moving FG/BG volume coupling and the automatic choice of
 rank-local corrections for supported implicit interface systems. For ordinary
 surface coupling, root `interfaces` entries select donor/receiver names and boundary zones, routing
@@ -712,7 +712,8 @@ fields, alias residual output to an input, or use escaped raw pointers. Keep MPI
 contexts and solver objects alive until operations finish and destroy them before
 MPI finalization on an MPI-permitted thread. This is coordinated error handling,
 not process-failure recovery. Mesh motion is rigid. Deforming ALE and
-GPU multidomain solves remain outside this contract.
+CUDA mesh motion remain outside this contract. See [stationary device
+execution](../guides/cauchy_multidomain.md#stationary-cuda-execution).
 
 See [checked execution](CheckedExecution.md) for the shared optional submission
 checker, alias/free fan-in, checked/unchecked policy boundaries and portable MPI.

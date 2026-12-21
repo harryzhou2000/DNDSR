@@ -130,8 +130,9 @@ namespace DNDS::Cauchy::CUDA::Detail
         const bool wall = !internal && condition.kind == BoundaryKind::NoSlipWall;
         const bool modelledWall = wall && condition.wallFunction != WallFunctionKind::Resolved;
         const bool interfaceFace = !internal && condition.kind == BoundaryKind::Interface;
-        const bool wallFluxState = wall && (controls.fluxPolicy.noRsOnWall || modelledWall);
-        const bool mirrorIsothermal = wall && condition.isothermal && controls.fluxPolicy.isothermalWallInviscidMirror && !wallFluxState;
+        const bool shifted = IsShifted(fields, sample);
+        const bool wallFluxState = !shifted && wall && (controls.fluxPolicy.noRsOnWall || modelledWall);
+        const bool mirrorIsothermal = !shifted && wall && condition.isothermal && controls.fluxPolicy.isothermalWallInviscidMirror && !wallFluxState;
         const auto wallVelocity = mirrorIsothermal ? PrepareWallVelocity(condition, sample.ownPoint, controls.frame) : Vector3{};
         RANSWallResult wallLaw{};
         bool hasWallLaw = false;
@@ -180,7 +181,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         else
         {
             right = left;
-            const auto status = BoundaryPointValues<Components>(geometry, parameters, controls, fields, sample, right.values, true);
+            const auto status = BoundaryPointValues<Components>(geometry, parameters, controls, fields, sample, right.values, true, &fallbacks);
             if (!status)
                 return status.At(sample.cell, sample.point);
         }
@@ -253,7 +254,16 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
         const auto grid = controls.frame.GridVelocity(sample.ownPoint);
         auto settings = controls.fluxPolicy.settings;
-        settings.dissipationScale = controls.fluxPolicy.DissipationAtFace(fields.centerViscosity, sample.cell, sample.other);
+        real donorShield = -1;
+        if (interfaceFace && controls.fluxPolicy.UsesDESDissipation())
+        {
+            if (sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.boundaryData.RowCount() || fields.boundaryData.Width() != 1)
+                return NumericalStatus{NumericalError::InvalidInput}.At(sample.cell, sample.point);
+            donorShield = fields.boundaryData(sample.boundaryPoint, 0);
+            if (!(donorShield >= 0 && donorShield <= 1))
+                return NumericalStatus{NumericalError::InvalidState}.At(sample.cell, sample.point);
+        }
+        settings.dissipationScale = controls.fluxPolicy.DissipationAtFace(fields.centerViscosity, sample.cell, sample.other, donorShield);
         if (controls.useStencil && controls.fluxPolicy.transverseSignal)
         {
             real jump = fields.waveJump(sample.cell, 0);
@@ -325,7 +335,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             else
             {
-                const real inverseDistance = wall && controls.fluxPolicy.noGRPOnWall ? 0 : 1 / sample.viscousDistance;
+                const real inverseDistance = !shifted && wall && controls.fluxPolicy.noGRPOnWall ? 0 : 1 / sample.viscousDistance;
                 auto vLeft = separateViscous ? leftViscous : left.values;
                 if (!internal && inverseDistance != 0)
                 {
@@ -339,7 +349,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                             vLeft = left.values;
                     }
                     rightViscous = vLeft;
-                    auto status = BoundaryPointValues<Components>(geometry, parameters, controls, fields, sample, rightViscous, false);
+                    auto status = BoundaryPointValues<Components>(geometry, parameters, controls, fields, sample, rightViscous, false, &fallbacks);
                     if (!status && separateViscous && wall && allowFallback && Physics::AllowsMeanFallback(status))
                     {
                         vLeft = left.values;
@@ -352,7 +362,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                 const auto &vRight = separateViscous || !internal ? rightViscous : right.values;
                 for (int j = 0; j < Components; ++j)
                 {
-                    face.values[j] = .5 * (left.values[j] + right.values[j]);
+                    face.values[j] = shifted ? vRight[j] : .5 * (left.values[j] + right.values[j]);
                     for (int d = 0; d < 3; ++d)
                         face.gradients[j][d] = .5 * (left.gradients[j][d] + right.gradients[j][d]) +
                                                sample.normal[d] * (vRight[j] - vLeft[j]) * inverseDistance;
@@ -370,14 +380,21 @@ namespace DNDS::Cauchy::CUDA::Detail
                         return status.At(sample.cell, sample.point);
                 }
                 const real distance = geometry.hasWall ? geometry.wallFaces(sample.face, sample.point - geometry.FaceBegin(sample.face)) : 0;
-                const auto diffusion = [&]() -> NumericalResult<std::array<real, Components>>
+                if constexpr (Components == 5)
+                    if (shifted && wall && !condition.isothermal)
+                    {
+                        const auto primitive = gas.PrimitiveGradient(face.Flow(), face.gradients);
+                        ShiftedWall::Insulate(fields.boundaryData[sample.boundaryPoint], primitive[4],
+                                              face.values[0] * gas.gasConstant / (gas.gamma - 1), face.gradients[4]);
+                    }
+                auto diffusion = [&]() -> NumericalResult<std::array<real, Components>>
                 {
                     if constexpr (std::is_same_v<FluxScalar, real>)
                     {
                         real viscosity = -1;
                         if constexpr (Components > 5)
                             viscosity = fields.centerViscosity.AtFace(sample.cell, sample.other);
-                        return face.Diffusion(parameters.physics, sample.normal, distance, wall && !condition.isothermal, viscosity);
+                        return face.Diffusion(parameters.physics, sample.normal, distance, !shifted && wall && !condition.isothermal, viscosity);
                     }
                     else
                     {
@@ -394,6 +411,9 @@ namespace DNDS::Cauchy::CUDA::Detail
                 }();
                 if (!diffusion)
                     return diffusion.status.At(sample.cell, sample.point);
+                if constexpr (Components == 5)
+                    if (shifted)
+                        ShiftedWall::ReplaceShearHeat(fields.boundaryData[sample.boundaryPoint], face.values, diffusion.value);
                 for (int j = 0; j < Components; ++j)
                     flux[j] -= diffusion.value[j];
                 if (controls.produceLow)

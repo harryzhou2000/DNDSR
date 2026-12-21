@@ -12,7 +12,7 @@ mpiexec -np 4 app/cauchy.exe --no-control ../cases/cauchy/cartesian/acm_immersed
 
 ## Scope
 
-Use one CPU Cartesian domain on the supplied communicator, in fixed
+Use one Cartesian domain on the supplied communicator, in fixed
 world axes. Specify analytical disks or spheres in `mesh.cartesian.solids`.
 A single embedded, consistently oriented P1 CGNS line loop or triangulated
 shell is also supported on a fixed tree via `mesh.cartesian.wall`. A stationary
@@ -29,15 +29,23 @@ these zones for the immersed bodies. The method is selected by
   variational P1 to P3. Select polynomial viscous gradients for diffusion.
   Slip constrains normal momentum. No slip constrains all components.
   For a perfect gas choose an adiabatic wall or a positive temperature.
-* `projected` retains the reference fit for stationary or moving no-slip
+* `projected` retains the CPU reference fit for stationary or moving no-slip
   walls. Use laminar Newtonian ACM with
 constant kinematic viscosity, no volumetric source and unlimited direct
 P1 Green–Gauss reconstruction. Set both `limiter` and `p1Limiter` to
 `none`. The [static body forcing](CauchyBodyForcing.md) and
 [static Cartesian contract](CartesianDomain.md) remain available separately.
-FAS, GPU execution, prescribed volumetric sources and simultaneous
-overset coupling are outside these CPU profiles. Moving walls require
-transient single-step integration.
+FAS, prescribed volumetric sources and simultaneous overset coupling
+are outside these profiles. Moving walls require transient single-step
+integration on CPU.
+
+For [stationary CUDA](../guides/cauchy_multidomain.md#stationary-cuda-execution)
+use `reconstruction` or `auto`. Setup places the same owner rows, wall
+sites, projection, basis and station routes as on CPU. The direct gradient
+or VR kernel applies the wall contribution. The flux kernel evaluates the
+shifted trace at the face. Equilibrium columns exchange candidate states
+on the chosen transport. Force and heat diagnostics evaluate the physical
+surface sites on device and return a reduced record per rank.
 
 ## Sizing and clearance
 

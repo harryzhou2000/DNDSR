@@ -290,8 +290,9 @@ namespace DNDS::Runtime
         /// False selects portable MPI's controller-side producer-readiness
         /// bridge. This is a provider capability, not a device-location test.
         bool SupportsStreamEnqueue() const { return bool(_provider); }
-        /// Common managed launch for CPU-visible input (MPI), or input already
-        /// ordered on the communication lane (native providers). Native launch
+        /// Common managed launch for CPU-visible input (ordinary MPI), or input
+        /// ordered on the communication lane (device packing or a native provider).
+        /// Native launch
         /// retains payload/provider owners through actual stream retirement.
         TransferOperation SubmitReady(EagerEngine &engine, const ExecutionStream &communication,
                                       bool callerValid = true) const;

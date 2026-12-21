@@ -8,6 +8,11 @@
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/State/MeanStateCheck.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
+#include "DNDS/Runtime/Execution/EagerArray.hpp"
+#include "DNDS/Runtime/Execution/EagerCopy.hpp"
+#ifdef DNDS_USE_CUDA
+#    include "Cauchy/Interface/CUDA/InterfacePacketKernels.hpp"
+#endif
 #include "Geom/Interface/BoundaryInterface.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -271,10 +276,12 @@ namespace DNDS::Cauchy
         input._layout = _data->boundaryLayout;
         if (_data->fluxPolicy.UsesDESDissipation() && HasInterfaces())
         {
-            DNDS_check_throw_info(Device() == R::Device::Host(), "interface DES shields require host execution");
             input._shields.emplace(BoundaryInputs::Shields{
-                R::Array<real>(R::RowLayout::Dense(input._layout->quadratureRows, 1)),
-                R::Array<real>(R::RowLayout::Dense(input._layout->faces.RowCount(), 1))});
+                R::Array<real>(R::RowLayout::Dense(input._layout->quadratureRows, 1), Device()),
+                R::Array<real>(R::RowLayout::Dense(input._layout->faces.RowCount(), 1), Device()),
+                {}});
+            if (Device() != R::Device::Host())
+                input._shields->invalid.emplace(R::RowLayout::Dense(1, 1), Device());
         }
         BeginBoundaryUpdate(input, stream);
         return input;
@@ -289,7 +296,18 @@ namespace DNDS::Cauchy
             input._property, input._admissibility);
         frozen._layout = input._layout;
         if (input._shields)
-            frozen._shields.emplace(BoundaryInputs::Shields{input._shields->quadrature.Clone(), input._shields->centers.Clone()});
+        {
+            const auto copy = [&](const R::Array<real> &source)
+            {
+                R::Array<real> destination(source.Layout(), Device());
+                auto buffer = destination.Storage();
+                R::CopyAsync(engine, lane, source.Storage(), buffer);
+                return destination;
+            };
+            frozen._shields.emplace(BoundaryInputs::Shields{copy(input._shields->quadrature), copy(input._shields->centers), {}});
+            if (Device() != R::Device::Host())
+                frozen._shields->invalid.emplace(R::RowLayout::Dense(1, 1), Device());
+        }
         frozen._consumerLayout = _data->boundaryLayout;
         frozen._publication = std::make_shared<BoundaryInputs::PublicationSlot>();
         EquationDofOperations::Copy(engine, lane, frozen._quadrature, input._quadrature);
@@ -342,6 +360,15 @@ namespace DNDS::Cauchy
             const auto lane = PacketStream(engine, Device(), stream);
             EquationDofOperations::Fill(engine, lane, input._quadrature, std::numeric_limits<real>::quiet_NaN());
             EquationDofOperations::Fill(engine, lane, input._faceCenters, std::numeric_limits<real>::quiet_NaN());
+            if (input._shields)
+                for (auto *array : {&input._shields->quadrature, &input._shields->centers})
+                    R::SubmitArrays(engine, lane, [](R::ExecutionContext context, auto values)
+                                    {
+#ifdef DNDS_USE_CUDA
+                        if (context.device.space==R::MemorySpace::CUDA)
+                            return CUDA::ClearShield(context,values);
+#endif
+                        for(index i=0;i<values.RowCount();++i) values(i,0)=std::numeric_limits<real>::quiet_NaN(); }, R::WriteAs<R::FixedRows<1>>(*array));
             if (!stream)
                 engine.Synchronize();
             return;
@@ -425,6 +452,19 @@ namespace DNDS::Cauchy
             };
             check(input._quadrature, false, input._quadratureCheck);
             check(input._faceCenters, true, input._faceCheck);
+#ifdef DNDS_USE_CUDA
+            if (input._shields)
+            {
+                auto &shields = *input._shields;
+                DNDS_check_throw_info(shields.invalid && input._layout->deviceFaces, "missing resident interface shield validation storage");
+                R::SubmitArrays(engine, lane, CUDA::CheckShield, R::ReadAs<R::FixedRows<1>>(*input._layout->deviceFaces),
+                                R::ReadAs<R::FixedRows<1>>(shields.quadrature), R::ReadAs<R::FixedRows<1>>(shields.centers),
+                                R::WriteAs<R::FixedRows<1>>(*shields.invalid));
+                lane.Record().WaitHost();
+                const auto host = shields.invalid->To(R::Device::Host(), lane.Context());
+                DNDS_check_throw_info(!host.Read().View()(0, 0), "invalid interface DES shield");
+            }
+#endif
             // A fully interior rank has no numerical checker to retire its
             // queued copies. Publish the final mutation versions on that lane.
             if (!input._quadrature.Space().OwnedRows() && !input._faceCenters.Space().OwnedRows())
@@ -441,7 +481,7 @@ namespace DNDS::Cauchy
         }
         BoundaryInputs::Publication publication{time, epoch};
         publication.sources = std::move(sources);
-        if (input._shields)
+        if (input._shields && Device() == R::Device::Host())
         {
             const auto q = input._shields->quadrature.Read(), c = input._shields->centers.Read();
             const auto faces = input._layout->faces.Read();
@@ -456,8 +496,9 @@ namespace DNDS::Cauchy
                 for (index j = 0; j < range.quadratureCount; ++j)
                     DNDS_check_throw_info(valid(q.View()(range.quadratureBegin + j, 0)), "invalid interface quadrature DES shield");
             }
-            publication.shieldVersions = {input._shields->quadrature.Version(), input._shields->centers.Version()};
         }
+        if (input._shields)
+            publication.shieldVersions = {input._shields->quadrature.Version(), input._shields->centers.Version()};
         Snapshot(input._quadrature, publication.versions, publication.shapes);
         Snapshot(input._faceCenters, publication.faceVersions,
                  publication.faceShapes);

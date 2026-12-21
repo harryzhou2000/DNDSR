@@ -56,16 +56,30 @@ namespace DNDS::Cauchy::Pressure
                 auto &labels = local.fragment;
                 labels.assign(owned, -1);
                 const auto adjacency = fv.JacobianColumns();
-                const auto read = metrics.AcquireRead();
-                read.VisitCells([&](auto cells)
-                                {
+                // This graph is built on the controller, including when the
+                // metric publication already lives on a CUDA device.
+                std::vector<uint8_t> active(owned, 1);
+                if (const auto *rows = metrics.OversetRows())
+                    for (auto cell : rows->inactive)
+                        active.at(cell) = 0;
+                else if (metrics.IsCartesian())
+                {
+                    const auto host = metrics.Placed(R::Device::Host(), {metrics.Device(), nullptr});
+                    const auto read = host.AcquireRead();
+                    read.VisitCells([&](auto cells)
+                                    {
+                        for (index i=0;i<owned;++i)
+                            active[i]=cells.IsActive(i); });
+                }
+                {
                     std::vector<index> work;
-                    for (index i=0; i<owned; ++i)
+                    for (index i = 0; i < owned; ++i)
                     {
-                        if (!cells.IsActive(i) || labels[i]>=0) continue;
+                        if (!active[i] || labels[i] >= 0)
+                            continue;
                         const index id = index(vertices.size());
                         auto &vertex = vertices.emplace_back();
-                        vertex.identity = {d,persistent.View()(i,0)};
+                        vertex.identity = {d, persistent.View()(i, 0)};
                         work.clear();
                         labels[i] = id;
                         work.push_back(i);
@@ -73,16 +87,17 @@ namespace DNDS::Cauchy::Pressure
                         {
                             const auto cell = work.back();
                             work.pop_back();
-                            vertex.identity.cell = std::min(vertex.identity.cell,persistent.View()(cell,0));
-                            for (auto other:adjacency[cell])
-                                if (other<owned && labels[other]<0)
+                            vertex.identity.cell = std::min(vertex.identity.cell, persistent.View()(cell, 0));
+                            for (auto other : adjacency[cell])
+                                if (other < owned && labels[other] < 0)
                                 {
-                                    DNDS_check_throw_info(cells.IsActive(other),"pressure stencil enters a hole");
-                                    labels[other]=id;
+                                    DNDS_check_throw_info(active[other], "pressure stencil enters a hole");
+                                    labels[other] = id;
                                     work.push_back(other);
                                 }
                         }
-                    } });
+                    }
+                }
                 const auto numbering = metrics.Cells().ReadNumbering();
                 for (index cell = 0; cell < owned; ++cell)
                     for (auto other : adjacency[cell])

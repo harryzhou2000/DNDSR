@@ -446,10 +446,9 @@ optional diagnostic checks.
 
 ### Multidomain correction
 
-Multidomain simulations require CPU execution on every domain. The root
-setting `linearCoupling` defaults to `auto`. It selects `rankLocal` for a
+The root setting `linearCoupling` defaults to `auto`. It selects `rankLocal` for a
 connected system with a common equation and schema, assembled
-block ILU, SGS or Jacobi, a supported implicit policy and common linear
+block Jacobi, CPU ILU or SGS, or CUDA AmgX, a supported implicit policy and common linear
 controls. Surface interfaces must refresh at `nonlinearIteration` cadence.
 TreeOverset refreshes at that cadence automatically. Single-domain, uncoupled
 and incompatible configurations resolve to `perDomain`. Read the concrete
@@ -498,6 +497,25 @@ All three use the same distributed operator and persistent halo, including
 ranks with zero rows. The zero-start first sweep has zero remote increments.
 Use at least two sweeps for off-rank increments to influence the correction.
 Linear reports on participating domains refer to the same solve.
+
+For stationary CUDA coupling the same graph binds a device gather,
+domain row and block-slot maps, interface accumulation and an increment
+scatter. An active local donor occupies an ordinary owned column.
+Off-rank columns use a common halo for the local domains. The assembled
+block Jacobi and AmgX iterations both apply the full directed matrix
+when forming a defect. The AmgX cycle acts on the owned principal block.
+Keep two or more outer corrections when remote increments matter.
+
+AmgX aggregation uses geometric strengths. Ordinary faces contribute
+area divided by center separation. For a receiver face distribute its
+area over donor samples in proportion to absolute quadrature weight.
+Sum repeated hits on each donor. For local pairs divide by the mean of
+the two volume-based lengths and use the larger directional strength
+in both directions. A missing physical reverse block gets a structural
+zero. For a remote donor use the receiver length and retain the directed
+halo entry. The signed physical flux weights are unchanged. Reusing the
+graph across nonlinear iterations still requires refreshing the matrix
+values. Held increments are projected out after a local correction.
 
 Nonlinear, linear and pMG sessions are move-only. Their mutable implementations
 reserve an operation-level exclusion ticket, outside numerical loops. The finest

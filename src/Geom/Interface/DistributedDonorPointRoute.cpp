@@ -65,7 +65,7 @@ namespace DNDS::Geom
                                       "incomplete selected donor ownership/identity");
                 DNDS_check_throw_info(match.receiverPoint.allFinite() && match.donorPoint.allFinite(), "nonfinite donor/query coordinates");
                 DNDS_check_throw_info(match.kind == DonorPointKind::SurfaceProjection || match.kind == DonorPointKind::VolumeContainment, "invalid donor match kind");
-                DNDS_check_throw_info(match.kind != DonorPointKind::VolumeContainment || (hostOnly && match.coordinateError), "volume route requires CPU placement and a coordinate error bound");
+                DNDS_check_throw_info(match.kind != DonorPointKind::VolumeContainment || match.coordinateError, "volume route requires a coordinate error bound");
                 if (match.coordinateError)
                     DNDS_check_throw_info(std::isfinite(*match.coordinateError) && *match.coordinateError >= 0, "invalid donor coordinate error");
                 peers[size_t(match.donorRank)].push_back(index(row));

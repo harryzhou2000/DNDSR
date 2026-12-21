@@ -1,6 +1,7 @@
 #pragma once
 
-#include "Cauchy/Physics/FlowState.hpp"
+#include "DNDS/Core/Types.hpp"
+#include <array>
 
 namespace DNDS::Cauchy
 {
@@ -19,7 +20,7 @@ namespace DNDS::Cauchy
     /// the instantaneous rotation center. 2D values are per unit depth.
     struct ImmersedLoads
     {
-        Vector3 pressureForce{}, viscousForce{}, moment{};
+        std::array<real, 3> pressureForce{}, viscousForce{}, moment{};
         real area = 0, maximumSpeed = 0;
         real minimumPressure = 0, maximumPressure = 0;
         real worstCondition = 0, maximumAmplification = 0;

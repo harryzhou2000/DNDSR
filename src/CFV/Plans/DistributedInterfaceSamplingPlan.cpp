@@ -12,7 +12,7 @@ namespace DNDS::CFV
     DistributedInterfaceSamplingPlan DistributedInterfaceSamplingPlan::Placed(R::Device device, R::ExecutionContext context) const
     {
         Validate();
-        DNDS_check_throw_info(!_data->map.HostOnly() || device == R::Device::Host(), "volume overset sampling is CPU-only");
+        DNDS_check_throw_info(!_data->map.HostOnly() || device == R::Device::Host(), "donor route explicitly requires CPU evaluation");
         DNDS_check_throw_info(context.device == (device == R::Device::Host() ? Device() : device), "sampling placement context differs");
         if (device == Device())
             return *this;
@@ -117,8 +117,15 @@ namespace DNDS::CFV
                     }
                     else
                     {
-                        DNDS_check_throw_info(context.device == R::Device::Host(), "Cartesian interface sampling requires CPU execution");
-                        CPU::EvaluateDirectDonors(request, metric);
+                        if (context.device == R::Device::Host())
+                            CPU::EvaluateDirectDonors(request, metric);
+#ifdef DNDS_USE_CUDA
+                        else
+                            CUDA::EvaluateDirectDonors(context, request, metric);
+#else
+                        else
+                            DNDS_check_throw_info(false, "CUDA donor sampling is not built");
+#endif
                     }
                 }); }, R::ReadAs<R::FixedRows<1>>(_data->cells), R::ReadAs<R::UniformTableRows>(input->mean.Owned()), R::ReadAs<R::UniformTableRows>(_data->points), R::ReadAs<R::UniformTableRows>(input->reconstructed->Owned()), R::WriteAs<R::UniformTableRows>(workspace.donorValues));
         }

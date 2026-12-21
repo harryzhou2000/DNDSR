@@ -78,6 +78,7 @@ namespace DNDS::Cauchy
         struct WallTables;
     }
     struct BoundaryOutputGeometry;
+    class JacobianGeometryStorage;
     struct FiniteVolume::Data
     {
         PreparedDomainGeometry geometry;
@@ -124,6 +125,7 @@ namespace DNDS::Cauchy
         /// One oriented mean-geometry face per cell incidence. Approximate
         /// Jacobians never traverse the RHS quadrature samples above.
         std::shared_ptr<const LinearPatternStorage> jacobianColumns;
+        std::shared_ptr<const JacobianGeometryStorage> placedJacobian;
         std::vector<int> boundaryZones;
         std::vector<BoundaryOutputRow> boundaryOutputRows;
         struct CopyableMutex

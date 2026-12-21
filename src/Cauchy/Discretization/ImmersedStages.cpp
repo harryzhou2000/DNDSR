@@ -312,13 +312,6 @@ namespace DNDS::Cauchy
                 if (wall->stationary)
                 {
                     const auto &surface = wall->bodies.front().surface;
-                    const auto [center, radius] = surface.BoundingBall(wall->At(time,context).front().pose);
-                    constexpr int dimension = std::tuple_size_v<decltype(space.Mesh().Root().origin)>;
-                    C::Point<dimension> p;
-                    std::copy_n(center.data(), dimension, p.begin());
-                    for (const auto x : space.Mesh().Root().Normalized(p))
-                        DNDS_check_throw_info(std::min(x, 1-x)*space.Mesh().Root().side > radius,
-                                              "immersed surface touches a Cartesian root boundary");
                     std::vector<uint8_t> fluid;
                     context->LocalStage([&] {
                         for (const auto &record : wall->stationary->Centers())

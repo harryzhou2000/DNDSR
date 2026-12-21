@@ -31,6 +31,7 @@ namespace DNDS::CFV::Detail
             GradientMethod method;
             LeastSquaresWeights leastSquares;
             real relativeCutoff;
+            ImmersedRowView immersed;
             explicit Arguments(const CartesianGradientView<dim> &view)
                 : cells(view.mesh.cellKeys), faces(view.mesh.faceKeys), signatures(view.signatures),
                   cellFaces(view.mesh.cellFaces), faceCells(view.mesh.faceCells), maps(view.mesh.parentMaps),
@@ -38,7 +39,7 @@ namespace DNDS::CFV::Detail
                   weights(view.weights), boundaries(view.boundaryFaces), root(view.mesh.root), periodic(view.mesh.periodic),
                   inverse(view.inverseAxes), ownedCells(view.mesh.ownedCells), localCells(view.mesh.localCells),
                   height(view.mesh.height), identity(view.identityAxes), radial(view.axisymmetric), method(view.method),
-                  leastSquares(view.leastSquares), relativeCutoff(view.relativeCutoff) {}
+                  leastSquares(view.leastSquares), relativeCutoff(view.relativeCutoff), immersed(view.immersed) {}
             DNDS_DEVICE_CALLABLE CartesianGradientView<dim> Expand() const
             {
                 CartesianGradientView<dim> result;
@@ -65,6 +66,7 @@ namespace DNDS::CFV::Detail
                 result.method = method;
                 result.leastSquares = leastSquares;
                 result.relativeCutoff = relativeCutoff;
+                result.immersed = immersed;
                 return result;
             }
         };

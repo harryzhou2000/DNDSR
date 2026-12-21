@@ -1100,8 +1100,15 @@ namespace DNDS::Runtime
         if (HasEmptyDirectPayload())
             return StartManaged(communication, engine.ChecksAccess(), callerValid, false, &engine);
         if (!_provider)
+        {
+            // A device pack is enqueued on the supplied stream. Its private
+            // tracking lane must import the producer event even though no
+            // host observation of the source is needed before posting receives.
+            if (engine.ChecksAccess() && _state && _state->transport == TransferTransport::DevicePacked)
+                return BeginChecked(communication, callerValid);
             return engine.ChecksAccess() ? BeginReadyChecked(communication, callerValid)
                                          : BeginReadyScheduled(communication, callerValid);
+        }
         DNDS_check_throw_info(callerValid, "native transfer caller validation failed");
         Enqueue(engine, communication);
         TransferOperation operation;
@@ -1114,7 +1121,7 @@ namespace DNDS::Runtime
         DNDS_check_throw_info(engine.Owns(communication), "transfer stream belongs to another runtime");
         try
         {
-            if (!_provider)
+            if (!_provider && (!_state || _state->transport != TransferTransport::DevicePacked))
             {
                 // Portable MPI posting (and empty-payload CUDA communication
                 // lanes waiting on non-CUDA producers) needs the producer

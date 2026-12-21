@@ -72,9 +72,9 @@ domain, this search misses that wall. Relative motion can also change which
 wall is nearest. Include this limitation when interpreting turbulence sources
 near a moving interface. The moving-disk SA/SST qualification covers wall-free transport.
 
-## TreeOverset on the CPU
+## TreeOverset
 
-Multidomain execution requires CPU kernels on every domain. Supply the
+Supply the
 simulation communicator and give each domain its ordered subset of ranks.
 Use the root `treeOverset` object for one Cartesian BG and one or more P1
 unstructured FGs. A zero `motionInterval` (the default) selects stationary
@@ -168,7 +168,7 @@ wall condition for fully exposed solid patches. The default BG receiver zone
 is 10001. Setup assigns interface conditions to receiver zones.
 
 Use the [implicit controls](../architecture/CauchyImplicit.md) for assembled
-ILU, SGS or Jacobi. The default `linearCoupling` value `auto` resolves to
+CPU ILU or SGS, CPU or CUDA block Jacobi, or CUDA AmgX. The default `linearCoupling` value `auto` resolves to
 `rankLocal` for supported implicit interface systems. It adds directed
 receiver-to-donor matrix blocks. Check the resolved root for the selected
 scope. Use explicit `rankLocal` to reject an incompatible setup, or
@@ -477,22 +477,67 @@ must include all pairwise score uncertainty in distance units. A loose
 bound can keep too much BG active near a wall. The swept-wall safety
 check and the actual old-donor check remain mandatory.
 
-## Single-domain CUDA halo exchanges and reductions
+## Stationary CUDA execution
 
-Each domain selects its halo transport with `execution.communication` and its
-numerical reduction backend with `execution.nonlinearReduction`. Set both to
-`"nccl"` for CUDA halo payloads and device all-reductions through NCCL.
-This setting requires a build with NCCL support. The reduction setting applies
-to residual norms, linear products, positivity statistics and state extrema.
-MPI remains available with `nonlinearReduction: "mpi"`.
+Use the same root, domain lists, mesh settings and boundary definitions as
+for CPU. All numerical domains share one execution backend and provider
+pair. Assign a distinct visible GPU to each participating MPI rank.
+Domains on that rank share the device. A rank outside every domain still
+takes part in control collectives. It needs no GPU for field work.
 
-Numerical operators bind resident results through `NumericalReductions::Bind`
-and submit on the producing stream or a dependent communication stream. The
-NCCL binding reduces device buffers directly. The MPI binding stages CUDA
-operands in pinned host buffers. Host decisions use the same domain interface
-through `Value` and `Reduce`. Mesh and communicator setup, inter-domain
-coordination and output can still call MPI. Transfer preflight and collective
-checks can also issue MPI calls when enabled.
+A static setup with directed patches, fitted coupling or one stationary
+immersed wall can use the following entries under `defaults`.
+
+```json
+{
+  "execution": {
+    "device": "cuda", "deviceOrdinal": 0,
+    "communication": "mpi-direct", "nonlinearReduction": "mpi",
+    "checkAccess": true
+  },
+  "implicit": {
+    "diagonal": "block", "jacobianAction": "assembled",
+    "linear": {"method": "jacobi", "iterations": 2, "stopping": "fixedCount"}
+  }
+}
+```
+
+Expose one device per rank before startup. Use CUDA-aware MPI for
+`mpi-direct`. For the NCCL build set both transport strings to `nccl`.
+Select the coupled AoS FP64 execution profile, caller-side communication
+progress and matching access checks. All ordinary equation, limiter and
+kernel restrictions still apply. Keep geometry fixed. Mesh motion, FAS
+and a mixed device group are unsupported. For AmgX select method
+`amgx` and set `linear.matrixStorage` to
+`{"indices":"int32","amgxStorage":"native"}` or choose `upload`.
+See [multidomain correction](../architecture/CauchyImplicit.md#multidomain-correction)
+for the difference between the physical and aggregation graphs.
+
+Mesh preparation, donor search and partitioning run on the host. The
+participant communicator translates simulation rank addresses once.
+Each refresh samples the current stage on the donor device, checks the
+whole equation state and substitutes the donor mean when a reconstructed
+volume sample is inadmissible. The shielding field uses its own mean
+samples. The receiver maps components and frames after data arrival.
+Input readiness includes the corresponding producer dependencies for
+both local copies and remote packets.
+
+Runtime keeps the address lists and payload buffers across refreshes.
+CUDA-aware MPI posts receives and sends packed device buffers after the
+producer event becomes ready. The calling thread progresses requests and
+unpack work. NCCL uses a common ordered sequence on the participating
+ranks and stream dependencies for readiness and consumption. Host MPI
+startup, validation, progress and final control decisions are still required.
+An MPI implementation may internally stage traffic. Verify transport
+behavior on the target machine before assuming direct network delivery.
+
+`NumericalReductions::Bind` uses NCCL device reductions or a CUDA-aware
+MPI reduce-scatter and reverse publication. For MPI each compact component
+has one owner and its arriving values are combined on device. This handles
+sum, min and max, including in-place operands. Control decisions use
+bounded host observations. Component pressure projection, state and
+interface packets stay on the device during the spatial update. Diagnostics,
+checkpointing and explicit field output have their own observation points.
 
 ## Mesh input and HDF archives
 

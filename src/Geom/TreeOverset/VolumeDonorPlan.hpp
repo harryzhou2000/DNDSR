@@ -302,7 +302,7 @@ namespace DNDS::Geom::TreeOverset
                 const auto retained = result->geometry;
                 result->routes.push_back(DistributedDonorPointRoute::Prepare(context, std::move(donorCells), std::move(matches), retained, [retained]
                                                                              { retained->active.Validate(); }, [epoch, domain, bodies](index row)
-                                                                             { return domain == bodies ? epoch.BackgroundCells().OwnedRouteCellId(row) : epoch.Snapshots()[domain]->cells.at(size_t(row)).persistentId; }, {domain, epoch.Id(), timeId, layoutId}, true));
+                                                                             { return domain == bodies ? epoch.BackgroundCells().OwnedRouteCellId(row) : epoch.Snapshots()[domain]->cells.at(size_t(row)).persistentId; }, {domain, epoch.Id(), timeId, layoutId}, false));
             }
             return VolumeDonorPlan(std::move(result));
         }

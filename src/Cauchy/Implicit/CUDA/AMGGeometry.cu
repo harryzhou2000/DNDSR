@@ -26,6 +26,8 @@ namespace DNDS::Cauchy::CUDA
                 const index begin = offsets(iCell, 0), end = offsets(iCell + 1, 0);
                 for (index slot = begin; slot < end; ++slot)
                     weights(slot, 0) = 0;
+                if (!s.IsActive(iCell))
+                    continue;
                 const auto faces = s.topology.CellFaces(iCell);
                 for (rowsize i = 0; i < faces.size(); ++i)
                 {
@@ -33,7 +35,7 @@ namespace DNDS::Cauchy::CUDA
                     const auto cells = s.topology.FaceCells(face);
                     const int side = s.topology.CellIsFaceBack(iCell, face, i) ? 0 : 1;
                     const index other = s.topology.CellFaceOther(iCell, face, i);
-                    if (other == UnInitIndex || other == iCell)
+                    if (other == UnInitIndex || other == iCell || !s.IsActive(other))
                         continue;
                     const index slot = s.columns(face, side);
                     if (cells[side] != iCell || other < 0 || slot < 0 ||

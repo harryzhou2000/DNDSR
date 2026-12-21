@@ -185,6 +185,7 @@ namespace DNDS::Cauchy
         const auto &geometry = fv.PreparedGeometry();
         const int degree = fv.Settings().numerics.reconstruction == "variational" ? fv.Settings().numerics.cfv.maxOrder : 1;
         const auto faces = fv.BoundaryFaces();
+        std::map<index, ImmersedCurvature> curvature;
         geometry.VisitSource([&](const auto &source)
                              {
             if constexpr (!std::is_same_v<std::decay_t<decltype(source)>,ssp<Geom::UnstructuredMesh>>)
@@ -203,7 +204,7 @@ namespace DNDS::Cauchy
                     if (degree>1 || !fv.Equation().IsACM()) return;
                     for (const auto &q:_sites)
                     {
-                        if (_curvature.count(q.cell)) continue;
+                        if (curvature.count(q.cell)) continue;
                         std::vector<std::pair<index,tPoint>> offsets;
                         for (auto f:grid.CellFaces(q.cell))
                         {
@@ -213,9 +214,10 @@ namespace DNDS::Cauchy
                         }
                         auto fit=ImmersedCurvature::Fit(dim,q.side,offsets);
                         for (auto &entry:fit.entries) entry.side=grid.CellSide(entry.neighbor);
-                        _curvature.emplace(q.cell,std::move(fit));
+                        curvature.emplace(q.cell,std::move(fit));
                     }
                 });
             } });
+        Pack(fv, curvature);
     }
 }

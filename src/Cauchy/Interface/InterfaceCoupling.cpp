@@ -7,6 +7,10 @@
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
+#include "Cauchy/Core/NumericalParticipants.hpp"
+#ifdef DNDS_USE_CUDA
+#    include "Cauchy/Interface/CUDA/InterfacePacketKernels.hpp"
+#endif
 #include <limits>
 #include <atomic>
 #include <map>
@@ -215,6 +219,16 @@ namespace DNDS::Cauchy
         {
             R::EagerEngine engine;
             R::ExecutionStream compute, communication;
+            // Each lane writes its own resident counter. Diagnostics is
+            // the sole host observation, after the refresh lease retires.
+            std::optional<R::Array<unsigned long long>> fallbacks;
+            index CountFallbacks() const
+            {
+                if (!fallbacks)
+                    return 0;
+                const auto host = fallbacks->To(R::Device::Host());
+                return index(host.Read().View()(0, 0));
+            }
             explicit ValueLane(bool checked, R::Device device, size_t workers)
                 : engine(workers, checked ? std::make_shared<R::AccessTrackingContext>() : nullptr)
             {
@@ -227,10 +241,60 @@ namespace DNDS::Cauchy
                 {
                     compute = engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal));
                     communication = engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal));
+                    R::Array<unsigned long long> count(R::RowLayout::Dense(1, 1));
+                    count.Write().View()(0, 0) = 0;
+                    fallbacks.emplace(count.To(device, compute.Context()));
                 }
             }
         };
         std::unique_ptr<ValueLane> checkedValues, uncheckedValues;
+        std::optional<NumericalParticipants> participants;
+        using PendingTransfers = std::vector<std::pair<index, R::TransferOperation>>;
+
+        void Bind(Connection::DonorField &field, const std::optional<R::RowTransferPlan> &route, std::string channel)
+        {
+            if (!route)
+                return;
+            const auto &source = field.workspace->donorValues;
+            R::PayloadPlan payload(*route, source.Layout(), field.values.Layout(), R::ElementSchema::Arithmetic<real>());
+            R::TransferOptions options;
+            options.channel = std::move(channel);
+            options.provider = participants->Provider();
+            const auto transport = participants->UsesCUDA() ? R::TransferTransport::DevicePacked : R::TransferTransport::Direct;
+            field.result.emplace(payload.Bind(source, field.values, transport, std::move(options)));
+        }
+        void Send(index receiver, Connection::DonorField &field, PendingTransfers &pending)
+        {
+            if (!field.result)
+                return;
+            auto &lane = Lane(receiver);
+            if (participants->UsesCUDA())
+            {
+                // Both prefixes are native CUDA events. The portable binding
+                // posts receives now, and sends after its pack event completes.
+                lane.communication.WaitFor(lane.compute.Record());
+                pending.emplace_back(receiver, field.result->SubmitReady(lane.engine, lane.communication));
+            }
+            else
+                pending.emplace_back(receiver, field.result->SubmitAfter(lane.engine, lane.communication, lane.compute.Record()));
+        }
+        void Await(PendingTransfers &pending)
+        {
+            if (participants->UsesCUDA() && !participants->Provider())
+            {
+                // FUNNELED MPI must drive all packed sends, even for a link
+                // whose receiver has not yet been visited on this rank.
+                bool ready;
+                do
+                {
+                    ready = true;
+                    for (auto &item : pending)
+                        ready = item.second.Test() && ready;
+                } while (!ready);
+            }
+            for (const auto &item : pending)
+                item.second.EnqueueWait(Lane(item.first).compute);
+        }
         std::vector<bool> receiverChecks;
         ValueLane &Lane(index receiver)
         {
@@ -240,6 +304,17 @@ namespace DNDS::Cauchy
                                 const std::shared_ptr<const AdmissibilityPolicy> &bounds)
         {
             auto &lane = Lane(connection.receiver);
+            if (lane.fallbacks)
+            {
+#ifdef DNDS_USE_CUDA
+                DNDS_check_throw_info(source.PhysicalFieldNumber() == 1 && route.fields.size() == 1, "CUDA overset sampling requires a combined donor field");
+                R::SubmitArrays(lane.engine, lane.compute, [bounds](R::ExecutionContext context, auto cells, auto mean, auto values, auto count)
+                                { CUDA::CheckVolumeRows(context, bounds->View(), cells, mean, values, count); }, R::ReadAs<R::FixedRows<1>>(route.donorCells), R::ReadAs<R::UniformTableRows>(source.CoupledField().Owned()), R::ReadWriteAs<R::UniformTableRows>(route.fields.front().workspace->donorValues), R::ReadWriteAs<R::FixedRows<1>>(*lane.fallbacks));
+                return;
+#else
+                DNDS_check_throw_info(false, "CUDA overset admission is unavailable");
+#endif
+            }
             std::vector<R::ArrayOperand<real, false, R::UniformTableRows>> means;
             std::vector<R::ArrayOperand<real, true, R::UniformTableRows>> samples;
             const auto &cells = route.donorCells;
@@ -280,15 +355,24 @@ namespace DNDS::Cauchy
         {
             auto &out = route.shield->workspace->donorValues;
             if (turbulenceField)
-                R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext, auto cells, auto turbulence, auto values)
+                R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext context, auto cells, auto turbulence, auto values)
                                 {
+#ifdef DNDS_USE_CUDA
+                        if (context.device.space == R::MemorySpace::CUDA)
+                            return CUDA::SampleShield(context,values,cells,turbulence);
+#endif
                         for (index i = 0; i < values.RowCount(); ++i)
                             values(i, 0) = turbulence(cells(i, 0), 1); }, R::ReadAs<R::FixedRows<1>>(route.donorCells), R::ReadAs<R::UniformTableRows>(*turbulenceField), R::WriteAs<R::FixedRows<1>>(out));
             else
                 // Bootstrap packets precede the first mean-gradient pass.
                 // Use the fully shielded RANS limit for that predictor.
-                R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext, auto values)
-                                { for (index i = 0; i < values.RowCount(); ++i) values(i, 0) = 1; }, R::WriteAs<R::FixedRows<1>>(out));
+                R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext context, auto values)
+                                {
+#ifdef DNDS_USE_CUDA
+                        if (context.device.space == R::MemorySpace::CUDA)
+                            return CUDA::SampleShield(context,values);
+#endif
+                        for (index i = 0; i < values.RowCount(); ++i) values(i, 0) = 1; }, R::WriteAs<R::FixedRows<1>>(out));
         }
 
         std::vector<std::optional<FiniteVolume>> discrete;
@@ -409,7 +493,7 @@ namespace DNDS::Cauchy
                 {
                     data.discrete[iDomain]=*localDomains[iDomain];
                     const auto &fv = *localDomains[iDomain];
-                    if (config.TreeOverset() && fv.Device() == R::Device::Host() &&
+                    if (config.TreeOverset() &&
                         (fv.Equation().HasRANS() || fv.Equation().HasMixture() || fv.Settings().numerics.positivity))
                         data.donorBounds[iDomain] = std::make_shared<AdmissibilityPolicy>(fv.PrepareAdmissibility(data.workers[iDomain]));
                     if(localDomains[iDomain]->HasInterfaces())
@@ -418,6 +502,11 @@ namespace DNDS::Cauchy
                         data.staging[iDomain]=localDomains[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.Lane(iDomain).compute);
                     }
                 } });
+        std::optional<R::Device> numericalDevice;
+        for (const auto &domain : localDomains)
+            if (domain)
+                numericalDevice = domain->Device();
+        data.participants.emplace(data.control, numericalDevice, config.Domains().front().settings.execution.communication == "nccl");
         for (const auto &settings : config.Interfaces())
         {
             Data::Connection connection;
@@ -650,7 +739,7 @@ namespace DNDS::Cauchy
         for (const auto &connection : _data->connections)
             result.queryPoints += connection.receiverRows.RowCount();
         result.changedDonors = _data->changedDonors;
-        index counts[4]{result.queryPoints, result.changedDonors, _data->remoteValueBytes, _data->meanFallbacks.load()};
+        index counts[4]{result.queryPoints, result.changedDonors, _data->remoteValueBytes, _data->meanFallbacks.load() + _data->checkedValues->CountFallbacks() + _data->uncheckedValues->CountFallbacks()};
         MPI::AllreduceInPlace<MPI::Reduction::Sum>(
             MPI::ContiguousView<index>{counts, std::size(counts)}, _data->mpi.comm);
         result.queryPoints = counts[0];
@@ -1024,28 +1113,33 @@ namespace DNDS::Cauchy
                             packet.QuadratureValues().CoupledField().Owned().RowCount(),
                             packet.FaceCenterValues().CoupledField().Owned().RowCount(),
                             data.Lane(connection.receiver).compute.Context());
+                    }
+                    const auto execution=data.Lane(connection.receiver).compute.Context();
+                    if (execution.device!=R::Device::Host())
+                    {
+                        route.donorCells=route.donorCells.To(execution.device,execution);
+                        if (data.usesShield[connection.receiver])
+                            route.receiverRows=route.receiverRows.To(execution.device,execution);
                     } });
+                const auto payloadRoute = data.participants->Compact(route.sampling->ReturnRoute());
                 for (index iField = 0;
                      iField < index(route.fields.size()); ++iField)
                 {
                     auto &field = route.fields[size_t(iField)];
-                    field.result = route.sampling->BindResult(
-                        *field.workspace, field.values,
-                        R::TransferMode::Persistent,
-                        "cauchy-interface-" +
-                            std::to_string(connection.protocol) + "-slot-" +
-                            std::to_string(epoch.coupledStage) + "-field-" +
-                            std::to_string(iField));
+                    data.Bind(field, payloadRoute,
+                              "cauchy-interface-" +
+                                  std::to_string(connection.protocol) + "-slot-" +
+                                  std::to_string(epoch.coupledStage) + "-field-" +
+                                  std::to_string(iField));
                 }
                 if (data.usesShield[connection.receiver])
                 {
                     DNDS_check_throw_info(data.usesShield[connection.donor], "DES interface needs a donor with DES shielding enabled");
                     auto &shield = route.shield.emplace();
                     shield.workspace = route.sampling->BuildWorkspace(1);
-                    shield.values = R::Array<real>(R::RowLayout::Dense(route.receiverRows.RowCount(), 1));
-                    shield.result = route.sampling->BindResult(
-                        *shield.workspace, shield.values, R::TransferMode::Persistent,
-                        "cauchy-des-shield-" + std::to_string(connection.protocol) + "-slot-" + std::to_string(epoch.coupledStage));
+                    shield.values = R::Array<real>(R::RowLayout::Dense(route.receiverRows.RowCount(), 1), route.sampling->Device());
+                    data.Bind(shield, payloadRoute,
+                              "cauchy-des-shield-" + std::to_string(connection.protocol) + "-slot-" + std::to_string(epoch.coupledStage));
                 }
                 route.poses = std::make_pair(donorPose, receiverPose);
             }
@@ -1076,26 +1170,14 @@ namespace DNDS::Cauchy
                 // the identical route, never extrapolate it as a flow DOF.
                 auto &lane = data.Lane(connection.receiver);
                 Data::SampleShield(lane, route, publication && publication->_turbulence ? &*publication->_turbulence : nullptr);
-                transfers.emplace_back(connection.receiver, route.shield->result->SubmitAfter(
-                                                                lane.engine, lane.communication, lane.compute.Record()));
+                data.Send(connection.receiver, *route.shield, transfers);
                 data.remoteValueBytes += route.remoteRows * sizeof(real);
             }
             data.remoteValueBytes += route.remoteRows * connection.donorDescriptor.at(0) * sizeof(real);
             for (auto &field : route.fields)
-            {
-                auto &lane = data.Lane(connection.receiver);
-                // Transfer owns the provider-specific producer readiness bridge.
-                // Portable MPI observes CUDA/worker completion on this controller;
-                // a stream-native binding would import the same event directly.
-                transfers.emplace_back(connection.receiver,
-                                       field.result->SubmitAfter(lane.engine, lane.communication, lane.compute.Record()));
-            }
+                data.Send(connection.receiver, field, transfers);
         }
-        // Post all connections before waiting for any receiver. On current
-        // CUDA-aware MPI, EnqueueWait progresses on the permitted host thread;
-        // CPU workers and native providers consume the completion event normally.
-        for (const auto &transfer : transfers)
-            transfer.second.EnqueueWait(data.Lane(transfer.first).compute);
+        data.Await(transfers);
         for (auto &connection : data.connections)
         {
             auto &route = connection.stageRoutes.at(state->epoch.coupledStage);
@@ -1139,8 +1221,12 @@ namespace DNDS::Cauchy
                 if (route.shield)
                 {
                     DNDS_check_throw_info(packet._shields, "missing interface shield destinations");
-                    R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext, auto rows, auto values, auto q, auto f)
+                    R::SubmitArrays(lane.engine, lane.compute, [](R::ExecutionContext context, auto rows, auto values, auto q, auto f)
                                     {
+#ifdef DNDS_USE_CUDA
+                        if (context.device.space == R::MemorySpace::CUDA)
+                            return CUDA::ScatterShield(context,rows,values,q,f);
+#endif
                         for (index i = 0; i < rows.RowCount(); ++i)
                         {
                             const auto target = rows(i, 0);

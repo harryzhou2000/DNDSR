@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Config/LocalRows.hpp"
 #include "Cauchy/Discretization/EquationPhysicsProfile.hpp"
 
@@ -41,6 +42,8 @@ namespace DNDS::Cauchy::CUDA
         RigidFrameParameters frame;
         LinearReadRows incoming;
         bool sourcePrepared = false;
+        JacobianAssemblyMap mapping{};
+        VectorReadRows localSource{};
     };
     using ACMJacobianInput = ACMJacobianInputT<FiniteVolumeStencilView>;
     using ACMJacobianStatusRows = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;

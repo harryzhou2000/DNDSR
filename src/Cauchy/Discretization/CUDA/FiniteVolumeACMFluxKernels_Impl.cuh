@@ -23,6 +23,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<C, C>> incoming;
         Pair<C *(M ? M : D)> reconstruction, viscousData;
         CellCenterViscosityView centerViscosity;
+        RHSInput boundaryData;
     };
 
     template <int C, class Fields, class Output, class Geometry>
@@ -33,6 +34,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         const auto &physics = geometry.acm(0, 0);
         index unusedFallbacks = 0;
         const auto sample = geometry.FaceSample(iFace, entry);
+        const bool shifted = IsShifted(fields, sample);
         ACM::KernelPoint<C> left, right;
         std::array<real, C> leftViscous{}, rightViscous{};
         const bool separateViscous = controls.viscous && controls.distinctViscous && !controls.primitiveGradient;
@@ -98,7 +100,13 @@ namespace DNDS::Cauchy::CUDA::Detail
                         return NumericalStatus{NumericalError::InvalidInput}.At(sample.cell, entry);
                     omega = physics.flow.kinematicViscosity * Physics::RANS::kWallOmegaCoeff / sqr(distance);
                 }
-            if (kind == BoundaryKind::Interface)
+            if (shifted)
+            {
+                const auto status = ShiftTrace(controls, fields, sample, right.values, true);
+                if (!status)
+                    return status.At(sample.cell, entry);
+            }
+            else if (kind == BoundaryKind::Interface)
             {
                 if (sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())
                     return NumericalStatus{NumericalError::InvalidInput}.At(sample.cell, entry);
@@ -110,15 +118,23 @@ namespace DNDS::Cauchy::CUDA::Detail
             if (controls.viscous && kind != BoundaryKind::SlipWall)
             {
                 const auto &vLeft = separateViscous ? leftViscous : left.values;
-                if (separateViscous && kind != BoundaryKind::Interface)
+                if (shifted)
+                {
+                    rightViscous = vLeft;
+                    const auto status = ShiftTrace(controls, fields, sample, rightViscous, false);
+                    if (!status)
+                        return status.At(sample.cell, entry);
+                }
+                else if (separateViscous && kind != BoundaryKind::Interface)
                 {
                     if (!ACM::ExteriorAt(physics.flow, kind, vLeft, bc, sample.normal, sample.ownPoint, controls.frame, rightViscous, C, omega))
                         return NumericalStatus{NumericalError::UnsupportedRequest}.At(sample.cell, entry);
                 }
                 else
                     rightViscous = right.values;
-                for (int j = 0; j < C; ++j)
-                    rightViscous[j] = ACM::PenaltyFaceValue(kind, vLeft[j], rightViscous[j]);
+                if (!shifted)
+                    for (int j = 0; j < C; ++j)
+                        rightViscous[j] = ACM::PenaltyFaceValue(kind, vLeft[j], rightViscous[j]);
             }
         }
         std::array<real, C> flux{};
@@ -142,7 +158,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             const real inverseDistance = 1 / sample.viscousDistance;
             for (int j = 0; j < C; ++j)
             {
-                face.values[j] = .5 * (left.values[j] + right.values[j]);
+                face.values[j] = shifted ? vRight[j] : .5 * (left.values[j] + right.values[j]);
                 for (int d = 0; d < 3; ++d)
                     face.gradients[j][d] = .5 * (left.gradients[j][d] + right.gradients[j][d]) +
                                            sample.normal[d] * (vRight[j] - vLeft[j]) * inverseDistance;
@@ -362,6 +378,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         if (launch.fields.hasIncoming)
             fields.incoming = Runtime::ProjectKernelView<State>(launch.fields.incoming.DynamicView());
         fields.centerViscosity = launch.fields.centerViscosity;
+        fields.boundaryData = launch.fields.boundaryData;
         if (modal || (!controls.firstOrder && controls.linear))
         {
             fields.reconstruction = ProjectRHSField<Coefficients>(launch.fields.reconstruction);

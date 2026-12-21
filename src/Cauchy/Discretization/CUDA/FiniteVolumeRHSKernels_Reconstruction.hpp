@@ -2,9 +2,72 @@
 
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels.hpp"
 #include "Cauchy/Discretization/RANSReconstruction.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 
 namespace DNDS::Cauchy::CUDA::Detail
 {
+    template <class Fields>
+    DNDS_DEVICE_CALLABLE bool IsShifted(const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample)
+    {
+        return sample.other == UnInitIndex && sample.boundaryPoint >= 0 &&
+               sample.boundaryPoint < fields.boundaryData.RowCount() && fields.boundaryData.Width() == ShiftedWall::Width &&
+               fields.boundaryData(sample.boundaryPoint, ShiftedWall::Law) >= 0;
+    }
+
+    template <class Fields>
+    DNDS_DEVICE_CALLABLE real Coefficient(const Fields &fields, index cell, int j, bool viscous)
+    {
+        if constexpr (Fields::separate_roles)
+        {
+            if constexpr (Fields::static_modes == 0)
+                return viscous ? fields.viscousGradients(cell, j) : fields.gradients(cell, j);
+            else
+                return viscous ? fields.viscousCoefficients(cell, j) : fields.coefficients(cell, j);
+        }
+        else
+            return viscous ? fields.viscousData(cell, j) : fields.reconstruction(cell, j);
+    }
+
+    /// Evaluate P(B) in exactly the coefficient variant in use at F.
+    /// The wall site already carries a physical offset or mean-free basis.
+    template <class Fields, size_t C>
+    DNDS_DEVICE_CALLABLE NumericalStatus ShiftTrace(const RHSKernelControls &controls, const Fields &fields,
+                                                    const FiniteVolumeDetail::SampleRecord &sample,
+                                                    std::array<real, C> &values, bool exterior, index *fallbacks = nullptr)
+    {
+        if constexpr (C != 4 && C != 5)
+            return {NumericalError::UnsupportedRequest, 6260};
+        else
+        {
+            const auto site = fields.boundaryData[sample.boundaryPoint];
+            const bool viscous = !exterior && controls.distinctViscous && !controls.primitiveGradient;
+            const int count = controls.firstOrder ? 0 : controls.direct ? (controls.linear ? controls.dimension : 0)
+                                                                        : controls.modes;
+            for (int attempt = 0; attempt < 2; ++attempt)
+            {
+                ShiftedWall::State wall{}, face{};
+                for (int c = 0; c < int(C); ++c)
+                {
+                    face[c] = values[c];
+                    wall[c] = fields.mean(sample.cell, c);
+                    if (!attempt)
+                        for (int j = 0; j < count; ++j)
+                            wall[c] += Coefficient(fields, sample.cell, c * count + j, viscous) * site[ShiftedWall::Basis + j];
+                }
+                if (ShiftedWall::Apply(site, wall, face, exterior))
+                {
+                    for (int c = 0; c < int(C); ++c)
+                        values[c] = face[c];
+                    return {};
+                }
+                if (attempt || !(controls.positivity || controls.faceFallback))
+                    break;
+                if (fallbacks)
+                    ++*fallbacks;
+            }
+            return {NumericalError::InvalidState, 6262};
+        }
+    }
     template <int Components, class Fields>
     DNDS_DEVICE_CALLABLE void MeanPoint(const Fields &fields, index iCell, PerfectGasKernelPoint<Components> &point) noexcept
     {
@@ -79,29 +142,9 @@ namespace DNDS::Cauchy::CUDA::Detail
             // gradients versus modal coefficients). Select scalar values,
             // without decaying either typed view back to a dynamic policy.
             const auto coefficient = [&](int j)
-            {
-                if constexpr (Fields::separate_roles)
-                {
-                    if constexpr (Fields::static_modes == 0)
-                        return fields.gradients(iCell, j);
-                    else
-                        return fields.coefficients(iCell, j);
-                }
-                else
-                    return fields.reconstruction(iCell, j);
-            };
+            { return Coefficient(fields, iCell, j, false); };
             const auto viscous = [&](int j)
-            {
-                if constexpr (Fields::separate_roles)
-                {
-                    if constexpr (Fields::static_modes == 0)
-                        return controls.distinctViscous ? fields.viscousGradients(iCell, j) : fields.gradients(iCell, j);
-                    else
-                        return controls.distinctViscous ? fields.viscousCoefficients(iCell, j) : fields.coefficients(iCell, j);
-                }
-                else
-                    return controls.distinctViscous && !controls.primitiveGradient ? fields.viscousData(iCell, j) : fields.reconstruction(iCell, j);
-            };
+            { return Coefficient(fields, iCell, j, controls.distinctViscous && !controls.primitiveGradient); };
             if (direct)
             {
                 const auto position = ParentPoint(geometry, sample, other);
@@ -244,6 +287,14 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                                         const FlowState &inside, bool exterior) noexcept
     {
         const auto &condition = geometry.conditions(sample.zoneSlot, 0);
+        if (IsShifted(fields, sample))
+        {
+            auto result = inside;
+            const auto status = ShiftTrace(controls, fields, sample, result, exterior);
+            if (!status)
+                return status;
+            return result;
+        }
         if (condition.kind == BoundaryKind::Interface)
         {
             if (!fields.hasIncoming || sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())
@@ -260,9 +311,11 @@ namespace DNDS::Cauchy::CUDA::Detail
     DNDS_DEVICE_CALLABLE NumericalStatus BoundaryPointValues(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                              const RHSKernelControls &controls,
                                                              const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample,
-                                                             std::array<real, Components> &values, bool exterior) noexcept
+                                                             std::array<real, Components> &values, bool exterior, index *fallbacks = nullptr) noexcept
     {
         const auto &condition = geometry.conditions(sample.zoneSlot, 0);
+        if (IsShifted(fields, sample))
+            return ShiftTrace(controls, fields, sample, values, exterior, fallbacks);
         if (condition.kind == BoundaryKind::Interface)
         {
             if (!fields.hasIncoming || sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())

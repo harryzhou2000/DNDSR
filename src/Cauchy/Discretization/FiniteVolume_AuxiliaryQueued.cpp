@@ -170,6 +170,11 @@ namespace DNDS::Cauchy
                     result.cartesianLengthKeys = view.metric.Geometry().mesh.cellKeys;
                     result.cartesianLengthSide = view.metric.worldExtentFactor * view.metric.Geometry().mesh.root.side;
                     result.cartesianLevelColumn = data->metrics.Dimension();
+                }
+                else if (view.metric.active)
+                {
+                    result.activity={view.metric.active,nullptr,view.metric.NumCellProc(),1,1,nullptr,R::RowLayoutKind::Table,owner.Device()};
+                    result.hasActivity=true;
                 } });
             return result;
         }

@@ -96,7 +96,7 @@ namespace DNDS::Cauchy
         if (owner->metrics.Device() != R::Device::Host())
         {
             DNDS_check_throw_info(!faceOutput, "queued CUDA RHS currently publishes its workspace face-flux array");
-            SubmitDeviceRHS(engine, stream, state, output, region, time, auxiliary, incoming);
+            SubmitDeviceRHS(engine, stream, state, output, region, time, auxiliary, incoming, incomingShield);
             return {};
         }
         DNDS_check_throw_info(!fixedFlowRHS || (state.PhysicalFieldNumber() == 1 && output.PhysicalFieldNumber() == 1 &&

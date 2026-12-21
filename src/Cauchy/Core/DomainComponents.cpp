@@ -1,4 +1,5 @@
 #include "Cauchy/Core/DomainComponents.hpp"
+#include "Cauchy/Implicit/RankLinearGeometry.hpp"
 #include "Cauchy/IO/BoundaryName.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
@@ -182,6 +183,8 @@ namespace DNDS::Cauchy
                 // This is an explicit setup transfer, never a loop fallback.
                 DNDS_check_throw_info(state.accepted.CoupledField().Owned().Layout().Kind() == R::RowLayoutKind::Table,
                                       "CUDA domain placement requires combined AoS state");
+                if (problem.finiteVolume.Settings().rankLocalLinear)
+                    problem.linearGeometry = std::make_shared<const RankLinearGeometry>(problem.finiteVolume);
                 auto placed = problem.finiteVolume.Placed(where.device, where);
                 auto field = placed.Metrics().BuildField(state.accepted.CoupledField().Owned().Layout(), where.device);
                 field.Owned().CopyFrom(state.accepted.CoupledField().Owned(), where).Wait();

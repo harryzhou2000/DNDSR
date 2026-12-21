@@ -108,7 +108,9 @@ namespace DNDS::Cauchy
                 const auto &field = fields[iField];
                 for (const auto *array : {&state.PhysicalField(iField).Owned(), &state.PhysicalField(iField).Ghost(),
                                           &field.Owned(), &field.Ghost()})
-                    DNDS_check_throw_info(array->Storage().IsIdle(), "mean gradient publication requires a completed segment");
+                    // The spatial event retires all producers. A later
+                    // residual consumer can still hold a read reservation.
+                    DNDS_check_throw_info(array->Storage().IsReadyForRead(), "mean gradient publication requires completed producers");
             }
             origin.emplace(state.NumericAlias());
             time = queuedTime;

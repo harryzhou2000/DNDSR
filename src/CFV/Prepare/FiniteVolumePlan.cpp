@@ -505,11 +505,12 @@ namespace DNDS::CFV
                 std::vector<index> prefix(size_t(source->NumCell()) + 1);
                 for (index i = 0; i <= source->NumCell(); ++i)
                     prefix[i] = read.View()(i, 0);
-                const auto &ranges = transfer->CellChildren("FV/volumeQ" + std::to_string(order), std::move(prefix));
+                const auto label = "FV/volumeQ" + std::to_string(order);
+                const auto &ranges = transfer->CellChildren(label, std::move(prefix));
                 const auto move = [&](const auto &input, auto &output, index width, const char *name)
                 {
                     ranges.Copy(input, output, width);
-                    transfer->Record("FV/volumeQ" + std::to_string(order) + "/" + name,
+                    transfer->Record(label + "/" + name,
                                      IndexBounds::Multiply<uint64_t>(ranges.DestinationOffsets().back(), width * sizeof(real), "volume sample bytes"), true);
                 };
                 if (quadrature._request.coordinates)
@@ -698,7 +699,6 @@ namespace DNDS::CFV
     FiniteVolumePlan FiniteVolumePlan::Placed(R::Device device, R::ExecutionContext context) const
     {
         Validate();
-        DNDS_check_throw_info(!_data->options.activity || device == R::Device::Host(), "overset metrics require CPU execution");
         if (device == Device())
         {
             DNDS_check_throw_info(context.device == device, "FV placement context differs from unchanged placement");

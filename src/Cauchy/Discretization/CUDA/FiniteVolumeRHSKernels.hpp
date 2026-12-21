@@ -177,6 +177,8 @@ namespace DNDS::Cauchy::CUDA
         Runtime::PairReadView<real, Runtime::AccessBoundsChecks, ViscousPolicy> viscousData;
         RHSField waveJump, pressureMinimum;
         RHSInput preparedMean;
+        /// Per boundary point. Scalar DES shield or full stationary wall site.
+        RHSInput boundaryData;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, IncomingPolicy> incoming;
         bool hasPreparedMean = false, hasIncoming = false, hasWave = false, hasPressure = false;
         CellCenterViscosityView centerViscosity;
@@ -189,6 +191,8 @@ namespace DNDS::Cauchy::CUDA
                 preparedMean.ValidateDevice(device);
             if (hasIncoming)
                 incoming.ValidateDevice(device);
+            if (boundaryData.RowCount())
+                boundaryData.ValidateDevice(device);
             if (hasWave)
                 waveJump.ValidateDevice(device);
             if (hasPressure)

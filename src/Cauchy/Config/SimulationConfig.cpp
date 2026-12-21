@@ -22,6 +22,7 @@ namespace DNDS::Cauchy
                 return "rankLocal requires an implicit multidomain solve";
             if (cadence && *cadence != "nonlinearIteration")
                 return "rankLocal requires interface refresh at each nonlinear iteration";
+            const bool cuda = domains.front().settings.execution.device == "cuda";
             const auto &first = root["domains"][0]["settings"];
             const bool movingTree = root.contains("treeOverset") && root.at("treeOverset").value("motionInterval", 0.) > 0;
             for (size_t i = 0; i < domains.size(); ++i)
@@ -30,11 +31,11 @@ namespace DNDS::Cauchy
                 const auto &resolved = root["domains"][i]["settings"];
                 const auto &impl = s.implicit;
                 const auto &method = impl.linear.method;
-                if ((method != "ilu" && method != "sgs" && method != "jacobi") ||
+                if ((cuda ? method != "amgx" && method != "jacobi" : method != "ilu" && method != "sgs" && method != "jacobi") ||
                     impl.diagonal != "block" || impl.jacobianAction != "assembled" ||
                     impl.multigrid.levels || impl.sgs.exchangeBetweenSweeps ||
                     (method == "jacobi" && impl.linear.jacobiLocalSweeps != 1))
-                    return "rankLocal requires assembled block ILU, SGS or Jacobi with remote values frozen per sweep";
+                    return "rankLocal requires assembled block Jacobi, CPU ILU/SGS or CUDA AmgX with remote values frozen per sweep";
                 if (!UpdatePolicyRegistry::SupportsRankLinear(impl.updatePolicy, !time.steady && time.method == "ditr"))
                     return "rankLocal requires a compatible nonlinear update policy";
                 if (!movingTree && (s.motion.angularVelocity != Vector3{} || s.motion.translationVelocity != Vector3{}))
@@ -522,8 +523,31 @@ namespace DNDS::Cauchy
                 data->provenance["/domains/" + std::to_string(iDomain) + "/settings/numerics/cfv/coreFirst"] = "Cauchy SOR logical ordering";
             }
             DNDS_check_throw_info(domainIndices.emplace(domain.placement.name, iDomain).second, "duplicate Cauchy domain name");
-            DNDS_check_throw_info(data->root["domains"].size() == 1 || domain.settings.execution.device == "cpu",
-                                  "multidomain Cauchy requires CPU kernels on every domain, including " + domain.placement.name);
+            const auto &s = domain.settings;
+            const auto &execution = s.execution;
+            const bool multi = data->root["domains"].size() > 1;
+            if (multi && !data->domains.empty())
+            {
+                const auto &prior = data->domains.front().settings.execution;
+                DNDS_check_throw_info(execution.device == prior.device && execution.communication == prior.communication &&
+                                          execution.nonlinearReduction == prior.nonlinearReduction &&
+                                          (execution.device != "cuda" || execution.checkAccess == prior.checkAccess),
+                                      "multidomain Cauchy requires one compatible numerical backend and transport on " + domain.placement.name);
+            }
+            if (execution.device == "cuda" && (multi || s.immersedWall.enabled))
+            {
+                const auto &k = execution.kernels;
+                DNDS_check_throw_info((execution.communication == "nccl") == (execution.nonlinearReduction == "nccl") &&
+                                          execution.communicationExecution == "caller",
+                                      "CUDA interface transfer and reduction providers must agree on " + domain.placement.name);
+                DNDS_check_throw_info(!s.motion.trajectory && s.motion.translationVelocity == Vector3{} &&
+                                          s.motion.angularVelocity == Vector3{} && !s.implicit.multigrid.levels &&
+                                          !data->root.value("treeOverset", Json::object()).value("motionInterval", 0.),
+                                      "CUDA interfaces require stationary geometry and no FAS on " + domain.placement.name);
+                DNDS_check_throw_info(k.polynomialArithmetic == "fp64" && k.dissipationArithmetic == "fp64" && k.fluxArithmetic == "fp64" &&
+                                          (execution.reconstructionKernel == "auto" || execution.reconstructionKernel == "fp64"),
+                                      "CUDA interfaces require FP64 reconstruction and fluxes on " + domain.placement.name);
+            }
             ValidateDomain(domain, size);
             ResolvedExecutionPlan::Resolve(domain);
             resolved["settings"]["equation"]["rans"]["desMode"] = domain.settings.equation.rans.desMode;
@@ -852,9 +876,9 @@ namespace DNDS::Cauchy
                 continue;
             DNDS_check_throw_info(data->domains.size() == 1 && domain.placement.ranks.size() == size_t(size) &&
                                       !data->treeOverset && data->interfaces.empty() && s.mesh.kind == "cartesian" &&
-                                      s.execution.device == "cpu" && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
+                                      (s.execution.device == "cpu" || s.immersedWall.Reconstructed()) && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
                                       s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{},
-                                  "immersed wall requires a single stationary CPU Cartesian tree on all assigned ranks without overset, FAS or body forcing");
+                                  "immersed wall requires one Cartesian tree without overset, FAS or body forcing. Moving and projected walls require CPU");
             DNDS_check_throw_info((s.immersedWall.Reconstructed() || SupportsMovingStep(data->time)) &&
                                       !internalCheckpointEnabled && !internalVisualizationEnabled && !s.statistics.enabled,
                                   "immersed wall requires single-step implicit evolution and accepted-step output without fixed-mask statistics");

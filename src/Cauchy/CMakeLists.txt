@@ -17,6 +17,7 @@ set(CPPS
     Core/DomainRankGroup.cpp
     Core/DomainExecutionContext.cpp
     Core/NumericalReductions.cpp
+    Core/NumericalParticipants.cpp
     Core/DomainComponents.cpp
     Core/Domain_Migration.cpp
     Core/Simulation_Immersed.cpp
@@ -162,6 +163,7 @@ set(CPPS
     Implicit/LinearProblem_ILU.cpp
     Implicit/LinearSolver.cpp
     Implicit/RankLinearSystem.cpp
+    Implicit/RankLinearGeometry.cpp
     Implicit/InterfaceLinearization.cpp
     Implicit/LocalAMGPreconditioner.cpp
     Implicit/NonlinearSolve.cpp
@@ -228,13 +230,17 @@ if(DNDS_USE_CUDA)
     set_property(SOURCE Implicit/CUDA/CartesianPseudoTimeScale.cu APPEND PROPERTY
         COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--ftz=false;--fmad=false>")
     list(APPEND CPPS Interface/CUDA/InterfacePacketKernels.cu)
+    list(APPEND CPPS Discretization/CUDA/ImmersedColumns.cu)
     list(APPEND CPPS Implicit/IterationChecks_CUDA.cu Implicit/CUDA/FrozenJacobianKernels.cu)
+    list(APPEND CPPS Implicit/ResidentRankAssembly.cpp Implicit/CUDA/RankAssembly.cu)
+    list(APPEND CPPS Discretization/CUDA/ImmersedLoads.cu)
     list(APPEND CPPS Implicit/CUDA/FiniteVolumeJacobianKernels.cu)
     list(APPEND CPPS Implicit/CUDA/FiniteVolumeJacobianKernels_Faces.cu)
     list(APPEND CPPS Implicit/CUDA/ACMJacobianKernels.cu)
     list(APPEND CPPS Implicit/CUDA/LinearBlockKernels.cu)
     list(APPEND CPPS Implicit/CUDA/AMGGeometry.cu)
     list(APPEND CPPS Core/CUDA/TimeStageKernels.cu)
+    list(APPEND CPPS Core/CUDA/PressureProjection.cu Core/ResidentPressureProjection.cpp)
     list(APPEND CPPS State/CUDA/FieldKernels.cu)
     list(APPEND CPPS State/CUDA/StateDiagnosticsKernels.cu)
     list(APPEND CPPS Discretization/CUDA/BoundaryForceKernels.cu Discretization/CUDA/BoundaryFluxKernels.cu)

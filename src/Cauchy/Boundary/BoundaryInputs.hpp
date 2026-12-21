@@ -87,6 +87,8 @@ namespace DNDS::Cauchy
         struct Shields
         {
             Runtime::Array<real> quadrature, centers;
+            // One device-side failure flag per packet, independent of its size.
+            std::optional<Runtime::Array<int>> invalid;
         };
         std::optional<Shields> _shields;
         EquationDofs _quadrature;

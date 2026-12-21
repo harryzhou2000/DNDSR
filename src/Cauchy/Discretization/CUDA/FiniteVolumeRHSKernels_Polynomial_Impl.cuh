@@ -310,6 +310,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         fields.pressureMinimum = source(input.pressureMinimum);
         fields.centerViscosity = input.centerViscosity;
         fields.incoming = input.incoming;
+        fields.boundaryData = input.boundaryData;
         fields.hasIncoming = input.hasIncoming;
         fields.hasWave = input.hasWave;
         fields.hasPressure = input.hasPressure;

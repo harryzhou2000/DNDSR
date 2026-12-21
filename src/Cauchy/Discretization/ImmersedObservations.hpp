@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ImmersedDiagnostics.hpp"
+#include "DNDS/Runtime/Storage/Buffer.hpp"
+#include <memory>
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include <map>
 #include <optional>
@@ -13,6 +15,10 @@ namespace DNDS::CFV
 
 namespace DNDS::Cauchy
 {
+    namespace WallLoad
+    {
+        struct Plan;
+    }
     class FiniteVolume;
     class ImmersedColumnWorkspace;
 
@@ -48,13 +54,15 @@ namespace DNDS::Cauchy
     {
         CFV::Math::CartesianTaylorBasisParameters _basis;
         std::vector<ImmersedReceiver> _sites;
-        std::map<index, ImmersedCurvature> _curvature;
+        std::shared_ptr<const WallLoad::Plan> _plan;
+        void Pack(const FiniteVolume &, const std::map<index, ImmersedCurvature> &);
 
     public:
         explicit ImmersedObservations(const FiniteVolume &);
+        ImmersedObservations Placed(Runtime::ExecutionContext context) const;
         const std::vector<ImmersedReceiver> &Sites() const { return _sites; }
         ImmersedLoads Measure(const FiniteVolume &, const CFV::DonorInputs &, std::optional<index>,
-                              const ImmersedColumnWorkspace *columns) const;
+                              const ImmersedColumnWorkspace *columns, Runtime::ExecutionContext context) const;
         static const ImmersedObservations &Of(const FiniteVolume &);
     };
 }

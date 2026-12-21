@@ -18,6 +18,7 @@
 namespace DNDS::Cauchy
 {
     class PreparedDomainGeometry;
+    struct RankLinearGeometry;
     /// Long-lived physical/discretization definition of one domain. Mutable
     /// solution history and backend scratch deliberately do not live here.
     struct DomainProblem
@@ -26,6 +27,7 @@ namespace DNDS::Cauchy
         EquationSystem equation;
         FiniteVolume finiteVolume;
         std::optional<AdmissibilityPolicy> admissibility;
+        std::shared_ptr<const RankLinearGeometry> linearGeometry;
 
         DomainProblem(std::string name, ssp<Geom::UnstructuredMesh> mesh,
                       const DomainSettings &settings, const TimeSettings &time,

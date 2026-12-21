@@ -1,42 +1,72 @@
 #include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "DNDS/Runtime/Execution/EagerCopy.hpp"
-#include <mutex>
+#include "DNDS/Runtime/Storage/BufferAlias.hpp"
+#include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     namespace
     {
+        // A compact resident reduce-scatter followed by the reverse route.
+        // Each scalar has one owner. Both phases exchange contiguous CUDA
+        // buffers via the same MPI progress path used for numerical halos.
+        // The rank-ordered fold runs in the device unpack kernel. No MPI
+        // implementation-specific host reduction of device pointers is needed.
         template <typename T>
-        class StagedReduction final : public R::GlobalReductionBinding
+        class DeviceMPIReduction final : public R::GlobalReductionBinding
         {
-            R::Array<T> _source, _destination;
-            R::Array<T> _hostInput, _hostOutput;
-            std::shared_ptr<const R::GlobalReductionBinding> _mpi;
-            mutable std::once_flag _hostLaneOnce;
-            mutable std::optional<R::ExecutionStream> _hostLane;
+            R::Buffer _source, _destination;
+            std::optional<R::TransferBinding> _fold, _publish;
 
         public:
-            StagedReduction(const std::shared_ptr<R::CommunicationContext> &comm, R::Array<T> source,
-                            R::Array<T> destination, R::Reduction op)
-                : _source(std::move(source)), _destination(std::move(destination)),
-                  _hostInput(R::Array<T>::FromStorage(_source.Layout(), R::Buffer::AllocatePinnedHost(_source.Storage().Bytes()))),
-                  _hostOutput(R::Array<T>::FromStorage(_destination.Layout(), R::Buffer::AllocatePinnedHost(_destination.Storage().Bytes()))),
-                  _mpi(R::BindMPIAllreduce(comm, _hostInput, _hostOutput, op)) {}
-
+            DeviceMPIReduction(const std::shared_ptr<R::CommunicationContext> &comm, const R::Array<T> &source,
+                               const R::Array<T> &destination, R::Reduction op)
+                : _source(source.Storage()), _destination(destination.Storage())
+            {
+                const MPIInfo mpi(comm->Communicator());
+                const auto &a = source.Layout(), &b = destination.Layout();
+                const auto device = source.GetDevice();
+                const bool valid = a.Kind() == R::RowLayoutKind::Table && b.Kind() == a.Kind() &&
+                                   a.Rows() == b.Rows() && a.Stride() == a.Width() && b.Stride() == b.Width() && b.Width() == a.Width() &&
+                                   destination.GetDevice() == device && device.space == R::MemorySpace::CUDA &&
+                                   (R::Detail::IndependentBuffers(_source, _destination) || R::Detail::SameBufferOperand(_source, _destination)) &&
+                                   (op == R::Reduction::Sum || op == R::Reduction::Min || op == R::Reduction::Max);
+                std::array<uint64_t, 4> signature{uint64_t(a.Rows()), uint64_t(a.Width()), sizeof(T), uint64_t(op)};
+                auto reference = signature;
+                MPI_Bcast(reference.data(), int(reference.size()), MPI_UINT64_T, 0, mpi.comm);
+                R::CommunicationDetail::RequireAll(valid && reference == signature, mpi.comm, "resident MPI reduction requires matching compact CUDA tables");
+                const index count = index(a.Elements());
+                if (mpi.size == 1 || !count)
+                    return;
+                const index own = count / mpi.size + (mpi.rank < count % mpi.size);
+                std::vector<std::vector<index>> sends(mpi.size), receives(mpi.size);
+                for (index j = 0; j < count; ++j)
+                    sends[j % mpi.size].push_back(j);
+                for (auto &peer : receives)
+                    for (index j = 0; j < own; ++j)
+                        peer.push_back(j);
+                const auto route = R::RowTransferPlan::Known(comm, count, own, std::move(sends), std::move(receives));
+                const auto flat = R::RowLayout::Dense(count, 1);
+                const R::Array<T> partial(R::RowLayout::Dense(own, 1), device);
+                const auto schema = R::ElementSchema::Arithmetic<T>();
+                const auto reducer = R::Reducer::Builtin<T>(op, R::DestinationInit::Identity);
+                _fold.emplace(R::PayloadPlan(route, flat, partial.Layout(), schema).Bind(_source, partial.Storage(), reducer, R::TransferTransport::DevicePacked));
+                _publish.emplace(R::PayloadPlan(route.Reverse(), partial.Layout(), flat, schema).Bind(partial.Storage(), _destination, R::TransferTransport::DevicePacked));
+            }
             R::StreamEvent Submit(R::EagerEngine &engine, const R::ExecutionStream &stream) const override
             {
-                std::call_once(_hostLaneOnce, [&]
-                               { _hostLane = engine.CreateCPUStream(); });
-                auto input = _hostInput.Storage();
-                auto destination = _destination.Storage();
-                R::CopyAsync(engine, stream, _source.Storage(), input);
-                _hostLane->WaitFor(stream.Record());
-                // The MPI controller drives request progress before enqueuing
-                // the GPU consumer. Older MPI libraries cannot wait in a CUDA lane.
-                _mpi->Submit(engine, *_hostLane).WaitHost();
-                R::CopyAsync(engine, stream, _hostOutput.Storage(), destination);
+                if (_fold)
+                {
+                    _fold->SubmitReady(engine, stream).EnqueueWait(stream);
+                    _publish->SubmitReady(engine, stream).EnqueueWait(stream);
+                }
+                else if (!R::Detail::SameBufferOperand(_source, _destination))
+                {
+                    auto output = _destination;
+                    R::CopyAsync(engine, stream, _source, output);
+                }
                 return stream.Record();
             }
         };
@@ -107,7 +137,7 @@ namespace DNDS::Cauchy
             return R::BindMPIAllreduce(R::CommunicationContext::Duplicate(_comm), source, destination, op);
         }
         const auto context = _context ? _context : R::CommunicationContext::Duplicate(_comm);
-        return std::make_shared<StagedReduction<T>>(context, source, destination, op);
+        return std::make_shared<DeviceMPIReduction<T>>(context, source, destination, op);
     }
     template std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<real> &, R::Array<real> &, R::Reduction) const;
     template std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<index> &, R::Array<index> &, R::Reduction) const;

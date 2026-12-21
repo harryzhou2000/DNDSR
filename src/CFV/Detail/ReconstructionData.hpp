@@ -12,6 +12,7 @@
 #include "Geom/Access/CellFaceIncidence.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/TreeOverset/ActiveCellFaces.hpp"
 #include "Geom/Quadratures/QuadratureBase.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include <mutex>
@@ -206,6 +207,9 @@ namespace DNDS::CFV::Detail
         int dim, intOrder, faceIntOrder, geometryOrder;
         bool axisymmetric;
         FiniteVolumeMetricOptions options;
+        // Keep the host publication for setup identity and partition
+        // construction. Numerical reads borrow only the placed view.
+        std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> placedActivity;
 
         FiniteVolumeData(ssp<Geom::UnstructuredMesh> mesh, int order, int faceOrder, int geomOrder, bool axis,
                          std::shared_ptr<Runtime::CommunicationContext> context)
@@ -227,13 +231,17 @@ namespace DNDS::CFV::Detail
         FiniteVolumeData(const FiniteVolumeData &source)
             : payload(source.payload), cells(source.cells), communication(source.communication), dofs(source.dofs), halo(source.halo),
               workPartition(source.workPartition), dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder),
-              geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options) {}
+              geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options), placedActivity(source.placedActivity) {}
         FiniteVolumeData(const FiniteVolumeData &source, Runtime::Device device, Runtime::ExecutionContext context)
             : payload(std::visit([&](const auto &value) -> Payload
                                  { return Payload(std::in_place_type<std::decay_t<decltype(value)>>, value, device, context); }, source.payload)),
               cells(source.cells), communication(source.communication), dofs(source.dofs), halo(source.halo),
               workPartition(source.workPartition), dim(source.dim), intOrder(source.intOrder), faceIntOrder(source.faceIntOrder),
-              geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options) {}
+              geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options)
+        {
+            if (options.activity && device != Runtime::Device::Host())
+                placedActivity = std::make_shared<Geom::TreeOverset::ActiveCellFaces>(options.activity->Placed(device, context));
+        }
         bool IsUnstructured() const { return std::holds_alternative<UnstructuredFiniteVolumeData>(payload); }
         UnstructuredFiniteVolumeData &Unstructured()
         {
@@ -251,7 +259,8 @@ namespace DNDS::CFV::Detail
             if (options.activity)
             {
                 options.activity->Validate();
-                DNDS_check_throw_info(options.activity->Cells().SameOrder(cells) && Device() == Runtime::Device::Host(),
+                const auto &active = placedActivity ? placedActivity : options.activity;
+                DNDS_check_throw_info(active->Cells().SameOrder(cells) && active->GetDevice() == Device(),
                                       "overset metric activity changed cell order or placement");
             }
             std::visit([](const auto &value)

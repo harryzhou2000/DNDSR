@@ -653,7 +653,10 @@ if(DNDS_USE_CUDA)
         TIMEOUT 600 ENVIRONMENT "OMP_NUM_THREADS=1;DNDS_DIST_OMP_NUM_THREADS=1" LABELS "cuda;mpi")
 
     dnds_add_unit_test(cauchy_spatial_schedule_cuda "Cauchy/test_SpatialScheduleCUDA.cu" "cauchy;physics;cfv;geom;dnds")
-    target_sources(dnds_test_cauchy_spatial_schedule_cuda PRIVATE Cauchy/test_InterfaceCUDA.cu)
+    target_sources(dnds_test_cauchy_spatial_schedule_cuda PRIVATE
+        Cauchy/test_InterfaceCUDA.cu Cauchy/StaticCouplingCUDA.cpp)
+    set_source_files_properties(Cauchy/StaticCouplingCUDA.cpp PROPERTIES
+        COMPILE_DEFINITIONS "CGAL_CORE_USE_BOOST_BACKEND=1;CGAL_DISABLE_GMP=1")
     add_dependencies(cauchy_unit_tests dnds_test_cauchy_spatial_schedule_cuda)
     dnds_register_test(dnds_test_cauchy_spatial_schedule_cuda dnds_cauchy_spatial_schedule_cuda_np2
         COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}

@@ -45,6 +45,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         Field<2> pressureMinimum;
         Field<2> preparedMean;
         CellCenterViscosityView centerViscosity;
+        RHSInput boundaryData;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<Components, Components>> incoming;
         bool hasPreparedMean = false, hasIncoming = false, hasWave = false, hasPressure = false;
     };
@@ -105,6 +106,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         result.waveJump = {values.data() + shape.AuxFirst() + 2, own, shape.width};
         result.pressureMinimum = {values.data() + shape.AuxFirst() + 3, own, shape.width};
         result.incoming = fields.incoming;
+        result.boundaryData = fields.boundaryData;
         result.centerViscosity = fields.centerViscosity;
         result.hasPreparedMean = fields.hasPreparedMean;
         result.hasIncoming = fields.hasIncoming;

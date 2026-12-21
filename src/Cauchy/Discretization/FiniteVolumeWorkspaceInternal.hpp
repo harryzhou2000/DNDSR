@@ -517,7 +517,7 @@ namespace DNDS::Cauchy
         void SubmitDeviceRHS(R::EagerEngine &, const R::ExecutionStream &,
                              const EquationDofs &, EquationDofs &, CFV::ReconstructionRegion,
                              real time, OptionalRef<const AuxiliaryValues> auxiliary = {},
-                             OptionalRef<const R::Array<real>> incoming = {});
+                             OptionalRef<const R::Array<real>> incoming = {}, const R::Array<real> *shield = nullptr);
         struct RHSSubmission
         {
             NumericalStatus fluxStatus{}, sourceStatus{};

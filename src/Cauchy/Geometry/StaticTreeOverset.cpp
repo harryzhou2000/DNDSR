@@ -376,7 +376,7 @@ namespace DNDS::Cauchy
                     auto route = Geom::DistributedDonorPointRoute::Prepare(placement.ControlContext(), std::move(cells), std::move(lanes[i].matches), plan, [plan]
                                                                            { plan->Donors().Validate(); }, [epoch, donor, bodies](index cell)
                                                                            { return donor == bodies ? epoch.BackgroundCells().OwnedRouteCellId(cell)
-                                                                                                    : epoch.Snapshots()[donor]->cells.at(cell).persistentId; }, {uint64_t(ids[donor]), epoch.Id(), O::RealBits(time), i + 1}, true);
+                                                                                                    : epoch.Snapshots()[donor]->cells.at(cell).persistentId; }, {uint64_t(ids[donor]), epoch.Id(), O::RealBits(time), i + 1}, false);
                     result.push_back({ids[donor], ids[receiver], std::move(lanes[i].rows), std::move(route)});
                 }
                 return result;

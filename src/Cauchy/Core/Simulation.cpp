@@ -293,6 +293,9 @@ namespace DNDS::Cauchy
             auto donors = interfaces ? interfaces->DonorRows() : std::vector<InterfaceDonorRow>{};
             linear = _rankLinear ? _rankLinear->WithDonors(_config, std::move(donors), _time)
                                  : std::make_unique<RankLinearSystem>(_config, _placement, std::move(donors), _time);
+            for (auto id : _placement.LocalDomains())
+                if (auto &geometry = domains[id]->_problem.linearGeometry)
+                    linear->SetGeometry(id, geometry);
         }
     }
 

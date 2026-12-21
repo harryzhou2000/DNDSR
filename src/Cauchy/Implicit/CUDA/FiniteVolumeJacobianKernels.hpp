@@ -84,6 +84,8 @@ namespace DNDS::Cauchy::CUDA
         Riemann::FluxSettings fluxSettings;
         real time = 0;
         bool physicalBoundary = true;
+        JacobianAssemblyMap mapping{};
+        VectorReadRows localDiagonal{};
         bool rowMajorBlocks = false;
     };
     using JacobianFaceInput = JacobianFaceInputT<FiniteVolumeStencilView>;
