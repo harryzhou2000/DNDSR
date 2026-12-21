@@ -11,7 +11,7 @@ namespace DNDS::Cauchy
     void FiniteVolume::Data::PrepareWallColumns(Runtime::ExecutionContext context)
     {
         const auto &wall = settings.numerics.wallModel;
-        if (wall.search.enabled || !wall.archive.empty())
+        if (!immersedColumns && (wall.search.enabled || !wall.archive.empty()))
         {
             DNDS_check_throw_info(!motion.At(0).moving && !geometry.IsCartesian() && !geometry.Activity(),
                                   "wall-model columns require a stationary body-fitted unstructured domain");

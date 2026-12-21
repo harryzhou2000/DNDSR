@@ -111,7 +111,7 @@ namespace DNDS::Cauchy
                 R::Array<index> received(plan.DestinationLayout());
                 auto binding = plan.Bind(patches, received);
                 binding.Begin().Wait();
-                std::vector<std::array<index, 2>> ids;
+                std::vector<std::array<index, 3>> ids;
                 std::vector<std::array<real, 7>> values;
                 std::vector<std::vector<index>> send(MPIInfo(context->Communicator()).size);
                 context->LocalStage([&]
@@ -146,7 +146,7 @@ namespace DNDS::Cauchy
                         DNDS_check_throw_info(winner>=0,"missing visible same-patch Cartesian receiver at physical quadrature site "+std::to_string(q.primitive));
                         const auto &row=requests[winner];
                         send[row.sourceRank].push_back(index(ids.size()));
-                        ids.push_back({row.sourceRow,q.patch});
+                        ids.push_back({row.sourceRow,q.patch,q.primitive});
                         values.push_back({q.point.x(),q.point.y(),q.point.z(),q.normal.x(),q.normal.y(),q.normal.z(),q.weight});
                     } });
                 const auto keys = Geom::Setup::ExchangeRecords(context, ids, send);
@@ -174,7 +174,7 @@ namespace DNDS::Cauchy
                             }
                             DNDS_check_throw_info(receiver>=0,"missing routed immersed receiver");
                             sites.push_back({surface.Body(),cell,receiver,point,Geom::tPointConstMap(v+3),point-origin,
-                                             World(grid.CellCenter(cell)),v[6],grid.CellSide(cell),surface.Zone(),rank!=tree.Rank()});
+                                             World(grid.CellCenter(cell)),v[6],grid.CellSide(cell),surface.Zone(),rank!=tree.Rank(),keysRead.View()(i,2)});
                         } });
             }
         }

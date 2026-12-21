@@ -1,4 +1,5 @@
 #include "FiniteVolumeInternal.hpp"
+#include "ImmersedColumns.hpp"
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 
@@ -14,7 +15,7 @@ namespace DNDS::Cauchy
     }
 
     ImmersedLoads ImmersedObservations::Measure(const FiniteVolume &fv, const CFV::DonorInputs &fields,
-                                                std::optional<index> body) const
+                                                std::optional<index> body, const ImmersedColumnWorkspace *columns) const
     {
         const auto &context = fv.Metrics().Communication();
         const auto comm = context->Communicator();
@@ -52,9 +53,20 @@ namespace DNDS::Cauchy
                 }
                 return g;
             };
-            for (const auto &q:_sites)
+            std::optional<Runtime::Array<real>::ReadLease> matches;
+            if (columns)
             {
+                matches.emplace(columns->values.Read());
+                loads.remoteStations=fv._data->immersedColumns->remote;
+            }
+            for (size_t i=0;i<_sites.size();++i)
+            {
+                const auto &q=_sites[i];
                 if (body && q.body!=*body) continue;
+                const int selected=matches?int(matches->View()(i,4)):0;
+                if (!selected) ++loads.resolvedSites;
+                else if (selected==1) ++loads.equilibriumSites;
+                else ++loads.molecularSites;
                 const auto &bc=fv.Settings().boundaries.at(std::to_string(q.zone));
                 const auto p=_basis.Point<false>({q.point.x(),q.point.y(),q.point.z()},
                                                  {q.center.x(),q.center.y(),q.center.z()},.5*q.side);
@@ -120,14 +132,21 @@ namespace DNDS::Cauchy
                     mu=eq.Viscous() && bc.kind!="slipWall"?
                         gas.MolecularViscosity(pressure/(temperature*gas.gasConstant),temperature):0;
                     for (int c=0;c<3;++c) du.row(c)=Geom::tPointConstMap(slopes[c+1].data()).transpose();
-                    if (thermal)
+                    if (thermal && !selected)
                         loads.heatIntoWall+=q.weight*mu*gas.gamma*gas.gasConstant/((gas.gamma-1)*gas.prandtl)*
                             q.normal.dot(Geom::tPointConstMap(slopes[4].data()));
                 }
                 const tPoint pressureForce=-q.weight*pressure*q.normal;
                 tGPoint strain=du+du.transpose();
                 if (!eq.IsACM()) strain.diagonal().array()-=2./3.*du.trace();
-                const tPoint shear=q.weight*mu*strain*q.normal;
+                tPoint shear=q.weight*mu*strain*q.normal;
+                if (selected)
+                {
+                    shear=q.normal*shear.dot(q.normal);
+                    for (int d=0;d<3;++d) shear[d]+=q.weight*matches->View()(i,d);
+                    loads.heatIntoWall+=q.weight*matches->View()(i,3);
+                    loads.maximumStationHeight=std::max(loads.maximumStationHeight,matches->View()(i,5));
+                }
                 DNDS_check_throw_info(pressureForce.allFinite() && shear.allFinite() && u.allFinite(),"nonfinite immersed force");
                 Geom::tPointMap(loads.pressureForce.data())+=pressureForce;
                 Geom::tPointMap(loads.viscousForce.data())+=shear;
@@ -144,9 +163,11 @@ namespace DNDS::Cauchy
             MPI::AllreduceInPlace<MPI::Reduction::Sum>(*v, comm);
         for (auto *v : {&loads.area, &loads.leakage, &loads.heatIntoWall, &loads.pressureGradientDefect})
             *v = MPI::AllreduceValue<MPI::Reduction::Sum>(*v, comm);
-        for (auto *v : {&loads.sites, &loads.unresolvedCurvature, &loads.stateFallbacks, &loads.remoteDonors})
+        for (auto *v : {&loads.sites, &loads.unresolvedCurvature, &loads.stateFallbacks, &loads.remoteDonors,
+                        &loads.equilibriumSites, &loads.molecularSites, &loads.resolvedSites, &loads.remoteStations})
             *v = MPI::AllreduceValue<MPI::Reduction::Sum>(*v, comm);
         loads.maximumSpeed = MPI::AllreduceValue<MPI::Reduction::Max>(loads.maximumSpeed, comm);
+        loads.maximumStationHeight = MPI::AllreduceValue<MPI::Reduction::Max>(loads.maximumStationHeight, comm);
         loads.minimumPressure = MPI::AllreduceValue<MPI::Reduction::Min>(loads.minimumPressure, comm);
         loads.maximumPressure = MPI::AllreduceValue<MPI::Reduction::Max>(loads.maximumPressure, comm);
         DNDS_check_throw_info(loads.sites > 0 && loads.area > 0, "unknown or empty immersed load body");

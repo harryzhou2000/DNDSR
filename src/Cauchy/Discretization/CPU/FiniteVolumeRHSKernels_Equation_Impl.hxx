@@ -821,8 +821,10 @@ namespace DNDS::Cauchy::CPU
                             for (int j = 0; j < model.ComponentNumber(); ++j)
                                 flux[request.ransFirst + j] -= diffusionRANS.value[j];
                         }
-                        const auto diffusion = PrepareViscousFlux(faceFlow, face.FlowDerivative(request.flowFirst), point, face.Species(request.speciesFirst, independent),
-                                                                  SpeciesGradient{face, request.speciesFirst}, normal, speciesFlux, transport, transportOptions);
+                        auto diffusion = PrepareViscousFlux(faceFlow, face.FlowDerivative(request.flowFirst), point, face.Species(request.speciesFirst, independent),
+                                                            SpeciesGradient{face, request.speciesFirst}, normal, speciesFlux, transport, transportOptions);
+                        if (shifted)
+                            ShiftedWall::ReplaceShearHeat(request.incoming[sample.boundaryPoint], faceFlow, diffusion);
                         for (int j = 0; j < 5; ++j)
                         {
                             flux[request.flowFirst + j] -= diffusion[j];

@@ -1,4 +1,5 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "ImmersedColumns.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
 #include "DNDS/Runtime/Execution/SessionAccess.hpp"
@@ -159,6 +160,10 @@ namespace DNDS::Cauchy
                                               { result = std::make_shared<Workspace>(_data, state, std::move(workers), meanOnly, options.captureBoundaryFlux); });
         if (state.Device() == R::Device::Host() && !meanOnly && _data->wallTables)
             result->PrepareHostWallColumns();
+        if (!meanOnly && _data->immersedColumns)
+            result->immersedColumns = std::make_shared<ImmersedColumnWorkspace>(
+                _data->immersedColumns, _data->equation.Gas(), state.PhysicalField(0).Owned(),
+                *_data->shiftedWallSites, _data->HaloTransferOptions("immersed-stations"));
         result->observeSpatialResidual = options.observeSpatialResidual;
         if (!meanOnly && _data->reconstruction && n.reconstructionTolerance > 0)
             result->PrepareReconstructionNorm();

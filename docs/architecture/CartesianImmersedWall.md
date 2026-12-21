@@ -125,6 +125,39 @@ preserves the one-sided pressure at $F$. At adiabatic walls the temperature
 gradient loses its component along the physical normal. All fluxes use
 Cartesian subface measure. The physical quadrature rule serves loads.
 
+### Equilibrium wall columns
+
+For stationary isothermal perfect gas, enable
+`numerics.wallModel.search.enabled` and set `wallModel.eta` and
+`wallModel.lambda` to zero. Use polynomial viscous gradients, set
+`execution.overlap` to false and leave `noRsOnWall` false. A list in
+`search.zones` selects immersed wall zones. An empty list selects every
+eligible stationary immersed wall. Search lengths use
+`wallModel.referenceLength`. Each regional override applies to physical
+quadrature sites within its bounds.
+
+Setup clips each normal ray to actual leaves in root coordinates.
+Only positive-length visits count toward `skipLayers`. A center must have
+positive projected height within its interval and satisfy the transverse
+offset limit. Each candidate needs two unobstructed segments, one on the
+normal starting at the physical wall and one from the wall to the center.
+The full prefix is checked even for a positive minimum matching height.
+The station budget uses the same adjacent-pair selection as the fitted
+wall model. Set `stations` to zero to retain all eligible candidates.
+
+Each residual uses current cell means, including remote rows transferred
+through the prepared route. Equilibrium selection prefers the lowest
+eligible height in the wall-unit band. The first visible fluid station
+can provide the molecular fallback outside the requested matching band.
+Without a valid match the resolved flux remains. A physical site has
+one assigned Cartesian receiver. Its area contributes once to integrated
+shear and heat. Only the modeled fraction of the resolved shear and heat
+is replaced. The normal viscous stress, pressure and corresponding work
+remain in the numerical flux. The same correction enters both members of
+the positivity pair. Physical loads report equilibrium, molecular and
+resolved site counts separately. Treat instantaneous startup and shock
+interactions as separate accuracy checks for a chosen wall model.
+
 ### Reference projected fit
 
 `CFV::ImmersedExtension` fits a quadratic velocity pinned to the no-slip

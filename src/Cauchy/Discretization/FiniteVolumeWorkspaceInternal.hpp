@@ -287,6 +287,7 @@ namespace DNDS::Cauchy
         /// numeric rows through its final dependent consumer.
         std::optional<BoundaryInputs> incoming;
         std::shared_ptr<ImmersedTrace> immersed;
+        std::shared_ptr<class ImmersedColumnWorkspace> immersedColumns;
         /// Operator-owned packed auxiliary channels needed by flux profiles
         /// whose RHS cannot be evaluated from one face pair alone. Ordinary
         /// fluxes avoid this allocation and their existing fused path.

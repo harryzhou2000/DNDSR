@@ -4,6 +4,7 @@
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Discretization/ImmersedObservations.hpp"
+#include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -190,6 +191,6 @@ namespace DNDS::Cauchy
         fv.Execute(state, *reconstruction, *workspace, _execution.Context(), FiniteVolumeEvaluation::Reconstruction(_state.time));
         _execution.Synchronize();
         const auto publication = fv.PublishInterfaceDonor(state, *reconstruction, *workspace, true);
-        return ImmersedObservations::Of(fv).Measure(fv, publication.SamplingInputs(0), body);
+        return ImmersedObservations::Of(fv).Measure(fv, publication.SamplingInputs(0), body, workspace->immersedColumns.get());
     }
 }

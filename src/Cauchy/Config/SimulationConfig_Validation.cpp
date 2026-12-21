@@ -88,15 +88,20 @@ namespace DNDS::Cauchy
                                       weightValid(wallModel.eta) && weightValid(wallModel.lambda),
                                   "wallModel needs finite positive reference scales and weights in [0,1]");
             const bool fu = wallModel.eta == 0 && wallModel.lambda == 0;
+            const bool immersed = settings.immersedWall.Reconstructed();
+            if (immersed)
+                DNDS_check_throw_info(fu && wallModel.search.enabled && wallModel.archive.empty() &&
+                                          settings.mesh.kind == "cartesian",
+                                      "stationary Cartesian wall modeling requires native normal search and equilibrium eta=lambda=0");
             const bool supportedReconstruction = numerics.reconstruction == "gradient" ||
                                                  (numerics.reconstruction == "variational" &&
                                                   (fu || (numerics.limiter == "LVR" && numerics.limitedVR.Active())));
             DNDS_check_throw_info(!settings.execution.overlap &&
-                                      settings.mesh.dimension == 3 && equation.system == "compressible" &&
+                                      (settings.mesh.dimension == 3 || immersed) && equation.system == "compressible" &&
                                       equation.eos == "perfectGas" && equation.rans.model == "none" && equation.viscosity > 0 &&
                                       equation.transport != "inviscid" && supportedReconstruction &&
                                       numerics.viscousGradient == "polynomial" && !numerics.firstOrderConvection &&
-                                      numerics.isothermalWallInviscidMirror && !numerics.noRsOnWall &&
+                                      (immersed || numerics.isothermalWallInviscidMirror) && !numerics.noRsOnWall &&
                                       settings.implicit.multigrid.levels == 0,
                                   "wallModel needs nonoverlapping 3-D perfect-gas Navier–Stokes, conservative viscosity, and isothermal wall mirroring; mixed variational reconstruction requires LVR's limited P1 gradient");
         }

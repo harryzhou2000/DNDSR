@@ -14,6 +14,7 @@ namespace DNDS::CFV
 namespace DNDS::Cauchy
 {
     class FiniteVolume;
+    class ImmersedColumnWorkspace;
 
     /// A physical quadrature site is assigned to a single visible immersed
     /// face. One-hot weights preserve its integral even across MPI cuts.
@@ -25,6 +26,7 @@ namespace DNDS::Cauchy
         real weight, side;
         int zone;
         bool remote;
+        index primitive;
     };
 
     struct ImmersedCurvature
@@ -51,7 +53,8 @@ namespace DNDS::Cauchy
     public:
         explicit ImmersedObservations(const FiniteVolume &);
         const std::vector<ImmersedReceiver> &Sites() const { return _sites; }
-        ImmersedLoads Measure(const FiniteVolume &, const CFV::DonorInputs &, std::optional<index>) const;
+        ImmersedLoads Measure(const FiniteVolume &, const CFV::DonorInputs &, std::optional<index>,
+                              const ImmersedColumnWorkspace *columns) const;
         static const ImmersedObservations &Of(const FiniteVolume &);
     };
 }

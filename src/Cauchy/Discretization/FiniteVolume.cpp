@@ -1,4 +1,5 @@
 #include "Cauchy/Config/BuildFeatures.hpp"
+#include "ImmersedColumns.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/FlowErrorOperator.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
@@ -196,6 +197,8 @@ namespace DNDS::Cauchy
             auto stage = progress.Stage("FV/immersed-reconstruction");
             data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data)));
             data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
+            if (settings.numerics.wallModel.search.enabled)
+                data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));
         }
         if (limitedVR)
         {

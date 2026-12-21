@@ -110,6 +110,7 @@ namespace DNDS::Cauchy
         CFV::GradientPlan gradient;
         std::optional<Runtime::Array<real>> shiftedWallSites;
         std::shared_ptr<const ImmersedObservations> immersedObservations;
+        std::shared_ptr<const struct ImmersedColumnPlan> immersedColumns;
         Geom::EntityWorkPartition partition;
         FiniteVolumeStencilStorage stencil;
         // Coarse exact dispatch avoids growing the frequently traversed Sample

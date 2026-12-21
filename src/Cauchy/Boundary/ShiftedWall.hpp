@@ -12,10 +12,31 @@ namespace DNDS::Cauchy
     /// A negative law marks an ordinary boundary in the same table.
     struct ShiftedWall
     {
-        static constexpr int Law = 0, Gamma = 1, RT = 2, Normal = 3, Basis = 6, Width = Basis + 19;
+        static constexpr int Law = 0, Gamma = 1, RT = 2, Normal = 3, Basis = 6;
+        static constexpr int Fraction = Basis + 19, Model = Fraction + 1, Width = Model + 4;
         static constexpr int NoSlip = 0, Isothermal = 1, Slip = 2;
 
         using State = std::array<real, 5>;
+
+        /// The caller subtracts diffusion from the outward flux. Keep its
+        /// normal stress and associated work, and replace only shear and
+        /// heat. The contribution from each physical site is signed outward.
+        template <class Site>
+        DNDS_DEVICE_CALLABLE static void ReplaceShearHeat(const Site &site, const State &face, State &diffusion)
+        {
+            const real fraction = site[Fraction];
+            if (!(fraction > 0))
+                return;
+            real normal = 0, work = 0;
+            for (int d = 0; d < 3; ++d)
+            {
+                normal += diffusion[1 + d] * site[Normal + d];
+                work += face[1 + d] / face[0] * site[Normal + d];
+            }
+            for (int d = 0; d < 3; ++d)
+                diffusion[1 + d] -= fraction * (diffusion[1 + d] - normal * site[Normal + d]) + site[Model + d];
+            diffusion[4] -= fraction * (diffusion[4] - normal * work) + site[Model + 3];
+        }
 
         DNDS_DEVICE_CALLABLE static real Pressure(const State &u, real gamma)
         {

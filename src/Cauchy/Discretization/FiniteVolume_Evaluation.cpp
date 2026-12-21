@@ -21,6 +21,7 @@
 #include "Cauchy/State/EquationDofCommunication.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "ImmersedWall.hpp"
+#include "ImmersedColumns.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -803,7 +804,9 @@ namespace DNDS::Cauchy
                                            ? std::vector<R::TransferOperation>{}
                                            : schedule.BeginAfterCompute(work.directViscousGradientHalo);
         // Publish the direct physical gradients after limiter/PP, once per row.
-        if (_data->shiftedWallSites)
+        if (work.immersedColumns)
+            incoming.Emplace(work.immersedColumns->Submit(engine, stream));
+        else if (_data->shiftedWallSites)
             incoming.Emplace(*_data->shiftedWallSites);
         // The physical-gradient RHS itself never interprets coefficient data.
         work.SubmitDirectGradients(engine, stream, state, false);

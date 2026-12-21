@@ -1,6 +1,8 @@
 #include "Cauchy/Discretization/BoundaryFluxInput.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
+#include "Cauchy/Discretization/ImmersedColumns.hpp"
+#include "Cauchy/Discretization/ImmersedWall.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -76,8 +78,15 @@ namespace DNDS::Cauchy
             ValidateBoundaryInputs(*work.incoming, time);
             incomingRead.emplace(
                 FiniteVolumeDetail::BoundaryFluxInput(_data->stencil, *work.incoming).Read());
-            incoming = incomingRead->View<R::UniformTableRows>();
         }
+        else if (work.immersedColumns)
+            incomingRead.emplace(work.immersedColumns->Traces().Read());
+        else if (_data->shiftedWallSites)
+            incomingRead.emplace(_data->shiftedWallSites->Read());
+        else if (work.immersed)
+            incomingRead.emplace(work.immersed->Traces().Read());
+        if (incomingRead)
+            incoming = incomingRead->View<R::UniformTableRows>();
         auto evaluator = _data->equation.MakePointEvaluator(work.workers ? work.workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{},
                                                             {true, true, true, false, false});
         work.ApplyRHS(state, residual, region, evaluator, time, auxiliary, faceOutput, incoming);

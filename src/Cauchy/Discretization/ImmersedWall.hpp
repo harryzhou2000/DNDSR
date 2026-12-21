@@ -85,5 +85,6 @@ namespace DNDS::Cauchy
 
     public:
         const Runtime::Array<real> &Evaluate(const FiniteVolume &volume, const Runtime::Array<real> &owned, real time);
+        const Runtime::Array<real> &Traces() const { return _values; }
     };
 }

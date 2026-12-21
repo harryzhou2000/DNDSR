@@ -318,6 +318,18 @@ namespace DNDS::Geom::Cartesian
         return result;
     }
 
+    bool StationaryWallSupport::ClearLocalSegment(const tPoint &start, const tPoint &end, index emittingPrimitive) const
+    {
+        const auto a = Q::GeometryPoint::FromCoordinates(start), b = Q::GeometryPoint::FromCoordinates(end);
+        bool clear = true;
+        _data->boxes->QueryBox(SegmentBox(a, b), [&](index i)
+                               {
+            const auto &facet=_data->facets[i];
+            if (clear && facet.id.id!=emittingPrimitive)
+                clear=facet.geometry.Segment(a,b)==Hit::None; });
+        return clear;
+    }
+
     std::vector<WallIntercept> StationaryWallSupport::Quadrature() const
     {
         std::vector<WallIntercept> rule;

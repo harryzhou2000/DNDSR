@@ -33,6 +33,10 @@ namespace DNDS::Geom::Cartesian
                            int fluxOrder = 1, int reconstructionOrder = 1) const;
         /// Only call for sites on an owned leaf, with range at most 2h.
         WallIntercept Project(const tPoint &point, real range, const tPoint &owner) const;
+        /// Check only retained facets. The caller must route the entire
+        /// segment to every intersected tree rank and combine their answers.
+        /// Exclude the emitting simplex to allow a rounded centroid origin.
+        bool ClearLocalSegment(const tPoint &start, const tPoint &end, index emittingPrimitive) const;
         /// One sample on the rank owning the containing leaf per primitive.
         std::vector<WallIntercept> Quadrature() const;
     };

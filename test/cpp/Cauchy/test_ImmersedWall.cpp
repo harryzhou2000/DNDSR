@@ -7,6 +7,8 @@
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Discretization/ImmersedWall.hpp"
 #include "Cauchy/Discretization/ImmersedObservations.hpp"
+#include "Cauchy/Discretization/ImmersedColumnKernels.hpp"
+#include "Geom/Cartesian/SegmentQueries.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 #include <filesystem>
 #include <unistd.h>
@@ -265,6 +267,119 @@ TEST_CASE("Stationary reconstructed IBM preserves equilibrium across direct P1 a
                 }
             CHECK(defect < 1e-10);
         }
+}
+
+TEST_CASE("Immersed normal rays honor half-open contacts and physical area fractions")
+{
+    using DNDS::Geom::Cartesian::SegmentInterval;
+    SegmentInterval x;
+    CHECK_FALSE(x.Clip(.5, 0, 0, .5));
+    CHECK(x.Clip(.5, 0, .5, 1));
+    CHECK(x.Clip(.75, -1, .25, .5));
+    CHECK(x.begin == doctest::Approx(.25));
+    CHECK(x.end == doctest::Approx(.5));
+    CHECK_FALSE(x.Clip(0, 1, .5, .75));
+    using S = C::ShiftedWall;
+    std::array<double, S::Width> record{};
+    record[S::Normal + 1] = 1;
+    std::array<C::ImmersedColumn, 2> q{};
+    q[0].site = 0;
+    q[0].area = 1;
+    q[1].site = 1;
+    q[1].area = 3;
+    std::array<std::array<double, 6>, 2> samples{{{2, 0, 0, 4, 0, 0}, {3, 0, 0, 5, 0, 0}}};
+    const auto corrected = [&]()
+    {
+        C::SumImmersedFlux({0, 2, 0, 1, 2}, [&](int i, int)
+                           { return q[i]; }, [&](int i, int d)
+                           { return samples[i][d]; }, [&](int, int d) -> double &
+                           { return record[d]; });
+        S::State diffusion{0, -4, 6, 0, -10};
+        S::ReplaceShearHeat(record, {1, 0, 0, 0, 2.5}, diffusion);
+        return diffusion;
+    };
+    const auto resolved = corrected();
+    CHECK(resolved[1] == -4);
+    CHECK(resolved[4] == -10);
+    samples[0][4] = 1;
+    const auto mixed = corrected();
+    CHECK(mixed[1] == doctest::Approx(-4));
+    CHECK(mixed[2] == 6);
+    CHECK(mixed[4] == doctest::Approx(-9.5));
+    samples[1][4] = 2;
+    const auto all = corrected();
+    CHECK(all[1] * 2 == doctest::Approx(-11));
+    CHECK(all[2] == 6);
+    CHECK(all[4] * 2 == doctest::Approx(-19));
+}
+
+TEST_CASE("Immersed normal stations select from the current solution on a fixed adaptive mesh")
+{
+    for (int degree : {0, 2})
+    {
+        CAPTURE(degree);
+        auto s = Settings();
+        s.immersedWall.motion = {};
+        // Break the quadrant symmetry. Some normal columns must cross
+        // the partition while the receiver stays on its original rank.
+        s.mesh.cartesian.solids[0].region.center = {.41, .025, 0};
+        s.mesh.cartesian.sizeRegions[0].region.center = {.41, .025, 0};
+        s.execution.overlap = false;
+        s.equation = C::EquationSettings{};
+        s.equation.transport = "NewtonianFourier";
+        s.equation.viscosity = .0001;
+        s.initialState = nullptr;
+        s.initialPrimitive = {1, 0, 0, 0, 1};
+        for (auto zone : {"3", "4"})
+        {
+            s.boundaries[zone] = C::BoundarySettings{};
+            s.boundaries[zone].kind = "farfield";
+            s.boundaries[zone].primitive = s.initialPrimitive;
+        }
+        s.boundaries["2"].thermal = "isothermal";
+        s.boundaries["2"].temperature = 1;
+        auto &model = s.numerics.wallModel;
+        model.eta = model.lambda = 0;
+        model.search.enabled = true;
+        model.search.minHeight = .12;
+        model.search.maxHeight = .68;
+        model.search.stations = degree ? 0 : 5;
+        model.search.zones = {2};
+        if (degree)
+        {
+            s.numerics.reconstruction = "variational";
+            s.numerics.cfv.maxOrder = degree;
+            s.numerics.cfv.intOrder = 3;
+        }
+        C::Simulation simulation(Config(s), mpi.comm);
+        const auto rest = simulation.MeasureImmersedLoads();
+        // Equilibrium columns admit the stationary zero-shear solution.
+        // All wall-unit distances tie at rest, so the nearest station wins.
+        CHECK(rest.equilibriumSites == rest.sites);
+        CHECK(rest.maximumStationHeight >= .12);
+        CHECK(std::abs(rest.heatIntoWall) < 1e-11);
+        REQUIRE(simulation.Advance(.001).accepted);
+        auto &domain = simulation.GetDomain(0);
+        {
+            auto &owned = domain.Dofs().CoupledField().Owned();
+            auto w = owned.Write();
+            for (DNDS::index i = 0; i < DNDS::index(owned.RowCount()); ++i)
+            {
+                w.View()(i, 1) = .5;
+                w.View()(i, 4) = 2.875;
+            }
+        }
+        const auto driven = simulation.MeasureImmersedLoads();
+        CHECK(driven.equilibriumSites > 0);
+        CHECK(driven.equilibriumSites + driven.molecularSites + driven.resolvedSites == driven.sites);
+        CHECK(driven.maximumStationHeight >= .12);
+        CHECK(driven.maximumStationHeight <= .68);
+        CHECK(driven.maximumStationHeight > rest.maximumStationHeight);
+        CHECK(driven.heatIntoWall > 0);
+        CHECK(driven.viscousForce[0] > 0);
+        if (mpi.size >= 4)
+            CHECK(driven.remoteStations > 0);
+    }
 }
 
 TEST_CASE("immersed BDF1 coflow crosses centers both ways and resumes full-tree history")
