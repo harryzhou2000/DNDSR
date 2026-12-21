@@ -147,6 +147,7 @@ namespace DNDS::Cauchy
         };
         placed->boundaryLayout = std::make_shared<Detail::BoundaryPointLayout>(*_data->boundaryLayout);
         placed->boundaryLayout->deviceFaces.emplace(moveField(_data->boundaryLayout->faces, "boundary/faces"));
+        placed->boundaryLayout->PlaceInterfaceRows(context);
         if (_data->equation.IsACM())
         {
             placed->deviceACMBoundaryConditions = R::MetadataBuffer<ACM::BoundaryParameters>::Generate(

@@ -20,6 +20,37 @@
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
+    void Detail::BoundaryPointLayout::PlaceInterfaceRows(R::ExecutionContext context)
+    {
+        const auto read = faces.Read();
+        const auto ranges = read.View<R::FixedRows<1>>();
+        bool any = false;
+        for (index i = 0; i < ranges.RowCount(); ++i)
+            any = any || ranges(i, 0).interface;
+        if (!any)
+            return;
+        R::Array<uint8_t> centers(R::RowLayout::Dense(ranges.RowCount(), 1));
+        R::Array<uint8_t> samples(R::RowLayout::Dense(quadratureRows, 1));
+        {
+            auto c = centers.Write(), q = samples.Write();
+            const auto center = c.View<R::FixedRows<1>>(), points = q.View<R::FixedRows<1>>();
+            index next = 0;
+            for (index i = 0; i < ranges.RowCount(); ++i)
+            {
+                const auto range = ranges(i, 0);
+                DNDS_check_throw_info(range.quadratureBegin == next && range.quadratureCount >= 0 &&
+                                          range.quadratureCount <= quadratureRows - next,
+                                      "inconsistent interface quadrature range");
+                center(i, 0) = range.interface;
+                for (index k = 0; k < range.quadratureCount; ++k)
+                    points(next++, 0) = range.interface;
+            }
+            DNDS_check_throw_info(next == quadratureRows, "incomplete interface quadrature range");
+        }
+        deviceInterfaceFaces.emplace(centers.To(context.device, context));
+        deviceInterfaceQuadrature.emplace(samples.To(context.device, context));
+    }
+
     namespace
     {
         /// Materialize a requested matching/debug snapshot under its caller's
@@ -422,31 +453,12 @@ namespace DNDS::Cauchy
             const auto check = [&](const EquationDofs &values, bool centers, std::shared_ptr<MeanStateCheck> &checker)
             {
                 const index rows = index(values.Space().OwnedRows());
-                if (!rows)
+                if (!rows || !input._layout->deviceInterfaceFaces)
                     return; // An omitted section has no required rows to validate.
                 if (!checker)
                 {
-                    R::Array<uint8_t> active(R::RowLayout::Dense(rows, 1));
-                    {
-                        const auto read = input._layout->faces.Read();
-                        const auto ranges = read.View<R::FixedRows<1>>();
-                        auto write = active.Write();
-                        const auto flags = write.View<R::FixedRows<1>>();
-                        for (index i = 0; i < rows; ++i)
-                            flags(i, 0) = 0;
-                        for (index iFace = 0; iFace < ranges.RowCount(); ++iFace)
-                        {
-                            const auto range = ranges(iFace, 0);
-                            if (!range.interface)
-                                continue;
-                            const index begin = centers ? iFace : range.quadratureBegin;
-                            const index end = begin + (centers ? 1 : range.quadratureCount);
-                            for (index i = begin; i < end; ++i)
-                                flags(i, 0) = 1;
-                        }
-                    }
-                    checker = std::make_shared<MeanStateCheck>(values.Space(), *input._admissibility,
-                                                               lane.Context(), active.To(Device(), lane.Context()));
+                    const auto &active = centers ? input._layout->deviceInterfaceFaces : input._layout->deviceInterfaceQuadrature;
+                    checker = std::make_shared<MeanStateCheck>(values.Space(), *input._admissibility, lane.Context(), active);
                 }
                 RequireNumericalSuccess(checker->Evaluate(engine, lane, values), "ValidateInterfacePacketRows");
             };
@@ -465,9 +477,9 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(!host.Read().View()(0, 0), "invalid interface DES shield");
             }
 #endif
-            // A fully interior rank has no numerical checker to retire its
+            // A rank with no interface faces has no numerical checker to retire its
             // queued copies. Publish the final mutation versions on that lane.
-            if (!input._quadrature.Space().OwnedRows() && !input._faceCenters.Space().OwnedRows())
+            if (!input._layout->deviceInterfaceFaces)
                 lane.Record().WaitHost();
         }
         for (const auto &source : sources)

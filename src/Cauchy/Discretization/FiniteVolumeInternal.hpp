@@ -67,6 +67,10 @@ namespace DNDS::Cauchy
             std::optional<PreparedDomainGeometry> geometry;
             Runtime::Array<BoundaryFaceRange> faces{Runtime::RowLayout::Dense(0, 1)};
             std::optional<Runtime::Array<BoundaryFaceRange>> deviceFaces;
+            // Frozen packets and pressure-projected copies have independent
+            // values and scratch, but all use the same immutable row masks.
+            std::optional<Runtime::Array<uint8_t>> deviceInterfaceFaces, deviceInterfaceQuadrature;
+            void PlaceInterfaceRows(Runtime::ExecutionContext context);
             index quadratureRows = 0;
             int integrationOrder = 1;
             int meanIntegrationOrder = 5;
