@@ -108,7 +108,7 @@ TEST_CASE("Cartesian P0 CUDA mappings share the existing numerical kernel and fi
     }
     const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), good, equation);
     const auto plan = host.Placed(T::TestDevice(), context);
-    for (const auto layout : {T::R::RowLayout::ColMajor(0, 5, {8, 1}), T::R::RowLayout::TiledColMajor(0, 5, 32)})
+    for (const auto &layout : {T::R::RowLayout::ColMajor(0, 5, {8, 1}), T::R::RowLayout::TiledColMajor(0, 5, 32)})
     {
         auto unsupported = T::C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(layout));
         CHECK_THROWS(plan.BuildWorkspace(unsupported));

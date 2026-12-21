@@ -233,44 +233,44 @@ namespace DNDS::Geom::Cartesian
         DNDS_DEVICE_CALLABLE std::array<Point<dim>, dim - 1> FaceTangents(index face) const
         {
             const auto normal = IntegrationFaceKey(face).axis;
+            DNDS_HD_assert(normal < dim);
             std::array<Point<dim>, dim - 1> tangents;
-            int tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-                if (axis != normal)
-                {
-                    for (int i = 0; i < dim; ++i)
-                        tangents[tangent][i] = root.axes[i][axis];
-                    ++tangent;
-                }
+            for (int tangent = 0; tangent < dim - 1; ++tangent)
+            {
+                const int axis = tangent + (tangent >= normal);
+                for (int i = 0; i < dim; ++i)
+                    tangents[tangent][i] = root.axes[i][axis];
+            }
             return tangents;
         }
         DNDS_DEVICE_CALLABLE Point<dim> FacePoint(index face, const Point<dim - 1> &reference) const
         {
             const auto key = IntegrationFaceKey(face);
+            DNDS_HD_assert(key.axis < dim);
             const double half = ScaleDown(.5, key.level);
             Point<dim> point;
-            int tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-                point[axis] = ScaleDown(double(key.anchor[axis]), height) +
-                              (axis == key.axis ? 0 : half * (1 + reference[tangent++]));
+            point[key.axis] = ScaleDown(double(key.anchor[key.axis]), height);
+            for (int tangent = 0; tangent < dim - 1; ++tangent)
+            {
+                const int axis = tangent + (tangent >= key.axis);
+                point[axis] = ScaleDown(double(key.anchor[axis]), height) + half * (1 + reference[tangent]);
+            }
             return root.World(point);
         }
         DNDS_DEVICE_CALLABLE Point<dim> FaceReferenceInParent(index face, unsigned parentSlot, const Point<dim - 1> &reference) const
         {
             const auto map = FaceInParent(face, parentSlot);
+            const int normal = map.boxSide / 2;
+            DNDS_HD_assert(normal < dim);
             Point<dim> result;
-            int tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-                if (axis == map.boxSide / 2)
-                    result[axis] = map.boxSide % 2 ? 1 : -1;
-                else
-                {
-                    double value = reference[tangent];
-                    if (map.subface)
-                        value = .5 * (value + (((map.subface - 1) >> tangent) & 1 ? 1 : -1));
-                    result[axis] = value;
-                    ++tangent;
-                }
+            result[normal] = map.boxSide % 2 ? 1 : -1;
+            for (int tangent = 0; tangent < dim - 1; ++tangent)
+            {
+                double value = reference[tangent];
+                if (map.subface)
+                    value = .5 * (value + (((map.subface - 1) >> tangent) & 1 ? 1 : -1));
+                result[tangent + (tangent >= normal)] = value;
+            }
             return result;
         }
         /// Canonical FacePoint is on the lower key plane. Numerical face

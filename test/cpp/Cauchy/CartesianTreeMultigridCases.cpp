@@ -56,7 +56,7 @@ namespace
                 upload(x, xv);
                 upload(y, yv);
                 T::C::PolynomialMultigridOperations operations(lane, plan.Metrics());
-                for (const std::vector<I> selected : {std::vector<I>{}, std::vector<I>{4, 0}})
+                for (const std::vector<I> &selected : {std::vector<I>{}, std::vector<I>{4, 0}})
                 {
                     const auto included = [&](I col) { return selected.empty() || std::find(selected.begin(), selected.end(), col) != selected.end(); };
                     upload(out, Matrix::Constant(g.physical.owned, 5, T::Sentinel));

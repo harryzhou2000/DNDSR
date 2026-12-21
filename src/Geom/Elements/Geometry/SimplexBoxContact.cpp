@@ -86,9 +86,9 @@ namespace DNDS::Geom::ElementsGeometry::Detail
         {
             if (!count)
                 continue;
-            const auto point = [&](int i)
-            { return Kernel::Point_3(key[i][0], key[i][1], key[i][2]); };
-            if (CGAL::do_intersect(Kernel::Triangle_3(point(0), point(1), point(2)), cube))
+            const auto point = [](const Vertex &v)
+            { return Kernel::Point_3(v[0], v[1], v[2]); };
+            if (CGAL::do_intersect(Kernel::Triangle_3(point(key[0]), point(key[1]), point(key[2])), cube))
                 return QueryStatus::Uncertain;
         }
         return QueryStatus::Covered;

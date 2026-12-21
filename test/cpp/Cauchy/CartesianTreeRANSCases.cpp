@@ -73,9 +73,9 @@ namespace
                                                 { return (point - a.physical.centers[size_t(row)]).norm() < 2e-12; });
                 REQUIRE(found != b.physical.centers.begin() + b.physical.owned);
                 const T::I other = T::I(found - b.physical.centers.begin());
-                for (const auto pair : {std::make_pair(&actual.rate, &expected.rate),
-                                        std::make_pair(&actual.derivative, &expected.derivative),
-                                        std::make_pair(&actual.viscosity, &expected.viscosity)})
+                for (const auto &pair : {std::make_pair(&actual.rate, &expected.rate),
+                                         std::make_pair(&actual.derivative, &expected.derivative),
+                                         std::make_pair(&actual.viscosity, &expected.viscosity)})
                     T::Check(pair.first->row(row), pair.second->row(other), 3e-7);
             }
     }
