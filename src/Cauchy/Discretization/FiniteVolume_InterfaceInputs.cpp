@@ -548,8 +548,10 @@ namespace DNDS::Cauchy
         Metrics().Validate();
         DNDS_check_throw_info(input._layout && input._layout->geometry && input._layout->geometry->SameDomain(_data->geometry),
                               "boundary alias requires the same live numerical domain");
-        const auto read = input._quadrature.ReadOwned({Device(), nullptr});
-        const auto faceRead = input._faceCenters.ReadOwned({Device(), nullptr});
+        const R::ExecutionContext context{Device(), nullptr};
+        const auto unused = R::Completion::FromExternalCompletion(context);
+        const Detail::PublicationPin read(input._quadrature.ReadOwned(context), unused);
+        const Detail::PublicationPin faceRead(input._faceCenters.ReadOwned(context), unused);
         const auto publication = input.Published();
         DNDS_check_throw_info(publication &&
                                   Current(input._quadrature,

@@ -564,7 +564,10 @@ namespace DNDS::Cauchy
             row.Set("force_y", v[6]);
             row.Set("force_z", v[7]);
             row.Set("vr_sweeps", index(v[8]));
-            row.Set("vr_relative_update", v[9]);
+            // Fixed-count VR leaves the update norm unmeasured. Represent
+            // that case the same way as stage and nonlinear iteration rows.
+            if (v[9] != std::numeric_limits<real>::infinity())
+                row.Set("vr_relative_update", v[9]);
             if (_schema.family == "incompressibleACM")
             {
                 row.Set("continuity_rms", v[10]);
