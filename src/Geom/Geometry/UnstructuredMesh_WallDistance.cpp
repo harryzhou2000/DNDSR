@@ -13,6 +13,30 @@
 #undef CGAL_DISABLE_ROUNDING_MATH_CHECK
 namespace DNDS::Geom
 {
+    void UnstructuredMesh::PublishNodeWallDist(Runtime::Array<real> owned)
+    {
+        const auto communication = PreparationCommunication();
+        const bool checks = !communication || communication->ChecksCollectivePreflight();
+        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, checks);
+        CheckCollectiveMutationAvailable(checks);
+        const auto stamp = versions.Stamp();
+        const auto nodes = Entities(EntityKind::Node);
+        FieldTransferDetail::LocalStage(mpi, communication, [&]
+                                        {
+            DNDS_check_throw_info(owned.GetDevice() == Runtime::Device::Host() && !owned.Layout().IsVariable() &&
+                owned.Layout().Width() == 3 && index(owned.RowCount()) == nodes.NumOwned(), "expected three components per owned node");
+            const auto read = owned.Read();
+            for (index i=0; i<nodes.NumOwned(); ++i)
+                DNDS_check_throw_info(tPointConstMap(read.View().Row(i)).allFinite(),"non-finite nodal wall vector"); });
+        auto halo = EntityGhostMapping(nodes).TransferRows(nodes, owned, Runtime::ElementSchema::Arithmetic<real>());
+        std::shared_ptr<const UnstructuredMeshState> prepared;
+        FieldTransferDetail::LocalStage(mpi, communication, [&]
+                                        {
+            halo = Runtime::Array<real>::FromStorage(Runtime::RowLayout::Dense(halo.RowCount(),3),halo.Storage());
+            prepared = RequireNative()->WithWallDistance({owned,halo}); });
+        PublishNativeGeometry(std::move(prepared), stamp, Runtime::Change::Values | Runtime::Change::Interface | Runtime::Change::Allocation);
+    }
+
     void UnstructuredMesh::BuildNodeWallDist(const std::function<bool(Geom::t_index)> &fBndIsWall, WallDistOptions options)
     {
         const auto communication = PreparationCommunication();

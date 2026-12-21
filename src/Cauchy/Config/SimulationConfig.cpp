@@ -699,10 +699,16 @@ namespace DNDS::Cauchy
             if (group.exposedWallZone)
                 requireWall(bg, group.exposedWallZone);
             std::set<index> members{bg};
+            std::set<std::string> distanceArchives;
             for (const auto &body : group.foreground)
             {
                 DNDS_check_throw_info(domainIndices.count(body.domain), "unknown treeOverset foreground domain " + body.domain);
                 const auto d = domainIndices.at(body.domain);
+                DNDS_check_throw_info(body.wallZones.empty() || body.wallDistanceSource == "preprocess" ||
+                                          (body.wallDistanceSource == "archive" && !body.wallDistanceArchive.empty()),
+                                      "treeOverset foreground " + body.domain + " needs wallDistanceSource=preprocess or archive with wallDistanceArchive. Legacy unkeyed nodal vectors are insufficient");
+                DNDS_check_throw_info(body.wallDistanceArchive.empty() || (!body.wallZones.empty() && distanceArchives.insert(body.wallDistanceArchive).second),
+                                      "fitted archives require one unique path per wall-bearing foreground");
                 ValidateForegroundMotion(body, background.settings.mesh, moving);
                 DNDS_check_throw_info(members.insert(d).second && data->domains[d].settings.mesh.kind == "unstructured" &&
                                           (!body.wallZones.empty() || group.foreground.size() == 1) && !body.farZones.empty() &&

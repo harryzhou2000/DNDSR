@@ -1189,6 +1189,7 @@ namespace DNDS::Cauchy
         std::vector<CartesianRegionSettings> sizingExclusions;
         real sizeMultiplier = 1, sizePadding = 0;
         std::string sizeField = "diameter";
+        std::string wallDistanceSource = "required", wallDistanceArchive;
         DNDS_DECLARE_CONFIG(TreeForegroundSettings)
         {
             DNDS_FIELD(domain, "Unstructured body");
@@ -1200,6 +1201,9 @@ namespace DNDS::Cauchy
             DNDS_FIELD(farZones, "Exterior faces receiving background values");
             DNDS_FIELD(solidPoint, "Interior point visible from every wall facet");
             DNDS_FIELD(nodalDistanceError, "Additional absolute uncertainty in the supplied wall distances");
+            DNDS_FIELD(wallDistanceSource, "Wall-bearing FG requires explicit preprocess or archive input",
+                       Config::enum_values({"required", "preprocess", "archive"}));
+            DNDS_FIELD(wallDistanceArchive, "Keyed material wall HDF5 sidecar. Required input in archive mode, optional output in preprocess mode");
             DNDS_FIELD(sizeMultiplier, "Positive multiplier on the material cell size for background refinement");
             DNDS_FIELD(sizePadding, "Extra physical padding beyond the certified interval displacement");
             DNDS_FIELD(sizeField, "P1 vertex diameter or a material scalar field of shortest vertex chords",

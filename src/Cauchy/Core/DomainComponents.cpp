@@ -111,11 +111,13 @@ namespace DNDS::Cauchy
                                                {
                 geometry.Validate();
                 mesh = geometry.UnstructuredOwner(); }, "invalid wall-distance source on another rank");
-            mesh = EnsureDomainWallDistance(std::move(mesh), settings, progress);
-            // Preserve the epoch's active projection when installing the
-            // nodal wall field on a migrated foreground.
             if (geometry.Activity())
-                return PreparedDomainGeometry(std::move(mesh)).WithActivity(*geometry.Activity(), geometry.InterfaceZone());
+            {
+                DNDS_check_throw_info(MPI::AllreduceValue<MPI::Reduction::Min>(int(mesh->HasNodeWallDist()), comm),
+                                      "missing prepared fitted numerical distance after placement");
+                return geometry;
+            }
+            mesh = EnsureDomainWallDistance(std::move(mesh), settings, progress);
             return PrepareUnstructuredDomainGeometry(std::move(mesh), comm, settings.implicit.collectiveChecks);
         }
     }

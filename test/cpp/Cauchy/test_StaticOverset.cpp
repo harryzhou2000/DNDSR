@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <unistd.h>
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
+#include "Geom/TreeOverset/MaterialWallDistance.hpp"
 
 namespace T = StaticOversetTest;
 namespace C = DNDS::Cauchy;
@@ -323,8 +324,60 @@ TEST_CASE("Tree overset fills optional settings before validating distance compe
         CHECK_FALSE(domain.settings.movingOverset);
     CHECK(config.TreeOverset()->placement == "retain");
     CHECK(config.TreeOverset()->foreground.front().nodalDistanceError == 0);
+    first.erase("wallDistanceSource");
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    first["wallDistanceSource"] = "archive";
+    CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    first["wallDistanceSource"] = "preprocess";
     first["wallZones"] = C::Json::array();
     CHECK_THROWS(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+}
+
+TEST_CASE("Fitted material archive keys the wall subset and node frame independently of domain placement")
+{
+    namespace O = DNDS::Geom::TreeOverset;
+    int pid = int(getpid());
+    MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+    const auto path = std::filesystem::temp_directory_path() / ("material-walls-" + std::to_string(pid) + ".h5");
+    const auto config = C::SimulationConfig::ResolveCollective(T::Input(mpi.size, false, false), mpi.comm);
+    const auto &domain = config.Domains()[1];
+    O::WallDistanceInput input{"left", {101}, {102}, path.string(), false, 1e-9};
+    const auto original = T::Geometry(1, domain, mpi).UnstructuredOwner();
+    const auto field = O::MaterialWallDistance::Prepare(*original, 2, input);
+    CHECK(field.nodal.Layout().Width() == 4);
+    CHECK_FALSE(original->HasNodeWallDist());
+    input.read = true;
+    // Read different shards on the opposite rank numbering. Persistent
+    // node IDs, instead of file offsets, must decide every correspondence.
+    MPI_Comm reversed = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, 0, mpi.size - 1 - mpi.rank, &reversed);
+    {
+        const DNDS::MPIInfo readers(reversed);
+        const auto mesh = T::Geometry(1, domain, readers).UnstructuredOwner();
+        auto restored = O::MaterialWallDistance::Prepare(*mesh, 2, input);
+        mesh->PublishNodeWallDist(restored.numerical);
+        const auto data = restored.nodal.Read();
+        const auto read = mesh->AcquireRead(DNDS::Geom::MeshReadRequirements::CellFlux());
+        const auto view = read.HostView();
+        for (T::I i = 0; i < mesh->NumNode(); ++i)
+        {
+            const auto r = (DNDS::Geom::tPoint(view.Coord(i)) - DNDS::Geom::tPoint(-1.65, 0, 0)).norm();
+            CHECK(data.View()(i, 0) == doctest::Approx(r - 1).epsilon(1e-10));
+            CHECK(data.View()(i, 1) >= 1e-9);
+            CHECK(data.View()(i, 3) >= 1e-9);
+            CHECK(data.View()(i, 2) == mesh->NodeWallDist(i).norm());
+            if (r > 1.999)
+                CHECK(data.View()(i, 2) < 1e-10);
+        }
+        input.noSlip = {101};
+        CHECK_THROWS(O::MaterialWallDistance::Prepare(*mesh, 2, input));
+        input.noSlip = {102};
+        const auto changed = T::Geometry(2, domain, readers).UnstructuredOwner();
+        CHECK_THROWS(O::MaterialWallDistance::Prepare(*changed, 2, input));
+    }
+    MPI_Comm_free(&reversed);
+    if (!mpi.rank)
+        std::filesystem::remove(path);
 }
 
 TEST_CASE("Static overset rejects unresolved walls and invalid joint placement collectively")

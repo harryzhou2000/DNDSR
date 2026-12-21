@@ -44,6 +44,117 @@ namespace DNDS::CFV
             return requirements;
         }
 
+        // Each owned BG site is evaluated against the complete frozen
+        // material support of an incident owned leaf. Communicate cell rows
+        // once for the ghost layer. Never blend a far sentinel into a sample.
+        template <int dim>
+        void SampleFitted(const FiniteVolumePlan &plan, const CartesianFiniteVolumeView<dim> &metric,
+                          const WallDistanceOptions &options, const std::vector<uint8_t> &firstLayer,
+                          const Geom::Elem::Quadrature &cellRule, const Geom::Elem::Quadrature &faceRule,
+                          Detail::WallDistanceData &data)
+        {
+            const auto communication = plan.Communication();
+            const auto &mesh = metric.mesh;
+            const auto topology = metric.NumericalTopology();
+            const index nc = cellRule.GetNumPoints(), nf = faceRule.GetNumPoints();
+            Geom::WallDistanceSampling::Coverage counts;
+            auto field = plan.BuildField(nc + 1);
+            std::vector<WallCellDistance> marked;
+            const auto sample = [&](index leaf, const auto &x, int kind, bool count)
+            {
+                Geom::tPoint point = Geom::tPoint::Zero();
+                std::copy_n(x.begin(), dim, point.data());
+                const auto distance = options.externalSampling->sample(leaf, point);
+                if (count)
+                {
+                    ++counts.total[kind];
+                    counts.uncovered[kind] += !distance;
+                }
+                return distance ? std::max(options.minimumDistance, *distance) : veryLargeReal;
+            };
+            communication->LocalStage([&]
+                                      {
+                auto out = field.Owned().Write();
+                for (index i=0; i<mesh.ownedCells; ++i)
+                {
+                    const bool active = topology.IsActive(i);
+                    const real center = active ? sample(i,mesh.CellCenter(i),0,true) : veryLargeReal;
+                    out.View()(i,0) = center;
+                    if (active)
+                        data.localMinimumCellCenter = std::min(data.localMinimumCellCenter,center);
+                    real first = center;
+                    if (active && firstLayer[i])
+                    {
+                        if (options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
+                        {
+                            real maximum = 0;
+                            for (unsigned corner=0; corner<(1u<<dim); ++corner)
+                            {
+                                Geom::Cartesian::Point<dim> reference;
+                                for (int axis=0; axis<dim; ++axis) reference[axis] = (corner>>axis)&1u ? 1 : -1;
+                                const real d = sample(i,mesh.CellPoint(i,reference),0,false);
+                                if (d == veryLargeReal) { maximum = 0; break; }
+                                maximum = std::max(maximum,d);
+                            }
+                            if (maximum > 0) first = std::max(options.minimumDistance,.5*maximum);
+                        }
+                        data.localMinimumFirstLayer = std::min(data.localMinimumFirstLayer,first);
+                        if (options.retainFirstLayer)
+                        {
+                            DNDS_check_throw_info(first > 0 && first < veryLargeReal,"resolved omega requires covered wall support");
+                            marked.push_back({IndexBounds::Cast<LocalIndex>(i,"fitted first-layer cell"),first});
+                        }
+                        if (options.replaceFirstLayerSamples) out.View()(i,0) = first;
+                    }
+                    for (index q=0; q<nc; ++q)
+                    {
+                        const auto r = std::get<0>(cellRule.GetQuadraturePointInfo(int(q)));
+                        Geom::Cartesian::Point<dim> xi;
+                        std::copy_n(r.data(),dim,xi.begin());
+                        const real d = active ? sample(i,mesh.CellPoint(i,xi),1,true) : veryLargeReal;
+                        out.View()(i,q+1) = options.centerQuadratureSamples ? center :
+                            firstLayer[i] && options.replaceFirstLayerSamples ? first : d;
+                    }
+                }
+                auto faces = data.faces.Write();
+                for (index face=0; face<mesh.localFaces; ++face)
+                {
+                    const auto parents = mesh.FaceCells(face);
+                    const auto owned = [&](index row) { return row>=0 && row<mesh.ownedCells; };
+                    const auto leaf = owned(parents[0]) ? parents[0] : parents[1];
+                    const auto slot = topology.ActiveParentSlot(face);
+                    DNDS_check_throw_info(owned(leaf),"no local support for a fitted face");
+                    for (index q=0;q<nf;++q)
+                    {
+                        Geom::Cartesian::Point<dim-1> xi;
+                        const auto r = std::get<0>(faceRule.GetQuadraturePointInfo(int(q)));
+                        std::copy_n(r.data(),dim-1,xi.begin());
+                        faces.View()(face*nf+q,0) = slot < 0 ? 0 : sample(leaf,mesh.FacePointInParent(face,slot,xi),2,face<mesh.ownedFaces);
+                    }
+                } });
+            plan.BindHalo(field).Begin().Wait();
+            communication->LocalStage([&]
+                                      {
+                const auto owned = field.Owned().Read(), ghost = field.Ghost().Read();
+                auto cells = data.cells.Write(), means = data.mean.Write();
+                for (index i=0; i<mesh.localCells; ++i)
+                {
+                    const auto row = i<mesh.ownedCells ? owned.View()[i] : ghost.View()[i-mesh.ownedCells];
+                    means.View()(i,0) = row[0];
+                    for (index q=0; q<nc; ++q) cells.View()(i*nc+q,0) = row[1+q];
+                }
+                if (options.retainFirstLayer)
+                {
+                    data.firstLayerCells.emplace(R::RowLayout::Dense(marked.size(),1));
+                    auto write = data.firstLayerCells->Write();
+                    for (size_t i=0; i<marked.size(); ++i) write.View()(i,0) = marked[i];
+                } });
+            MPI_Allreduce(MPI_IN_PLACE, counts.total.data(), 3, MPI_INT64_T, MPI_SUM, communication->Communicator());
+            MPI_Allreduce(MPI_IN_PLACE, counts.uncovered.data(), 3, MPI_INT64_T, MPI_SUM, communication->Communicator());
+            if (options.externalSampling->report)
+                options.externalSampling->report(counts);
+        }
+
         template <int dim>
         std::shared_ptr<Detail::WallDistanceData> CartesianWallSamples(
             const FiniteVolumePlan &plan, const CartesianFiniteVolumeView<dim> &metric, const WallDistanceOptions &options)
@@ -54,7 +165,7 @@ namespace DNDS::CFV
             auto zones = options.wallZones;
             DNDS::SortUnique(zones);
             Geom::Setup::AgreeControl(communication, nlohmann::ordered_json{
-                                                         options.integrationOrder, options.minimumDistance, zones, int(options.firstLayerMethod),
+                                                         options.integrationOrder, options.minimumDistance, zones, int(options.firstLayerMethod), bool(options.externalSampling),
                                                          options.retainFirstLayer, options.replaceFirstLayerSamples, options.centerQuadratureSamples}
                                                          .dump());
             std::vector<std::array<real, 9>> patches;
@@ -64,14 +175,13 @@ namespace DNDS::CFV
                 DNDS_check_throw_info(options.integrationOrder >= 1 && options.integrationOrder <= Geom::Elem::INT_ORDER_MAX &&
                     std::isfinite(options.minimumDistance) && options.minimumDistance >= 0,
                     "invalid Cartesian wall sampling options");
-                if (options.externalPatches)
-                    patches = *options.externalPatches;
                 for (index cell = 0; cell < mesh.ownedCells; ++cell)
                     for (index slot = 0; slot < topology.FaceCount(cell); ++slot)
                     {
                         const auto incidence = topology.FaceInfo(cell, slot);
                         if (incidence.neighbor != UnInitIndex || !std::binary_search(zones.begin(), zones.end(), incidence.zone)) continue;
                         firstLayer[size_t(cell)] = 1;
+                        if (options.externalSampling) continue;
                         std::array<Geom::tPoint, 1 << (dim - 1)> corners;
                         for (unsigned corner = 0; corner < corners.size(); ++corner)
                         {
@@ -91,6 +201,32 @@ namespace DNDS::CFV
                         if constexpr (dim == 2) append({0, 1, 0});
                         else { append({0, 1, 3}); append({0, 3, 2}); }
                     } });
+            auto data = std::make_shared<Detail::WallDistanceData>();
+            const auto source = plan.MeshOwnerFacade();
+            data->validateCartesian = [source]
+            {
+                source.VisitSource([](const auto &owner)
+                                   {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(owner)>, ssp<Geom::UnstructuredMesh>>)
+                        owner.ValidateFor(owner.Mesh()); });
+            };
+            data->intOrder = options.integrationOrder;
+            const Geom::Elem::Quadrature cellRule(Geom::Elem::Element{dim == 2 ? Geom::Elem::Quad4 : Geom::Elem::Hex8}, options.integrationOrder);
+            const Geom::Elem::Quadrature faceRule(Geom::Elem::Element{dim == 2 ? Geom::Elem::Line2 : Geom::Elem::Quad4}, options.integrationOrder);
+            const index nc = cellRule.GetNumPoints(), nf = faceRule.GetNumPoints();
+            data->cellLayout = QuadratureLayout::Uniform(mesh.localCells, nc);
+            data->faceLayout = QuadratureLayout::Uniform(mesh.localFaces, nf);
+            data->cells = R::Array<real>(R::RowLayout::Dense(mesh.localCells * nc, 1));
+            data->faces = R::Array<real>(R::RowLayout::Dense(mesh.localFaces * nf, 1));
+            data->mean = R::Array<real>(R::RowLayout::Dense(mesh.localCells, 1));
+            data->cells.SetName("CFV/wallDistance/cellQuadrature", DNDS_ALLOCATION_SITE());
+            data->faces.SetName("CFV/wallDistance/faceQuadrature", DNDS_ALLOCATION_SITE());
+            data->mean.SetName("CFV/wallDistance/cellMean", DNDS_ALLOCATION_SITE());
+            if (options.externalSampling)
+            {
+                SampleFitted(plan, metric, options, firstLayer, cellRule, faceRule, *data);
+                return data;
+            }
             auto flags = plan.BuildField(1);
             {
                 auto write = flags.Owned().Write();
@@ -214,27 +350,6 @@ namespace DNDS::CFV
                             node.radius = std::min(maximumRadius, 2 * node.radius);
                         } });
             }
-            auto data = std::make_shared<Detail::WallDistanceData>();
-            const auto source = plan.MeshOwnerFacade();
-            data->validateCartesian = [source]
-            {
-                source.VisitSource([](const auto &owner)
-                                   {
-                    if constexpr (!std::is_same_v<std::decay_t<decltype(owner)>, ssp<Geom::UnstructuredMesh>>)
-                        owner.ValidateFor(owner.Mesh()); });
-            };
-            data->intOrder = options.integrationOrder;
-            const Geom::Elem::Quadrature cellRule(Geom::Elem::Element{dim == 2 ? Geom::Elem::Quad4 : Geom::Elem::Hex8}, options.integrationOrder);
-            const Geom::Elem::Quadrature faceRule(Geom::Elem::Element{dim == 2 ? Geom::Elem::Line2 : Geom::Elem::Quad4}, options.integrationOrder);
-            const index nc = cellRule.GetNumPoints(), nf = faceRule.GetNumPoints();
-            data->cellLayout = QuadratureLayout::Uniform(mesh.localCells, nc);
-            data->faceLayout = QuadratureLayout::Uniform(mesh.localFaces, nf);
-            data->cells = R::Array<real>(R::RowLayout::Dense(mesh.localCells * nc, 1));
-            data->faces = R::Array<real>(R::RowLayout::Dense(mesh.localFaces * nf, 1));
-            data->mean = R::Array<real>(R::RowLayout::Dense(mesh.localCells, 1));
-            data->cells.SetName("CFV/wallDistance/cellQuadrature", DNDS_ALLOCATION_SITE());
-            data->faces.SetName("CFV/wallDistance/faceQuadrature", DNDS_ALLOCATION_SITE());
-            data->mean.SetName("CFV/wallDistance/cellMean", DNDS_ALLOCATION_SITE());
             auto cells = data->cells.Write(), faces = data->faces.Write(), means = data->mean.Write();
             std::vector<WallCellDistance> marked;
             std::vector<real> centers(size_t(mesh.localCells));

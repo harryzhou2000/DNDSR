@@ -160,6 +160,7 @@ namespace StaticOversetTest
             const std::string name = i ? "right" : "left";
             input["domains"].push_back({{"name", name}, {"ranks", fg}, {"overrides", {{"boundaries", {{"101", {{"kind", "slipWall"}}}}}}}});
             settings.foreground.push_back({name, {101}, {102}, {i ? 1.65 : -1.65, 0, 0}});
+            settings.foreground.back().wallDistanceSource = "preprocess";
         }
         input["treeOverset"] = settings;
         input["time"]["method"] = "ssprk3";

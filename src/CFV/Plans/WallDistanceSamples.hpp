@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Geom/Geometry/WallDistanceSampling.hpp"
+
 #include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Config/IndexWidths.hpp"
 #include "Geom/Access/MeshAccess.hpp"
@@ -22,8 +24,11 @@ namespace DNDS::CFV
     /// Borrowed resident views, indexed by local cell/face and quadrature ordinal.
     /// Retain WallDistanceRead through every use. cellMean uses the arithmetic
     /// quadrature mean, or the chosen first-layer distance on selected cells.
+    /// Fitted coverage can change across one box. There the mean uses the
+    /// center sample, and the sentinel retains the uncovered state per site.
     struct WallDistanceView
     {
+        DNDS_DEVICE_CALLABLE static bool Covered(real value) { return value < veryLargeReal; }
         SampledScalarRows<const real> cells, faces;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cellMean;
         void ValidateDevice(Runtime::Device device) const
@@ -74,9 +79,8 @@ namespace DNDS::CFV
         bool retainFirstLayer = false;
         bool replaceFirstLayerSamples = false;
         bool centerQuadratureSamples = false;
-        /// Optional rank-local physical wall segments (2D) or triangles (3D)
-        /// in Cartesian world coordinates. These contribute distance only.
-        std::shared_ptr<const std::vector<std::array<real, 9>>> externalPatches;
+        /// Optional fitted distance sampled directly at each Cartesian site.
+        std::shared_ptr<const Geom::WallDistanceSampling> externalSampling;
     };
 
     /// Optional cache of a Geom-owned nodal wall-distance field. This does

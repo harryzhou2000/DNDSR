@@ -63,6 +63,7 @@ Elements/Geometry/P1Queries.cpp
 Geometry/AnalyticRegion.cpp
 SizeField/SizeField.cpp
 TreeOverset/ForegroundSnapshot.cpp
+TreeOverset/MaterialWallDistance.cpp
 TreeOverset/Handoff.cpp
 TreeOverset/PartitionPolicy.cpp
 TreeOverset/NativeMigration.cpp

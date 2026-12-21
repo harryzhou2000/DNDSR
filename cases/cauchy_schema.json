@@ -283,6 +283,40 @@
                 "type": "number",
                 "default": 0.0,
                 "description": "Additional absolute uncertainty in the supplied wall distances"
+              },
+              "wallDistanceSource": {
+                "type": "string",
+                "default": "required",
+                "description": "Wall-bearing FG requires explicit preprocess or archive input",
+                "enum": [
+                  "required",
+                  "preprocess",
+                  "archive"
+                ]
+              },
+              "wallDistanceArchive": {
+                "type": "string",
+                "default": "",
+                "description": "Keyed material wall HDF5 sidecar. Required input in archive mode, optional output in preprocess mode"
+              },
+              "sizeMultiplier": {
+                "type": "number",
+                "default": 1.0,
+                "description": "Positive multiplier on the material cell size for background refinement"
+              },
+              "sizePadding": {
+                "type": "number",
+                "default": 0.0,
+                "description": "Extra physical padding beyond the certified interval displacement"
+              },
+              "sizeField": {
+                "type": "string",
+                "default": "diameter",
+                "description": "P1 vertex diameter or a material scalar field of shortest vertex chords",
+                "enum": [
+                  "diameter",
+                  "minimumChord"
+                ]
               }
             }
           }
@@ -299,7 +333,17 @@
         "forceCuts": {
           "type": "boolean",
           "default": false,
-          "description": "Apply the proposed weighted cuts regardless of current load"
+          "description": "Force weighted cuts on initial assembly"
+        },
+        "forceIntervalCuts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Force weighted cuts at each new mesh interval"
+        },
+        "foregroundSizing": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use posed foreground cells in addition to analytical background sizing"
         },
         "foregroundPolicy": {
           "type": "string",

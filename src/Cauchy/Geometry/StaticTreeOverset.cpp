@@ -4,7 +4,8 @@
 #include "Cauchy/Core/DomainPlacement.hpp"
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
-#include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
+#include "Geom/TreeOverset/FittedWallSampling.hpp"
+#include "Geom/TreeOverset/MaterialWallDistance.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include <algorithm>
 
@@ -50,21 +51,65 @@ namespace DNDS::Cauchy
             return piece;
         }
 
+        std::vector<int> NumericalWalls(const DomainSettings &domain)
+        {
+            std::vector<int> result;
+            if (domain.equation.rans.model != "none")
+                for (const auto &[zone, bc] : domain.boundaries)
+                    if (bc.kind == "noSlipWall")
+                        result.push_back(std::stoi(zone));
+            SortUnique(result);
+            return result;
+        }
+
+        // Explicit material preprocessing precedes capture, field migration
+        // and all hole decisions. A legacy mesh flag is not a field key.
+        R::Array<real> PrepareWallFields(Geom::UnstructuredMesh &mesh, int dim,
+                                         const TreeForegroundSettings &settings, const DomainSettings &domain)
+        {
+            const bool rans = domain.equation.rans.model != "none";
+            if (!settings.wallZones.empty())
+            {
+                auto field = O::MaterialWallDistance::Prepare(mesh, dim, {settings.domain, settings.wallZones, NumericalWalls(domain), settings.wallDistanceArchive, settings.wallDistanceSource == "archive", settings.nodalDistanceError});
+                if (rans)
+                    mesh.PublishNodeWallDist(std::move(field.numerical));
+                return std::move(field.nodal);
+            }
+            // A sole wall-free mesh cannot compete. It supplies neither
+            // numerical support nor an interpolated far-wall sentinel.
+            const auto n = mesh.Entities(Geom::EntityKind::Node).NumOwned();
+            R::Array<real> empty(R::RowLayout::Dense(n, 2));
+            {
+                auto zero = empty.Write();
+                for (index i = 0; i < n; ++i)
+                    zero.View()(i, 0) = zero.View()(i, 1) = 0;
+            }
+            if (rans)
+            {
+                R::Array<real> far(R::RowLayout::Dense(n, 3));
+                {
+                    auto write = far.Write();
+                    for (index i = 0; i < n; ++i)
+                    {
+                        write.View()(i, 0) = std::pow(veryLargeReal, .25);
+                        write.View()(i, 1) = write.View()(i, 2) = 0;
+                    }
+                }
+                mesh.PublishNodeWallDist(std::move(far));
+            }
+            return empty;
+        }
+
         O::NativeForeground PrepareForeground(ssp<Geom::UnstructuredMesh> mesh, int dim,
                                               const TreeForegroundSettings &settings,
-                                              uint32_t body, std::vector<O::MaterialCell> &solid)
+                                              uint32_t body, std::vector<O::MaterialCell> &solid, R::Array<real> nodal)
         {
             const auto wall = [&](int zone)
             { return std::find(settings.wallZones.begin(), settings.wallZones.end(), zone) != settings.wallZones.end(); };
             const auto comm = mesh->getMPI().comm;
-            const int hasDistance = MPI::AllreduceValue<MPI::Reduction::Min>(int(mesh->HasNodeWallDist()), comm);
-            // A single filled patch has no competitors and no solid to reserve.
             const bool hasWall = !settings.wallZones.empty();
-            if (hasWall && !hasDistance)
-                mesh->BuildNodeWallDist(wall);
             const auto nodes = mesh->Entities(Geom::EntityKind::Node);
             const auto cells = mesh->Entities(Geom::EntityKind::Cell);
-            R::Array<real> nodal(R::RowLayout::Dense(nodes.NumOwned(), 2));
             R::Array<real> error(R::RowLayout::Dense(cells.NumOwned(), 1));
             const bool useChord = settings.sizeField == "minimumChord";
             R::Array<real> sizes(R::RowLayout::Dense(useChord ? cells.NumOwned() : 0, 1));
@@ -72,16 +117,10 @@ namespace DNDS::Cauchy
             R::CommunicationDetail::LocalStage(comm, true, [&]
                                                {
                 auto requirements = Geom::MeshReadRequirements::CellFlux();
-                requirements.wallDistance = hasWall;
                 const auto lease = mesh->AcquireRead(requirements);
                 const auto view = lease.HostView();
-                auto n = nodal.Write(), e = error.Write();
+                auto e = error.Write();
                 auto h = sizes.Write();
-                for (index node = 0; node < nodes.NumOwned(); ++node)
-                {
-                    n.View()(node, 0) = hasWall ? view.NodeWallDist(node).norm() : 0;
-                    n.View()(node, 1) = hasWall ? settings.nodalDistanceError + 1e-10 : 0;
-                }
                 const Geom::tPoint seed = Eigen::Map<const Geom::tPoint>(settings.solidPoint.data());
                 for (index cell = 0; cell < cells.NumOwned(); ++cell)
                 {
@@ -158,6 +197,8 @@ namespace DNDS::Cauchy
             std::vector<std::vector<int32_t>> farZones;
             std::shared_ptr<const Frame> current;
             bool legacySizing = false;
+            using Coverage = Geom::WallDistanceSampling::Coverage;
+            std::shared_ptr<std::optional<Coverage>> distanceCoverage = std::make_shared<std::optional<Coverage>>();
 
             explicit RuntimeOwner(ssp<R::CommunicationContext> coupling)
                 : context(std::move(coupling)), manager(context) {}
@@ -186,6 +227,15 @@ namespace DNDS::Cauchy
                     bodies.push_back({{"external", bool(settings.motion.trajectory)}, {"revision", motion.revision}, {"travel", motion.travelUpper}, {"samples", std::move(samples)}});
                 }
                 Json header = {{"format", 1}, {"epoch", epoch.Id()}, {"time", time}, {"begin", current->begin}, {"end", current->end}, {"nextPending", time + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(time)) >= EndTime()}, {"sizeVersion", current->sizeVersion}, {"partition", OversetPartitionRecord(epoch.Policy())}, {"lastMigration", epoch.LastMigration().value_or(UINT64_MAX)}, {"bodies", std::move(bodies)}};
+                Json fields = Json::array();
+                for (size_t i = 0; i + 1 < ids.size(); ++i)
+                {
+                    const auto &fg = config.TreeOverset()->foreground[i];
+                    auto zones = fg.wallZones;
+                    SortUnique(zones);
+                    fields.push_back({{"domain", fg.domain}, {"competition", zones}, {"noSlip", NumericalWalls(config.Domains()[ids[i]].settings)}, {"additionalError", fg.nodalDistanceError}});
+                }
+                header["wallFields"] = std::move(fields);
                 if (!legacySizing)
                 {
                     const auto &group = *config.TreeOverset();
@@ -341,90 +391,43 @@ namespace DNDS::Cauchy
                 return Connect(placement, *current, time, plan, lanes);
             }
 
-            // The BG has no fitted physical faces of its own. Publish each
-            // no-slip facet once to a BG member. The standard distributed
-            // Cartesian distance search owns the spatial queries and halos.
-            using Patches = std::vector<std::array<real, 9>>;
-            std::shared_ptr<const Patches> FittedWalls(const SimulationConfig &config, const DomainPlacement &placement,
-                                                       const Active &active, real time) const
+            std::shared_ptr<const Geom::WallDistanceSampling> FittedWalls(
+                const SimulationConfig &config, const DomainPlacement &placement, const Active &active, real time) const
             {
-                const auto &background = config.Domains()[ids.back()];
-                if (background.settings.equation.rans.model == "none")
+                if (config.Domains()[ids.back()].settings.equation.rans.model == "none")
                     return {};
-                const auto &members = placement.Group(ids.back()).ranks;
-                const auto &control = placement.ControlContext();
-                Patches local;
                 const auto &epoch = active.AssemblyEpoch();
-                control->LocalStage([&]
+                const auto &group = *config.TreeOverset();
+                std::vector<O::NumericalWallSet> selection;
+                std::vector<Geom::ElementsGeometry::RigidPose> poses;
+                context->LocalStage([&]
                                     {
-                    for (size_t b = 0; b + 1 < ids.size(); ++b)
+                    for (size_t b=0; b<group.foreground.size(); ++b)
                     {
-                        const auto &mesh = epoch.Foreground()[b].mesh;
-                        if (!mesh)
-                            continue;
                         const auto &settings = config.Domains()[ids[b]].settings;
-                        const auto pose = RigidMotion(settings.motion, dim).At(time).pose;
-                        const auto read = mesh->AcquireRead(Geom::MeshReadRequirements::CellFlux());
-                        const auto view = read.HostView();
-                        const auto count = mesh->Entities(Geom::EntityKind::Cell).NumOwned();
-                        for (index i = 0; i < count; ++i)
-                            for (const auto face : view.CellFaces(i))
-                            {
-                                const auto zone = view.GetFaceZone(face);
-                                if (!Geom::FaceIDIsExternalBC(zone))
-                                    continue;
-                                const auto found = settings.boundaries.find(std::to_string(zone));
-                                if (found == settings.boundaries.end() || found->second.kind != "noSlipWall")
-                                    continue;
-                                Geom::tSmallCoords points;
-                                view.GetCoordsOnFace(face, points);
-                                DNDS_check_throw_info(dim == 2 ? points.cols() == 2 : (points.cols() == 3 || points.cols() == 4),
-                                                      "invalid fitted RANS wall facet");
-                                for (index j = 0; j < points.cols(); ++j)
-                                    points.col(j) = pose.Apply(points.col(j));
-                                const auto append = [&](Geom::tPoint a, Geom::tPoint b, Geom::tPoint c)
-                                {
-                                    std::array<real, 9> patch;
-                                    std::copy_n(a.data(), 3, patch.data());
-                                    std::copy_n(b.data(), 3, patch.data() + 3);
-                                    std::copy_n(c.data(), 3, patch.data() + 6);
-                                    local.push_back(patch);
-                                };
-                                if constexpr (dim == 2)
-                                    append(points.col(0), points.col(1), Geom::tPoint::Zero());
-                                else if (points.cols() == 3)
-                                    append(points.col(0), points.col(1), points.col(2));
-                                else
-                                {
-                                    const Geom::tPoint center = points.rowwise().mean();
-                                    for (int j = 0; j < 4; ++j)
-                                        append(points.col(j), points.col((j + 1) % 4), center);
-                                }
-                            }
+                        auto competition = group.foreground[b].wallZones;
+                        SortUnique(competition);
+                        const auto physical = NumericalWalls(settings);
+                        selection.push_back(physical.empty() || competition.empty() ? O::NumericalWallSet::Empty :
+                            physical == competition ? O::NumericalWallSet::Competition : O::NumericalWallSet::Separate);
+                        const RigidMotion provider(settings.motion,dim);
+                        poses.push_back(Geom::ElementsGeometry::RigidPose::FromQuaternion(
+                            provider.Sample(time).orientation,provider.At(time).pose.translation));
                     } });
-                // Preserve locality under common SFC placement. A disjoint
-                // configuration scatters the additional patches across BG ranks.
-                if (members.size() == size_t(placement.Size()))
-                    return std::make_shared<Patches>(std::move(local));
-                std::vector<std::vector<index>> targets(placement.Size());
-                R::Array<real> coordinates(R::RowLayout::Dense(local.size(), 3 * dim));
-                {
-                    auto write = coordinates.Write();
-                    for (index row = 0; row < index(local.size()); ++row)
+                auto sampling = O::PrepareWallSampling(epoch.Masks().Overlay(), epoch.Snapshots(), std::move(selection), std::move(poses));
+                if (placement.Rank() == placement.Group(ids.back()).ranks.front())
+                    sampling->report = [name = group.background, id = epoch.Id(), last = distanceCoverage](const Coverage &c)
                     {
-                        targets[members[(row + placement.Rank()) % members.size()]].push_back(row);
-                        for (int j = 0; j < 3 * dim; ++j)
-                            write.View()(row, j) = local[row][j];
-                    }
-                }
-                const auto batch = R::SparseBatchExchange::Build(control, index(local.size()), std::move(targets));
-                const auto received = batch.Exchange(coordinates);
-                const auto read = received.Read();
-                auto result = std::make_shared<Patches>(received.RowCount());
-                for (index row = 0; row < received.RowCount(); ++row)
-                    for (int j = 0; j < 3 * dim; ++j)
-                        (*result)[row][j] = read.View()(row, j);
-                return result;
+                        if (*last && (*last)->total == c.total && (*last)->uncovered == c.uncovered)
+                            return;
+                        if (*last || c.uncovered != std::array<index, 3>{})
+                            std::cerr << fmt::format("WARNING fitted BG {} epoch {} uncovered distance centers {}/{}, volume {}/{}, faces {}/{}. "
+                                                     "Using the finite no-wall limit outside FG support.\n",
+                                                     name, id, c.uncovered[0], c.total[0],
+                                                     c.uncovered[1], c.total[1], c.uncovered[2], c.total[2]);
+                        *last = c;
+                    };
+                return sampling;
             }
 
             std::vector<VolumeConnection> Project(const SimulationConfig &config, const DomainPlacement &placement,
@@ -751,7 +754,10 @@ namespace DNDS::Cauchy
                 const auto &body = group.foreground[b];
                 const auto &source = sources[ids[b]];
                 O::RunForegroundDomain(context, bool(source), [&]
-                                       { foreground[b] = PrepareForeground(source->UnstructuredOwner(), dim, body, uint32_t(b), solid); }, "another foreground failed geometry preparation");
+                                       {
+                                           auto mesh = source->UnstructuredOwner();
+                                           auto nodal = PrepareWallFields(*mesh,dim,body,config.Domains()[ids[b]].settings);
+                                           foreground[b] = PrepareForeground(std::move(mesh), dim, body, uint32_t(b), solid,std::move(nodal)); }, "another foreground failed geometry preparation");
                 farZones.emplace_back(body.farZones.begin(), body.farZones.end());
                 stationary[b].path.dimension = dim;
                 std::copy_n(description.root.origin.begin(), dim, stationary[b].path.center.data());
@@ -839,7 +845,12 @@ namespace DNDS::Cauchy
             owner->Publish(prepared, std::move(next));
             if (resume)
                 context->LocalStage([&]
-                                    { DNDS_check_throw_info(owner->Checkpoint(config, time) == resume->header,
+                                    {
+                                        auto expected = owner->Checkpoint(config, time);
+                                        // A legacy input has still passed the explicit material-field
+                                        // admission above. Upgrade it at the next checkpoint.
+                                        if (!resume->header.contains("wallFields")) expected.erase("wallFields");
+                                        DNDS_check_throw_info(expected == resume->header,
                                                             "overset restart trajectory, phase or controller history differs"); });
             runtime = std::move(owner);
             return result;

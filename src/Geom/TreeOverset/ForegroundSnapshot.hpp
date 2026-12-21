@@ -8,7 +8,8 @@ namespace DNDS::Geom::TreeOverset
 {
     /// A stationary, owned-only material copy. Cells remain in the captured
     /// native owned order. Supplied nodal values and errors use an EntityField
-    /// with two columns; cell interpolation errors use one column. Node ghosts
+    /// with two columns and optionally two more for a separate numerical
+    /// wall set. Cell interpolation errors use one column. Node ghosts
     /// are fetched through that exact EntitySpace. No distance is reconstructed.
     ///
     /// Capture is collective on the FG domain communicator, not the coupling
@@ -22,6 +23,7 @@ namespace DNDS::Geom::TreeOverset
         uint32_t body = 0;
         uint64_t fieldVersion = 0;
         std::vector<MaterialCell> cells;
+        std::vector<std::array<real, 16>> numericalDistance;
 
         static ForegroundSnapshot Capture(UnstructuredMesh &mesh, uint32_t body,
                                           EntityField<real> &nodalDistanceAndError,

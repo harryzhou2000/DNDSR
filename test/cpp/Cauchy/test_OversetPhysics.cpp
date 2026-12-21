@@ -103,6 +103,7 @@ namespace
             if (acm)
                 CHECK(std::isfinite(simulation.GetOversetDiagnostics().endpointContinuityRMS));
             double wall = 1e100;
+            std::array<T::I, 2> coverage{};
             for (auto d : simulation.Placement().LocalDomains())
             {
                 const auto &domain = simulation.GetDomain(d);
@@ -110,7 +111,24 @@ namespace
                 CHECK(fv.Equation().HasRANS() == rans);
                 CHECK(fv.Equation().HasMixture() == (config.Domains()[d].settings.equation.eos == "idealGasMixture"));
                 if (d == 0 && rans)
+                {
                     wall = fv.Metrics().WallDistance()->LocalMinimumCellCenterDistance();
+                    const auto lease = fv.Metrics().WallDistance()->AcquireRead();
+                    const auto distances = lease.HostView();
+                    const auto metric = fv.Metrics().AcquireRead();
+                    bool valid = true;
+                    metric.VisitCells([&](const auto &view)
+                                      {
+                        for (T::I i=0; i<domain.Dofs().Space().OwnedRows(); ++i)
+                            if (view.IsActive(i))
+                            {
+                                const double value = distances.cellMean(i,0);
+                                const bool covered = distances.Covered(value);
+                                ++coverage[covered];
+                                valid &= covered ? value > 0 && value <= 1.00001 : value == DNDS::veryLargeReal;
+                            } });
+                    CHECK(valid);
+                }
                 const auto &stages = domain.LastImplicitStages();
                 REQUIRE_FALSE(stages.empty());
                 const auto &residual = stages.back().residual;
@@ -143,6 +161,9 @@ namespace
             if (rans)
             {
                 wall = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(wall, mpi.comm);
+                MPI_Allreduce(MPI_IN_PLACE, coverage.data(), 2, MPI_INT64_T, MPI_SUM, mpi.comm);
+                CHECK(coverage[0] > 0);
+                CHECK(coverage[1] > 0);
                 CHECK(wall > 0);
                 CHECK(wall < 2); // A periodic all-fluid root alone would return the far-wall sentinel.
             }

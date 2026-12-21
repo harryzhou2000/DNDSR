@@ -89,6 +89,7 @@ refer to two domain names and the FG's physical wall and outer boundary zones.
     "background": "fluid",
     "foreground": [
       {"domain": "collar", "wallZones": [101], "farZones": [102],
+       "wallDistanceSource": "preprocess",
        "solidPoint": [0, 0, 0], "nodalDistanceError": 0}
     ],
     "placement": "weightedSFC",
@@ -142,9 +143,25 @@ single-step history and disabled fixed-mesh statistics.
 Use closed, consistently oriented, star-shaped walls with a supplied interior
 point visible from all wall facets. Configure those zones as slip or no-slip
 walls. A single filled interpolation patch can use an empty wall list. With
-multiple foregrounds, all need distance data. Supply the additional nodal
-distance uncertainty in mesh units. The setup also bounds interpolation over
-each P1 cell. Choose overlap and clearance in the same units. Setup rejects
+multiple foregrounds, all need distance data.
+
+Choose `wallDistanceSource` explicitly on each wall-bearing FG, even for
+slip walls. `preprocess` builds the own-body field once on the distributed
+FG before assembly. Its bounded nearest queries use owned wall pieces.
+Set `wallDistanceArchive` to a unique HDF5 output path per body to save the
+preprocessed input. To reuse that file choose `archive` with the same path.
+The loader joins by persistent ID and checks the reference coordinates,
+selected wall facets and zones, body name, dimension and uncertainty.
+Use the same mesh units, rotation and scaling. A generic unkeyed mesh
+distance cannot establish this compatibility. Recreate the sidecar after
+changing the shape, topology, units, wall selection or numerical wall set.
+A missing selection or incompatible sidecar fails before hole creation.
+
+`nodalDistanceError` supplies additional absolute uncertainty in mesh
+length units. Preprocessing retains an allowance for conversion from the
+exact nearest witness and applies no positive floor to wall nodes.
+The competition field uses the P1 interpolation bound on each material
+cell. Use the same units for overlap and clearance. Setup rejects
 an unresolved active BG center in a solid, a missing donor or a mixed
 solid/fluid receiver face. The optional `exposedWallZone` selects a physical
 wall condition for fully exposed solid patches. The default BG receiver zone
@@ -189,9 +206,17 @@ since this interface object was created. This is separate from a Riemann
 flux fallback or a whole reassembly retry.
 
 ACM supports SA, Wilcox and SST. Compressible RANS also supports realizable
-k-epsilon. On reassembly the Cartesian wall-distance search incorporates
-posed no-slip facets from the fitted grids. Those background distances stay
-fixed over the interval. Choose the interval with wall travel in mind.
+k-epsilon. Fitted RANS requires the FG no-slip subset separately when it
+differs from the competition walls. The two fields follow native migration.
+At assembly the BG takes the minimum supported P1 interpolant at each
+center, volume quadrature point and face sample using the posed material
+overlay, including inactive collars. The cell-mean distance uses the center
+and the normal halo fills ghost cells. No wall facets are sent to the BG.
+The solver reports global uncovered counts at setup and whenever they
+change. Uncovered sites use the finite far-wall limit and contribute no
+holing votes. There is no distance extension through the BG or back to a
+wall-free FG. These numerical distances stay fixed over the interval.
+Choose the interval with wall travel in mind.
 When DES dissipation is selected, enable it on both sides. The receiver uses
 the donor cell's shielding value at the same query as the flow packet.
 The first predictor uses the shielded RANS limit until gradients exist.
@@ -219,6 +244,7 @@ mesh, rank group, wall conditions and the BG in the usual domain inputs.
     "foregroundPolicy": "B",
     "foreground": [
       {"domain": "collar", "wallZones": [101], "farZones": [102],
+       "wallDistanceSource": "preprocess",
        "solidPoint": [0, 0, 0], "motionRadius": 2, "displacement": 0.006}
     ],
     "overlap": 0.08
@@ -516,8 +542,9 @@ distance vectors to the configured no-slip walls. The archive contains the
 input-frame geometry, including requested elevation and bisection. To solve
 from it, set `mesh.file` to the resulting `.dnds.h5`, disable partition-only
 mode. Elevation and bisection apply on CGNS import only. The solver applies the usual
-scale and rotation once to coordinates and archived vectors. RANS reuses
-saved wall distance and computes it when absent. Rebuild the archive if the
+scale and rotation once to coordinates and archived vectors. Standalone unstructured RANS reuses
+saved wall distance and computes it when absent. Fitted foregrounds
+require the explicit keyed material-field procedure above. Rebuild the archive if the
 set of no-slip zones changes. A matching rank count restores ownership by
 default. Set `mesh.repartition=true` for a new computing partition, including
 when the domain communicator size changes.

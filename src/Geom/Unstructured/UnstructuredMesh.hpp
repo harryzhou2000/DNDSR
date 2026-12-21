@@ -396,6 +396,9 @@ namespace DNDS::Geom
             }
         };
         void BuildNodeWallDist(const std::function<bool(Geom::t_index)> &fBndIsWall, WallDistOptions options = WallDistOptions{});
+        /// Publish one reference-frame vector per owned node and refresh its
+        /// native halo. The caller verifies geometry and wall-set provenance.
+        void PublishNodeWallDist(Runtime::Array<real> owned);
         index getArrayBytes()
         {
             const auto local = Native().ArrayBytes();

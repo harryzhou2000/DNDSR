@@ -29,6 +29,7 @@ namespace DNDS::Geom::TreeOverset
         if (!communication)
             communication = Runtime::CommunicationContext::Duplicate(mesh.mpi.comm);
         Setup::AgreeControl(communication, std::array<uint64_t, 2>{body, fieldVersion});
+        std::array<int, 2> widths{};
         cells.LocalStage([&]
                          {
             nodalDistanceAndError.Validate(nodes);
@@ -36,14 +37,20 @@ namespace DNDS::Geom::TreeOverset
             const auto nodal = nodalDistanceAndError.Read(nodes);
             const auto error = cellInterpolationError.Read(cells);
             for (index row = 0; row < nodes.NumOwned(); ++row)
-                DNDS_check_throw_info(nodal.View()[size_t(row)].size() == 2, "distance descriptor needs value/error columns");
+            {
+                const auto width = nodal.View()[size_t(row)].size();
+                DNDS_check_throw_info(width == 2 || width == 4, "distance descriptor needs one or two pairs of value/error columns");
+                widths[width == 4] = 1;
+            }
             for (index row = 0; row < cells.NumOwned(); ++row)
                 DNDS_check_throw_info(error.View()[size_t(row)].size() == 1, "cell interpolation error needs one column"); });
+        MPI_Allreduce(MPI_IN_PLACE, widths.data(), 2, MPI_INT, MPI_MAX, communication->Communicator());
+        DNDS_check_throw_info(!widths[0] || !widths[1], "inconsistent numerical wall fields across material nodes");
         const auto route = nodalDistanceAndError.BuildHaloRoute(nodes);
         auto binding = route.Bind(nodalDistanceAndError, nodes);
         auto operation = binding.Begin();
         operation.Wait();
-        ForegroundSnapshot result{source, cells, body, fieldVersion, {}};
+        ForegroundSnapshot result{source, cells, body, fieldVersion, {}, {}};
         cells.LocalStage([&]
                          {
             const auto meshRead = mesh.AcquireRead(MeshReadRequirements::Primary());
@@ -53,6 +60,7 @@ namespace DNDS::Geom::TreeOverset
             const auto errors = cellInterpolationError.Read(cells);
             const auto ids = source->ReadOriginalEntityIds(EntityKind::Cell);
             result.cells.resize(size_t(cells.NumOwned()));
+            if (widths[1]) result.numericalDistance.resize(result.cells.size());
             tSmallCoords coordinates;
             for (index row = 0; row < cells.NumOwned(); ++row)
             {
@@ -73,7 +81,14 @@ namespace DNDS::Geom::TreeOverset
                     const auto values = node < nodes.NumOwned()
                                             ? owned.BorrowRow<Runtime::RowLayout, Runtime::AccessBoundsChecks>(size_t(node))
                                             : ghosts.BorrowRow(size_t(node - nodes.NumOwned()));
-                    DNDS_check_throw_info(values.size() == 2, "ghost distance descriptor needs value/error columns");
+                    DNDS_check_throw_info(values.size() == (widths[1] ? 4 : 2), "inconsistent numerical wall halo");
+                    if (values.size() == 4)
+                    {
+                        DNDS_check_throw_info(std::isfinite(values[2]) && values[2] >= 0 && std::isfinite(values[3]) && values[3] >= 0,
+                                              "invalid numerical wall field");
+                        result.numericalDistance[row][slot] = values[2];
+                        result.numericalDistance[row][slot+8] = values[3];
+                    }
                     cell.distance[slot] = values[0];
                     cell.nodalError[slot] = values[1];
                 }

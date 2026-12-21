@@ -254,7 +254,7 @@ namespace DNDS::Cauchy
         {
             auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
             if (options.wallDistance)
-                options.wallDistance->externalPatches = geometry.ExternalWallPatches();
+                options.wallDistance->externalSampling = geometry.ExternalWallSampling();
             options.activity = geometry.Activity();
             options.interfaceZone = geometry.InterfaceZone();
             return geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan
