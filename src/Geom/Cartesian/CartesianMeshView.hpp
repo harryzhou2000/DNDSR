@@ -6,6 +6,18 @@
 
 namespace DNDS::Geom::Cartesian
 {
+    /// Level and height are bounded by DyadicTopology::MaxHeight (31 in 2D,
+    /// 21 in 3D). Every scale is exactly representable as a normal binary64.
+    /// Avoid the general exponent-range handling in the device ldexp path.
+    DNDS_DEVICE_CALLABLE inline double ScaleDown(double value, unsigned level)
+    {
+#ifdef __CUDA_ARCH__
+        return value * __hiloint2double(int((1023u - level) << 20), 0);
+#else
+        return std::ldexp(value, -int(level));
+#endif
+    }
+
     /// Borrowed arithmetic descriptor for CPU and CUDA. Retain its read scope.
     /// CellFaces is complete for owned cells; ghost keys/metrics are available
     /// for face neighbors. Wider reconstruction closure is a separate request.
@@ -168,9 +180,9 @@ namespace DNDS::Geom::Cartesian
                 key.anchor[key.axis] = uint32_t(uint64_t(1) << height);
             return key;
         }
-        DNDS_DEVICE_CALLABLE double CellSide(index cell) const { return std::ldexp(root.side, -int(CellKey(cell).level)); }
-        DNDS_DEVICE_CALLABLE double CellJacobian(index cell) const { return std::ldexp(CellVolume(cell), -dim); }
-        DNDS_DEVICE_CALLABLE double FaceSide(index face) const { return std::ldexp(root.side, -int(IntegrationFaceKey(face).level)); }
+        DNDS_DEVICE_CALLABLE double CellSide(index cell) const { return ScaleDown(root.side, cellKeys(cell, dim)); }
+        DNDS_DEVICE_CALLABLE double CellJacobian(index cell) const { return ScaleDown(CellVolume(cell), dim); }
+        DNDS_DEVICE_CALLABLE double FaceSide(index face) const { return ScaleDown(root.side, faceKeys(face, dim)); }
         DNDS_DEVICE_CALLABLE double FaceJacobian(index face) const
         {
             const double half = .5 * FaceSide(face);
@@ -179,10 +191,10 @@ namespace DNDS::Geom::Cartesian
         DNDS_DEVICE_CALLABLE Point<dim> CellPoint(index cell, const Point<dim> &reference) const
         {
             const auto key = CellKey(cell);
-            const double half = std::ldexp(.5, -int(key.level));
+            const double half = ScaleDown(.5, key.level);
             Point<dim> point;
             for (int axis = 0; axis < dim; ++axis)
-                point[axis] = std::ldexp(double(key.anchor[axis]), -int(height)) + half * (1 + reference[axis]);
+                point[axis] = ScaleDown(double(key.anchor[axis]), height) + half * (1 + reference[axis]);
             return root.World(point);
         }
         DNDS_DEVICE_CALLABLE Point<dim> CellReference(index cell, const Point<dim> &world) const
@@ -190,7 +202,7 @@ namespace DNDS::Geom::Cartesian
             const auto key = CellKey(cell);
             auto reference = root.Normalized(world);
             for (int axis = 0; axis < dim; ++axis)
-                reference[axis] = std::ldexp(reference[axis] - std::ldexp(double(key.anchor[axis]), -int(height)), key.level + 1) - 1;
+                reference[axis] = std::ldexp(reference[axis] - ScaleDown(double(key.anchor[axis]), height), key.level + 1) - 1;
             return reference;
         }
         DNDS_DEVICE_CALLABLE Box<dim> CellBounds(index cell) const
@@ -235,11 +247,11 @@ namespace DNDS::Geom::Cartesian
         DNDS_DEVICE_CALLABLE Point<dim> FacePoint(index face, const Point<dim - 1> &reference) const
         {
             const auto key = IntegrationFaceKey(face);
-            const double half = std::ldexp(.5, -int(key.level));
+            const double half = ScaleDown(.5, key.level);
             Point<dim> point;
             int tangent = 0;
             for (int axis = 0; axis < dim; ++axis)
-                point[axis] = std::ldexp(double(key.anchor[axis]), -int(height)) +
+                point[axis] = ScaleDown(double(key.anchor[axis]), height) +
                               (axis == key.axis ? 0 : half * (1 + reference[tangent++]));
             return root.World(point);
         }
@@ -296,12 +308,12 @@ namespace DNDS::Geom::Cartesian
         DNDS_DEVICE_CALLABLE Point<dim> CenterDisplacement(index from, index to) const
         {
             const auto a = CellKey(from), b = CellKey(to);
-            const double halfDifference = std::ldexp(.5, -int(b.level)) - std::ldexp(.5, -int(a.level));
+            const double halfDifference = ScaleDown(.5, b.level) - ScaleDown(.5, a.level);
             Point<dim> result{};
             for (int axis = 0; axis < dim; ++axis)
             {
                 const int64_t delta = int64_t(b.anchor[axis]) - int64_t(a.anchor[axis]);
-                const double length = root.side * (std::ldexp(double(delta), -int(height)) + halfDifference);
+                const double length = root.side * (ScaleDown(double(delta), height) + halfDifference);
                 for (int i = 0; i < dim; ++i)
                     result[i] += root.axes[i][axis] * length;
             }
@@ -315,12 +327,12 @@ namespace DNDS::Geom::Cartesian
             DNDS_HD_assert(other != UnInitIndex);
             const auto a = CellKey(cell), b = CellKey(other);
             const auto shift = NeighborLatticeShift(face, parent);
-            const double halfDifference = std::ldexp(.5, -int(b.level)) - std::ldexp(.5, -int(a.level));
+            const double halfDifference = ScaleDown(.5, b.level) - ScaleDown(.5, a.level);
             Point<dim> result{};
             for (int axis = 0; axis < dim; ++axis)
             {
                 const int64_t delta = int64_t(b.anchor[axis]) - int64_t(a.anchor[axis]) + shift[axis];
-                const double length = root.side * (std::ldexp(double(delta), -int(height)) + halfDifference);
+                const double length = root.side * (ScaleDown(double(delta), height) + halfDifference);
                 for (int i = 0; i < dim; ++i)
                     result[i] += root.axes[i][axis] * length;
             }
@@ -350,7 +362,7 @@ namespace DNDS::Geom::Cartesian
         DNDS_DEVICE_CALLABLE Point<dim> CellCenter(index cell) const
         {
             const auto key = CellKey(cell);
-            const double scale = std::ldexp(1., -int(height)), half = std::ldexp(.5, -int(key.level));
+            const double scale = ScaleDown(1., height), half = ScaleDown(.5, key.level);
             Point<dim> point;
             for (int axis = 0; axis < dim; ++axis)
                 point[axis] = key.anchor[axis] * scale + half;
@@ -388,7 +400,7 @@ namespace DNDS::Geom::Cartesian
         {
             FaceMetric<dim> metric;
             Point<dim> point;
-            const double scale = std::ldexp(1., -int(height)), width = std::ldexp(1., -int(key.level));
+            const double scale = ScaleDown(1., height), width = ScaleDown(1., key.level);
             for (int axis = 0; axis < dim; ++axis)
             {
                 point[axis] = key.anchor[axis] * scale + (axis == key.axis ? 0 : .5 * width);

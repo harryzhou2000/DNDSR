@@ -98,6 +98,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         if (!other)
             return sample.ownPoint;
         Vector3 result{}, delta{};
+        const auto center = geometry.CellCenter(sample.other);
         for (int d = 0; d < 3; ++d)
             delta[d] = sample.ownPoint[d] - sample.otherPoint[d];
         for (int d = 0; d < 3; ++d)
@@ -107,7 +108,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                     result[d] += sample.rotation[k + 3 * d] * delta[k];
             else
                 result[d] = delta[d];
-            result[d] += geometry.CellCenter(sample.other)[d];
+            result[d] += center[d];
         }
         return result;
     }
@@ -148,10 +149,11 @@ namespace DNDS::Cauchy::CUDA::Detail
             if (direct)
             {
                 const auto position = ParentPoint(geometry, sample, other);
+                const auto barycenter = geometry.CellBarycenter(iCell);
                 for (int j = 0; j < Components; ++j)
                     for (int d = 0; d < dimension; ++d)
                     {
-                        const S dx = DNDS::Math::ScalarCast<S>(position[d]) - DNDS::Math::ScalarCast<S>(geometry.CellBarycenter(iCell)[d]);
+                        const S dx = DNDS::Math::ScalarCast<S>(position[d]) - DNDS::Math::ScalarCast<S>(barycenter[d]);
                         const S sharedCoefficient = DNDS::Math::ScalarCast<S>(coefficient(j * dimension + d));
                         values[j] += sharedCoefficient * dx;
                         if (separateViscousValues)

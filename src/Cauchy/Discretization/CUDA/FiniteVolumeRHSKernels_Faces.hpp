@@ -66,9 +66,10 @@ namespace DNDS::Cauchy::CUDA::Detail
             b{other.density, other.velocity[0], other.velocity[1], other.velocity[2], other.temperature};
         Vector3 distance{};
         real lengthSquared = 0;
+        const auto barycenter = geometry.CellBarycenter(sample.cell);
         for (int d = 0; d < 3; ++d)
         {
-            distance[d] = (internal ? sample.otherPoint[d] : sample.ownPoint[d]) - geometry.CellBarycenter(sample.cell)[d];
+            distance[d] = (internal ? sample.otherPoint[d] : sample.ownPoint[d]) - barycenter[d];
             lengthSquared += sqr(distance[d]);
         }
         if (!(lengthSquared > 0))
@@ -437,7 +438,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(flux[j]) || (controls.produceLow && !std::isfinite(low[j])))
                     return NumericalStatus{NumericalError::InvalidState, 15}.At(sample.cell, sample.point);
-        const real weight = geometry.FaceWeight(sample.point);
+        const real weight = geometry.FaceWeight(sample.face, sample.point);
         if constexpr (!std::is_same_v<PolynomialScalar, real> || !std::is_same_v<FluxScalar, real> || !std::is_same_v<DissipationScalar, real>)
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(weight * flux[j]) || (controls.produceLow && !std::isfinite(weight * low[j])))
@@ -465,9 +466,8 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                       const RHSKernelControls &controls, const Fields &fields,
                                                       const Outputs &output, index iFace, index &fallbacks) noexcept
     {
-        const auto anchor = geometry.FaceAnchor(iFace);
-        const index first = geometry.FaceBegin(anchor.face);
-        const index end = first + geometry.FaceEnd(anchor.face) - geometry.FaceBegin(anchor.face);
+        const index face = geometry.FaceIndex(iFace);
+        const index first = geometry.FaceBegin(face), end = geometry.FaceEnd(face);
         std::array<real, Components> integrated{}, integratedLow{};
         // Reduced-precision comparison leaves retain a serial point sum.
         // The production FP64 path uses the separate CTA-segment shell above
@@ -482,7 +482,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         if constexpr (!std::is_same_v<PolynomialScalar, real> || !std::is_same_v<FluxScalar, real> || !std::is_same_v<DissipationScalar, real>)
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(integrated[j]) || (controls.produceLow && !std::isfinite(integratedLow[j])))
-                    return NumericalStatus{NumericalError::InvalidState, 15}.At(anchor.cell, anchor.point);
+                    return NumericalStatus{NumericalError::InvalidState, 15}.At(geometry.FaceAnchor(iFace).cell, first);
         for (int j = 0; j < Components; ++j)
         {
             output.high(iFace, j) = integrated[j];

@@ -194,6 +194,11 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE real GetCellMaxLenScale(index iCell) const { return cellMaxLenScale(iCell, 0); }
         DNDS_DEVICE_CALLABLE index FaceQuadratureBegin(index iFace) const { return faceOffsets(iFace, 0); }
         DNDS_DEVICE_CALLABLE index FaceQuadratureEnd(index iFace) const { return faceOffsets(iFace + 1, 0); }
+        /// In a face-rooted loop the point is still the global quadrature
+        /// row. Only procedural metrics need the parent to locate the rule.
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index, index point) const { return GetFacePoint(point); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index, index point) const { return GetFaceNorm(point); }
+        DNDS_DEVICE_CALLABLE real GetFaceWeight(index, index point) const { return GetFaceWeight(point); }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index iPoint) const
         {
             return {quadrature(iPoint, 0), quadrature(iPoint, 1), quadrature(iPoint, 2)};

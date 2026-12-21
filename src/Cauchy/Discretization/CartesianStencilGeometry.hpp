@@ -45,6 +45,9 @@ namespace DNDS::Cauchy
         DNDS_DEVICE_CALLABLE real GetCellMaxLenScale(index cell) const { return worldExtentFactor * geometry.GetCellMaxLenScale(cell); }
         DNDS_DEVICE_CALLABLE index FaceQuadratureBegin(index face) const { return geometry.FaceQuadratureBegin(face); }
         DNDS_DEVICE_CALLABLE index FaceQuadratureEnd(index face) const { return geometry.FaceQuadratureEnd(face); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index face, index point) const { return geometry.GetFacePoint(face, point); }
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index face, index) const { return geometry.GetFaceMeanNorm(face); }
+        DNDS_DEVICE_CALLABLE real GetFaceWeight(index face, index point) const { return geometry.GetFaceWeight(face, point); }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index point) const { return geometry.GetFacePoint(point); }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index point) const { return geometry.GetFaceNorm(point); }
         DNDS_DEVICE_CALLABLE real GetFaceWeight(index point) const { return geometry.GetFaceWeight(point); }

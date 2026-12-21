@@ -77,7 +77,13 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE index FaceQuadratureEnd(index face) const { return facePoints.End(face); }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index point) const
         {
-            const index count = faceRule.RowCount(), face = point / count, q = point % count;
+            return GetFacePoint(point / faceRule.RowCount(), point);
+        }
+        /// A face-rooted traversal already knows the parent patch. Retain
+        /// global quadrature numbering for the boundary and basis tables.
+        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index face, index point) const
+        {
+            const index q = point - FaceQuadratureBegin(face);
             Geom::Cartesian::Point<dim - 1> reference;
             for (int axis = 0; axis < dim - 1; ++axis)
                 reference[axis] = faceRule(q, axis);
@@ -90,9 +96,12 @@ namespace DNDS::CFV
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index point) const { return GetFaceMeanNorm(point / faceRule.RowCount()); }
         DNDS_DEVICE_CALLABLE real GetFaceWeight(index point) const
         {
-            const index count = faceRule.RowCount();
-            const real weight = mesh.FaceJacobian(point / count) * faceRule(point % count, 3);
-            return axisymmetric ? weight * GetFacePoint(point)[1] : weight;
+            return GetFaceWeight(point / faceRule.RowCount(), point);
+        }
+        DNDS_DEVICE_CALLABLE real GetFaceWeight(index face, index point) const
+        {
+            const real weight = mesh.FaceJacobian(face) * faceRule(point - FaceQuadratureBegin(face), 3);
+            return axisymmetric ? weight * GetFacePoint(face, point)[1] : weight;
         }
         DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceCent(index face) const
         {
@@ -143,9 +152,9 @@ namespace DNDS::CFV
             Geom::tPoint center = Geom::tPoint::Zero();
             for (index q = FaceQuadratureBegin(face); q < FaceQuadratureEnd(face); ++q)
             {
-                const real weight = GetFaceWeight(q);
+                const real weight = GetFaceWeight(face, q);
                 area += weight;
-                center += weight * GetFacePoint(q);
+                center += weight * GetFacePoint(face, q);
             }
             center = area > 0 ? Geom::tPoint(center / area) : GetFaceCent(face);
             const real scale = area > 0 ? 2 * (boundary ? ownVolume : std::fmin(ownVolume, GetCellVol(rawOther))) / area : GetCellScale(own);

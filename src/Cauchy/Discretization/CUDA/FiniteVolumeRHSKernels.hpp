@@ -46,18 +46,19 @@ namespace DNDS::Cauchy::CUDA
         void ValidateDevice(Runtime::Device device) const;
         DNDS_DEVICE_CALLABLE index FaceBegin(index face) const { return stencil.metric.FaceQuadratureBegin(face); }
         DNDS_DEVICE_CALLABLE index FaceEnd(index face) const { return stencil.metric.FaceQuadratureEnd(face); }
-        DNDS_DEVICE_CALLABLE real FaceWeight(index point) const { return stencil.metric.GetFaceWeight(point); }
+        DNDS_DEVICE_CALLABLE real FaceWeight(index face, index point) const { return stencil.metric.GetFaceWeight(face, point); }
+        DNDS_DEVICE_CALLABLE index FaceIndex(index auxiliary) const { return stencil.stencilFaces(auxiliary, 0); }
         DNDS_DEVICE_CALLABLE Geom::tPoint CellCenter(index cell) const { return stencil.metric.GetCellCent(cell); }
         DNDS_DEVICE_CALLABLE Geom::tPoint CellBarycenter(index cell) const { return stencil.metric.GetCellBary(cell); }
         DNDS_DEVICE_CALLABLE index LocalCells() const { return stencil.metric.NumCellProc(); }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint) const
         {
-            const index face = stencil.stencilFaces(iAux, 0);
+            const index face = FaceIndex(iAux);
             return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint);
         }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
         {
-            const index face = stencil.stencilFaces(iAux, 0);
+            const index face = FaceIndex(iAux);
             return FaceSample(iAux, FaceBegin(face));
         }
     };

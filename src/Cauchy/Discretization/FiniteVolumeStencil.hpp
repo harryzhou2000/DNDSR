@@ -216,9 +216,9 @@ namespace DNDS::Cauchy
             const auto parents = topology.FaceCells(iFace);
             const auto route = routing(iFace, 0);
             const auto rotation = metric.periodic.OtherRotation(iFace, side);
-            const auto physicalPoint = location == FaceEvaluationLocation::Center ? metric.GetFaceCent(iFace) : metric.GetFacePoint(iPoint);
+            const auto physicalPoint = location == FaceEvaluationLocation::Center ? metric.GetFaceCent(iFace) : metric.GetFacePoint(iFace, iPoint);
             const auto point = metric.periodic.FacePoint(iFace, side, physicalPoint);
-            const auto leftNormal = location == FaceEvaluationLocation::Center ? metric.GetFaceMeanNorm(iFace) : metric.GetFaceNorm(iPoint);
+            const auto leftNormal = location == FaceEvaluationLocation::Center ? metric.GetFaceMeanNorm(iFace) : metric.GetFaceNorm(iFace, iPoint);
             const auto normal = side == 0 ? leftNormal : Geom::tPoint(-rotation * leftNormal);
             const index otherCell = parents[1 - side] == UnInitIndex ? parents[side] : parents[1 - side];
             const auto other = otherCell >= 0 && otherCell < metric.NumCellProc()

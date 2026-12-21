@@ -188,7 +188,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                 ApplyRANSWallFunctionTraction(flux, 0, Vector3{sample.normal[0], sample.normal[1], sample.normal[2]},
                                               Vector3{traction[0], traction[1], traction[2]}, wallKinematics, wallLaw);
         }
-        const real weight = geometry.FaceWeight(entry);
+        const real weight = geometry.FaceWeight(sample.face, entry);
         if (output.wallForce.RowCount() && sample.boundaryPoint != UnInitIndex)
             for (int d = 0; d < 3; ++d)
                 output.wallForce(sample.boundaryPoint, d) =
@@ -206,8 +206,8 @@ namespace DNDS::Cauchy::CUDA::Detail
     __device__ NumericalStatus ACMFace(const Geometry &geometry, const RHSKernelControls &controls,
                                        const Fields &fields, const Output &output, index iFace)
     {
-        const auto anchor = geometry.FaceAnchor(iFace);
-        const index first = geometry.FaceBegin(anchor.face), end = geometry.FaceEnd(anchor.face);
+        const index face = geometry.FaceIndex(iFace);
+        const index first = geometry.FaceBegin(face), end = geometry.FaceEnd(face);
         std::array<real, C> integrated{};
         for (index entry = first; entry < end; ++entry)
         {
@@ -280,7 +280,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             index first = 0;
             if (lane >= 0)
-                first = geometry.FaceBegin(geometry.FaceAnchor(segment.auxiliaryFace).face);
+                first = geometry.FaceBegin(geometry.FaceIndex(segment.auxiliaryFace));
             std::array<real, C> total{};
             NumericalStatus faceStatus;
             for (int tile = 0; tile < package.tiles; ++tile)
