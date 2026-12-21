@@ -13,6 +13,7 @@
 #include <cfenv>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <map>
 
 namespace DNDS::Geom::ElementsGeometry
@@ -1962,6 +1963,18 @@ namespace DNDS::Geom::ElementsGeometry
         if (_data->status == QueryStatus::Inside && _data->materialXY &&
             (_data->type == Elem::Tri3 || _data->type == Elem::Quad4))
             return _data->ClassifyXY(point._data->coordinates);
+        if (_data->type == Elem::Tet4 && _data->status == QueryStatus::Inside && _data->contact &&
+            std::fegetround() == FE_TONEAREST && GradualUnderflow())
+        {
+            tPoint x;
+            for (int d = 0; d < 3; ++d)
+            {
+                x[d] = point._data->coordinates[d].convert_to<real>();
+                if (!std::isfinite(x[d]) || Rational(x[d]) != point._data->coordinates[d])
+                    return PointCell(point).status;
+            }
+            return _data->contact->ClassifyTetrahedron(x);
+        }
         return PointCell(point).status;
     }
     PointCellResult PreparedSimplex::PointCell(const tPoint &point) const
@@ -2236,6 +2249,25 @@ namespace DNDS::Geom::ElementsGeometry
             if (planar)
                 needsClipping |= (geometry.bounds.lower.array() < box.lower.array()).any() ||
                                  (geometry.bounds.upper.array() > box.upper.array()).any();
+        }
+        if (dimension == 3 && std::fegetround() == FE_TONEAREST && GradualUnderflow())
+        {
+            std::vector<const Detail::SimplexBoxContact *> represented;
+            represented.reserve(cells.size());
+            for (const auto &cell : cells)
+                if (const auto *contact = cell._data->contact.get())
+                    represented.push_back(contact);
+            if (represented.size() == cells.size())
+            {
+                // A residual boundary contact requires the full union proof.
+                // In particular do not conflate closed tangency with a hole.
+                const auto status = Detail::SimplexBoxContact::InteriorCover(represented, box);
+                if (status != QueryStatus::Uncertain)
+                {
+                    result.status = status;
+                    return result;
+                }
+            }
         }
         // At a moving outer contour, a single uncovered corner can disprove
         // coverage before constructing any rational clipping vertices. Four
@@ -3065,6 +3097,7 @@ namespace DNDS::Geom::ElementsGeometry
             int orientation = 0;
             QueryBox bounds;
             real deviation = 0;
+            std::unique_ptr<Detail::SimplexBoxContact> planar;
             std::vector<ExactPoint> vertices;
             std::vector<std::array<size_t, 3>> triangles;
         };
@@ -3148,13 +3181,14 @@ namespace DNDS::Geom::ElementsGeometry
             auto key = OrientedFaceIdentity(encoded);
             prepared.identity = std::move(key.first);
             prepared.orientation = key.second;
+            const bool planar = faceType == Elem::Tri3 || face.ValidateGeometry() == QueryStatus::Inside;
             if (faceType == Elem::Tri3)
             {
                 for (const auto &point : worldNodes)
                     prepared.vertices.push_back(point._data->coordinates);
                 prepared.triangles.push_back({0, 1, 2});
             }
-            else if (face.ValidateGeometry() == QueryStatus::Inside)
+            else if (planar)
             {
                 // A planar convex Quad4 has exactly the convex polygon image,
                 // even when its bilinear parameterization is not affine. Its
@@ -3195,6 +3229,12 @@ namespace DNDS::Geom::ElementsGeometry
                 prepared.triangles.reserve(approximation.Triangles().size());
                 for (const auto &triangle : approximation.Triangles())
                     prepared.triangles.push_back({size_t(triangle[0]), size_t(triangle[1]), size_t(triangle[2])});
+            }
+            if (data->pose.IsIdentity() && planar)
+            {
+                prepared.planar = std::make_unique<Detail::SimplexBoxContact>();
+                for (int node = 0; node < count; ++node)
+                    prepared.planar->vertices[node] = faceCoordinates.col(node);
             }
             if (prepared.triangles.size() > settings.maximumBoundaryTriangles - data->triangleCount)
             {
@@ -3285,7 +3325,8 @@ namespace DNDS::Geom::ElementsGeometry
             size_t positive = 0, negative = 0;
             const Data::Face *face = nullptr;
         };
-        std::map<std::string, Occurrences> faces;
+        // All keys are owned by immutable input volumes for this call.
+        std::map<std::string_view, Occurrences> faces;
         bool candidate = false;
         for (const auto &cell : cells)
         {
@@ -3331,6 +3372,13 @@ namespace DNDS::Geom::ElementsGeometry
             // A broad rejection here needs no approximation padding at all.
             if (ClosedBoxesDisjoint(face.bounds, box))
                 continue;
+            if (face.planar && std::fegetround() == FE_TONEAREST && GradualUnderflow())
+            {
+                const unsigned nodes = face.vertices.size() == 3 ? 3 : 4;
+                if (face.planar->IntersectsPlanarFace(box, nodes, result.testedTriangles))
+                    return result;
+                continue;
+            }
             const auto expanded = box.Expanded(face.deviation);
             const auto planes = BoxPlanes(expanded);
             for (const auto &triangle : face.triangles)
@@ -3359,10 +3407,11 @@ namespace DNDS::Geom::ElementsGeometry
                 if (probe)
                     coordinates[axis] += ((probe - 1) & (1u << axis)) ? (upper - lower) / 4 : (lower - upper) / 4;
             }
+            const auto enclosure = EnclosePoint(coordinates);
             const GeometryPoint point(std::make_shared<const GeometryPoint::Data>(std::move(coordinates)));
             for (size_t cell = 0; cell < cells.size(); ++cell)
             {
-                if (!point.InBox(cells[cell].Bounds()))
+                if (ClosedBoxesDisjoint(enclosure, cells[cell].Bounds()) || !point.InBox(cells[cell].Bounds()))
                     continue;
                 ++result.pointTests;
                 const auto located = cells[cell].PointCell(point);

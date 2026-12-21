@@ -9,6 +9,9 @@ namespace DNDS::Geom::ElementsGeometry::Detail
     struct SimplexBoxContact
     {
         std::array<tPoint, 4> vertices;
+        QueryStatus ClassifyTetrahedron(const tPoint &x) const;
         bool Intersects(const QueryBox &box, bool tetrahedron) const;
+        bool IntersectsPlanarFace(const QueryBox &box, unsigned nodes, size_t &tests) const;
+        static QueryStatus InteriorCover(const std::vector<const SimplexBoxContact *> &cells, const QueryBox &box);
     };
 }

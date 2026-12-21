@@ -1348,7 +1348,20 @@ TEST_CASE("Exact union coverage refuses overlap-plus-gap and capped subtraction"
     CHECK(separateCover.status == Q::QueryStatus::Covered);
     CHECK(separateCover.materialFramePairs == 0);
     CHECK(Q::CertifySimplexUnionBox(views, {{.25, .25, .25}, {.75, .75, .75}}, 3).status == Q::QueryStatus::Covered);
+    // The lower corner is on an internal diagonal. The closed exterior
+    // misses this query and opposite incidences cancel on the diagonal.
+    const auto interior = Q::CertifySimplexUnionBox(views, inner, 3);
+    CHECK(interior.status == Q::QueryStatus::Covered);
+    CHECK(interior.boxPlaneClips == 0);
+    CHECK_FALSE(interior.partitionCertificate);
+    for (const auto &view : views)
+    {
+        const auto cell = Q::PreparedSimplex::Prepare(view);
+        for (const auto &point : {inner.lower, inner.upper, cube.lower, cube.upper, G::tPoint{-.5, 0, 0}})
+            CHECK(cell.ClassifyPoint(Q::GeometryPoint::FromCoordinates(point)) == cell.PointCell(point).status);
+    }
     views.pop_back();
+    CHECK(Q::CertifySimplexUnionBox(views, inner, 3).status == Q::QueryStatus::Outside);
     CHECK(Q::CertifySimplexUnionBox(views, cube, 3).status == Q::QueryStatus::Outside);
     CHECK(Q::CertifySimplexUnionBox({first}, cube, 3).status == Q::QueryStatus::Unsupported);
 }
