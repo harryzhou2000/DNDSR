@@ -21,6 +21,56 @@ static G::tSmallCoords Coordinates(std::initializer_list<G::tPoint> points)
     return result;
 }
 
+TEST_CASE("Filtered simplex contact agrees with volume clipping on closed spatial boxes")
+{
+    const auto nodes = Coordinates({{0, 0, 1}, {1, 0, 0}, {0, 1, 0}, {1, 1, 1}});
+    for (const auto type : {E::Tri3, E::Tet4})
+    {
+        const auto simplex = Q::PreparedSimplex::Prepare(Q::P1GeometryView(type, nodes.data(), type == E::Tri3 ? 3 : 4));
+        REQUIRE(simplex.ValidateGeometry() == Q::QueryStatus::Inside);
+        for (double x : {-.5, -.25, 0., .25, .5, .75, 1.})
+            for (double y : {-.25, 0., .25, .75})
+                for (double z : {-.25, 0., .25, .5, .75, std::nextafter(.75, 1.), 1.})
+                    for (double side : {0., .25})
+                    {
+                        const Q::QueryBox box{{x, y, z}, {x + side, y + side, z + side}};
+                        CHECK(simplex.HasBoxContact(box) == simplex.ClipCellBox(box).HasContact());
+                    }
+    }
+}
+
+TEST_CASE("Scaled translated prism caps have an exact inverse and unchanged regularity budget")
+{
+    for (double scale : {.75, 1., 1.25})
+    {
+        auto nodes = E::GetStandardCoord(E::Prism6);
+        for (int i = 3; i < 6; ++i)
+        {
+            nodes(0, i) = scale * nodes(0, i) + .25;
+            nodes(1, i) = scale * nodes(1, i) - .125;
+        }
+        const Q::P1GeometryView cell(E::Prism6, nodes.data(), 6);
+        const auto prism = Q::MappedP1Geometry::Prepare(cell);
+        const double k = 5 * std::abs(scale - 1) / (3 * (scale + 1));
+        CHECK(prism.Certificate().relativeJacobianDeviation.Contains(k));
+        if (scale != 1)
+            CHECK(Q::MappedP1Geometry::Prepare(cell, k * .99).Certificate().status == Q::QueryStatus::Uncertain);
+        for (double u : {0., .125, .75})
+            for (double z : {-1., -.5, 0., .5, 1.})
+            {
+                const G::tPoint site{u, .25, z};
+                const auto point = prism.ReferencePoint(site);
+                const auto found = prism.PointCell(point, 0, 0);
+                CHECK(found.status == ((u == 0 || u == .75 || std::abs(z) == 1) ? Q::QueryStatus::Boundary : Q::QueryStatus::Inside));
+                CHECK(found.inverseIterations == 0);
+                for (int d = 0; d < 3; ++d)
+                    CHECK(found.referenceBounds[d].Contains(site[d]));
+            }
+        const auto outside = Q::GeometryPoint::FromCoordinates({.9, .8, .125});
+        CHECK(prism.PointCell(outside, 0, 0).status == Q::QueryStatus::Outside);
+    }
+}
+
 TEST_CASE("Exact boundary measures preserve translated and tiny represented geometry")
 {
     auto edge = Coordinates({{0, 0, 3}, {0, 0, 5}});

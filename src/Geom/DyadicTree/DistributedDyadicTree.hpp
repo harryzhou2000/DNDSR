@@ -240,14 +240,23 @@ namespace DNDS::Geom::DyadicTree
                         emit(index(row));
                 return;
             }
-            for (unsigned ordinal = 0; ordinal < Topology().ChildCount; ++ordinal)
+            // Each occupied child is a contiguous span in either SFC. Its
+            // first local descendant supplies the geometric anchor even if
+            // another rank owns the beginning of the child interval.
+            const unsigned bits = Topology().Height() - unsigned(node.level) - 1;
+            const auto mask = ~uint32_t((uint64_t(1) << bits) - 1);
+            const auto suffix = (uint64_t(1) << (dim * bits)) - 1;
+            while (first < last)
             {
-                const auto child = Topology().Child(node, Codec().GeometricChild(node, ordinal));
-                const auto interval = Codec().Interval(child);
-                const auto lower = std::lower_bound(_state->starts.begin() + first, _state->starts.begin() + last, interval.begin);
-                const auto upper = std::lower_bound(lower, _state->starts.begin() + last, interval.end);
-                SearchFilteredLocal<AcceptContainedSpan>(child, box, size_t(lower - _state->starts.begin()),
-                                                         size_t(upper - _state->starts.begin()), mayIntersect, emit, counters);
+                auto child = OwnedNode(index(first));
+                child.level = uint8_t(node.level + 1);
+                for (auto &coordinate : child.anchor)
+                    coordinate &= mask;
+                const uint64_t end = (_state->starts[first] | suffix) + 1;
+                const auto upper = std::lower_bound(_state->starts.begin() + first + 1, _state->starts.begin() + last, end);
+                const auto next = size_t(upper - _state->starts.begin());
+                SearchFilteredLocal<AcceptContainedSpan>(child, box, first, next, mayIntersect, emit, counters);
+                first = next;
             }
         }
         template <class Emit>

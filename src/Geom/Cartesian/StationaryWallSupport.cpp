@@ -122,14 +122,18 @@ namespace DNDS::Geom::Cartesian
             return *result;
         }
 
-        bool Clear(const Q::GeometryPoint &a, const Q::GeometryPoint &b, bool allowStart) const
+        bool Clear(const Q::GeometryPoint &a, const Q::GeometryPoint &b, std::optional<size_t> startFacet = {}) const
         {
             bool clear = true;
             boxes->QueryBox(SegmentBox(a, b), [&](index i)
                             {
                 if (!clear) return;
-                const auto hit = facets[i].geometry.Segment(a,b);
-                clear = hit == Hit::None || (allowStart && hit == Hit::Start); });
+                const auto &geometry = facets[i].geometry;
+                // a is an exact point of the emitting facet. The open
+                // segment cannot touch that plane if b is off the plane.
+                if (startFacet == size_t(i) && geometry.OrientedSide(b)) return;
+                const auto hit = geometry.Segment(a,b);
+                clear = hit == Hit::None || (startFacet && hit == Hit::Start); });
             return clear;
         }
 
@@ -166,8 +170,8 @@ namespace DNDS::Geom::Cartesian
             WallIntercept site{point.Approximate().value, normal, area};
             site.primitive = id.id;
             site.patch = id.boundaryLabel >= 0 ? id.boundaryLabel : id.sectionLabel;
-            site.visible = [data, point = std::move(point)](const tPoint &target)
-            { return data->Clear(point, Q::GeometryPoint::FromCoordinates(target), true); };
+            site.visible = [data, i, point = std::move(point)](const tPoint &target)
+            { return data->Clear(point, Q::GeometryPoint::FromCoordinates(target), i); };
             return site;
         }
     };
@@ -317,7 +321,7 @@ namespace DNDS::Geom::Cartesian
                         certified.Record(other).kind == SolidCellKind::Fluid) continue;
                     if (!center) center.emplace(root.ExactSample(tree.OwnedNode(row), 1u << dim));
                     const auto neighbor = root.ExactSample(grid.CellKey(other), 1u << dim);
-                    DNDS_check_throw_info(_data->Clear(*center,neighbor,false),
+                    DNDS_check_throw_info(_data->Clear(*center,neighbor),
                                           "immersed wall separates active centers at owned leaf " + std::to_string(row) + ", refine wall support");
                     for (const auto &reference : samples)
                     {

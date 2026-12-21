@@ -130,7 +130,8 @@ namespace DNDS::Cauchy
                             if (std::find(labels.begin(),labels.end(),q.patch)==labels.end()) continue;
                             const tPoint x=root.Sample(hit.key,1u<<dim);
                             const tPoint dx=x-q.point;
-                            if (dx.dot(q.normal)<=0 || dx.norm()>3*h[j] || (q.visible && !q.visible(x))) continue;
+                            const std::array<real,4> key{dx.squaredNorm(),x.x(),x.y(),x.z()};
+                            if ((best && key>=*best) || dx.dot(q.normal)<=0 || dx.norm()>3*h[j] || (q.visible && !q.visible(x))) continue;
                             bool clear=true;
                             for (size_t other=0;other<wall.bodies.size();++other)
                                 if (other!=b)
@@ -140,8 +141,8 @@ namespace DNDS::Cauchy
                                     if ((q.point+t*dx-center).norm()<=radius) clear=false;
                                 }
                             if (!clear) continue;
-                            const std::array<real,4> key{dx.squaredNorm(),x.x(),x.y(),x.z()};
-                            if (!best || key<*best) {best=key;winner=slot;}
+                            best=key;
+                            winner=slot;
                         }
                         DNDS_check_throw_info(winner>=0,"missing visible same-patch Cartesian receiver at physical quadrature site "+std::to_string(q.primitive));
                         const auto &row=requests[winner];

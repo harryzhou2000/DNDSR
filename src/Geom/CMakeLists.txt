@@ -11,7 +11,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
     set_source_files_properties(Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianActiveComponents.cpp Cartesian/StationaryWallSupport.cpp TreeOverset/Handoff.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+    set_source_files_properties(Elements/Geometry/SimplexBoxContact.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off;-frounding-math")
 endif()
+# Keep the filtered boolean predicates available in header-only CGAL builds
+# even if the separate rational geometry backend uses system GMP.
+set_source_files_properties(Elements/Geometry/SimplexBoxContact.cpp PROPERTIES
+    COMPILE_DEFINITIONS "CGAL_DISABLE_GMP=1;CGAL_CORE_USE_BOOST_BACKEND=1")
 
 set(LINKS dnds)
 
@@ -60,6 +66,7 @@ Cartesian/CartesianActiveComponents.cpp
 IO/BoundaryCGNS.cpp
 Elements/Elements.cpp
 Elements/Geometry/P1Queries.cpp
+Elements/Geometry/SimplexBoxContact.cpp
 Geometry/AnalyticRegion.cpp
 SizeField/SizeField.cpp
 TreeOverset/ForegroundSnapshot.cpp

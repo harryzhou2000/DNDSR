@@ -2,6 +2,7 @@
 #include "MappedP1Geometry.hpp"
 #include "P1VolumeCoverage.hpp"
 #include "P1BoundaryQueries.hpp"
+#include "SimplexBoxContact.hpp"
 #ifdef DNDS_GEOM_EXACT_GMP
 #    include <boost/multiprecision/gmp.hpp>
 #else
@@ -363,6 +364,29 @@ namespace DNDS::Geom::ElementsGeometry
         for (int axis = dimension; axis < 3; ++axis)
             DNDS_check_throw_info(box.lower[axis] == 0 && box.upper[axis] == 0,
                                   "centered-ball query has nonzero inactive coordinates");
+        // Directed rounding handles boxes strictly inside or outside the
+        // sphere. Retain exact comparisons for the two boundary thresholds.
+        if (GradualUnderflow())
+        {
+            constexpr real inf = std::numeric_limits<real>::infinity();
+            real nearLower = 0, nearUpper = 0, farLower = 0, farUpper = 0;
+            for (int axis = 0; axis < dimension; ++axis)
+            {
+                const real lo = box.lower[axis], hi = box.upper[axis];
+                const real a = std::max({lo, -hi, real(0)}), b = std::max(-lo, hi);
+                nearLower = std::nextafter(std::fma(a, a, nearLower), -inf);
+                nearUpper = std::nextafter(std::fma(a, a, nearUpper), inf);
+                farLower = std::nextafter(std::fma(b, b, farLower), -inf);
+                farUpper = std::nextafter(std::fma(b, b, farUpper), inf);
+            }
+            const real low = std::nextafter(radius * radius, -inf), high = std::nextafter(radius * radius, inf);
+            if (farUpper <= low)
+                return QueryStatus::Covered;
+            if (nearLower > high)
+                return QueryStatus::Outside;
+            if (farLower > high && nearUpper <= low)
+                return QueryStatus::Intersects;
+        }
         Rational minimum = 0, maximum = 0;
         for (int axis = 0; axis < dimension; ++axis)
         {
@@ -425,6 +449,18 @@ namespace DNDS::Geom::ElementsGeometry
     QueryBox AffineImageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset)
     {
         DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
+        if ((matrix.array() == tGPoint::Identity().array()).all() && GradualUnderflow())
+        {
+            box.Validate();
+            QueryBox result;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                result.lower[axis] = EncloseSum(box.lower[axis], offset[axis]).lower;
+                result.upper[axis] = EncloseSum(box.upper[axis], offset[axis]).upper;
+            }
+            result.Validate();
+            return result;
+        }
         return AffineBounds(box, Matrix(matrix), Exact(offset));
     }
 
@@ -476,6 +512,8 @@ namespace DNDS::Geom::ElementsGeometry
     QueryBox AffinePreimageBounds(const QueryBox &box, const tGPoint &matrix, const tPoint &offset)
     {
         DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
+        if ((matrix.array() == tGPoint::Identity().array()).all())
+            return AffineImageBounds(box, matrix, -offset);
         const auto inverse = InverseMatrix(matrix);
         ExactPoint translated{};
         const auto exactOffset = Exact(offset);
@@ -1807,6 +1845,7 @@ namespace DNDS::Geom::ElementsGeometry
         Elem::ElemType type;
         QueryStatus status;
         bool materialXY = true, worldXY = true;
+        std::unique_ptr<Detail::SimplexBoxContact> contact;
         std::vector<ExactPoint> reference, posed;
         std::vector<Plane> referencePlanes;
         QueryBox bounds;
@@ -1867,6 +1906,12 @@ namespace DNDS::Geom::ElementsGeometry
         {
             data->worldXY = data->materialXY;
             data->bounds = reference.Bounds();
+            if (data->type == Elem::Tet4 || (data->type == Elem::Tri3 && !data->worldXY))
+            {
+                data->contact = std::make_unique<Detail::SimplexBoxContact>();
+                for (index i = 0; i < reference.Coordinates().cols(); ++i)
+                    data->contact->vertices[i] = reference.Coordinates().col(i);
+            }
         }
         else
         {
@@ -1941,6 +1986,9 @@ namespace DNDS::Geom::ElementsGeometry
             if ((_data->bounds.lower.array() >= box.lower.array()).all() &&
                 (_data->bounds.upper.array() <= box.upper.array()).all())
                 return true;
+            if (_data->contact && (box.upper.array() > box.lower.array()).all() &&
+                std::fegetround() == FE_TONEAREST && GradualUnderflow())
+                return _data->contact->Intersects(box, _data->type == Elem::Tet4);
         }
         if (_data->status != QueryStatus::Inside || !_data->worldXY ||
             (_data->type != Elem::Tri3 && _data->type != Elem::Quad4))
@@ -2581,6 +2629,28 @@ namespace DNDS::Geom::ElementsGeometry
         ExactMatrix inverse{};
         ExactPoint anchor{}, anchorImage{};
         Rational kappa = 0;
+        std::optional<Rational> prismTaper;
+
+        // For homothetic triangular end faces, the two tangential
+        // derivatives scale by (1 + taper*z) about z = 0. Require exact
+        // equality on both edges, including every zero component.
+        std::optional<Rational> HomotheticTaper() const
+        {
+            std::optional<Rational> ratio;
+            for (int edge : {1, 2})
+                for (int d = 0; d < 3; ++d)
+                {
+                    const Rational a = nodes[edge][d] - nodes[0][d];
+                    const Rational b = nodes[edge + 3][d] - nodes[3][d];
+                    if (!ratio && a != 0)
+                        ratio = b / a;
+                    if (ratio ? b != a * *ratio : b != 0)
+                        return {};
+                }
+            if (!ratio || *ratio <= 0)
+                return {};
+            return (*ratio - 1) / (*ratio + 1);
+        }
     };
     MappedP1Geometry MappedP1Geometry::Prepare(const P1GeometryView &cell, real maximumRelativeJacobianDeviation)
     {
@@ -2612,7 +2682,14 @@ namespace DNDS::Geom::ElementsGeometry
         const auto standard = Elem::GetStandardCoord(data->type);
         const int count = data->type == Elem::Pyramid5 ? 4 : int(data->nodes.size());
         Rational kappa = 0;
-        for (int node = 0; node < count; ++node)
+        if (data->type == Elem::Prism6)
+            data->prismTaper = data->HomotheticTaper();
+        // In anchor coordinates J0^-1 J - I has rows (beta*z, 0,
+        // beta*(x-1/3)), (0, beta*z, beta*(y-1/3)) and zero. Its
+        // maximum row sum is exactly (1 + 2/3)*abs(beta).
+        if (data->prismTaper)
+            kappa = 5 * boost::multiprecision::abs(*data->prismTaper) / 3;
+        for (int node = 0; !data->prismTaper && node < count; ++node)
         {
             const auto jacobian = MappedJacobian(data->nodes, data->type, Exact(standard.col(node)));
             for (int row = 0; row < 3; ++row)
@@ -2680,11 +2757,20 @@ namespace DNDS::Geom::ElementsGeometry
             if (query == _data->nodes[node])
                 return MappedPointResult(Type(), Exact(standard.col(index(node))), 0);
         auto seed = _data->anchor;
-        if (_data->kappa == 0)
+        if (_data->kappa == 0 || _data->prismTaper)
         {
             const auto delta = Subtract(query, _data->anchorImage);
-            for (int axis = 0; axis < 3; ++axis)
-                seed[axis] += Dot(_data->inverse[axis], delta);
+            seed[2] += Dot(_data->inverse[2], delta);
+            if (_data->prismTaper && (seed[2] < -1 || seed[2] > 1))
+            {
+                uncertain.status = QueryStatus::Outside;
+                return uncertain;
+            }
+            // Invert the transverse scaling only after proving z is
+            // inside the slab. A positive ratio guarantees positive scale.
+            const Rational scale = _data->prismTaper ? 1 + *_data->prismTaper * seed[2] : Rational(1);
+            for (int axis : {0, 1})
+                seed[axis] += Dot(_data->inverse[axis], delta) / scale;
             if (!MappedReferenceContains(Type(), seed))
             {
                 uncertain.status = QueryStatus::Outside;
