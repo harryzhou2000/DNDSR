@@ -163,7 +163,7 @@ namespace DNDS::Cauchy
             if (_data->settings.CheckHaloFreshness())
                 for (index field = 0; field < state.PhysicalFieldNumber(); ++field)
                     reconstruction.meanHalo[field].RequireCurrent(state.PhysicalField(field), reconstruction.meanEpoch); });
-        if (_data->geometry.Immersed())
+        if (_data->geometry.Immersed() && !_data->shiftedWallSites)
         {
             compute.Record().WaitHost();
             if (!work.immersed)
@@ -405,7 +405,7 @@ namespace DNDS::Cauchy
             }
             _data->partition.Validate();
             work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false; });
-        if (_data->geometry.Immersed())
+        if (_data->geometry.Immersed() && !_data->shiftedWallSites)
         {
             // Join the producing stream before the matching host donor pull.
             // Direct P1 shares the face-center packet between GG and the flux.
@@ -803,6 +803,8 @@ namespace DNDS::Cauchy
                                            ? std::vector<R::TransferOperation>{}
                                            : schedule.BeginAfterCompute(work.directViscousGradientHalo);
         // Publish the direct physical gradients after limiter/PP, once per row.
+        if (_data->shiftedWallSites)
+            incoming.Emplace(*_data->shiftedWallSites);
         // The physical-gradient RHS itself never interprets coefficient data.
         work.SubmitDirectGradients(engine, stream, state, false);
         const auto checks = publication ? publication->checks : nullptr;

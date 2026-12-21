@@ -1,4 +1,5 @@
 #include "CFV/Detail/CartesianReconstruction.hpp"
+#include "CFV/Detail/PrepareImmersedRows.hpp"
 #include "CFV/Detail/CartesianRadialReconstructionKernels.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
@@ -16,6 +17,12 @@ namespace DNDS::CFV
         communication->LocalStage([&]
                                   {
             metrics.Validate();
+            if (const auto &wall = metrics._data->options.immersed)
+            {
+                DNDS_check_throw_info(!metrics.Axisymmetric() && capabilities.sweeps, "immersed reconstruction requires Cartesian sweeps");
+                for (const auto &[zone,bc] : wall->zones)
+                    settings.boundaryZoneWeights[zone] = {0,0,0,0};
+            }
             settings.Validate();
             DNDS_check_throw_info(metrics.Device() == R::Device::Host(), "prepare Cartesian reconstruction on the host");
             DNDS_check_throw_info(settings.intOrder == metrics._data->intOrder && settings.intOrder == metrics._data->faceIntOrder,
@@ -39,8 +46,10 @@ namespace DNDS::CFV
                                     { if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CartesianFiniteVolumeView<dim>>) metric = view; });
                     const auto mesh = metric.mesh;
                     const auto topology = metric.NumericalTopology();
+                    auto sharedCapabilities = capabilities;
+                    if (metrics._data->options.immersed) sharedCapabilities.linearSystem = true;
                     auto payload = std::make_shared<Detail::CartesianReconstructionData>(
-                        Detail::CartesianReconstructionBank<dim>::Build(topology, settings, geometry.faceRule, capabilities,
+                        Detail::CartesianReconstructionBank<dim>::Build(topology, settings, geometry.faceRule, sharedCapabilities,
                                                                        metrics._data->options.wbapMirrorZones, metric.axisymmetric));
                     if (metric.axisymmetric)
                     {
@@ -88,6 +97,8 @@ namespace DNDS::CFV
                     if (capabilities.sweeps && !metric.axisymmetric)
                     {
                         const auto bankRead = std::get<Detail::CartesianReconstructionBank<dim>>(payload->bank).AcquireRead();
+                        if (const auto &wall = metrics._data->options.immersed)
+                            payload->immersed.emplace(Detail::PrepareImmersedModal(topology,*wall,bankRead.View(),settings.svdTolerance,settings.svdAbsoluteTolerance));
                         payload->sweeps.emplace(Detail::CartesianSweepStorage::Build(bankRead.View(), topology, settings.storage, packRaw));
                     }
                     std::vector<LocalIndex> boundaries;
@@ -383,6 +394,8 @@ namespace DNDS::CFV::Detail
             std::visit([&](const auto &bank)
                        { placed = std::make_shared<CartesianReconstructionData>(bank.Placed(device, context)); }, source.bank);
             placed->sweepPrecision = options.matrixPrecision;
+            if (source.immersed)
+                placed->immersed = source.immersed->Placed(device, context);
             if (source.radialParameters.RowCount())
             {
                 auto parameters = source.radialParameters.Clone();

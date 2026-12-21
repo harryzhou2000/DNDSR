@@ -65,6 +65,8 @@ namespace DNDS::Cauchy
         ResolveAutomaticCUDAKernels(placed->settings, GetCUDAKernelDeviceProfile(device), !_data->equation.HasRANS());
         placed->PrepareWallColumns(context);
         placed->metrics = _data->metrics.Placed(device, context);
+        if (_data->shiftedWallSites)
+            placed->shiftedWallSites.emplace(_data->shiftedWallSites->To(device, context));
         placed->preparedRANSWallTargets = _data->preparedRANSWallTargets.To(device, context);
         if (!_data->wallFunctionConstraintMasks.empty())
             placed->wallFunctionConstraintMasks = _data->wallFunctionConstraintMasks.CopyTo(device, context);

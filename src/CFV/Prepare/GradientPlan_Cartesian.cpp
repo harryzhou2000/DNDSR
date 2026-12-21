@@ -1,4 +1,5 @@
 #include "CFV/Detail/CartesianGradient.hpp"
+#include "CFV/Detail/PrepareImmersedRows.hpp"
 #include "CFV/Detail/ReconstructionData.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "DNDS/Math/HardEigen.hpp"
@@ -231,6 +232,8 @@ namespace DNDS::CFV::Detail
         result.signatures = signatures.To(device, context);
         result.weights = weights.To(device, context);
         result.boundaryFaces = boundaryFaces.To(device, context);
+        if (immersed)
+            result.immersed = immersed->Placed(device, context);
         result.boundaryPolicies = boundaryPolicies.To(device, context);
         return result;
     }
@@ -296,6 +299,12 @@ namespace DNDS::CFV
                 {
                     auto payload = std::make_shared<Detail::CartesianGradientData>(Detail::BuildCartesianGradient(
                         geometry.NumericalTopology(), method, cutoff, weighting, zones, metrics._data->options.wbapMirrorZones, metrics.Axisymmetric()));
+                    if (const auto &wall = metrics._data->options.immersed)
+                    {
+                        DNDS_check_throw_info(!metrics.Axisymmetric(),"immersed reconstruction requires Cartesian coordinates");
+                        payload->immersed.emplace(Detail::PrepareImmersedGradient(geometry.NumericalTopology(),*wall,
+                            cutoff,weighting.areaPower,weighting.distancePower,zones));
+                    }
                     data->boundaryCount = payload->boundaryFaces.RowCount();
                     data->backend = std::move(payload);
                 }

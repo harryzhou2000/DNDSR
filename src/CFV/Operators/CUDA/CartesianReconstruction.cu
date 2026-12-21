@@ -40,6 +40,7 @@ namespace DNDS::CFV::Detail
                 v.sweep = fixed.sweep;
                 v.boundaryFaces = fixed.boundaryFaces;
                 v.basis = fixed.basis;
+                v.immersed = fixed.immersed;
                 v.radialParameters = fixed.radialParameters;
                 v.radialBoundaryWeights = fixed.radialBoundaryWeights;
                 v.workers = fixed.workers;
@@ -238,7 +239,7 @@ namespace DNDS::CFV::Detail
                 R::CheckKernelArgumentBudget<decltype(view.geometry.activeFaces.active), decltype(view.target), decltype(view.alpha), decltype(status)>();
                 ValidatePenalty<<<unsigned(std::min<index>(256, (view.target.RowCount() + 127) / 128)), 128, 0, stream>>>(view.geometry.activeFaces.active, view.target, view.alpha, status);
             }
-            const bool cooperative = LaunchCooperative(context, view, status);
+            const bool cooperative = !view.immersed.rows.data && LaunchCooperative(context, view, status);
             if (view.count && !cooperative)
             {
                 const unsigned blocks = unsigned(std::min<index>(256, (view.count + 127) / 128));

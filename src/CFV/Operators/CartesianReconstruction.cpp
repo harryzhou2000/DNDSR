@@ -53,6 +53,7 @@ namespace DNDS::CFV::Detail
             FiniteVolumeRead geometry;
             typename CartesianReconstructionBank<dim>::Read bank;
             std::optional<CartesianSweepStorage::Read> sweeps;
+            std::optional<ImmersedRows::Read> immersed;
             R::Array<CartesianRadialReconstructionParameters>::ReadLease radialParameters;
             R::Array<real>::ReadLease radialBoundaryWeights;
             std::optional<typename R::Array<CartesianReconstructionLaunchView<dim>>::ReadLease> launchDescriptor;
@@ -76,6 +77,11 @@ namespace DNDS::CFV::Detail
                                     {
                     if constexpr (std::is_same_v<std::decay_t<decltype(values)>, CartesianFiniteVolumeView<dim>>)
                         view.geometry = values; });
+                if (owner->Cartesian()->immersed)
+                {
+                    immersed.emplace(*owner->Cartesian()->immersed, context);
+                    view.immersed = immersed->View();
+                }
                 view.bank = bank.View();
                 if (owner->capabilities.sweeps)
                 {
@@ -126,6 +132,8 @@ namespace DNDS::CFV::Detail
                     sweeps->Complete(done);
                 radialParameters.Complete(done);
                 radialBoundaryWeights.Complete(done);
+                if (immersed)
+                    immersed->Complete(done);
                 if (launchDescriptor)
                     launchDescriptor->Complete(done);
                 boundaries.Complete(done);

@@ -296,8 +296,7 @@ namespace DNDS::Cauchy
                     auto single = cart;
                     if (!cart.solids.empty()) single.solids = {cart.solids[i]};
                     const auto &law = control.Motion(single.solids.empty() ? single.wall.bodies.front().id : single.solids.front().id);
-                    const bool stationaryImport = input.ImportedWall() && !law.trajectory && law.angularVelocity == Vector3{} &&
-                                                  law.translationVelocity == Vector3{};
+                    const bool stationaryImport = input.ImportedWall() && control.Stationary();
                     auto surface = C::ImmersedSurface::Prepare(dim, context, single, input.ImportedWall(), stationaryImport);
                     if (stationaryImport)
                         wall->stationary.emplace(C::StationaryWallSupport::Prepare(space, source.solid, *input.ImportedWall(),

@@ -84,11 +84,27 @@ namespace DNDS::Cauchy
         void ValidateImmersedWall(const DomainSettings &s)
         {
             const auto &wall = s.immersedWall;
-            DNDS_check_throw_info(s.equation.system == "incompressibleACM" && s.equation.transport == "Newtonian" &&
-                                      s.equation.viscosity > 0 && s.equation.source == "none" && s.equation.rans.model == "none" &&
-                                      s.numerics.reconstruction == "gradient" && s.numerics.gradient == "greenGauss" &&
-                                      s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
-                                  "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
+            const bool reconstruction = wall.Reconstructed();
+            if (reconstruction)
+            {
+                const bool acm = s.equation.system == "incompressibleACM";
+                const bool gas = s.equation.system == "compressible" && s.equation.eos == "perfectGas";
+                DNDS_check_throw_info(wall.Stationary() && !wall.followBand && (acm || gas) &&
+                                          s.equation.source == "none" && s.equation.rans.model == "none" &&
+                                          (s.numerics.reconstruction == "gradient" || s.numerics.reconstruction == "variational") &&
+                                          !s.numerics.reconstructionSolver.UsesAMG() && !s.numerics.firstOrderConvection &&
+                                          (s.equation.transport == "inviscid" || s.numerics.viscousGradient == "polynomial"),
+                                      "stationary IBM requires laminar ACM or perfect gas, direct P1 or VR relaxation and polynomial viscous gradients");
+                DNDS_check_throw_info(wall.wallPenalty >= 0 && std::isfinite(wall.wallPenalty) &&
+                                          wall.absoluteCutoff >= 0 && std::isfinite(wall.absoluteCutoff),
+                                      "invalid immersed fit controls");
+            }
+            else
+                DNDS_check_throw_info(s.equation.system == "incompressibleACM" && s.equation.transport == "Newtonian" &&
+                                          s.equation.viscosity > 0 && s.equation.source == "none" && s.equation.rans.model == "none" &&
+                                          s.numerics.reconstruction == "gradient" && s.numerics.gradient == "greenGauss" &&
+                                          s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
+                                      "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
             const auto &cart = s.mesh.cartesian;
             const bool analytic = cart.wall.file.empty();
             DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
@@ -107,9 +123,10 @@ namespace DNDS::Cauchy
             {
                 const auto found = s.boundaries.find(std::to_string(zone));
                 DNDS_check_throw_info(zones.insert(zone).second && found != s.boundaries.end() &&
-                                          found->second.kind == "noSlipWall" && found->second.velocity == Vector3{} &&
+                                          (found->second.kind == "noSlipWall" || (reconstruction && found->second.kind == "slipWall")) &&
+                                          found->second.velocity == Vector3{} &&
                                           found->second.wallFunction == "resolved",
-                                      "each immersed body needs a unique resolved noSlipWall zone without another velocity");
+                                      "each immersed body needs a unique compatible stationary wall zone without another velocity");
                 for (int a = 0; a < 2 * s.mesh.dimension; ++a)
                     DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
                                           "immersed wall zone cannot be shared with a Cartesian root side");
@@ -838,7 +855,7 @@ namespace DNDS::Cauchy
                                       s.execution.device == "cpu" && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
                                       s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{},
                                   "immersed wall requires a single stationary CPU Cartesian tree on all assigned ranks without overset, FAS or body forcing");
-            DNDS_check_throw_info(SupportsMovingStep(data->time) &&
+            DNDS_check_throw_info((s.immersedWall.Reconstructed() || SupportsMovingStep(data->time)) &&
                                       !internalCheckpointEnabled && !internalVisualizationEnabled && !s.statistics.enabled,
                                   "immersed wall requires single-step implicit evolution and accepted-step output without fixed-mask statistics");
             ValidateImmersedWall(s);
@@ -860,6 +877,8 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(s.immersedWall.motion.exprtk.exprs.empty(), "immersed trajectory already supplied by ExprTk");
         s.immersedWall.motion.trajectory = std::move(trajectory);
         s.immersedWall.motion.Validate(s.mesh.dimension);
+        ValidateImmersedWall(s);
+        DNDS_check_throw_info(SupportsMovingStep(data->time), "prescribed IBM motion requires single-step implicit time integration");
         return SimulationConfig(std::move(data));
     }
 
@@ -875,6 +894,8 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(entry.motion.exprtk.exprs.empty(), "immersed trajectory already supplied by ExprTk");
                 entry.motion.trajectory = std::move(trajectory);
                 entry.motion.Validate(s.mesh.dimension);
+                ValidateImmersedWall(s);
+                DNDS_check_throw_info(SupportsMovingStep(data->time), "prescribed IBM motion requires single-step implicit time integration");
                 return SimulationConfig(std::move(data));
             }
         DNDS_check_throw_info(false, "unknown immersed motion table ID");

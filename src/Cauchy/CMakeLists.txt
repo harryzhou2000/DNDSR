@@ -108,7 +108,8 @@ set(CPPS
     Discretization/FiniteVolume_AuxiliaryQueued.cpp
     Discretization/FiniteVolume_Workspace.cpp
     Discretization/FiniteVolume_WorkspaceFactory.cpp
-    Discretization/ImmersedWall.cpp Discretization/ImmersedStages.cpp
+    Discretization/ImmersedWall.cpp Discretization/ImmersedStages.cpp Discretization/ImmersedReconstruction.cpp
+    Discretization/ImmersedObservations.cpp Discretization/ImmersedReceivers.cpp
     Discretization/FiniteVolume_Evaluation.cpp
     Discretization/FiniteVolume_Profiling.cpp
     Discretization/FiniteVolume_ReconstructionState.cpp

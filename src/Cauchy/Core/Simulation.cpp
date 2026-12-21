@@ -139,7 +139,10 @@ namespace DNDS::Cauchy
             if (factory)
                 _setupTimings[iDomain].meshIngress = MPI_Wtime() - started;
             if (domain.settings.immersedWall.enabled)
+            {
+                auto stage = progress.Stage(domain.settings.immersedWall.Reconstructed() ? "IBM/reconstruction" : "IBM/projected");
                 geometry = ImmersedWall::Initialize(geometry, domain.settings, _time, _immersedUpdate);
+            }
             sources[iDomain].emplace(std::move(geometry));
             progressByDomain[iDomain].emplace(std::move(progress));
         }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CartesianGradient.hpp"
+#include "ImmersedKernels.hpp"
 #include "CFV/Math/GradientEvaluation.hpp"
 #include "CFV/Math/GradientLimiting.hpp"
 
@@ -29,7 +30,9 @@ namespace DNDS::CFV::Detail
     {
         if (!plan.IsActive(cell))
             return;
-        if (plan.axisymmetric)
+        if (const auto entry = plan.immersed.Find(cell); entry >= 0)
+            ImmersedGradient<dim>(plan, entry, mean, boundary, raw);
+        else if (plan.axisymmetric)
         {
             const auto weights = plan.PrepareRadialWeights(cell);
             // Setup checks every immutable row before publication. This guard

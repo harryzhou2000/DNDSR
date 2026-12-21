@@ -7,6 +7,8 @@
 #include "Cauchy/Boundary/ACMBoundary.hpp"
 #include "Cauchy/Discretization/ACMKernelPoint.hpp"
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
+#include "Cauchy/Discretization/ImmersedWall.hpp"
+#include "Cauchy/Discretization/ImmersedObservations.hpp"
 #include "Cauchy/Discretization/FiniteVolumeKernelPolicy.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeSampleKernels.hpp"
 // Private shared preparation data. Public callers use FiniteVolume and explicit
@@ -106,6 +108,8 @@ namespace DNDS::Cauchy
         /// no device branch and CFV owns all numerical kernel selection.
         CFV::ReconstructionDeviceKernel reconstructionKernel = CFV::ReconstructionDeviceKernel::FP64;
         CFV::GradientPlan gradient;
+        std::optional<Runtime::Array<real>> shiftedWallSites;
+        std::shared_ptr<const ImmersedObservations> immersedObservations;
         Geom::EntityWorkPartition partition;
         FiniteVolumeStencilStorage stencil;
         // Coarse exact dispatch avoids growing the frequently traversed Sample
@@ -253,6 +257,8 @@ namespace DNDS::Cauchy
                                                     Diagnostics::SetupProgress progress)
         {
             auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
+            if (settings.immersedWall.Reconstructed())
+                options.immersed = ImmersedWall::Constraints(geometry, settings);
             if (options.wallDistance)
                 options.wallDistance->externalSampling = geometry.ExternalWallSampling();
             options.activity = geometry.Activity();

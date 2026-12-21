@@ -103,7 +103,8 @@ namespace DNDS::Cauchy
                                   "physical step exceeds the admitted overset interval");
         }
         std::optional<ImmersedTrial> immersed;
-        if (_config.Domains().front().settings.immersedWall.enabled)
+        if (_config.Domains().front().settings.immersedWall.enabled &&
+            !_config.Domains().front().settings.immersedWall.Stationary())
         {
             immersed.emplace(*this, dt, acceptedTime.value_or(_time + dt));
             if (!immersed->admission)

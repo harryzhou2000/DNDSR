@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ImmersedRows.hpp"
+
 #include "CFV/Plans/GradientPlan.hpp"
 #include "CFV/Detail/GradientKernels.hpp"
 #include "CFV/Plans/CartesianNumericalTopology.hpp"
@@ -12,6 +14,7 @@ namespace DNDS::CFV::Detail
     /// there are no cell weights, matrices, metrics or cached template IDs.
     struct CartesianGradientData
     {
+        std::optional<ImmersedRows> immersed;
         Runtime::Array<uint32_t> signatures;
         Runtime::Array<real> weights;
         /// Boundary addressing is [face, active cell, original incidence slot].
@@ -51,6 +54,7 @@ namespace DNDS::CFV::Detail
         using Key = std::array<uint32_t, KeyWidth>;
         Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
         Geom::TreeOverset::ActiveCellFacesView activeFaces;
+        ImmersedRowView immersed{};
         Runtime::ArrayView<const uint32_t> signatures;
         Runtime::ArrayView<const real> weights;
         Runtime::ArrayView<const LocalIndex> boundaryFaces;

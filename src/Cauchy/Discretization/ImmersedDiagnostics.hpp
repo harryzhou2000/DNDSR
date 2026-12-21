@@ -24,5 +24,9 @@ namespace DNDS::Cauchy
         real minimumPressure = 0, maximumPressure = 0;
         real worstCondition = 0, maximumAmplification = 0;
         index remoteDonors = 0;
+        /// Physical integrals. Leakage measures the unsigned normal
+        /// velocity defect before applying the shifted boundary trace.
+        real heatIntoWall = 0, leakage = 0, pressureGradientDefect = 0;
+        index sites = 0, unresolvedCurvature = 0, stateFallbacks = 0;
     };
 }

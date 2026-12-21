@@ -767,6 +767,26 @@
                 "default": false,
                 "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
               },
+              "method": {
+                "type": "string",
+                "default": "auto",
+                "description": "Stationary reconstruction or reference projected fit. Auto retains projected motion",
+                "enum": [
+                  "auto",
+                  "reconstruction",
+                  "projected"
+                ]
+              },
+              "wallPenalty": {
+                "type": "number",
+                "default": 1.0,
+                "description": "Nonnegative VR point-penalty multiplier per immersed owner"
+              },
+              "absoluteCutoff": {
+                "type": "number",
+                "default": 1e-13,
+                "description": "Absolute singular-value floor for scaled direct P1 wall fits"
+              },
               "motion": {
                 "type": "object",
                 "additionalProperties": false,
@@ -4489,6 +4509,26 @@
               "type": "boolean",
               "default": false,
               "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+            },
+            "method": {
+              "type": "string",
+              "default": "auto",
+              "description": "Stationary reconstruction or reference projected fit. Auto retains projected motion",
+              "enum": [
+                "auto",
+                "reconstruction",
+                "projected"
+              ]
+            },
+            "wallPenalty": {
+              "type": "number",
+              "default": 1.0,
+              "description": "Nonnegative VR point-penalty multiplier per immersed owner"
+            },
+            "absoluteCutoff": {
+              "type": "number",
+              "default": 1e-13,
+              "description": "Absolute singular-value floor for scaled direct P1 wall fits"
             },
             "motion": {
               "type": "object",
@@ -8237,6 +8277,26 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+                  },
+                  "method": {
+                    "type": "string",
+                    "default": "auto",
+                    "description": "Stationary reconstruction or reference projected fit. Auto retains projected motion",
+                    "enum": [
+                      "auto",
+                      "reconstruction",
+                      "projected"
+                    ]
+                  },
+                  "wallPenalty": {
+                    "type": "number",
+                    "default": 1.0,
+                    "description": "Nonnegative VR point-penalty multiplier per immersed owner"
+                  },
+                  "absoluteCutoff": {
+                    "type": "number",
+                    "default": 1e-13,
+                    "description": "Absolute singular-value floor for scaled direct P1 wall fits"
                   },
                   "motion": {
                     "type": "object",

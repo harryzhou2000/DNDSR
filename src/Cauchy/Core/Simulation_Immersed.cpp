@@ -3,6 +3,7 @@
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
+#include "Cauchy/Discretization/ImmersedObservations.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -167,7 +168,28 @@ namespace DNDS::Cauchy
             domain.RequireAcceptedClock(_time, _step);
             DNDS_check_throw_info(!domain._stepClaim && !_activeSessions, "immersed loads require a quiescent accepted state");
             domain._execution.Synchronize(); });
-        const auto &geometry = domain.Discretization().PreparedGeometry();
-        return geometry.Immersed()->Measure(geometry, domain.Dofs().CoupledField().Owned(), _time, body);
+        return domain.ObserveImmersed(body);
+    }
+
+    ImmersedLoads Domain::ObserveImmersed(std::optional<index> body)
+    {
+        const auto &fv = Discretization();
+        const auto &geometry = fv.PreparedGeometry();
+        if (!fv.Settings().immersedWall.Reconstructed())
+            return geometry.Immersed()->Measure(geometry, Dofs().CoupledField().Owned(), _state.time, body);
+
+        // Keep the last residual, reconstruction iterate and its halo intact.
+        auto state = EquationDofOperations::NewVector(Dofs());
+        EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), state, Dofs());
+        _execution.Synchronize();
+        auto reconstruction = fv.BuildReconstructionState(state);
+        if (fv.Settings().numerics.reconstruction == "variational")
+            fv.RestoreReconstructionGuess(*reconstruction, fv.ReconstructionGuess(*_state.reconstruction),
+                                          {}, _execution.ComputeStream());
+        auto workspace = fv.BuildWorkspace(state, ChemicalWorkers());
+        fv.Execute(state, *reconstruction, *workspace, _execution.Context(), FiniteVolumeEvaluation::Reconstruction(_state.time));
+        _execution.Synchronize();
+        const auto publication = fv.PublishInterfaceDonor(state, *reconstruction, *workspace, true);
+        return ImmersedObservations::Of(fv).Measure(fv, publication.SamplingInputs(0), body);
     }
 }

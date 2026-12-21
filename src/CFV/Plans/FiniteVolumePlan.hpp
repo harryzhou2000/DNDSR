@@ -3,6 +3,7 @@
 #include "CFV/Plans/ReconstructionSweepLaunch.hpp"
 #include "CFV/Math/BoundaryFaceFlags.hpp"
 #include "CFV/Plans/WallDistanceSamples.hpp"
+#include "CFV/Plans/ImmersedConstraints.hpp"
 #include "CFV/Plans/CellQuadrature.hpp"
 #include "CFV/Plans/CellQuadratureRead.hpp"
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
@@ -306,6 +307,7 @@ namespace DNDS::CFV
         /// Physical zone IDs whose tangent-plane images participate in WBAP.
         std::vector<int> wbapMirrorZones;
         std::optional<WallDistanceOptions> wallDistance;
+        std::shared_ptr<const ImmersedConstraints> immersed;
         /// Quadrature-normal separation with the boundary half-length convention.
         bool facePenaltyDistances = false;
         /// Requests of the same order are merged, retaining only requested

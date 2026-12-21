@@ -17,6 +17,7 @@ namespace DNDS::CFV::Detail
             R::Array<real>::ReadLease weights;
             R::Array<LocalIndex>::ReadLease boundaries;
             R::Array<int32_t>::ReadLease policies;
+            std::optional<ImmersedRows::Read> immersed;
             CartesianGradientView<dim> view;
             Read(std::shared_ptr<const CartesianGradientData> data, const FiniteVolumePlan &metrics, R::ExecutionContext context)
                 : owner(std::move(data)), geometry(metrics.AcquireRead(context)),
@@ -33,6 +34,11 @@ namespace DNDS::CFV::Detail
                 DNDS_check_throw_info(view.mesh.publicationIdentity == owner->publicationIdentity &&
                                           view.activeFaces.publicationIdentity == owner->activityIdentity,
                                       "Cartesian gradient geometry publication differs");
+                if (owner->immersed)
+                {
+                    immersed.emplace(*owner->immersed, context);
+                    view.immersed = immersed->View();
+                }
                 view.signatures = signatures.View();
                 view.weights = weights.View();
                 view.boundaryFaces = boundaries.View();
@@ -52,6 +58,8 @@ namespace DNDS::CFV::Detail
                 weights.Complete(done);
                 boundaries.Complete(done);
                 policies.Complete(done);
+                if (immersed)
+                    immersed->Complete(done);
             }
         };
         template <int dim>
@@ -174,7 +182,11 @@ namespace DNDS::CFV::Detail
                              {
             if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
                 R::SubmitArrays(engine, stream,
-                    [geometry, faces = metric.activeFaces.faces, first = transform.first, count = transform.count]
+                    [geometry
+#ifdef DNDS_USE_CUDA
+                     , faces = metric.activeFaces.faces, first = transform.first, count = transform.count
+#endif
+                    ]
                     (R::ExecutionContext context, auto policy, auto left, auto right, auto status)
                     {
 #ifdef DNDS_USE_CUDA

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ImmersedKernels.hpp"
+
 #include "CFV/Detail/CartesianReconstructionBank.hpp"
 #include "CFV/Detail/CartesianSweepStorage.hpp"
 #include "CFV/Detail/CartesianReconstructionLaunchView.hpp"
@@ -31,6 +33,7 @@ namespace DNDS::CFV::Detail
         CartesianFiniteVolumeView<dim> geometry;
         CartesianReconstructionBankView<dim> bank;
         CartesianSweepView sweep;
+        ImmersedRowView immersed{};
         CartesianRegularSweep regular;
         Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
         Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
@@ -85,6 +88,8 @@ namespace DNDS::CFV::Detail
                     }
                     return true;
                 }
+            if (const auto entry = immersed.Find(cell); entry >= 0)
+                return ImmersedSweep<Ordered, Limited>(*this, entry, worker, scale, penalty);
             if (geometry.axisymmetric)
                 return CartesianRadialSweep<Ordered, Limited, Compute, FullAccumulation>(*this, cell, worker);
             const auto faces = topology.Faces(cell);

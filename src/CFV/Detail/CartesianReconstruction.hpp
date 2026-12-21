@@ -16,6 +16,7 @@ namespace DNDS::CFV::Detail
     {
         std::variant<CartesianReconstructionBank<2>, CartesianReconstructionBank<3>> bank;
         std::optional<CartesianSweepStorage> sweeps;
+        std::optional<ImmersedRows> immersed;
         Runtime::Array<CartesianRadialReconstructionParameters> radialParameters{Runtime::RowLayout::Dense(0, 1)};
         Runtime::Array<real> radialBoundaryWeights{Runtime::RowLayout::Dense(0, 4)};
         ReconstructionMatrixPrecision sweepPrecision = ReconstructionMatrixPrecision::FP64;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ImmersedRows.hpp"
+
 #include "CartesianReconstructionBank.hpp"
 #include "CartesianSweepStorage.hpp"
 #include "CartesianRadialReconstructionParameters.hpp"
@@ -18,6 +20,7 @@ namespace DNDS::CFV::Detail
         CartesianFiniteVolumeView<dim> geometry;
         CartesianReconstructionBankView<dim> bank;
         CartesianSweepView sweep;
+        ImmersedRowView immersed{};
         Runtime::ArrayView<const LocalIndex> boundaryFaces;
         Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
         Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;

@@ -1,10 +1,12 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/RunControl.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Discretization/ImmersedWall.hpp"
+#include "Cauchy/Discretization/ImmersedObservations.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 #include <filesystem>
 #include <unistd.h>
@@ -142,6 +144,127 @@ TEST_CASE("A fixed imported reentrant wall uses the final tree certificates and 
     CHECK(fixed.MeasureImmersedLoads().area == doctest::Approx(28));
     s.immersedWall.motion.translationVelocity[0] = .01;
     CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
+}
+
+TEST_CASE("Shifted wall traces use physical normals and preserve pressure with heating")
+{
+    using S = C::ShiftedWall;
+    std::array<double, S::Width> site{};
+    site[S::Law] = S::Isothermal;
+    site[S::Gamma] = 1.4;
+    site[S::RT] = 2;
+    S::State u{1, .5, 0, 0, 2.625};
+    REQUIRE(S::Apply(site, u, u, false));
+    CHECK(u[0] == doctest::Approx(.5));
+    CHECK(u[1] == 0);
+    CHECK(u[4] == doctest::Approx(2.5));
+    CHECK(S::Pressure(u, 1.4) == doctest::Approx(1.));
+    S::State v{1, 2, 3, 4}, b{1, .5, 0, 9};
+    site[S::Gamma] = 0;
+    site[S::Law] = S::Slip;
+    site[S::Normal] = site[S::Normal + 1] = std::sqrt(.5);
+    REQUIRE(S::Apply(site, b, v, true));
+    CHECK(v[0] == doctest::Approx(-.5));
+    CHECK(v[1] == doctest::Approx(.5));
+    CHECK(v[2] == 3);
+    CHECK(v[3] == 4);
+    C::Vector3 energy{5, 2.5, 0};
+    S::Insulate(site, {2, 1, 0}, 2.5, energy);
+    CHECK(energy[0] == doctest::Approx(1.25));
+    CHECK(energy[1] == doctest::Approx(-1.25));
+    CHECK(energy[2] == 0);
+}
+
+TEST_CASE("Stationary reconstructed curvature recovers rotated quadratic gradients and reports rank loss")
+{
+    using DNDS::Geom::tGPoint;
+    using DNDS::Geom::tPoint;
+    std::vector<std::pair<DNDS::index, tPoint>> offsets;
+    offsets.emplace_back(0, tPoint(.12, .16, 0));
+    offsets.emplace_back(1, tPoint(-.04, .03, 0));
+    offsets.emplace_back(2, tPoint(-.08, .02, 0));
+    const auto planar = C::ImmersedCurvature::Fit(2, .1, offsets);
+    CHECK(planar.complete);
+    CHECK_FALSE(C::ImmersedCurvature::Fit(3, .1, offsets).complete);
+    offsets.emplace_back(3, tPoint(.04, .02, .25));
+    const auto spatial = C::ImmersedCurvature::Fit(3, .1, offsets);
+    REQUIRE(spatial.complete);
+    tGPoint hessian;
+    hessian << 1, 2, 3, 2, 5, 6, 3, 6, 7;
+    tGPoint recovered = tGPoint::Zero();
+    for (const auto &e : spatial.entries)
+        recovered += (hessian * offsets[e.neighbor].second) * e.coefficient.transpose();
+    CHECK((recovered - hessian).norm() < 1e-12);
+}
+
+TEST_CASE("Stationary reconstructed IBM preserves equilibrium across direct P1 and modal sweeps")
+{
+    for (bool gas : {false, true})
+        for (int order : {0, 1, 2, 3})
+        {
+            CAPTURE(gas);
+            CAPTURE(order);
+            auto s = Settings();
+            s.immersedWall.motion = {};
+            s.mesh.cartesian.solids[0].region.center = {.013, .021, 0};
+            s.mesh.cartesian.sizeRegions.front().size = .125;
+            s.initialState = {{"type", "primUP"}, {"state", {0., 0., 0., 0.}}};
+            s.boundaries["3"].state = s.boundaries["4"].state = s.initialState;
+            if (gas)
+            {
+                s.equation = C::EquationSettings{};
+                s.initialState = nullptr;
+                s.initialPrimitive = {1., 0., 0., 0., 1.};
+                for (const auto *zone : {"3", "4"})
+                {
+                    s.boundaries[zone] = C::BoundarySettings{};
+                    s.boundaries[zone].kind = "farfield";
+                    s.boundaries[zone].primitive = s.initialPrimitive;
+                }
+                if (order == 1)
+                    s.boundaries["2"].kind = "slipWall";
+                else
+                {
+                    s.equation.transport = "NewtonianFourier";
+                    s.equation.viscosity = .001;
+                    if (order != 2)
+                    {
+                        s.boundaries["2"].thermal = "isothermal";
+                        s.boundaries["2"].temperature = 1;
+                    }
+                }
+            }
+            if (order)
+            {
+                s.numerics.reconstruction = "variational";
+                s.numerics.cfv.maxOrder = order;
+                s.numerics.cfv.intOrder = order == 3 ? 5 : 3;
+                s.numerics.cfv.SORInstead = order == 2;
+            }
+            C::Simulation flow(Config(s), mpi.comm);
+            REQUIRE(flow.Advance(.001).accepted);
+            const auto loads = flow.MeasureImmersedLoads();
+            CHECK(loads.area == doctest::Approx(std::acos(-1.)));
+            CHECK(loads.sites > 0);
+            CHECK(loads.stateFallbacks == 0);
+            CHECK(loads.leakage < 1e-10);
+            CHECK(std::abs(loads.heatIntoWall) < 1e-10);
+            CHECK(loads.pressureGradientDefect < 1e-10);
+            CHECK(std::abs(loads.pressureForce[0]) + std::abs(loads.pressureForce[1]) < 1e-10);
+            CHECK(std::abs(loads.viscousForce[0]) + std::abs(loads.viscousForce[1]) < 1e-10);
+            const auto &domain = flow.GetDomain(0);
+            const auto read = domain.Dofs().CoupledField().Owned().Read();
+            double defect = 0;
+            for (DNDS::index i = 0; i < domain.Dofs().Space().OwnedRows(); ++i)
+                for (int c = 0; c < (gas ? 5 : 4); ++c)
+                {
+                    const double exact = !gas ? 0 : c == 0 ? 1
+                                                : c == 4   ? 2.5
+                                                           : 0;
+                    defect = std::max(defect, std::abs(read.View()(i, c) - exact));
+                }
+            CHECK(defect < 1e-10);
+        }
 }
 
 TEST_CASE("immersed BDF1 coflow crosses centers both ways and resumes full-tree history")

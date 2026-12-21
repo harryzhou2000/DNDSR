@@ -765,7 +765,7 @@ namespace DNDS::Cauchy
                 {
                     // Integrate only the requested physical zones. Cartesian
                     // boundary fluxes live on the surrogate full faces.
-                    const auto loads = wall->Measure(geometry, _state.accepted.CoupledField().Owned(), _state.time, body.surface.Body());
+                    const auto loads = ObserveImmersed(body.surface.Body());
                     for (int d = 0; d < 3; ++d)
                         force[d] += loads.pressureForce[d] + loads.viscousForce[d];
                 }

@@ -1,6 +1,6 @@
-# Moving immersed walls on a Cartesian tree
+# Immersed walls on a Cartesian tree
 
-Enable `defaults.immersedWall.enabled` in a transient case. The
+Enable `defaults.immersedWall.enabled` on one Cartesian domain. The
 [translating and spinning disk](../../cases/cauchy/cartesian/acm_immersed_disk.json)
 uses a fixed tree. The [moving pair](../../cases/cauchy/cartesian/acm_immersed_pair.json)
 uses two material IDs, ESDIRK2, wall-following resolution and a uniform
@@ -17,14 +17,27 @@ world axes. Specify analytical disks or spheres in `mesh.cartesian.solids`.
 A single embedded, consistently oriented P1 CGNS line loop or triangulated
 shell is also supported on a fixed tree via `mesh.cartesian.wall`. A stationary
 import may be nonconvex. Moving imports still require convexity. Assign each body a distinct
-resolved `noSlipWall` zone with zero extra prescribed velocity. Reserve
-these zones for the immersed bodies. Use laminar Newtonian ACM with
+resolved wall zone with zero extra prescribed velocity. Reserve
+these zones for the immersed bodies. The method is selected by
+`immersedWall.method`.
+
+* `auto` selects reconstruction for stationary walls and the projected
+  fit for prescribed motion. Even a fixed center with nonzero rotation
+  counts as motion. Setup reports the chosen method.
+* `reconstruction` uses the active owner polynomial on a stationary tree.
+  It supports laminar ACM and perfect gas, direct P1 and relaxation-based
+  variational P1 to P3. Select polynomial viscous gradients for diffusion.
+  Slip constrains normal momentum. No slip constrains all components.
+  For a perfect gas choose an adiabatic wall or a positive temperature.
+* `projected` retains the reference fit for stationary or moving no-slip
+  walls. Use laminar Newtonian ACM with
 constant kinematic viscosity, no volumetric source and unlimited direct
 P1 Green–Gauss reconstruction. Set both `limiter` and `p1Limiter` to
 `none`. The [static body forcing](CauchyBodyForcing.md) and
 [static Cartesian contract](CartesianDomain.md) remain available separately.
-GPU, FAS, steady or multistep stepping and simultaneous overset coupling
-are outside this mode.
+FAS, GPU execution, prescribed volumetric sources and simultaneous
+overset coupling are outside these CPU profiles. Moving walls require
+transient single-step integration.
 
 ## Sizing and clearance
 
@@ -80,9 +93,39 @@ intercept from its fluid owner and each fitted donor. The two paths to
 interior face samples must be clear or enter the same wall patch once.
 A separating sheet between active centers, ambiguous feature or missing
 support fails setup. Refine the wall band in that case. The rank containing
-the facet centroid owns its physical quadrature weight. Cached stationary
-stencils pull independent fluid values through a sparse exchange on each
-residual evaluation.
+the facet centroid assigns its physical quadrature weight once.
+
+### Stationary reconstruction
+
+Write $B$ for the visible wall projection and $F$ for the Cartesian
+flux point. On an analytical sphere a grazing cell may be outside the
+body and behind the tangent at the nearest point to $F$. In that case
+the radial foot of the owner center supplies a visible projection.
+The projection must still lie within two cell widths.
+
+Direct P1 switches only affected owners to a scaled least-squares fit
+using adjacent means and observations at $B$. Pressure has no wall
+observation. Perfect-gas differences are linearized at the mean in
+pressure, velocity and temperature, then mapped back to conservative
+slopes. A filtered pseudoinverse retains the resolvable combinations
+of slopes. `absoluteCutoff` acts on the dimensionless design.
+
+VR removes the immersed faces from the ordinary functional. It adds a
+quadrature penalty at physical intercepts, normalized to
+`wallPenalty` times $h^{d-1}$ per affected cell. The sweep applies the
+prepared local inverse before relaxation and any limiter blending.
+For slip the three momentum columns share a normal projection block.
+The isothermal target uses the current pressure at $B$ to recompute
+density and internal energy. No stored mean is overwritten.
+
+For prescribed components the final shifted trace is
+$P(F)+g(B)-P(B)$. The convection pair reflects velocity about that
+trace. The viscous penalty uses the trace directly. Isothermal shifting
+preserves the one-sided pressure at $F$. At adiabatic walls the temperature
+gradient loses its component along the physical normal. All fluxes use
+Cartesian subface measure. The physical quadrature rule serves loads.
+
+### Reference projected fit
 
 `CFV::ImmersedExtension` fits a quadratic velocity pinned to the no-slip
 value at the intercept $b$. The motion center $c$ and derivatives are
@@ -217,9 +260,21 @@ different body or law. Callback functions are never serialized.
 
 `Simulation::MeasureImmersedLoads()` integrates pressure and symmetric
 viscous stress on the physical surface and reports the moment about
-the motion center per unit density, per unit depth in 2D. The rule uses
+the motion center. ACM values are per unit density. Two-dimensional
+values are per unit depth. The rule uses
 facet centroids or fixed angular samples for analytical shapes.
 Pass a body ID to select a single wall. Without an ID the result sums
 individual forces and moments, each taken about its own pivot. Zones
 in `output.forceZones` use the corresponding physical wall forces. Numerical boundary
 flux records still refer to full Cartesian faces.
+
+For stationary reconstruction a separate evaluation on accepted means
+uses the current modal guess. Each physical site belongs to one visible
+same-patch Cartesian receiver. The diagnostics include integrated heat
+into the wall, unsigned normal velocity before shifting, pressure extrema
+and inadmissible site fallbacks. The ACM normal momentum defect uses a
+local gradient-difference fit for P1 or the polynomial Laplacian at the
+site for higher orders. Incomplete P1 fits are counted and excluded
+from that defect. No wall pressure correction is applied. Checkpoints
+include the method, polynomial order and wall fit settings. Older
+immersed checkpoints imply the reference projected fit.

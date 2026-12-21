@@ -13,6 +13,7 @@ namespace DNDS::Cauchy
 {
     struct ResolvedPhysicalInputs;
     struct ImmersedExecution;
+    struct ImmersedLoads;
     /// One participating domain. Placement/context ownership belongs to the
     /// simulation; this object owns only local mesh, equation, fields and
     /// numerical workspace. Simulation coordinates its accepted clock;
@@ -68,6 +69,7 @@ namespace DNDS::Cauchy
         StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
         std::shared_ptr<ImmersedExecution> _immersed;
         void PrepareImmersedStage();
+        ImmersedLoads ObserveImmersed(std::optional<index> body);
         NonlinearSolver &StageSolver(int stage) const;
         std::optional<DomainCoupledStageOperator> _coupledMiddle;
         PhysicalTimePositivitySettings _timePP;

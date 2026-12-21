@@ -334,6 +334,10 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 result["immersed"] = catalog.front();
             else
                 result["immersed"] = std::move(catalog);
+            const auto &settings = fv.Settings().immersedWall;
+            result["immersedMethod"] = settings.Reconstructed() ? "reconstruction" : "projected";
+            if (settings.Reconstructed())
+                result["immersedConstraints"] = {{"wallPenalty", settings.wallPenalty}, {"absoluteCutoff", settings.absoluteCutoff}, {"reconstruction", fv.Settings().numerics.reconstruction}, {"degree", fv.Settings().numerics.reconstruction == "variational" ? fv.Settings().numerics.cfv.maxOrder : 1}};
             if (fv.Settings().immersedWall.followBand > 0)
                 result["immersedSizing"] = {{"followBand", fv.Settings().immersedWall.followBand},
                                             {"cartesian", fv.Settings().mesh.cartesian}};
@@ -348,6 +352,13 @@ namespace DNDS::Cauchy::CheckpointMetadata
         {
             const auto expected = FrameMetadata(fv, time);
             const auto &stored = metadata["frame"];
+            // Legacy immersed checkpoints always used the projected fit.
+            if (expected.contains("immersed") &&
+                (stored.value("immersedMethod", std::string("projected")) != expected["immersedMethod"] ||
+                 stored.contains("immersedConstraints") != expected.contains("immersedConstraints") ||
+                 (stored.contains("immersedConstraints") &&
+                  nlohmann::json(stored.at("immersedConstraints")) != nlohmann::json(expected.at("immersedConstraints")))))
+                return false;
             if (stored.contains("immersedSizing") != expected.contains("immersedSizing") ||
                 (stored.contains("immersedSizing") && nlohmann::json(stored.at("immersedSizing")) != nlohmann::json(expected.at("immersedSizing"))) ||
                 stored.contains("immersed") != expected.contains("immersed") ||

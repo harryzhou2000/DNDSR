@@ -45,6 +45,8 @@ Prepare/CellPolynomialSampling.cpp
 Prepare/FiniteVolumePlan_Reconstruction.cpp
 Transition/ReconstructionMigration.cpp
 Prepare/ImmersedExtension.cpp
+Prepare/ImmersedRows.cpp
+Prepare/CartesianImmersed.cpp
 Transition/CellAverageTransfer.cpp
 Prepare/ReconstructionAMGPlan.cpp
 Detail/ReconstructionData_FaceBasis.cpp

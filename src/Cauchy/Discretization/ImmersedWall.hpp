@@ -4,6 +4,7 @@
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "CFV/Prepare/ImmersedExtension.hpp"
+#include "CFV/Plans/ImmersedConstraints.hpp"
 #include "Geom/Interface/DistributedDonorPointRoute.hpp"
 #include "Geom/Cartesian/StationaryWallSupport.hpp"
 
@@ -50,6 +51,9 @@ namespace DNDS::Cauchy
         std::optional<Geom::Cartesian::StationaryWallSupport> stationary;
         real finest, viscosity, maximumTravel;
         bool HasZone(int zone) const;
+        static std::shared_ptr<const CFV::ImmersedConstraints> Constraints(const PreparedDomainGeometry &geometry,
+                                                                           const DomainSettings &settings);
+        static Array PrepareFaceSites(const FiniteVolume &volume);
         std::vector<Stage> At(real time, const Context &context) const;
         void CheckSupport(const std::vector<Stage> &poses, size_t body, const CFV::ImmersedSite &site) const;
         static CartesianMeshSettings Sizing(const DomainSettings &settings, real time);

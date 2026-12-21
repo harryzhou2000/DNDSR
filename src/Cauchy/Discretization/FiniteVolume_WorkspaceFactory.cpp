@@ -166,7 +166,9 @@ namespace DNDS::Cauchy
         result->genericFluxOracle = options.rhsKernel == RHSKernelPolicy::Generic;
         const bool needsFixedFlow5 = (n.positivity && n.positivityReconstruction == "Segment") ||
                                      (_data->equation.Viscous() && n.viscousGradient != "polynomial");
-        if (flow5Profile && state.Device() == R::Device::Host() &&
+        DNDS_check_throw_info(!_data->shiftedWallSites || options.rhsKernel != RHSKernelPolicy::FixedFlow5,
+                              "immersed walls require the equation RHS operator");
+        if (flow5Profile && !_data->shiftedWallSites && state.Device() == R::Device::Host() &&
             (options.rhsKernel == RHSKernelPolicy::FixedFlow5 ||
              (options.rhsKernel == RHSKernelPolicy::Auto && needsFixedFlow5)))
             result->fixedFlowRHS.emplace(AcquireRHSOperator());

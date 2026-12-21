@@ -24,7 +24,7 @@ The same update policy schedules the local domains and coordinates acceptance.
 | Single unstructured or [static Cartesian](CartesianDomain.md) | Fixed topology. A Cartesian solid mask can disable rows. Static forcing uses a relaxation source. | CPU or supported single-domain CUDA profile |
 | Directed surface interfaces | Rigid poses change the projection between boundary patches. Each domain retains its cell set. | CPU, ordered rank subsets |
 | [TreeOverset](TreeOverset.md) | An unstructured foreground (FG) and a Cartesian background (BG) exchange volume samples at receiver faces. Each FG has its own BG connections. Hole masks and ownership stay fixed for the interval. | CPU, independent subsets or joint weighted SFC |
-| [Immersed wall](CartesianImmersedWall.md) | One Cartesian tree per trial. Fluid centers carry independent equations. Solid-side ghost values depend on the wall velocity and fluid extension. Roles can change between stage times. | One CPU domain, laminar Newtonian ACM, unlimited direct Green–Gauss P1 |
+| [Immersed wall](CartesianImmersedWall.md) | Fluid centers carry independent equations. Fixed walls use the owner polynomial. Moving walls use a projected extension and stage-specific masks. | One CPU domain. Stationary laminar ACM and perfect gas with direct P1 or VR. Motion uses Newtonian ACM and unlimited direct Green–Gauss P1. |
 
 **Moving fitted walls.** At an accepted time `PreparePhysicalInterval()`
 returns the available motion budget. When it expires, the simulation

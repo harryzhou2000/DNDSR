@@ -191,6 +191,12 @@ namespace DNDS::Cauchy
             data->BuildPositivityQuadrature(limitedVR);
         }
         data->stencil.Freeze(data->metrics);
+        if (settings.immersedWall.Reconstructed())
+        {
+            auto stage = progress.Stage("FV/immersed-reconstruction");
+            data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data)));
+            data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
+        }
         if (limitedVR)
         {
             auto setupStage = progress.Stage("FV/limited-VR");

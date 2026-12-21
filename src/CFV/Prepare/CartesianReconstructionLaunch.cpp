@@ -8,6 +8,9 @@ namespace DNDS::CFV::Detail
         const auto geometry = metrics.AcquireRead(context);
         const auto boundaries = payload.boundaryFaces.Read(context);
         const auto basis = payload.basis.Read(context);
+        std::optional<ImmersedRows::Read> immersed;
+        if (payload.immersed)
+            immersed.emplace(*payload.immersed, context);
         const auto radial = payload.radialParameters.Read(context);
         const auto weights = payload.radialBoundaryWeights.Read(context);
         const auto workers = payload.sorWorkers.Read(context);
@@ -30,6 +33,7 @@ namespace DNDS::CFV::Detail
                 view.basis = basis.View();
                 view.radialParameters = radial.View();
                 view.radialBoundaryWeights = weights.View();
+                if (immersed) view.immersed = immersed->View();
                 const auto ranges = workers.template View<Runtime::FixedRows<1>>();
                 const auto order = positions.template View<Runtime::FixedRows<1>>();
                 view.workers = {ranges.data, ranges.RowCount()};

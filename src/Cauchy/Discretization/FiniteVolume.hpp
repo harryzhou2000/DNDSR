@@ -189,6 +189,7 @@ namespace DNDS::Cauchy
                                         const Runtime::ExecutionStream &) const;
         friend class InterfaceDonorPublication;
         struct Data;
+        friend class ImmersedObservations;
         struct LimitedVRGeometry;
         struct LimitedVRWorkspace;
         template <class GeometryView>
