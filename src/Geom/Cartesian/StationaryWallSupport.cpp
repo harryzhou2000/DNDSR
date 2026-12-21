@@ -1,5 +1,6 @@
 #include "StationaryWallSupport.hpp"
 #include "BoundaryTreeContacts.hpp"
+#include "Geom/Boundary/NearestCandidates.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Spatial/BoundingBoxTree.hpp"
 #include <map>
@@ -77,14 +78,12 @@ namespace DNDS::Geom::Cartesian
         Projection Closest(const Q::GeometryPoint &x, real range) const
         {
             const auto box = x.Bounds().Expanded(range);
-            std::vector<std::pair<size_t, Q::BoundaryClosestWitness>> ties;
+            NearestCandidates candidates(x, range);
             boxes->QueryBox({box.lower, box.upper}, [&](index i)
-                            {
-                auto hit = facets[i].geometry.ClosestPoint(x);
-                if (!hit.WithinDistance(range)) return;
-                const auto compare = ties.empty() ? -1 : hit.CompareDistance(ties.front().second);
-                if (compare < 0) ties.clear();
-                if (compare <= 0) ties.emplace_back(size_t(i), std::move(hit)); });
+                            { candidates.Add(i, facets[i].geometry); });
+            uint64_t tests = 0;
+            auto ties = candidates.Closest([&](index i) -> const auto &
+                                           { return facets[i].geometry; }, tests);
             DNDS_check_throw_info(!ties.empty(), "incomplete stationary wall support or projection beyond range");
             std::sort(ties.begin(), ties.end(), [&](const auto &a, const auto &b)
                       { return facets[a.first].id.id < facets[b.first].id.id; });
@@ -216,11 +215,11 @@ namespace DNDS::Geom::Cartesian
         std::map<index, size_t> local;
         std::vector<SpatialBox> boxes;
         const auto stats = WallDetail::VisitBoundaryTreeContacts(tree, mesh.Root(), source, owned, false, budget, size_t(tree.OwnedCount()), false, [=](index, real)
-                                                                 { return std::optional<real>(error); }, [&](index, const auto &key, const auto &record, const auto &xyz, real uncertainty, bool)
+                                                                 { return std::optional<real>(error); }, [&](const auto &record, const auto &xyz, real uncertainty)
                                                                  {
                 const auto [it, added] = local.try_emplace(record[0], data->facets.size());
                 const auto slot = it->second;
-                if (added)
+                if (!added) return;
                 {
                     BoundaryPrimitive id{record[0],record[1],record[2],record[3],record[4],Elem::ElemType(record[5]),record[6]};
                     const Q::P1GeometryView face(dim == 2 ? Elem::Line2 : Elem::Tri3, xyz.data(), dim);
@@ -234,10 +233,14 @@ namespace DNDS::Geom::Cartesian
                 Point<dim> p;
                 std::copy_n(x.data(), dim, p.begin());
                 const auto q = mesh.Root().Normalized(p);
-                const auto cell = root.NormalizedCellBounds(key);
+                std::array<uint32_t, dim> location{};
                 for (int axis = 0; axis < dim; ++axis)
-                    if (q[axis] < cell.lower[axis] || q[axis] >= cell.upper[axis]) return;
-                data->quadrature.push_back(slot); }, 7);
+                {
+                    DNDS_check_throw_info(q[axis] >= 0 && q[axis] < 1, "wall quadrature outside root");
+                    location[axis] = uint32_t(q[axis] * tree.Topology().LatticeSize());
+                }
+                if (tree.Directory().Owner(tree.Codec().Encode(location)) == tree.Rank())
+                    data->quadrature.push_back(slot); }, 7);
         context->Preflight(MPI::AllreduceValue<MPI::Reduction::Sum>(index(data->quadrature.size()), context->Communicator()) == description.primitives, "missing or duplicate physical wall quadrature ownership");
         context->LocalStage([&]
                             {
@@ -274,7 +277,10 @@ namespace DNDS::Geom::Cartesian
         const auto &tree = space.Mesh().Topology();
         tree.Context()->LocalStage([&]
                                    {
-            std::get<CartesianSolidMask<dim>>(_data->certificate).ValidateFor(space);
+            const auto &certificate = std::get<CartesianSolidMask<dim>>(_data->certificate);
+            certificate.ValidateFor(space);
+            const auto certificateRead = certificate.AcquireRead();
+            const auto certified = certificateRead.HostView();
             numerical.ValidateFor(space);
             const auto read = space.Mesh().AcquireRead();
             const auto grid = read.HostView();
@@ -297,14 +303,21 @@ namespace DNDS::Geom::Cartesian
             for (index row = 0; row < tree.OwnedCount(); ++row)
             {
                 if (!active.IsActive(row)) continue;
-                const auto center = root.ExactSample(tree.OwnedNode(row), 1u << dim);
+                std::optional<Q::GeometryPoint> center;
                 for (const auto face : grid.CellFaces(row))
                 {
                     const auto other = grid.OtherCell(row, face);
                     if (other < 0 || !active.IsActive(other) || grid.IsPeriodicFace(face)) continue;
                     if (other < row) continue;
+                    // For aligned dyadic boxes the common face and both
+                    // center paths stay in their union, also across a 2:1
+                    // split. Reuse the whole-box certificates, never the
+                    // numerical center decisions, to skip clear pairs.
+                    if (root.HasExactLattice() && certified.Record(row).kind == SolidCellKind::Fluid &&
+                        certified.Record(other).kind == SolidCellKind::Fluid) continue;
+                    if (!center) center.emplace(root.ExactSample(tree.OwnedNode(row), 1u << dim));
                     const auto neighbor = root.ExactSample(grid.CellKey(other), 1u << dim);
-                    DNDS_check_throw_info(_data->Clear(center,neighbor,false),
+                    DNDS_check_throw_info(_data->Clear(*center,neighbor,false),
                                           "immersed wall separates active centers at owned leaf " + std::to_string(row) + ", refine wall support");
                     for (const auto &reference : samples)
                     {
@@ -312,7 +325,7 @@ namespace DNDS::Geom::Cartesian
                         tPoint point = tPoint::Zero();
                         std::copy_n(x.begin(), dim, point.data());
                         const auto site = Q::GeometryPoint::FromCoordinates(point);
-                        DNDS_check_throw_info(_data->TerminalPatch(center,site) == _data->TerminalPatch(neighbor,site),
+                        DNDS_check_throw_info(_data->TerminalPatch(*center,site) == _data->TerminalPatch(neighbor,site),
                             "conflicting wall patches on an interior flux path at leaf " + std::to_string(row));
                     }
                 }

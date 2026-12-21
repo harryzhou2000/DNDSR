@@ -1,4 +1,5 @@
 #include "PreparedBoundaryQueries.hpp"
+#include "NearestCandidates.hpp"
 #include "Geom/Setup/ReceiverCredits.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include <algorithm>
@@ -384,36 +385,40 @@ namespace DNDS::Geom
                         out[1] = query.body;
                         out[2] = kind == QueryKind::Parity ? 0 : -1;
                         out[3] = kind == QueryKind::Parity ? 0 : -1;
-                        std::optional<Q::BoundaryClosestWitness> closest;
-                        std::optional<BoundaryPrimitive> winner;
+                        std::optional<NearestCandidates> candidates;
+                        if (kind == QueryKind::Nearest)
+                            candidates.emplace(point, query.radius);
                         localIndex->QueryBox(QueryBounds(query, kind), [&](index item)
                         {
                             ++measured.localCandidates;
                             const auto primitive = source.Primitive(ownedRows[size_t(item)]);
                             if (primitive.bodyId != query.body)
                                 return;
-                            ++measured.exactPrimitiveTests;
                             if (kind == QueryKind::Parity)
                             {
+                                ++measured.exactPrimitiveTests;
                                 const auto ray = simplices[size_t(item)].RayParity(point, source.PhysicalDimension(), query.axis);
                                 out[2] ^= index(ray.crosses);
                                 out[3] |= index(ray.originOnSurface);
                             }
                             else
+                                candidates->Add(item, simplices[size_t(item)]);
+                        });
+                        if (candidates)
+                        {
+                            const auto ties = candidates->Closest([&](index i) -> const auto & { return simplices[size_t(i)]; },
+                                                                   measured.exactPrimitiveTests);
+                            for (const auto &entry : ties)
                             {
-                                auto witness = simplices[size_t(item)].ClosestPoint(point);
-                                if (!witness.WithinDistance(query.radius))
-                                    return;
-                                const int comparison = closest ? witness.CompareDistance(*closest) : -1;
-                                if (comparison < 0 || (comparison == 0 && Tie(primitive) < Tie(*winner)))
+                                const index local = ownedRows[entry.first];
+                                const auto primitive = source.Primitive(local);
+                                if (out[2] < 0 || Tie(primitive) < Tie(source.Primitive(out[2])))
                                 {
-                                    closest = std::move(witness);
-                                    winner = primitive;
-                                    out[2] = ownedRows[size_t(item)];
+                                    out[2] = local;
                                     out[3] = primitive.id;
                                 }
                             }
-                        });
+                        }
                     }, 4); });
             const auto replies = Transfer(route.Route().Reverse(), responses);
             std::vector<R::RowRequest> requests;

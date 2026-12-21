@@ -19,6 +19,7 @@ namespace DNDS::Geom::Cartesian
         tGPoint _axes = tGPoint::Identity(), _scale = tGPoint::Identity();
         tPoint _origin = tPoint::Zero();
         bool _unitFrame = false;
+        bool _exactLattice = false;
 
     public:
         RootQueryGeometry(Cartesian::CartesianRoot<dim> root, unsigned height) : _root(root), _topology(height)
@@ -33,6 +34,19 @@ namespace DNDS::Geom::Cartesian
             }
             _unitFrame = root.side == 1 && (_origin.array() == 0).all() &&
                          (_axes.array() == tGPoint::Identity().array()).all();
+            // With a binary half-lattice unit and aligned origin the integer
+            // coordinates of all vertices and centers fit exactly in FP64.
+            // General affine queries still require the rational fallback.
+            const real halfUnit = std::ldexp(root.side, -int(height) - 1);
+            int exponent = 0;
+            _exactLattice = (_axes.array() == tGPoint::Identity().array()).all() &&
+                            std::frexp(root.side, &exponent) == .5 && std::isnormal(halfUnit);
+            for (int d = 0; d < dim && _exactLattice; ++d)
+            {
+                const real offset = _origin[d] / halfUnit;
+                _exactLattice = std::abs(offset) <= 0x1p52 && offset == std::trunc(offset) &&
+                                offset * halfUnit == _origin[d] && std::isfinite(_origin[d] + root.side);
+            }
         }
         static ElementsGeometry::QueryBox Expand(ElementsGeometry::QueryBox box, real radius)
         {
@@ -52,6 +66,7 @@ namespace DNDS::Geom::Cartesian
             return normalized.AffineImage(_scale, tPoint::Zero()).AffineImage(_axes, _origin);
         }
         bool IsUnitFrame() const { return _unitFrame; }
+        bool HasExactLattice() const { return _exactLattice; }
         ElementsGeometry::GeometryPoint NormalizedPoint(const ElementsGeometry::GeometryPoint &world) const
         {
             if (_unitFrame)
@@ -81,6 +96,8 @@ namespace DNDS::Geom::Cartesian
             const auto normalized = NormalizedCellBounds(key);
             if (_unitFrame)
                 return normalized;
+            if (_exactLattice)
+                return {normalized.lower * _root.side + _origin, normalized.upper * _root.side + _origin};
             return ElementsGeometry::AffineImageBounds(
                 ElementsGeometry::AffineImageBounds(normalized, _scale, tPoint::Zero()), _axes, _origin);
         }
@@ -168,6 +185,8 @@ namespace DNDS::Geom::Cartesian
                 normalized[axis] = (real(key.anchor[axis]) + real(_topology.Side(key)) *
                                                                  (sample == (1u << dim) ? .5 : real((sample >> axis) & 1u))) *
                                    scale;
+            if (_exactLattice)
+                return ElementsGeometry::GeometryPoint::FromCoordinates(normalized * _root.side + _origin);
             return WorldPoint(ElementsGeometry::GeometryPoint::FromCoordinates(normalized));
         }
         /// Numerical export; only the unit frame is guaranteed exactly

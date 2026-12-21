@@ -34,7 +34,8 @@ namespace DNDS::Geom::Cartesian::WallDetail
     /// immutable exact facet table is source-owned. padding(body,error) returns
     /// the explicit box inflation, or nullopt for an unused body. emit receives
     /// an owned leaf row and its tested leaf/parent key; callers immediately
-    /// reduce to their requested rows. No remote facet table is retained.
+    /// reduce to their requested rows. A support visitor receives geometry
+    /// once per facet and rank as soon as one owned leaf needs the facet.
     ///
     /// Parent(node) boxes conservatively contain every descendant's queried
     /// parent box. Root uses itself. Starting at the full logical root preserves
@@ -104,10 +105,13 @@ namespace DNDS::Geom::Cartesian::WallDetail
                         peers.clear();
                         nextPeer = 0;
                         const auto &facet = *facets[nextFacet];
+                        const auto bounds = facet.Bounds();
                         tree.VisitIntersectingRanks(latticeRoot, [&](const auto &node)
                         {
+                            const auto box = supportBox(node, *gap);
+                            if (!geometry.Intersects(bounds, box)) return false;
                             ++measured.exactTests;
-                            return facet.HasBoxContact(supportBox(node, *gap));
+                            return facet.HasBoxContact(box);
                         }, [&](int rank)
                         {
                             if (requests[size_t(rank)][0]) peers.push_back(rank);
@@ -169,15 +173,26 @@ namespace DNDS::Geom::Cartesian::WallDetail
                     DNDS_check_throw_info(gap, "wall facet receiver has no matching body padding");
                     const auto facet = ElementsGeometry::PreparedSimplex::Prepare(ElementsGeometry::P1GeometryView(
                         dim == 2 ? Elem::Line2 : Elem::Tri3, xyz.View()[row].data(), dim));
+                    const auto bounds = facet.Bounds();
+                    bool retained = false;
                     tree.VisitOwnedLeaves(latticeRoot, [&](const auto &node)
                     {
+                        if (retained) return false;
+                        const auto box = supportBox(node, *gap);
+                        if (!geometry.Intersects(bounds, box)) return false;
+                        // Prune long oblique facets on coarse nodes. Small
+                        // facets need exact clipping only on actual leaves.
+                        if (supportSides || (bounds.upper - bounds.lower).maxCoeff() <=
+                                            2 * std::ldexp(root.side, -int(node.level))) return true;
                         ++measured.exactTests;
-                        return facet.HasBoxContact(supportBox(node, *gap));
+                        return facet.HasBoxContact(box);
                     }, [&](index leaf)
                     {
                         const auto key = queryKey(tree.OwnedNode(leaf));
-                        bool nominal = false;
-                        if (computeNominal)
+                        ++measured.exactTests;
+                        if (!facet.HasBoxContact(supportBox(tree.OwnedNode(leaf), *gap))) return;
+                        bool nominal = computeNominal;
+                        if (computeNominal && (*gap || supportSides))
                         {
                             ++measured.exactTests;
                             nominal = facet.HasBoxContact(geometry.CellBounds(key));
@@ -185,7 +200,10 @@ namespace DNDS::Geom::Cartesian::WallDetail
                         if constexpr (std::is_invocable_v<Emit, index, decltype(key), index, bool, real>)
                             emit(leaf, key, body, nominal, *gap);
                         else
-                            emit(leaf, key, rec.BorrowRow(row), xyz.BorrowRow(row), err.View()(row, 0), nominal);
+                        {
+                            emit(rec.BorrowRow(row), xyz.BorrowRow(row), err.View()(row, 0));
+                            retained = true;
+                        }
                     }, &measured.tree);
                 } });
         }

@@ -93,6 +93,9 @@ namespace DNDS::Geom::ElementsGeometry
         /// Exact finite visibility test. A positive-length coplanar contact
         /// remains distinct from an isolated touch at either endpoint.
         BoundarySegmentContact Segment(const GeometryPoint &from, const GeometryPoint &to) const;
+        /// Certified lower bound for squared distance, also for an interval
+        /// enclosing an exact query. Zero is always a valid filter fallback.
+        real SquaredDistanceLower(const QueryBox &query) const;
         BoundaryClosestWitness ClosestPoint(const GeometryPoint &point) const;
         BoundaryClosestWitness ClosestPoint(const tPoint &point) const
         {

@@ -1,8 +1,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "Geom/Elements/Geometry/P1BoundaryQueries.hpp"
+#include "Geom/Boundary/NearestCandidates.hpp"
 #include "Geom/Spatial/BoundingBoxTree.hpp"
 #include <boost/multiprecision/cpp_int.hpp>
+#include <optional>
 #include <set>
 
 namespace G = DNDS::Geom;
@@ -222,6 +224,49 @@ TEST_CASE("Closed finite segments distinguish terminal wall contacts, blockers a
     CHECK(tri.Segment(point(1, 0), point(0, 1)) == Hit::Overlap);
     CHECK(tri.Segment(point(-1, 1), point(1, -1)) == Hit::Interior);
     CHECK(tri.Segment(point(1, 1, 1), point(1, 1, -1)) == Hit::None);
+}
+
+TEST_CASE("Nearest pruning retains all exact ties and closed radius contacts")
+{
+    auto shell = Cube(-1, 1, false);
+    shell.push_back(Simplex({{2, 0, 0}, {2, 0, 1}}));
+    for (double y : {0., .1, std::nextafter(1., 0.), 1., std::nextafter(1., 2.), 3.})
+        for (double x : {-1.5, -1., -.1, 0., .2, 1., 1.5})
+        {
+            const auto query = Q::GeometryPoint::FromCoordinates({x, y, y});
+            for (double radius : {0., std::nextafter(1., 0.), 1., 4.})
+            {
+                G::NearestCandidates candidates(query, radius);
+                std::set<size_t> expected, actual;
+                std::optional<Q::BoundaryClosestWitness> best;
+                for (size_t i = 0; i < shell.size(); ++i)
+                {
+                    const auto &facet = shell[i];
+                    const auto hit = facet.ClosestPoint(query);
+                    CHECK(facet.SquaredDistanceLower(query.Bounds().Expanded(.01)) <= hit.SquaredDistance().upper);
+                    candidates.Add(DNDS::index(i), facet);
+                    if (!hit.WithinDistance(radius))
+                        continue;
+                    if (!best || hit.CompareDistance(*best) < 0)
+                    {
+                        best = hit;
+                        expected.clear();
+                    }
+                    if (!hit.CompareDistance(*best))
+                        expected.insert(i);
+                }
+                uint64_t tests = 0;
+                for (const auto &entry : candidates.Closest([&](DNDS::index i) -> const auto &
+                                                            { return shell[i]; }, tests))
+                    actual.insert(entry.first);
+                CHECK(actual == expected);
+                if (x == 0. && y == 0. && radius == 4.)
+                {
+                    CHECK(actual.size() == 12);
+                    CHECK(tests == 12);
+                }
+            }
+        }
 }
 
 TEST_CASE("Exact nearest witnesses clamp to line and triangle features")

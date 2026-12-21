@@ -317,6 +317,8 @@ namespace DNDS::Geom::ElementsGeometry
         Validate();
         DNDS_check_throw_info(GradualUnderflow(), "certified box expansion requires gradual underflow");
         DNDS_check_throw_info(radius >= 0 && std::isfinite(radius), "invalid geometric sweep/padding radius");
+        if (radius == 0)
+            return *this;
         QueryBox result;
         for (int axis = 0; axis < 3; ++axis)
         {
@@ -1001,6 +1003,7 @@ namespace DNDS::Geom::ElementsGeometry
         Elem::ElemType type;
         int count;
         std::array<ExactPoint, 3> nodes;
+        std::array<tPoint, 3> vertices;
         ExactPoint edge0, edge1, normal;
         Rational squared0, squared1, product, determinant;
         QueryBox bounds;
@@ -1010,7 +1013,10 @@ namespace DNDS::Geom::ElementsGeometry
             // The borrowed source may have changed since its view construction.
             DNDS_check_throw_info(face.Coordinates().allFinite(), "nonfinite boundary simplex coordinates");
             for (int node = 0; node < count; ++node)
-                nodes[size_t(node)] = Exact(face.Coordinates().col(node));
+            {
+                vertices[size_t(node)] = face.Coordinates().col(node);
+                nodes[size_t(node)] = Exact(vertices[size_t(node)]);
+            }
             edge0 = Subtract(nodes[1], nodes[0]);
             squared0 = Dot(edge0, edge0);
             DNDS_check_throw_info(squared0 > 0, "degenerate boundary simplex edge");
@@ -1130,6 +1136,68 @@ namespace DNDS::Geom::ElementsGeometry
                                                     : Hit::Interior;
     }
 
+    real PreparedBoundarySimplex::SquaredDistanceLower(const QueryBox &query) const
+    {
+        DNDS_check_throw_info(_data, "boundary simplex was moved");
+        query.Validate();
+        if (!GradualUnderflow())
+            return 0;
+
+        // Find a useful direction d. Even an inaccurate projection or
+        // a wrong feature here cannot invalidate the bound below.
+        const auto &v = _data->vertices;
+        const auto &x = query.lower;
+        tPoint d = x - v[0];
+        if (_data->count == 3)
+        {
+            const tPoint a = v[1] - v[0], b = v[2] - v[0];
+            const tPoint n = a.cross(b);
+            const real norm2 = n.squaredNorm();
+            const real u = d.cross(b).dot(n), w = a.cross(d).dot(n);
+            if (u >= 0 && w >= 0 && u + w <= norm2 && norm2 > 0)
+                d = n * (d.dot(n) / norm2);
+            else
+                d.setConstant(std::numeric_limits<real>::infinity());
+        }
+        if (_data->count == 2 || !d.allFinite())
+            for (int i = 0; i < (_data->count == 2 ? 1 : 3); ++i)
+            {
+                const tPoint e = v[(i + 1) % _data->count] - v[i], z = x - v[i];
+                const real n = e.squaredNorm();
+                if (n > 0)
+                {
+                    const tPoint candidate = z - e * std::clamp(z.dot(e) / n, real(0), real(1));
+                    if (candidate.squaredNorm() < d.squaredNorm())
+                        d = candidate;
+                }
+            }
+        // |x-y|^2 >= 2 d.(x-y) - |d|^2 for every d. Minimize the
+        // affine RHS over the point box and the simplex vertices. Round
+        // each operation outwards. Touching or tied facets must survive.
+        const real inf = std::numeric_limits<real>::infinity();
+        const tPoint twice = 2 * d;
+        if (!twice.allFinite())
+            return 0;
+        real base = 0;
+        for (int axis = 0; axis < 3; ++axis)
+            base = std::nextafter(std::fma(-d[axis], d[axis], base), -inf);
+        real lower = inf;
+        for (int i = 0; i < _data->count; ++i)
+        {
+            real bound = base;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const bool positive = d[axis] >= 0;
+                const real end = positive ? query.lower[axis] : query.upper[axis];
+                const real delta = std::nextafter(end - v[i][axis], positive ? -inf : inf);
+                bound = std::nextafter(std::fma(twice[axis], delta, bound), -inf);
+            }
+            if (!std::isfinite(bound) || bound <= 0)
+                return 0;
+            lower = std::min(lower, bound);
+        }
+        return lower;
+    }
     BoundaryClosestWitness PreparedBoundarySimplex::ClosestPoint(const GeometryPoint &point) const
     {
         DNDS_check_throw_info(_data && point._data, "boundary simplex or query point was moved");
@@ -1864,6 +1932,16 @@ namespace DNDS::Geom::ElementsGeometry
     }
     bool PreparedSimplex::HasBoxContact(const QueryBox &box) const
     {
+        if (_data->status == QueryStatus::Inside)
+        {
+            box.Validate();
+            if ((_data->bounds.lower.array() > box.upper.array()).any() ||
+                (_data->bounds.upper.array() < box.lower.array()).any())
+                return false;
+            if ((_data->bounds.lower.array() >= box.lower.array()).all() &&
+                (_data->bounds.upper.array() <= box.upper.array()).all())
+                return true;
+        }
         if (_data->status != QueryStatus::Inside || !_data->worldXY ||
             (_data->type != Elem::Tri3 && _data->type != Elem::Quad4))
             return ClipCellBox(box).HasContact();
