@@ -97,7 +97,7 @@ namespace DNDS::Cauchy
         {
             auto &engine = _execution.Engine();
             const auto &lane = _execution.ComputeStream();
-            const NonlinearOperators operators(_problem.finiteVolume.Metrics(), *_problem.admissibility, lane.Context(), _problem.finiteVolume.Reductions());
+            const NonlinearOperators operators(_problem.finiteVolume, *_problem.admissibility, lane.Context());
             const auto requested = settings.equation.acmPressureMean;
             _state.pressureGauge = std::make_shared<real>(requested ? *requested : operators.PressureMean(engine, lane, _state.accepted));
             if (requested)

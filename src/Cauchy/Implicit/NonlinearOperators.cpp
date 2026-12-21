@@ -1,24 +1,29 @@
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Implicit/NonlinearOperators_Internal.hpp"
 #include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
+#include "Cauchy/Discretization/FiniteVolume.hpp"
 
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     using namespace NonlinearOperatorDetail;
-    NonlinearOperators::Data::Data(CFV::FiniteVolumePlan metrics, AdmissibilityPolicy bounds, R::ExecutionContext where, std::optional<NumericalReductions> backend, bool globalAlphaIn)
-        : context(where), geometry(std::move(metrics)), policy(std::move(bounds)), reductions(backend.value_or(NumericalReductions(geometry.Communication()))), globalAlpha(globalAlphaIn), meanCheck(geometry, policy, context),
+    NonlinearOperators::Data::Data(CFV::FiniteVolumePlan metrics, AdmissibilityPolicy bounds, R::ExecutionContext where, std::optional<NumericalReductions> backend, bool globalAlphaIn,
+                                   R::MetadataBuffer<uint8_t> constraints, const std::function<R::TransferBinding(CFV::FVField &)> &bindHalo)
+        : context(where), geometry(std::move(metrics)), policy(std::move(bounds)), reductions(backend.value_or(NumericalReductions(geometry.Communication()))), globalAlpha(globalAlphaIn), wallConstraints(std::move(constraints)), meanCheck(geometry, policy, context),
           emptySmoothScale(R::RowLayout::Dense(0, 1), context.device)
     {
         DNDS_check_throw_info(context.device == geometry.Device(), "nonlinear operator geometry placement differs");
         emptySmoothScale.SetName("nonlinear/optional/smoothScale", DNDS_ALLOCATION_SITE());
         if (geometry.IsCartesian() && geometry.CellSmoothScaleIterations())
-            cartesianSmoothScale.emplace(BuildCartesianPseudoTimeScale(geometry, context));
+            cartesianSmoothScale.emplace(BuildCartesianPseudoTimeScale(geometry, context, bindHalo));
         const auto view = policy.View();
         flowFirst = view.thermal.flowFirst;
         speciesFirst = view.thermal.speciesFirst;
         independent = view.thermal.independent;
         ransFirst = view.ransFirst;
+        DNDS_check_throw_info(wallConstraints.empty() || (wallConstraints.GetDevice() == context.device &&
+                                                          index(wallConstraints.size()) == geometry.NumCell() && ransFirst >= 0),
+                              "invalid wall-function constraint layout");
         if (context.device == R::Device::Host())
             return;
 #ifdef DNDS_USE_CUDA
@@ -40,14 +45,16 @@ namespace DNDS::Cauchy
         Unavailable{}();
 #endif
     }
+    NonlinearOperators::NonlinearOperators(const FiniteVolume &fv, AdmissibilityPolicy policy, R::ExecutionContext context, bool globalAlpha)
+        : _data(std::make_shared<Data>(fv.Metrics(), std::move(policy), context, fv.Reductions(), globalAlpha,
+                                       fv.WallFunctionConstraintMasks(), [&fv](CFV::FVField &field)
+                                       { return fv.BindHalo(field); }))
+    {
+    }
     NonlinearOperators::NonlinearOperators(CFV::FiniteVolumePlan geometry, AdmissibilityPolicy policy, R::ExecutionContext context,
                                            std::optional<NumericalReductions> reductions, bool globalAlpha, R::MetadataBuffer<uint8_t> wallConstraints)
-        : _data(std::make_shared<Data>(std::move(geometry), std::move(policy), context, std::move(reductions), globalAlpha))
+        : _data(std::make_shared<Data>(std::move(geometry), std::move(policy), context, std::move(reductions), globalAlpha, std::move(wallConstraints)))
     {
-        DNDS_check_throw_info(wallConstraints.empty() || (wallConstraints.GetDevice() == context.device &&
-                                                          index(wallConstraints.size()) == _data->geometry.NumCell() && _data->ransFirst >= 0),
-                              "invalid wall-function constraint layout");
-        _data->wallConstraints = std::move(wallConstraints);
     }
     void NonlinearOperators::Data::Check(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
     {

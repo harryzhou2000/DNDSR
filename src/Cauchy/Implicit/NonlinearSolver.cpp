@@ -140,8 +140,7 @@ namespace DNDS::Cauchy
               defect(EquationDofOperations::NewVector(state)), candidate(EquationDofOperations::NewVector(state)),
               inversePseudoTime(R::RowLayout::Dense(fv.Metrics().NumCell(), 1), state.Device()), sourceDerivative(fv.BuildSourceDerivative(state)), workers(std::move(pool)),
               admissibility(fv.PrepareAdmissibility(workers)),
-              operators(fv.Metrics(), admissibility, stream.Context(), fv.Reductions(), controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity,
-                        fv.WallFunctionConstraintMasks()),
+              operators(fv, admissibility, stream.Context(), controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity),
               problem(controls.rankLocalLinear ? nullptr : fv.BuildLinearProblem(state, settings.diagonal == "block" ? DiagonalStorage::Block : DiagonalStorage::Entries, (settings.jacobianAction == "directEvaluated" || settings.jacobianAction == "semiMatrixFree") ? OffDiagonalStorage::DirectEvaluated : OffDiagonalStorage::Assembled, NonlinearDetail::ResolveMatrixStorage(settings.linear))),
               resolvedCellOmega(controls.numerics.resolvedCellOmega),
               positivity(controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity), reconstructionTolerance(settings.requireConvergedReconstruction && controls.numerics.reconstruction == "variational" ? controls.numerics.reconstructionTolerance : 0)

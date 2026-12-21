@@ -60,7 +60,13 @@ namespace
         T::Backends(host, [&](const T::C::FiniteVolume &plan, auto &, const auto &lane, int)
                     {
             CHECK(plan.Metrics().CellSmoothScaleFactors().RowCount() == 0);
-            const auto factors = T::C::BuildCartesianPseudoTimeScale(plan.Metrics(), lane.Context());
+            int bindings = 0;
+            const auto factors = T::C::BuildCartesianPseudoTimeScale(plan.Metrics(), lane.Context(), [&](DNDS::CFV::FVField &field)
+            {
+                ++bindings;
+                return plan.BindHalo(field);
+            });
+            CHECK(bindings == (passes ? 2 : 0));
             CHECK(factors.RowCount() == (passes ? physical.owned : 0));
             if (!passes) return;
             const auto actual = T::Read(factors);

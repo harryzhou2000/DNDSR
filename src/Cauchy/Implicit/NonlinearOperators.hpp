@@ -8,6 +8,7 @@
 
 namespace DNDS::Cauchy
 {
+    class FiniteVolume;
     class NonlinearNormSum;
     class IterationChecks;
     struct NonlinearPseudoTimeControls
@@ -55,6 +56,10 @@ namespace DNDS::Cauchy
         std::shared_ptr<Data> _data;
 
     public:
+        /// Domain construction preserves the finite-volume halo and reduction providers.
+        NonlinearOperators(const FiniteVolume &, AdmissibilityPolicy, Runtime::ExecutionContext,
+                           bool globalAlpha = false);
+        /// Standalone metric plan with its default halo binding.
         NonlinearOperators(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext,
                            std::optional<NumericalReductions> reductions = {}, bool globalAlpha = false,
                            Runtime::MetadataBuffer<uint8_t> wallConstraints = {});

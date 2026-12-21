@@ -75,7 +75,8 @@ namespace DNDS::Cauchy
         Runtime::Array<CUDA::NonlinearSummary> partial, summary;
         std::shared_ptr<Runtime::Array<CUDA::NonlinearSummary>> stagedSummary;
 #endif
-        Data(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext, std::optional<NumericalReductions>, bool);
+        Data(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext, std::optional<NumericalReductions>, bool,
+             Runtime::MetadataBuffer<uint8_t>, const std::function<Runtime::TransferBinding(CFV::FVField &)> & = {});
         void Check(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
         void CheckPair(const EquationDofs &, const EquationDofs &) const;
         void CheckScalar(const Runtime::Array<real> &) const;

@@ -6,7 +6,8 @@
 namespace DNDS::Cauchy
 {
     Runtime::Array<real> BuildCartesianPseudoTimeScale(
-        const CFV::FiniteVolumePlan &geometry, Runtime::ExecutionContext context)
+        const CFV::FiniteVolumePlan &geometry, Runtime::ExecutionContext context,
+        const std::function<Runtime::TransferBinding(CFV::FVField &)> &bindHalo)
     {
         namespace R = Runtime;
         using Operation = Detail::PseudoTimeScaleOperation;
@@ -21,7 +22,9 @@ namespace DNDS::Cauchy
         if (!passes)
             return factors;
         auto first = geometry.BuildField(1), second = geometry.BuildField(1);
-        const auto firstHalo = geometry.BindHalo(first), secondHalo = geometry.BindHalo(second);
+        const auto bind = [&](CFV::FVField &field)
+        { return bindHalo ? bindHalo(field) : geometry.BindHalo(field); };
+        const auto firstHalo = bind(first), secondHalo = bind(second);
         const auto retained = geometry.AcquireRead(context);
         const auto run = [&](Operation operation, const CFV::FVField *input, R::Array<real> &output)
         {
