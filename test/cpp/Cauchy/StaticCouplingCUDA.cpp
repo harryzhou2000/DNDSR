@@ -294,6 +294,7 @@ TEST_CASE("Resident connected pressure survives a fitted checkpoint")
     ACM(s);
     s["implicit"] = Implicit();
     input["time"]["exactReconstructionRollback"] = true;
+    input["output"]["forceZones"] = {101};
     Backend(input, "mpi");
     const auto resolved = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     C::Simulation original(resolved, mpi.comm, T::Geometry);
@@ -302,6 +303,16 @@ TEST_CASE("Resident connected pressure survives a fitted checkpoint")
     MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
     const auto path = (std::filesystem::temp_directory_path() / ("cauchy-static-gpu-" + std::to_string(pid) + ".h5")).string();
     original.WriteCheckpoint(path, true);
+    // Zone 101 is present only on the fitted bodies. Preparing a snapshot
+    // must retain the device placement of both Cartesian and FG masks.
+    for (const auto i : original.Placement().LocalDomains())
+    {
+        const auto values = original.GetDomain(i).Diagnostics(resolved.Domains()[i].settings, {101});
+        CHECK(std::isfinite(values[5]));
+        if (!i)
+            CHECK(values[5] == 0.);
+    }
+    original.WriteVisualization(path + ".parts/view");
     C::Simulation resumed(resolved, mpi.comm, T::Geometry);
     resumed.ReadCheckpoint(path);
     {

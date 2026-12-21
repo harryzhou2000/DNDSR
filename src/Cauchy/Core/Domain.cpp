@@ -752,11 +752,12 @@ namespace DNDS::Cauchy
         const auto &geometry = _problem.finiteVolume.PreparedGeometry();
         const auto &wall = geometry.Immersed();
         Vector3 force{};
-        auto other = forceZones;
-        if (wall)
-            other.erase(std::remove_if(other.begin(), other.end(), [&](int zone)
-                                       { return wall->HasZone(zone); }),
-                        other.end());
+        // Output zones are requested across the whole simulation. A wall of
+        // one foreground need not be present on the BG or the other bodies.
+        std::vector<int> other;
+        for (int zone : forceZones)
+            if ((!wall || !wall->HasZone(zone)) && settings.boundaries.count(std::to_string(zone)))
+                other.push_back(zone);
         if (available && !other.empty())
             force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, other, _execution.ComputeStream());
         if (wall)

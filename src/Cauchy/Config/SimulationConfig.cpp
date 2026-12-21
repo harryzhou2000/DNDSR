@@ -823,6 +823,10 @@ namespace DNDS::Cauchy
             if (data->time.method == "ditr")
                 data->time.ditr.ResolveControls(domain.settings.implicit);
         }
+        for (const int zone : data->output.forceZones)
+            DNDS_check_throw_info(std::any_of(data->domains.begin(), data->domains.end(), [&](const auto &domain)
+                                              { return domain.settings.boundaries.count(std::to_string(zone)); }),
+                                  "force zone " + std::to_string(zone) + " has no boundary condition in any domain");
         const std::vector<std::string> diagnosticLevels{"trace", "debug", "info", "warn", "error", "critical", "off"};
         DNDS_check_throw_info(data->output.interval == -1 && data->output.checkpointInterval >= 0 && data->output.visualizationInterval >= -1 &&
                                   std::isfinite(data->output.checkpointTimeInterval) && data->output.checkpointTimeInterval >= 0 &&

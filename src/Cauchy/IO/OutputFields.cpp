@@ -55,12 +55,12 @@ namespace DNDS::Cauchy
                             {
                                 R::ArrayView<const uint8_t> active;
                                 if (geometry)
-                                    active = geometry->VisitCells([](auto cells) -> R::ArrayView<const uint8_t>
+                                    active = geometry->VisitCells([device = context.device](auto cells) -> R::ArrayView<const uint8_t>
                                                                   {
                                         if constexpr (std::is_same_v<decltype(cells), CFV::StoredFiniteVolumeCellView>)
                                         {
                                             if (!cells.active) return {};
-                                            return {cells.active, nullptr, cells.NumCellProc(), 1, 1, nullptr, R::RowLayoutKind::Table, R::Device::Host()};
+                                            return {cells.active, nullptr, cells.NumCellProc(), 1, 1, nullptr, R::RowLayoutKind::Table, device};
                                         }
                                         else return cells.active; });
                                 if (context.device == R::Device::Host())
