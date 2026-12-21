@@ -5,6 +5,8 @@
 
 namespace DNDS::Cauchy
 {
+    class LinearPatternStorage;
+
     /// Transient centered incidence arithmetic. Never stored as an Array:
     /// topology, center metrics and periodic maps remain shared publications.
     struct JacobianPointRecord
@@ -77,6 +79,7 @@ namespace DNDS::Cauchy
     {
         Runtime::Array<LocalIndex> _columns, _blockOffsets, _incidences;
         FiniteVolumeStencilStorage::ReadAccess _stencil;
+        std::shared_ptr<const LinearPatternStorage> _symbolic;
         template <class Topology>
         void Build(const std::vector<std::vector<index>> &, const Topology &,
                    Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>,
@@ -96,7 +99,7 @@ namespace DNDS::Cauchy
         /// CFV prefix and Cauchy sparse routes retain their independent widths.
         template <class Topology>
         JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess stencil,
-                                const std::vector<std::vector<index>> &columns, const Topology &topology,
+                                std::shared_ptr<const LinearPatternStorage> columns, const Topology &topology,
                                 Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets,
                                 bool sameFrames, Runtime::ExecutionContext context);
         class ReadAccess
@@ -127,5 +130,8 @@ namespace DNDS::Cauchy
         /// Retain through asynchronous use of the borrowed geometry views.
         ReadAccess Read(Runtime::ExecutionContext context = Runtime::ExecutionContext::Host()) const { return ReadAccess(*this, context); }
         std::vector<std::vector<index>> CopyColumns() const;
+        /// Use the original immutable host owner for a placed graph. Only
+        /// legacy constructors without an owner need a resident comparison.
+        bool MatchesColumns(const LinearPatternStorage &pattern) const;
     };
 }

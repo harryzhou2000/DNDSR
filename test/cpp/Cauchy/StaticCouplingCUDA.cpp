@@ -3,6 +3,9 @@
 #include "StaticOversetFixture.hpp"
 #include "RotatingVortexFixture.hpp"
 #include "Cauchy/Interface/InterfaceDiagnostics.hpp"
+#include "Cauchy/Interface/CUDA/InterfacePacketKernels.hpp"
+#include "DNDS/Runtime/Execution/EagerArray.hpp"
+#include <limits>
 #include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Algebra/AmgXPreconditioner.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
@@ -179,6 +182,53 @@ TEST_CASE("Resident compact CUDA-aware MPI reductions support in-place and disti
                     CHECK(read.View()(0, i) == expected);
                 }
             }
+}
+
+TEST_CASE("Resident volume admissibility replaces the whole row using the actual donor index")
+{
+    CauchyTest::NonDefaultCUDAStream lane;
+    const auto device = lane.Context().device;
+    const auto equation = C::EquationSystem::Resolve(C::DomainSettings{}.equation);
+    const C::AdmissibilityPolicy policy(equation, 1.e-8, 1.e-8, 0, 1.e-8);
+    R::Array<I> cells(R::RowLayout::Dense(4, 1));
+    R::Array<double> means(R::RowLayout::Dense(2, 5)), samples(R::RowLayout::Dense(4, 5));
+    R::Array<unsigned long long> counts(R::RowLayout::Dense(1, 1));
+    counts.Write().At(0, 0) = 7;
+    {
+        auto c = cells.Write();
+        auto m = means.Write(), u = samples.Write();
+        for (I i = 0; i < 4; ++i)
+        {
+            c.View()(i, 0) = i % 2;
+            for (I j = 0; j < 5; ++j)
+            {
+                if (i < 2)
+                    m.View()(i, j) = j == 0 ? 2 + i : j == 4 ? 8 + i
+                                                             : .02 * (i + j);
+                u.View()(i, j) = j == 0 ? 1 : j == 4 ? 4
+                                                     : .1 * j;
+            }
+        }
+        u.View()(1, 4) = -1;
+        u.View()(2, 0) = 1.e-12;
+        u.View()(3, 2) = std::numeric_limits<double>::quiet_NaN();
+    }
+    auto ids = cells.To(device);
+    auto donors = means.To(device), values = samples.To(device);
+    auto counter = counts.To(device);
+    for (int pass : {0, 1})
+    {
+        CAPTURE(pass);
+        R::SubmitArrays(lane.engine, lane.stream, [bounds = policy.View()](auto where, auto indices, auto source, auto target, auto count)
+                        { C::CUDA::CheckVolumeRows(where, bounds, indices, source, target, count); }, R::ReadAs<R::FixedRows<1>>(ids), R::ReadAs<R::UniformTableRows>(donors), R::ReadWriteAs<R::UniformTableRows>(values), R::ReadWriteAs<R::FixedRows<1>>(counter));
+        lane.stream.Record().WaitHost();
+        const auto host = values.To(R::Device::Host());
+        const auto read = host.Read(), m = means.Read(), u = samples.Read();
+        CHECK(counter.To(R::Device::Host()).Read().View()(0, 0) == 10);
+        for (I i = 0; i < 4; ++i)
+            for (I j = 0; j < 5; ++j)
+                CHECK(read.View()(i, j) == (i ? m.View()(i % 2, j) : u.View()(i, j)));
+    }
 }
 
 TEST_CASE("Resident static overset matches accepted CPU fields and both donor directions")

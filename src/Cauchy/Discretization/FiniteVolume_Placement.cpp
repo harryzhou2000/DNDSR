@@ -134,10 +134,9 @@ namespace DNDS::Cauchy
         if (!_data->equation.IsACM())
         {
             const auto host = _data->stencil.Read();
-            const auto columns = _data->jacobianColumns->CopyColumns();
             host.VisitTyped([&](const auto &view)
                             { placed->placedJacobian = std::make_shared<JacobianGeometryStorage>(
-                                  placed->stencil.Read({device, nullptr}), columns, view.topology, view.jacobianOffsets,
+                                  placed->stencil.Read({device, nullptr}), _data->jacobianColumns, view.topology, view.jacobianOffsets,
                                   !placed->hasRotatedFrames, context); });
         }
         const auto moveField = [&](const auto &source, const char *name)

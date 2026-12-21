@@ -1,5 +1,6 @@
 #include "DNDS/Core/IndexBounds.hpp"
 #include "Cauchy/Implicit/JacobianGeometry.hpp"
+#include "Cauchy/Implicit/LinearPattern.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -45,12 +46,13 @@ namespace DNDS::Cauchy
     }
     template <class Topology>
     JacobianGeometryStorage::JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess stencil,
-                                                     const std::vector<std::vector<index>> &columns, const Topology &topology,
+                                                     std::shared_ptr<const LinearPatternStorage> columns, const Topology &topology,
                                                      Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets,
                                                      bool sameFrames, Runtime::ExecutionContext context)
-        : _stencil(std::move(stencil)), sameComponentFrames(sameFrames)
+        : _stencil(std::move(stencil)), _symbolic(std::move(columns)), sameComponentFrames(sameFrames)
     {
-        Build(columns, topology, offsets, context);
+        DNDS_check_throw_info(_symbolic, "missing symbolic Jacobian column pattern");
+        Build(_symbolic->CopyColumns(), topology, offsets, context);
     }
     template <class Topology>
     void JacobianGeometryStorage::Build(const std::vector<std::vector<index>> &columns,
@@ -149,13 +151,19 @@ namespace DNDS::Cauchy
         _incidences.SetName("Cauchy/linear/jacobianGeometry/incidences", DNDS_ALLOCATION_SITE());
     }
 #define DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY(Topology) \
-    template JacobianGeometryStorage::JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess, const std::vector<std::vector<index>> &, const Topology &, Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, bool, Runtime::ExecutionContext);
+    template JacobianGeometryStorage::JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess, std::shared_ptr<const LinearPatternStorage>, const Topology &, Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, bool, Runtime::ExecutionContext);
     DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY(Geom::CellFaceIncidenceView)
     DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY(CartesianStencilTopologyView<2>)
     DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY(CartesianStencilTopologyView<3>)
 #undef DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY
+    bool JacobianGeometryStorage::MatchesColumns(const LinearPatternStorage &pattern) const
+    {
+        return _symbolic.get() == &pattern || CopyColumns() == pattern.CopyColumns();
+    }
     std::vector<std::vector<index>> JacobianGeometryStorage::CopyColumns() const
     {
+        if (_symbolic)
+            return _symbolic->CopyColumns();
         const auto host = _columns.GetDevice() == Runtime::Device::Host() ? _columns : _columns.To(Runtime::Device::Host());
         const auto read = host.Read();
         const auto view = read.View<Runtime::CSRRows>();
