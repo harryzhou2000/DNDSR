@@ -1187,6 +1187,8 @@ namespace DNDS::Cauchy
         real motionRadius = 0, displacement = 0;
         std::vector<CartesianSizeRegionSettings> sizeRegions;
         std::vector<CartesianRegionSettings> sizingExclusions;
+        real sizeMultiplier = 1, sizePadding = 0;
+        std::string sizeField = "diameter";
         DNDS_DECLARE_CONFIG(TreeForegroundSettings)
         {
             DNDS_FIELD(domain, "Unstructured body");
@@ -1198,6 +1200,10 @@ namespace DNDS::Cauchy
             DNDS_FIELD(farZones, "Exterior faces receiving background values");
             DNDS_FIELD(solidPoint, "Interior point visible from every wall facet");
             DNDS_FIELD(nodalDistanceError, "Additional absolute uncertainty in the supplied wall distances");
+            DNDS_FIELD(sizeMultiplier, "Positive multiplier on the material cell size for background refinement");
+            DNDS_FIELD(sizePadding, "Extra physical padding beyond the certified interval displacement");
+            DNDS_FIELD(sizeField, "P1 vertex diameter or a material scalar field of shortest vertex chords",
+                       Config::enum_values({"diameter", "minimumChord"}));
         }
     };
     /// Optional fixed-time consistency experiment. Limits use the same
@@ -1238,13 +1244,16 @@ namespace DNDS::Cauchy
         real motionInterval = 0;
         real overlap = 0, clearance = 0, loadTolerance = .1, localityTolerance = .2;
         bool forceCuts = false;
+        bool forceIntervalCuts = false, foregroundSizing = true;
         DNDS_DECLARE_CONFIG(TreeOversetSettings)
         {
             DNDS_FIELD(background, "Cartesian background domain");
             config.field_section(&T::initialRate, "initialRate", "ACM explicit-start rate admission after remapping");
             config.field_array_of<TreeForegroundSettings>(&T::foreground, "foreground", "Ordered foreground domains");
             DNDS_FIELD(placement, "Initial ownership", Config::enum_values({"retain", "weightedSFC"}));
-            DNDS_FIELD(forceCuts, "Apply the proposed weighted cuts regardless of current load");
+            DNDS_FIELD(forceCuts, "Force weighted cuts on initial assembly");
+            DNDS_FIELD(forceIntervalCuts, "Force weighted cuts at each new mesh interval");
+            DNDS_FIELD(foregroundSizing, "Use posed foreground cells in addition to analytical background sizing");
             DNDS_FIELD(foregroundPolicy, "Staircase A or repaired shared Q1 B", Config::enum_values({"A", "B"}));
             DNDS_FIELD(interfaceZone, "Positive synthetic zone for BG fluid receivers");
             DNDS_FIELD(exposedWallZone, "Physical wall BC for completely solid BG patches, zero rejects exposure");

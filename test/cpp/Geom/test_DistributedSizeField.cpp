@@ -263,16 +263,148 @@ TEST_CASE("Repeated size supports reduce to one minimum per source and BG leaf")
                 const auto column = key.anchor[0] / (latticeSide / 16);
                 CHECK(caps[size_t(row)] == ((column >= 1 && column <= 6) ? 1. / (15 + mpi.size) : 1.));
             }
-            CHECK(stats.issuedMinima == 96);
+            CHECK(stats.issuedMinima + stats.acceptedLocal / 8 == 96);
+            CHECK(stats.accepted == 8 * 96);
+            CHECK(stats.issuedMinima == stats.exchange.sentRows);
+            CHECK(stats.routedSupports == 8);
             CHECK(stats.routedCandidates == 8 * 96);
             CHECK(stats.boxTests == stats.routedCandidates);
             CHECK(stats.ownedContributions == 9);
             const auto received = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(stats.receivedCandidates, mpi.comm);
-            CHECK(received == 96 * uint64_t(mpi.size));
+            CHECK(received == 96 * uint64_t(mpi.size - 1));
             if (mpi.rank == 0)
                 contributions.back().support.lower[0] = contributions.back().support.upper[0] + 1;
             CHECK_THROWS(C::EvaluateDistributedSize(tree, root, contributions, 1, 2));
         }
+}
+
+template <int dim>
+static void CheckRotatedOracle(D::SfcOrdering order)
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<dim>::Uniform(context, 5, 3, order);
+    C::CartesianRoot<dim> root;
+    const double s = std::sqrt(.5);
+    root.origin[1] = -s;
+    root.axes[0][0] = root.axes[1][1] = root.axes[1][0] = s;
+    root.axes[0][1] = -s;
+    const C::RootQueryGeometry<dim> geometry(root, 5);
+    std::vector<C::SizeContribution> sources(3);
+    // Outside in root coordinates, tangent at the center and an asymmetric
+    // partial overlap. Only one coupling member holds the source collection.
+    sources[0].support.lower = G::tPoint(.599, .599, 0);
+    sources[0].support.upper = G::tPoint(.601, .601, 0);
+    sources[1].support.lower = sources[1].support.upper = G::tPoint::Zero();
+    sources[2].support.lower = G::tPoint(.053, -.181, 0);
+    sources[2].support.upper = G::tPoint(.236, -.062, 0);
+    if constexpr (dim == 3)
+        for (auto &source : sources)
+            source.support.lower[2] = source.support.upper[2] = .5;
+    for (size_t i = 0; i < sources.size(); ++i)
+        sources[i].cap = .125 * (i + 1);
+    C::DistributedSizeCounters totals;
+    const auto caps = C::EvaluateDistributedSize(tree, root, mpi.rank ? std::vector<C::SizeContribution>{} : sources, 1, 1, &totals);
+    for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
+    {
+        const auto key = tree.OwnedNode(row);
+        const auto leaf = geometry.NormalizedCellBounds(key), world = geometry.CellBounds(key);
+        double expected = 1;
+        for (const auto &source : sources)
+        {
+            const auto q = geometry.NormalizedBounds(source.support);
+            bool hit = true;
+            for (int i = 0; i < dim; ++i)
+                hit &= q.lower[i] <= leaf.upper[i] && q.upper[i] >= leaf.lower[i] &&
+                       source.support.lower[i] <= world.upper[i] && source.support.upper[i] >= world.lower[i];
+            if (hit)
+                expected = std::min(expected, source.cap);
+        }
+        CHECK(caps[row] == expected);
+        CHECK(caps[row] != sources[0].cap);
+    }
+    CHECK(totals.routedSupports == (mpi.rank ? 0 : 2));
+    CHECK_THROWS(C::EvaluateDistributedSize(tree, root, sources, 1, 1, nullptr, true));
+}
+
+TEST_CASE("World and normalized closed-box caps agree with exhaustive leaf tests")
+{
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckRotatedOracle<2>(order);
+        CheckRotatedOracle<3>(order);
+    }
+}
+
+TEST_CASE("A local lattice support has no outgoing payload and rounding alone cannot set a cap")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 2, D::SfcOrdering::Hilbert);
+    const C::RootQueryGeometry<2> geometry({}, 6);
+    std::vector<C::SizeContribution> sources;
+    if (tree.OwnedCount())
+    {
+        auto box = geometry.CellBounds(tree.OwnedNode(0));
+        box.lower = box.upper = .5 * (box.lower + box.upper).eval();
+        sources.push_back({box, .125});
+    }
+    C::DistributedSizeCounters local;
+    C::EvaluateDistributedSize(tree, {}, sources, 1, 1, &local);
+    CHECK(local.localOnly == sources.size());
+    CHECK(local.queries.exchange.sentBytes + local.exchange.sentBytes == 0);
+    sources.clear();
+    if (mpi.rank == 0)
+    {
+        C::SizeContribution point;
+        point.support.lower = point.support.upper = G::tPoint(.4999, .4999, 0);
+        point.cap = .125;
+        sources.push_back(point);
+    }
+    C::DistributedSizeCounters rounded;
+    C::EvaluateDistributedSize(tree, {}, sources, 1, 2, &rounded);
+    CHECK(rounded.routedCandidates == 4 * sources.size());
+    CHECK(rounded.accepted == sources.size());
+    CHECK(rounded.issuedMinima + rounded.acceptedLocal == sources.size());
+    if (mpi.size > 1 && !mpi.rank)
+        CHECK(rounded.requests.sentRows > rounded.issuedMinima);
+}
+
+TEST_CASE("A posed material contribution composes with an independent analytical provider")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 1, D::SfcOrdering::Morton);
+    G::tSmallCoords vertices(3, 3);
+    vertices << 0., .1, 0., 0., 0., .03, 0., 0., 0.;
+    const G::ElementsGeometry::P1GeometryView tri(G::Elem::Tri3, vertices.data(), 3);
+    C::MeshSizeSource spec;
+    spec.pose = G::ElementsGeometry::RigidPose::FromQuaternion({1, 0, 0, .4}, G::tPoint(.25, .25, 0));
+    spec.padding = .01;
+    spec.multiplier = .75;
+    const auto cell = C::P1SizeContribution(tri, spec);
+    const G::tSmallCoords world = (spec.pose.Rotation() * vertices).colwise() + G::tPoint(.25, .25, 0);
+    for (int axis = 0; axis < 2; ++axis)
+    {
+        CHECK(cell.support.lower[axis] == doctest::Approx(world.row(axis).minCoeff() - .01));
+        CHECK(cell.support.upper[axis] == doctest::Approx(world.row(axis).maxCoeff() + .01));
+    }
+    CHECK(cell.cap == doctest::Approx(.75 * std::hypot(.1, .03)));
+    CHECK(C::P1SizeContribution(tri, spec, .125).cap == .75 * .125);
+    C::SizeUpdateSettings settings;
+    settings.balanceRoundLimit = 6;
+    settings.maximumLevel = 4;
+    settings.minimumSide = 1. / 16;
+    const auto analytic = C::BoxSize<2>({{.75, .75}, {.9, .9}}, .125, .5, 2);
+    const std::vector<C::SizeContribution> own = mpi.rank ? std::vector<C::SizeContribution>{} : std::vector<C::SizeContribution>{cell};
+    C::DistributedSizeUpdateCounters count;
+    tree = C::PrepareDistributedSizeUpdate<2>(tree, {}, own, .5, 2, settings, &count, {}, nullptr, {}, {}, analytic);
+    CHECK(count.maxSideOverCap <= 1.);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(count.extraRefineVotes, mpi.comm) > 0);
+    const auto reference = C::MinimumSizeField<2>({analytic, C::BoxSize<2>(
+                                                                 {{cell.support.lower[0], cell.support.lower[1]}, {cell.support.upper[0], cell.support.upper[1]}}, cell.cap, .5, 2)},
+                                                  2);
+    Compare(tree, C::PrepareSizeUpdate<2>(tree, {}, reference, 2, settings));
+    const auto cleared = C::PrepareDistributedSizeUpdate<2>(tree, {}, {}, .5, 2, settings, nullptr, {}, nullptr, {}, {}, analytic);
+    Compare(cleared, C::PrepareSizeUpdate<2>(tree, {}, analytic, 2, settings));
+    CHECK_THROWS(C::PrepareDistributedSizeUpdate<2>(tree, {}, own, .5, 3, settings, nullptr, {}, nullptr, {}, {}, analytic));
 }
 
 int main(int argc, char **argv)

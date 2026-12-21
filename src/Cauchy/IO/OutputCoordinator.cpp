@@ -854,6 +854,14 @@ namespace DNDS::Cauchy
                 motion = MovingStepProgress{counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], d.epoch,
                                             d.initialRate.before, d.endpointContinuityRMS, d.initialRate.iterations,
                                             d.repartitioned, d.migratedForegroundCells};
+                auto &sizing = motion->sizing;
+                sizing = d.sizing;
+                sizing.sum.back() = d.rejectedSamples;
+                sizing.peak.back() = d.constantFallback;
+                sizing.high.back() = d.seconds;
+                MPI::AllreduceInPlace<MPI::Reduction::Sum>(sizing.sum, mpi.comm);
+                MPI::AllreduceInPlace<MPI::Reduction::Max>(sizing.peak, mpi.comm);
+                MPI::AllreduceInPlace<MPI::Reduction::Max>(sizing.high, mpi.comm);
             }
             else if (record && config.Domains().front().settings.immersedWall.enabled)
             {

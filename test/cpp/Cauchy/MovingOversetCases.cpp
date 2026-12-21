@@ -109,6 +109,36 @@ TEST_CASE("Stationary VR remap preserves a compatible seed and reconstructs on c
     REQUIRE(simulation.Advance(.0001).accepted);
 }
 
+TEST_CASE("Configured foreground sizing follows accepted motion with no analytic regions")
+{
+    DNDS::MPIInfo mpi;
+    mpi.setWorld();
+    for (const bool enabled : {false, true})
+    {
+        auto input = MovingInput(mpi.size, false);
+        auto &group = input["treeOverset"];
+        group["foregroundSizing"] = enabled;
+        group["forceIntervalCuts"] = true;
+        for (auto &body : group["foreground"])
+            body["sizeField"] = "minimumChord";
+        C::Simulation sim(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
+        for (int epoch = 0; epoch < 3; ++epoch)
+        {
+            REQUIRE(sim.Advance(.0025).accepted);
+            const auto &d = sim.GetOversetDiagnostics();
+            CHECK(d.epoch == uint64_t(epoch));
+            CHECK(d.repartitioned);
+            CHECK(d.sizing.peak[0] == 1);
+            CHECK((d.sizing.peak[2] > 0) == enabled);
+            CHECK(d.sizing.high[0] <= 1.);
+            const auto count = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(d.sizing.sum[0], mpi.comm);
+            CHECK((count > 1024) == enabled);
+            REQUIRE(sim.Advance(.0025).accepted);
+            CHECK(sim.GetOversetDiagnostics().epoch == uint64_t(epoch));
+        }
+    }
+}
+
 TEST_CASE("Moving DITR uses both rank-local donor graphs and rebuilds them on the next assembly")
 {
     DNDS::MPIInfo mpi;

@@ -83,6 +83,9 @@ TEST_CASE("Static overset preserves active receivers across retained and weighte
         C::Simulation simulation(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, T::Geometry);
         const auto &setup = simulation.GetOversetDiagnostics();
         CHECK(setup.repartitioned == (mode == 2));
+        CHECK(setup.sizing.peak[2] > 0);
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(setup.sizing.sum[0], mpi.comm) > 1024);
+        CHECK(setup.sizing.high[0] <= 1.);
         CHECK(setup.solidSamples == 0);
         std::vector<T::I> holesByDomain;
         if (mode != 2)
@@ -309,10 +312,13 @@ TEST_CASE("Tree overset fills optional settings before validating distance compe
     auto &group = input["treeOverset"];
     group.erase("loadTolerance");
     group.erase("placement");
+    group.erase("foregroundSizing");
     auto &first = group["foreground"][0];
     first.erase("nodalDistanceError");
     const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
     REQUIRE(config.TreeOverset());
+    CHECK(config.TreeOverset()->foregroundSizing);
+    CHECK_FALSE(config.TreeOverset()->forceIntervalCuts);
     for (const auto &domain : config.Domains())
         CHECK_FALSE(domain.settings.movingOverset);
     CHECK(config.TreeOverset()->placement == "retain");

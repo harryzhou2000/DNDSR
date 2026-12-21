@@ -130,12 +130,7 @@ namespace DNDS::Cauchy
             return std::numeric_limits<real>::infinity();
         const real eps = 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(_time));
         if (std::abs(_time - _tree->EndTime()) <= eps)
-        {
-            OversetUpdateRequest request;
-            _placement.ControlContext()->LocalStage([&]
-                                                    { request = ConfiguredOversetUpdate(_config, _time, _overset.epoch + 2); });
-            UpdateTreeOverset(request);
-        }
+            UpdateTreeOverset({});
         const real remaining = _tree->EndTime() - _time;
         DNDS_check_throw_info(remaining > eps, "overset interval does not advance the accepted clock");
         return remaining;
@@ -162,7 +157,8 @@ namespace DNDS::Cauchy
                                           "finish internal steps and disable fixed-mesh statistics before reassembly");
                     domain->_execution.Synchronize();
                 } });
-        Geom::Setup::AgreeControl(_placement.ControlContext(), std::array<uint64_t, 8>{
+        Geom::Setup::AgreeControl(_placement.ControlContext(), std::array<uint64_t, 9>{
+                                                                   request.replaceSizing,
                                                                    request.preserveWarmStart,
                                                                    request.reconstruct, request.allowConstantFallback, request.refreshReconstruction,
                                                                    bool(request.size), bool(request.partition), request.localRowSeed, request.verifyInitialRate});

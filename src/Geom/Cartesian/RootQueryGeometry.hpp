@@ -98,7 +98,15 @@ namespace DNDS::Geom::Cartesian
             world.Validate();
             if constexpr (dim == 2)
                 DNDS_check_throw_info(world.lower[2] == 0 && world.upper[2] == 0, "2D tree queries require the XY plane");
-            const auto normalized = NormalizedBounds(world);
+            return NormalizedLatticeEnclosure(NormalizedBounds(world), requireContained);
+        }
+        /// Use the same outward bounds for discovery and continuous pruning.
+        std::optional<DyadicTree::LatticeBox<dim>> NormalizedLatticeEnclosure(
+            const ElementsGeometry::QueryBox &normalized, bool requireContained = false) const
+        {
+            normalized.Validate();
+            if constexpr (dim == 2)
+                DNDS_check_throw_info(normalized.lower[2] == 0 && normalized.upper[2] == 0, "2D tree queries require the XY plane");
             DyadicTree::LatticeBox<dim> result;
             for (int axis = 0; axis < dim; ++axis)
             {

@@ -66,6 +66,8 @@ namespace DNDS::Cauchy
             const auto cells = mesh->Entities(Geom::EntityKind::Cell);
             R::Array<real> nodal(R::RowLayout::Dense(nodes.NumOwned(), 2));
             R::Array<real> error(R::RowLayout::Dense(cells.NumOwned(), 1));
+            const bool useChord = settings.sizeField == "minimumChord";
+            R::Array<real> sizes(R::RowLayout::Dense(useChord ? cells.NumOwned() : 0, 1));
             std::vector<index> counts(settings.wallZones.size() + settings.farZones.size());
             R::CommunicationDetail::LocalStage(comm, true, [&]
                                                {
@@ -74,6 +76,7 @@ namespace DNDS::Cauchy
                 const auto lease = mesh->AcquireRead(requirements);
                 const auto view = lease.HostView();
                 auto n = nodal.Write(), e = error.Write();
+                auto h = sizes.Write();
                 for (index node = 0; node < nodes.NumOwned(); ++node)
                 {
                     n.View()(node, 0) = hasWall ? view.NodeWallDist(node).norm() : 0;
@@ -85,9 +88,16 @@ namespace DNDS::Cauchy
                     Geom::tSmallCoords coords;
                     view.GetCoordsOnCell(cell, coords);
                     real diameter2 = 0;
+                    real shortest2 = std::numeric_limits<real>::infinity();
                     for (index a = 0; a < coords.cols(); ++a)
                         for (index b = 0; b < a; ++b)
-                            diameter2 = std::max(diameter2, (coords.col(a) - coords.col(b)).squaredNorm());
+                        {
+                            const auto chord2 = (coords.col(a) - coords.col(b)).squaredNorm();
+                            diameter2 = std::max(diameter2, chord2);
+                            shortest2 = std::min(shortest2, chord2);
+                        }
+                    if (useChord)
+                        h.View()(cell, 0) = std::sqrt(shortest2);
                     // For nonnegative P1 weights, the weighted mean squared
                     // radius equals half the mean squared pairwise distance.
                     e.View()(cell, 0) = hasWall ? std::sqrt(.5 * diameter2) : 0;
@@ -115,6 +125,8 @@ namespace DNDS::Cauchy
             result.mesh = mesh;
             result.fields.Add(*mesh, "distance", Geom::EntityKind::Node, std::make_shared<Geom::EntityField<real>>(nodes, nodal));
             result.fields.Add(*mesh, "error", Geom::EntityKind::Cell, std::make_shared<Geom::EntityField<real>>(cells, error));
+            if (useChord)
+                result.fields.Add(*mesh, settings.sizeField, Geom::EntityKind::Cell, std::make_shared<Geom::EntityField<real>>(cells, sizes));
             return result;
         }
 
@@ -145,6 +157,7 @@ namespace DNDS::Cauchy
             std::vector<int> ranks;
             std::vector<std::vector<int32_t>> farZones;
             std::shared_ptr<const Frame> current;
+            bool legacySizing = false;
 
             explicit RuntimeOwner(ssp<R::CommunicationContext> coupling)
                 : context(std::move(coupling)), manager(context) {}
@@ -172,7 +185,16 @@ namespace DNDS::Cauchy
                     }
                     bodies.push_back({{"external", bool(settings.motion.trajectory)}, {"revision", motion.revision}, {"travel", motion.travelUpper}, {"samples", std::move(samples)}});
                 }
-                return {{"format", 1}, {"epoch", epoch.Id()}, {"time", time}, {"begin", current->begin}, {"end", current->end}, {"nextPending", time + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(time)) >= EndTime()}, {"sizeVersion", current->sizeVersion}, {"partition", OversetPartitionRecord(epoch.Policy())}, {"lastMigration", epoch.LastMigration().value_or(UINT64_MAX)}, {"bodies", std::move(bodies)}};
+                Json header = {{"format", 1}, {"epoch", epoch.Id()}, {"time", time}, {"begin", current->begin}, {"end", current->end}, {"nextPending", time + 32 * std::numeric_limits<real>::epsilon() * std::max(real(1), std::abs(time)) >= EndTime()}, {"sizeVersion", current->sizeVersion}, {"partition", OversetPartitionRecord(epoch.Policy())}, {"lastMigration", epoch.LastMigration().value_or(UINT64_MAX)}, {"bodies", std::move(bodies)}};
+                if (!legacySizing)
+                {
+                    const auto &group = *config.TreeOverset();
+                    Json policies = Json::array();
+                    for (const auto &fg : group.foreground)
+                        policies.push_back({{"domain", fg.domain}, {"field", fg.sizeField}, {"multiplier", fg.sizeMultiplier}, {"padding", fg.sizePadding}, {"displacement", fg.displacement}});
+                    header["sizing"] = {{"foregroundSizing", group.foregroundSizing}, {"sources", std::move(policies)}, {"forceIntervalCuts", group.forceIntervalCuts}};
+                }
+                return header;
             }
 
             static real StageTime(real begin, real end, real fraction)
@@ -407,7 +429,7 @@ namespace DNDS::Cauchy
 
             std::vector<VolumeConnection> Project(const SimulationConfig &config, const DomainPlacement &placement,
                                                   Sources &sources, OversetDiagnostics &diagnostics,
-                                                  Frame &frame, bool adapted, real acceptedTime) const
+                                                  Frame &frame, real acceptedTime) const
             {
                 const auto &group = *config.TreeOverset();
                 const auto bodies = group.foreground.size();
@@ -434,6 +456,19 @@ namespace DNDS::Cauchy
                 diagnostics.rhoAnchorBefore = epoch.BeforePlacement().rhoAnchor;
                 diagnostics.rhoAnchor = epoch.Placement().rhoAnchor;
                 const auto &counters = epoch.Counters();
+                const auto &size = counters.size;
+                const auto &field = size.field;
+                const auto &t = size.tree;
+                diagnostics.sizing.sum = {uint64_t(epoch.Background().Topology().OwnedCount()), counters.backgroundMigration.sentRows,
+                                          field.ownedContributions, field.routedSupports, field.localOnly, field.requests.sentRows,
+                                          field.routedCandidates, field.accepted, field.acceptedLocal, field.issuedMinima,
+                                          field.requests.sentBytes, field.replies.sentBytes, field.exchange.sentBytes,
+                                          size.tighterCaps, size.extraRefineVotes, t.localScannedLeaves, field.queries.routeNodeVisits,
+                                          field.queries.servedQueries, t.balance.queries.exchange.sentBytes, t.coarseningExchange.sentBytes,
+                                          t.migration.sentBytes};
+                diagnostics.sizing.peak = {counters.forced, counters.changedCuts, field.evaluations, t.refinementRounds,
+                                           t.coarseningRounds, t.peakLocalLeaves, field.peakCandidates, field.peakRemoteTargets};
+                diagnostics.sizing.high = {size.maxSideOverCap, size.elapsedSeconds};
                 for (const auto &pass : counters.overlays)
                     diagnostics.overlayBytes += pass.headers.sentBytes + pass.geometrySentBytes;
                 for (const auto &pass : counters.partitionPasses)
@@ -531,7 +566,7 @@ namespace DNDS::Cauchy
                 O::RunForegroundDomain(context, bool(bg), [&]
                                        {
                     const auto domainContext = bg->space.Mesh().Topology().Context();
-                    if (diagnostics.repartitioned || adapted)
+                    if (diagnostics.repartitioned || counters.adapted)
                     {
                         auto replacement = Tree::FromOwnedArray(domainContext, epoch.Background().Topology().Topology().Height(), epoch.Background().Topology().Codec().Ordering(),
                                                                 epoch.Background().Topology().OwnedKeys());
@@ -588,11 +623,13 @@ namespace DNDS::Cauchy
                 const auto start = MPI_Wtime();
                 const auto &group = *config.TreeOverset();
                 const auto &epoch = current->active.AssemblyEpoch();
+                std::optional<O::BackgroundSizeUpdate> size;
                 context->LocalStage([&]
                                     {
+                    size = ResolveOversetSizing(config, acceptedTime, epoch.Id()+2, request, legacySizing);
                     DNDS_check_throw_info(!request.partition || group.placement == "weightedSFC",
                                           "joint partition control requires weightedSFC placement");
-                    DNDS_check_throw_info(!request.size || !request.size->settings.redistributeRefinement ||
+                    DNDS_check_throw_info(!size || !size->settings.redistributeRefinement ||
                                           placement.Group(ids.back()).ranks.size() == ranks.size(),
                                           "refinement redistribution requires all coupling ranks in the background"); });
                 const auto begin = current->end, end = real(epoch.Id() + 2) * group.motionInterval;
@@ -603,13 +640,13 @@ namespace DNDS::Cauchy
                     CheckSamples(config, end);
                 }
                 const auto motion = group.motionInterval > 0 ? Motion(config, begin, end) : epoch.Motion().Bodies();
-                auto prepared = manager.PrepareNext(motion, epoch.Motion().EndTimeId() + 1, request.size, request.partition);
+                auto prepared = manager.PrepareNext(motion, epoch.Motion().EndTimeId() + 1, size, request.partition);
                 auto next = std::make_shared<Frame>(Frame{Active::Build(prepared.Candidate(), farZones), current->bg, begin, end, {}});
                 Sources sources(config.Domains().size());
-                next->sizeVersion = request.size ? request.size->version : current->sizeVersion;
+                next->sizeVersion = size ? size->version : current->sizeVersion;
                 const auto projected = MPI_Wtime();
                 diagnostics.assemblySeconds = projected - start;
-                auto volume = Project(config, placement, sources, diagnostics, *next, bool(request.size), acceptedTime);
+                auto volume = Project(config, placement, sources, diagnostics, *next, acceptedTime);
                 const auto planned = MPI_Wtime();
                 diagnostics.projectionSeconds = planned - projected;
                 const O::OversetTransition<dim> transition(prepared, current->active, next->active, false);
@@ -728,6 +765,7 @@ namespace DNDS::Cauchy
             settings.partition.loadTolerance = group.loadTolerance;
             settings.partition.localityTolerance = group.localityTolerance;
             settings.forceInitialPartition = group.forceCuts;
+            settings.forceIntervalPartition = group.forceIntervalCuts;
             settings.margins.displacement.assign(bodies, 0);
             settings.margins.backgroundMinActiveIntervals = uint32_t(group.backgroundMinActiveIntervals);
             settings.margins.overlap = group.overlap;
@@ -755,6 +793,7 @@ namespace DNDS::Cauchy
                 context->LocalStage([&]
                                     {
                     const auto &header=resume->header;
+                    owner->legacySizing = !header.contains("sizing");
                     id=header.at("epoch").get<uint64_t>();
                     time=header.at("time").get<real>();
                     begin=header.at("begin").get<real>();
@@ -784,13 +823,19 @@ namespace DNDS::Cauchy
                     settings.margins.displacement[b] = group.foreground[b].displacement;
                 }
             }
+            std::optional<O::BackgroundSizeUpdate> size;
+            if (!resume)
+                context->LocalStage([&]
+                                    { size = ResolveOversetSizing(config, begin, 1); });
             auto prepared = owner->manager.PrepareInitial(std::move(tree), description.root, std::move(foreground),
-                                                          std::move(solid), settings, std::move(stationary), id, id + 1, std::move(initial), {}, {}, restore);
+                                                          std::move(solid), settings, std::move(stationary), id, id + 1, std::move(initial), size, {}, restore);
             using Frame = typename RuntimeOwner<dim>::Frame;
             auto next = std::make_shared<Frame>(Frame{O::ActiveAssembly<dim>::Build(prepared.Candidate(), owner->farZones), std::move(bg), begin, end, {}});
             if (resume)
                 next->sizeVersion = resume->header.at("sizeVersion").get<uint64_t>();
-            auto result = owner->Project(config, placement, sources, diagnostics, *next, false, time);
+            else if (size)
+                next->sizeVersion = size->version;
+            auto result = owner->Project(config, placement, sources, diagnostics, *next, time);
             owner->Publish(prepared, std::move(next));
             if (resume)
                 context->LocalStage([&]

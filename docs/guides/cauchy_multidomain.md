@@ -102,7 +102,9 @@ Use `retain` for independent, partially shared or disjoint rank lists. Joint
 `weightedSFC` requires identical ordered groups covering the entire supplied
 simulation communicator. It uses the BG ordering,
 active weights and configured load and locality thresholds. `forceCuts`
-applies the proposed initial cuts unconditionally. The final owner map,
+requests an initial cut. Set `forceIntervalCuts` separately to request a
+cut at every new assembly. Both respect hard placement and migration limits.
+A restart restores the accepted placement without a cut. The final owner map,
 holes and entity indices stay fixed until reassembly. A moving interval
 updates point locations and donor addresses at each requested physical stage.
 
@@ -114,8 +116,9 @@ immediately. See the [geometric rules](../architecture/TreeOverset.md).
 
 At an idle accepted boundary, every control rank can call
 `Simulation::UpdateTreeOverset` with an `OversetUpdateRequest` from
-`Cauchy/Geometry/TreeOversetRuntime.hpp`. A size update supplies the
-complete physical size field, version and refinement limits. Only joint
+`Cauchy/Geometry/TreeOversetRuntime.hpp`. A size update supplies additional
+caps, version and refinement limits. Use `replaceSizing` for a complete
+native replacement. Only joint
 placement permits new joint partition controls. Distributed refinement
 redistribution requires every rank to participate in the BG. Reacquire
 domain references after publication. The accepted clock does not advance.
@@ -271,7 +274,22 @@ times maxAngularSpeed). The solver rejects contradictory samples.
 Sampling alone cannot prove that a user-supplied bound holds between
 samples. Keep the same law and reference geometry for restart.
 
-For a fitted moving grid, each entry in `treeOverset.foreground` may
+By default, `treeOverset.foregroundSizing` includes every owned foreground
+cell, even a previously inactive one. Use `false` for analytical sizing
+alone. A foreground's `sizeMultiplier` defaults to one. It scales the P1
+vertex diameter, or the shortest vertex chord if `sizeField` is
+`minimumChord`. The latter is a material cell field carried through
+redistribution. It gives radial spacing on a regular annular quadrilateral
+grid with shorter radial edges. It need not equal wall-normal spacing on
+other cells. A cap below the finest permitted side rejects preparation.
+
+The closed bound of the posed vertices grows by the declared displacement
+and `sizePadding` (zero by default). The support must fit inside the root,
+including for periodic grids. The BG owner takes the minimum of the
+applicable caps. Initialization and accepted interval changes use the same
+rule. Fluid retries and stages within an interval reuse the published tree.
+
+Each entry in `treeOverset.foreground` may
 specify `sizeRegions` and `sizingExclusions`. The first uses the same
 region and side-length pairs as the Cartesian background. The second
 is an array of bare region objects. Both use **reference mesh coordinates**
@@ -295,7 +313,7 @@ background base size replaces regional caps only for a fully contained
 box. Balance can still refine such boxes. Exclusions never set a hole or
 impose a wall BC. Initial assembly and each subsequent stationary update
 combine the posed and stationary caps through the same regional sizing
-function. Existing explicit API updates remain caller-controlled.
+function. An exclusion cannot relax a foreground cap or a cell request.
 
 The ordinary C++ application owns the time loop, HTTP steering,
 per-domain history, checkpointing and visualization for all these modes.
@@ -319,6 +337,18 @@ foreground cells whose owner changed, summed over all bodies and ranks.
 These values describe the assembly identified by `overset_epoch`. Count
 each epoch once across domains and physical steps. Epoch zero can include
 the initial partition. A later nonzero count verifies live migration.
+
+On the same rows, `overset_forced` records a request, `overset_changed_cuts`
+compares partition cuts, and `bg_migrated` counts BG rows sent to other
+owners. The `bg_size_*` counters cover all distributed sizing evaluations.
+Divide `local` by `queries` to obtain the fraction with purely local
+lattice routing. `hits` counts accepted incidences, `minima` counts
+reduced remote records, and byte counts are encoded payloads. `tighter`
+counts cap reductions relative to analytical sizing and `extra_votes`
+counts leaves where that reduction requests another split before external
+requests and balancing. Peaks are per-rank maxima. Timings are elapsed
+seconds on the slowest rank. A zero pass count indicates no distributed
+evaluation. Its zero side ratio is an empty measurement.
 
 ### Programmatic motion and update requests
 

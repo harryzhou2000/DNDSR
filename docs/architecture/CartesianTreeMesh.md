@@ -218,18 +218,28 @@ while skipping per-cell world enclosures. Both fast paths check the entire
 root enclosure once to reject unrepresentable transformed extents. The
 per-cell box counters exclude this admission check.
 
-Distributed cap evaluation uses the complete tree-box route, then applies the
-closed world-box predicate at the contribution owner. A deterministic map
-caches bounds and the minimum cap for each requested `(rank, local leaf)`.
-Only one two-word leaf/cap record per target and source is sent; the receiver
+Use `AppendNativeSizeContributions` on each participating domain to append
+all owned P1 cells. A scalar cell field can replace vertex diameter. Apply
+the multiplier to this material size and the pose to the original vertices.
+Padding expands their world bounds once. Include any displacement budget in it.
+
+Distributed cap evaluation uses the complete tree-box route, then intersects
+the closed enclosures in both normalized and world coordinates. Lattice
+rounding affects only discovery. Local minima go straight to the cap array.
+A deterministic map holds the minimum cap per remote owner and leaf.
+Only one two-word leaf/cap record per remote target and source is sent. The receiver
 takes the minimum again. Associativity and commutativity of minimum preserve
 the lower envelope, including closed contacts. Valid caps no smaller than the
 background cap cannot affect the result and do not issue queries.
-For I routed incidences and K distinct requested leaves, the local reduction
-cost is O(I log(K+1)), with O(K) cached bounds and O(K) scalar records. Tree
+For I routed incidences and K distinct remote targets, the local reduction
+cost is O(I + I_remote log(K+1)), with O(K) scalar records. Tree
 query costs and rounds remain separate. `routedCandidates`/`boxTests` count
 pre-reduction work, `issuedMinima`/`receivedCandidates` count reduced records;
 exchange byte counters exclude the separately recorded tree queries.
+The analytical envelope and epoch-bound adaptation requests can tighten
+these caps. An exclusion only affects the analytical channel. Re-evaluate
+the geometry after each accepted merge round and after a balance change.
+Periodic sizing requires contained support until explicit images are provided.
 
 `PrepareSizeUpdate` refines until each affected leaf side is no greater than
 the lower endpoint, while enforcing a prescribed positive minimum side and

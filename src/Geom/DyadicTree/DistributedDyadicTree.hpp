@@ -65,6 +65,9 @@ namespace DNDS::Geom::DyadicTree
         std::shared_ptr<const void> sourcePublication;
         uint64_t generation = 0;
         TreeQueryCounters counters;
+        /// Separate directory fanout from the variable-size answer payload.
+        Setup::ExchangeCounters requests, replies;
+        uint64_t localOnly = 0;
     };
 
     /// Sources for each destination row: one for retained/refined cells,
@@ -324,6 +327,7 @@ namespace DNDS::Geom::DyadicTree
                     }
                     else
                         RouteBox(Topology().Root(), boxes[query], peers, result.counters);
+                    result.localOnly += peers.size() == 1 && peers.front() == Rank();
                     for (int peer : peers)
                         if (peer != Rank()) destinations[size_t(peer)].push_back(index(query));
                         else
@@ -334,6 +338,7 @@ namespace DNDS::Geom::DyadicTree
                     localOffsets.push_back(localHits.size());
                 } });
             const auto requested = Setup::ExchangeRecords(context, records, destinations);
+            result.requests = requested.counters;
             result.counters.exchange += requested.counters;
             std::vector<Reply> replies;
             std::vector<std::vector<index>> replyDestinations;
@@ -368,6 +373,7 @@ namespace DNDS::Geom::DyadicTree
                         replies.push_back(complete);
                     } });
             const auto received = Setup::ExchangeRecords(context, replies, std::move(replyDestinations));
+            result.replies = received.counters;
             result.counters.exchange += received.counters;
             context->LocalStage([&]
                                 {

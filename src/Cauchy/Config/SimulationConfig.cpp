@@ -59,11 +59,14 @@ namespace DNDS::Cauchy
 
         void ValidateForegroundMotion(const TreeForegroundSettings &body, const MeshSettings &mesh, bool moving)
         {
+            DNDS_check_throw_info(std::isfinite(body.sizeMultiplier) && body.sizeMultiplier > 0 &&
+                                      std::isfinite(body.sizePadding) && body.sizePadding >= 0 &&
+                                      (body.sizeField == "diameter" || body.sizeField == "minimumChord"),
+                                  "invalid foreground sizing controls");
             if (!body.sizeRegions.empty() || !body.sizingExclusions.empty())
             {
                 const auto &cart = mesh.cartesian;
                 const real floor = std::max(cart.minimumSide, std::ldexp(cart.side, -cart.maximumLevel));
-                DNDS_check_throw_info(moving, "following BG sizing needs a moving overset interval");
                 for (const auto &region : body.sizeRegions)
                 {
                     DNDS_check_throw_info(std::isfinite(region.size) && region.size >= floor && region.size <= cart.baseSize,
@@ -622,7 +625,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(group.transferOrder >= 1 && group.transferOrder <= 5, "invalid TreeOverset transfer order");
             DNDS_check_throw_info(group.backgroundMinActiveIntervals >= 0, "negative treeOverset background lifetime");
             DNDS_check_throw_info(!group.foreground.empty() && background.settings.mesh.kind == "cartesian" &&
-                                      (joint || (group.placement == "retain" && !group.forceCuts)) &&
+                                      (joint || (group.placement == "retain" && !group.forceCuts && !group.forceIntervalCuts)) &&
                                       (group.foregroundPolicy == "A" || group.foregroundPolicy == "B") &&
                                       group.interfaceZone > 0 && group.exposedWallZone >= 0 && group.interfaceZone != group.exposedWallZone,
                                   "treeOverset requires a Cartesian background, foregrounds and valid placement, policy and zones");
