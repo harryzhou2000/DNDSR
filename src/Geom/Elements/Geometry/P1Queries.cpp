@@ -13,7 +13,7 @@
 #include <cfenv>
 #include <limits>
 #include <optional>
-#include <string_view>
+#include <functional>
 #include <map>
 
 namespace DNDS::Geom::ElementsGeometry
@@ -3094,6 +3094,7 @@ namespace DNDS::Geom::ElementsGeometry
         struct Face
         {
             std::string identity;
+            size_t hash = 0;
             int orientation = 0;
             QueryBox bounds;
             real deviation = 0;
@@ -3180,6 +3181,7 @@ namespace DNDS::Geom::ElementsGeometry
             }
             auto key = OrientedFaceIdentity(encoded);
             prepared.identity = std::move(key.first);
+            prepared.hash = std::hash<std::string>{}(prepared.identity);
             prepared.orientation = key.second;
             const bool planar = faceType == Elem::Tri3 || face.ValidateGeometry() == QueryStatus::Inside;
             if (faceType == Elem::Tri3)
@@ -3325,8 +3327,11 @@ namespace DNDS::Geom::ElementsGeometry
             size_t positive = 0, negative = 0;
             const Data::Face *face = nullptr;
         };
-        // All keys are owned by immutable input volumes for this call.
-        std::map<std::string_view, Occurrences> faces;
+        // A patch is short-lived, but a prepared face can participate in
+        // hundreds of patches. Probe a flat, half-empty table and traverse
+        // the distinct faces in input order. Only exact original cyclic
+        // node strings authorize cancellation, even on a hash collision.
+        std::vector<Occurrences> faces;
         bool candidate = false;
         for (const auto &cell : cells)
         {
@@ -3336,34 +3341,50 @@ namespace DNDS::Geom::ElementsGeometry
                 return result;
             }
             candidate = candidate || !ClosedBoxesDisjoint(cell.Bounds(), box);
-            for (const auto &face : cell._data->faces)
-            {
-                ++result.inputFaces;
-                auto &counts = faces[face.identity];
-                if (face.orientation > 0)
-                    ++counts.positive;
-                else
-                    ++counts.negative;
-                if (!counts.face || face.deviation < counts.face->deviation)
-                    counts.face = &face;
-            }
+            result.inputFaces += cell._data->faces.size();
         }
         if (!candidate)
         {
             result.status = QueryStatus::Outside;
             return result;
         }
-        for (const auto &[identity, counts] : faces)
+        DNDS_check_throw_info(result.inputFaces <= (std::vector<size_t>().max_size() - 1) / 2, "P1 patch face table overflow");
+        std::vector<size_t> slots(result.inputFaces * 2 + 1);
+        faces.reserve(result.inputFaces);
+        for (const auto &cell : cells)
+            for (const auto &face : cell._data->faces)
+            {
+                size_t slot = face.hash % slots.size();
+                while (slots[slot])
+                {
+                    const auto *other = faces[slots[slot] - 1].face;
+                    if (other->hash == face.hash && other->identity == face.identity)
+                        break;
+                    if (++slot == slots.size())
+                        slot = 0;
+                }
+                if (!slots[slot])
+                {
+                    faces.push_back({0, 0, &face});
+                    slots[slot] = faces.size();
+                }
+                auto &counts = faces[slots[slot] - 1];
+                if (face.orientation > 0)
+                    ++counts.positive;
+                else
+                    ++counts.negative;
+                if (face.deviation < counts.face->deviation)
+                    counts.face = &face;
+            }
+        for (const auto &counts : faces)
         {
-            (void)identity;
             result.cancelledFacePairs += std::min(counts.positive, counts.negative);
             if (counts.positive == counts.negative)
                 continue;
             ++result.residualFaces;
         }
-        for (const auto &[identity, counts] : faces)
+        for (const auto &counts : faces)
         {
-            (void)identity;
             if (counts.positive == counts.negative)
                 continue;
             const auto &face = *counts.face;
@@ -3414,7 +3435,11 @@ namespace DNDS::Geom::ElementsGeometry
                 if (ClosedBoxesDisjoint(enclosure, cells[cell].Bounds()) || !point.InBox(cells[cell].Bounds()))
                     continue;
                 ++result.pointTests;
-                const auto located = cells[cell].PointCell(point);
+                PointCellResult located;
+                if (const auto &simplex = cells[cell]._data->simplex)
+                    located.status = simplex->ClassifyPoint(point);
+                else
+                    located = cells[cell].PointCell(point);
                 result.exclusionBoxes += located.exclusionBoxes;
                 if (located.Contained())
                 {
