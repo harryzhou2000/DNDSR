@@ -202,6 +202,28 @@ TEST_CASE("Boundary parity rays preserve polyhedron sign at shared edges vertice
     CheckParity(Cube(0, 1e-200, false), G::tPoint::Constant(5e-201), 3, true, false);
 }
 
+TEST_CASE("Closed finite segments distinguish terminal wall contacts, blockers and coplanar overlap")
+{
+    using Hit = Q::BoundarySegmentContact;
+    const auto point = [](double x, double y, double z = 0.)
+    { return Q::GeometryPoint::FromCoordinates({x, y, z}); };
+    const auto edge = Simplex({{0, 0, 0}, {1, 0, 0}});
+    CHECK(edge.OrientedSide(point(0, -1)) == 1);
+    CHECK(edge.Segment(point(.5, 1), point(.5, 0)) == Hit::End);
+    CHECK(edge.Segment(point(.5, 0), point(.5, -1)) == Hit::Start);
+    CHECK(edge.Segment(point(1, 1), point(1, -1)) == Hit::Interior);
+    CHECK(edge.Segment(point(-1, 0), point(.5, 0)) == Hit::Overlap);
+    CHECK(edge.Segment(point(-1, 0), point(0, 0)) == Hit::End);
+    const auto tri = Simplex({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}});
+    CHECK(tri.OrientedSide(point(-1, 0, 2)) == 1);
+    CHECK(tri.Segment(point(.25, .25, 1), point(.25, .25, -1)) == Hit::Interior);
+    CHECK(tri.Segment(point(.25, .25, 1), point(.25, .25, .01)) == Hit::None);
+    CHECK(tri.Segment(point(.25, .75), point(1, 1)) == Hit::Start);
+    CHECK(tri.Segment(point(1, 0), point(0, 1)) == Hit::Overlap);
+    CHECK(tri.Segment(point(-1, 1), point(1, -1)) == Hit::Interior);
+    CHECK(tri.Segment(point(1, 1, 1), point(1, 1, -1)) == Hit::None);
+}
+
 TEST_CASE("Exact nearest witnesses clamp to line and triangle features")
 {
     const auto point = [](const G::tPoint &value)

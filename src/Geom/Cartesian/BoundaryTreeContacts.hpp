@@ -43,14 +43,15 @@ namespace DNDS::Geom::Cartesian::WallDetail
     ContactCounters VisitBoundaryTreeContacts(
         const DyadicTree::DistributedDyadicTree<dim> &tree, const CartesianRoot<dim> &root,
         const BoundaryGeometry &source, const std::vector<std::optional<ElementsGeometry::PreparedSimplex>> &facets,
-        bool parents, size_t budget, size_t requestedKeys, bool computeNominal, Padding &&padding, Emit &&emit)
+        bool parents, size_t budget, size_t requestedKeys, bool computeNominal, Padding &&padding, Emit &&emit,
+        unsigned supportSides = 0)
     {
         const auto context = tree.Context();
         const MPIInfo mpi(context->Communicator());
         context->LocalStage([&]
                             { DNDS_check_throw_info(budget > 0 && budget <= size_t(INT64_MAX) && facets.size() == size_t(source.Size()),
                                                     "invalid bounded wall contact source or budget"); });
-        Setup::AgreeControl(context, std::array<uint64_t, 4>{tree.Generation(), parents, budget, computeNominal});
+        Setup::AgreeControl(context, std::array<uint64_t, 5>{tree.Generation(), parents, budget, computeNominal, supportSides});
         const auto requests = Setup::GatherRankMetadata(context, std::array<uint64_t, 1>{requestedKeys});
         ContactCounters measured;
         measured.rankRequestMetadataBytes = uint64_t(requests.size()) * sizeof(uint64_t);
@@ -65,6 +66,15 @@ namespace DNDS::Geom::Cartesian::WallDetail
                 if (const auto parent = tree.Topology().Parent(node))
                     return *parent;
             return node;
+        };
+        // Both ancestor pruning and leaf checks use the same side-dependent
+        // extension. A descendant cannot have a larger support radius.
+        const auto supportBox = [&](const auto &node, real gap)
+        {
+            const auto key = queryKey(node);
+            if (supportSides)
+                gap = ElementsGeometry::NonnegativeSumUpper(gap, supportSides * std::ldexp(root.side, -int(key.level)));
+            return RootQueryGeometry<dim>::Expand(geometry.CellBounds(key), gap);
         };
         struct Packet
         {
@@ -97,7 +107,7 @@ namespace DNDS::Geom::Cartesian::WallDetail
                         tree.VisitIntersectingRanks(latticeRoot, [&](const auto &node)
                         {
                             ++measured.exactTests;
-                            return facet.HasBoxContact(RootQueryGeometry<dim>::Expand(geometry.CellBounds(queryKey(node)), *gap));
+                            return facet.HasBoxContact(supportBox(node, *gap));
                         }, [&](int rank)
                         {
                             if (requests[size_t(rank)][0]) peers.push_back(rank);
@@ -162,7 +172,7 @@ namespace DNDS::Geom::Cartesian::WallDetail
                     tree.VisitOwnedLeaves(latticeRoot, [&](const auto &node)
                     {
                         ++measured.exactTests;
-                        return facet.HasBoxContact(RootQueryGeometry<dim>::Expand(geometry.CellBounds(queryKey(node)), *gap));
+                        return facet.HasBoxContact(supportBox(node, *gap));
                     }, [&](index leaf)
                     {
                         const auto key = queryKey(tree.OwnedNode(leaf));
@@ -172,7 +182,10 @@ namespace DNDS::Geom::Cartesian::WallDetail
                             ++measured.exactTests;
                             nominal = facet.HasBoxContact(geometry.CellBounds(key));
                         }
-                        emit(leaf, key, body, nominal, *gap);
+                        if constexpr (std::is_invocable_v<Emit, index, decltype(key), index, bool, real>)
+                            emit(leaf, key, body, nominal, *gap);
+                        else
+                            emit(leaf, key, rec.BorrowRow(row), xyz.BorrowRow(row), err.View()(row, 0), nominal);
                     }, &measured.tree);
                 } });
         }

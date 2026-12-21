@@ -5,6 +5,7 @@
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "CFV/Prepare/ImmersedExtension.hpp"
 #include "Geom/Interface/DistributedDonorPointRoute.hpp"
+#include "Geom/Cartesian/StationaryWallSupport.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -46,6 +47,7 @@ namespace DNDS::Cauchy
             Stage At(real time, const Context &context) const;
         };
         std::vector<Body> bodies;
+        std::optional<Geom::Cartesian::StationaryWallSupport> stationary;
         real finest, viscosity, maximumTravel;
         bool HasZone(int zone) const;
         std::vector<Stage> At(real time, const Context &context) const;

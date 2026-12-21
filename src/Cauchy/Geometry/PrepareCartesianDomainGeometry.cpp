@@ -16,7 +16,7 @@ namespace DNDS::Cauchy
                                                                 std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP") != nullptr);
             std::optional<PreparedDomainGeometry> result;
             context->LocalStage([&]
-                                { result.emplace(std::move(source.space), std::move(source.solid)); });
+                                { result.emplace(std::move(source.space), std::move(source.solid), nullptr, nullptr, std::move(source.wall)); });
             return std::move(*result);
         }
     }

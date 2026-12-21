@@ -295,8 +295,13 @@ namespace DNDS::Cauchy
                 {
                     auto single = cart;
                     if (!cart.solids.empty()) single.solids = {cart.solids[i]};
-                    auto surface = C::ImmersedSurface::Prepare(dim, context, single);
-                    const auto &law = control.Motion(surface.Body());
+                    const auto &law = control.Motion(single.solids.empty() ? single.wall.bodies.front().id : single.solids.front().id);
+                    const bool stationaryImport = input.ImportedWall() && !law.trajectory && law.angularVelocity == Vector3{} &&
+                                                  law.translationVelocity == Vector3{};
+                    auto surface = C::ImmersedSurface::Prepare(dim, context, single, input.ImportedWall(), stationaryImport);
+                    if (stationaryImport)
+                        wall->stationary.emplace(C::StationaryWallSupport::Prepare(space, source.solid, *input.ImportedWall(),
+                            surface.Body(), surface.Zone(), size_t(cart.wall.maximumFacetsPerRound)));
                     const real radius = surface.RadiusAbout(tPointConstMap(law.center.data()));
                     const bool centered = !cart.solids.empty() && cart.solids[i].region.center == law.center;
                     wall->bodies.push_back({std::move(surface), RigidMotion(law, dim), radius, centered});
@@ -305,6 +310,27 @@ namespace DNDS::Cauchy
                 wall->viscosity = settings.equation.viscosity;
                 wall->maximumTravel = control.maximumTravelFraction * wall->finest;
                 DNDS_check_throw_info(!control.followBand || wall->finest <= cart.wallResolution, "unresolved moving wall band");
+                if (wall->stationary)
+                {
+                    const auto &surface = wall->bodies.front().surface;
+                    const auto [center, radius] = surface.BoundingBall(wall->At(time,context).front().pose);
+                    constexpr int dimension = std::tuple_size_v<decltype(space.Mesh().Root().origin)>;
+                    C::Point<dimension> p;
+                    std::copy_n(center.data(), dimension, p.begin());
+                    for (const auto x : space.Mesh().Root().Normalized(p))
+                        DNDS_check_throw_info(std::min(x, 1-x)*space.Mesh().Root().side > radius,
+                                              "immersed surface touches a Cartesian root boundary");
+                    std::vector<uint8_t> fluid;
+                    context->LocalStage([&] {
+                        for (const auto &record : wall->stationary->Centers())
+                            fluid.push_back(record.IsActive());
+                    });
+                    auto mask = surface.Mask(space, fluid, 1);
+                    wall->stationary->ValidateFaces(space, mask, settings.numerics.RHSIntegrationOrder(), settings.numerics.cfv.intOrder);
+                    update.finestSide = wall->finest;
+                    Count(mask, update);
+                    return PreparedDomainGeometry(space, std::move(mask), std::move(wall));
+                }
                 const auto phase = Classify(*wall, space, time);
                 auto mask = Mask(space, *wall, phase, cart, 1);
                 update.finestSide = wall->finest;
@@ -318,6 +344,15 @@ namespace DNDS::Cauchy
         const std::function<Array()> &oldRate, const Sample &sample, real begin, real dt, real end,
         const TimeSettings &time, ImmersedUpdate &update) const
     {
+        if (stationary)
+        {
+            update.finestSide = finest;
+            geometry.VisitSource([&](const auto &source)
+                                 {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                    Count(source.solid, update); });
+            return {};
+        }
         const bool backwardEuler = time.method == "bdf1", coupled = time.method == "ditr";
         return geometry.VisitSource([&](const auto &source) -> std::optional<Replacement>
                                     {

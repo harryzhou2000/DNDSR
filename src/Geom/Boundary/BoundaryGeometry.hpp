@@ -61,6 +61,9 @@ namespace DNDS::Geom
         /// +1/-1 if all components share that signed orientation, otherwise 0.
         /// Reversing normals never changes the bounded-interior convention.
         int orientation = 0;
+        /// Closed embedded single component with convex incident solid cones.
+        /// Certified during CGNS topology validation before distribution.
+        bool convex = false;
     };
 
     struct BoundaryPrimitive

@@ -92,7 +92,7 @@ namespace DNDS::Cauchy
             const auto &cart = s.mesh.cartesian;
             const bool analytic = cart.wall.file.empty();
             DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
-                                  "immersed wall requires analytical disks/spheres or one convex CGNS body");
+                                  "immersed wall requires analytical disks/spheres or one closed CGNS body");
             DNDS_check_throw_info(std::isfinite(wall.followBand) && wall.followBand >= 0 &&
                                       (!wall.followBand || (analytic && cart.wallResolution > 0 &&
                                                             cart.wallResolution <= cart.baseSize && wall.followBand >= 2 * cart.wallResolution)),

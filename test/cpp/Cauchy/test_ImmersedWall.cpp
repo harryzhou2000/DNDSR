@@ -109,6 +109,41 @@ namespace
     }
 }
 
+TEST_CASE("A fixed imported reentrant wall uses the final tree certificates and one physical force rule")
+{
+    const BoundaryWallTest::Fixture fixture(mpi, 2, {{{0, 0, 0}, {5, 5, 0}}}, false, 0, 5);
+    auto s = Settings();
+    s.immersedWall.motion = {};
+    s.initialState = {{"type", "primUP"}, {"state", {0., 0., 0., 0.}}};
+    s.boundaries["3"].state = s.boundaries["4"].state = s.initialState;
+    auto &mesh = s.mesh.cartesian;
+    mesh.solids.clear();
+    mesh.sizeRegions.clear();
+    mesh.side = 12;
+    mesh.origin = {-3.5, -3.5, 0};
+    mesh.baseSize = .375;
+    mesh.wall.file = fixture.path;
+    mesh.wall.bodies.push_back({23, 2, "notched", {{-1, "Box0"}}, .1875, 0.});
+    mesh.wall.maximumFacetsPerRound = 3;
+    // The two fluid centers above the concave opening are connected,
+    // yet one path to an off-center face site crosses the corner twice.
+    CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
+    mesh.wall.bodies.front().size *= .5;
+    C::Simulation fixed(Config(s), mpi.comm);
+    const auto &geometry = fixed.GetDomain(0).Discretization().PreparedGeometry();
+    REQUIRE(geometry.Immersed()->stationary);
+    const auto &support = *geometry.Immersed()->stationary;
+    CHECK(support.Counters().peakReceived <= 3);
+    const auto band = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(support.Counters().bandCenters, mpi.comm);
+    CHECK(band > 0);
+    const auto before = fixed.LastImmersedUpdate().solid;
+    REQUIRE(fixed.Advance(.001).accepted);
+    CHECK(fixed.LastImmersedUpdate().solid == before);
+    CHECK(fixed.MeasureImmersedLoads().area == doctest::Approx(28));
+    s.immersedWall.motion.translationVelocity[0] = .01;
+    CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
+}
+
 TEST_CASE("immersed BDF1 coflow crosses centers both ways and resumes full-tree history")
 {
     auto settings = Settings();

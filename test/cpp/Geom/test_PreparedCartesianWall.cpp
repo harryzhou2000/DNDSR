@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "BoundaryWallFixture.hpp"
 #include "Geom/Cartesian/PreparedCartesianWall.hpp"
+#include "Geom/Cartesian/StationaryWallSupport.hpp"
 #include <boost/multiprecision/cpp_int.hpp>
 #include <sstream>
 
@@ -300,6 +301,78 @@ TEST_CASE("Prepared Cartesian wall keeps warped representation uncertainty separ
     padded = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(padded, mpi.comm);
     CHECK(padded > 0);
     CHECK_NOTHROW(C::CartesianSolidMask<3>::Prepare(space, certificates));
+}
+
+template <int dim>
+static void CheckNotchedWall(D::SfcOrdering order, bool thin)
+{
+    const double outer = thin ? 4.2 : 5;
+    const W::Fixture fixture(mpi, dim, {{{0, 0, 0}, {outer, 5, 2}}}, false, 0, outer);
+    const auto source = fixture.Read();
+    REQUIRE(source.Bodies().size() == 1);
+    CHECK_FALSE(source.Bodies().front().convex);
+    CHECK(source.Bodies().front().componentMeasure == doctest::Approx((dim == 2 ? 1 : 2) * (5 * outer - 8)));
+    C::CartesianRoot<dim> root;
+    root.side = 8;
+    root.origin.fill(-1);
+    if (thin)
+        root.origin[0] = -1.9;
+    const auto space = Space<dim>(order, 3, root);
+    const auto context = space.Mesh().Topology().Context();
+    const auto boundary = G::PreparedBoundaryQueries::Prepare(source, context);
+    const auto prepared = C::PreparedCartesianWall<dim>::Prepare(space, boundary, Zones(source));
+    const auto certified = C::CartesianSolidMask<dim>::Prepare(space, prepared.Certificates());
+    const auto local = C::StationaryWallSupport::Prepare(space, certified, boundary, 23, 24, 3);
+    const auto mask = C::CartesianSolidMask<dim>::PrepareImmersed(space, local.Centers());
+    CHECK(local.Counters().peakReceived <= 3);
+    const auto &tree = space.Mesh().Topology();
+    const C::RootQueryGeometry<dim> world(root, tree.Topology().Height());
+    const auto before = certified.AcquireRead();
+    const auto after = mask.AcquireRead();
+    uint64_t band = 0;
+    for (I row = 0; row < tree.OwnedCount(); ++row)
+    {
+        const auto x = world.Sample(tree.OwnedNode(row), 1u << dim);
+        const bool inside = x[0] >= 0 && x[0] <= outer && x[1] >= 0 && x[1] <= 5 &&
+                            (x[0] <= 2 || x[0] >= 4 || x[1] <= 1) && (dim == 2 || (x[2] >= 0 && x[2] <= 2));
+        const auto old = before.HostView().Record(row), now = after.HostView().Record(row);
+        CHECK(now.IsActive() == !inside);
+        CHECK(now.zone == (inside ? 24 : 0));
+        if (old.kind == C::SolidCellKind::ForcingBand)
+            ++band;
+        else
+            CHECK(old.kind == now.kind);
+        if (!thin && x[0] == 2.5 && x[1] == 3.5 && (dim == 2 || x[2] == .5))
+        {
+            const auto z = dim == 2 ? 0. : .5;
+            const auto hit = local.Project({1.9, 3, z}, 2, x);
+            CHECK(hit.point.x() == 2);
+            CHECK(hit.visible({3.4, 3, z}));
+            CHECK_FALSE(hit.visible({5.4, 3, z}));
+            CHECK(hit.primitive >= 0);
+        }
+    }
+    CHECK(band == local.Counters().bandCenters);
+    if (thin)
+        CHECK_THROWS(local.ValidateFaces(space, mask));
+    else
+    {
+        CHECK_NOTHROW(local.ValidateFaces(space, mask));
+        double area = 0;
+        for (const auto &site : local.Quadrature())
+            area += site.weight;
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(area, mpi.comm) == doctest::Approx(dim == 2 ? 28. : 90.));
+    }
+}
+
+TEST_CASE("Stationary nonconvex IBM reuses certified rows and rejects hidden donors and thin walls")
+{
+    for (const auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        CheckNotchedWall<2>(order, false);
+        CheckNotchedWall<2>(order, true);
+        CheckNotchedWall<3>(order, false);
+    }
 }
 
 int main(int argc, char **argv)

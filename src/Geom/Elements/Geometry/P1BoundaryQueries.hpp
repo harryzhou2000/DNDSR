@@ -26,6 +26,15 @@ namespace DNDS::Geom::ElementsGeometry
     };
     BoundaryQueryCapabilities BoundaryCapabilities(Elem::ElemType type);
 
+    enum class BoundarySegmentContact : uint8_t
+    {
+        None,
+        Start,
+        End,
+        Interior,
+        Overlap
+    };
+
     struct BoundaryRayContribution
     {
         /// Exact contact of the UNPERTURBED origin with this closed simplex.
@@ -78,6 +87,12 @@ namespace DNDS::Geom::ElementsGeometry
         static PreparedBoundarySimplex Prepare(const P1GeometryView &face);
         Elem::ElemType Type() const;
         QueryBox Bounds() const;
+        /// Exact signed side of the oriented supporting plane (right side
+        /// of a directed Line2 in XY). Positive is exterior for outward input.
+        int OrientedSide(const GeometryPoint &point) const;
+        /// Exact finite visibility test. A positive-length coplanar contact
+        /// remains distinct from an isolated touch at either endpoint.
+        BoundarySegmentContact Segment(const GeometryPoint &from, const GeometryPoint &to) const;
         BoundaryClosestWitness ClosestPoint(const GeometryPoint &point) const;
         BoundaryClosestWitness ClosestPoint(const tPoint &point) const
         {

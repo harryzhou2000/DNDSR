@@ -358,7 +358,7 @@ namespace DNDS::Geom::Cartesian
         if (wall)
         {
             auto wallStage = progress.Stage("mesh/tree-wall");
-            auto prepared = PreparedCartesianWall<dim>::Prepare(space, std::move(*boundary), std::move(wallZones),
+            auto prepared = PreparedCartesianWall<dim>::Prepare(space, *boundary, std::move(wallZones),
                                                                 guards.requiredFluidProbes, {size_t(settings.wall.maximumFacetsPerRound), 1});
             context->LocalStage([&]
                                 {
@@ -374,7 +374,8 @@ namespace DNDS::Geom::Cartesian
                         std::chrono::duration<double>(assembled - initialized).count(),
                         std::chrono::duration<double>(numbered - assembled).count(),
                         std::chrono::duration<double>(Clock::now() - maskStart).count());
-        return {std::move(space), std::move(solid)};
+        return {std::move(space), std::move(solid),
+                boundary ? std::make_shared<const PreparedBoundaryQueries>(std::move(*boundary)) : nullptr};
     }
 
     template <int dim>

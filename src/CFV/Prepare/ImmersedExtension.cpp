@@ -183,6 +183,8 @@ namespace DNDS::CFV
                     const tPoint delta = x - site.wall.point;
                     if (site.wall.normal.dot(delta) <= .01 * site.scale || delta.norm() > SupportRadius * site.scale)
                         continue;
+                    if (site.wall.visible && !site.wall.visible(x))
+                        continue;
                     const auto [it, inserted] = unique.try_emplace({hit.owner, hit.local}, index(requests.size()));
                     if (inserted) requests.push_back({hit.owner, hit.local, it->second});
                     candidates[q].push_back({it->second, x, std::ldexp(space.Mesh().Root().side, -int(hit.key.level))});

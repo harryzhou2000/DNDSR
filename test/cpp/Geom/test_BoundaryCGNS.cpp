@@ -222,6 +222,7 @@ TEST_CASE("Bare CGNS line patches form one body and retain unselected BC geometr
         CHECK(body.primitives == 4);
         CHECK(body.components == 1);
         CHECK(body.orientation == 1);
+        CHECK(body.convex);
         CHECK(body.componentMeasure == doctest::Approx(1));
         CHECK(body.selectedLabels.size() == 2);
         for (I row = 0; row < geometry.Size(); ++row)

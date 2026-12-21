@@ -1024,6 +1024,15 @@ namespace DNDS::Geom::ElementsGeometry
                 DNDS_check_throw_info(determinant > 0, "degenerate boundary triangle");
             }
         }
+        Rational Oriented(const ExactPoint &point) const
+        {
+            const auto delta = Subtract(point, nodes[0]);
+            if (count == 3)
+                return Dot(normal, delta);
+            DNDS_check_throw_info(nodes[0][2] == 0 && nodes[1][2] == 0 && point[2] == 0,
+                                  "oriented line test requires XY geometry");
+            return edge0[1] * delta[0] - edge0[0] * delta[1];
+        }
         bool Contains(const ExactPoint &point) const
         {
             const auto delta = Subtract(point, nodes[0]);
@@ -1067,6 +1076,60 @@ namespace DNDS::Geom::ElementsGeometry
         DNDS_check_throw_info(_data, "boundary simplex was moved");
         return _data->bounds;
     }
+    int PreparedBoundarySimplex::OrientedSide(const GeometryPoint &point) const
+    {
+        DNDS_check_throw_info(_data && point._data, "boundary simplex or point was moved");
+        const auto side = _data->Oriented(point._data->coordinates);
+        return int(side > 0) - int(side < 0);
+    }
+
+    BoundarySegmentContact PreparedBoundarySimplex::Segment(const GeometryPoint &from, const GeometryPoint &to) const
+    {
+        using Hit = BoundarySegmentContact;
+        DNDS_check_throw_info(_data && from._data && to._data, "boundary simplex or segment was moved");
+        const auto &a = from._data->coordinates;
+        const auto &b = to._data->coordinates;
+        const auto sa = _data->Oriented(a), sb = _data->Oriented(b);
+        if (sa != 0 || sb != 0)
+        {
+            if (sa == 0)
+                return _data->Contains(a) ? Hit::Start : Hit::None;
+            if (sb == 0)
+                return _data->Contains(b) ? Hit::End : Hit::None;
+            if ((sa < 0) == (sb < 0))
+                return Hit::None;
+            const Rational t = sa / (sa - sb);
+            ExactPoint point;
+            for (int i = 0; i < 3; ++i)
+                point[i] = a[i] + t * (b[i] - a[i]);
+            return _data->Contains(point) ? Hit::Interior : Hit::None;
+        }
+        // Coplanar. Clip the closed parameter interval by each simplex
+        // half-space. This includes a segment along a shared triangle edge.
+        if (a == b)
+            return _data->Contains(a) ? Hit::Start : Hit::None;
+        Rational lower = 0, upper = 1;
+        for (int i = 0; i < _data->count; ++i)
+        {
+            const auto &x = _data->nodes[i];
+            const auto edge = Subtract(_data->nodes[(i + 1) % _data->count], x);
+            const auto inward = _data->count == 2 ? edge : Cross(_data->normal, edge);
+            const auto first = Dot(inward, Subtract(a, x)), last = Dot(inward, Subtract(b, x));
+            if (first < 0 && last < 0)
+                return Hit::None;
+            if (first < 0)
+                lower = std::max(lower, Rational(first / (first - last)));
+            if (last < 0)
+                upper = std::min(upper, Rational(first / (first - last)));
+            if (upper < lower)
+                return Hit::None;
+        }
+        if (lower < upper)
+            return Hit::Overlap;
+        return lower == 0 ? Hit::Start : lower == 1 ? Hit::End
+                                                    : Hit::Interior;
+    }
+
     BoundaryClosestWitness PreparedBoundarySimplex::ClosestPoint(const GeometryPoint &point) const
     {
         DNDS_check_throw_info(_data && point._data, "boundary simplex or query point was moved");

@@ -9,7 +9,7 @@
 namespace DNDS::Cauchy
 {
     class DomainExecutionContext;
-    class NonlinearSolveSetup;
+    struct NonlinearSolveSetup;
     class NonlinearSession;
     struct DomainLinearRows;
     /// Live nonlinear setup state. This object contains only small,

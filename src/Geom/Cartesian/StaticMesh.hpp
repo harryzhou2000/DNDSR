@@ -24,6 +24,8 @@ namespace DNDS::Geom::Cartesian
     {
         CartesianCellSpace<dim> space;
         CartesianSolidMask<dim> solid;
+        /// The exact distributed import used to certify the final mask.
+        std::shared_ptr<const PreparedBoundaryQueries> wall;
     };
 
     /// Reapply analytic region, contact and interior sizing to the current

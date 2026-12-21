@@ -5,6 +5,11 @@
 #include <optional>
 #include <variant>
 
+namespace DNDS::Geom
+{
+    class PreparedBoundaryQueries;
+}
+
 namespace DNDS::Cauchy
 {
     struct ImmersedWall;
@@ -30,6 +35,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> _active;
         std::optional<Runtime::Array<uint32_t>> _backgroundAge;
         std::shared_ptr<const ImmersedWall> _immersed;
+        std::shared_ptr<const Geom::PreparedBoundaryQueries> _importedWall;
         std::shared_ptr<const std::vector<std::array<real, 9>>> _wallPatches;
         int _interfaceZone = 0;
         MPI_Comm _communicator = MPI_COMM_NULL;
@@ -40,9 +46,11 @@ namespace DNDS::Cauchy
         PreparedDomainGeometry(Geom::Cartesian::CartesianCellSpace<dim> space,
                                Geom::Cartesian::CartesianSolidMask<dim> solid,
                                std::shared_ptr<const ImmersedWall> immersed = {},
-                               std::shared_ptr<const std::vector<std::array<real, 9>>> wallPatches = {})
+                               std::shared_ptr<const std::vector<std::array<real, 9>>> wallPatches = {},
+                               std::shared_ptr<const Geom::PreparedBoundaryQueries> importedWall = {})
             : _source(CartesianDomainSource<dim>{space, std::move(solid)}), _publication(space.Mesh().Publication()),
-              _immersed(std::move(immersed)), _wallPatches(std::move(wallPatches)), _communicator(space.Mesh().Topology().Context()->Communicator())
+              _immersed(std::move(immersed)), _importedWall(std::move(importedWall)),
+              _wallPatches(std::move(wallPatches)), _communicator(space.Mesh().Topology().Context()->Communicator())
         {
             Validate();
         }
@@ -54,6 +62,7 @@ namespace DNDS::Cauchy
                                             std::optional<Runtime::Array<uint32_t>> age = {}) const;
         const auto &BackgroundAge() const { return _backgroundAge; }
         const auto &Immersed() const { return _immersed; }
+        const auto &ImportedWall() const { return _importedWall; }
         const auto &ExternalWallPatches() const { return _wallPatches; }
         const auto &Activity() const { return _active; }
         int InterfaceZone() const { return _interfaceZone; }

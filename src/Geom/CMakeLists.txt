@@ -9,7 +9,7 @@ set(LIBNAME geom)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/ImmersedSurface.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
-    set_source_files_properties(Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianActiveComponents.cpp TreeOverset/Handoff.cpp
+    set_source_files_properties(Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianActiveComponents.cpp Cartesian/StationaryWallSupport.cpp TreeOverset/Handoff.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
 
@@ -52,6 +52,7 @@ Boundary/BoundaryGeometry.cpp
 Boundary/PreparedBoundaryQueries.cpp
 DyadicTree/LeafContacts.cpp
 Cartesian/ImmersedSurface.cpp
+Cartesian/StationaryWallSupport.cpp
 Cartesian/PreparedCartesianWall.cpp
 Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp
 Cartesian/CartesianSolidSnapshot.cpp

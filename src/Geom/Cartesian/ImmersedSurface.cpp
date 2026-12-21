@@ -12,36 +12,6 @@ namespace DNDS::Geom::Cartesian
 
     namespace
     {
-        // A supporting plane through an intercept separates all accepted
-        // donors from the body. Verify this hypothesis once for imported
-        // walls. Stream vertices so no rank retains the global surface.
-        void CheckSupportingPlanes(const std::shared_ptr<R::CommunicationContext> &context,
-                                   const std::vector<tPoint> &vertices, const std::vector<WallIntercept> &planes,
-                                   real scale)
-        {
-            const MPIInfo mpi(context->Communicator());
-            const auto counts = Setup::GatherRankMetadata(context, std::array<uint64_t, 1>{vertices.size()});
-            constexpr size_t batch = 256;
-            std::array<real, batch * 3> buffer;
-            real violation = 0;
-            for (int peer = 0; peer < mpi.size; ++peer)
-                for (size_t first = 0; first < counts[peer][0]; first += batch)
-                {
-                    const size_t count = std::min<size_t>(batch, counts[peer][0] - first);
-                    if (mpi.rank == peer)
-                        for (size_t i = 0; i < count; ++i)
-                            tPointMap(buffer.data() + 3 * i) = vertices[first + i];
-                    DNDS_check_throw_info(MPI::Bcast(buffer.data(), int(count * 3), MPI_DOUBLE, peer, mpi.comm) == MPI_SUCCESS,
-                                          "immersed wall convexity exchange failed");
-                    for (const auto &plane : planes)
-                        for (size_t i = 0; i < count; ++i)
-                            violation = std::max(violation, plane.normal.dot(tPointConstMap(buffer.data() + 3 * i) - plane.point));
-                }
-            context->LocalStage([&]
-                                { DNDS_check_throw_info(violation <= 256 * std::numeric_limits<real>::epsilon() * scale,
-                                                        "immersed wall must be convex with consistently oriented supporting planes"); });
-        }
-
         std::vector<WallIntercept> SphereRule(int dim, const MPIInfo &mpi, const tPoint &center, real radius)
         {
             // Midpoints in azimuth and cos(polar angle). Partition the rule
@@ -83,7 +53,8 @@ namespace DNDS::Geom::Cartesian
     };
 
     ImmersedSurface ImmersedSurface::Prepare(int dim, const std::shared_ptr<R::CommunicationContext> &context,
-                                             const CartesianInput::CartesianMeshSettings &settings)
+                                             const CartesianInput::CartesianMeshSettings &settings,
+                                             std::shared_ptr<const PreparedBoundaryQueries> imported, bool stationary)
     {
         auto data = std::make_shared<Data>();
         data->dim = dim;
@@ -102,7 +73,7 @@ namespace DNDS::Geom::Cartesian
             data->guards.minimumActiveVolumeFraction = settings.minimumActiveVolumeFraction;
             for (const auto &p : settings.requiredFluidProbes)
                 data->guards.requiredFluidProbes.emplace_back(tPointConstMap(p.data())); });
-        Setup::AgreeControl(context, std::array<uint64_t, 4>{uint64_t(dim), analytic, uint64_t(data->body), uint64_t(data->zone)});
+        Setup::AgreeControl(context, std::array<uint64_t, 6>{uint64_t(dim), analytic, uint64_t(data->body), uint64_t(data->zone), bool(imported), stationary});
         if (analytic)
         {
             const auto &region = settings.solids.front().region;
@@ -120,12 +91,18 @@ namespace DNDS::Geom::Cartesian
         }
         else
         {
-            data->boundary.emplace(ReadCartesianWall(dim, settings.wall, context));
+            data->boundary.emplace(imported ? *imported : ReadCartesianWall(dim, settings.wall, context));
             const auto &surface = data->boundary->Source();
+            context->LocalStage([&]
+                                {
+                surface.ValidateDistributedFor(*context);
+                DNDS_check_throw_info(surface.PhysicalDimension() == dim && surface.Bodies().size() == 1 &&
+                    surface.Bodies().front().id == data->body, "mismatched imported immersed body");
+                DNDS_check_throw_info(surface.Bodies().front().convex || (stationary && imported),
+                    "moving immersed walls require a convex closed surface"); });
             const auto &body = surface.Bodies().front();
             data->lower = body.lower;
             data->upper = body.upper;
-            std::vector<tPoint> vertices;
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(body.components == 1 && body.orientation != 0, "immersed wall needs a single closed component");
@@ -147,13 +124,10 @@ namespace DNDS::Geom::Cartesian
                             DNDS_check_throw_info(std::isfinite(area) && area > 0, "degenerate immersed wall facet");
                             n *= body.orientation / area;
                             data->rule.push_back({x.rowwise().mean(), n, area});
-                            for (int k = 0; k < dim; ++k)
-                                vertices.emplace_back(x.col(k));
                         }
                         for (int d = 0; d < 3; ++d) out[d] = n[d];
                     }, 3); });
             data->fingerprint = MPI::AllreduceValue<MPI::Reduction::BitXor>(data->fingerprint, context->Communicator());
-            CheckSupportingPlanes(context, vertices, data->rule, body.lower.norm() + body.upper.norm());
         }
         return ImmersedSurface(std::move(data));
     }

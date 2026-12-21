@@ -1,6 +1,8 @@
 #include "BoundaryCGNS.hpp"
 #include "Geom/Boundary/BoundaryGeometryData.hpp"
 #include "Geom/Elements/Geometry/P1Queries.hpp"
+#include "Geom/Elements/Geometry/P1BoundaryQueries.hpp"
+#include "Geom/Spatial/BoundingBoxTree.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include <cgnslib.h>
 #include <nlohmann/json.hpp>
@@ -300,6 +302,87 @@ namespace DNDS::Geom
             return false;
         }
 
+        /// The reader already owns the selected connectivity. Use the same
+        /// exact vertex equivalence at section seams and Quad4 fan centers.
+        /// No receiving rank needs the global surface or a supporting-plane scan.
+        bool CheckEmbedding(const std::vector<const PrimitiveRow *> &faces,
+                            const std::vector<std::array<index, 3>> &nodes,
+                            int dim, int orientation, size_t nVertices)
+        {
+            using Hit = Q::BoundarySegmentContact;
+            std::vector<Q::PreparedBoundarySimplex> facets;
+            std::vector<SpatialBox> boxes;
+            std::vector<std::vector<size_t>> stars(nVertices);
+            std::vector<std::optional<Q::GeometryPoint>> points(nVertices);
+            for (size_t f = 0; f < faces.size(); ++f)
+            {
+                const Q::P1GeometryView view(dim == 2 ? Elem::Line2 : Elem::Tri3, faces[f]->coordinates.data(), dim);
+                const auto bounds = view.Bounds();
+                boxes.push_back({bounds.lower, bounds.upper});
+                facets.push_back(Q::PreparedBoundarySimplex::Prepare(view));
+                for (int i = 0; i < dim; ++i)
+                {
+                    const auto v = nodes[f][i];
+                    stars[v].push_back(f);
+                    if (!points[v])
+                        points[v] = Q::GeometryPoint::FromCoordinates(view.Coordinates().col(i));
+                }
+            }
+            const BoundingBoxTree candidates(boxes);
+            bool convex = orientation != 0;
+            for (size_t f = 0; f < faces.size(); ++f)
+            {
+                const auto contains = [&](index v)
+                { return std::find(nodes[f].begin(), nodes[f].begin() + dim, v) != nodes[f].begin() + dim; };
+                candidates.QueryBox(boxes[f], [&](index g)
+                                    {
+                    if (size_t(g) == f) return;
+                    // Both edge directions are visited, including T contacts.
+                    for (int e = 0; e < (dim == 2 ? 1 : 3); ++e)
+                    {
+                        const auto a = nodes[g][e], b = nodes[g][(e+1)%dim];
+                        const bool sharesA = contains(a), sharesB = contains(b);
+                        if (dim == 3 && sharesA && sharesB) continue;
+                        const auto hit = facets[f].Segment(*points[a], *points[b]);
+                        DNDS_check_throw_info(hit == Hit::None || (sharesA && hit == Hit::Start) || (sharesB && hit == Hit::End),
+                                              "selected boundary has intersecting or overlapping facets " +
+                                              std::to_string(faces[f]->record[0]) + " and " + std::to_string(faces[g]->record[0]));
+                    } });
+            }
+            for (size_t v = 0; v < stars.size(); ++v)
+            {
+                // A manifold shell has exactly one directed cycle in each
+                // vertex link. Edge degree two alone admits pinched vertices.
+                std::map<index, index> link;
+                for (const auto f : stars[v])
+                {
+                    const auto &ids = nodes[f];
+                    const auto i = std::find(ids.begin(), ids.begin() + dim, index(v)) - ids.begin();
+                    if (dim == 3)
+                        DNDS_check_throw_info(link.emplace(ids[(i + 1) % 3], ids[(i + 2) % 3]).second, "branched wall vertex link");
+                    if (convex)
+                        for (const auto g : stars[v])
+                            for (int j = 0; j < dim; ++j)
+                                if (orientation * facets[f].OrientedSide(*points[nodes[g][j]]) > 0)
+                                    convex = false;
+                }
+                if (dim == 3)
+                {
+                    const auto start = link.begin()->first;
+                    auto next = start;
+                    do
+                    {
+                        const auto edge = link.find(next);
+                        DNDS_check_throw_info(edge != link.end(), "open wall vertex link");
+                        next = edge->second;
+                        link.erase(edge);
+                    } while (next != start);
+                    DNDS_check_throw_info(link.empty(), "disconnected wall vertex link");
+                }
+            }
+            return convex;
+        }
+
         BoundaryBody CheckBody(const BoundaryWallSelection &selection, std::vector<index> selected,
                                const std::vector<PrimitiveRow> &rows, int dimension)
         {
@@ -399,6 +482,7 @@ namespace DNDS::Geom
             }
             result.components = index(measure.size());
             result.orientation = matchingSign ? firstSign : 0;
+            result.convex = CheckEmbedding(faces, faceVertices, dimension, result.orientation, vertices.size()) && result.components == 1;
             result.componentMeasure = real(absoluteMeasure);
             DNDS_check_throw_info(std::isfinite(result.componentMeasure), "wall body measure overflow");
             return result;
@@ -440,7 +524,7 @@ namespace DNDS::Geom
                 value["labels"].push_back({label.id, label.parent, int(label.kind), label.name, label.path, label.base, label.zone,
                                            label.section, label.boundaryCondition, label.cgnsBoundaryType});
             for (const auto &body : geometry.Bodies())
-                value["bodies"].push_back({body.id, body.name, body.selectedLabels, body.primitives, body.components, {body.lower.x(), body.lower.y(), body.lower.z()}, {body.upper.x(), body.upper.y(), body.upper.z()}, body.componentMeasure, body.maximumRepresentationError, body.orientation});
+                value["bodies"].push_back({body.id, body.name, body.selectedLabels, body.primitives, body.components, {body.lower.x(), body.lower.y(), body.lower.z()}, {body.upper.x(), body.upper.y(), body.upper.z()}, body.componentMeasure, body.maximumRepresentationError, body.orientation, body.convex});
             return value;
         }
         void DecodeMetadata(const Json &value, Detail::BoundaryGeometryData &data)
@@ -468,6 +552,7 @@ namespace DNDS::Geom
                 body.componentMeasure = entry[7].get<real>();
                 body.maximumRepresentationError = entry[8].get<real>();
                 body.orientation = entry[9].get<int>();
+                body.convex = entry[10].get<bool>();
                 data.bodies.push_back(std::move(body));
             }
         }

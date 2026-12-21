@@ -4,6 +4,11 @@
 #include "CartesianSolid.hpp"
 #include "Geom/Spatial/ElementGeometry.hpp"
 
+namespace DNDS::Geom
+{
+    class PreparedBoundaryQueries;
+}
+
 namespace DNDS::Geom::Cartesian
 {
     /// Physical point, unit normal into fluid and optional quadrature measure.
@@ -11,9 +16,13 @@ namespace DNDS::Geom::Cartesian
     {
         tPoint point = tPoint::Zero(), normal = tPoint::Zero();
         real weight = 0;
+        /// Optional bounded visibility certificate on a fixed imported wall.
+        /// Consumed only during host stencil construction.
+        std::function<bool(const tPoint &)> visible;
+        index primitive = -1, patch = -1;
     };
 
-    /// One convex closed material surface on a stationary Cartesian tree.
+    /// One closed material surface. Moving surfaces must be convex.
     /// Distributed setup and queries are matching host collectives. No fluid
     /// state or time-integration policy belongs to this geometry publication.
     class ImmersedSurface
@@ -24,7 +33,8 @@ namespace DNDS::Geom::Cartesian
 
     public:
         static ImmersedSurface Prepare(int dim, const std::shared_ptr<Runtime::CommunicationContext> &context,
-                                       const CartesianInput::CartesianMeshSettings &settings);
+                                       const CartesianInput::CartesianMeshSettings &settings,
+                                       std::shared_ptr<const PreparedBoundaryQueries> imported = {}, bool stationary = false);
         int Dimension() const;
         index Body() const;
         int Zone() const;

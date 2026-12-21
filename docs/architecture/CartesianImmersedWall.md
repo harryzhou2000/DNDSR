@@ -14,8 +14,9 @@ mpiexec -np 4 app/cauchy.exe --no-control ../cases/cauchy/cartesian/acm_immersed
 
 Use one CPU Cartesian domain on the supplied communicator, in fixed
 world axes. Specify analytical disks or spheres in `mesh.cartesian.solids`.
-A single convex P1 CGNS line loop or triangulated shell is also supported
-on a fixed tree via `mesh.cartesian.wall`. Assign each body a distinct
+A single embedded, consistently oriented P1 CGNS line loop or triangulated
+shell is also supported on a fixed tree via `mesh.cartesian.wall`. A stationary
+import may be nonconvex. Moving imports still require convexity. Assign each body a distinct
 resolved `noSlipWall` zone with zero extra prescribed velocity. Reserve
 these zones for the immersed bodies. Use laminar Newtonian ACM with
 constant kinematic viscosity, no volumetric source and unlimited direct
@@ -64,15 +65,24 @@ flux, including across 2:1 subfaces. A solid row needed at a fluid face
 has dependent ghost data. Other solid rows are unused. Neither kind
 of solid row supplies an independent residual, history or donor mean.
 
-`Geom::Cartesian::ImmersedSurface` projects the face center to the
-represented wall and returns its outward normal. Imported faces are
-checked for consistent orientation and convexity during setup. The
-distributed supporting-plane check streams bounded vertex batches past
-each local facet. It takes quadratic global work in the number of facets
-and is suited to modest shells. The fitted stencil uses only current
-active centers strictly on the exterior side of this plane. The dyadic
-tree routes local box intersections to candidate ranks. A sparse transfer
-pulls selected independent means on each residual evaluation.
+The CGNS reader checks embedding, orientation, incident vertex links and
+local convexity while it has the input connectivity. Moving imports use
+`ImmersedSurface` and its convex exterior-plane test. For stationary imports,
+`StationaryWallSupport` retains the static builder's whole-box certificates.
+Only band centers require a side decision. Exact closest-feature ties use
+the incident facets, with vertex angles as weights in three dimensions.
+The center mask has its own occupancy and volume checks and ghost exchange.
+The ACM pressure-component calculation still operates on this final mask.
+
+The tree routes wall primitives within seven local cell widths to each
+owner during setup. A local spatial index checks visibility of the projected
+intercept from its fluid owner and each fitted donor. The two paths to
+interior face samples must be clear or enter the same wall patch once.
+A separating sheet between active centers, ambiguous feature or missing
+support fails setup. Refine the wall band in that case. The rank containing
+the facet centroid owns its physical quadrature weight. Cached stationary
+stencils pull independent fluid values through a sparse exchange on each
+residual evaluation.
 
 `CFV::ImmersedExtension` fits a quadratic velocity pinned to the no-slip
 value at the intercept $b$. The motion center $c$ and derivatives are

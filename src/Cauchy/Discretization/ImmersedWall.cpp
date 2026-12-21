@@ -127,7 +127,7 @@ namespace DNDS::Cauchy
     {
         const auto &geometry = volume.PreparedGeometry();
         const auto &wall = *geometry.Immersed();
-        if (!_plan || _time != time)
+        if (!_plan || (!wall.stationary && _time != time))
         {
             _plan = Cartesian<CFV::ImmersedExtension>(geometry, [&](const auto &source)
                                                       {
@@ -151,7 +151,19 @@ namespace DNDS::Cauchy
                             sizes.push_back(view.CellSide(faces[i].cell));
                             ranges.push_back(2 * sizes.back());
                         }
-                    const auto intercepts = surface.Project(stage[b].pose, points, ranges);
+                    std::vector<C::WallIntercept> intercepts;
+                    if (wall.stationary)
+                        context->LocalStage([&] {
+                            for (size_t i = 0; i < points.size(); ++i)
+                            {
+                                const auto center = view.CellCenter(faces[_faces[i]].cell);
+                                tPoint owner = tPoint::Zero();
+                                std::copy(center.begin(), center.end(), owner.data());
+                                intercepts.push_back(wall.stationary->Project(points[i], ranges[i], owner));
+                            }
+                        });
+                    else
+                        intercepts = surface.Project(stage[b].pose, points, ranges);
                     context->LocalStage([&]
                                         {
                         for (size_t i = 0; i < points.size(); ++i)
@@ -191,7 +203,7 @@ namespace DNDS::Cauchy
                 const auto &surface = bodies[b].surface;
                 if (body && *body != surface.Body()) continue;
                 found = true;
-                const auto rule = surface.Quadrature(stage[b].pose);
+                const auto rule = stationary ? stationary->Quadrature() : surface.Quadrature(stage[b].pose);
                 const auto sizes = LeafSizes(source.space, rule);
                 context->LocalStage([&]
                                     {
