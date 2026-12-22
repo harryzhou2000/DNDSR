@@ -21,9 +21,20 @@ namespace DNDS::Cauchy::CUDA::Detail
         const auto &stencil = geometry.stencil;
         if constexpr (std::is_same_v<Geometry, RHSGeometry>)
         {
-            const auto sample = stencil.GradientSample(cell, slot);
-            return {sample.auxiliaryFace, stencil.IsOppositeEvaluation(sample.face, sample.side),
-                    sample.changesFrame, sample.rotation};
+            // Incidence determines the sign. Only a rotated opposite
+            // momentum flux needs a transform. No quadrature, centroid,
+            // distance or Jacobian sample is consumed by this gather.
+            const index face = stencil.topology.CellFaces(cell)[slot];
+            const int side = stencil.topology.CellIsFaceBack(cell, face, slot) ? 0 : 1;
+            const bool opposite = stencil.IsOppositeEvaluation(face, side);
+            GatherRoute result{stencil.routing(face, 0).auxiliaryFace, opposite, opposite && stencil.metric.periodic.Rotates(face), {}};
+            if (result.changesFrame)
+            {
+                const auto rotation = stencil.metric.periodic.OtherRotation(face, side);
+                for (int d = 0; d < 9; ++d)
+                    result.rotation[d] = rotation.data()[d];
+            }
+            return result;
         }
         else
         {
