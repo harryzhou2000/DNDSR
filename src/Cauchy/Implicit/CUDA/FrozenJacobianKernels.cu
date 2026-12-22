@@ -68,9 +68,11 @@ namespace DNDS::Cauchy::CUDA
                         const auto nextIncidences = s.geometry.incidences[firstIncidence + nextBlock];
                         if (nextIncidences.size() == 1)
                         {
-                            const auto next = s.geometry.Point(cell, nextIncidences[0]);
-                            const auto mean = s.means[next.other];
-                            const auto derivative = s.pressureDerivative[next.other];
+                            // All incidences in a block share the symbolic column.
+                            // Prefetch that row without evaluating face quadrature.
+                            const index next = s.geometry.columns(cell, nextBlock);
+                            const auto mean = s.means[next];
+                            const auto derivative = s.pressureDerivative[next];
                             for (int j = 0; j < N; ++j)
                             {
                                 __pipeline_memcpy_async(cacheRow(slot) + j, &mean[j], sizeof(real));

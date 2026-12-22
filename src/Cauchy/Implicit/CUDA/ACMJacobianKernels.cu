@@ -2,6 +2,7 @@
 #include "Cauchy/Implicit/ACMJacobianRow.hpp"
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
+#include <type_traits>
 
 namespace DNDS::Cauchy::CUDA
 {
@@ -39,8 +40,11 @@ namespace DNDS::Cauchy::CUDA
                   diagonal(TightRows<C * C>(source.diagonal)),
                   offDiagonal{TightRows<C * C>(source.offDiagonal.values), source.offDiagonal.offsets, source.offDiagonal.rowMajorBlocks, source.offDiagonal.partition} {}
         };
+        // The four-variable 3D tree row benefits from six resident 64-thread
+        // blocks on SM80. Other layouts keep the single-block register budget.
         template <int C, bool ScalarColumns = false, class Stencil>
-        __global__ void AssembleACMFluxJacobianRows(ACMJacobianInputT<Stencil> request, LocalRowSelection rows, ACMJacobianStatusRows status, bool tight)
+        __global__ void __launch_bounds__(C == 4 ? 64 : 256, C == 4 && std::is_same_v<Stencil, CartesianFiniteVolumeStencilView<3>> ? 6 : 1)
+            AssembleACMFluxJacobianRows(ACMJacobianInputT<Stencil> request, LocalRowSelection rows, ACMJacobianStatusRows status, bool tight)
         {
             for (index slot = index(blockIdx.x) * blockDim.x + threadIdx.x; slot < rows.RowCount(); slot += index(blockDim.x) * gridDim.x)
             {
