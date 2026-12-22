@@ -88,8 +88,13 @@ TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the 
     R::Array<double> values(R::RowLayout::Dense(3, 1));
     {
         auto binding = sampler.BindResult(work, values);
-        for (int repeat = 0; repeat < 2; ++repeat)
+        for (int repeat = 0; repeat < 3; ++repeat)
         {
+            {
+                auto write = mean.Owned().Write();
+                for (I row = 0; row < metrics.NumCell(); ++row)
+                    write.View()(row, 0) += repeat == 0 ? 0 : 1;
+            }
             sampler.EvaluateDonors(std::make_optional(C::DonorInputs::Gradient(mean, gradient)), work);
             binding.Begin().Wait();
             const auto read = values.Read();
@@ -97,9 +102,14 @@ TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the 
             {
                 const auto match = route.Get(row);
                 CHECK(match.receiverPoint != match.donorPoint);
-                CHECK(read.View()(row, 0) == doctest::Approx(1 + 2 * match.donorPoint[0] - .5 * match.donorPoint[1] + 10 * match.donorRank));
+                CHECK(read.View()(row, 0) == doctest::Approx(1 + repeat + 2 * match.donorPoint[0] - .5 * match.donorPoint[1] + 10 * match.donorRank));
             }
         }
+    }
+    {
+        auto write = mean.Owned().Write();
+        for (I row = 0; row < metrics.NumCell(); ++row)
+            write.View()(row, 0) -= 2;
     }
     auto badId = matches;
     if (mpi.rank == 0)
@@ -241,21 +251,24 @@ TEST_CASE("Distributed polynomial sampling evaluates on cell owners and returns 
             // Reuse a persistent result binding; only donor evaluation changes
             // the scratch output between communication operations.
             auto binding = sampler.BindResult(work, values);
-            sampler.EvaluateDonors(mean, coefficients, work);
+            for (int repeat = 1; repeat <= 2; ++repeat)
             {
-                auto write = work.donorValues.Write();
-                for (I iRow = 0; iRow < work.donorValues.RowCount(); ++iRow)
-                    for (I component = 0; component < 2; ++component)
-                        write.View()(iRow, component) += 0.25;
-            }
-            binding.Begin().Wait();
-            auto read = values.Read();
-            for (I iQuery = 0; iQuery < 3; ++iQuery)
-            {
-                const auto match = map.Get(iQuery);
-                const auto p = match.geometry.donorPoint;
-                CHECK(read.View()(iQuery, 0) == doctest::Approx(1.25 + 2 * p[0] - 0.5 * p[1] + 10 * match.donorRank).epsilon(1e-12));
-                CHECK(read.View()(iQuery, 1) == doctest::Approx(-2.75 + 0.7 * p[0] + 4 * p[1] + 3 * match.donorRank).epsilon(1e-12));
+                sampler.EvaluateDonors(mean, coefficients, work);
+                {
+                    auto write = work.donorValues.Write();
+                    for (I iRow = 0; iRow < work.donorValues.RowCount(); ++iRow)
+                        for (I component = 0; component < 2; ++component)
+                            write.View()(iRow, component) += 0.25 * repeat;
+                }
+                binding.Begin().Wait();
+                const auto read = values.Read();
+                for (I iQuery = 0; iQuery < 3; ++iQuery)
+                {
+                    const auto match = map.Get(iQuery);
+                    const auto p = match.geometry.donorPoint;
+                    CHECK(read.View()(iQuery, 0) == doctest::Approx(1 + 0.25 * repeat + 2 * p[0] - 0.5 * p[1] + 10 * match.donorRank).epsilon(1e-12));
+                    CHECK(read.View()(iQuery, 1) == doctest::Approx(-3 + 0.25 * repeat + 0.7 * p[0] + 4 * p[1] + 3 * match.donorRank).epsilon(1e-12));
+                }
             }
             // The same geometric/sparse-return plan supports a metrics-only
             // P0 donor and a direct physical-gradient P1 donor. Neither path

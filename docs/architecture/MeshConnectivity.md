@@ -592,3 +592,20 @@ configured line quadrature points and searches the finite segments joining
 successive points and endpoints. Its error on a curved wall therefore depends
 on the subdivision. In 3-D, method 1 searches the triangulated surface patches.
 Methods 0 and 20 retain the endpoint-chord approximation for line elements.
+
+## Line partitions and surface closure
+
+For Line2 and Line3 the first two cell slots are endpoints. The native
+`LineEndpointNeighbors()` relation uses shared endpoints, including
+branches. A quadratic midpoint alone never creates a partition edge.
+General cell-to-node incidence and the resulting all-node star still
+include the midpoint. Keep the two queries distinct when choosing a ghost
+recipe. No artificial faces are required to partition a line mesh.
+
+For shells, shared edges determine the partition graph. Two patches
+touching only at a vertex can still appear together in a node star.
+The [boundary snapshot](BoundaryGeometry.md) requests cell-to-node closure.
+Its native read view can report neighbors outside this limited closure as
+unavailable. An operator requiring a complete star must prepare it before
+taking the read lease. A physical absence and an unavailable remote row
+have different encodings.

@@ -44,6 +44,7 @@ namespace DNDS::Geom::Cartesian
                 view.GetCoordsOnCell(row, coordinates);
                 const ElementsGeometry::P1GeometryView geometry(view.GetCellInfo(row).getElemType(), coordinates.data(), coordinates.cols());
                 owned.push_back(P1SizeContribution(geometry, source, size));
+                owned.back().persistentCell=mesh.OriginalEntityId(EntityKind::Cell,row);
             } });
     }
 

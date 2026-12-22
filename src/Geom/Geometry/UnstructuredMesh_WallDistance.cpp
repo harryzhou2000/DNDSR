@@ -2,6 +2,7 @@
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
 #include "DNDS/Core/OMP.hpp"
 
 #define CGAL_DISABLE_ROUNDING_MATH_CHECK // for valgrind
@@ -80,6 +81,7 @@ namespace DNDS::Geom
         const bool useSegments = dim == 2 && options.method == 1;
         std::vector<SegmentCoords> segments;
         std::vector<TriangleCoords> triangles;
+        WallSelection selection{"numerical", useSegments ? 2 : 3, {}};
         std::vector<index> wallNodes;
         Runtime::Array<real> wallOwned;
         std::optional<Runtime::Array<real>::WriteLease> wallWrite;
@@ -102,6 +104,7 @@ namespace DNDS::Geom
                 if (!fBndIsWall(nativeView->GetBndInfo(iBnd).zone))
                     continue;
 
+                const size_t firstPatch=useSegments ? segments.size() : triangles.size();
                 index iFace = nativeView->BoundaryFaces(iBnd)[0];
                 DNDS_check_throw_info(iFace >= 0 && iFace < NumFaceProc(), "wall boundary face is unavailable");
                 auto elem = nativeView->GetFaceElement(iFace);
@@ -197,40 +200,24 @@ namespace DNDS::Geom
                         }
                     }
                 }
+                const auto id=OriginalEntityId(EntityKind::Bnd,iBnd);
+                const size_t end=useSegments ? segments.size() : triangles.size();
+                for(size_t k=firstPatch;k<end;++k)
+                {
+                    auto &patch=selection.patches.emplace_back();
+                    patch.source=id;
+                    patch.piece=index(k-firstPatch);
+                    if(useSegments)patch.xyz.leftCols<2>()=segments[k];
+                    else patch.xyz=triangles[k];
+                }
             }
             OMP::ForSetupRows(0, index(triangles.size()), [&](index iTriangle)
             {
                 const auto &triangle = triangles[size_t(iTriangle)];
                 DNDS_check_throw_info(triangle.allFinite() && (triangle.col(1) - triangle.col(0)).cross(triangle.col(2) - triangle.col(0)).squaredNorm() > 0,
                                       "wall search patch is nonfinite or degenerate"); }); });
-        // Exact replicated surface search: scratch on each rank scales with
-        // ALL selected wall patches, independently of sparse mesh ghost storage.
-        auto gather = [&](const auto &local, MPI_Datatype datatype, int components)
-        {
-            using T = typename std::decay_t<decltype(local)>::value_type;
-            int count = 0;
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            { DNDS_check_throw_info(local.size() <= size_t(INT_MAX / components), "wall surface exceeds MPI count range"); count = int(local.size()) * components; });
-            std::vector<int> counts(size_t(mpi.size)), offsets(size_t(mpi.size) + 1, 0);
-            MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, mpi.comm);
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            {
-                for (int rank = 0; rank < mpi.size; ++rank)
-                { DNDS_check_throw_info(counts[size_t(rank)] >= 0 && counts[size_t(rank)] <= INT_MAX - offsets[size_t(rank)], "wall gather exceeds MPI count range"); offsets[size_t(rank) + 1] = offsets[size_t(rank)] + counts[size_t(rank)]; } });
-            std::vector<T> result;
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            { result.resize(size_t(offsets.back() / components)); });
-            MPI_Allgatherv(local.data(), count, datatype, result.data(), counts.data(), offsets.data(), datatype, mpi.comm);
-            return result;
-        };
-        static_assert(sizeof(Eigen::Matrix<real, 3, 3>) == 9 * sizeof(real), "wall MPI payload requires packed coordinates");
-        static_assert(sizeof(SegmentCoords) == 6 * sizeof(real));
-        std::vector<TriangleCoords> trianglesFull;
-        std::vector<SegmentCoords> segmentsFull;
-        if (useSegments)
-            segmentsFull = gather(segments, MPI_DOUBLE, 6);
-        else
-            trianglesFull = gather(triangles, MPI_DOUBLE, 9);
+        segments = {};
+        triangles = {};
         const auto nodeSpace = Entities(EntityKind::Node);
         Runtime::Array<uint8_t> selectedOwned, selectedGhost;
         FieldTransferDetail::LocalStage(mpi, communication, [&]
@@ -259,88 +246,22 @@ namespace DNDS::Geom
                 if (selected.View()(iNode, 0))
                     wall(iNode).setZero(); });
         }
-        if (options.verbose >= 1 && mpi.rank == 0)
-            log() << fmt::format("=== UnstructuredMesh::BuildNodeWallDist() with minWallDist = {:.4e}, To search in {}", options.minWallDist, trianglesFull.size() + segmentsFull.size()) << std::endl;
-
-        auto executeSearch = [&](auto &patches)
-        {
-            if (options.verbose >= 3)
-                log() << fmt::format("Start search rank [{}]", getMPI().rank) << std::endl;
-            using K = CGAL::Simple_cartesian<double>;
-            using Point = K::Point_3;
-            using Coordinates = typename std::decay_t<decltype(patches)>::value_type;
-            constexpr bool line = Coordinates::ColsAtCompileTime == 2;
-            using Shape = std::conditional_t<line, K::Segment_3, K::Triangle_3>;
-            using Iterator = typename std::vector<Shape>::iterator;
-            using Primitive = std::conditional_t<line, CGAL::AABB_segment_primitive_3<K, Iterator>,
-                                                 CGAL::AABB_triangle_primitive_3<K, Iterator>>;
-            using Tree = CGAL::AABB_tree<CGAL::AABB_traits_3<K, Primitive>>;
-            std::vector<Shape> shapes;
-            shapes.reserve(patches.size());
-            for (const auto &patch : patches)
+        std::vector<WallSelection> sets;
+        sets.emplace_back(std::move(selection));
+        const auto raw = SearchNodeWallDistance(sets, options.search, options.wallDistExecution);
+        FieldTransferDetail::LocalStage(mpi, communication, [&]
+                                        {
+            real minimum=veryLargeReal;
+            for(index i=0;i<NumNode();++i)
             {
-                const auto point = [&](int j)
-                { return Point(patch(0, j), patch(1, j), patch(2, j)); };
-                if constexpr (line)
-                    shapes.emplace_back(point(0), point(1));
-                else
-                    shapes.emplace_back(point(0), point(1), point(2));
+                if(wall(i).squaredNorm()==0)continue;
+                const auto &hit=raw.front().owned[i];
+                if(!hit.Available())continue;
+                minimum=std::min(minimum,hit.distance);
+                wall(i)=std::max(options.minWallDist,hit.distance)*hit.displacement.stableNormalized();
             }
-            patches.clear();
-            double minDist = veryLargeReal;
-
-            if (!shapes.empty())
-            {
-                Tree tree(shapes.begin(), shapes.end());
-                // CGAL otherwise lazily builds both structures in const
-                // distance queries. Finish them on the controller so all
-                // concurrent queries read immutable tree/hint state.
-                tree.build();
-                tree.accelerate_distance_queries();
-                const auto &search = tree;
-                const index parts = std::min<index>(OMP::DistributedThreads(), std::max<index>(NumNode(), 1));
-                std::vector<real> minima(size_t(parts), veryLargeReal);
-                OMP::ForSetupRows(0, parts, [&](index part)
-                                  {
-                    const index begin = part * (NumNode() / parts) + std::min(part, NumNode() % parts);
-                    const index end = begin + NumNode() / parts + (part < NumNode() % parts);
-                    real localMinimum = veryLargeReal;
-                    for (index iNode = begin; iNode < end; ++iNode)
-                    {
-                    // skip already on-wall data
-                    if (wall(iNode).squaredNorm() == 0.0)
-                        continue;
-                    auto p = coordinate(iNode);
-                    Point pQ(p[0], p[1], p[2]);
-                    auto closest_point = search.closest_point_and_primitive(pQ);
-                    auto cp = tPoint{closest_point.first.x(), closest_point.first.y(), closest_point.first.z()};
-
-                    real dist = (p - cp).norm();
-                    localMinimum = std::min(dist, localMinimum);
-                    dist = std::max(options.minWallDist, dist);
-
-                    wall(iNode) = dist * (p - cp).stableNormalized();
-                    }
-                    minima[size_t(part)] = localMinimum; });
-                for (const auto value : minima)
-                    minDist = std::min(minDist, value);
-            }
-            else
-            {
-                OMP::ForSetupRows(0, NumNode(), [&](index iNode)
-                                  { wall(iNode) = tPoint{std::pow(veryLargeReal, 1. / 4.), 0, 0}; });
-            }
-            if (options.verbose >= 2)
-                log() << fmt::format("[{}] MinDist: ", getMPI().rank) << minDist << std::endl;
-        };
-        // Every execution batch coordinates failures before peers advance.
-        const int batches = options.wallDistExecution == 1 ? mpi.size : std::max(1, options.wallDistExecution);
-        for (int batch = 0; batch < batches; ++batch)
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            {
-                if (options.wallDistExecution != 0 && mpi.rank % batches != batch) return;
-                if (useSegments) executeSearch(segmentsFull);
-                else executeSearch(trianglesFull); });
+            if(options.verbose>=1 && !mpi.rank)log()<<"Nodal wall search "<<options.search.backend<<std::endl;
+            if(options.verbose>=2)log()<<fmt::format("[{}] MinDist: ",mpi.rank)<<minimum<<std::endl; });
 
         // Release the writer before transfer leases are acquired.
         wallWrite.reset();
@@ -353,5 +274,97 @@ namespace DNDS::Geom
             prepared = RequireNative()->WithWallDistance({wallOwned, wallGhost}); });
         retained.reset();
         PublishNativeGeometry(std::move(prepared), stamp, Runtime::Change::Values | Runtime::Change::Interface | Runtime::Change::Allocation);
+    }
+
+    namespace WallSearchDetail
+    {
+        // Legacy CGAL search. Its floating nearest point is useful to
+        // value-only callers and carries explicit unavailable uncertainty.
+        NodalWallResult Replicated(const Context &communication, const WallSelection &source,
+                                   const std::vector<tPoint> &points, int execution)
+        {
+            const MPIInfo mpi(communication->Communicator());
+            auto gather = [&](const auto &local, MPI_Datatype datatype, int components)
+            {
+                using T = typename std::decay_t<decltype(local)>::value_type;
+                int count = 0;
+                FieldTransferDetail::LocalStage(mpi, communication, [&]
+                                                { DNDS_check_throw_info(local.size() <= size_t(INT_MAX / components), "wall surface exceeds MPI count range"); count = int(local.size()) * components; });
+                std::vector<int> counts(size_t(mpi.size)), offsets(size_t(mpi.size) + 1, 0);
+                MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, mpi.comm);
+                FieldTransferDetail::LocalStage(mpi, communication, [&]
+                                                {
+                for (int rank = 0; rank < mpi.size; ++rank)
+                { DNDS_check_throw_info(counts[size_t(rank)] >= 0 && counts[size_t(rank)] <= INT_MAX - offsets[size_t(rank)], "wall gather exceeds MPI count range"); offsets[size_t(rank) + 1] = offsets[size_t(rank)] + counts[size_t(rank)]; } });
+                std::vector<T> result;
+                FieldTransferDetail::LocalStage(mpi, communication, [&]
+                                                { result.resize(size_t(offsets.back() / components)); });
+                MPI_Allgatherv(local.data(), count, datatype, result.data(), counts.data(), offsets.data(), datatype, mpi.comm);
+                return result;
+            };
+
+            std::vector<std::array<index, 2>> ids;
+            std::vector<std::array<real, 9>> xyz;
+            communication->LocalStage([&]
+                                      {
+                for(const auto &p:source.patches)
+                {
+                    ids.push_back({p.source,p.piece});
+                    std::copy_n(p.xyz.data(),9,xyz.emplace_back().data());
+                } });
+            auto globalIds = gather(ids, DNDS_MPI_INDEX, 2);
+            auto all = gather(xyz, MPI_DOUBLE, 9);
+            NodalWallResult result;
+            result.name = source.name;
+            result.counters.replyBytes = (all.size() - xyz.size()) * (sizeof(xyz[0]) + sizeof(ids[0]));
+            result.counters.acquiredFacets = all.size() - xyz.size();
+            result.counters.peakCachedBytes = all.size() * (sizeof(xyz[0]) + sizeof(ids[0]));
+            communication->LocalStage([&]
+                                      { result.owned.resize(points.size()); });
+            const auto search = [&](auto tag)
+            {
+                constexpr bool line = decltype(tag)::value;
+                using K = CGAL::Simple_cartesian<double>;
+                using Point = K::Point_3;
+                using Shape = std::conditional_t<line, K::Segment_3, K::Triangle_3>;
+                using Iterator = typename std::vector<Shape>::iterator;
+                using Primitive = std::conditional_t<line, CGAL::AABB_segment_primitive_3<K, Iterator>, CGAL::AABB_triangle_primitive_3<K, Iterator>>;
+                using Tree = CGAL::AABB_tree<CGAL::AABB_traits_3<K, Primitive>>;
+                std::vector<Shape> shapes;
+                shapes.reserve(all.size());
+                for (const auto &patch : all)
+                {
+                    auto point = [&](int j)
+                    { return Point(patch[3 * j], patch[3 * j + 1], patch[3 * j + 2]); };
+                    if constexpr (line)
+                        shapes.emplace_back(point(0), point(1));
+                    else
+                        shapes.emplace_back(point(0), point(1), point(2));
+                }
+                if (shapes.empty())
+                    return;
+                Tree tree(shapes.begin(), shapes.end());
+                tree.build();
+                tree.accelerate_distance_queries();
+                const auto &ready = tree;
+                OMP::ForSetupRows(0, index(points.size()), [&](index i)
+                                  {
+                    const auto &p=points[i];
+                    const auto hit=ready.closest_point_and_primitive(Point(p[0],p[1],p[2]));
+                    const auto id=globalIds[size_t(hit.second-shapes.begin())];
+                    auto &dst=result.owned[i];
+                    dst.source=id[0];dst.piece=id[1];
+                    dst.displacement=p-tPoint{hit.first.x(),hit.first.y(),hit.first.z()};
+                    dst.distance=dst.displacement.norm(); });
+            };
+            const int batches = execution == 1 ? mpi.size : std::min(mpi.size, std::max(1, execution));
+            for (int batch = 0; batch < batches; ++batch)
+                communication->LocalStage([&]
+                                          {
+                    if(mpi.rank%batches!=batch)return;
+                    if(source.vertices==2)search(std::true_type{});
+                    else search(std::false_type{}); });
+            return result;
+        }
     }
 }

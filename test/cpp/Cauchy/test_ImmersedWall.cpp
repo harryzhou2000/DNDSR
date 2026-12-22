@@ -711,6 +711,30 @@ namespace
     }
 }
 
+TEST_CASE("Moving passive P1 sizing follows an IBM body and preserves the admitted travel scale")
+{
+    auto s = DiskPairSettings();
+    auto &source = s.mesh.cartesian.meshSizeSources.emplace_back();
+    source.file = (std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
+                   "data/mesh/UniformSquare_10.cgns")
+                      .string();
+    source.metric = "maximumEdge";
+    source.averageMinPasses = 1;
+    source.motion = "6";
+    C::Simulation flow(Config(s, "ditr"), mpi.comm);
+    const auto prepared = flow.GetDomain(0).Discretization().PreparedGeometry().PassiveSizing();
+    REQUIRE(prepared);
+    REQUIRE(flow.Advance(.08).accepted);
+    CHECK(flow.GetDomain(0).Discretization().PreparedGeometry().PassiveSizing() == prepared);
+    CHECK(flow.LastImmersedUpdate().finestSide == s.mesh.cartesian.wallResolution);
+    CheckPair(flow);
+    source.multiplier = .25;
+    CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
+    source.multiplier = 1;
+    source.motion = "99";
+    CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
+}
+
 TEST_CASE("independent disks carry their zones through adaptive motion and restart")
 {
     const auto s = DiskPairSettings();

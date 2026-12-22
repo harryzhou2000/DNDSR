@@ -1,8 +1,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "StaticOversetFixture.hpp"
+#include "Cauchy/Geometry/BackgroundConstruction.hpp"
+#include "Cauchy/Geometry/TreeOversetRuntime.hpp"
+#include "Geom/Cartesian/MaterialSizing.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
 #include <filesystem>
+#include <cstring>
+#include <hdf5.h>
 #include <unistd.h>
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Geom/TreeOverset/MaterialWallDistance.hpp"
@@ -276,6 +281,76 @@ TEST_CASE("Static overset assembles one rank-local gas system through implicit s
     }
 }
 
+TEST_CASE("Passive-only sizing uses the coupled BG prefix before binding and agrees with partition-only")
+{
+    const auto path = (std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
+                       "data/mesh/UniformSquare_10.cgns")
+                          .string();
+    auto input = T::Input(mpi.size, mpi.size > 1, false);
+    input["treeOverset"]["foregroundSizing"] = false;
+    auto &cart = input["domains"][0]["overrides"]["mesh"]["cartesian"];
+    cart["meshSizeSources"] = C::Json::array({{{"file", path}, {"multiplier", 2.}, {"averageMinPasses", 2}}});
+    auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto resolved = C::ResolveOversetSizing(config, 0, 1);
+    REQUIRE(resolved);
+    CHECK(resolved->foreground.empty());
+    C::DomainPlacement placement(mpi.comm, config.RankGroups());
+    const auto sized = C::BuildSizedBackground(config, placement, 0);
+    auto factory = [](T::I id, const C::DomainConfig &domain, const DNDS::MPIInfo &local)
+    {
+        if (id)
+            return T::Geometry(id, domain, local);
+        auto base = domain.settings.mesh.cartesian;
+        base.meshSizeSources.clear();
+        return C::PrepareCartesianDomainGeometry(2, base, DNDS::Runtime::CommunicationContext::Duplicate(local.comm));
+    };
+    C::Simulation simulation(std::move(config), mpi.comm, factory);
+    T::I count = 0;
+    auto keys = [](const auto &geometry)
+    {
+        std::vector<uint64_t> rows;
+        geometry.VisitSource([&](const auto &source)
+                             {
+            if constexpr(std::is_same_v<std::decay_t<decltype(source)>,C::CartesianDomainSource<2>>)
+            {
+                const auto &tree=source.space.Mesh().Topology();
+                for(T::I i=0;i<tree.OwnedCount();++i)rows.push_back(tree.Codec().Interval(tree.OwnedNode(i)).begin);
+            } });
+        return rows;
+    };
+    if (placement.DomainRank(0) >= 0)
+    {
+        REQUIRE(sized);
+        const auto expected = keys(*sized);
+        CHECK(keys(simulation.GetDomain(0).Discretization().PreparedGeometry()) == expected);
+        count = T::I(expected.size());
+    }
+    else
+        CHECK_FALSE(sized);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(count, mpi.comm) > 1024);
+    auto invalid = input;
+    invalid["domains"][0]["overrides"]["mesh"]["cartesian"]["meshSizeSources"][0]["file"] = path + ".absent";
+    const auto rejected = C::SimulationConfig::ResolveCollective(invalid, mpi.comm);
+    CHECK_THROWS(C::BuildSizedBackground(rejected, placement, 0));
+}
+
+TEST_CASE("Fitted smoothed diameter uses an explicit material field through forced placement")
+{
+    auto input = T::Input(mpi.size, false, true);
+    input["treeOverset"]["foreground"][0]["averageMinPasses"] = 2;
+    input["domains"][1]["overrides"]["mesh"]["wallSearch"] = {{"backend", "distributedBVH"}};
+    input["treeOverset"]["foreground"][1]["sizeField"] = "maximumEdge";
+    input["treeOverset"]["foreground"][1]["sizeMultiplier"] = 2.;
+    auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto size = C::ResolveOversetSizing(config, 0, 1);
+    REQUIRE(size);
+    REQUIRE(size->foreground.size() == 2);
+    CHECK(size->foreground[0].cellField == "diameter");
+    CHECK(size->foreground[1].cellField == "maximumEdge");
+    C::Simulation simulation(std::move(config), mpi.comm, T::Geometry);
+    REQUIRE(simulation.Advance(1.e-4).accepted);
+}
+
 TEST_CASE("Static overset matches a three-dimensional shell across split Cartesian patches")
 {
     auto input = T::ShellInput(mpi.size);
@@ -327,6 +402,20 @@ TEST_CASE("Fitted material archive keys the wall subset and node frame independe
     const auto original = T::Geometry(1, domain, mpi).UnstructuredOwner();
     const auto field = O::MaterialWallDistance::Prepare(*original, 2, input);
     CHECK(field.nodal.Layout().Width() == 4);
+    {
+        auto alt = input;
+        alt.archive.clear();
+        alt.search.backend = "distributedBVH";
+        const auto pulled = O::MaterialWallDistance::Prepare(*original, 2, alt);
+        const auto reference = field.nodal.Read(), candidate = pulled.nodal.Read();
+        for (T::I i = 0; i < original->NumNode(); ++i)
+            for (int col : {0, 2})
+            {
+                const auto error = candidate.View()(i, col + 1);
+                CHECK(error >= input.uncertainty);
+                CHECK(std::abs(reference.View()(i, col) - candidate.View()(i, col)) <= reference.View()(i, col + 1) + error);
+            }
+    }
     CHECK_FALSE(original->HasNodeWallDist());
     input.read = true;
     // Read different shards on the opposite rank numbering. Persistent
@@ -358,6 +447,43 @@ TEST_CASE("Fitted material archive keys the wall subset and node frame independe
         CHECK_THROWS(O::MaterialWallDistance::Prepare(*changed, 2, input));
     }
     MPI_Comm_free(&reversed);
+    // Exercise the two distinct fitted fields. Corrupt one numerical
+    // bound first, then the entire competition field. Even a single
+    // unavailable error must fail collectively before interpolation.
+    auto control = DNDS::Runtime::CommunicationContext::Duplicate(mpi.comm);
+    for (const bool whole : {false, true})
+    {
+        control->LocalStage([&]
+                            {
+            if (mpi.rank)
+                return;
+            const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+            const hid_t dataset = H5Dopen2(file, "/nodes/values", H5P_DEFAULT);
+            const hid_t extent = H5Dget_space(dataset);
+            const auto bytes = H5Sget_simple_extent_npoints(extent);
+            constexpr size_t width = 11;
+            DNDS_check_throw_info(bytes > 0 && bytes % (width * sizeof(double)) == 0, "bad fitted archive test layout");
+            std::vector<unsigned char> raw(static_cast<size_t>(bytes));
+            DNDS_check_throw_info(H5Dread(dataset, H5T_NATIVE_UCHAR, H5S_ALL, H5S_ALL, H5P_DEFAULT, raw.data()) >= 0,
+                                  "cannot read fitted test rows");
+            constexpr double unknown = DNDS::Geom::NodalWallHit::unavailable;
+            const auto count = whole ? raw.size() / (sizeof(double) * width) : 1;
+            for (size_t i = 0; i < count; ++i)
+                std::memcpy(raw.data() + sizeof(double) * (i * width + (whole ? 6 : 10)), &unknown, sizeof(double));
+            DNDS_check_throw_info(H5Dwrite(dataset, H5T_NATIVE_UCHAR, H5S_ALL, H5S_ALL, H5P_DEFAULT, raw.data()) >= 0,
+                                  "cannot update fitted test rows");
+            H5Sclose(extent);
+            H5Dclose(dataset);
+            H5Fclose(file); });
+        CHECK_THROWS(O::MaterialWallDistance::Prepare(*original, 2, input));
+        CHECK_FALSE(original->HasNodeWallDist());
+        input.read = false;
+        input.search.backend = "distributedBVH";
+        auto recomputed = O::MaterialWallDistance::Prepare(*original, 2, input);
+        CHECK(recomputed.nodal.Layout().Width() == 4);
+        input.read = true;
+        CHECK_NOTHROW(O::MaterialWallDistance::Prepare(*original, 2, input));
+    }
     if (!mpi.rank)
         std::filesystem::remove(path);
 }

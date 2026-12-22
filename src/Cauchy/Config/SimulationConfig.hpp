@@ -169,6 +169,9 @@ namespace DNDS::Cauchy
         std::string file, partitionOutput;
         Geom::PartitionOptions partition;
         bool partitionWallDistance = false, repartition = false;
+        Geom::WallSearchOptions wallSearch;
+        int wallDistExecution = 0;
+        bool includeSlipWallDistance = false;
         int hdfChunkSize = 0;
         int hdfDeflateLevel = 0;
         bool hdfBitshuffleLZ4 = false;
@@ -186,6 +189,9 @@ namespace DNDS::Cauchy
             DNDS_FIELD(file, "CGNS file or distributed .dnds.h5 mesh archive; an injected mesh needs no file");
             DNDS_FIELD(partition, "Cell graph partitioning options for CGNS import and distributed mesh repartition");
             DNDS_FIELD(partitionOutput, "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming");
+            config.field_section(&T::wallSearch, "wallSearch", "Material nodal wall search transport");
+            DNDS_FIELD(wallDistExecution, "Wall search batches, 0 concurrent, 1 serial, larger values interleaved", Config::range(0));
+            DNDS_FIELD(includeSlipWallDistance, "Include slip walls in numerical wall distance in addition to no-slip walls");
             DNDS_FIELD(partitionWallDistance, "Include nodal distance vectors to no-slip walls in a partition-only archive");
             DNDS_FIELD(hdfChunkSize, "Partition mesh archive chunk length in stored elements; zero selects contiguous storage. Omitted with compression selects 65536");
             DNDS_FIELD(hdfDeflateLevel, "Legacy partition mesh archive gzip level 0..9");
@@ -1189,6 +1195,7 @@ namespace DNDS::Cauchy
         std::vector<CartesianRegionSettings> sizingExclusions;
         real sizeMultiplier = 1, sizePadding = 0;
         std::string sizeField = "diameter";
+        int averageMinPasses = 0;
         std::string wallDistanceSource = "required", wallDistanceArchive;
         DNDS_DECLARE_CONFIG(TreeForegroundSettings)
         {
@@ -1206,8 +1213,9 @@ namespace DNDS::Cauchy
             DNDS_FIELD(wallDistanceArchive, "Keyed material wall HDF5 sidecar. Required input in archive mode, optional output in preprocess mode");
             DNDS_FIELD(sizeMultiplier, "Positive multiplier on the material cell size for background refinement");
             DNDS_FIELD(sizePadding, "Extra physical padding beyond the certified interval displacement");
-            DNDS_FIELD(sizeField, "P1 vertex diameter or a material scalar field of shortest vertex chords",
-                       Config::enum_values({"diameter", "minimumChord"}));
+            DNDS_FIELD(averageMinPasses, "Synchronous conservative neighbor smoothing passes");
+            DNDS_FIELD(sizeField, "P1 material length used by background refinement",
+                       Config::enum_values({"diameter", "minimumChord", "volume", "maximumEdge"}));
         }
     };
     /// Optional fixed-time consistency experiment. Limits use the same

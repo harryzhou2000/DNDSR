@@ -230,7 +230,7 @@ namespace DNDS::Geom
     /// creates a new namespace because the old format stores none.
     inline NativeOwnedMeshData ReadNativeMeshFromArchiveOwned(
         const MPIInfo &mpi, Serializer::SerializerFactory factory, const std::string &inputPath,
-        bool repartition = false, const PartitionOptions &partOpts = {}, int ghostLayers = 1)
+        bool repartition = false, const PartitionOptions &partOpts = {}, int ghostLayers = 1, bool requireVolume = false, bool adaptivePartition = false)
     {
         std::string signature;
         FieldTransferDetail::LocalStage(mpi, [&]
@@ -244,7 +244,7 @@ namespace DNDS::Geom
             signature = nlohmann::json{{"path", inputPath}, {"type", factory.type}, {"filter", compression.filter}, {"level", compression.level},
                 {"chunk", factory.hdfChunkSize}, {"collectiveData", factory.hdfCollOnData}, {"collectiveMeta", factory.hdfCollOnMeta},
                 {"jsonDeflate", factory.jsonBinaryDeflateLevel}, {"codec", factory.jsonUseCodecOnUInt8}, {"repartition", repartition}, {"ghostLayers", ghostLayers},
-                {"partitionType", partOpts.metisType}, {"ufactor", partOpts.metisUfactor}, {"seed", partOpts.metisSeed},
+                {"requireVolume",requireVolume}, {"adaptivePartition",adaptivePartition}, {"partitionType", partOpts.metisType}, {"ufactor", partOpts.metisUfactor}, {"seed", partOpts.metisSeed},
                 {"weight", partOpts.edgeWeightMethod}, {"cuts", partOpts.metisNcuts}}.dump();
             DNDS_check_throw_info(signature.size() <= size_t(INT_MAX), "native archive configuration too large"); });
         int length = mpi.rank == 0 ? int(signature.size()) : 0;
@@ -293,8 +293,10 @@ namespace DNDS::Geom
         else
             serializer->OpenFile(path, true);
         close.opened = true;
+        if (requireVolume && !serializer->IsPerRank())
+            DNDS_check_throw_info(!serializer->ListCurrentPath().count("wall"), "bare wall archive is not a solver volume");
         const auto partition = repartition && !serializer->IsPerRank() ? Serializer::ArrayGlobalOffset_EvenSplit : Serializer::ArrayGlobalOffset_Unknown;
-        auto owned = ReadCompatibleNativeMeshArchiveOwned(mpi, serializer, "meshPart", partition);
+        auto owned = ReadCompatibleNativeMeshArchiveOwned(mpi, serializer, "meshPart", partition, adaptivePartition ? &repartition : nullptr);
         serializer->CloseFile();
         close.opened = close.json = false;
         if (repartition)
@@ -312,7 +314,7 @@ namespace DNDS::Geom
         bool repartition = false, const PartitionOptions &partOpts = {}, int ghostLayers = 1)
     {
         auto owned = ReadNativeMeshFromArchiveOwned(mpi, std::move(factory), inputPath, repartition, partOpts, ghostLayers);
-        if (repartition && !owned.requirements.faces)
+        if (repartition && owned.dimension > 1 && !owned.requirements.faces)
         {
             owned = NativeMeshTopology::Build(std::move(owned), mpi);
             FieldTransferDetail::LocalStage(mpi, [&]

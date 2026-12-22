@@ -211,8 +211,8 @@ and minima made exclusively of these constants. Unprepared constant sizing
 records `localConstantEvaluations` and skips per-key world geometry in full
 scans. Opaque and prepared callbacks receive the conservative world box.
 Dirty scans keep selected enclosures for evaluation. `localProviderCalls`
-counts actual callback calls. Level-wise initialization preserves the
-first-crossing partition and the publication generation at each refinement.
+counts actual callback calls. Level-wise initialization applies the configured construction policy
+at each refinement.
 An empty solid set still publishes the all-fluid mask and its volume checks
 while skipping per-cell world enclosures. Both fast paths check the entire
 root enclosure once to reject unrepresentable transformed extents. The
@@ -226,19 +226,18 @@ Padding expands their world bounds once. Include any displacement budget in it.
 Distributed cap evaluation uses the complete tree-box route, then intersects
 the closed enclosures in both normalized and world coordinates. Lattice
 rounding affects only discovery. Local minima go straight to the cap array.
-A deterministic map holds the minimum cap per remote owner and leaf.
-Only one two-word leaf/cap record per remote target and source is sent. The receiver
-takes the minimum again. Associativity and commutativity of minimum preserve
-the lower envelope, including closed contacts. Valid caps no smaller than the
-background cap cannot affect the result and do not issue queries.
-For I routed incidences and K distinct remote targets, the local reduction
-cost is O(I + I_remote log(K+1)), with O(K) scalar records. Tree
-query costs and rounds remain separate. `routedCandidates`/`boxTests` count
-pre-reduction work, `issuedMinima`/`receivedCandidates` count reduced records;
-exchange byte counters exclude the separately recorded tree queries.
-The analytical envelope and epoch-bound adaptation requests can tighten
-these caps. An exclusion only affects the analytical channel. Re-evaluate
-the geometry after each accepted merge round and after a balance change.
+With the default BG-owner route, each candidate rank receives a box and
+cap and reduces the minimum locally. The source route streams remote hits
+back in bounded pages, applies the two geometric tests at the source,
+and sends one minimum per source rank and remote target. A deterministic
+map retains these minima. Its storage scales with distinct remote targets.
+A local-only cover sends no remote box payload. Count controls, requests,
+replies and final minima separately.
+
+Analytical regions and epoch-bound adaptation requests can tighten these
+caps. Regional sizing exclusions affect the analytical channel. A separate
+certified solid interior can suppress volume refinement when enabled.
+Re-evaluate the geometry after each accepted merge and balance change.
 Periodic sizing requires contained support until explicit images are provided.
 
 `PrepareSizeUpdate` refines until each affected leaf side is no greater than
@@ -286,14 +285,13 @@ projection. Size-update tests compare a moving refinement region with a full
 rebuild through finest-cell point locations, and check unchanged-field
 stability, empty dirty supports and incompatible size/version rejection.
 
-`InitializeTree` starts from one root and enables unit-weight redistribution
-after every refinement and balance round. It does not build the whole final
-tree on rank zero first. Each expansion has at most `2^d` times the preceding
-balanced local leaf count; counters report peak owned-leaf count and migration
-payload separately from other scratch/storage. Initialization currently needs
-the callback to cover every visited region on each new owner, as the analytic
-providers do. Distributed contributions use the collective preparation below
-instead of treating a partition-local FG cache as globally available.
+`InitializeTree` starts from one root on the first BG rank. After each
+marked split or balance round the [construction policy](../guides/cartesian_construction.md#construction-cuts)
+compares the predicted peak with the ceiling mean over eligible BG ranks.
+The default tolerance is 0.40. A configured local leaf limit can require a
+precut of unsplit parents together with their marks. Distributed contributions
+are queried again on the new owners. An in-memory local FG cache alone is
+insufficient to certify the local BG leaves.
 Ordinary `PrepareSizeUpdate`
 retains its placement unless `redistributeRefinement` is explicitly enabled;
 TreeOverset's later weighted load/locality policy remains a separate decision.
@@ -308,10 +306,8 @@ their volume-clipping adapters. P2 is refused. Two-dimensional support must
 lie in the XY plane. Domain nonmembers omit native capture and submit an empty
 contribution list on the coupling communicator.
 
-`EvaluateDistributedSize` routes every complete contribution box to affected
-BG owners through the tree. The source prunes candidates against certified
-world boxes and sends one target leaf and minimum cap per source and target.
-The owner takes the minimum over sources. Analytic sizing, dirty-region tests
+`EvaluateDistributedSize` routes each effective box to candidate BG
+owners with the configured reduction route. Analytic sizing, dirty-region tests
 and prospective parent checks use the same `RootQueryGeometry` affine
 enclosures as distributed sizing. Rank placement may change between evaluations;
 no global size-field object or global FG list is needed. Outside-root support
@@ -322,8 +318,9 @@ the same minimum again.
 depth limit on entry and checks it again after balance. It repeats the size
 collective after leaf transitions. It supports refinement, complete-sibling coarsening, parent-contact
 balance admission and optional per-round redistribution. Every sibling must
-allow the proposed parent side according to its whole-child cap; the union of
-child domains covers the parent. Supplied local BC/stencil eligibility may
+allow the proposed parent side according to its whole-child cap; a new parent is checked
+again before another merge or publication. Conservative axis-aligned boxes
+of rotated children can miss a support that intersects the parent box. Supplied local BC/stencil eligibility may
 veto coarsening and must not perform MPI. Background and contribution caps,
 maximum level and the prescribed side floor must be compatible. Coarsening
 and refinement prepare detached geometry; final solver-field remap is separate.

@@ -62,7 +62,8 @@ namespace DNDS::Cauchy
         {
             DNDS_check_throw_info(std::isfinite(body.sizeMultiplier) && body.sizeMultiplier > 0 &&
                                       std::isfinite(body.sizePadding) && body.sizePadding >= 0 &&
-                                      (body.sizeField == "diameter" || body.sizeField == "minimumChord"),
+                                      body.averageMinPasses >= 0 &&
+                                      (body.sizeField == "diameter" || body.sizeField == "minimumChord" || body.sizeField == "volume" || body.sizeField == "maximumEdge"),
                                   "invalid foreground sizing controls");
             if (!body.sizeRegions.empty() || !body.sizingExclusions.empty())
             {
@@ -208,6 +209,7 @@ namespace DNDS::Cauchy
                                   path + "/immersedWall/bodies", origins);
             auto &cartesian = settings.at("mesh").at("cartesian");
             const auto base = path + "/mesh/cartesian";
+            CompleteArrayDefaults(cartesian.at("meshSizeSources"), Geom::CartesianInput::CartesianMeshSourceSettings{}, base + "/meshSizeSources", origins);
             CompleteArrayDefaults(cartesian.at("sizeRegions"), CartesianSizeRegionSettings{}, base + "/sizeRegions", origins);
             CompleteArrayDefaults(cartesian.at("sizingExclusions"), CartesianRegionSettings{}, base + "/sizingExclusions", origins);
             CompleteArrayDefaults(cartesian.at("solids"), CartesianSolidRegionSettings{}, base + "/solids", origins);

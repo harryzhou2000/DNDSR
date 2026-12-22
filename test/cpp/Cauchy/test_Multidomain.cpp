@@ -1018,7 +1018,9 @@ TEST_CASE("DITR freezes distinct rotating midpoint and endpoint interface packet
                 workspace[iDomain] = local[iDomain]->BuildWorkspace(*values[iDomain]);
             }
         C::InterfaceCoupling coupling(simulation.Config(), simulation.Placement().ControlContext(), local);
-        for (int round = 0; round < 2; ++round)
+        uint64_t warmedMaps = 0, warmedBindings = 0;
+        std::array<uint64_t, 2> launches{};
+        for (int round = 0; round < 3; ++round)
             for (int slot = 0; slot < 2; ++slot)
             {
                 const double time = slot == 0 ? 5e-5 : 1e-4;
@@ -1035,6 +1037,7 @@ TEST_CASE("DITR freezes distinct rotating midpoint and endpoint interface packet
                 epoch.trial = 1;
                 epoch.coupledStage = slot;
                 epoch.couplingIteration = round;
+                const auto prior = coupling.Diagnostics();
                 auto refresh = round == 0 ? coupling.BeginRefresh(donors, time, epoch)
                                           : coupling.BeginValueRefresh(donors, time, epoch);
                 // A receiver can retain its exact round before completion;
@@ -1048,6 +1051,24 @@ TEST_CASE("DITR freezes distinct rotating midpoint and endpoint interface packet
                         CHECK_THROWS(pending[size_t(iDomain)]->Time());
                     }
                 refresh.Complete();
+                const auto now = coupling.Diagnostics();
+                CHECK(now.retirements == now.launches);
+                if (round == 0)
+                {
+                    launches[slot] = now.launches - prior.launches;
+                    if (slot == 1)
+                    {
+                        warmedMaps = now.mapBuilds;
+                        warmedBindings = now.bindings;
+                        CHECK(warmedBindings == launches[0] + launches[1]);
+                    }
+                }
+                else
+                {
+                    CHECK(now.mapBuilds == warmedMaps);
+                    CHECK(now.bindings == warmedBindings);
+                    CHECK(now.launches - prior.launches == launches[slot]);
+                }
                 for (I iDomain = 0; iDomain < 2; ++iDomain)
                     if (local[iDomain])
                     {

@@ -1,12 +1,17 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/IO/BoundaryCGNS.hpp"
+#include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include <cgnslib.h>
+#include <hdf5.h>
+#include <nlohmann/json.hpp>
+#include "DNDS/Runtime/Communication/CommunicationContext.hpp"
 #include <array>
 #include <cmath>
 #include <limits>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -128,6 +133,34 @@ namespace
         zone("Auxiliary", {{4, 0, 0}, {5, 0, 0}}, BAR_2, {1, 2}, 2, {{"Far", {1, 1}}});
     }
 
+    // Mutations run on rank zero only, after all collective HDF5 handles close.
+    void MutateWallMetadata(const std::string &path, const std::function<void(nlohmann::json &)> &mutate)
+    {
+        const hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+        if (file < 0)
+            throw std::runtime_error("open archive for mutation failed");
+        const hid_t group = H5Gopen2(file, "wall", H5P_DEFAULT);
+        const hid_t attr = H5Aopen(group, "metadata_json", H5P_DEFAULT);
+        const hid_t type = H5Aget_type(attr);
+        const size_t size = H5Tget_size(type);
+        std::string buffer(size, '\0');
+        if (H5Aread(attr, type, buffer.data()) < 0)
+            throw std::runtime_error("read metadata failed");
+        auto metadata = nlohmann::json::parse(buffer);
+        mutate(metadata);
+        const std::string replacement = metadata.dump();
+        if (replacement.size() > size)
+            throw std::runtime_error("metadata mutation exceeds attribute capacity");
+        buffer.assign(size, ' ');
+        buffer.replace(0, replacement.size(), replacement);
+        if (H5Awrite(attr, type, buffer.data()) < 0)
+            throw std::runtime_error("write metadata failed");
+        H5Tclose(type);
+        H5Aclose(attr);
+        H5Gclose(group);
+        H5Fclose(file);
+    }
+
     struct Fixture
     {
         DNDS::MPIInfo mpi;
@@ -172,17 +205,143 @@ namespace
     void CheckPartition(const G::BoundaryGeometry &geometry, DNDS::MPIInfo mpi, const G::BoundaryCGNSOptions &options)
     {
         const I count = geometry.GlobalPrimitiveCount();
-        const I local = options.distribution == G::BoundaryDistribution::ReaderOwned ? (mpi.rank == options.readerRank ? count : 0) : count / mpi.size + (mpi.rank < count % mpi.size);
-        const I begin = options.distribution == G::BoundaryDistribution::ReaderOwned ? 0 : (count / mpi.size) * mpi.rank + std::min(I(mpi.rank), count % mpi.size);
-        CHECK(geometry.Size() == local);
         for (I row = 0; row < geometry.Size(); ++row)
         {
-            CHECK(geometry.Primitive(row).id == begin + row);
+            CHECK(geometry.Primitive(row).id >= 0);
+            CHECK(geometry.Primitive(row).id < count);
             CHECK(geometry.Geometry(row).Coordinates().allFinite());
         }
+        if (options.distribution == G::BoundaryDistribution::ReaderOwned && mpi.rank != options.readerRank)
+            CHECK(geometry.Size() == 0);
         I sum = geometry.Size();
         MPI_Allreduce(MPI_IN_PLACE, &sum, 1, DNDS::DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
         CHECK(sum == count);
+        CHECK(geometry.Mesh().NumCellGhost() == 0);
+        I cells = geometry.Mesh().NumCell();
+        MPI_Allreduce(MPI_IN_PLACE, &cells, 1, DNDS::DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
+        CHECK(cells == geometry.GlobalSourceElementCount());
+        std::map<I, int> pieces;
+        for (I row = 0; row < geometry.Size(); ++row)
+            if (geometry.Primitive(row).sourceType == G::Elem::Quad4)
+                ++pieces[geometry.Primitive(row).sourceElement];
+        for (const auto &entry : pieces)
+            CHECK(entry.second == 4);
+    }
+}
+
+TEST_CASE("Bare wall archive replays stable primitives and rejects incompatible requests")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    for (auto kind : {Kind::Lines, Kind::TriShell, Kind::WarpedQuads})
+    {
+        Fixture fixture(mpi, kind);
+        const int dimension = kind == Kind::Lines ? 2 : 3;
+        auto options = Options(mpi, dimension);
+        const auto serial = G::ReadBoundaryCGNSSerial(fixture.path, dimension, options.walls);
+        const std::string archive = fixture.path + ".h5";
+        // A smaller writer communicator exercises replay with a changed rank
+        // count; all ranks subsequently participate in the reader collective.
+        MPI_Comm writers = MPI_COMM_NULL;
+        MPI_Comm_split(mpi.comm, mpi.rank < std::min(2, mpi.size) ? 0 : MPI_UNDEFINED, mpi.rank, &writers);
+        if (writers != MPI_COMM_NULL)
+        {
+            const DNDS::MPIInfo writer(writers);
+            auto writerOptions = Options(writer, dimension);
+            const auto wall = G::ReadBoundaryCGNS(writer, fixture.path, writerOptions);
+            G::WriteBoundaryArchive(wall, archive);
+            MPI_Comm_free(&writers);
+        }
+        MPI_Barrier(mpi.comm);
+        if (mpi.rank == 0)
+            std::filesystem::remove(fixture.path);
+        MPI_Barrier(mpi.comm);
+        for (bool recut : {false, true})
+        {
+            options.repartition = recut;
+            const auto replay = G::ReadBoundaryArchive(mpi, archive, options);
+            CheckPartition(replay, mpi, options);
+            CHECK(replay.PhysicalDimension() == dimension);
+            CHECK(replay.GlobalPrimitiveCount() == serial.GlobalPrimitiveCount());
+            for (I row = 0; row < replay.Size(); ++row)
+            {
+                const auto primitive = replay.Primitive(row);
+                REQUIRE(primitive.id >= 0);
+                REQUIRE(primitive.id < serial.Size());
+                const auto expected = serial.Primitive(primitive.id);
+                CHECK(primitive.sourceElement == expected.sourceElement);
+                CHECK(primitive.sectionLabel == expected.sectionLabel);
+                CHECK(primitive.boundaryLabel == expected.boundaryLabel);
+                CHECK(primitive.bodyId == expected.bodyId);
+                CHECK(primitive.sourceType == expected.sourceType);
+                CHECK(primitive.piece == expected.piece);
+                CHECK(replay.Geometry(row).Coordinates().isApprox(serial.Geometry(primitive.id).Coordinates(), 0));
+                CHECK(replay.RepresentationError(row) == serial.RepresentationError(primitive.id));
+            }
+        }
+        auto invalid = options;
+        invalid.physicalDimension = dimension == 2 ? 3 : 2;
+        CHECK_THROWS(G::ReadBoundaryArchive(mpi, archive, invalid));
+        invalid = options;
+        invalid.walls[0].bodyId++;
+        CHECK_THROWS(G::ReadBoundaryArchive(mpi, archive, invalid));
+        CHECK_THROWS(G::ReadBoundaryArchive(mpi, archive + ".missing", options));
+        MPI_Barrier(mpi.comm);
+        if (mpi.rank == 0)
+            std::filesystem::remove(archive);
+    }
+}
+
+TEST_CASE("Bare wall archive rejects malformed metadata and absent wall group")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    Fixture fixture(mpi, Kind::Lines);
+    auto options = Options(mpi);
+    const auto wall = G::ReadBoundaryCGNS(mpi, fixture.path, options);
+    const std::string original = fixture.path + ".original.h5";
+    const std::string damaged = fixture.path + ".damaged.h5";
+    G::WriteBoundaryArchive(wall, original);
+    auto unchecked = std::make_shared<DNDS::Runtime::CommunicationContext>(mpi.comm, false);
+    auto mutation = DNDS::Runtime::CommunicationContext::Duplicate(mpi.comm);
+    for (int variant = 0; variant < 6; ++variant)
+    {
+        mutation->LocalStage([&]
+                             {
+            if (mpi.rank)
+                return;
+            std::filesystem::copy_file(original, damaged, std::filesystem::copy_options::overwrite_existing);
+            if (variant == 4)
+            {
+                const hid_t file = H5Fopen(damaged.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+                const hid_t group = H5Gopen2(file, "/wall/cell_labels", H5P_DEFAULT);
+                const hid_t width = H5Aopen(group, "row_width", H5P_DEFAULT);
+                const int64_t truncated = 5;
+                if (width < 0 || H5Awrite(width, H5T_NATIVE_INT64, &truncated) < 0)
+                    throw std::runtime_error("truncate wall label width failed");
+                H5Aclose(width);
+                H5Gclose(group);
+                H5Fclose(file);
+            }
+            else if (variant == 3)
+            {
+                const hid_t file = H5Fopen(damaged.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+                if (file < 0 || H5Ldelete(file, "wall", H5P_DEFAULT) < 0)
+                    throw std::runtime_error("remove wall group failed");
+                H5Fclose(file);
+            }
+            else
+                MutateWallMetadata(damaged, [variant](nlohmann::json &metadata)
+                                   {
+                    if (variant == 5) metadata["version"] = 8;
+                    if (variant == 0) metadata["role"] = "volume";
+                    if (variant == 1) metadata["labels"][0] = nlohmann::json::array({0});
+                    if (variant == 2) metadata["bodies"][0][5] = nlohmann::json::array({0}); }); });
+        CHECK_THROWS(G::ReadBoundaryArchive(mpi, damaged, options, unchecked));
+        MPI_Barrier(mpi.comm);
+    }
+    if (mpi.rank == 0)
+    {
+        std::filesystem::remove(original);
+        std::filesystem::remove(damaged);
     }
 }
 
@@ -191,7 +350,7 @@ TEST_CASE("Bare CGNS line patches form one body and retain unselected BC geometr
     const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
     Fixture fixture(mpi, Kind::Lines);
     auto options = Options(mpi);
-    for (auto distribution : {G::BoundaryDistribution::Even, G::BoundaryDistribution::ReaderOwned})
+    for (auto distribution : {G::BoundaryDistribution::Metis, G::BoundaryDistribution::Even, G::BoundaryDistribution::ReaderOwned})
     {
         options.distribution = distribution;
         const auto geometry = G::ReadBoundaryCGNS(mpi, fixture.path, options);
@@ -235,7 +394,7 @@ TEST_CASE("Bare CGNS line patches form one body and retain unselected BC geometr
             CHECK(geometry.RepresentationError(row) == 0);
             CHECK(geometry.Geometry(row).Coordinates().row(2).isZero());
         }
-        auto mutableAlias = geometry.Coordinates();
+        auto mutableAlias = geometry.CellLabels();
         CHECK_THROWS(mutableAlias.Write());
         if (mpi.rank == options.readerRank)
         {
@@ -325,6 +484,26 @@ TEST_CASE("Bare CGNS shell preserves nonzero Z and represents Quad4 with four ce
                 }
             }
         }
+    }
+}
+
+TEST_CASE("Even wall distribution partitions source quads before splitting")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    Fixture fixture(mpi, Kind::WarpedQuads);
+    auto options = Options(mpi, 3);
+    options.distribution = G::BoundaryDistribution::Even;
+    const auto geometry = G::ReadBoundaryCGNS(mpi, fixture.path, options);
+    CheckPartition(geometry, mpi, options);
+    const I cells = 6;
+    const I local = cells / mpi.size + (mpi.rank < cells % mpi.size);
+    const I begin = (cells / mpi.size) * mpi.rank + std::min(I(mpi.rank), cells % mpi.size);
+    CHECK(geometry.Size() == 4 * local);
+    for (I row = 0; row < geometry.Size(); ++row)
+    {
+        const auto primitive = geometry.Primitive(row);
+        CHECK(primitive.sourceElement >= begin + 1);
+        CHECK(primitive.sourceElement <= begin + local);
     }
 }
 

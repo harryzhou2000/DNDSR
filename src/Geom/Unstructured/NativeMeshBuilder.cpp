@@ -1,4 +1,5 @@
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
+#include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "Geom/Connectivity/NativePeriodicMatch.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 
@@ -498,6 +499,28 @@ namespace DNDS::Geom
             relation(MeshRelation::NodeCells, nodeCells);
             relation(MeshRelation::NodeBoundaries, nodeBoundaries);
             return result; });
+        if (input.dimension == 1)
+        {
+            // Only the first two slots are vertices, for both Line2 and Line3.
+            // Canonical endpoint IDs already identify periodic counterparts.
+            auto endpoints = LocalStage(input.cells, "line endpoint incidences", [&]
+                                        {
+                auto rows = input.cellNodes.Read();
+                auto values = Runtime::BuildArrayRows<index>(input.cells.NumOwned(), [](size_t) { return 2; },
+                    [&](size_t row, auto out) { std::copy_n(rows.BorrowRow(row).begin(), 2, out.begin()); }, 2);
+                return MeshAdjacency(Adj::Cell2Node, input.cells, nodes, std::move(values)); });
+            auto incident = AdjacencyRegistry::Inverse(endpoints.Read(), mpi);
+            if (anyNodeGhost)
+            {
+                EntityGhostMapping route(nodes);
+                auto ghost = route.TransferRows(nodes, incident.Owned(), Runtime::ElementSchema::Arithmetic<index>());
+                incident = MeshAdjacency::WithGhostValues(incident.Kind(), nodes, input.cells, incident.Owned(), std::move(ghost));
+            }
+            data.LocalStage(mpi, [&]
+                            {
+                auto neighbors = AdjacencyRegistry::Compose(endpoints.Read(), incident.Read(), true);
+                data.namedRelations.emplace(LineEndpointNeighbors(), neighbors.Owned()); });
+        }
         data.coords = input.coordinates;
         if (input.periodic)
         {

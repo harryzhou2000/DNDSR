@@ -1,6 +1,8 @@
 #pragma once
+#include "Geom/Setup/QueryRound.hpp"
 
 #include "Sfc.hpp"
+#include "ConstructionPolicy.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include <cmath>
@@ -67,7 +69,8 @@ namespace DNDS::Geom::DyadicTree
         uint64_t generation = 0;
         TreeQueryCounters counters;
         /// Separate directory fanout from the variable-size answer payload.
-        Setup::ExchangeCounters requests, replies;
+        Setup::ExchangeCounters requests, replies, controls;
+        uint64_t rounds = 0, peakQueuedBytes = 0;
         uint64_t localOnly = 0;
     };
 
@@ -98,6 +101,7 @@ namespace DNDS::Geom::DyadicTree
         uint64_t peakLocalLeaves = 0;
         TreeQueryCounters queries;
         Setup::ExchangeCounters migration;
+        std::vector<ConstructionRound> constructionRounds;
     };
 
     template <int dim>
@@ -296,190 +300,174 @@ namespace DNDS::Geom::DyadicTree
             emit(LocateOwnedCode(Codec().Encode(point)));
         }
 
-        LeafQueryResult<dim> Query(const std::vector<LatticeBox<dim>> &boxes, bool points) const
+        LeafQueryResult<dim> Query(const std::vector<LatticeBox<dim>> &boxes, bool points,
+                                   size_t requestBytes = 8u << 20, size_t replyBytes = 8u << 20) const
         {
-            constexpr size_t requestWidth = 2 * dim + 3, replyWidth = dim + 5;
-            using Request = std::array<uint64_t, requestWidth>;
-            using Reply = std::array<uint64_t, replyWidth>;
+            constexpr size_t width = 2 * dim + 2, hitWords = dim + 2;
+            using Packet = std::pair<int, std::array<uint64_t, width>>;
             const auto &context = Context();
-            Setup::AgreeControl(context, std::array<uint64_t, 3>{dim, Generation(), points ? 1u : 2u});
-            std::vector<Request> records;
-            std::vector<std::vector<index>> destinations;
-            // Each worker owns a contiguous query interval. Maintain the
-            // original destination and hit order without concurrent appends
-            // or a second traversal. MPI and the rank directory stay shared.
-            struct Batch
-            {
-                size_t first = 0, localOnly = 0;
-                TreeQueryCounters counts;
-                std::vector<std::pair<int, index>> remote;
-                std::vector<index> hits;
-                std::vector<size_t> offsets;
-            };
-            std::vector<Batch> batches;
+            Setup::AgreeControl(context, std::array<uint64_t, 5>{dim, Generation(), points, requestBytes, replyBytes});
+            context->Preflight(replyBytes / 8 >= hitWords + 1, "tree reply cannot carry one leaf");
+            const size_t chunk = points ? 1 : std::min<size_t>(32, (replyBytes / 8 - 1) / hitWords);
             LeafQueryResult<dim> result;
             result.sourcePublication = _state;
             result.generation = Generation();
+            Setup::RoundCounters stats;
+            std::vector<std::vector<LeafLocation<dim>>> rows;
             context->LocalStage([&]
-                                {
-                records.resize(boxes.size());
-                destinations.resize(size_t(Size()));
-                const int parts = int(std::min<size_t>(OMP::DistributedThreads(), 1 + boxes.size()/2048));
-                batches.resize(size_t(parts));
-                OMP::ForSetupRowsWithThreads(0, parts, parts, [&](index part)
+                                { rows.resize(boxes.size()); });
+            // Bound the peer queue even when every box touches the entire
+            // communicator. Processing local hits never requires a packet.
+            struct Batch
+            {
+                TreeQueryCounters counts;
+                uint64_t localOnly = 0;
+                std::vector<std::pair<int, size_t>> remote;
+            };
+            std::vector<Batch> batches;
+            size_t first = 0, part = 0, offset = 0;
+            std::vector<Packet> resume;
+            const auto next = [&]() -> std::optional<Packet>
+            {
+                if (!resume.empty())
                 {
-                    auto &batch = batches[size_t(part)];
-                    const size_t chunk = boxes.size() / parts;
-                    batch.first = chunk * part;
-                    const size_t end = part + 1 == parts ? boxes.size() : batch.first + chunk;
-                    batch.offsets.reserve(end - batch.first + 1);
-                    batch.offsets.push_back(0);
-                    std::vector<int> peers;
-                    for (size_t query = batch.first; query < end; ++query)
-                    {
-                        ValidateBox(boxes[query]);
-                        auto &record = records[query];
-                        record[0] = Generation(); record[1] = query; record[2] = points;
-                        for (int axis = 0; axis < dim; ++axis)
-                        {
-                            record[3 + axis] = boxes[query].lower[axis];
-                            record[3 + dim + axis] = boxes[query].upper[axis];
-                        }
-                        peers.clear();
-                        if (points)
-                        {
-                            std::array<uint32_t, dim> point{};
-                            for (int axis = 0; axis < dim; ++axis)
-                            {
-                                DNDS_check_throw_info(boxes[query].lower[axis] < Topology().LatticeSize(), "point outside half-open root");
-                                point[axis] = uint32_t(boxes[query].lower[axis]);
-                            }
-                            peers.push_back(Directory().Owner(Codec().Encode(point)));
-                        }
-                        else
-                            RouteBox(Topology().Root(), boxes[query], peers, batch.counts);
-                        batch.localOnly += peers.size() == 1 && peers.front() == Rank();
-                        for (int peer : peers)
-                            if (peer != Rank()) batch.remote.emplace_back(peer, index(query));
-                            else
-                            {
-                                auto emit = [&](index row) { batch.hits.push_back(row); };
-                                VisitQuery(boxes[query], points, emit, batch.counts);
-                            }
-                        batch.offsets.push_back(batch.hits.size());
-                    }
-                });
-                for (const auto &batch : batches)
-                {
-                    result.localOnly += batch.localOnly;
-                    result.counters.localNodeVisits += batch.counts.localNodeVisits;
-                    result.counters.routeNodeVisits += batch.counts.routeNodeVisits;
-                    result.counters.servedQueries += batch.counts.servedQueries;
-                    for (const auto &[peer, query] : batch.remote)
-                        destinations[size_t(peer)].push_back(query);
-                } });
-            const auto requested = Setup::ExchangeRecords(context, records, destinations);
-            result.requests = requested.counters;
-            result.counters.exchange += requested.counters;
-            std::vector<Reply> replies;
-            std::vector<std::vector<index>> replyDestinations;
-            context->LocalStage([&]
-                                {
-                replyDestinations.resize(size_t(Size()));
-                auto read = requested.rows.Read();
-                for (int origin = 0; origin < Size(); ++origin)
-                    for (index row = requested.sourceOffsets[size_t(origin)]; row < requested.sourceOffsets[size_t(origin) + 1]; ++row)
-                    {
-                        const auto request = read.BorrowRow(row);
-                        DNDS_check_throw_info(request[0] == Generation() && request[2] == uint64_t(points), "stale or mismatched tree query phase");
-                        LatticeBox<dim> box;
-                        for (int axis = 0; axis < dim; ++axis)
-                        { box.lower[axis] = request[3 + axis]; box.upper[axis] = request[3 + dim + axis]; }
-                        ValidateBox(box);
-                        uint64_t count = 0;
-                        auto emit = [&](index ownedRow)
-                        {
-                            const auto key = OwnedNode(ownedRow);
-                            Reply reply{};
-                            reply[0] = Generation(); reply[1] = request[1]; reply[2] = 0;
-                            reply[3] = uint64_t(ownedRow); reply[4] = key.level;
-                            for (int axis = 0; axis < dim; ++axis) reply[5 + axis] = key.anchor[axis];
-                            replyDestinations[size_t(origin)].push_back(index(replies.size()));
-                            replies.push_back(reply); ++count;
-                        };
-                        VisitQuery(box, points, emit, result.counters);
-                        Reply complete{};
-                        complete[0] = Generation(); complete[1] = request[1]; complete[2] = 1; complete[3] = count;
-                        replyDestinations[size_t(origin)].push_back(index(replies.size()));
-                        replies.push_back(complete);
-                    } });
-            const auto received = Setup::ExchangeRecords(context, replies, std::move(replyDestinations));
-            result.replies = received.counters;
-            result.counters.exchange += received.counters;
-            context->LocalStage([&]
-                                {
-                const auto read = received.rows.Read();
-                std::vector<size_t> sizes(boxes.size(), 0), cursor(boxes.size(), 0);
-                for (const auto &batch : batches)
-                    for (size_t q = 0; q + 1 < batch.offsets.size(); ++q)
-                        sizes[batch.first + q] = batch.offsets[q + 1] - batch.offsets[q];
-                for (int peer = 0; peer < Size(); ++peer)
-                {
-                    size_t completed = 0;
-                    uint64_t count = 0;
-                    for (index row = received.sourceOffsets[size_t(peer)]; row < received.sourceOffsets[size_t(peer) + 1]; ++row)
-                    {
-                        const auto reply = read.BorrowRow(row);
-                        DNDS_check_throw_info(reply[0] == Generation() && completed < destinations[size_t(peer)].size() &&
-                            reply[1] == uint64_t(destinations[size_t(peer)][completed]), "unexpected tree query response");
-                        if (reply[2] == 1)
-                        {
-                            DNDS_check_throw_info(reply[3] == count && (!points || count == 1), "incomplete tree query response");
-                            ++completed; count = 0;
-                        }
-                        else
-                        {
-                            DNDS_check_throw_info(reply[2] == 0 && reply[3] < _state->rankExtents[size_t(peer)][2], "invalid tree response owner row");
-                            ++sizes[size_t(reply[1])]; ++count;
-                        }
-                    }
-                    DNDS_check_throw_info(completed == destinations[size_t(peer)].size() && !count, "missing tree query completion");
+                    auto packet = resume.back();
+                    resume.pop_back();
+                    return packet;
                 }
-                result.leaves = Runtime::Array<LeafLocation<dim>>(Runtime::RowLayout::Ragged(sizes));
-                auto write = result.leaves.Write();
-                for (int peer = 0; peer < Size(); ++peer)
+                for (;;)
                 {
-                    if (peer == Rank())
+                    while (part < batches.size())
                     {
-                        const auto view = write.View();
-                        OMP::ForSetupRowsWithThreads(0, index(batches.size()), int(batches.size()), [&](index part)
+                        auto &remote = batches[part].remote;
+                        if (offset < remote.size())
                         {
-                            const auto &batch = batches[size_t(part)];
-                            for (size_t row = 0; row + 1 < batch.offsets.size(); ++row)
-                            {
-                                const size_t q = batch.first + row;
-                                for (size_t i = batch.offsets[row]; i < batch.offsets[row+1]; ++i)
-                                    view(q, cursor[q]++) = {OwnedNode(batch.hits[i]), peer, batch.hits[i]};
-                            }
-                        });
-                    }
-                    for (index row = received.sourceOffsets[size_t(peer)]; row < received.sourceOffsets[size_t(peer) + 1]; ++row)
-                    {
-                        const auto reply = read.BorrowRow(row);
-                        if (reply[2]) continue;
-                        LeafLocation<dim> location;
-                        DNDS_check_throw_info(reply[4] <= Topology().Height(), "invalid reply level");
-                        location.key.level = uint8_t(reply[4]);
-                        for (int axis = 0; axis < dim; ++axis)
-                        {
-                            DNDS_check_throw_info(reply[5 + axis] < Topology().LatticeSize(), "invalid reply coordinate");
-                            location.key.anchor[axis] = uint32_t(reply[5 + axis]);
+                            const auto [peer, q] = remote[offset++];
+                            Packet packet{peer, {}};
+                            std::copy_n(boxes[q].lower.begin(), dim, packet.second.begin());
+                            std::copy_n(boxes[q].upper.begin(), dim, packet.second.begin() + dim);
+                            packet.second[2 * dim] = q;
+                            return packet;
                         }
-                        Topology().Validate(location.key);
-                        location.owner = peer; location.local = index(reply[3]);
-                        write.View()(index(reply[1]), index(cursor[size_t(reply[1])]++)) = location;
+                        ++part;
+                        offset = 0;
                     }
-                } });
+                    if (first == boxes.size())
+                        return {};
+                    const size_t count = std::min(boxes.size() - first, std::max<size_t>(1, requestBytes / sizeof(Packet) / Size()));
+                    const int parts = int(std::min<size_t>(OMP::DistributedThreads(), 1 + count / 2048));
+                    batches.clear();
+                    batches.resize(parts);
+                    OMP::ForSetupRowsWithThreads(0, parts, parts, [&](index worker)
+                                                 {
+                        auto &batch=batches[worker];
+                        std::vector<int> peers;
+                        for(size_t q=first+count*worker/parts;q<first+count*(worker+1)/parts;++q)
+                        {
+                            const auto &box=boxes[q];
+                            ValidateBox(box);
+                            peers.clear();
+                            if(points)
+                            {
+                                std::array<uint32_t,dim> point{};
+                                for(int d=0;d<dim;++d)
+                                {
+                                    DNDS_check_throw_info(box.lower[d]<Topology().LatticeSize(),"point outside half-open root");
+                                    point[d]=uint32_t(box.lower[d]);
+                                }
+                                peers.push_back(Directory().Owner(Codec().Encode(point)));
+                            }
+                            else RouteBox(Topology().Root(),box,peers,batch.counts);
+                            batch.localOnly+=peers.size()==1 && peers.front()==Rank();
+                            for(int peer:peers)
+                            {
+                                if(peer!=Rank())batch.remote.emplace_back(peer,q);
+                                else
+                                {
+                                    auto emit=[&](index row){rows[q].push_back({OwnedNode(row),peer,row});};
+                                    VisitQuery(box,points,emit,batch.counts);
+                                }
+                            }
+                        } });
+                    for (const auto &batch : batches)
+                    {
+                        result.localOnly += batch.localOnly;
+                        result.counters.localNodeVisits += batch.counts.localNodeVisits;
+                        result.counters.routeNodeVisits += batch.counts.routeNodeVisits;
+                        result.counters.servedQueries += batch.counts.servedQueries;
+                    }
+                    first += count;
+                    part = 0;
+                }
+            };
+            Setup::PullRows<width>(context, requestBytes, replyBytes, 1 + chunk * hitWords, next, [&](const uint64_t *p, std::vector<uint64_t> &reply)
+                                   {
+                    LatticeBox<dim> box;
+                    std::copy_n(p,dim,box.lower.begin());
+                    std::copy_n(p+dim,dim,box.upper.begin());
+                    ValidateBox(box);
+                    const auto firstRow=p[2*dim+1];
+                    reply.push_back(0);
+                    auto emit=[&](index row){
+                        if(reply[0])return;
+                        if(reply.size()==1+chunk*hitWords)
+                        {
+                            reply[0]=uint64_t(row);
+                            return;
+                        }
+                        const auto key=OwnedNode(row);
+                        reply.push_back(uint64_t(row));
+                        reply.push_back(key.level);
+                        reply.insert(reply.end(),key.anchor.begin(),key.anchor.end());
+                    };
+                    if(points)VisitQuery(box,true,emit,result.counters);
+                    else
+                    {
+                        DNDS_check_throw_info(firstRow<=_state->starts.size(),"tree continuation outside owner range");
+                        auto keep=[&](const Key &){return !reply[0];};
+                        ++result.counters.servedQueries;
+                        SearchFilteredLocal<false>(Topology().Root(),box,firstRow,_state->starts.size(),keep,emit,result.counters);
+                    } }, [&](int peer, const auto &request, auto reply)
+                                   {
+                    DNDS_check_throw_info(reply.size() && (reply.size()-1)%hitWords==0 &&
+                        (!points || (reply.size()==hitWords+1 && !reply[0])),"incomplete tree response");
+                    auto &output=rows.at(request[2*dim]);
+                    for(size_t j=1;j<reply.size();j+=hitWords)
+                    {
+                        DNDS_check_throw_info(reply[j]<_state->rankExtents[peer][2] && reply[j+1]<=Topology().Height(),"invalid tree owner row");
+                        Key key;
+                        key.level=uint8_t(reply[j+1]);
+                        for(int axis=0;axis<dim;++axis)
+                        {
+                            DNDS_check_throw_info(reply[j+2+axis]<Topology().LatticeSize(),"invalid reply coordinate");
+                            key.anchor[axis]=uint32_t(reply[j+2+axis]);
+                        }
+                        Topology().Validate(key);
+                        output.push_back({key,peer,index(reply[j])});
+                    }
+                    if(reply[0])
+                    {
+                        DNDS_check_throw_info(reply[0]>request.back(),"tree continuation did not advance");
+                        resume.push_back({peer,request});
+                        resume.back().second.back()=reply[0];
+                    } }, stats);
+            result.requests = stats.requests;
+            result.replies = stats.replies;
+            result.controls = stats.controls;
+            result.rounds = stats.rounds;
+            result.peakQueuedBytes = std::max(stats.peakQueuedBytes, stats.peakReplyBytes);
+            result.counters.exchange += stats.requests;
+            result.counters.exchange += stats.replies;
+            result.counters.exchange += stats.controls;
+            context->LocalStage([&]
+                                { result.leaves = Runtime::BuildArrayRows<LeafLocation<dim>>(rows.size(), [&](size_t i)
+                                                                                             { return rows[i].size(); }, [&](size_t i, auto dst)
+                                                                                             {
+                        auto &hits=rows[i];
+                        std::sort(hits.begin(),hits.end(),[](const auto &a,const auto &b){
+                            return std::tie(a.owner,a.local)<std::tie(b.owner,b.local);
+                        });
+                        std::copy(hits.begin(),hits.end(),dst.begin()); }); });
             return result;
         }
 
@@ -1008,9 +996,12 @@ namespace DNDS::Geom::DyadicTree
 
         DistributedDyadicTree Balance(BalanceMode mode, unsigned maxRounds, BalanceCounters *counters = nullptr,
                                       bool redistributeRounds = false, unsigned periodicMask = 0,
-                                      LeafFaceContacts<dim> *faces = nullptr, size_t probeBudget = 65536) const
+                                      LeafFaceContacts<dim> *faces = nullptr, size_t probeBudget = 65536,
+                                      const ConstructionPolicy &policy = {}) const
         {
             Setup::AgreeControl(Context(), std::array<uint64_t, 6>{dim, Generation(), 8, maxRounds, redistributeRounds, uint64_t(mode)});
+            if (redistributeRounds)
+                policy.Validate(*this);
             auto current = *this;
             BalanceCounters measured;
             measured.mode = mode;
@@ -1032,16 +1023,10 @@ namespace DNDS::Geom::DyadicTree
                 Context()->Preflight(round < maxRounds, "tree balance did not converge within the declared round budget");
                 measured.localRefinements += changes;
                 ++measured.rounds;
-                current = current.RefineOwned(refine);
+                current = redistributeRounds ? ConstructionSplit(current, refine, policy, measured.migration, measured.constructionRounds) : current.RefineOwned(refine);
                 measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(current.OwnedCount()));
                 if (redistributeRounds)
-                {
-                    std::vector<double> weights;
-                    Context()->LocalStage([&]
-                                          { weights.assign(size_t(current.OwnedCount()), 1.); });
-                    current = current.Repartition(current.WeightedCuts(weights), nullptr, &measured.migration);
-                    measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, uint64_t(current.OwnedCount()));
-                }
+                    measured.peakLocalLeaves = std::max(measured.peakLocalLeaves, measured.constructionRounds.back().peak);
             }
         }
 
@@ -1076,7 +1061,11 @@ namespace DNDS::Geom::DyadicTree
             }
             return box;
         }
-        LeafQueryResult<dim> IntersectBoxes(const std::vector<LatticeBox<dim>> &boxes) const { return Query(boxes, false); }
+        LeafQueryResult<dim> IntersectBoxes(const std::vector<LatticeBox<dim>> &boxes,
+                                            size_t requestBytes = 8u << 20, size_t replyBytes = 8u << 20) const
+        {
+            return Query(boxes, false, requestBytes, replyBytes);
+        }
         /// Raw noncollective query using the replicated SFC directory. The
         /// predicate must return false only when the represented closed node
         /// cannot meet the query; true means possible, not complete coverage.

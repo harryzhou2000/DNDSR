@@ -78,6 +78,7 @@ snapping and nonlinear checkpoints.
 | Mesh ownership, relation semantics, construction closure and ghost assembly | [Mesh connectivity and construction](architecture/MeshConnectivity.md) |
 | Single-root integer topology and Morton/Hilbert codes | [Dyadic tree geometry](architecture/DyadicTree.md) |
 | Adaptive Cartesian leaf mesh, split faces and CPU FV views | [Cartesian tree mesh](architecture/CartesianTreeMesh.md) |
+| Distributed wall archives, passive sources, construction cuts and material wall search | [Cartesian construction](guides/cartesian_construction.md) |
 | Independent analytic size fields and conservative region queries | [Analytic sizing](architecture/AnalyticSizing.md) |
 | Bare-BC CGNS selection and distributed surface ownership | [Boundary geometry](architecture/BoundaryGeometry.md) |
 | Root-frame polynomial moments and derivative transforms | [Cartesian polynomial arithmetic](architecture/CartesianPolynomial.md) |

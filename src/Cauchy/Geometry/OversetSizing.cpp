@@ -1,4 +1,5 @@
 #include "TreeOversetRuntime.hpp"
+#include "Geom/Cartesian/MaterialSizing.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
 
 namespace DNDS::Cauchy
@@ -73,7 +74,7 @@ namespace DNDS::Cauchy
         const auto &mesh = Settings(config, group.background).mesh;
         auto posed = PosedBackgroundSizing(config, time);
         const bool native = !legacy && group.foregroundSizing;
-        if (!native && !posed && !extra.size)
+        if (!native && !posed && !extra.size && mesh.cartesian.meshSizeSources.empty())
             return {};
         const auto &cart = posed ? *posed : mesh.cartesian;
         auto result = extra.size;
@@ -86,6 +87,7 @@ namespace DNDS::Cauchy
             size.settings.maximumLevel = cart.maximumLevel;
             size.settings.balanceRoundLimit = cart.maximumLevel + 1;
             size.settings.balanceMode = Geom::Cartesian::StaticBalance(cart);
+            Geom::Cartesian::ConfigureConstruction(size.settings, cart);
         }
         else
         {
@@ -95,7 +97,7 @@ namespace DNDS::Cauchy
         if (native)
             for (const auto &body : group.foreground)
                 result->foreground.push_back({body.sizeMultiplier, body.sizePadding,
-                                              body.sizeField == "diameter" ? std::string{} : body.sizeField});
+                                              body.sizeField == "diameter" && !body.averageMinPasses ? std::string{} : body.sizeField});
         if (mesh.dimension == 2)
             AddRegionalField<2>(*result, cart);
         else

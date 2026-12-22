@@ -1,0 +1,39 @@
+#pragma once
+#include "DistributedSizeField.hpp"
+#include "SourceMotion.hpp"
+#include "CartesianMeshSettings.hpp"
+
+namespace DNDS::Geom::Cartesian
+{
+    /// Same material field for passive sources and fitted foreground meshes.
+    /// A supplied scalar replaces the metric before smoothing.
+    ssp<EntityField<real>> PrepareMaterialSize(UnstructuredMesh &mesh, const std::string &metric,
+                                               int averageMinPasses, const EntityField<real> *supplied = nullptr);
+
+    void ConfigureConstruction(SizeUpdateSettings &target, const CartesianInput::CartesianMeshSettings &input);
+
+    /// Rank-zero trace of globally agreed decisions, enabled by the
+    /// Cartesian setup profile. No collective or solver-side logging policy.
+    void ReportConstruction(const char *phase, const CartesianInput::CartesianMeshSettings &input,
+                            const SizeUpdateCounters &counters, int rank);
+
+    class PreparedMeshSizing
+    {
+        struct Entry
+        {
+            CartesianInput::CartesianMeshSourceSettings settings;
+            ssp<UnstructuredMesh> mesh;
+            ssp<const UnstructuredMeshState> state;
+            ssp<EntityField<real>> sizes;
+            real radius = 0;
+        };
+        std::vector<Entry> _entries;
+        std::string _revision;
+
+    public:
+        PreparedMeshSizing(int dim, const CartesianInput::CartesianMeshSettings &settings,
+                           const ssp<Runtime::CommunicationContext> &context);
+        const std::string &Revision() const { return _revision; }
+        std::vector<SizeContribution> Contributions(const SourceMotion &motion = {}) const;
+    };
+}

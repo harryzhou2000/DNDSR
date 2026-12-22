@@ -1,3 +1,6 @@
+#include <cstdlib>
+#include "BackgroundConstruction.hpp"
+#include "Geom/Cartesian/MaterialSizing.hpp"
 #include "TreeOversetRuntime.hpp"
 #include "OversetResume.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
@@ -56,7 +59,7 @@ namespace DNDS::Cauchy
             std::vector<int> result;
             if (domain.equation.rans.model != "none")
                 for (const auto &[zone, bc] : domain.boundaries)
-                    if (bc.kind == "noSlipWall")
+                    if (bc.kind == "noSlipWall" || (domain.mesh.includeSlipWallDistance && bc.kind == "slipWall"))
                         result.push_back(std::stoi(zone));
             SortUnique(result);
             return result;
@@ -70,7 +73,7 @@ namespace DNDS::Cauchy
             const bool rans = domain.equation.rans.model != "none";
             if (!settings.wallZones.empty())
             {
-                auto field = O::MaterialWallDistance::Prepare(mesh, dim, {settings.domain, settings.wallZones, NumericalWalls(domain), settings.wallDistanceArchive, settings.wallDistanceSource == "archive", settings.nodalDistanceError});
+                auto field = O::MaterialWallDistance::Prepare(mesh, dim, {settings.domain, settings.wallZones, NumericalWalls(domain), settings.wallDistanceArchive, settings.wallDistanceSource == "archive", settings.nodalDistanceError, domain.mesh.wallSearch, domain.mesh.wallDistExecution});
                 if (rans)
                     mesh.PublishNodeWallDist(std::move(field.numerical));
                 return std::move(field.nodal);
@@ -111,8 +114,6 @@ namespace DNDS::Cauchy
             const auto nodes = mesh->Entities(Geom::EntityKind::Node);
             const auto cells = mesh->Entities(Geom::EntityKind::Cell);
             R::Array<real> error(R::RowLayout::Dense(cells.NumOwned(), 1));
-            const bool useChord = settings.sizeField == "minimumChord";
-            R::Array<real> sizes(R::RowLayout::Dense(useChord ? cells.NumOwned() : 0, 1));
             std::vector<index> counts(settings.wallZones.size() + settings.farZones.size());
             R::CommunicationDetail::LocalStage(comm, true, [&]
                                                {
@@ -120,23 +121,18 @@ namespace DNDS::Cauchy
                 const auto lease = mesh->AcquireRead(requirements);
                 const auto view = lease.HostView();
                 auto e = error.Write();
-                auto h = sizes.Write();
                 const Geom::tPoint seed = Eigen::Map<const Geom::tPoint>(settings.solidPoint.data());
                 for (index cell = 0; cell < cells.NumOwned(); ++cell)
                 {
                     Geom::tSmallCoords coords;
                     view.GetCoordsOnCell(cell, coords);
                     real diameter2 = 0;
-                    real shortest2 = std::numeric_limits<real>::infinity();
                     for (index a = 0; a < coords.cols(); ++a)
                         for (index b = 0; b < a; ++b)
                         {
                             const auto chord2 = (coords.col(a) - coords.col(b)).squaredNorm();
                             diameter2 = std::max(diameter2, chord2);
-                            shortest2 = std::min(shortest2, chord2);
                         }
-                    if (useChord)
-                        h.View()(cell, 0) = std::sqrt(shortest2);
                     // For nonnegative P1 weights, the weighted mean squared
                     // radius equals half the mean squared pairwise distance.
                     e.View()(cell, 0) = hasWall ? std::sqrt(.5 * diameter2) : 0;
@@ -164,8 +160,9 @@ namespace DNDS::Cauchy
             result.mesh = mesh;
             result.fields.Add(*mesh, "distance", Geom::EntityKind::Node, std::make_shared<Geom::EntityField<real>>(nodes, nodal));
             result.fields.Add(*mesh, "error", Geom::EntityKind::Cell, std::make_shared<Geom::EntityField<real>>(cells, error));
-            if (useChord)
-                result.fields.Add(*mesh, settings.sizeField, Geom::EntityKind::Cell, std::make_shared<Geom::EntityField<real>>(cells, sizes));
+            if (settings.sizeField != "diameter" || settings.averageMinPasses)
+                result.fields.Add(*mesh, settings.sizeField, Geom::EntityKind::Cell,
+                                  CT::PrepareMaterialSize(*mesh, settings.sizeField, settings.averageMinPasses));
             return result;
         }
 
@@ -197,6 +194,18 @@ namespace DNDS::Cauchy
             std::vector<std::vector<int32_t>> farZones;
             std::shared_ptr<const Frame> current;
             bool legacySizing = false;
+            int backgroundRanks = 0;
+            ssp<const CT::PreparedMeshSizing> passive;
+            std::string materialRevision;
+
+            void AddPassive(const SimulationConfig &config, real begin, real end, O::BackgroundSizeUpdate &size) const
+            {
+                size.settings.construction.eligibleRanks = backgroundRanks;
+                O::RunForegroundDomain(context, bool(passive), [&]
+                                       {
+                    const auto caps=passive->Contributions(ForegroundSourceMotion(config,begin,end));
+                    size.owned.insert(size.owned.end(),caps.begin(),caps.end()); }, "another BG rank rejected passive sizing");
+            }
             using Coverage = Geom::WallDistanceSampling::Coverage;
             std::shared_ptr<std::optional<Coverage>> distanceCoverage = std::make_shared<std::optional<Coverage>>();
 
@@ -241,8 +250,8 @@ namespace DNDS::Cauchy
                     const auto &group = *config.TreeOverset();
                     Json policies = Json::array();
                     for (const auto &fg : group.foreground)
-                        policies.push_back({{"domain", fg.domain}, {"field", fg.sizeField}, {"multiplier", fg.sizeMultiplier}, {"padding", fg.sizePadding}, {"displacement", fg.displacement}});
-                    header["sizing"] = {{"foregroundSizing", group.foregroundSizing}, {"sources", std::move(policies)}, {"forceIntervalCuts", group.forceIntervalCuts}};
+                        policies.push_back({{"domain", fg.domain}, {"field", fg.sizeField}, {"averageMinPasses", fg.averageMinPasses}, {"multiplier", fg.sizeMultiplier}, {"padding", fg.sizePadding}, {"displacement", fg.displacement}});
+                    header["sizing"] = {{"version", 2}, {"passive", materialRevision}, {"foregroundSizing", group.foregroundSizing}, {"sources", std::move(policies)}, {"forceIntervalCuts", group.forceIntervalCuts}};
                 }
                 return header;
             }
@@ -631,10 +640,7 @@ namespace DNDS::Cauchy
                                     {
                     size = ResolveOversetSizing(config, acceptedTime, epoch.Id()+2, request, legacySizing);
                     DNDS_check_throw_info(!request.partition || group.placement == "weightedSFC",
-                                          "joint partition control requires weightedSFC placement");
-                    DNDS_check_throw_info(!size || !size->settings.redistributeRefinement ||
-                                          placement.Group(ids.back()).ranks.size() == ranks.size(),
-                                          "refinement redistribution requires all coupling ranks in the background"); });
+                                          "joint partition control requires weightedSFC placement"); });
                 const auto begin = current->end, end = real(epoch.Id() + 2) * group.motionInterval;
                 if (group.motionInterval > 0)
                 {
@@ -642,6 +648,8 @@ namespace DNDS::Cauchy
                     CheckSamples(config, begin);
                     CheckSamples(config, end);
                 }
+                if (size && !request.replaceSizing)
+                    AddPassive(config, begin, end, *size);
                 const auto motion = group.motionInterval > 0 ? Motion(config, begin, end) : epoch.Motion().Bodies();
                 auto prepared = manager.PrepareNext(motion, epoch.Motion().EndTimeId() + 1, size, request.partition);
                 auto next = std::make_shared<Frame>(Frame{Active::Build(prepared.Candidate(), farZones), current->bg, begin, end, {}});
@@ -701,19 +709,7 @@ namespace DNDS::Cauchy
 
             // BG owners form the ordered prefix. Absent domains contribute
             // zero cells. Translate every result back to control ranks once.
-            auto ranks = placement.Group(background).ranks;
-            std::vector<int> position(placement.Size(), -1);
-            for (size_t r = 0; r < ranks.size(); ++r)
-                position[ranks[r]] = int(r);
-            for (int rank = 0; rank < placement.Size(); ++rank)
-                if (position[rank] < 0)
-                {
-                    position[rank] = int(ranks.size());
-                    ranks.push_back(rank);
-                }
-            MPI_Comm ordered = MPI_COMM_NULL;
-            MPI_Comm_split(placement.Control(), 0, position[placement.Rank()], &ordered);
-            const auto context = R::CommunicationContext::Adopt(ordered);
+            auto [ranks, context] = BackgroundOrdering(placement, background);
             using Tree = DT::DistributedDyadicTree<dim>;
             std::optional<CartesianDomainSource<dim>> bg;
             struct Description
@@ -788,6 +784,23 @@ namespace DNDS::Cauchy
                 { return rule.Sites(cell); };
             }
             auto owner = std::make_unique<RuntimeOwner<dim>>(context);
+            owner->backgroundRanks = int(placement.Group(background).ranks.size());
+            const auto &cart = config.Domains()[background].settings.mesh.cartesian;
+            if (!cart.meshSizeSources.empty())
+            {
+                O::RunForegroundDomain(context, bool(bg), [&]
+                                       {
+                    owner->passive=std::make_shared<CT::PreparedMeshSizing>(dim,cart,bg->space.Mesh().Topology().Context());
+                    owner->materialRevision=owner->passive->Revision(); }, "failed to read passive BG sizing");
+                const auto comm = context->Communicator();
+                uint64_t length = owner->materialRevision.size();
+                MPI_Bcast(&length, 1, MPI_UINT64_T, 0, comm);
+                context->LocalStage([&]
+                                    {
+                    DNDS_check_throw_info(length<=INT_MAX,"passive material revision too large");
+                    owner->materialRevision.resize(length); });
+                MPI_Bcast(owner->materialRevision.data(), int(length), MPI_CHAR, 0, comm);
+            }
             owner->ids = std::move(ids);
             owner->ranks = std::move(ranks);
             owner->farZones = std::move(farZones);
@@ -800,6 +813,13 @@ namespace DNDS::Cauchy
                                     {
                     const auto &header=resume->header;
                     owner->legacySizing = !header.contains("sizing");
+                    if(owner->legacySizing || !header.at("sizing").contains("version"))
+                    {
+                        DNDS_check_throw_info(cart.meshSizeSources.empty(),"historical restart cannot supply passive material identity");
+                        for(const auto &fg:group.foreground)
+                            DNDS_check_throw_info(fg.averageMinPasses==0 && (fg.sizeField=="diameter" || fg.sizeField=="minimumChord"),
+                                                  "historical sizing has no smoothed or new metric");
+                    }
                     id=header.at("epoch").get<uint64_t>();
                     time=header.at("time").get<real>();
                     begin=header.at("begin").get<real>();
@@ -833,9 +853,17 @@ namespace DNDS::Cauchy
             if (!resume)
                 context->LocalStage([&]
                                     { size = ResolveOversetSizing(config, begin, 1); });
+            if (size)
+            {
+                size->settings.allowCoarsening = false;
+                size->settings.redistributeRefinement = true;
+                owner->AddPassive(config, begin, end, *size);
+            }
             auto prepared = owner->manager.PrepareInitial(std::move(tree), description.root, std::move(foreground),
                                                           std::move(solid), settings, std::move(stationary), id, id + 1, std::move(initial), size, {}, restore);
             using Frame = typename RuntimeOwner<dim>::Frame;
+            if (size && std::getenv("DNDS_CAUCHY_PROFILE_CARTESIAN_SETUP"))
+                CT::ReportConstruction("fitted", cart, prepared.Candidate().Counters().size.tree, MPIInfo(context->Communicator()).rank);
             auto next = std::make_shared<Frame>(Frame{O::ActiveAssembly<dim>::Build(prepared.Candidate(), owner->farZones), std::move(bg), begin, end, {}});
             if (resume)
                 next->sizeVersion = resume->header.at("sizeVersion").get<uint64_t>();
@@ -849,6 +877,13 @@ namespace DNDS::Cauchy
                                         auto expected = owner->Checkpoint(config, time);
                                         // A legacy input has still passed the explicit material-field
                                         // admission above. Upgrade it at the next checkpoint.
+                                        if(expected.contains("sizing") && !resume->header.at("sizing").contains("version"))
+                                        {
+                                            auto &s=expected["sizing"];
+                                            s.erase("passive");
+                                            s.erase("version");
+                                            for(auto &fg:s.at("sources"))fg.erase("averageMinPasses");
+                                        }
                                         if (!resume->header.contains("wallFields")) expected.erase("wallFields");
                                         DNDS_check_throw_info(expected == resume->header,
                                                             "overset restart trajectory, phase or controller history differs"); });

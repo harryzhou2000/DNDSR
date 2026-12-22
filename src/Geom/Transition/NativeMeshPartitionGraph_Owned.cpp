@@ -1,4 +1,5 @@
 #include "Geom/Unstructured/NativeMeshPreparation.hpp"
+#include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Transition/NativeMeshPartitionGraph.hpp"
 #include "Geom/Connectivity/NativeMeshClosure.hpp"
 #include "Geom/Connectivity/TopologySubEntityQuery.hpp"
@@ -129,8 +130,24 @@ namespace DNDS::Geom::detail
         MPI_Bcast(&expected, 1, MPI_INT, 0, mpi.comm);
         source.LocalStage(mpi, [&]
                           { DNDS_check_throw_info(method == expected && (method == 0 || method == 1) &&
-                                                      (source.dimension == 2 || source.dimension == 3),
-                                                  "owned partition requires matching weight method 0/1 and dimension two/three"); });
+                                                      (source.dimension >= 1 && source.dimension <= 3),
+                                                  "owned partition requires matching weight method 0/1 and dimension 1/2/3"); });
+        if (source.dimension == 1)
+        {
+            NativePartitionGraph result;
+            source.LocalStage(mpi, [&]
+                              {
+                DNDS_check_throw_info(method == 0 && method == expected, "1D partition requires unit edge weights");
+                const auto read = source.namedRelations.at(LineEndpointNeighbors()).Read();
+                result.offsets.push_back(0);
+                for (size_t row = 0; row < read.View().RowCount(); ++row)
+                {
+                    for (auto neighbor : read.BorrowRow(row))
+                        result.adjacency.push_back(METIS::indexToIdx(neighbor));
+                    result.offsets.push_back(METIS::indexToIdx(size_t_to_signed<index>(result.adjacency.size())));
+                } });
+            return result;
+        }
         auto closure = BuildNativeCellClosure(source, mpi);
         auto cone = closure.cellNodes.Read();
         const auto cells = cone.Source().ReadNumbering();

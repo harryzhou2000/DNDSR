@@ -1,9 +1,11 @@
 #include "Cauchy/Core/DomainMesh.hpp"
+#include "Cauchy/Geometry/BackgroundConstruction.hpp"
 #include "Cauchy/Discretization/ImmersedWall.hpp"
 #include "Cauchy/Geometry/PrepareCartesianDomainGeometry.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/DomainGeometryArchive.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
+#include "Geom/IO/BoundaryCGNS.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
@@ -71,7 +73,7 @@ namespace DNDS::Cauchy
                 // Euler partition archives already contain the derived cells and periodic
                 // correspondences. Elevation and bisection apply only to CGNS ingress.
                 owned = Geom::ReadNativeMeshFromArchiveOwned(mpi, Serializer::SerializerFactory("H5"),
-                                                             ArchiveBase(settings.file), settings.repartition, partition);
+                                                             ArchiveBase(settings.file), settings.repartition, partition, 1, true);
                 DNDS_check_throw_info(owned.dimension == settings.dimension, "distributed mesh dimension differs from mesh.dimension");
                 owned.communication = communication;
                 for (auto &[kind, space] : owned.spaces)
@@ -144,7 +146,8 @@ namespace DNDS::Cauchy
             communication->LocalStage([&]
                                       { posed.emplace(ImmersedWall::Sizing(settings, 0)); });
         auto result = PrepareCartesianDomainGeometry(settings.mesh.dimension, posed ? *posed : settings.mesh.cartesian,
-                                                     communication->WithPreflight(domain.settings.implicit.collectiveChecks), progress);
+                                                     communication->WithPreflight(domain.settings.implicit.collectiveChecks), progress,
+                                                     ImmersedWall::PassiveMotion(settings, 0, 0), ImmersedWall::MinimumPassiveCap(settings));
         timings.meshPreparation = MPI_Wtime() - started;
         return result;
     }
@@ -161,21 +164,48 @@ namespace DNDS::Cauchy
             available == 0 || available == mpi.size,
             "nodal wall-field presence differs between ranks");
         auto setupStage = progress.Stage("mesh/wall-distance", available ? "reuse published nodal vectors" : "compute from no-slip zones");
-        if (!available)
+        if (!available || settings.mesh.includeSlipWallDistance)
+        {
+            Geom::UnstructuredMesh::WallDistOptions options;
+            options.search = settings.mesh.wallSearch;
+            options.wallDistExecution = settings.mesh.wallDistExecution;
             mesh->BuildNodeWallDist(
                 [&](auto zone)
                 {
                     const auto found = settings.boundaries.find(
                         std::to_string(zone));
                     return found != settings.boundaries.end() &&
-                           found->second.kind == "noSlipWall";
-                });
+                           (found->second.kind == "noSlipWall" || (settings.mesh.includeSlipWallDistance && found->second.kind == "slipWall"));
+                },
+                options);
+        }
         return mesh;
     }
 
     void WritePartitionedMeshes(const SimulationConfig &config, MPI_Comm control)
     {
         DomainPlacement placement(control, config.RankGroups());
+        bool wallOnly = false;
+        for (const auto &domain : config.Domains())
+            wallOnly = wallOnly || (domain.settings.mesh.kind == "cartesian" && domain.settings.mesh.cartesian.partitionTarget == "wall");
+        std::optional<index> sized;
+        std::vector<std::string> inputs;
+        for (index id = 0; id < placement.DomainNumber(); ++id)
+        {
+            const auto &domain = config.Domains()[id];
+            const auto &mesh = domain.settings.mesh;
+            inputs.push_back(mesh.file);
+            inputs.push_back(mesh.cartesian.wall.file);
+            for (const auto &s : mesh.cartesian.meshSizeSources)
+                inputs.push_back(s.file);
+            if (mesh.kind == "cartesian" && mesh.cartesian.partitionTarget == "sizedBackground")
+            {
+                DNDS_check_throw_info(!wallOnly && !sized && config.TreeOverset() &&
+                                          config.TreeOverset()->background == domain.placement.name,
+                                      "sizedBackground requires one TreeOverset background");
+                sized = id;
+            }
+        }
         std::vector<std::string> bases;
         std::set<std::filesystem::path> destinations;
         // Check every destination on every control rank before disjoint groups open files.
@@ -183,6 +213,13 @@ namespace DNDS::Cauchy
         {
             const auto &mesh = domain.settings.mesh;
             const bool cartesian = mesh.kind == "cartesian";
+            if ((sized && index(bases.size()) != *sized) || (wallOnly && (!cartesian || mesh.cartesian.partitionTarget != "wall")))
+            {
+                bases.emplace_back();
+                continue;
+            }
+            DNDS_check_throw_info(!cartesian || sized || mesh.cartesian.partitionTarget == "domain" || mesh.cartesian.partitionTarget == "wall", "invalid Cartesian partition target");
+            DNDS_check_throw_info(!cartesian || mesh.cartesian.partitionTarget != "wall" || !mesh.cartesian.wall.file.empty(), "wall partition output requires mesh.cartesian.wall.file");
             DNDS_check_throw_info(cartesian || (!mesh.file.empty() && !IsArchive(mesh.file)),
                                   "unstructured partitionMeshOnly requires CGNS input");
             DNDS_check_throw_info(!cartesian || !mesh.partitionWallDistance, "Cartesian partition output does not support unstructured wall distance");
@@ -196,8 +233,19 @@ namespace DNDS::Cauchy
                                       "Cartesian archive would overwrite the input wall");
             bases.push_back(base);
         }
+        for (const auto &base : bases)
+            if (!base.empty())
+                for (const auto &input : inputs)
+                    if (!input.empty())
+                        DNDS_check_throw_info(std::filesystem::weakly_canonical(base + std::string(archiveSuffix)) != std::filesystem::weakly_canonical(input) &&
+                                                  (!std::filesystem::exists(base + std::string(archiveSuffix)) || !std::filesystem::exists(input) ||
+                                                   !std::filesystem::equivalent(base + std::string(archiveSuffix), input)),
+                                              "partition archive would overwrite an input mesh or wall");
+        auto sizedGeometry = sized ? BuildSizedBackground(config, placement, *sized) : std::optional<PreparedDomainGeometry>{};
         for (const auto id : placement.LocalDomains())
         {
+            if (bases[id].empty())
+                continue;
             const auto &domain = config.Domains()[id];
             const auto context = placement.Context(id);
             const MPIInfo mpi(context->Communicator());
@@ -207,8 +255,18 @@ namespace DNDS::Cauchy
                                                      settings.hdfBitshuffleLZ4, settings.hdfCompression);
             if (settings.kind == "cartesian")
             {
-                auto geometry = ReadDomainGeometry(domain, mpi, context, timings, {});
-                auto archive = DomainGeometryArchive::Capture(geometry, Geom::Cartesian::StaticBalance(settings.cartesian));
+                if (settings.cartesian.partitionTarget == "wall")
+                {
+                    const auto path = bases[id] + std::string(archiveSuffix);
+                    context->LocalStage([&]
+                                        { if (!mpi.rank && std::filesystem::path(path).has_parent_path())
+                                              std::filesystem::create_directories(std::filesystem::path(path).parent_path()); });
+                    auto wall = Geom::Cartesian::ReadCartesianWallSource(settings.dimension, settings.cartesian.wall, context);
+                    Geom::WriteBoundaryArchive(wall, path);
+                    continue;
+                }
+                auto geometry = sized ? std::move(*sizedGeometry) : ReadDomainGeometry(domain, mpi, context, timings, {});
+                auto archive = DomainGeometryArchive::Capture(geometry, Geom::Cartesian::StaticBalance(sized ? InitialBackgroundSizing(config, *sized, 0) : settings.cartesian));
                 auto writer = std::make_shared<Serializer::SerializerH5>(mpi);
                 writer->SetChunkAndCompression(compression.chunkSize, {settings.hdfDeflateLevel, settings.hdfBitshuffleLZ4,
                                                                        compression.filter, settings.hdfCompressionLevel});

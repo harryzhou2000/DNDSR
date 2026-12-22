@@ -1,4 +1,5 @@
 #include "Geom/IO/NativeMeshCGNS.hpp"
+#include "Geom/IO/CGNSCoordinates.hpp"
 #include "Geom/IO/NativeMeshPeriodicImport.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
@@ -546,8 +547,11 @@ namespace DNDS::Geom
         nativeCopyRowRows.store(0, std::memory_order_relaxed);
     }
 
-    NativeSerialMeshData ReadNativeCGNSSerial(const std::string &fName, int dimension, const t_FBCName_2_ID &FBCName_2_ID)
+    NativeSerialMeshData ReadNativeCGNSSerial(const std::string &fName, int dimension, const t_FBCName_2_ID &FBCName_2_ID, CGNSZPolicy zPolicy)
     {
+        DNDS_check_throw_info(zPolicy == CGNSZPolicy::Automatic || zPolicy == CGNSZPolicy::PreserveZ ||
+                                  (zPolicy == CGNSZPolicy::ZeroZ && dimension == 2),
+                              "invalid CGNS Z policy for mesh dimension");
         DNDS_check_throw_info(dimension == 2 || dimension == 3, "native CGNS dimension must be 2 or 3");
 
         // CGNS retains its parallel communicator after cgp_close; even a
@@ -642,33 +646,11 @@ namespace DNDS::Geom
 
                 //*** read coords
                 {
-                    int ncoords;
-                    NATIVE_CGNS_CHECK(cg_ncoords(cgns_file, iBase, iZone, &ncoords));
-                    // NativeRequire(ncoords == dimension); //!Even if has Z coord, we only use X,Y in 2d
-
+                    auto points = ReadCGNSCartesianCoordinates(cgns_file, iBase, iZone, nNodes, dimension, zPolicy, false);
                     ZoneCoords.emplace_back(std::make_shared<decltype(ZoneCoords)::value_type::element_type>());
                     ZoneCoords.back()->Resize(nNodes);
-                    std::vector<double> coordsRead(nNodes);
-                    std::array<cgsize_t, 3> RMin{1, 0, 0};
-                    std::array<cgsize_t, 3> RMax{nNodes, 0, 0};
-                    //* READ X
-                    NATIVE_CGNS_CHECK(cg_coord_read(cgns_file, iBase, iZone, "CoordinateX", RealDouble, RMin.data(), RMax.data(), coordsRead.data()));
                     OMP::ForIngressRows(0, nNodes, [&](index iNode)
-                                        { ZoneCoords.back()->operator[](iNode)[0] = coordsRead.at(iNode); });
-                    //* READ Y
-                    NATIVE_CGNS_CHECK(cg_coord_read(cgns_file, iBase, iZone, "CoordinateY", RealDouble, RMin.data(), RMax.data(), coordsRead.data()));
-                    OMP::ForIngressRows(0, nNodes, [&](index iNode)
-                                        { ZoneCoords.back()->operator[](iNode)[1] = coordsRead.at(iNode); });
-                    //* READ Z
-                    if (dimension == 3)
-                    {
-                        NATIVE_CGNS_CHECK(cg_coord_read(cgns_file, iBase, iZone, "CoordinateZ", RealDouble, RMin.data(), RMax.data(), coordsRead.data()));
-                    }
-                    else
-                        for (auto &i : coordsRead)
-                            i = 0;
-                    OMP::ForIngressRows(0, nNodes, [&](index iNode)
-                                        { ZoneCoords.back()->operator[](iNode)[2] = coordsRead.at(iNode); });
+                                        { for (int axis = 0; axis < 3; ++axis) ZoneCoords.back()->operator[](iNode)[axis] = points[size_t(iNode)][axis]; });
 
                     DNDS::log() << "CGNS === Zone " << iZone << " Coords Reading Done" << std::endl;
                 }
@@ -993,7 +975,7 @@ namespace DNDS::Geom
     NativeOwnedMeshData ReadNativeCGNSOwned(
         const MPIInfo &mpi, const std::string &path, int dimension,
         const t_FBCName_2_ID &boundaryId, int readerRank, NativeMeshBuildOptions options,
-        std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution)
+        std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution, CGNSZPolicy zPolicy)
     {
         DNDS_check_throw_info(mpi.comm != MPI_COMM_NULL, "native CGNS import requires a communicator");
         Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !options.communication || options.communication->ChecksCollectivePreflight());
@@ -1006,11 +988,11 @@ namespace DNDS::Geom
                                       (dimension == 2 || dimension == 3) && options.cellLayers >= 1 &&
                                       (distribution == NativeSerialDistribution::Even || distribution == NativeSerialDistribution::ReaderOwned) &&
                                       path.size() <= size_t(INT_MAX), "invalid native CGNS import options"); });
-        int settings[]{readerRank, dimension, options.cellLayers, int(options.completeNodeStar), int(bool(periodic)), int(distribution)};
-        int minimum[6], maximum[6];
-        MPI_Allreduce(settings, minimum, 6, MPI_INT, MPI_MIN, mpi.comm);
-        MPI_Allreduce(settings, maximum, 6, MPI_INT, MPI_MAX, mpi.comm);
-        DNDS_check_throw_info(std::equal(minimum, minimum + 6, maximum), "native CGNS import options differ across ranks");
+        int settings[]{readerRank, dimension, options.cellLayers, int(options.completeNodeStar), int(bool(periodic)), int(distribution), int(zPolicy)};
+        int minimum[7], maximum[7];
+        MPI_Allreduce(settings, minimum, 7, MPI_INT, MPI_MIN, mpi.comm);
+        MPI_Allreduce(settings, maximum, 7, MPI_INT, MPI_MAX, mpi.comm);
+        DNDS_check_throw_info(std::equal(minimum, minimum + 7, maximum), "native CGNS import options differ across ranks");
         if (periodic)
         {
             std::array<real, 61> values{}, canonical{};
@@ -1042,7 +1024,7 @@ namespace DNDS::Geom
 
         NativeSerialMeshData serial;
         FieldTransferDetail::LocalStage(mpi, options.communication, [&]
-                                        { if (mpi.rank == readerRank) serial = ReadNativeCGNSSerial(path, dimension, boundaryId); });
+                                        { if (mpi.rank == readerRank) serial = ReadNativeCGNSSerial(path, dimension, boundaryId, zPolicy); });
         return DistributeNativeSerialMeshOwned(mpi, std::move(serial), dimension, readerRank, options, std::move(periodic), distribution);
     }
 
@@ -1288,9 +1270,9 @@ namespace DNDS::Geom
     std::shared_ptr<const UnstructuredMeshState> ReadNativeCGNS(
         const MPIInfo &mpi, const std::string &path, int dimension,
         const t_FBCName_2_ID &boundaryId, int readerRank, NativeMeshBuildOptions options,
-        std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution)
+        std::optional<NativePeriodicImportOptions> periodic, NativeSerialDistribution distribution, CGNSZPolicy zPolicy)
     {
-        auto owned = ReadNativeCGNSOwned(mpi, path, dimension, boundaryId, readerRank, options, std::move(periodic), distribution);
+        auto owned = ReadNativeCGNSOwned(mpi, path, dimension, boundaryId, readerRank, options, std::move(periodic), distribution, zPolicy);
         GhostSpec recipe;
         FieldTransferDetail::LocalStage(mpi, options.communication, [&]
                                         { recipe = DefaultNativeMeshGhostSpec(owned, options.cellLayers, options.completeNodeStar); });

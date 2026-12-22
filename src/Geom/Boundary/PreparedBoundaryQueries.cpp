@@ -1,7 +1,7 @@
 #include "PreparedBoundaryQueries.hpp"
 #include "NearestCandidates.hpp"
 #include "DNDS/Core/OMP.hpp"
-#include "Geom/Setup/ReceiverCredits.hpp"
+#include "Geom/Setup/QueryRound.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include <algorithm>
 #include <climits>
@@ -32,7 +32,6 @@ namespace DNDS::Geom
         struct Packet
         {
             index query;
-            int peer;
             std::shared_ptr<const std::string> encoded;
         };
         struct RankBodyBounds
@@ -57,24 +56,12 @@ namespace DNDS::Geom
         {
             return (a.lower.array() <= b.upper.array()).all() && (b.lower.array() <= a.upper.array()).all();
         }
-        auto Tie(const BoundaryPrimitive &primitive)
+        auto Tie(const BoundaryPrimitive &primitive, bool catalog)
         {
             return std::make_tuple(primitive.boundaryLabel >= 0 ? primitive.boundaryLabel : primitive.sectionLabel,
-                                   primitive.id, primitive.piece);
+                                   catalog ? primitive.id : primitive.sourceElement, primitive.piece);
         }
-        template <class T>
-        R::Array<T> Transfer(const R::RowTransferPlan &route, const R::Array<T> &source)
-        {
-            const R::PayloadPlan payload(route, source.Layout(), R::ElementSchema::Arithmetic<T>());
-            R::Array<T> result;
-            route.Context()->LocalStage([&]
-                                        { result = R::Array<T>(payload.DestinationLayout()); });
-            R::TransferOptions options;
-            options.mode = R::TransferMode::Transient;
-            auto binding = payload.Bind(source, result, R::TransferTransport::Direct, options);
-            binding.Begin().Wait();
-            return result;
-        }
+        using Setup::Transfer;
     }
 
     struct PreparedBoundaryQueries::Data
@@ -256,92 +243,56 @@ namespace DNDS::Geom
             else
                 nearestResults.resize(queries.size());
             measured.localQueries = queries.size(); });
-        std::vector<Packet> pending;
         size_t nextQuery = 0, nextPeer = 0;
         std::vector<int> peers;
         std::shared_ptr<const std::string> encoded;
-        for (;;)
-        {
-            context->LocalStage([&]
-                                {
-                while (pending.size() < budget)
-                {
-                    if (nextPeer == peers.size())
-                    {
-                        if (nextQuery == queries.size())
-                            break;
-                        peers = CandidatePeers(queries[nextQuery], kind);
-                        nextPeer = 0;
-                        encoded = std::make_shared<const std::string>(queries[nextQuery].point->CanonicalEncoding());
-                        ++nextQuery;
-                    }
-                    if (nextPeer < peers.size())
-                    {
-                        pending.push_back({index(nextQuery - 1), peers[nextPeer++], encoded});
-                        ++measured.candidateRankRequests;
-                    }
-                }
-                measured.peakPendingRequests = std::max(measured.peakPendingRequests, uint64_t(pending.size())); });
-            if (!MPI::AllreduceValue<MPI::Reduction::Max>(uint64_t(!pending.empty()), mpi.comm))
-                break;
-            ++measured.rounds;
-            std::vector<size_t> proposals;
-            context->LocalStage([&]
-                                {
-                proposals.assign(size_t(mpi.size), 0);
-                for (const auto &packet : pending)
-                    ++proposals[size_t(packet.peer)]; });
-            auto granted = Setup::AllocateReceiverCredits(context, proposals, budget, measured.rounds - 1, measured.controls);
-            std::vector<Packet> outgoing;
-            std::vector<std::vector<index>> destinations;
+        using Routed = std::pair<int, Packet>;
+        Setup::RoundCounters traffic;
+        Setup::ForBatches<Routed>(context, budget, [&]() -> std::optional<Routed>
+                                  {
+            while(nextPeer==peers.size())
+            {
+                if(nextQuery==queries.size())return {};
+                peers=CandidatePeers(queries[nextQuery],kind);
+                nextPeer=0;
+                encoded=std::make_shared<const std::string>(queries[nextQuery].point->CanonicalEncoding());
+                ++nextQuery;
+            }
+            ++measured.candidateRankRequests;
+            return Routed{peers[nextPeer++],{index(nextQuery-1),encoded}}; }, [&](const auto &outgoing, const auto &route)
+                                  {
             R::Array<index> headers;
             R::Array<real> radii;
             R::Array<uint8_t> points;
-            context->LocalStage([&]
-                                {
-                for (size_t peer = 0; peer < granted.size(); ++peer)
-                    DNDS_check_throw_info(granted[peer] <= proposals[peer], "boundary receiver granted unproposed requests");
-                std::vector<Packet> waiting;
-                destinations.resize(size_t(mpi.size));
-                for (auto &packet : pending)
-                    if (granted[size_t(packet.peer)])
-                    {
-                        --granted[size_t(packet.peer)];
-                        destinations[size_t(packet.peer)].push_back(index(outgoing.size()));
-                        outgoing.push_back(std::move(packet));
-                    }
-                    else
-                        waiting.push_back(std::move(packet));
-                pending = std::move(waiting);
+            context->LocalStage([&]{
                 headers = R::BuildArrayRows<index>(outgoing.size(), [](size_t) { return 3; }, [&](size_t row, auto out)
                 {
                     const auto &packet = outgoing[row];
-                    out[0] = packet.query;
-                    out[1] = queries[size_t(packet.query)].body;
-                    out[2] = index(queries[size_t(packet.query)].axis);
+                    out[0] = packet.second.query;
+                    out[1] = queries[size_t(packet.second.query)].body;
+                    out[2] = index(queries[size_t(packet.second.query)].axis);
                 }, 3);
                 radii = R::BuildArrayRows<real>(outgoing.size(), [](size_t) { return 1; },
-                    [&](size_t row, auto out) { out[0] = queries[size_t(outgoing[row].query)].radius; }, 1);
+                    [&](size_t row, auto out) { out[0] = queries[size_t(outgoing[row].second.query)].radius; }, 1);
                 uint64_t bytes = 0;
-                points = R::BuildArrayRows<uint8_t>(outgoing.size(), [&](size_t row) { return outgoing[row].encoded->size(); },
+                points = R::BuildArrayRows<uint8_t>(outgoing.size(), [&](size_t row) { return outgoing[row].second.encoded->size(); },
                     [&](size_t row, auto out)
                     {
                         const auto &packet = outgoing[row];
-                        std::copy(packet.encoded->begin(), packet.encoded->end(), out.begin());
-                        bytes += packet.encoded->size();
-                        if (packet.peer != mpi.rank)
-                            measured.pointSentBytes += packet.encoded->size();
+                        std::copy(packet.second.encoded->begin(), packet.second.encoded->end(), out.begin());
+                        bytes += packet.second.encoded->size();
+                        if (packet.first != mpi.rank)
+                            measured.pointSentBytes += packet.second.encoded->size();
                     });
                 measured.peakPointBytes = std::max(measured.peakPointBytes, bytes);
                 measured.headers.issuedRows += outgoing.size();
                 measured.headers.countMetadataBytes += 2 * uint64_t(mpi.size) * sizeof(index);
                 for (const auto &packet : outgoing)
-                    if (packet.peer != mpi.rank)
+                    if (packet.first != mpi.rank)
                     {
                         ++measured.headers.sentRows;
                         measured.headers.sentBytes += 3 * sizeof(index) + sizeof(real);
                     } });
-            const auto route = R::SparseBatchExchange::Build(context, index(outgoing.size()), std::move(destinations));
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(route.Route().DestinationRows() >= 0 && uint64_t(route.Route().DestinationRows()) <= budget,
@@ -425,7 +376,7 @@ namespace DNDS::Geom
                             {
                                 const index local = ownedRows[entry.first];
                                 const auto primitive = source.Primitive(local);
-                                if (out[2] < 0 || Tie(primitive) < Tie(source.Primitive(out[2])))
+                                if (out[2] < 0 || Tie(primitive,source.SupportsClassification()) < Tie(source.Primitive(out[2]),source.SupportsClassification()))
                                 {
                                     out[2] = local;
                                     out[3] = primitive.id;
@@ -449,10 +400,10 @@ namespace DNDS::Geom
                 for (size_t row = 0; row < outgoing.size(); ++row)
                 {
                     const auto &packet = outgoing[row];
-                    DNDS_check_throw_info(read.View()(index(row), 0) == packet.query &&
-                        read.View()(index(row), 1) == queries[size_t(packet.query)].body, "boundary reply identity mismatch");
+                    DNDS_check_throw_info(read.View()(index(row), 0) == packet.second.query &&
+                        read.View()(index(row), 1) == queries[size_t(packet.second.query)].body, "boundary reply identity mismatch");
                     const index first = read.View()(index(row), 2), second = read.View()(index(row), 3);
-                    if (packet.peer != mpi.rank)
+                    if (packet.first != mpi.rank)
                     {
                         ++measured.headers.receivedRows;
                         measured.headers.receivedBytes += 4 * sizeof(index);
@@ -460,17 +411,17 @@ namespace DNDS::Geom
                     if (kind == QueryKind::Parity)
                     {
                         DNDS_check_throw_info((first == 0 || first == 1) && (second == 0 || second == 1), "invalid boundary parity reply");
-                        parity[size_t(packet.query)][0] ^= uint8_t(first);
-                        parity[size_t(packet.query)][1] |= uint8_t(second);
+                        parity[size_t(packet.second.query)][0] ^= uint8_t(first);
+                        parity[size_t(packet.second.query)][1] |= uint8_t(second);
                     }
                     else if (first >= 0)
                     {
-                        DNDS_check_throw_info(first < sourceCounts[size_t(packet.peer)] && second >= 0, "invalid boundary winner reference");
+                        DNDS_check_throw_info(first < sourceCounts[size_t(packet.first)] && second >= 0, "invalid boundary winner reference");
                         ++measured.winnerReferences;
-                        const auto inserted = unique.emplace(std::make_pair(packet.peer, first), index(unique.size()));
+                        const auto inserted = unique.emplace(std::make_pair(packet.first, first), index(unique.size()));
                         const index destination = inserted.first->second;
                         if (inserted.second)
-                            requests.push_back({packet.peer, first, destination});
+                            requests.push_back({packet.first, first, destination});
                         replyToFetch[row] = destination;
                     }
                     else
@@ -507,7 +458,7 @@ namespace DNDS::Geom
                             measured.winnerReceivedBytes += fetch.ReceiveRows()[size_t(peer)].size() * rowBytes;
                         } });
                 const auto records = Transfer(fetch, source.Records());
-                const auto coordinates = Transfer(fetch, source.Coordinates());
+                const auto coordinates = source.ExchangeCoordinates(fetch);
                 const auto errors = Transfer(fetch, source.RepresentationErrors());
                 context->LocalStage([&]
                                     {
@@ -521,7 +472,7 @@ namespace DNDS::Geom
                         if (fetched < 0)
                             continue;
                         const auto &packet = outgoing[row];
-                        const auto &query = queries[size_t(packet.query)];
+                        const auto &query = queries[size_t(packet.second.query)];
                         const auto values = rec.BorrowRow(fetched);
                         const BoundaryPrimitive primitive{values[0], values[1], values[2], values[3], values[4], Elem::ElemType(values[5]), values[6]};
                         DNDS_check_throw_info(primitive.bodyId == query.body && primitive.id == reply.View()(index(row), 3),
@@ -531,14 +482,16 @@ namespace DNDS::Geom
                             xyz.View()[fetched].data(), dimension));
                         auto closest = simplex.ClosestPoint(*query.point);
                         DNDS_check_throw_info(closest.WithinDistance(query.radius), "fetched boundary winner exceeds requested radius");
-                        auto &winner = nearestResults[size_t(packet.query)];
+                        auto &winner = nearestResults[size_t(packet.second.query)];
                         const int comparison = winner ? closest.CompareDistance(winner->closest) : -1;
-                        if (comparison < 0 || (comparison == 0 && Tie(primitive) < Tie(winner->primitive)))
-                            winner.emplace(BoundaryNearestWitness{primitive, packet.peer, requests[size_t(fetched)].sourceRow,
+                        if (comparison < 0 || (comparison == 0 && Tie(primitive,source.SupportsClassification()) < Tie(winner->primitive,source.SupportsClassification())))
+                            winner.emplace(BoundaryNearestWitness{primitive, packet.first, requests[size_t(fetched)].sourceRow,
                                 std::move(closest), err.View()(fetched, 0)});
                     } });
-            }
-        }
+            } }, traffic);
+        measured.rounds += traffic.rounds;
+        measured.controls += traffic.controls;
+        measured.peakPendingRequests = std::max(measured.peakPendingRequests, traffic.peakQueuedBytes / sizeof(Routed));
         context->LocalStage([&]
                             {
             if (kind == QueryKind::Parity)

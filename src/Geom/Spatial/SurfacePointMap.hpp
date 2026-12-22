@@ -14,6 +14,7 @@ namespace DNDS::Geom
     struct SurfaceSearchSettings : PointProjectionSettings
     {
         int coarseBoxesPerRank = 1;
+        size_t requestBytes = 8u << 20, replyBytes = 8u << 20;
         void Validate() const;
     };
     enum class SurfaceRoutingMode

@@ -4,6 +4,7 @@
 
 #include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/SourceMotion.hpp"
 #include <optional>
 #include <variant>
 
@@ -36,6 +37,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<const void> _publication;
         std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> _active;
         std::optional<Runtime::Array<uint32_t>> _backgroundAge;
+        std::shared_ptr<const Geom::Cartesian::PreparedMeshSizing> _passive;
         std::shared_ptr<const ImmersedWall> _immersed;
         std::shared_ptr<const Geom::PreparedBoundaryQueries> _importedWall;
         std::shared_ptr<const Geom::WallDistanceSampling> _wallSampling;
@@ -49,9 +51,10 @@ namespace DNDS::Cauchy
                                Geom::Cartesian::CartesianSolidMask<dim> solid,
                                std::shared_ptr<const ImmersedWall> immersed = {},
                                std::shared_ptr<const Geom::WallDistanceSampling> wallSampling = {},
-                               std::shared_ptr<const Geom::PreparedBoundaryQueries> importedWall = {})
+                               std::shared_ptr<const Geom::PreparedBoundaryQueries> importedWall = {},
+                               std::shared_ptr<const Geom::Cartesian::PreparedMeshSizing> passive = {})
             : _source(CartesianDomainSource<dim>{space, std::move(solid)}), _publication(space.Mesh().Publication()),
-              _immersed(std::move(immersed)), _importedWall(std::move(importedWall)),
+              _passive(std::move(passive)), _immersed(std::move(immersed)), _importedWall(std::move(importedWall)),
               _wallSampling(std::move(wallSampling)), _communicator(space.Mesh().Topology().Context()->Communicator())
         {
             Validate();
@@ -63,6 +66,7 @@ namespace DNDS::Cauchy
         PreparedDomainGeometry WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone,
                                             std::optional<Runtime::Array<uint32_t>> age = {}) const;
         const auto &BackgroundAge() const { return _backgroundAge; }
+        const auto &PassiveSizing() const { return _passive; }
         const auto &Immersed() const { return _immersed; }
         const auto &ImportedWall() const { return _importedWall; }
         const auto &ExternalWallSampling() const { return _wallSampling; }

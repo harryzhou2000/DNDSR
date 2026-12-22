@@ -96,6 +96,8 @@ namespace
             CHECK(simulation.RankLinearWork().solves > 0);
             const auto packets = simulation.GetInterfaceDiagnostics();
             CHECK(packets.queryPoints > 0);
+            CHECK(packets.launches == packets.retirements);
+            CHECK(packets.bindings <= packets.launches);
             if (acm && config.Domains()[0].settings.equation.rans.model == "KOmegaWilcox" && step == 0)
                 CHECK(packets.meanFallbacks > 0);
             CHECK(simulation.GetOversetDiagnostics().epoch == uint64_t(step));
@@ -233,6 +235,13 @@ TEST_CASE("Fitted CPU DITR preserves RANS rows and wall support across domain fi
     DNDS::MPIInfo mpi;
     mpi.setWorld();
     SUBCASE("ACM SA") { AdvancePair(PhysicsInput(mpi.size, true, "SA", 1, "Barth"), mpi, true); }
+    SUBCASE("ACM SA distributed material distance through motion and adaptation")
+    {
+        auto input = PhysicsInput(mpi.size, true, "SA", 1, "Barth");
+        for (int fg : {1, 2})
+            input["domains"][fg]["overrides"]["mesh"]["wallSearch"] = {{"backend", "distributedBVH"}};
+        AdvancePair(input, mpi, true);
+    }
     SUBCASE("ACM Wilcox") { AdvancePair(PhysicsInput(mpi.size, true, "KOmegaWilcox", 2, "none"), mpi, false); }
     SUBCASE("ACM SST split") { AdvancePair(PhysicsInput(mpi.size, true, "KOmegaSST", 2, "none", mpi.size > 1), mpi, false); }
     SUBCASE("gas SA") { AdvancePair(PhysicsInput(mpi.size, false, "SA", 1, "WBAP_Barth"), mpi, true); }

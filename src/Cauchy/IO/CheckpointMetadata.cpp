@@ -3,12 +3,29 @@
 #include "Cauchy/Discretization/ImmersedWall.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "Geom/DyadicTree/Sfc.hpp"
+#include "Geom/Cartesian/MaterialSizing.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "DNDS/IO/ContentHash.hpp"
 
 namespace DNDS::Cauchy::CheckpointMetadata
 {
+    static void NormalizeCartesianInput(Json &cart)
+    {
+        if (!cart.is_object())
+            return;
+        // These setup choices do not change a restored physical tree.
+        for (const auto *key : {"partitionTarget", "sizingRoute", "construction"})
+            cart.erase(key);
+        if (cart.contains("meshSizeSources") && cart["meshSizeSources"].empty())
+            cart.erase("meshSizeSources");
+        if (cart.contains("wall"))
+        {
+            cart["wall"].erase("distribution");
+            cart["wall"].erase("repartition");
+        }
+    }
+
     static void NormalizeRANS(Json &model)
     {
         // This optional switch did not exist in early RANS checkpoints.
@@ -178,6 +195,13 @@ namespace DNDS::Cauchy::CheckpointMetadata
                 }
             if (settings.contains("mesh") && settings["mesh"].is_object())
             {
+                auto &mesh = settings["mesh"];
+                mesh.erase("wallSearch");
+                mesh.erase("wallDistExecution");
+                if (!mesh.value("includeSlipWallDistance", false))
+                    mesh.erase("includeSlipWallDistance");
+                if (mesh.contains("cartesian"))
+                    NormalizeCartesianInput(mesh["cartesian"]);
                 // Archive paths, ownership and optional persisted wall vectors
                 // describe mesh I/O. The mesh envelope checks physical identity.
                 for (const char *key : {"file", "partition", "partitionOutput", "partitionWallDistance", "repartition",
@@ -338,6 +362,8 @@ namespace DNDS::Cauchy::CheckpointMetadata
             result["immersedMethod"] = settings.Reconstructed() ? "reconstruction" : "projected";
             if (settings.Reconstructed())
                 result["immersedConstraints"] = {{"wallPenalty", settings.wallPenalty}, {"absoluteCutoff", settings.absoluteCutoff}, {"reconstruction", fv.Settings().numerics.reconstruction}, {"degree", fv.Settings().numerics.reconstruction == "variational" ? fv.Settings().numerics.cfv.maxOrder : 1}};
+            if (const auto &passive = fv.PreparedGeometry().PassiveSizing())
+                result["passiveMaterial"] = passive->Revision();
             if (fv.Settings().immersedWall.followBand > 0)
                 result["immersedSizing"] = {{"followBand", fv.Settings().immersedWall.followBand},
                                             {"cartesian", fv.Settings().mesh.cartesian}};
@@ -350,8 +376,13 @@ namespace DNDS::Cauchy::CheckpointMetadata
             return !fv.Motion().At(0).moving && !fv.PreparedGeometry().Immersed();
         try
         {
-            const auto expected = FrameMetadata(fv, time);
-            const auto &stored = metadata["frame"];
+            auto expected = FrameMetadata(fv, time);
+            auto stored = metadata["frame"];
+            if (stored.value("passiveMaterial", std::string{}) != expected.value("passiveMaterial", std::string{}))
+                return false;
+            for (auto *frame : {&expected, &stored})
+                if (frame->contains("immersedSizing"))
+                    NormalizeCartesianInput(frame->at("immersedSizing").at("cartesian"));
             // Legacy immersed checkpoints always used the projected fit.
             if (expected.contains("immersed") &&
                 (stored.value("immersedMethod", std::string("projected")) != expected["immersedMethod"] ||

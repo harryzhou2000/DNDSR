@@ -1,4 +1,5 @@
 #include "Geom/Unstructured/UnstructuredMeshState.hpp"
+#include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Access/RelationAccess.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include <set>
@@ -335,7 +336,7 @@ namespace DNDS::Geom
         PublicationStage(mpi, communication, [&]
                          {
             DNDS_check_throw_info(schedule == expected, "native checkpoint audit namespace or inventory differs between ranks");
-            _hostRead->Validate(_requirements, options); });
+            _hostRead->Validate(_requirements, options,HasPartialCellStar(_ghostSpec,_requirements)); });
         if (options.persistentIdentity)
             for (const auto &[kind, values] : _originalIds)
                 CheckPersistentIds(mpi, _spaces.at(kind).identity, values, true);
@@ -394,9 +395,28 @@ namespace DNDS::Geom
     tLocalMatStruct UnstructuredMeshState::BuildLocalCellNeighbors(bool onLocalPartition) const
     {
         Validate();
-        CheckRequirements(MeshReadRequirements::CellFlux());
         const auto &view = BorrowHostView();
         tLocalMatStruct result(size_t(view.NumCell()));
+        if (view.Dimension() == 1)
+        {
+            const auto graph = Relation(LineEndpointNeighbors());
+            for (int part = 0; part < NLocalParts(); ++part)
+            {
+                const auto worker = LocalPartRanges(part);
+                for (index pos = 0; pos < worker.Size(); ++pos)
+                {
+                    const auto cell = worker.RowAt(pos);
+                    for (index j = 0; j < graph.RowSize(cell); ++j)
+                    {
+                        const auto other = graph.Raw(cell, j);
+                        if (other >= 0 && other < view.NumCell() && other != cell && (!onLocalPartition || worker.Contains(other)))
+                            result[cell].push_back(other);
+                    }
+                }
+            }
+            return result;
+        }
+        CheckRequirements(MeshReadRequirements::CellFlux());
         for (int part = 0; part < NLocalParts(); ++part)
         {
             const auto worker = LocalPartRanges(part);
@@ -436,7 +456,7 @@ namespace DNDS::Geom
         ValidateWorkerRanges(parts, NumOwned(EntityKind::Cell));
         auto result = std::shared_ptr<UnstructuredMeshState>(new UnstructuredMeshState(*this));
         result->_localPartRanges = std::move(parts);
-        if (result->Requirements().faces)
+        if (result->Requirements().faces || (result->BorrowHostView().Dimension() == 1 && result->_namedRelations.count(LineEndpointNeighbors())))
             result->_localCellNeighbors = result->BuildLocalCellNeighbors(true);
         else
             result->_localCellNeighbors.clear();

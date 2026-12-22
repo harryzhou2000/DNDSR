@@ -2,6 +2,13 @@
 #include "Geom/Elements/Geometry/P1Queries.hpp"
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
+#include "Geom/Elements/Geometry/P1BoundaryQueries.hpp"
+#include "Geom/Unstructured/NativeMeshBuilder.hpp"
+#include "Geom/Unstructured/NativeMeshPreparation.hpp"
+#include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include "Geom/Transition/FieldTransfer.hpp"
+#include "Geom/Transition/NativeMeshAssembler.hpp"
+#include "Geom/Transition/NativeMeshTransition.hpp"
 #include <limits>
 #include <cmath>
 #include <set>
@@ -10,7 +17,8 @@ namespace DNDS::Geom
 {
     BoundaryGeometry BoundaryGeometry::FromOwnedPatchUnion(
         int dimension, Runtime::Array<real> coordinates,
-        std::shared_ptr<Runtime::CommunicationContext> context)
+        std::shared_ptr<Runtime::CommunicationContext> context,
+        const std::vector<std::pair<index, index>> &sourcePieces)
     {
         DNDS_check_throw_info(context, "owned boundary patches require a common communication context");
         context->LocalStage([&]
@@ -34,6 +42,7 @@ namespace DNDS::Geom
         std::array<real, 3> lower, upper;
         lower.fill(std::numeric_limits<real>::infinity());
         upper.fill(-std::numeric_limits<real>::infinity());
+        Detail::NativeWallInput input;
         std::shared_ptr<Detail::BoundaryGeometryData> data;
         context->LocalStage([&]
                             {
@@ -42,33 +51,38 @@ namespace DNDS::Geom
             data->supportsClassification = false;
             data->distribution = context;
             data->globalPrimitives = data->globalSourceElements = total;
-            data->coordinates = std::move(coordinates);
-            const index rows = data->coordinates.RowCount();
-            data->records = Runtime::Array<index>(Runtime::RowLayout::Dense(rows, 7));
-            data->errors = Runtime::Array<real>(Runtime::RowLayout::Dense(rows, 1));
-            const auto points = data->coordinates.Read();
-            auto records = data->records.Write();
-            auto errors = data->errors.Write();
-            for (index row = 0; row < rows; ++row)
+            const auto points = coordinates.Read();
+            DNDS_check_throw_info(sourcePieces.empty() || sourcePieces.size()==coordinates.RowCount(),
+                                  "patch provenance and coordinate count differ");
+            input.cells.resize(coordinates.RowCount());
+            for (index row = 0; row < coordinates.RowCount(); ++row)
             {
-                auto record = records.BorrowRow(row);
-                record[0] = record[1] = first + row;
-                record[2] = record[3] = record[4] = 0;
-                record[5] = dimension == 2 ? Elem::Line2 : Elem::Tri3;
-                record[6] = 0;
-                errors.View()(row, 0) = 0;
+                auto &cell = input.cells[size_t(row)];
+                cell.labels = {first+row, first+row, first+row, 0,0,0};
+                if(!sourcePieces.empty())
+                {
+                    const auto [source,piece]=sourcePieces[row];
+                    DNDS_check_throw_info(source>=0 && piece>=0,"invalid patch identity");
+                    cell.labels[2]=source;
+                    cell.labels[3]=piece;
+                }
+                cell.type = dimension == 2 ? Elem::Line2 : Elem::Tri3;
                 for (int node = 0; node < dimension; ++node)
+                {
+                    cell.nodes[node] = index(input.points.size());
+                    auto &point = input.points.emplace_back();
                     for (int axis = 0; axis < 3; ++axis)
                     {
                         const real value = points.View()(row, 3 * node + axis);
                         DNDS_check_throw_info(std::isfinite(value), "nonfinite owned boundary coordinate");
+                        point[axis] = value;
                         lower[size_t(axis)] = std::min(lower[size_t(axis)], value);
                         upper[size_t(axis)] = std::max(upper[size_t(axis)], value);
                     }
+                }
             } });
         MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<real>{lower.data(), 3}, mpi.comm);
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{upper.data(), 3}, mpi.comm);
-        std::optional<BoundaryGeometry> result;
         context->LocalStage([&]
                             {
             BoundaryBody body;
@@ -80,44 +94,185 @@ namespace DNDS::Geom
                 body.lower[axis] = total ? lower[size_t(axis)] : 0;
                 body.upper[axis] = total ? upper[size_t(axis)] : 0;
             }
-            data->bodies.push_back(std::move(body));
-            result.emplace(Detail::BoundaryGeometryBuilder::Publish(std::move(data))); });
+            data->bodies.push_back(std::move(body)); });
+        return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), mpi, BoundaryDistribution::ReaderOwned);
+    }
+
+    std::pair<tPoint, real> Detail::QuadCenter(const tSmallCoords &coordinates)
+    {
+        namespace Q = ElementsGeometry;
+        const Q::P1GeometryView face(Elem::Quad4, coordinates.data(), 4);
+        const auto certificate = Q::CertifyBilinearFace(face, 0);
+        const auto midpoint = face.FacePoint(tPoint::Zero()).Approximate();
+        const auto error = Q::NonnegativeSumUpper(certificate.parameterDeviation.upper, midpoint.errorUpper);
+        DNDS_check_throw_info(std::isfinite(error), "Quad4 representation error overflow");
+        return {midpoint.value, error};
+    }
+
+    BoundaryGeometry Detail::BoundaryGeometryBuilder::Build(std::shared_ptr<BoundaryGeometryData> data,
+                                                            NativeWallInput input, MPIInfo mpi, BoundaryDistribution placement)
+    {
+        auto nodes = EntitySpace::CreateOwned(EntityKind::Node, mpi, index(input.points.size()));
+        auto cells = nodes.CreateSibling(EntityKind::Cell, index(input.cells.size()));
+        auto boundaries = nodes.CreateSibling(EntityKind::Bnd, 0);
+        NativeMeshInput native{mpi, data->dimension - 1, cells, nodes, boundaries};
+        MPI::LocalStage(mpi, [&]
+                        {
+            native.boundaryInfo = Runtime::Array<ElemInfo>(Runtime::RowLayout::Dense(0,1));
+            native.cellInfo = Runtime::Array<ElemInfo>(Runtime::RowLayout::Dense(input.cells.size(),1));
+            native.coordinates = Runtime::Array<real>(Runtime::RowLayout::Dense(input.points.size(),3));
+            data->cellLabels = Runtime::Array<index>(Runtime::RowLayout::Dense(input.cells.size(),6));
+            auto coords = native.coordinates.Write();
+            auto info = native.cellInfo.Write();
+            auto labels = data->cellLabels.Write();
+            for (size_t node=0; node<input.points.size(); ++node)
+                for(int axis=0; axis<3; ++axis)
+                    coords.View()(node,axis)=input.points[node][axis];
+            Runtime::RowBuilder cones(input.cells.size(), sizeof(index));
+            for(size_t i=0;i<input.cells.size();++i)
+            {
+                const auto &cell=input.cells[i];
+                const auto width = Elem::Element{cell.type}.GetNumNodes();
+                cones.ResizeRow(i,width);
+                for(int j=0;j<width;++j)
+                    cones.Row<index>(i).data[j]=nodes.LocalToGlobal(cell.nodes[j]);
+                info.View()(i,0)=ElemInfo{cell.type,0};
+                for(int j=0;j<6;++j)
+                    labels.View()(i,j)=j ? cell.labels[j] : cells.LocalToGlobal(index(i));
+            }
+            native.cellNodes = Runtime::Array<index>::FromSharedStorage(cones.Commit()); }, "invalid owned wall input");
+        NativeMeshBuildOptions options;
+        options.communication = data->distribution;
+        auto owned = NativeMeshBuilder::Build(std::move(native), options);
+        return PlaceWall(std::move(data), std::move(owned), mpi, placement);
+    }
+
+    BoundaryGeometry Detail::PlaceWall(std::shared_ptr<BoundaryGeometryData> data, NativeOwnedMeshData owned,
+                                       MPIInfo mpi, BoundaryDistribution placement)
+    {
+        if (placement != BoundaryDistribution::ReaderOwned && mpi.size > 1)
+        {
+            auto move = [&]()
+            {
+                if (placement == BoundaryDistribution::Metis)
+                {
+                    NativePartitionOptions options;
+                    options.checkContiguity = true;
+                    return NativeMeshPreparation::PartitionOwned(owned, mpi, options);
+                }
+                ReorderInput input;
+                owned.LocalStage(mpi, [&]
+                                 {
+                    std::vector<MPI_int> targets;
+                    if(data->cellLabels.RowCount())
+                    {
+                        const auto n=data->globalSourceElements;
+                        for(int rank=0;rank<mpi.size;++rank)
+                            targets.insert(targets.end(),size_t(n/mpi.size+(rank<n%mpi.size)),rank);
+                    }
+                    input.explicitMaps.push_back({EntityKind::Cell,std::move(targets)});
+                    input.follows={{EntityKind::Node,EntityKind::Cell,Adj::Node2Cell},
+                                   {EntityKind::Bnd,EntityKind::Cell,Adj::Bnd2Cell}}; });
+                return NativeMeshTransition::BuildOwned(owned, mpi, input);
+            };
+            auto moved = move();
+            const auto plan = NativeRowTransfer(moved.transfers.at(EntityKind::Cell), mpi, data->distribution);
+            data->cellLabels = Setup::Transfer(plan, data->cellLabels);
+            owned = std::move(moved.owned);
+        }
+        GhostSpec spec;
+        spec.chains.push_back({EntityKind::Cell, {Adj::Cell2Node}, EntityKind::Node});
+        auto state = NativeMeshAssembler::Build(mpi, std::move(owned), spec);
+        std::optional<BoundaryGeometry> result;
+        MPI::LocalStage(mpi, [&]
+                        {
+            data->mesh=UnstructuredMesh::FromNative(mpi,std::move(state));
+            result.emplace(BoundaryGeometryBuilder::Publish(data)); }, "invalid migrated wall primitives or labels");
+        const index count = result->Size();
+        index total = 0;
+        MPI_Allreduce(&count, &total, 1, MPI_INT64_T, MPI_SUM, mpi.comm);
+        DNDS_check_throw_info(total == data->globalPrimitives, "wall archive primitive count mismatch");
         return std::move(*result);
     }
 
     BoundaryGeometry Detail::BoundaryGeometryBuilder::Publish(std::shared_ptr<BoundaryGeometryData> data)
     {
-        DNDS_check_throw_info(data && (data->dimension == 2 || data->dimension == 3), "invalid boundary physical dimension");
-        const index rows = data->records.RowCount();
-        DNDS_check_throw_info(data->globalPrimitives >= rows && data->globalSourceElements >= 0 &&
-                                  data->records.GetDevice() == Runtime::Device::Host() &&
-                                  data->coordinates.GetDevice() == Runtime::Device::Host() && data->errors.GetDevice() == Runtime::Device::Host() &&
-                                  data->records.Layout().Kind() == Runtime::RowLayoutKind::Table && data->records.Layout().Width() == 7 &&
-                                  data->coordinates.Layout().Kind() == Runtime::RowLayoutKind::Table && data->coordinates.Layout().Width() == 3 * data->dimension &&
-                                  data->errors.Layout().Kind() == Runtime::RowLayoutKind::Table && data->errors.Layout().Width() == 1 &&
-                                  data->coordinates.RowCount() == rows && data->errors.RowCount() == rows,
-                              "invalid boundary Runtime record shapes");
+        namespace Q = ElementsGeometry;
+        const auto &mesh = *data->mesh;
+        DNDS_check_throw_info(mesh.NumCell() == index(data->cellLabels.RowCount()), "wall label count mismatch");
+        data->labelRead.emplace(data->cellLabels.Read());
+        const auto labels = data->labelRead->View();
+        const auto &view = mesh.CurrentNativeState()->BorrowHostView();
+        for (index cell = 0; cell < mesh.NumCell(); ++cell)
+        {
+            const auto type = view.GetCellInfo(cell).getElemType();
+            DNDS_check_throw_info(labels.RowSize(cell) == 6 && mesh.OriginalEntityId(EntityKind::Cell, cell) == labels(cell, 0) &&
+                                      (data->dimension == 2 ? type == Elem::Line2 : type == Elem::Tri3 || type == Elem::Quad4),
+                                  "invalid native wall source cell");
+            if (data->supportsClassification)
+            {
+                const auto section = labels(cell, 3), bc = labels(cell, 4), body = labels(cell, 5);
+                DNDS_check_throw_info(section >= 0 && size_t(section) < data->labels.size() &&
+                                          data->labels[section].kind == BoundaryLabelKind::Section &&
+                                          (bc == -1 || (bc >= 0 && size_t(bc) < data->labels.size() && data->labels[bc].kind == BoundaryLabelKind::BoundaryCondition)) &&
+                                          (body == -1 || std::any_of(data->bodies.begin(), data->bodies.end(), [&](const auto &b)
+                                                                     { return b.id == body; })),
+                                      "invalid wall section, patch or body");
+            }
+            data->pieceCells.insert(data->pieceCells.end(), type == Elem::Quad4 ? 4 : 1, cell);
+        }
+        const auto rows = data->pieceCells.size();
+        data->records = Runtime::Array<index>(Runtime::RowLayout::Dense(rows, 7));
+        data->errors = Runtime::Array<real>(Runtime::RowLayout::Dense(rows, 1));
+        {
+            auto records = data->records.Write();
+            auto errors = data->errors.Write();
+            size_t row = 0;
+            std::set<index> ids;
+            for (index cell = 0; cell < mesh.NumCell(); ++cell)
+            {
+                const auto type = view.GetCellInfo(cell).getElemType();
+                real error = 0;
+                const int pieces = type == Elem::Quad4 ? 4 : 1;
+                if (pieces == 4)
+                {
+                    tSmallCoords coords;
+                    view.GetCoordsOnCell(cell, coords);
+                    const auto center = QuadCenter(coords);
+                    data->centers.emplace(cell, center.first);
+                    error = center.second;
+                }
+                const index first = labels(cell, 1);
+                DNDS_check_throw_info(first >= 0 && first <= data->globalPrimitives - pieces, "wall primitive ID out of range");
+                for (int piece = 0; piece < pieces; ++piece, ++row)
+                {
+                    DNDS_check_throw_info(ids.insert(first + piece).second, "duplicate wall primitive ID");
+                    records.View()(row, 0) = first + piece;
+                    for (int j = 1; j < 5; ++j)
+                        records.View()(row, j) = labels(cell, j + 1);
+                    records.View()(row, 5) = index(type);
+                    records.View()(row, 6) = piece;
+                    if (!data->supportsClassification)
+                    {
+                        records.View()(row, 2) = 0;
+                        records.View()(row, 6) = labels(cell, 3);
+                    }
+                    errors.View()(row, 0) = error;
+                }
+            }
+        }
         data->recordRead.emplace(data->records.Read());
-        data->coordinateRead.emplace(data->coordinates.Read());
         data->errorRead.emplace(data->errors.Read());
         data->recordView = data->recordRead->View();
-        data->coordinateView = data->coordinateRead->View();
         data->errorView = data->errorRead->View();
-        const auto &records = data->recordView;
-        const auto &errors = data->errorView;
-        std::set<index> ids;
-        for (index row = 0; row < rows; ++row)
+        BoundaryGeometry result(data);
+        for (index row = 0; row < result.Size(); ++row)
         {
-            DNDS_check_throw_info(records(row, 0) >= 0 && records(row, 0) < data->globalPrimitives && ids.insert(records(row, 0)).second,
-                                  "duplicate or out-of-range boundary primitive ID");
-            DNDS_check_throw_info(std::isfinite(errors(row, 0)) && errors(row, 0) >= 0, "invalid boundary representation error");
-            const auto measure = ElementsGeometry::SurfaceSimplexMeasure(
-                ElementsGeometry::P1GeometryView(data->dimension == 2 ? Elem::Line2 : Elem::Tri3,
-                                                 data->coordinateRead->View()[row].data(), data->dimension));
-            DNDS_check_throw_info(std::isfinite(measure.upper) && measure.upper > 0,
-                                  "degenerate or unrepresentable boundary primitive measure");
+            const auto piece = result.Geometry(row);
+            const auto measure = Q::SurfaceSimplexMeasure(Q::P1GeometryView(piece.Type(), piece.points.data(), data->dimension));
+            DNDS_check_throw_info(std::isfinite(measure.upper) && measure.upper > 0, "degenerate or unrepresentable wall primitive");
         }
-        return BoundaryGeometry(std::move(data));
+        return result;
     }
 
     bool BoundaryGeometry::SupportsClassification() const { return _data->supportsClassification; }
@@ -133,10 +288,54 @@ namespace DNDS::Geom
         const auto values = _data->recordView[row];
         return {values[0], values[1], values[2], values[3], values[4], Elem::ElemType(values[5]), values[6]};
     }
-    ElementGeometryView BoundaryGeometry::Geometry(index row) const
+    BoundarySimplex BoundaryGeometry::Geometry(index row) const
     {
-        DNDS_check_throw_info(row >= 0 && row < Size(), "boundary row outside snapshot");
-        return {_data->dimension == 2 ? Elem::Line2 : Elem::Tri3, _data->coordinateView[row].data(), _data->dimension};
+        const auto record = Primitive(row);
+        const index cell = _data->pieceCells[size_t(row)];
+        tSmallCoords coords;
+        _data->mesh->GetCoordsOnCell(cell, coords);
+        BoundarySimplex simplex;
+        if (record.sourceType == Elem::Quad4)
+        {
+            simplex.points.resize(3, 3);
+            simplex.points.col(0) = coords.col(record.piece);
+            simplex.points.col(1) = coords.col((record.piece + 1) % 4);
+            simplex.points.col(2) = _data->centers.at(cell);
+        }
+        else
+            simplex.points = coords;
+        return simplex;
+    }
+    const UnstructuredMesh &BoundaryGeometry::Mesh() const { return *_data->mesh; }
+    const Runtime::Array<index> &BoundaryGeometry::CellLabels() const { return _data->cellLabels; }
+    Runtime::Array<real> BoundaryGeometry::ExchangeCoordinates(const Runtime::RowTransferPlan &route) const
+    {
+        std::vector<std::vector<index>> send;
+        std::vector<index> rows;
+        Runtime::Array<real> packed;
+        route.Context()->LocalStage([&]
+                                    {
+            DNDS_check_throw_info(route.SourceRows()==Size(),"boundary exchange source mismatch");
+            send=route.SendRows();
+            std::map<index,index> slots;
+            for(auto &peer:send)
+                for(auto &row:peer)
+                {
+                    auto [it,added]=slots.emplace(row,index(rows.size()));
+                    if(added) rows.push_back(row);
+                    row=it->second;
+                }
+            const auto width=3*PhysicalDimension();
+            packed=Runtime::Array<real>(Runtime::RowLayout::Dense(rows.size(),width));
+            auto write=packed.Write();
+            for(size_t i=0;i<rows.size();++i)
+            {
+                const auto piece=Geometry(rows[i]);
+                std::copy_n(piece.points.data(),width,write.BorrowRow(i).data());
+            } });
+        auto packRoute = Runtime::RowTransferPlan::Known(route.Context(), index(rows.size()), route.DestinationRows(),
+                                                         std::move(send), route.ReceiveRows());
+        return Setup::Transfer(packRoute, packed);
     }
     real BoundaryGeometry::RepresentationError(index row) const
     {
@@ -144,7 +343,6 @@ namespace DNDS::Geom
         return _data->errorView(row, 0);
     }
     const Runtime::Array<index> &BoundaryGeometry::Records() const { return _data->records; }
-    const Runtime::Array<real> &BoundaryGeometry::Coordinates() const { return _data->coordinates; }
     const Runtime::Array<real> &BoundaryGeometry::RepresentationErrors() const { return _data->errors; }
     bool BoundaryGeometry::IsDistributed() const
     {

@@ -7,7 +7,7 @@ set(LIBNAME geom)
 # Certificate decisions and outward-rounded interval endpoints must retain
 # IEEE finite/NaN behavior even in a caller-selected fast numerical build.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_source_files_properties(Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/ImmersedSurface.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
+    set_source_files_properties(Geometry/DistributedWallSearch.cpp Geometry/WallSearch.cpp Elements/Geometry/P1Queries.cpp Spatial/BoundingBoxTree.cpp Geometry/AnalyticRegion.cpp SizeField/SizeField.cpp Boundary/BoundaryGeometry.cpp Boundary/PreparedBoundaryQueries.cpp Cartesian/ImmersedSurface.cpp Cartesian/PreparedCartesianWall.cpp Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp IO/BoundaryCGNS.cpp TreeOverset/ForegroundSnapshot.cpp TreeOverset/PartitionPolicy.cpp Cartesian/MaterialSizing.cpp Cartesian/DistributedSizeField.cpp Interface/DistributedDonorPointRoute.cpp PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
     set_source_files_properties(Cartesian/CartesianSolidSnapshot.cpp Cartesian/CartesianActiveComponents.cpp Cartesian/StationaryWallSupport.cpp TreeOverset/Handoff.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
@@ -56,6 +56,8 @@ message(STATUS "DNDS_PCH_TARGETS: ${DNDS_PCH_TARGETS}")
 set(CPPS
 Boundary/BoundaryGeometry.cpp
 Boundary/PreparedBoundaryQueries.cpp
+Geometry/DistributedWallSearch.cpp
+Geometry/WallSearch.cpp
 DyadicTree/LeafContacts.cpp
 Cartesian/ImmersedSurface.cpp
 Cartesian/StationaryWallSupport.cpp
@@ -64,6 +66,7 @@ Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/S
 Cartesian/CartesianSolidSnapshot.cpp
 Cartesian/CartesianActiveComponents.cpp
 IO/BoundaryCGNS.cpp
+IO/BoundaryArchive.cpp
 Elements/Elements.cpp
 Elements/Geometry/P1Queries.cpp
 Elements/Geometry/SimplexBoxContact.cpp
@@ -75,6 +78,7 @@ TreeOverset/Handoff.cpp
 TreeOverset/PartitionPolicy.cpp
 TreeOverset/NativeMigration.cpp
 TreeOverset/ActiveCellFaces.cpp
+Cartesian/MaterialSizing.cpp
 Cartesian/DistributedSizeField.cpp
 Cartesian/CartesianTreeIO.cpp
 Cartesian/HyperTreeGridOutput.cpp

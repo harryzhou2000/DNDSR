@@ -2,6 +2,8 @@
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "Geom/Setup/QueryRound.hpp"
+#include <cstring>
 
 namespace DNDS::Geom
 {
@@ -72,6 +74,8 @@ namespace DNDS::Geom
     void SurfaceSearchSettings::Validate() const
     {
         PointProjectionSettings::Validate();
+        DNDS_check_throw_info(requestBytes >= 5 * sizeof(uint64_t) && replyBytes >= 17 * sizeof(uint64_t),
+                              "surface search cannot fit one query or proposal");
         DNDS_check_throw_info(coarseBoxesPerRank >= 1 && coarseBoxesPerRank <= 10, "invalid surface coarse-box count");
     }
     SurfacePatch SurfacePatch::Create(std::vector<SurfaceElementRecord> elements, R::Array<real> coordinates, RigidPose pose, BoundingBoxBackend backend)
@@ -256,9 +260,18 @@ namespace DNDS::Geom
             } });
         // Phase 2: route geometry to query owners for the dense baseline, or
         // route only candidate queries to geometry owners for coarse routing.
-        R::Array<real> candidatePoints;
-        R::Array<index> candidateKeys;
-        std::vector<int> origins;
+        std::vector<std::vector<SurfaceMatchProposal>> byQuery;
+        context->LocalStage([&]
+                            { byQuery.resize(points.RowCount()); });
+        auto project = [&](const ElementGeometryView &shape, const RigidPose &pose, index element, index id,
+                           int owner, const tPoint &reference) -> std::optional<SurfaceMatchProposal>
+        {
+            const auto p = shape.Project(reference, settings);
+            if (!p.Accepted())
+                return {};
+            return SurfaceMatchProposal{{0, element, id, owner, p.reference, pose.Apply(p.point), p.point, pose.rotation * p.normal, p.distance},
+                                        shape.ContainsReference(p.reference, -std::max(settings.referenceTolerance, 32 * std::numeric_limits<real>::epsilon()))};
+        };
         if (mode == SurfaceRoutingMode::AllGatherSurface)
         {
             std::vector<std::vector<index>> all;
@@ -275,15 +288,41 @@ namespace DNDS::Geom
             geometry = route.Exchange(geometry);
             context->LocalStage([&]
                                 {
-                candidatePoints = points;
-                candidateKeys = R::Array<index>(R::RowLayout::Dense(points.RowCount(),2));
-                auto write = candidateKeys.Write();
-                for (index iQuery = 0; iQuery < points.RowCount(); ++iQuery)
+            // Dense baseline geometry is replicated in different owner poses;
+            // use one temporary world-space index over those received rows.
+            auto er = elements.Read();
+            auto gr = geometry.Read();
+            const auto e = er.View<R::FixedRows<5>>();
+            const auto g = gr.View<R::FixedRows<24>>();
+            std::vector<SpatialBox> bounds(size_t(elements.RowCount()));
+            auto poseAt = [&](index iElement)
+            {
+                RigidPose pose;
+                for (int row = 0; row < 3; ++row)
                 {
-                    write.View()(iQuery,0) = iQuery;
-                    write.View()(iQuery,1) = ids(iQuery,0);
+                    pose.translation[row] = g(iElement,21+row);
+                    for (int col = 0; col < 3; ++col)
+                        pose.rotation(row,col) = g(iElement,12+3*row+col);
                 }
-                origins.assign(size_t(points.RowCount()),mpi.rank); });
+                return pose;
+            };
+            for (index iElement = 0; iElement < elements.RowCount(); ++iElement)
+                bounds[size_t(iElement)] = ElementGeometryView(Elem::ElemType(e(iElement,2)),g[iElement].data(),e(iElement,3)).Bounds(poseAt(iElement),settings.referenceTolerance);
+            BoundingBoxTree tree(bounds, surface.Backend());
+            for (index iQuery = 0; iQuery < points.RowCount(); ++iQuery)
+            {
+                const tPoint world{queries(iQuery,0),queries(iQuery,1),queries(iQuery,2)};
+                tree.Query(world,settings.maxGap,[&](index iElement)
+                {
+                    const auto pose = poseAt(iElement);
+                    const ElementGeometryView shape(Elem::ElemType(e(iElement,2)),g[iElement].data(),e(iElement,3));
+                    if(auto proposal=project(shape,pose,e(iElement,0),e(iElement,1),int(e(iElement,4)),pose.Inverse(world)))
+                    {
+                        proposal->match.queryId=ids(iQuery,0);
+                        byQuery[iQuery].push_back(*proposal);
+                    }
+                });
+            } });
         }
         else
         {
@@ -315,153 +354,88 @@ namespace DNDS::Geom
                     }
                 } });
             MPI_Allgather(local.data(), 6 * count, DNDS_MPI_REAL, boxes.data(), 6 * count, DNDS_MPI_REAL, mpi.comm);
-            std::vector<std::vector<index>> destinations;
-            R::Array<index> keys;
-            context->LocalStage([&]
-                                {
-                destinations.resize(size_t(mpi.size));
-                keys = R::Array<index>(R::RowLayout::Dense(points.RowCount(),2));
-                auto write = keys.Write();
-                for (index iQuery = 0; iQuery < points.RowCount(); ++iQuery)
-                {
-                    write.View()(iQuery,0) = iQuery;
-                    write.View()(iQuery,1) = ids(iQuery,0);
-                    const tPoint point{queries(iQuery,0),queries(iQuery,1),queries(iQuery,2)};
-                    for (int peer = 0; peer < mpi.size; ++peer)
-                        for (int iBox = 0; iBox < count; ++iBox)
+            // Keep every accepted proposal until global arbitration. A
+            // nearest-per-peer shortcut can hide two ambiguous interiors.
+            using Packet = std::pair<int, std::array<uint64_t, 5>>;
+            constexpr size_t words = 16;
+            const size_t chunk = std::min<size_t>(16, (settings.replyBytes / 8 - 1) / words);
+            auto encode = [](real v)
+            {uint64_t x;std::memcpy(&x,&v,sizeof(v));return x; };
+            auto decode = [](uint64_t v)
+            {real x;std::memcpy(&x,&v,sizeof(v));return x; };
+            index query = 0;
+            int peer = 0;
+            std::vector<Packet> resume;
+            Setup::RoundCounters traffic;
+            const auto pose = surface.Pose();
+            const real gap = settings.maxGap + ElementGeometryView::ReferencePadding(surface._data->diameter, settings.referenceTolerance);
+            Setup::PullRows<5>(context, settings.requestBytes, settings.replyBytes, 1 + words * chunk, [&]() -> std::optional<Packet>
+                               {
+                    if(!resume.empty())
+                    {
+                        auto request=resume.back();
+                        resume.pop_back();
+                        return request;
+                    }
+                    while(query<points.RowCount())
+                    {
+                        const tPoint point{queries(query,0),queries(query,1),queries(query,2)};
+                        while(peer<mpi.size)
                         {
-                            SpatialBox box;
-                            const int offset = 6*(peer*count+iBox);
-                            for (int d = 0; d < 3; ++d)
+                            const int target=peer++;
+                            for(int iBox=0;iBox<count;++iBox)
                             {
-                                box.lower[d] = boxes[offset+d];
-                                box.upper[d] = boxes[offset+d+3];
-                            }
-                            if ((box.lower.array() <= box.upper.array()).all() && box.SquaredDistance(point) <= sqr(settings.maxGap))
-                            {
-                                destinations[size_t(peer)].push_back(iQuery);
-                                break; // One query per candidate rank, even if its boxes overlap.
+                                SpatialBox box;
+                                const int offset=6*(target*count+iBox);
+                                for(int d=0;d<3;++d)
+                                {
+                                    box.lower[d]=boxes[offset+d];
+                                    box.upper[d]=boxes[offset+d+3];
+                                }
+                                if((box.lower.array()<=box.upper.array()).all() && box.SquaredDistance(point)<=sqr(settings.maxGap))
+                                    return Packet{target,{uint64_t(query),encode(point[0]),encode(point[1]),encode(point[2]),0}};
                             }
                         }
-                } });
-            const auto route = R::SparseBatchExchange::Build(context, points.RowCount(), std::move(destinations));
-            candidatePoints = route.Exchange(points);
-            candidateKeys = route.Exchange(keys);
-            context->LocalStage([&]
-                                {
-                origins.resize(size_t(candidatePoints.RowCount()));
-                for (int peer = 0; peer < mpi.size; ++peer)
-                    std::fill(origins.begin()+route.ReceiveOffsets()[peer],origins.begin()+route.ReceiveOffsets()[peer+1],peer); });
-        }
-        // Phase 3: exact geometry on candidate ranks. Proposal keys identify
-        // the origin query and selected owner row; values carry parameters,
-        // world/reference projected points, gap and oriented world normal.
-        struct Proposal
-        {
-            std::array<index, 6> keys;
-            std::array<real, 13> values;
-            int origin;
-        };
-        std::vector<Proposal> proposals;
-        context->LocalStage([&]
-                            {
-            auto qr = candidatePoints.Read();
-            auto kr = candidateKeys.Read();
-            const auto q = qr.View<R::FixedRows<3>>();
-            const auto key = kr.View<R::FixedRows<2>>();
-            auto append = [&](const ElementGeometryView &shape, const RigidPose &pose, index element, index elementId,
-                              int geometryRank, index iQuery, const tPoint &referenceQuery)
-            {
-                const auto p = shape.Project(referenceQuery, settings);
-                if (!p.Accepted())
-                    return;
-                const auto projected = pose.Apply(p.point);
-                const tPoint normal = pose.rotation * p.normal;
-                const bool interior = shape.ContainsReference(p.reference, -std::max(settings.referenceTolerance, 32 * std::numeric_limits<real>::epsilon()));
-                proposals.push_back({{key(iQuery,0),key(iQuery,1),element,elementId,geometryRank,index(interior)},
-                    {p.reference[0],p.reference[1],p.reference[2],projected[0],projected[1],projected[2],p.point[0],p.point[1],p.point[2],p.distance,normal[0],normal[1],normal[2]},origins[size_t(iQuery)]});
-            };
-            if (mode == SurfaceRoutingMode::CoarseBoxes)
-            {
-                const auto pose = surface.Pose();
-                const real gap = settings.maxGap + ElementGeometryView::ReferencePadding(surface._data->diameter, settings.referenceTolerance);
-                for (index iQuery = 0; iQuery < candidatePoints.RowCount(); ++iQuery)
-                {
-                    const tPoint referenceQuery = pose.Inverse({q(iQuery,0),q(iQuery,1),q(iQuery,2)});
-                    surface._data->tree->Query(referenceQuery, gap, [&](index iElement)
+                        ++query;peer=0;
+                    }
+                    return {}; }, [&](const uint64_t *request, std::vector<uint64_t> &reply)
+                               {
+                    const auto reference=pose.Inverse({decode(request[1]),decode(request[2]),decode(request[3])});
+                    uint64_t ordinal=0;
+                    reply.push_back(0);
+                    surface._data->tree->Query(reference,gap,[&](index element){
+                        if(reply[0] || ordinal++<request[4])return;
+                        if(reply.size()==1+words*chunk){reply[0]=ordinal-1;return;}
+                        auto proposal=project(surface.Geometry(element),pose,element,surface.Element(element).id,mpi.rank,reference);
+                        if(!proposal)return;
+                        const auto &m=proposal->match;
+                        reply.push_back(uint64_t(m.element));
+                        reply.push_back(uint64_t(m.elementId));
+                        reply.push_back(proposal->interior);
+                        for(const auto &vector:{m.reference,m.projectedPoint,m.surfacePoint,m.normal})
+                            for(int d=0;d<3;++d)reply.push_back(encode(vector[d]));
+                        reply.push_back(encode(m.distance));
+                    }); }, [&](int owner, const auto &request, auto reply)
+                               {
+                    DNDS_check_throw_info(reply.size() && (reply.size()-1)%words==0,"invalid surface proposal chunk");
+                    const index row=index(request[0]);
+                    for(size_t i=1;i<reply.size();i+=words)
                     {
-                        append(surface.Geometry(iElement), pose, iElement, surface.Element(iElement).id, mpi.rank, iQuery, referenceQuery);
-                    });
-                }
-                return;
-            }
-            // Dense baseline geometry is replicated in different owner poses;
-            // use one temporary world-space index over those received rows.
-            auto er = elements.Read();
-            auto gr = geometry.Read();
-            const auto e = er.View<R::FixedRows<5>>();
-            const auto g = gr.View<R::FixedRows<24>>();
-            std::vector<SpatialBox> bounds(size_t(elements.RowCount()));
-            auto poseAt = [&](index iElement)
-            {
-                RigidPose pose;
-                for (int row = 0; row < 3; ++row)
-                {
-                    pose.translation[row] = g(iElement,21+row);
-                    for (int col = 0; col < 3; ++col)
-                        pose.rotation(row,col) = g(iElement,12+3*row+col);
-                }
-                return pose;
-            };
-            for (index iElement = 0; iElement < elements.RowCount(); ++iElement)
-                bounds[size_t(iElement)] = ElementGeometryView(Elem::ElemType(e(iElement,2)),g[iElement].data(),e(iElement,3)).Bounds(poseAt(iElement),settings.referenceTolerance);
-            BoundingBoxTree tree(bounds, surface.Backend());
-            for (index iQuery = 0; iQuery < candidatePoints.RowCount(); ++iQuery)
-            {
-                const tPoint world{q(iQuery,0),q(iQuery,1),q(iQuery,2)};
-                tree.Query(world,settings.maxGap,[&](index iElement)
-                {
-                    const auto pose = poseAt(iElement);
-                    const ElementGeometryView shape(Elem::ElemType(e(iElement,2)),g[iElement].data(),e(iElement,3));
-                    append(shape, pose, e(iElement,0), e(iElement,1), int(e(iElement,4)), iQuery, pose.Inverse(world));
-                });
-            } });
-        // Phase 4: return proposals and arbitrate on each query origin.
-        R::Array<index> proposalKeys;
-        R::Array<real> proposalValues;
-        std::vector<std::vector<index>> replies;
-        context->LocalStage([&]
-                            {
-            proposalKeys = R::Array<index>(R::RowLayout::Dense(proposals.size(),6));
-            proposalValues = R::Array<real>(R::RowLayout::Dense(proposals.size(),13));
-            replies.resize(size_t(mpi.size));
-            auto k = proposalKeys.Write();
-            auto v = proposalValues.Write();
-            for (index i = 0; i < index(proposals.size()); ++i)
-            {
-                std::copy(proposals[size_t(i)].keys.begin(),proposals[size_t(i)].keys.end(),k.View()[i].data());
-                std::copy(proposals[size_t(i)].values.begin(),proposals[size_t(i)].values.end(),v.View()[i].data());
-                replies[size_t(proposals[size_t(i)].origin)].push_back(i);
-            } });
-        const auto replyRoute = R::SparseBatchExchange::Build(context, index(proposals.size()), std::move(replies));
-        auto returnedKeys = replyRoute.Exchange(proposalKeys);
-        auto returnedValues = replyRoute.Exchange(proposalValues);
+                        auto point=[&](size_t j){return tPoint{decode(reply[i+j]),decode(reply[i+j+1]),decode(reply[i+j+2])};};
+                        byQuery.at(row).push_back({{ids(row,0),index(reply[i]),index(reply[i+1]),owner,
+                            point(3),point(6),point(9),point(12),decode(reply[i+15])},bool(reply[i+2])});
+                    }
+                    if(reply[0])
+                    {
+                        DNDS_check_throw_info(reply[0]>request[4],"nonadvancing surface proposal cursor");
+                        resume.push_back({owner,request});
+                        resume.back().second[4]=reply[0];
+                    } }, traffic);
+        }
         std::shared_ptr<Detail::DistributedSurfacePointMapData> data;
         context->LocalStage([&]
                             {
-            data = std::make_shared<Detail::DistributedSurfacePointMapData>(surface,mpi,context);
-            std::vector<std::vector<SurfaceMatchProposal>> byQuery(size_t(points.RowCount()));
-            auto kr = returnedKeys.Read();
-            auto vr = returnedValues.Read();
-            const auto k = kr.View<R::FixedRows<6>>();
-            const auto v = vr.View<R::FixedRows<13>>();
-            for (index i = 0; i < returnedKeys.RowCount(); ++i)
-            {
-                const index iQuery = k(i,0);
-                DNDS_check_throw_info(iQuery >= 0 && iQuery < points.RowCount() && k(i,1) == ids(iQuery,0),"surface proposal/query key mismatch");
-                byQuery[size_t(iQuery)].push_back({{ids(iQuery,0),k(i,2),k(i,3),int(k(i,4)),{v(i,0),v(i,1),v(i,2)},
-                    {v(i,3),v(i,4),v(i,5)},{v(i,6),v(i,7),v(i,8)},{v(i,10),v(i,11),v(i,12)},v(i,9)},k(i,5) != 0});
-            }
+            data=std::make_shared<Detail::DistributedSurfacePointMapData>(surface,mpi,context);
             data->matches.resize(size_t(points.RowCount()));
             OMP::ForSetupRows(0, points.RowCount(), [&](index iQuery)
             {

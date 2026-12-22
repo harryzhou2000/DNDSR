@@ -439,10 +439,17 @@ static void CheckSizeUpdate(D::SfcOrdering order)
     C::SizeUpdateCounters first;
     const auto mesh = C::PrepareSizeUpdate<dim>(initial, root, field, 1, settings, {}, &first);
     C::SizeUpdateCounters initialization;
-    const auto initialized = C::InitializeTree<dim>(context, 5, order, root, field, 1, settings, &initialization);
+    // Exercise exact post-cut occupancy explicitly. Adaptive construction
+    // is allowed to retain a skew below its configured threshold.
+    auto uniformCuts = settings;
+    uniformCuts.construction.mode = DNDS::Geom::DyadicTree::ConstructionMode::Always;
+    const auto initialized = C::InitializeTree<dim>(context, 5, order, root, field, 1, uniformCuts, &initialization);
+    const auto adaptive = C::InitializeTree<dim>(context, 5, order, root, field, 1, settings);
     const auto initializedCount = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(initialized.OwnedCount()), context->Communicator());
     const uint64_t perRankCeiling = (initializedCount + uint64_t(mpi.size) - 1) / uint64_t(mpi.size);
     CHECK(uint64_t(initialized.OwnedCount()) <= perRankCeiling);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(uint64_t(adaptive.OwnedCount()), context->Communicator()) == initializedCount);
+    CHECK(5 * uint64_t(adaptive.OwnedCount()) <= 7 * perRankCeiling);
     CHECK(initialization.peakLocalLeaves <= (1u << dim) * std::max(uint64_t(1), perRankCeiling));
     const auto initializedBytes = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(initialization.migration.sentBytes, context->Communicator());
     if (mpi.size > 1)

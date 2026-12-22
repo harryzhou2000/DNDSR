@@ -2,6 +2,7 @@
 
 #include "RootQueryGeometry.hpp"
 #include "AdaptationRequests.hpp"
+#include "Geom/Setup/QueryRound.hpp"
 #include "SizeField.hpp"
 #include "Geom/Access/EntityField.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
@@ -16,6 +17,9 @@ namespace DNDS::Geom::Cartesian
     {
         ElementsGeometry::QueryBox support;
         real cap = 0;
+        bool requireContained = false;
+        index persistentCell = -1;
+        int source = -1;
     };
 
     /// One stationary material source. The pose maps the original vertices
@@ -44,14 +48,15 @@ namespace DNDS::Geom::Cartesian
 
     struct DistributedSizeCounters
     {
-        /// receivedCandidates counts reduced leaf minima; routedCandidates
-        /// counts geometric candidates before source-side box tests/reduction.
+        /// Received records are reduced leaf minima (source route) or boxes
+        /// (BG owner route). Candidate counts precede the geometric predicate.
         uint64_t evaluations = 0, ownedContributions = 0, receivedCandidates = 0, boxTests = 0;
         uint64_t routedCandidates = 0, issuedMinima = 0;
         uint64_t routedSupports = 0, localOnly = 0, accepted = 0, acceptedLocal = 0;
         uint64_t peakCandidates = 0, peakRemoteTargets = 0;
         DyadicTree::TreeQueryCounters queries;
-        Setup::ExchangeCounters exchange, requests, replies;
+        Setup::ExchangeCounters exchange, requests, replies, controls;
+        uint64_t rounds = 0, peakQueuedBytes = 0, peakServedRows = 0, remoteIncidences = 0;
     };
 
     namespace SizeDetail
@@ -71,117 +76,226 @@ namespace DNDS::Geom::Cartesian
         }
     }
 
-    /// Matching coupling collective. Returns conservative lower size bounds
-    /// for owned leaves, with storage proportional to owned/requested support
-    /// plus rank metadata. Contributions never require a global FG/BG list.
+    /// One cursor for both transports. A sends closed lattice spans and
+    /// reduces the returned leaves at source. B sends the physical support
+    /// once and the BG owner performs the same predicate and minimum.
     template <int dim>
     std::vector<real> EvaluateDistributedSize(
         const DyadicTree::DistributedDyadicTree<dim> &tree, const CartesianRoot<dim> &root,
         const std::vector<SizeContribution> &owned, real backgroundCap, uint64_t version,
-        DistributedSizeCounters *counters = nullptr, bool requireContained = false)
+        DistributedSizeCounters *counters = nullptr, bool requireContained = false,
+        SizingRoute route = SizingRoute::BackgroundOwner, size_t byteBudget = 8u << 20)
     {
+        using Key = DyadicTree::DyadicNodeKey<dim>;
+        using Lattice = DyadicTree::LatticeBox<dim>;
+        using Box = ElementsGeometry::QueryBox;
         const auto context = tree.Context();
-        const MPIInfo mpi(context->Communicator());
-        Setup::AgreeControl(context, std::array<uint64_t, 5>{dim, version, tree.Generation(), SizeDetail::Bits(backgroundCap), requireContained});
+        const int rank = tree.Rank();
+        Setup::AgreeControl(context, std::array<uint64_t, 7>{dim, version, tree.Generation(), SizeDetail::Bits(backgroundCap),
+                                                             requireContained, uint64_t(route), byteBudget});
         AgreeRoot(context, root);
-        std::vector<DyadicTree::LatticeBox<dim>> queries;
-        std::vector<size_t> querySource;
-        std::vector<ElementsGeometry::QueryBox> normalized;
+        context->Preflight((route == SizingRoute::Source || route == SizingRoute::BackgroundOwner) &&
+                               std::isfinite(backgroundCap) && backgroundCap > 0 && byteBudget >= 128,
+                           "invalid distributed size route, budget or background cap");
+        const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
         std::vector<real> result;
         context->LocalStage([&]
-                            {
-            const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
-            DNDS_check_throw_info(std::isfinite(backgroundCap) && backgroundCap > 0, "invalid background size cap");
-            result.assign(size_t(tree.OwnedCount()), backgroundCap);
-            queries.reserve(owned.size());
-            querySource.reserve(owned.size());
-            normalized.reserve(owned.size());
-            for (size_t row = 0; row < owned.size(); ++row)
+                            { result.assign(tree.OwnedCount(), backgroundCap); });
+        DistributedSizeCounters measured;
+        DyadicTree::TreePredicateQueryCounters visits;
+        measured.evaluations = 1;
+        measured.ownedContributions = owned.size();
+        auto accept = [&](const Key &key, const Box &normalized, const Box &world)
+        {
+            ++measured.routedCandidates;
+            ++measured.boxTests;
+            if (!geometry.Intersects(normalized, geometry.NormalizedCellBounds(key)) ||
+                (!geometry.IsUnitFrame() && !geometry.Intersects(world, geometry.CellBounds(key))))
+                return false;
+            ++measured.accepted;
+            return true;
+        };
+        auto all = [](const Key &)
+        { return true; };
+        auto reduce = [&](const Lattice &lattice, const Box &normalized, const Box &world, real cap, bool local)
+        {
+            tree.VisitOwnedLeaves(lattice, all, [&](index row)
+                                  {
+                if(accept(tree.OwnedNode(row),normalized,world))
+                {
+                    measured.acceptedLocal+=local;
+                    result[row]=std::min(result[row],cap);
+                } }, &visits);
+        };
+        size_t cursor = 0, peer = 0;
+        std::vector<int> peers;
+        Lattice current;
+        auto nextOwner = [&]() -> int
+        {
+            while (peer == peers.size())
             {
-                const auto &source = owned[row];
+                if (cursor == owned.size())
+                    return -1;
+                peers.clear();
+                peer = 0;
+                const auto &source = owned[cursor++];
                 DNDS_check_throw_info(std::isfinite(source.cap) && source.cap > 0, "invalid distributed size cap");
                 source.support.Validate();
                 const auto bounds = geometry.NormalizedBounds(source.support);
-                const auto box = geometry.NormalizedLatticeEnclosure(bounds, requireContained);
-                if (box && source.cap < backgroundCap)
+                const auto enclosure = geometry.NormalizedLatticeEnclosure(bounds, requireContained || source.requireContained);
+                if (!enclosure || source.cap >= backgroundCap)
+                    continue;
+                current = *enclosure;
+                ++measured.routedSupports;
+                tree.VisitIntersectingRanks(current, all, [&](int target)
+                                            {
+                    if(target==rank)reduce(current,bounds,source.support,source.cap,true);
+                    else peers.push_back(target); }, &visits);
+                measured.localOnly += peers.empty();
+                measured.remoteIncidences += peers.size();
+            }
+            return peers[peer++];
+        };
+        Setup::RoundCounters traffic, delivery;
+        if (route == SizingRoute::BackgroundOwner)
+        {
+            constexpr size_t width = 2 * dim + 1;
+            using Packet = std::pair<int, std::array<uint64_t, width>>;
+            Setup::SendRows<width>(context, byteBudget, [&]() -> std::optional<Packet>
+                                   {
+                const int dest=nextOwner();
+                if(dest<0)return {};
+                const auto &source=owned[cursor-1];
+                Packet p{dest,{}};
+                for(int d=0;d<dim;++d)
                 {
-                    queries.push_back(*box);
-                    querySource.push_back(row);
-                    normalized.push_back(bounds);
+                    p.second[d]=SizeDetail::Bits(source.support.lower[d]);
+                    p.second[dim+d]=SizeDetail::Bits(source.support.upper[d]);
                 }
-            } });
-        const auto locations = tree.IntersectBoxes(queries);
-        std::vector<std::array<uint64_t, 2>> records;
-        std::vector<std::vector<index>> peers;
-        uint64_t routedCandidates = 0, acceptedLocal = 0, accepted = 0, remoteTargets = 0;
-        context->LocalStage([&]
-                            {
-            const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
-            const auto read = locations.leaves.Read();
-            peers.resize(size_t(mpi.size));
+                p.second[2*dim]=SizeDetail::Bits(source.cap);
+                return p; }, [&](const uint64_t *p)
+                                   {
+                Box box;
+                for(int d=0;d<dim;++d)
+                {
+                    box.lower[d]=SizeDetail::Value(p[d]);
+                    box.upper[d]=SizeDetail::Value(p[dim+d]);
+                }
+                const auto bounds=geometry.NormalizedBounds(box);
+                const auto lattice=geometry.NormalizedLatticeEnclosure(bounds);
+                DNDS_check_throw_info(lattice,"routed sizing support outside root");
+                reduce(*lattice,bounds,box,SizeDetail::Value(p[2*dim]),false); }, traffic);
+            measured.receivedCandidates = traffic.requests.receivedRows;
+        }
+        else
+        {
+            constexpr size_t width = 2 * dim + 2, hitWords = dim + 2;
+            const size_t batch = std::min<size_t>(32, (byteBudget / 8 - 1) / hitWords);
+            using Packet = std::pair<int, std::array<uint64_t, width>>;
+            std::vector<Packet> continuations;
             std::map<std::pair<int, index>, real> targets;
-            for (size_t query = 0; query < queries.size(); ++query)
-            {
-                const auto &source = owned[querySource[query]];
-                for (const auto &leaf : read.BorrowRow(query))
+            Setup::PullRows<width>(context, byteBudget, byteBudget, 1 + batch * hitWords, [&]() -> std::optional<Packet>
+                                   {
+                if(!continuations.empty())
                 {
-                    ++routedCandidates;
-                    if (!geometry.Intersects(normalized[query], geometry.NormalizedCellBounds(leaf.key)) ||
-                        (!geometry.IsUnitFrame() && !geometry.Intersects(source.support, geometry.CellBounds(leaf.key))))
-                        continue;
-                    ++accepted;
-                    if (leaf.owner == mpi.rank)
-                    {
-                        ++acceptedLocal;
-                        auto &cap = result.at(size_t(leaf.local));
-                        cap = std::min(cap, source.cap);
-                    }
-                    else
-                    {
-                        auto &cap = targets.try_emplace({leaf.owner, leaf.local}, source.cap).first->second;
-                        cap = std::min(cap, source.cap);
-                    }
+                    const auto packet=continuations.back();continuations.pop_back();return packet;
                 }
-            }
-            // The same closed-box predicate is evaluated at the source. Min
-            // commutes with distribution: one scalar per target/source retains
-            // every cap that could affect the receiving leaf's lower envelope.
-            remoteTargets = targets.size();
-            records.reserve(targets.size());
-            for (const auto &[target, cap] : targets)
-            {
-                peers[size_t(target.first)].push_back(index(records.size()));
-                records.push_back({uint64_t(target.second), SizeDetail::Bits(cap)});
-            } });
-        const auto incoming = Setup::ExchangeRecords(context, records, std::move(peers));
-        context->LocalStage([&]
-                            {
-            const auto read = incoming.rows.Read();
-            for (size_t row = 0; row < size_t(incoming.rows.RowCount()); ++row)
-            {
-                const auto fields = read.BorrowRow(row);
-                DNDS_check_throw_info(fields[0] < uint64_t(tree.OwnedCount()), "size contribution targets an invalid leaf");
-                result[size_t(fields[0])] = std::min(result[size_t(fields[0])], SizeDetail::Value(fields[1]));
-            }
-            if (counters)
-            {
-                ++counters->evaluations;
-                counters->ownedContributions += owned.size();
-                counters->receivedCandidates += incoming.rows.RowCount();
-                counters->boxTests += routedCandidates;
-                counters->routedCandidates += routedCandidates;
-                counters->issuedMinima += records.size();
-                counters->routedSupports += queries.size();
-                counters->localOnly += locations.localOnly;
-                counters->acceptedLocal += acceptedLocal;
-                counters->accepted += accepted;
-                counters->peakCandidates = std::max(counters->peakCandidates, routedCandidates);
-                counters->peakRemoteTargets = std::max(counters->peakRemoteTargets, remoteTargets);
-                counters->requests += locations.requests;
-                counters->replies += locations.replies;
-                SizeDetail::Accumulate(counters->queries, locations.counters);
-                counters->exchange += incoming.counters;
-            } });
+                const int dest=nextOwner();
+                if(dest<0)return {};
+                Packet p{dest,{}};
+                std::copy_n(current.lower.begin(),dim,p.second.begin());
+                std::copy_n(current.upper.begin(),dim,p.second.begin()+dim);
+                p.second[2*dim]=cursor-1;
+                return p; }, [&](const uint64_t *p, std::vector<uint64_t> &reply)
+                                   {
+                Lattice lattice;
+                std::copy_n(p,dim,lattice.lower.begin());
+                std::copy_n(p+dim,dim,lattice.upper.begin());
+                const auto start=p[2*dim+1];
+                reply.push_back(0);
+                tree.VisitOwnedLeaves(lattice,[&](const auto &key){
+                    return !reply[0] && (!start || tree.Codec().Interval(key).end>start);
+                },[&](index row){
+                    const auto key=tree.OwnedNode(row);
+                    if(reply.size()==1+batch*hitWords)
+                    {
+                        reply[0]=tree.Codec().Interval(key).begin;
+                        return;
+                    }
+                    reply.push_back(uint64_t(row));
+                    reply.push_back(key.level);
+                    reply.insert(reply.end(),key.anchor.begin(),key.anchor.end());
+                },&visits); }, [&](int dest, const auto &request, auto row)
+                                   {
+                DNDS_check_throw_info(row.size() && (row.size()-1)%hitWords==0,"malformed sizing hit list");
+                const auto &source=owned.at(request[2*dim]);
+                const auto bounds=geometry.NormalizedBounds(source.support);
+                for(size_t j=1;j<row.size();j+=hitWords)
+                {
+                    Key key;
+                    key.level=uint8_t(row[j+1]);
+                    std::copy_n(row.data()+j+2,dim,key.anchor.begin());
+                    if(!accept(key,bounds,source.support))continue;
+                    auto &cap=targets.try_emplace(std::make_pair(dest,index(row[j])),source.cap).first->second;
+                    cap=std::min(cap,source.cap);
+                }
+                if(row[0])
+                {
+                    DNDS_check_throw_info(row[0]>request.back(),"nonadvancing sizing reply");
+                    continuations.push_back({dest,request});
+                    continuations.back().second.back()=row[0];
+                } }, traffic);
+            measured.peakRemoteTargets = targets.size();
+            auto it = targets.begin();
+            using Minimum = std::pair<int, std::array<uint64_t, 2>>;
+            Setup::SendRows<2>(context, byteBudget, [&]() -> std::optional<Minimum>
+                               {
+                if(it==targets.end())return {};
+                const auto &[key,value]=*it++;
+                return Minimum{key.first,{uint64_t(key.second),SizeDetail::Bits(value)}}; }, [&](const uint64_t *p)
+                               {
+                DNDS_check_throw_info(p[0]<result.size(),"invalid remote cap destination");
+                result[p[0]]=std::min(result[p[0]],SizeDetail::Value(p[1])); }, delivery);
+            measured.issuedMinima = targets.size();
+            measured.receivedCandidates = delivery.requests.receivedRows;
+        }
+        measured.requests = traffic.requests;
+        measured.replies = traffic.replies;
+        measured.exchange = delivery.requests;
+        measured.controls = traffic.controls;
+        measured.controls += delivery.controls;
+        measured.queries = visits.tree;
+        measured.queries.exchange += traffic.requests;
+        measured.queries.exchange += traffic.replies;
+        measured.rounds = traffic.rounds + delivery.rounds;
+        measured.peakCandidates = measured.routedCandidates;
+        measured.peakQueuedBytes = std::max({traffic.peakQueuedBytes, traffic.peakReplyBytes, delivery.peakQueuedBytes});
+        measured.peakServedRows = std::max(traffic.peakServed, delivery.peakServed);
+        if (counters)
+        {
+            auto &out = *counters;
+            out.evaluations += 1;
+            out.ownedContributions += measured.ownedContributions;
+            out.receivedCandidates += measured.receivedCandidates;
+            out.boxTests += measured.boxTests;
+            out.routedCandidates += measured.routedCandidates;
+            out.issuedMinima += measured.issuedMinima;
+            out.routedSupports += measured.routedSupports;
+            out.localOnly += measured.localOnly;
+            out.accepted += measured.accepted;
+            out.acceptedLocal += measured.acceptedLocal;
+            out.remoteIncidences += measured.remoteIncidences;
+            out.rounds += measured.rounds;
+            out.peakCandidates = std::max(out.peakCandidates, measured.peakCandidates);
+            out.peakRemoteTargets = std::max(out.peakRemoteTargets, measured.peakRemoteTargets);
+            out.peakQueuedBytes = std::max(out.peakQueuedBytes, measured.peakQueuedBytes);
+            out.peakServedRows = std::max(out.peakServedRows, measured.peakServedRows);
+            SizeDetail::Accumulate(out.queries, measured.queries);
+            out.requests += measured.requests;
+            out.replies += measured.replies;
+            out.exchange += measured.exchange;
+            out.controls += measured.controls;
+        }
         return result;
     }
 
@@ -207,12 +321,14 @@ namespace DNDS::Geom::Cartesian
         const SizeUpdateSettings &settings, DistributedSizeUpdateCounters *counters = nullptr,
         const std::function<bool(const DyadicTree::DyadicNodeKey<dim> &)> &coarseningAllowed = {},
         const AdaptationRequests *requests = nullptr, const std::shared_ptr<const void> &sourceEpoch = {},
-        const PeriodicAxes<dim> &periodic = {}, const SizeField<dim> &analytic = {}, bool requireContained = false)
+        const PeriodicAxes<dim> &periodic = {}, const SizeField<dim> &analytic = {}, bool requireContained = false,
+        const std::function<bool(const ElementsGeometry::QueryBox &)> &excludeVolume = {})
     {
         const auto start = std::chrono::steady_clock::now();
         const auto context = tree.Context();
-        Setup::AgreeControl(context, std::array<uint64_t, 13>{dim, version, tree.Generation(), settings.maximumLevel, bool(requests), bool(analytic), requireContained,
-                                                              settings.allowCoarsening, settings.balanceRoundLimit, settings.redistributeRefinement, SizeDetail::Bits(settings.minimumSide), uint64_t(settings.balanceMode), periodic.Mask()});
+        Setup::AgreeControl(context, std::array<uint64_t, 14>{dim, version, tree.Generation(), settings.maximumLevel, bool(requests), bool(analytic), requireContained,
+                                                              settings.allowCoarsening, settings.balanceRoundLimit, settings.redistributeRefinement, SizeDetail::Bits(settings.minimumSide), uint64_t(settings.balanceMode), periodic.Mask(), bool(excludeVolume)});
+        settings.construction.Validate(tree);
         context->LocalStage([&]
                             {
             SizeDetail::ValidateLimits(tree, root, settings);
@@ -221,7 +337,9 @@ namespace DNDS::Geom::Cartesian
             DNDS_check_throw_info(std::isfinite(backgroundCap) && backgroundCap >= settings.minimumSide, "background size cap is below the BG floor");
             for (size_t i = 0; i < owned.size(); ++i)
                 DNDS_check_throw_info(std::isfinite(owned[i].cap) && owned[i].cap >= settings.minimumSide,
-                                      "FG size cap below BG floor at local source " + std::to_string(i)); });
+                                      "size cap below BG floor on source " + std::to_string(owned[i].source) +
+                                      " persistent cell "+std::to_string(owned[i].persistentCell)+
+                                      " required depth "+std::to_string(std::ceil(std::log2(root.side/owned[i].cap)))); });
         DistributedSizeUpdateCounters measured;
         const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
         const auto analyticCap = [&](const auto &key)
@@ -249,7 +367,7 @@ namespace DNDS::Geom::Cartesian
         }
         auto evaluate = [&]
         {
-            auto caps = EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field, requireContained || periodic.Mask());
+            auto caps = EvaluateDistributedSize(tree, root, owned, backgroundCap, version, &measured.field, requireContained || periodic.Mask(), settings.sizingRoute);
             context->LocalStage([&]
                                 {
                 for (index row = 0; row < tree.OwnedCount(); ++row)
@@ -257,6 +375,7 @@ namespace DNDS::Geom::Cartesian
                     const auto key = tree.OwnedNode(row);
                     const auto limit = analyticCap(key);
                     auto &cap = caps[size_t(row)];
+                    if(excludeVolume && excludeVolume(geometry.CellBounds(key)))cap=backgroundCap;
                     const auto side = std::ldexp(root.side, -int(key.level));
                     measured.tighterCaps += cap < limit;
                     measured.extraRefineVotes += cap < side && side <= limit;
@@ -325,7 +444,7 @@ namespace DNDS::Geom::Cartesian
                         refine[size_t(row)] = 1;
                     }
                 } });
-            auto next = tree.RefineOwned(refine);
+            auto next = SizeDetail::Split(tree, refine, settings, measured.tree);
             if (next.Generation() == tree.Generation())
             {
                 const auto generation = tree.Generation();
@@ -343,7 +462,6 @@ namespace DNDS::Geom::Cartesian
             }
             ++measured.tree.refinementRounds;
             tree = std::move(next);
-            SizeDetail::AfterRefinement(tree, settings, measured.tree);
         }
         context->Preflight(balanced, "composed size refinement did not stabilize");
         measured.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

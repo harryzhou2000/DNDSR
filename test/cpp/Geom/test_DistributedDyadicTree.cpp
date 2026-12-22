@@ -8,6 +8,28 @@ namespace D = DNDS::Geom::DyadicTree;
 namespace R = DNDS::Runtime;
 static DNDS::MPIInfo mpi;
 
+TEST_CASE("Tiny remote tree batches preserve all owner rows and explicit empty-rank service")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 12, 3, D::SfcOrdering::Hilbert);
+    std::vector<D::LatticeBox<2>> boxes;
+    if (!mpi.rank)
+        boxes.push_back({{0, 0}, {4096, 4096}});
+    const auto rows = tree.IntersectBoxes(boxes, 48, 40);
+    if (!mpi.rank)
+    {
+        auto read = rows.leaves.Read();
+        const auto hits = read.BorrowRow(0);
+        REQUIRE(hits.size() == 64);
+        for (size_t i = 0; i < hits.size(); ++i)
+            CHECK(tree.Codec().Interval(hits[i].key).begin == (i << 18));
+    }
+    if (mpi.size > 1)
+        CHECK(rows.rounds > 1);
+    CHECK_THROWS(tree.IntersectBoxes(boxes, 48, 39));
+    CHECK_NOTHROW(tree.IntersectBoxes(boxes));
+}
+
 static int UniformOwner(uint64_t ordinal, uint64_t count)
 {
     const auto quotient = count / uint64_t(mpi.size), remainder = count % uint64_t(mpi.size);

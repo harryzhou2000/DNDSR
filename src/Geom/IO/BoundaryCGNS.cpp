@@ -1,10 +1,12 @@
 #include "BoundaryCGNS.hpp"
+#include "Geom/IO/CGNSCoordinates.hpp"
 #include "Geom/Boundary/BoundaryGeometryData.hpp"
 #include "Geom/Elements/Geometry/P1Queries.hpp"
 #include "Geom/Elements/Geometry/P1BoundaryQueries.hpp"
 #include "Geom/Spatial/BoundingBoxTree.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include <cgnslib.h>
+#include <pcgnslib.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -27,6 +29,10 @@ namespace DNDS::Geom
         {
             std::array<index, 7> record{};
             std::array<real, 9> coordinates{};
+            // Keep the ordered native source cone, including the fourth
+            // Quad4 vertex, independently of its derived validation fan.
+            std::array<index, 4> sourceNodes{};
+            std::array<Point, 4> sourcePoints{};
             real error = 0;
         };
         struct CGNSFile
@@ -85,16 +91,10 @@ namespace DNDS::Geom
                 tSmallCoords coordinates(3, 4);
                 for (int node = 0; node < 4; ++node)
                     coordinates.col(node) = EigenPoint(points[size_t(node)]);
-                const Q::P1GeometryView face(type, coordinates.data(), 4);
-                // Reuse the exact represented bilinear map and its universal
-                // fan deviation bound. The separate projected-regularity status
-                // is not an inside/outside claim about this boundary surface.
-                const auto certificate = Q::CertifyBilinearFace(face, 0);
-                const auto midpoint = face.FacePoint(tPoint::Zero()).Approximate();
+                const auto midpoint = Detail::QuadCenter(coordinates);
                 for (int axis = 0; axis < 3; ++axis)
-                    center[axis] = midpoint.value[axis];
-                error = Q::NonnegativeSumUpper(certificate.parameterDeviation.upper, midpoint.errorUpper);
-                DNDS_check_throw_info(std::isfinite(error), "Quad4 representation error overflow");
+                    center[axis] = midpoint.first[axis];
+                error = midpoint.second;
             }
             for (int piece = 0; piece < pieces; ++piece)
             {
@@ -133,31 +133,7 @@ namespace DNDS::Geom
             CheckCGNS(cg_nconns(file, base, zone, &connections));
             CheckCGNS(cg_n1to1(file, base, zone, &oneToOne));
             DNDS_check_throw_info(connections == 0 && oneToOne == 0, "bare-boundary connectivity/periodic nodes are unsupported; supply explicit coincident seams");
-            std::vector<Point> coordinates(size_t(nodes), Point{});
-            int coordinateCount = 0;
-            CheckCGNS(cg_ncoords(file, base, zone, &coordinateCount));
-            DNDS_check_throw_info(coordinateCount == dimension, "bare-boundary CGNS requires Cartesian coordinate arrays matching PhysicalDimension");
-            std::set<std::string> coordinateNames;
-            for (int coordinate = 1; coordinate <= coordinateCount; ++coordinate)
-            {
-                DataType_t dataType;
-                char name[33];
-                CheckCGNS(cg_coord_info(file, base, zone, coordinate, &dataType, name));
-                coordinateNames.insert(name);
-            }
-            const char *names[]{"CoordinateX", "CoordinateY", "CoordinateZ"};
-            for (int axis = 0; axis < dimension; ++axis)
-            {
-                DNDS_check_throw_info(coordinateNames.count(names[axis]), "bare-boundary CGNS requires CoordinateX/Y/Z");
-                std::vector<real> values(size_t(nodes), 0);
-                const cgsize_t first = 1, last = sizes[0];
-                CheckCGNS(cg_coord_read(file, base, zone, names[axis], RealDouble, &first, &last, values.data()));
-                for (index node = 0; node < nodes; ++node)
-                {
-                    DNDS_check_throw_info(std::isfinite(values[size_t(node)]), "nonfinite bare-boundary coordinate");
-                    coordinates[size_t(node)][axis] = values[size_t(node)];
-                }
-            }
+            auto coordinates = ReadCGNSCartesianCoordinates(file, base, zone, nodes, dimension, dimension == 2 ? CGNSZPolicy::ZeroZ : CGNSZPolicy::PreserveZ, true);
             std::vector<index> boundaryLabels(size_t(cells), -1);
             int boundaries = 0;
             CheckCGNS(cg_nbocos(file, base, zone, &boundaries));
@@ -235,10 +211,16 @@ namespace DNDS::Geom
                         DNDS_check_throw_info(id >= 1 && id <= nodes, "bare-boundary connectivity node outside zone");
                         points.push_back(coordinates[size_t(id - 1)]);
                     }
+                    const auto start = rows.size();
                     AppendElement(rows, sourceElement, label, boundaryLabels[size_t(sourceElement - 1)],
                                   type == BAR_2 ? Elem::Line2 : type == TRI_3 ? Elem::Tri3
                                                                               : Elem::Quad4,
                                   points);
+                    for (int node = 0; node < nodeCount; ++node)
+                    {
+                        rows[start].sourceNodes[node] = CheckedIndex(connectivity[size_t(cell) * nodeCount + node]);
+                        rows[start].sourcePoints[node] = points[node];
+                    }
                 }
             }
             DNDS_check_throw_info(std::all_of(seen.begin(), seen.end(), [](bool value)
@@ -517,14 +499,16 @@ namespace DNDS::Geom
             return bodies;
         }
 
-        Json EncodeMetadata(const BoundaryGeometry &geometry)
+        Json EncodeMetadata(const Detail::BoundaryGeometryData &geometry)
         {
-            Json value{{"dimension", geometry.PhysicalDimension()}, {"primitives", geometry.GlobalPrimitiveCount()}, {"sourceElements", geometry.GlobalSourceElementCount()}, {"labels", Json::array()}, {"bodies", Json::array()}};
-            for (const auto &label : geometry.Labels())
+            Json value{{"dimension", geometry.dimension}, {"primitives", geometry.globalPrimitives}, {"sourceElements", geometry.globalSourceElements}, {"labels", Json::array()}, {"bodies", Json::array()}};
+            for (const auto &label : geometry.labels)
                 value["labels"].push_back({label.id, label.parent, int(label.kind), label.name, label.path, label.base, label.zone,
                                            label.section, label.boundaryCondition, label.cgnsBoundaryType});
-            for (const auto &body : geometry.Bodies())
+            for (const auto &body : geometry.bodies)
                 value["bodies"].push_back({body.id, body.name, body.selectedLabels, body.primitives, body.components, {body.lower.x(), body.lower.y(), body.lower.z()}, {body.upper.x(), body.upper.y(), body.upper.z()}, body.componentMeasure, body.maximumRepresentationError, body.orientation, body.convex});
+            value["role"] = "bare-wall";
+            value["version"] = 1;
             return value;
         }
         void DecodeMetadata(const Json &value, Detail::BoundaryGeometryData &data)
@@ -532,12 +516,21 @@ namespace DNDS::Geom
             data.dimension = value.at("dimension").get<int>();
             data.globalPrimitives = value.at("primitives").get<index>();
             data.globalSourceElements = value.at("sourceElements").get<index>();
+            DNDS_check_throw_info(value.at("labels").is_array() && value.at("bodies").is_array(), "invalid wall metadata catalogs");
             for (const auto &entry : value.at("labels"))
+            {
+                DNDS_check_throw_info(entry.is_array() && entry.size() == 10 && entry[2].is_number_integer() &&
+                                          entry[2].get<index>() >= 0 && entry[2].get<index>() <= int(BoundaryLabelKind::BoundaryCondition),
+                                      "malformed bare-wall label");
                 data.labels.push_back({entry[0].get<index>(), entry[1].get<index>(), BoundaryLabelKind(entry[2].get<int>()),
                                        entry[3].get<std::string>(), entry[4].get<std::string>(), entry[5].get<int>(), entry[6].get<int>(),
                                        entry[7].get<int>(), entry[8].get<int>(), entry[9].get<int>()});
+            }
             for (const auto &entry : value.at("bodies"))
             {
+                DNDS_check_throw_info(entry.is_array() && entry.size() == 11 && entry[2].is_array() &&
+                                          entry[5].is_array() && entry[5].size() == 3 && entry[6].is_array() && entry[6].size() == 3,
+                                      "malformed bare-wall body");
                 BoundaryBody body;
                 body.id = entry[0].get<index>();
                 body.name = entry[1].get<std::string>();
@@ -553,18 +546,23 @@ namespace DNDS::Geom
                 body.maximumRepresentationError = entry[8].get<real>();
                 body.orientation = entry[9].get<int>();
                 body.convex = entry[10].get<bool>();
+                DNDS_check_throw_info(body.id >= 0 && body.orientation >= -1 && body.orientation <= 1 &&
+                                          (!body.convex || (body.components == 1 && body.orientation != 0)) &&
+                                          body.componentMeasure > 0 && std::isfinite(body.componentMeasure),
+                                      "invalid archived wall body orientation or measure");
                 data.bodies.push_back(std::move(body));
             }
         }
     }
 
-    BoundaryGeometry ReadBoundaryCGNSSerial(const std::string &path, int physicalDimension, const std::vector<BoundaryWallSelection> &walls)
+    static Detail::NativeWallInput ReadSource(const std::string &path, int physicalDimension, const std::vector<BoundaryWallSelection> &walls,
+                                              const std::shared_ptr<Detail::BoundaryGeometryData> &data)
     {
         DNDS_check_throw_info(physicalDimension == 2 || physicalDimension == 3, "bare-boundary PhysicalDimension must be 2 or 3");
         DNDS_check_throw_info(std::fegetround() == FE_TONEAREST, "boundary ingress requires round-to-nearest arithmetic");
         CGNSFile file;
+        CheckCGNS(cgp_mpi_comm(MPI_COMM_SELF));
         CheckCGNS(cg_open(path.c_str(), CG_MODE_READ, &file.value));
-        auto data = std::make_shared<Detail::BoundaryGeometryData>();
         data->dimension = physicalDimension;
         std::vector<PrimitiveRow> rows;
         int bases;
@@ -587,24 +585,97 @@ namespace DNDS::Geom
         Canonicalize(data->labels, rows);
         data->bodies = SelectBodies(walls, data->labels, rows, physicalDimension);
         data->globalPrimitives = index(rows.size());
-        data->records = Runtime::BuildArrayRows<index>(rows.size(), [](size_t)
-                                                       { return 7; }, [&](size_t row, auto output)
-                                                       { std::copy(rows[row].record.begin(), rows[row].record.end(), output.begin()); }, 7);
-        const size_t width = size_t(3 * physicalDimension);
-        data->coordinates = Runtime::BuildArrayRows<real>(rows.size(), [&](size_t)
-                                                          { return width; }, [&](size_t row, auto output)
-                                                          { std::copy_n(rows[row].coordinates.begin(), width, output.begin()); }, width);
-        data->errors = Runtime::BuildArrayRows<real>(rows.size(), [](size_t)
-                                                     { return 1; }, [&](size_t row, auto output)
-                                                     { output[0] = rows[row].error; }, 1);
-        return Detail::BoundaryGeometryBuilder::Publish(std::move(data));
+        Detail::NativeWallInput input;
+        std::map<std::pair<index, Point>, index> bodyNodes;
+        std::map<std::pair<index, index>, index> zoneNodes;
+        for (const auto &row : rows)
+        {
+            const auto &r = row.record;
+            if (r[6] != 0)
+                continue;
+            auto &cell = input.cells.emplace_back();
+            cell.type = Elem::ElemType(r[5]);
+            cell.labels = {-1, r[0], r[1], r[2], r[3], r[4]};
+            const int width = cell.type == Elem::Quad4 ? 4 : physicalDimension;
+            for (int j = 0; j < width; ++j)
+            {
+                const auto &point = row.sourcePoints[j];
+                const index next = index(input.points.size());
+                // Validation identifies exact seams within the selected body.
+                // Unselected cells instead preserve their zone's node IDs.
+                cell.nodes[j] = r[4] >= 0 ? bodyNodes.emplace(std::make_pair(r[4], point), next).first->second
+                                          : zoneNodes.emplace(std::make_pair(data->labels[r[2]].parent, row.sourceNodes[j]), next).first->second;
+                if (cell.nodes[j] == next)
+                    input.points.push_back(point);
+            }
+        }
+        DNDS_check_throw_info(index(input.cells.size()) == data->globalSourceElements, "incomplete source-cell mapping");
+        return input;
     }
 
-    BoundaryGeometry ReadBoundaryCGNS(MPIInfo mpi, const std::string &path, BoundaryCGNSOptions options,
-                                      std::shared_ptr<Runtime::CommunicationContext> communication)
+    BoundaryGeometry ReadBoundaryCGNSSerial(const std::string &path, int physicalDimension, const std::vector<BoundaryWallSelection> &walls)
     {
-        const bool checks = !communication || communication->ChecksCollectivePreflight();
-        auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm, checks);
+        auto data = std::make_shared<Detail::BoundaryGeometryData>();
+        auto input = ReadSource(path, physicalDimension, walls, data);
+        return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), MPIInfo(MPI_COMM_SELF), BoundaryDistribution::ReaderOwned);
+    }
+
+    std::string Detail::EncodeWallMetadata(const BoundaryGeometry &geometry)
+    {
+        DNDS_check_throw_info(geometry.SupportsClassification(), "nearest-only patch union is not a wall archive");
+        BoundaryGeometryData data;
+        data.dimension = geometry.PhysicalDimension();
+        data.globalPrimitives = geometry.GlobalPrimitiveCount();
+        data.globalSourceElements = geometry.GlobalSourceElementCount();
+        data.labels = geometry.Labels();
+        data.bodies = geometry.Bodies();
+        return EncodeMetadata(data).dump();
+    }
+
+    void Detail::DecodeWallMetadata(const std::string &text, BoundaryGeometryData &data, const BoundaryCGNSOptions &options)
+    {
+        const auto value = Json::parse(text);
+        DNDS_check_throw_info(value.at("role") == "bare-wall" && value.at("version") == 1, "unsupported wall role/version");
+        DecodeMetadata(value, data);
+        DNDS_check_throw_info(data.dimension == options.physicalDimension && data.globalSourceElements > 0 &&
+                                  data.globalPrimitives >= data.globalSourceElements && !data.labels.empty(),
+                              "invalid wall metadata or dimension");
+        std::set<index> selected;
+        for (size_t i = 0; i < data.labels.size(); ++i)
+        {
+            const auto &label = data.labels[i];
+            DNDS_check_throw_info(label.id == index(i) && !label.path.empty() && !label.name.empty() &&
+                                      (i == 0 || data.labels[i - 1].path < label.path) && ((label.parent == -1) == (label.kind == BoundaryLabelKind::Base)) &&
+                                      (label.parent == -1 ||
+                                       (label.parent >= 0 && size_t(label.parent) < data.labels.size() && data.labels[label.parent].kind < label.kind)),
+                                  "invalid wall label hierarchy");
+        }
+        for (const auto &wall : options.walls)
+        {
+            std::vector<index> ids;
+            for (const auto &selector : wall.patches)
+                ids.push_back(Resolve(selector, data.labels));
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            const auto it = std::find_if(data.bodies.begin(), data.bodies.end(), [&](const auto &body)
+                                         { return body.id == wall.bodyId; });
+            DNDS_check_throw_info(selected.insert(wall.bodyId).second && it != data.bodies.end() && wall.name == it->name &&
+                                      ids == it->selectedLabels && !ids.empty() && it->components > 0 && it->primitives >= it->components &&
+                                      it->primitives <= data.globalPrimitives && it->componentMeasure > 0 && std::isfinite(it->componentMeasure) &&
+                                      it->orientation >= -1 && it->orientation <= 1 && (it->components > 1 || it->orientation != 0) &&
+                                      (!it->convex || it->components == 1) && it->lower.allFinite() &&
+                                      it->upper.allFinite() && (it->lower.array() <= it->upper.array()).all() && it->maximumRepresentationError >= 0 &&
+                                      std::isfinite(it->maximumRepresentationError),
+                                  "wall selection or catalog mismatch, regenerate wall archive");
+        }
+        DNDS_check_throw_info(selected.size() == data.bodies.size(), "wall body selection changed, regenerate wall archive");
+    }
+
+    std::shared_ptr<Runtime::CommunicationContext> Detail::WallControl(MPIInfo mpi, const std::string &path, const BoundaryCGNSOptions &options,
+                                                                       const std::shared_ptr<Runtime::CommunicationContext> &communication)
+    {
+        // File validation stays collective even when numerical checks are disabled.
+        auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm, true);
         std::string control;
         context->LocalStage([&]
                             {
@@ -613,10 +684,10 @@ namespace DNDS::Geom
                                       (relation == MPI_IDENT || relation == MPI_CONGRUENT), "boundary ingress context has different ranks/order");
             DNDS_check_throw_info(options.readerRank >= 0 && options.readerRank < mpi.size &&
                                       (options.physicalDimension == 2 || options.physicalDimension == 3) &&
-                                      (options.distribution == BoundaryDistribution::Even || options.distribution == BoundaryDistribution::ReaderOwned),
+                                      (options.distribution == BoundaryDistribution::Metis || options.distribution == BoundaryDistribution::Even || options.distribution == BoundaryDistribution::ReaderOwned),
                                   "invalid boundary ingress options");
             Json value{{"path", path}, {"dimension", options.physicalDimension}, {"reader", options.readerRank},
-                       {"distribution", int(options.distribution)}, {"walls", Json::array()}};
+                       {"repartition", options.repartition}, {"distribution", int(options.distribution)}, {"walls", Json::array()}};
             for (const auto &wall : options.walls)
             {
                 Json selected = Json::array();
@@ -626,14 +697,23 @@ namespace DNDS::Geom
             }
             control = value.dump(); });
         Setup::AgreeControl(context, control);
-        std::optional<BoundaryGeometry> serial;
+        return context;
+    }
+
+    BoundaryGeometry ReadBoundaryCGNS(MPIInfo mpi, const std::string &path, BoundaryCGNSOptions options,
+                                      std::shared_ptr<Runtime::CommunicationContext> communication)
+    {
+        auto context = Detail::WallControl(mpi, path, options, communication);
+        auto data = std::make_shared<Detail::BoundaryGeometryData>();
+        data->distribution = context;
+        Detail::NativeWallInput input;
         std::string metadata;
         context->LocalStage([&]
                             {
             if (mpi.rank == options.readerRank)
             {
-                serial.emplace(ReadBoundaryCGNSSerial(path, options.physicalDimension, options.walls));
-                metadata = EncodeMetadata(*serial).dump();
+                input=ReadSource(path,options.physicalDimension,options.walls,data);
+                metadata = EncodeMetadata(*data).dump();
             } });
         uint64_t length = metadata.size();
         DNDS_check_throw_info(MPI::Bcast(&length, 1, MPI_UINT64_T, options.readerRank, context->Communicator()) == MPI_SUCCESS,
@@ -644,41 +724,9 @@ namespace DNDS::Geom
             metadata.resize(size_t(length)); });
         DNDS_check_throw_info(MPI::Bcast(metadata.data(), int(length), MPI_CHAR, options.readerRank, context->Communicator()) == MPI_SUCCESS,
                               "boundary metadata broadcast failed");
-        std::shared_ptr<Detail::BoundaryGeometryData> data;
-        Runtime::Array<index> records;
-        Runtime::Array<real> coordinates, errors;
-        std::vector<std::vector<index>> destinations;
         context->LocalStage([&]
                             {
-            data = std::make_shared<Detail::BoundaryGeometryData>();
-            DecodeMetadata(Json::parse(metadata), *data);
-            data->distribution = context;
-            records = serial ? serial->Records() : Runtime::Array<index>(Runtime::RowLayout::Dense(0, 7));
-            coordinates = serial ? serial->Coordinates() : Runtime::Array<real>(Runtime::RowLayout::Dense(0, size_t(3 * options.physicalDimension)));
-            errors = serial ? serial->RepresentationErrors() : Runtime::Array<real>(Runtime::RowLayout::Dense(0, 1));
-            destinations.resize(size_t(mpi.size));
-            if (serial)
-            {
-                index begin = 0;
-                for (int peer = 0; peer < mpi.size; ++peer)
-                {
-                    const index count = options.distribution == BoundaryDistribution::ReaderOwned ?
-                                            (peer == options.readerRank ? serial->Size() : 0) :
-                                            serial->Size() / mpi.size + (peer < serial->Size() % mpi.size);
-                    auto &rows = destinations[size_t(peer)];
-                    rows.resize(size_t(count));
-                    std::iota(rows.begin(), rows.end(), begin);
-                    begin += count;
-                }
-                DNDS_check_throw_info(begin == serial->Size(), "boundary partition does not cover primitive rows");
-            } });
-        const auto route = Runtime::SparseBatchExchange::Build(context, records.RowCount(), std::move(destinations));
-        data->records = route.Exchange(records);
-        data->coordinates = route.Exchange(coordinates);
-        data->errors = route.Exchange(errors);
-        std::optional<BoundaryGeometry> result;
-        context->LocalStage([&]
-                            { result.emplace(Detail::BoundaryGeometryBuilder::Publish(std::move(data))); });
-        return std::move(*result);
+            if(mpi.rank!=options.readerRank) Detail::DecodeWallMetadata(metadata,*data,options); });
+        return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), mpi, options.distribution);
     }
 }

@@ -1,0 +1,72 @@
+#pragma once
+
+#include "Geom/Geometry/Geometric.hpp"
+#include "DNDS/Config/ConfigParam.hpp"
+#include <memory>
+#include <vector>
+
+namespace DNDS::Runtime
+{
+    class CommunicationContext;
+}
+
+namespace DNDS::Geom
+{
+    /// Independent of representation, execution concurrency and wall selection.
+    struct WallSearchOptions
+    {
+        std::string backend = "automatic";
+        int prefixDepth = 2, replyDepth = 2;
+        index requestBytes = 65536, replyBytes = 1048576, prefixBytes = 67108864;
+        DNDS_DECLARE_CONFIG(WallSearchOptions)
+        {
+            DNDS_FIELD(backend, "Wall search transport", Config::enum_values({"automatic", "legacyReplicated", "pointQuery", "distributedBVH"}));
+            DNDS_FIELD(prefixDepth, "Published BVH child levels after the root");
+            DNDS_FIELD(replyDepth, "Additional child levels per subtree reply");
+            DNDS_FIELD(requestBytes, "Maximum outgoing or incoming request payload per round");
+            DNDS_FIELD(replyBytes, "Maximum outgoing or incoming reply payload per round");
+            DNDS_FIELD(prefixBytes, "Maximum gathered BVH prefix payload per rank");
+        }
+    };
+    struct WallSearchCounters
+    {
+        uint64_t prefixBytes = 0, requestedIds = 0, acquiredNodes = 0, acquiredFacets = 0, localTests = 0;
+        uint64_t rounds = 0, requestBytes = 0, replyBytes = 0, controlBytes = 0, peakOwnerBytes = 0, peakCachedBytes = 0;
+    };
+    struct WallPatch
+    {
+        index source = -1, piece = 0;
+        Eigen::Matrix<real, 3, 3> xyz = Eigen::Matrix<real, 3, 3>::Zero();
+    };
+    struct WallSelection
+    {
+        std::string name;
+        int vertices = 0;
+        std::vector<WallPatch> patches;
+    };
+    struct NodalWallHit
+    {
+        static constexpr real unavailable = -1;
+        index source = -1, piece = -1;
+        tPoint displacement = tPoint::Zero();
+        real distance = 0, absoluteError = unavailable;
+        bool Available() const { return source >= 0; }
+        bool Certified() const { return Available() && absoluteError >= 0 && std::isfinite(absoluteError); }
+        void AddError(real extra);
+    };
+    struct NodalWallResult
+    {
+        std::string name;
+        std::vector<NodalWallHit> owned;
+        WallSearchCounters counters;
+    };
+
+    namespace WallSearchDetail
+    {
+        using Context = std::shared_ptr<Runtime::CommunicationContext>;
+        NodalWallResult Replicated(const Context &, const WallSelection &, const std::vector<tPoint> &, int);
+        NodalWallResult PointQuery(const Context &, const WallSelection &, const std::vector<tPoint> &, int);
+        NodalWallResult Distributed(const Context &context, const WallSelection &source,
+                                    const std::vector<tPoint> &points, const WallSearchOptions &options, int concurrency);
+    }
+}

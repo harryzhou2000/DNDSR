@@ -56,6 +56,8 @@ namespace DNDS::Cauchy
         static Array PrepareFaceSites(const FiniteVolume &volume);
         std::vector<Stage> At(real time, const Context &context) const;
         void CheckSupport(const std::vector<Stage> &poses, size_t body, const CFV::ImmersedSite &site) const;
+        static Geom::Cartesian::SourceMotion PassiveMotion(const DomainSettings &settings, real begin, real end);
+        static real MinimumPassiveCap(const DomainSettings &settings);
         static CartesianMeshSettings Sizing(const DomainSettings &settings, real time);
         static PreparedDomainGeometry Initialize(const PreparedDomainGeometry &input, const DomainSettings &settings,
                                                  real time, ImmersedUpdate &update);

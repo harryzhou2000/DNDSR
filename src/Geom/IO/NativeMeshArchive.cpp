@@ -341,14 +341,15 @@ namespace DNDS::Geom
     }
 
     NativeOwnedMeshData ReadNativeMeshArchiveOwned(const MPIInfo &mpi, S::SerializerBaseSSP serializer,
-                                                   const std::string &name, S::ArrayGlobalOffset partition)
+                                                   const std::string &name, S::ArrayGlobalOffset partition,
+                                                   bool *repartitionOnRankChange)
     {
         Arguments(mpi, serializer, name);
         ArchiveStage(mpi, [&]
                      { DNDS_check_throw_info((partition == S::ArrayGlobalOffset_Unknown || partition == S::ArrayGlobalOffset_EvenSplit) &&
                                                  (!serializer->IsPerRank() || partition == S::ArrayGlobalOffset_Unknown),
                                              "native archive requires matching or direct even ownership partitions"); });
-        Agree(mpi, std::to_string(partition.offset()));
+        Agree(mpi, std::to_string(partition.offset()) + (repartitionOnRankChange ? "/adaptive" : "/strict"));
         R::Detail::SerializerPath guard(serializer);
         std::string encoded;
         CodecStage(mpi, serializer, [&]
@@ -396,6 +397,11 @@ namespace DNDS::Geom
                 }
             }
             const auto writerRanks = Integer(metadata.at("writer_ranks"), 1, INT_MAX);
+            if (repartitionOnRankChange && !serializer->IsPerRank() && writerRanks != mpi.size)
+            {
+                partition = S::ArrayGlobalOffset_EvenSplit;
+                *repartitionOnRankChange = true;
+            }
             DNDS_check_throw_info(!(partition == S::ArrayGlobalOffset_Unknown) || writerRanks == mpi.size,
                                   "native archive writer partition mismatch");
             owned.dimension = int(Integer(metadata.at("dimension"), 1, 3));

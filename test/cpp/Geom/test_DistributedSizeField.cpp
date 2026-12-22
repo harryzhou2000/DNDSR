@@ -197,6 +197,205 @@ TEST_CASE("Distributed box size fields follow moving support with bounded local 
         }
 }
 
+TEST_CASE("Construction policy threshold and memory budget")
+{
+    D::ConstructionPolicy policy;
+    CHECK_FALSE(policy.NeedsCut(140, 100));
+    CHECK(policy.NeedsCut(141, 100));
+    policy.imbalanceTolerance = .2;
+    CHECK_FALSE(policy.NeedsCut(120, 100));
+    CHECK(policy.NeedsCut(121, 100));
+    policy.imbalanceTolerance = 0;
+    CHECK_FALSE(policy.NeedsCut(100, 100));
+    CHECK(policy.NeedsCut(101, 100));
+    policy.imbalanceTolerance = .4;
+    CHECK_FALSE(policy.NeedsCut(14, 10));
+    CHECK(policy.NeedsCut(15, 10));
+    policy.mode = D::ConstructionMode::Always;
+    CHECK(policy.NeedsCut(10, 10));
+    policy.mode = D::ConstructionMode::Never;
+    CHECK_FALSE(policy.NeedsCut(15, 10));
+    policy.maximumLocalLeaves = 0;
+    CHECK_FALSE(policy.NeedsCut(15, 10));
+}
+
+TEST_CASE("Construction migrates marked parents before expansion and validates the rank policy")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 2, D::SfcOrdering::Hilbert);
+    D::ConstructionPolicy policy;
+    for (double bad : {-1., std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+    {
+        policy.imbalanceTolerance = bad;
+        CHECK_THROWS(policy.Validate(tree));
+    }
+    policy.imbalanceTolerance = mpi.rank ? .4 : .2;
+    if (mpi.size > 1)
+        CHECK_THROWS(policy.Validate(tree));
+    policy.imbalanceTolerance = .4;
+    if (mpi.size < 2)
+        return;
+    std::vector<uint64_t> cuts(mpi.size + 1, tree.Topology().RootEnd());
+    cuts.front() = 0;
+    tree = tree.Repartition(cuts);
+    std::vector<uint8_t> marks(tree.OwnedCount());
+    for (size_t i = 0; i < marks.size(); ++i)
+        marks[i] = (i % 2 == 0);
+    policy.maximumLocalLeaves = 24;
+    G::Setup::ExchangeCounters counters;
+    std::vector<D::ConstructionRound> history;
+    const auto refined = D::ConstructionSplit(tree, marks, policy, counters, history);
+    REQUIRE(history.size() == 1);
+    CHECK(history[0].precut);
+    CHECK(history[0].total == 40);
+    CHECK(history[0].postPeak <= history[0].ceiling);
+    for (DNDS::index row = 0; row < refined.OwnedCount(); ++row)
+    {
+        const auto key = refined.OwnedNode(row);
+        const auto parentOrdinal = refined.Codec().Interval(key).begin >> 8;
+        CHECK(key.level == (parentOrdinal % 2 ? 2 : 3));
+    }
+    policy.mode = D::ConstructionMode::Never;
+    CHECK_THROWS(D::ConstructionSplit(tree, marks, policy, counters, history));
+}
+
+TEST_CASE("Rotated 3D parent is rechecked after child coarsening votes")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    C::CartesianRoot<3> root;
+    root.side = 40;
+    root.origin = {-30., -30., -30.};
+    root.axes = {{{-1. / 3, 2. / 3, 2. / 3}, {2. / 3, -1. / 3, 2. / 3}, {2. / 3, 2. / 3, -1. / 3}}};
+    C::SizeContribution source;
+    source.support.lower = {-17., 13., -10.};
+    source.support.upper = {-13., 17., 10.};
+    source.cap = 10.;
+    const auto owned = mpi.rank == mpi.size - 1 ? std::vector<C::SizeContribution>{source} : std::vector<C::SizeContribution>{};
+    C::SizeUpdateSettings settings;
+    settings.minimumSide = 10.;
+    settings.maximumLevel = 2;
+    settings.allowCoarsening = true;
+    settings.redistributeRefinement = true;
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+        for (auto route : {C::SizingRoute::Source, C::SizingRoute::BackgroundOwner})
+        {
+            settings.sizingRoute = route;
+            const auto tree = D::DistributedDyadicTree<3>::Uniform(context, 6, 2, order);
+            const auto result = C::PrepareDistributedSizeUpdate(tree, root, owned, 40., 1, settings);
+            const auto located = result.LocateLeaves({std::array<uint32_t, 3>{49, 49, 49}});
+            const auto leaves = located.leaves.Read();
+            CHECK(leaves.View()(0, 0).key.level == 2);
+        }
+}
+
+TEST_CASE("Sizing routes honor bounded exchanges and collective controls")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const C::CartesianRoot<2> root;
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 6, 2, D::SfcOrdering::Morton);
+    C::SizeContribution part;
+    part.support.lower = {.125, .125, 0};
+    part.support.upper = {.625, .625, 0};
+    part.cap = .125;
+    const auto owned = mpi.rank == mpi.size - 1 ? std::vector<C::SizeContribution>{part} : std::vector<C::SizeContribution>{};
+    const auto reference = C::EvaluateDistributedSize(tree, root, owned, 1., 1, nullptr, false, C::SizingRoute::Source);
+    for (auto route : {C::SizingRoute::Source, C::SizingRoute::BackgroundOwner})
+    {
+        CHECK(C::EvaluateDistributedSize(tree, root, owned, 1., 1, nullptr, false, route, 128) == reference);
+        CHECK_THROWS(C::EvaluateDistributedSize(tree, root, owned, 1., 1, nullptr, false, route, 127));
+    }
+    if (mpi.size > 1)
+        CHECK_THROWS(C::EvaluateDistributedSize(tree, root, owned, 1., 1, nullptr, false,
+                                                mpi.rank == 0 ? C::SizingRoute::Source : C::SizingRoute::BackgroundOwner));
+}
+
+TEST_CASE("Construction modes preserve sized leaves and reject invalid ownership or limits")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const C::CartesianRoot<2> root;
+    C::SizeContribution part;
+    part.support.lower = {.125, .125, 0};
+    part.support.upper = {.375, .375, 0};
+    part.cap = .125;
+    const auto owned = mpi.rank == mpi.size - 1 ? std::vector<C::SizeContribution>{part} : std::vector<C::SizeContribution>{};
+    C::SizeUpdateSettings settings;
+    settings.minimumSide = .125;
+    settings.maximumLevel = 3;
+    settings.balanceRoundLimit = 6;
+    settings.allowCoarsening = false;
+    settings.redistributeRefinement = true;
+    const C::Box<2> box{{.125, .125}, {.375, .375}};
+    const auto field = C::BoxSize<2>(box, .125, .5, 1);
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        const auto initial = D::DistributedDyadicTree<2>::Uniform(context, 6, 0, order);
+        const auto reference = C::InitializeTree<2>(context, 6, order, root, field, 1, settings);
+        for (auto mode : {D::ConstructionMode::Adaptive, D::ConstructionMode::Always, D::ConstructionMode::Never})
+            for (auto route : {C::SizingRoute::Source, C::SizingRoute::BackgroundOwner})
+            {
+                settings.construction.mode = mode;
+                settings.sizingRoute = route;
+                const auto result = C::PrepareDistributedSizeUpdate(initial, root, owned, .5, 1, settings);
+                Compare(result, reference);
+                settings.construction.maximumLocalLeaves = 1;
+                CHECK_THROWS(C::PrepareDistributedSizeUpdate(initial, root, owned, .5, 1, settings));
+                settings.construction.maximumLocalLeaves = 0;
+            }
+        if (mpi.size > 1)
+        {
+            const auto dislocated = D::DistributedDyadicTree<2>::Uniform(context, 6, 2, order);
+            settings.construction.eligibleRanks = 1;
+            CHECK_THROWS(C::PrepareDistributedSizeUpdate(dislocated, root, owned, .5, 1, settings));
+            settings.construction.eligibleRanks = mpi.rank == 0 ? 1 : mpi.size;
+            CHECK_THROWS(C::PrepareDistributedSizeUpdate(initial, root, owned, .5, 1, settings));
+            settings.construction.eligibleRanks = 0;
+        }
+    }
+}
+
+TEST_CASE("Octree sizing respects each source containment policy and periodic boundaries on both routes")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    C::CartesianRoot<3> root;
+    C::SizeUpdateSettings settings;
+    settings.minimumSide = .125;
+    settings.maximumLevel = 3;
+    settings.balanceRoundLimit = 6;
+    settings.allowCoarsening = false;
+    settings.redistributeRefinement = true;
+    C::SizeContribution required, passive;
+    required.support.lower = {.125, .125, .125};
+    required.support.upper = {.375, .375, .375};
+    required.cap = .125;
+    required.requireContained = true;
+    passive.support.lower = {-.2, .125, .125};
+    passive.support.upper = {.125, .375, .375};
+    passive.cap = .125;
+    C::Box<3> region{{0, .125, .125}, {.375, .375, .375}};
+    const auto field = C::BoxSize<3>(region, .125, .5, 1);
+    const auto owned = mpi.rank == mpi.size - 1 ? std::vector<C::SizeContribution>{required, passive} : std::vector<C::SizeContribution>{};
+    for (auto order : {D::SfcOrdering::Morton, D::SfcOrdering::Hilbert})
+    {
+        auto seed = D::DistributedDyadicTree<3>::Uniform(context, 6, 0, order);
+        auto reference = C::InitializeTree<3>(context, 6, order, root, field, 1, settings);
+        for (auto mode : {D::ConstructionMode::Adaptive, D::ConstructionMode::Always, D::ConstructionMode::Never})
+            for (auto route : {C::SizingRoute::Source, C::SizingRoute::BackgroundOwner})
+            {
+                settings.construction.mode = mode;
+                settings.sizingRoute = route;
+                const auto result = C::PrepareDistributedSizeUpdate(seed, root, owned, .5, 1, settings);
+                Compare(result, reference);
+                C::PeriodicAxes<3> periodic;
+                periodic.enabled[0] = true;
+                CHECK_THROWS(C::PrepareDistributedSizeUpdate<3>(seed, root, owned, .5, 1, settings, nullptr, {}, nullptr, {}, periodic));
+                auto invalid = owned;
+                if (!invalid.empty())
+                    invalid.back().requireContained = true;
+                CHECK_THROWS(C::PrepareDistributedSizeUpdate(seed, root, invalid, .5, 1, settings));
+            }
+    }
+}
+
 TEST_CASE("Native P1 cell size fields become distributed contributions through exact EntitySpace association")
 {
     auto fixture = G::OverlapTest::BuildNativeFixture(mpi, true, 8);
@@ -255,7 +454,7 @@ TEST_CASE("Repeated size supports reduce to one minimum per source and BG leaf")
             ineffective.cap = 2;
             contributions.push_back(ineffective);
             C::DistributedSizeCounters stats;
-            const auto caps = C::EvaluateDistributedSize(tree, root, contributions, 1, 1, &stats);
+            const auto caps = C::EvaluateDistributedSize(tree, root, contributions, 1, 1, &stats, false, C::SizingRoute::Source);
             const auto latticeSide = tree.Topology().LatticeSize();
             for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
             {
@@ -304,6 +503,7 @@ static void CheckRotatedOracle(D::SfcOrdering order)
         sources[i].cap = .125 * (i + 1);
     C::DistributedSizeCounters totals;
     const auto caps = C::EvaluateDistributedSize(tree, root, mpi.rank ? std::vector<C::SizeContribution>{} : sources, 1, 1, &totals);
+    CHECK(C::EvaluateDistributedSize(tree, root, mpi.rank ? std::vector<C::SizeContribution>{} : sources, 1, 1, nullptr, false, C::SizingRoute::Source) == caps);
     for (DNDS::index row = 0; row < tree.OwnedCount(); ++row)
     {
         const auto key = tree.OwnedNode(row);
@@ -360,7 +560,7 @@ TEST_CASE("A local lattice support has no outgoing payload and rounding alone ca
         sources.push_back(point);
     }
     C::DistributedSizeCounters rounded;
-    C::EvaluateDistributedSize(tree, {}, sources, 1, 2, &rounded);
+    C::EvaluateDistributedSize(tree, {}, sources, 1, 2, &rounded, false, C::SizingRoute::Source);
     CHECK(rounded.routedCandidates == 4 * sources.size());
     CHECK(rounded.accepted == sources.size());
     CHECK(rounded.issuedMinima + rounded.acceptedLocal == sources.size());

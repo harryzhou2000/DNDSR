@@ -16,19 +16,7 @@ namespace DNDS::Geom::Cartesian::WallDetail
         DyadicTree::TreePredicateQueryCounters tree;
         Setup::ExchangeCounters credits, facets;
     };
-    template <class T>
-    Runtime::Array<T> Transfer(const Runtime::RowTransferPlan &route, const Runtime::Array<T> &source)
-    {
-        const Runtime::PayloadPlan payload(route, source.Layout(), Runtime::ElementSchema::For<T>());
-        Runtime::Array<T> result;
-        route.Context()->LocalStage([&]
-                                    { result = Runtime::Array<T>(payload.DestinationLayout()); });
-        Runtime::TransferOptions options;
-        options.mode = Runtime::TransferMode::Transient;
-        auto binding = payload.Bind(source, result, Runtime::TransferTransport::Direct, options);
-        binding.Begin().Wait();
-        return result;
-    }
+    using Setup::Transfer;
 
     /// Shared bounded contact pass, independent of mask/size controllers. The
     /// immutable exact facet table is source-owned. padding(body,error) returns
@@ -159,7 +147,7 @@ namespace DNDS::Geom::Cartesian::WallDetail
                 const auto &offsets = route.ReceiveOffsets();
                 measured.facets.receivedRows += count - uint64_t(offsets[size_t(mpi.rank) + 1] - offsets[size_t(mpi.rank)]); });
             const auto records = Transfer(route.Route(), source.Records());
-            const auto coordinates = Transfer(route.Route(), source.Coordinates());
+            const auto coordinates = source.ExchangeCoordinates(route.Route());
             const auto errors = Transfer(route.Route(), source.RepresentationErrors());
             context->LocalStage([&]
                                 {

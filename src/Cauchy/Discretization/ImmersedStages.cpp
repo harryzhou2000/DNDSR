@@ -1,3 +1,5 @@
+#include "Cauchy/Geometry/MaterialMotion.hpp"
+#include "Geom/Cartesian/MaterialSizing.hpp"
 #include "ImmersedWall.hpp"
 #include "CFV/Transition/CellAverageTransfer.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
@@ -253,6 +255,31 @@ namespace DNDS::Cauchy
         }
     }
 
+    C::SourceMotion ImmersedWall::PassiveMotion(const DomainSettings &settings, real begin, real end)
+    {
+        return [&settings, begin, end](const std::string &binding, real radius)
+        {
+            const auto &control = settings.immersedWall;
+            DNDS_check_throw_info(control.enabled && control.followBand > 0, "a moving passive source requires IBM followBand");
+            for (const auto &solid : settings.mesh.cartesian.solids)
+                if (binding == std::to_string(solid.id))
+                    return MaterialMotion(control.Motion(solid.id), settings.mesh.dimension, begin, end, radius);
+            DNDS_check_throw_info(false, "unknown passive IBM body " + binding);
+            return C::SourcePose{};
+        };
+    }
+
+    real ImmersedWall::MinimumPassiveCap(const DomainSettings &settings)
+    {
+        if (!settings.immersedWall.enabled || settings.immersedWall.followBand <= 0)
+            return 0;
+        const auto &cart = settings.mesh.cartesian;
+        auto h = cart.side;
+        for (int level = 0; level < cart.maximumLevel && h > cart.wallResolution; ++level)
+            h *= .5;
+        return h;
+    }
+
     CartesianMeshSettings ImmersedWall::Sizing(const DomainSettings &settings, real time)
     {
         auto cart = settings.mesh.cartesian;
@@ -291,6 +318,16 @@ namespace DNDS::Cauchy
                 const auto &control = settings.immersedWall;
                 const int dim = settings.mesh.dimension;
                 auto wall = std::make_shared<ImmersedWall>();
+                auto passive=input.PassiveSizing();
+                if(!passive && !cart.meshSizeSources.empty())
+                {
+                    passive=std::make_shared<C::PreparedMeshSizing>(dim,cart,context);
+                    const auto restored=passive->Contributions(PassiveMotion(settings,time,time));
+                    context->LocalStage([&]{
+                        for(const auto &source:restored)DNDS_check_throw_info(source.cap>=MinimumPassiveCap(settings),
+                            "restored passive source would change IBM travel scale");
+                    });
+                }
                 for (size_t i = 0; i < std::max<size_t>(1, cart.solids.size()); ++i)
                 {
                     auto single = cart;
@@ -321,13 +358,13 @@ namespace DNDS::Cauchy
                     wall->stationary->ValidateFaces(space, mask, settings.numerics.RHSIntegrationOrder(), settings.numerics.cfv.intOrder);
                     update.finestSide = wall->finest;
                     Count(mask, update);
-                    return PreparedDomainGeometry(space, std::move(mask), std::move(wall));
+                    return PreparedDomainGeometry(space, std::move(mask), std::move(wall),nullptr,input.ImportedWall(),passive);
                 }
                 const auto phase = Classify(*wall, space, time);
                 auto mask = Mask(space, *wall, phase, cart, 1);
                 update.finestSide = wall->finest;
                 Count(mask, update);
-                return PreparedDomainGeometry(space, std::move(mask), std::move(wall));
+                return PreparedDomainGeometry(space, std::move(mask), std::move(wall),nullptr,input.ImportedWall(),passive);
             } });
     }
 
@@ -376,7 +413,7 @@ namespace DNDS::Cauchy
                 {
                     CartesianMeshSettings posed;
                     context->LocalStage([&] { posed = Sizing(settings, end); });
-                    space = C::UpdateAnalyticalSizing(space, posed);
+                    space = C::UpdateAnalyticalSizing(space, posed,geometry.PassiveSizing().get(),PassiveMotion(settings,begin,end));
                     DNDS_check_throw_info(Finest(space) == finest, "moving wall sizing changed the finest travel scale");
                 }
                 const bool regrid = !space.Cells().SameOrder(source.space.Cells());
@@ -418,7 +455,7 @@ namespace DNDS::Cauchy
                 const auto generation = source.solid.Generation() + 1;
                 auto mask = Mask(space, *this, last, cart, generation);
                 Count(mask, update);
-                Replacement out{PreparedDomainGeometry(space, mask, geometry.Immersed()), {}, {}, {}};
+                Replacement out{PreparedDomainGeometry(space, mask, geometry.Immersed(),nullptr,geometry.ImportedWall(),geometry.PassiveSizing()), {}, {}, {}};
                 if (!backwardEuler)
                     out.initialRate.emplace(oldRate());
                 const C::CellActivity atStart(space.Cells(), initial);

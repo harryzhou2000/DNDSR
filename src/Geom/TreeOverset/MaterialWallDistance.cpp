@@ -28,91 +28,37 @@ namespace DNDS::Geom::TreeOverset
             return std::binary_search(zones.begin(), zones.end(), zone);
         }
 
-        // P1 quads use the same center fan as the fitted boundary.
-        Values Patches(const Context &context, int dim, const std::vector<Facet> &facets, const std::vector<int> &zones)
+        // The material representation is independent of the search backend.
+        // Preserve the fitted P1 center fan and persistent cell/slot identity.
+        WallSelection Patches(int dim, const std::vector<Facet> &facets, const std::vector<int> &zones, const std::string &name)
         {
-            Values rows;
-            context->LocalStage([&]
-                                {
-                size_t count = 0;
-                for (const auto &f : facets)
-                    if (Contains(zones,f.zone)) count += f.coordinates.cols() == 4 ? 4 : 1;
-                rows = Values(R::RowLayout::Dense(count, 3*dim));
-                auto write = rows.Write();
-                index row = 0;
-                for (const auto &f : facets)
-                {
-                    if (!Contains(zones,f.zone)) continue;
-                    const auto &x = f.coordinates;
-                    if (x.cols() == 4)
-                    {
-                        const tPoint center = x.rowwise().mean();
-                        for (int j = 0; j < 4; ++j)
-                        {
-                            auto dst = write.View().Row(row++);
-                            std::copy_n(x.col(j).data(),3,dst);
-                            std::copy_n(x.col((j+1)%4).data(),3,dst+3);
-                            std::copy_n(center.data(),3,dst+6);
-                        }
-                    }
-                    else
-                        std::copy_n(x.data(),3*dim,write.View().Row(row++));
-                } });
-            return rows;
-        }
-
-        // Expand only unresolved node radii. Each round is a bounded
-        // distributed nearest query, including on empty FG members.
-        void Compute(const Context &context, int dim, const std::vector<Facet> &facets,
-                     const std::vector<int> &zones, Values &nodes, int column, real uncertainty, real length)
-        {
-            auto source = BoundaryGeometry::FromOwnedPatchUnion(dim, Patches(context, dim, facets, zones), context);
-            context->Preflight(source.GlobalPrimitiveCount() > 0, "selected fitted wall set is empty");
-            const auto service = PreparedBoundaryQueries::Prepare(std::move(source), context);
-            auto values = nodes.Write();
-            std::vector<index> pending;
-            context->LocalStage([&]
-                                {
-                pending.resize(nodes.RowCount());
-                std::iota(pending.begin(),pending.end(),index(0)); });
-            for (int pass = 0; MPI::AllreduceValue<MPI::Reduction::Sum>(index(pending.size()), context->Communicator()); ++pass)
+            WallSelection selected{name, dim, {}};
+            for (const auto &f : facets)
             {
-                DNDS_check_throw_info(pass <= 9, "fitted distance search did not cover the mesh");
-                const real radius = std::ldexp(length, pass - 8);
-                std::vector<BoundaryNearestQuery> requests;
-                context->LocalStage([&]
-                                    {
-                    requests.reserve(pending.size());
-                    for (auto row : pending)
-                        requests.push_back({0,Q::GeometryPoint::FromCoordinates(tPointConstMap(values.View().Row(row))),radius}); });
-                const auto hits = service.NearestWithin(requests);
-                context->LocalStage([&]
-                                    {
-                    size_t unresolved = 0;
-                    for (size_t j = 0; j < hits.size(); ++j)
+                if (!Contains(zones, f.zone))
+                    continue;
+                const auto &x = f.coordinates;
+                if (x.cols() == 4)
+                {
+                    const tPoint center = x.rowwise().mean();
+                    for (int j = 0; j < 4; ++j)
                     {
-                        const auto row = pending[j];
-                        if (!hits[j])
-                        {
-                            pending[unresolved++] = row;
-                            continue;
-                        }
-                        const auto &hit = hits[j]->closest;
-                        auto dst = values.View().Row(row);
-                        const tPoint point = tPointConstMap(dst);
-                        const tPoint delta = point - hit.Point().Approximate().value;
-                        Eigen::Map<tPoint> vector(dst+column);
-                        vector = delta;
-                        const auto interval = hit.Distance();
-                        const real norm = delta.norm();
-                        // The scalar is the norm of the archived vector. The
-                        // exact nearest witness encloses any conversion error.
-                        const real rounding = std::max(norm - interval.lower, interval.upper - norm);
-                        dst[column+3] = Q::NonnegativeSumUpper(uncertainty,
-                            Q::NonnegativeSumUpper(rounding, 16 * std::numeric_limits<real>::epsilon() * length));
+                        auto &p = selected.patches.emplace_back();
+                        p.source = f.id;
+                        p.piece = j;
+                        p.xyz.col(0) = x.col(j);
+                        p.xyz.col(1) = x.col((j + 1) % 4);
+                        p.xyz.col(2) = center;
                     }
-                    pending.resize(unresolved); });
+                }
+                else
+                {
+                    auto &p = selected.patches.emplace_back();
+                    p.source = f.id;
+                    p.xyz.leftCols(dim) = x;
+                }
             }
+            return selected;
         }
 
         Values ReadRows(const Context &context, const Serializer::SerializerBaseSSP &file,
@@ -154,7 +100,13 @@ namespace DNDS::Geom::TreeOverset
         SortUnique(input.competition);
         SortUnique(input.noSlip);
         const bool numerical = !input.noSlip.empty();
-        const auto header = nlohmann::ordered_json{{"format", "DNDS.materialWallDistance.1"}, {"dimension", dimension}, {"domain", input.domain}, {"competition", input.competition}, {"noSlip", input.noSlip}, {"frame", "unposed mesh coordinates"}, {"units", "mesh length"}, {"error", input.uncertainty}}.dump();
+        const auto legacyHeader = nlohmann::ordered_json{{"format", "DNDS.materialWallDistance.1"}, {"dimension", dimension}, {"domain", input.domain}, {"competition", input.competition}, {"noSlip", input.noSlip}, {"frame", "unposed mesh coordinates"}, {"units", "mesh length"}, {"error", input.uncertainty}}.dump();
+        auto schema = nlohmann::ordered_json::parse(legacyHeader);
+        schema["format"] = "DNDS.materialWallDistance.2";
+        schema["representation"] = "P1-center-fan";
+        schema["tie"] = "persistent-cell-slot-piece";
+        schema["uncertainty"] = "absolute-represented-minimum";
+        const auto header = schema.dump();
         Setup::AgreeControl(context, header);
         Setup::AgreeControl(context, input.archive);
         Setup::AgreeControl(context, std::array<uint64_t, 1>{input.read});
@@ -225,7 +177,7 @@ namespace DNDS::Geom::TreeOverset
             file->OpenFile(input.archive, true);
             std::string stored;
             file->ReadString("metadata", stored);
-            context->Preflight(stored == header, "incompatible wall archive body, units, frame, wall subset or error");
+            context->Preflight(stored == header || (input.search.backend == "automatic" && stored == legacyHeader), "incompatible wall archive body, units, frame, wall subset or error");
             auto values = ReadRows(context, file, "nodes", nodeIds, nodeWidth);
             auto boundaries = ReadRows(context, file, "facets", facetIds, facetWidth);
             file->CloseFile();
@@ -243,9 +195,31 @@ namespace DNDS::Geom::TreeOverset
         }
         else
         {
-            Compute(context, dimension, facets, input.competition, nodes, competitionColumn, input.uncertainty, length);
-            if (numerical && input.competition != input.noSlip)
-                Compute(context, dimension, facets, input.noSlip, nodes, numericalColumn, input.uncertainty, length);
+            std::vector<WallSelection> sets;
+            auto search = input.search;
+            if (search.backend == "automatic")
+                search.backend = "pointQuery";
+            context->LocalStage([&]
+                                {
+                DNDS_check_throw_info(search.backend!="legacyReplicated","fitted fields require a certified nearest backend");
+                sets.push_back(Patches(dimension,facets,input.competition,"competition"));
+                if(numerical && input.noSlip!=input.competition)
+                    sets.push_back(Patches(dimension,facets,input.noSlip,"numerical")); });
+            auto values = mesh.SearchNodeWallDistance(sets, search, input.execution);
+            context->LocalStage([&]
+                                {
+                auto write=nodes.Write();
+                for(size_t field=0;field<values.size();++field)
+                    for(index row=0;row<n;++row)
+                    {
+                        auto &hit=values[field].owned[row];
+                        DNDS_check_throw_info(hit.Certified(),"missing or uncertified material wall distance");
+                        hit.AddError(16*std::numeric_limits<real>::epsilon()*length);
+                        hit.AddError(input.uncertainty);
+                        auto out=write.View().Row(row)+(field ? numericalColumn : competitionColumn);
+                        std::copy_n(hit.displacement.data(),3,out);
+                        out[3]=hit.absoluteError;
+                    } });
         }
         const int second = input.noSlip == input.competition ? competitionColumn : numericalColumn;
         const bool distinct = numerical && input.noSlip != input.competition;

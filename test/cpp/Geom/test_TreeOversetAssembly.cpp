@@ -3,6 +3,8 @@
 #include "Geom/TreeOverset/Assembly.hpp"
 #include "Geom/TreeOverset/MotionInterval.hpp"
 #include "Geom/TreeOverset/SharedDistanceField.hpp"
+#include "Geom/Setup/UniqueRowLookup.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
 #include <numeric>
 #include <boost/multiprecision/cpp_int.hpp>
 
@@ -12,6 +14,31 @@ namespace D = DNDS::Geom::DyadicTree;
 namespace C = DNDS::Geom::Cartesian;
 namespace R = DNDS::Runtime;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Unique row fetch serves repeated and sparse requests collectively")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    G::Setup::UniqueRowLookup lookup;
+    context->LocalStage([&]
+                        {
+        if (mpi.rank == 0)
+        {
+            const auto a = lookup.Add(mpi.size - 1, 0);
+            const auto b = lookup.Add(mpi.size - 1, 0);
+            CHECK(a.second);
+            CHECK_FALSE(b.second);
+            CHECK(a.first == b.first);
+        } });
+    const auto source = R::BuildArrayRows<int>(1, [](size_t)
+                                               { return 1; }, [&](size_t, auto row)
+                                               { row[0] = mpi.rank + 10; }, 1);
+    const auto route = lookup.Route(context, 1);
+    const auto received = G::Setup::Transfer(route, source);
+    const auto read = received.Read();
+    CHECK(received.RowCount() == (mpi.rank == 0 ? 1 : 0));
+    if (mpi.rank == 0)
+        CHECK(read.View()(0, 0) == mpi.size - 1 + 10);
+}
 
 static O::MaterialCell Triangle(uint32_t body, DNDS::index id, O::MaterialRole role,
                                 const G::tPoint &a, const G::tPoint &b, const G::tPoint &c)

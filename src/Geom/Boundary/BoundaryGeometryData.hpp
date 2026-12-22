@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Geom/Boundary/BoundaryGeometry.hpp"
+#include "Geom/IO/BoundaryCGNS.hpp"
+#include "Geom/Unstructured/OwnedMeshData.hpp"
 #include <optional>
 
 namespace DNDS::Geom::Detail
@@ -14,17 +16,40 @@ namespace DNDS::Geom::Detail
         std::shared_ptr<Runtime::CommunicationContext> distribution;
         std::vector<BoundaryLabel> labels;
         std::vector<BoundaryBody> bodies;
-        Runtime::Array<index> records;
-        Runtime::Array<real> coordinates, errors;
-        std::optional<Runtime::Array<index>::ReadLease> recordRead;
-        std::optional<Runtime::Array<real>::ReadLease> coordinateRead, errorRead;
-        // Immutable for the lifetime of the leases. A worker can inspect a
-        // candidate without reacquiring the buffer lock for every primitive.
+        std::shared_ptr<UnstructuredMesh> mesh;
+        // Per source cell: persistent ID, first primitive ID, source element,
+        // section, BC and body. Query pieces are derived after placement.
+        Runtime::Array<index> cellLabels, records;
+        Runtime::Array<real> errors;
+        std::vector<index> pieceCells;
+        std::map<index, tPoint> centers;
+        std::optional<Runtime::Array<index>::ReadLease> labelRead, recordRead;
+        std::optional<Runtime::Array<real>::ReadLease> errorRead;
         Runtime::ArrayView<const index> recordView;
-        Runtime::ArrayView<const real> coordinateView, errorView;
+        Runtime::ArrayView<const real> errorView;
     };
+    struct NativeWallInput
+    {
+        struct Cell
+        {
+            Elem::ElemType type;
+            std::array<index, 4> nodes{};
+            std::array<index, 6> labels{};
+        };
+        std::vector<std::array<real, 3>> points;
+        std::vector<Cell> cells;
+    };
+
     struct BoundaryGeometryBuilder
     {
+        static BoundaryGeometry Build(std::shared_ptr<BoundaryGeometryData> data, NativeWallInput input,
+                                      MPIInfo mpi, BoundaryDistribution placement);
         static BoundaryGeometry Publish(std::shared_ptr<BoundaryGeometryData> data);
     };
+    std::string EncodeWallMetadata(const BoundaryGeometry &);
+    void DecodeWallMetadata(const std::string &, BoundaryGeometryData &, const BoundaryCGNSOptions &);
+    std::shared_ptr<Runtime::CommunicationContext> WallControl(MPIInfo, const std::string &, const BoundaryCGNSOptions &,
+                                                               const std::shared_ptr<Runtime::CommunicationContext> &);
+    BoundaryGeometry PlaceWall(std::shared_ptr<BoundaryGeometryData>, NativeOwnedMeshData, MPIInfo, BoundaryDistribution);
+    std::pair<tPoint, real> QuadCenter(const tSmallCoords &coordinates);
 }

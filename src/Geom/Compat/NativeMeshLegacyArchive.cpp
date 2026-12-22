@@ -178,7 +178,7 @@ namespace DNDS::Geom
 
     NativeOwnedMeshData ReadCompatibleNativeMeshArchiveOwned(
         const MPIInfo &mpi, S::SerializerBaseSSP serializer, const std::string &name,
-        S::ArrayGlobalOffset partition)
+        S::ArrayGlobalOffset partition, bool *repartitionOnRankChange)
     {
         int schema = 0;
         FieldTransferDetail::LocalStage(mpi, [&]
@@ -194,7 +194,7 @@ namespace DNDS::Geom
         MPI_Bcast(&expected, 1, MPI_INT, 0, mpi.comm);
         FieldTransferDetail::LocalStage(mpi, [&]
                                         { Check(schema == expected, "mesh archive schemas differ across ranks"); });
-        return schema == 1 ? ReadNativeMeshArchiveOwned(mpi, std::move(serializer), name, partition)
+        return schema == 1 ? ReadNativeMeshArchiveOwned(mpi, std::move(serializer), name, partition, repartitionOnRankChange)
                            : NativeMeshLegacyArchive::ReadOwned(mpi, std::move(serializer), name, partition);
     }
 

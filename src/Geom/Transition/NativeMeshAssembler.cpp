@@ -1,6 +1,7 @@
 #include "DNDS/Core/IndexBounds.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
+#include "Geom/Unstructured/NativeMeshBuilder.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Transition/NativeMeshPartitionGraph.hpp"
@@ -49,6 +50,13 @@ namespace DNDS::Geom
     {
         DNDS_check_throw_info(cellLayers > 0, "mesh default requires a positive cell ring");
         auto spec = GhostSpec::defaultPrimary(cellLayers);
+        // Endpoint closure and the all-node relation intentionally differ
+        // for quadratic lines. Old archived meshes may lack the named graph.
+        if (owned.dimension == 1 && owned.namedRelations.count(LineEndpointNeighbors()))
+            for (auto &chain : spec.chains)
+                for (auto &hop : chain.hops)
+                    if (hop == Adj::Cell2Cell)
+                        hop = LineEndpointNeighbors();
         auto append = [&](EntityKind anchor, std::vector<AdjacencyDescriptor> hops)
         { spec.chains.push_back({anchor, hops, hops.back().to}); };
         append(EntityKind::Cell, {Adj::Cell2Node});

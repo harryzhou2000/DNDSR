@@ -13,6 +13,8 @@ namespace DNDS::Geom::TreeOverset
         std::string archive;
         bool read = false;
         real uncertainty = 0;
+        WallSearchOptions search;
+        int execution = 0;
     };
 
     struct MaterialWallDistance

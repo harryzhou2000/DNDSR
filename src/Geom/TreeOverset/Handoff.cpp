@@ -1,6 +1,8 @@
 #include "Handoff.hpp"
 #include "PiecewiseQ1.hpp"
 #include "DNDS/Runtime/Communication/IdRowTransfer.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
+#include "Geom/Setup/UniqueRowLookup.hpp"
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -52,13 +54,7 @@ namespace DNDS::Geom::TreeOverset
 
         Runtime::Array<uint8_t> PullMask(const Runtime::RowTransferPlan &route, const Runtime::Array<uint8_t> &source)
         {
-            Runtime::Array<uint8_t> mapped;
-            route.Context()->LocalStage([&]
-                                        { mapped = Runtime::Array<uint8_t>(Runtime::RowLayout::Dense(size_t(route.DestinationRows()), 1)); });
-            const Runtime::PayloadPlan plan(route, source.Layout(), mapped.Layout(), Runtime::ElementSchema::Arithmetic<uint8_t>());
-            auto binding = plan.Bind(source, mapped);
-            binding.Begin().Wait();
-            return mapped;
+            return Setup::Transfer(route, source);
         }
 
         // Fast path for retained material order. Otherwise identities are
@@ -237,31 +233,29 @@ namespace DNDS::Geom::TreeOverset
         // convention enters the lookup. Keep all exact closed contacts and
         // fetch one byte per unique old leaf from its actual owner.
         const auto hits = tree.IntersectBoxes(boxes);
-        std::vector<Runtime::RowRequest> requests;
+        Setup::UniqueRowLookup lookup;
         std::vector<size_t> offsets, slots;
         context->LocalStage([&]
                             {
             tree.ValidateFor(hits);
             const auto read = hits.leaves.Read();
-            std::map<std::pair<int, index>, size_t> unique;
             offsets.push_back(0);
             for (size_t q = 0; q < gains.size(); ++q)
             {
                 for (const auto &hit : read.BorrowRow(q))
                     if (normalized[q].InBox(root.NormalizedCellBounds(hit.key)))
                     {
-                        const auto [it, inserted] = unique.try_emplace({hit.owner, hit.local}, requests.size());
+                        const auto [slot, inserted] = lookup.Add(hit.owner, hit.local);
                         if (inserted)
                         {
-                            requests.push_back({hit.owner, hit.local, index(it->second)});
                             counters.remoteLeaves += hit.owner != tree.Rank();
                         }
-                        slots.push_back(it->second);
+                        slots.push_back(slot);
                     }
                 DNDS_check_throw_info(slots.size() > offsets.back(), "incomplete old BG search for FG gain");
                 offsets.push_back(slots.size());
             } });
-        const Runtime::RowTransferPlan route(context, tree.OwnedCount(), index(requests.size()), requests);
+        const auto route = lookup.Route(context, tree.OwnedCount());
         const auto flags = PullMask(route, previousBG);
         std::vector<size_t> deferred;
         context->LocalStage([&]

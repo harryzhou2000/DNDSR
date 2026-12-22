@@ -9,10 +9,23 @@
 namespace DNDS::Runtime
 {
     class CommunicationContext;
+    class RowTransferPlan;
 }
 
 namespace DNDS::Geom
 {
+    struct UnstructuredMesh;
+
+    /// Small owning value. The native cone can reference noncontiguous nodes.
+    struct BoundarySimplex
+    {
+        using Points = Eigen::Matrix<real, 3, Eigen::Dynamic, Eigen::ColMajor, 3, 3>;
+        Points points;
+        Elem::ElemType Type() const { return points.cols() == 2 ? Elem::Line2 : Elem::Tri3; }
+        const Points &Coordinates() const & { return points; }
+        Points Coordinates() && { return std::move(points); }
+    };
+
     enum class BoundaryLabelKind
     {
         Base,
@@ -97,7 +110,8 @@ namespace DNDS::Geom
         /// inside/outside assertion is made, even when the patches form a shell.
         static BoundaryGeometry FromOwnedPatchUnion(
             int dimension, Runtime::Array<real> coordinates,
-            std::shared_ptr<Runtime::CommunicationContext> context);
+            std::shared_ptr<Runtime::CommunicationContext> context,
+            const std::vector<std::pair<index, index>> &sourcePieces = {});
         bool SupportsClassification() const;
         int PhysicalDimension() const;
         index Size() const;
@@ -106,14 +120,15 @@ namespace DNDS::Geom
         const std::vector<BoundaryLabel> &Labels() const;
         const std::vector<BoundaryBody> &Bodies() const;
         BoundaryPrimitive Primitive(index row) const;
-        /// Borrowed view: retain this snapshot through use. No nearest-point,
-        /// sign, or inside/outside query is implied by this accessor.
-        ElementGeometryView Geometry(index row) const;
+        BoundarySimplex Geometry(index row) const;
+        const UnstructuredMesh &Mesh() const;
+        const Runtime::Array<index> &CellLabels() const;
         /// Uniform parametric discrepancy from the source element: Quad4 fan
         /// approximation plus center rounding; zero for unsplit Line2/Tri3.
         real RepresentationError(index row) const;
         const Runtime::Array<index> &Records() const;
-        const Runtime::Array<real> &Coordinates() const;
+        /// Pack only the requested simplices even for a repeated source row.
+        Runtime::Array<real> ExchangeCoordinates(const Runtime::RowTransferPlan &route) const;
         const Runtime::Array<real> &RepresentationErrors() const;
         /// Serial ingress has no distributed ownership scope, even at one
         /// rank. Distributed ingress retains the communicator that assigned

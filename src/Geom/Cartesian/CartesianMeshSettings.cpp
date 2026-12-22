@@ -28,6 +28,12 @@ namespace DNDS::Geom::CartesianInput
     void CartesianMeshSettings::Validate(int dimension) const
     {
         DNDS_check_throw_info(dimension == 2 || dimension == 3, "Cartesian mesh dimension must be 2 or 3");
+        DNDS_check_throw_info(wall.distribution == "metis" || wall.distribution == "even", "invalid Cartesian wall distribution");
+        DNDS_check_throw_info(partitionTarget == "domain" || partitionTarget == "wall" || partitionTarget == "sizedBackground", "invalid Cartesian partition output target");
+        DNDS_check_throw_info(sizingRoute == "source" || sizingRoute == "backgroundOwner", "invalid Cartesian sizing route");
+        DNDS_check_throw_info((construction.redistribution == "adaptive" || construction.redistribution == "always" || construction.redistribution == "never") && std::isfinite(construction.imbalanceTolerance) && construction.imbalanceTolerance >= 0 && construction.maximumLocalLeaves >= 0, "invalid Cartesian construction controls");
+        for (const auto &source : meshSizeSources)
+            DNDS_check_throw_info(!source.file.empty() && (source.metric == "volume" || source.metric == "maximumEdge" || source.metric == "diameter" || source.metric == "minimumChord") && source.averageMinPasses >= 0 && std::isfinite(source.multiplier) && source.multiplier > 0 && std::isfinite(source.padding) && source.padding >= 0, "invalid Cartesian mesh sizing source");
         DNDS_check_throw_info(height >= 0 && height <= 63 / dimension && maximumLevel >= 0 && maximumLevel <= height,
                               "invalid Cartesian logical height or maximum refinement level");
         DNDS_check_throw_info(std::isfinite(side) && side > 0 && std::isfinite(baseSize) && baseSize > 0 &&

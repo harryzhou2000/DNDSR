@@ -533,13 +533,17 @@ namespace DNDS::Geom::TreeOverset
                                     DNDS_check_throw_info(entry.size() == 1, "expected one scalar FG cell size");
                                     cap = entry[0];
                                 }
-                                owned.push_back(Cartesian::P1SizeContribution(snapshot.cells[row].Geometry(), spec, cap));
+                                auto sourceCap=Cartesian::P1SizeContribution(snapshot.cells[row].Geometry(), spec, cap);
+                                sourceCap.requireContained=true;
+                                sourceCap.persistentCell=snapshot.cells[row].persistentId;
+                                sourceCap.source=int(body);
+                                owned.push_back(std::move(sourceCap));
                             } });
                     }
                     tree = Cartesian::PrepareDistributedSizeUpdate<dim>(tree, root, owned, size->backgroundCap,
                                                                         size->version, sizing, &counters.size, {},
                                                                         size->requests ? &*size->requests : nullptr, source, periodic,
-                                                                        field ? *field : Cartesian::SizeField<dim>{}, !size->foreground.empty());
+                                                                        field ? *field : Cartesian::SizeField<dim>{}, false);
                 }
                 counters.adapted = tree.Generation() != generation;
                 counters.size.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

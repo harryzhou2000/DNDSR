@@ -7,15 +7,17 @@ namespace DNDS::Geom
 {
     enum class BoundaryDistribution
     {
+        Metis,
         Even,
         ReaderOwned
     };
     struct BoundaryCGNSOptions
     {
         int physicalDimension = 3, readerRank = 0;
-        BoundaryDistribution distribution = BoundaryDistribution::Even;
+        BoundaryDistribution distribution = BoundaryDistribution::Metis;
         /// Empty means import labeled geometry without selecting any solids.
         std::vector<BoundaryWallSelection> walls;
+        bool repartition = false;
     };
 
     /// Process-local file ingress, with serial scratch. Supports unstructured
@@ -27,12 +29,11 @@ namespace DNDS::Geom
     BoundaryGeometry ReadBoundaryCGNSSerial(const std::string &path, int physicalDimension,
                                             const std::vector<BoundaryWallSelection> &walls = {});
 
-    /// Collective ingress: only readerRank reads global geometry. Labels/body
-    /// summaries replicate; primitive rows travel once via Runtime sparse row
-    /// transfers. Non-reader storage is O(local primitives + labels + ranks).
-    /// All ranks supply identical path/options and participate even if empty.
-    /// The optional congruent context supplies the collective safety policy;
-    /// this operation uses a fresh tag namespace.
+    /// Collective ingress. Only the designated reader holds serial geometry.
+    /// The default cuts source cells with the native METIS graph.
     BoundaryGeometry ReadBoundaryCGNS(MPIInfo mpi, const std::string &path, BoundaryCGNSOptions options,
                                       std::shared_ptr<Runtime::CommunicationContext> communication = {});
+    void WriteBoundaryArchive(const BoundaryGeometry &wall, const std::string &path);
+    BoundaryGeometry ReadBoundaryArchive(MPIInfo mpi, const std::string &path, BoundaryCGNSOptions options,
+                                         std::shared_ptr<Runtime::CommunicationContext> communication = {});
 }

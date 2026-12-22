@@ -1,5 +1,6 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
+#include "Cauchy/Geometry/BackgroundConstruction.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
@@ -75,7 +76,7 @@ namespace DNDS::Cauchy
         const int observedIngress = Diagnostics::SetupProgress::ObservedWorkers(ingressWorkers);
         std::vector<std::optional<PreparedDomainGeometry>> sources(_domains.size());
         std::vector<std::optional<Diagnostics::SetupProgress>> progressByDomain(_domains.size());
-        for (auto iDomain : _placement.LocalDomains())
+        auto prepareDomain = [&](index iDomain)
         {
             const auto &domain = _config.Domains()[iDomain];
             const MPIInfo mpi(_placement.Context(iDomain)->Communicator());
@@ -119,9 +120,7 @@ namespace DNDS::Cauchy
             std::optional<DomainConfig> posed;
             if (!factory && _config.TreeOverset() && domain.placement.name == _config.TreeOverset()->background)
                 _placement.Context(iDomain)->LocalStage([&]
-                                                        {
-                    if (auto cart = PosedBackgroundSizing(_config, _time))
-                        posed.emplace(domain).settings.mesh.cartesian = std::move(*cart); });
+                                                        { posed.emplace(domain).settings.mesh.cartesian = InitialBackgroundSizing(_config, iDomain, _time); });
             auto geometry = factory ? factory(iDomain, domain, mpi)
                                     : ReadDomainGeometry(posed ? *posed : domain, mpi,
                                                          _placement.Context(iDomain), _setupTimings[iDomain], progress);
@@ -145,7 +144,14 @@ namespace DNDS::Cauchy
             }
             sources[iDomain].emplace(std::move(geometry));
             progressByDomain[iDomain].emplace(std::move(progress));
-        }
+        };
+        if (_config.TreeOverset())
+            for (index i = 0; i < _placement.DomainNumber(); ++i)
+                Geom::TreeOverset::RunForegroundDomain(_placement.ControlContext(), _placement.DomainRank(i) >= 0, [&]
+                                                       { prepareDomain(i); }, "another overset rank rejected the domain input");
+        else
+            for (auto i : _placement.LocalDomains())
+                prepareDomain(i);
         auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree, checkpoint ? checkpoint->resume.get() : nullptr);
         for (auto iDomain : _placement.LocalDomains())
         {

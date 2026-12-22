@@ -262,6 +262,7 @@ namespace DNDS::Cauchy
             options.provider = participants->Provider();
             const auto transport = participants->UsesCUDA() ? R::TransferTransport::DevicePacked : R::TransferTransport::Direct;
             field.result.emplace(payload.Bind(source, field.values, transport, std::move(options)));
+            ++bindings;
         }
         void Send(index receiver, Connection::DonorField &field, PendingTransfers &pending)
         {
@@ -277,6 +278,7 @@ namespace DNDS::Cauchy
             }
             else
                 pending.emplace_back(receiver, field.result->SubmitAfter(lane.engine, lane.communication, lane.compute.Record()));
+            ++launches;
         }
         void Await(PendingTransfers &pending)
         {
@@ -392,7 +394,7 @@ namespace DNDS::Cauchy
         std::vector<Connection> connections;
         std::map<std::tuple<index, bool, index>, std::pair<index, index>> previousVolumeDonors;
         index changedDonors = 0;
-        uint64_t mapBuilds = 0;
+        uint64_t mapBuilds = 0, bindings = 0, launches = 0, retirements = 0;
         real maximumGap = 0;
         explicit Data(std::shared_ptr<R::CommunicationContext> owner)
             : control(std::move(owner))
@@ -415,6 +417,7 @@ namespace DNDS::Cauchy
         std::optional<std::vector<std::optional<BoundaryInputs>>> published;
         std::vector<std::optional<BoundaryInputs>> pending;
         R::StreamEvent completion;
+        size_t launches = 0;
         bool finished = false;
 
         State(std::shared_ptr<InterfaceCoupling::Data> owner,
@@ -750,6 +753,9 @@ namespace DNDS::Cauchy
         result.maximumGap = MPI::AllreduceValue<MPI::Reduction::Max>(
             result.maximumGap, _data->mpi.comm);
         result.mapBuilds = _data->mapBuilds;
+        result.bindings = _data->bindings;
+        result.launches = _data->launches;
+        result.retirements = _data->retirements;
         return result;
     }
     InterfaceCoupling::RefreshOperation InterfaceCoupling::BeginRefreshImpl(
@@ -1177,6 +1183,7 @@ namespace DNDS::Cauchy
             for (auto &field : route.fields)
                 data.Send(connection.receiver, field, transfers);
         }
+        state->launches = transfers.size();
         data.Await(transfers);
         for (auto &connection : data.connections)
         {
@@ -1323,6 +1330,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(state.completion.Ready(),
                                   "interface refresh publication preceded its completion event");
         auto &data = *state.data;
+        data.retirements += state.launches;
         try
         {
             for (index iDomain = 0; iDomain < index(data.discrete.size()); ++iDomain)
@@ -1350,6 +1358,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_state && !_state->finished,
                               "interface refresh operation is not active");
         _state->completion.WaitHost();
+        _state->data->retirements += _state->launches;
         _state->finished = true;
         _state->operation.Release();
     }

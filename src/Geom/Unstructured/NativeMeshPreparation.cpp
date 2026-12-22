@@ -46,6 +46,28 @@ namespace DNDS::Geom
 
     namespace
     {
+        bool Connected(const std::vector<idx_t> &offsets, const std::vector<idx_t> &neighbors)
+        {
+            if (offsets.size() <= 2)
+                return true;
+            std::vector<uint8_t> seen(offsets.size() - 1);
+            std::vector<idx_t> queue{0};
+            seen[0] = 1;
+            for (size_t pos = 0; pos < queue.size(); ++pos)
+            {
+                const auto cell = queue[pos];
+                for (idx_t j = offsets[cell]; j < offsets[cell + 1]; ++j)
+                {
+                    const auto other = neighbors.at(j);
+                    if (seen.at(other))
+                        continue;
+                    seen[other] = 1;
+                    queue.push_back(other);
+                }
+            }
+            return queue.size() == seen.size();
+        }
+
         struct ActiveCommunicator
         {
             MPI_Comm value = MPI_COMM_NULL;
@@ -57,8 +79,8 @@ namespace DNDS::Geom
         };
         void Agree(const MPIInfo &mpi, const NativePartitionOptions &options, const std::shared_ptr<Runtime::CommunicationContext> &communication)
         {
-            std::array<int, 7> values{options.metisUfactor, options.metisSeed, options.edgeWeightMethod,
-                                      options.metisNcuts, options.ghostLayers, options.metisType == "KWAY", int(options.deferNewFacesUntilPreparation)};
+            std::array<int, 8> values{options.metisUfactor, options.metisSeed, options.edgeWeightMethod,
+                                      options.metisNcuts, options.ghostLayers, options.metisType == "KWAY", int(options.deferNewFacesUntilPreparation), int(options.checkContiguity)};
             auto expected = values;
             MPI_Bcast(expected.data(), int(expected.size()), MPI_INT, 0, mpi.comm);
             FieldTransferDetail::LocalStage(mpi, communication, [&]
@@ -142,11 +164,26 @@ namespace DNDS::Geom
                                   "primary local graph requires no existing Face family");
             auto read = source.Snapshot(Runtime::Device::Host()).AcquireRead();
             const auto view = read.HostView();
-            DNDS_check_throw_info(view.Dimension() == 2 || view.Dimension() == 3,
-                                  "primary local graph requires dimension two or three");
+            DNDS_check_throw_info(view.Dimension() >= 1 && view.Dimension() <= 3,
+                                  "invalid primary mesh dimension");
             tLocalMatStruct graph(size_t(view.NumCell()));
             if (!view.NumCell())
                 return graph;
+            if (view.Dimension() == 1)
+            {
+                std::vector<std::vector<index>> incident(size_t(view.NumNodeProc()));
+                for (index cell = 0; cell < view.NumCell(); ++cell)
+                    for (int slot = 0; slot < 2; ++slot)
+                        incident.at(view.CellNodes(cell)[slot]).push_back(cell);
+                for (const auto &row : incident)
+                    for (index cell : row)
+                        for (index other : row)
+                            if (cell != other)
+                                graph[cell].push_back(other);
+                for (auto &row : graph)
+                    CompactAdjacencyRow(row);
+                return graph;
+            }
             const auto rows = PrimaryFaces(view, source.Entities(EntityKind::Node), view.NumCellProc());
             for (const auto &parents : rows.entity2parent)
             {
@@ -185,8 +222,8 @@ namespace DNDS::Geom
                 (void)METIS::indexToIdx(cells->NumGlobal());
                 active = cells->NumOwned() ? 1 : 0;
                 read.emplace(source.Snapshot(Runtime::Device::Host()).AcquireRead());
-                DNDS_check_throw_info(read->HostView().Dimension() == 2 || read->HostView().Dimension() == 3,
-                                      "reader partition scratch requires dimension two or three"); });
+                DNDS_check_throw_info(read->HostView().Dimension() >= 1 && read->HostView().Dimension() <= 3,
+                                      "invalid reader partition dimension"); });
             MPI_Allreduce(MPI_IN_PLACE, &active, 1, MPI_INT, MPI_SUM, mpi.comm);
             FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
                                             {
@@ -195,6 +232,15 @@ namespace DNDS::Geom
                 if (!cells->NumOwned()) return;
                 const auto view = read->HostView();
                 const index firstCell = cells->LocalToGlobal(0);
+                if (view.Dimension() == 1)
+                {
+                    for (const auto &row : BuildPrimaryLocalCellNeighbors(source))
+                    {
+                        for (auto other : row) graph.adjacency.push_back(METIS::indexToIdx(firstCell + other));
+                        graph.offsets.push_back(METIS::indexToIdx(size_t_to_signed<index>(graph.adjacency.size())));
+                    }
+                    return;
+                }
                 const auto rows = PrimaryFaces(view, *nodes, cells->NumOwned());
                 std::vector<std::vector<index>> neighbors(size_t(cells->NumOwned()));
                 for (const auto &parents : rows.entity2parent)
@@ -378,7 +424,7 @@ namespace DNDS::Geom
                     settings[METIS_OPTION_NITER] = 10;
                     settings[METIS_OPTION_UFACTOR] = options.metisUfactor;
                     settings[METIS_OPTION_MINCONN] = 1;
-                    settings[METIS_OPTION_CONTIG] = 1;
+                    settings[METIS_OPTION_CONTIG] = !options.checkContiguity || Connected(xadj, adjacency);
                     settings[METIS_OPTION_SEED] = options.metisSeed;
                     settings[METIS_OPTION_NUMBERING] = 0;
                     settings[METIS_OPTION_DBGLVL] = METIS_DBG_INFO | METIS_DBG_TIME;
@@ -451,7 +497,7 @@ namespace DNDS::Geom
                           { DNDS_check_throw_info(options.metisType != "RB" || active <= 1, "owned RB partition requires one reader cell rank"); });
         // Primary vertex matching can inspect only locally owned neighbor cells.
         // Distributed ingress needs facial closure across the old rank boundaries.
-        const bool primaryCellGraph = active <= 1 && options.edgeWeightMethod == 0 && source.relations[size_t(MeshRelation::CellCells)];
+        const bool primaryCellGraph = source.dimension != 1 && !options.checkContiguity && active <= 1 && options.edgeWeightMethod == 0 && source.relations[size_t(MeshRelation::CellCells)];
         auto graph = primaryCellGraph
                          ? detail::BuildOwnedPrimaryCellGraph(source, mpi)
                          : detail::BuildOwnedPartitionGraph(source, mpi, options.edgeWeightMethod);
@@ -469,7 +515,9 @@ namespace DNDS::Geom
                                                    for (size_t slot = 0; slot < output.size(); ++slot)
                                                        output[slot] = index(graph.adjacency[size_t(graph.offsets[row]) + slot]);
                                                })); });
-        auto targets = detail::PartitionNativeGraph(source.spaces.at(EntityKind::Cell), mpi, std::move(graph), options);
+        auto policy = options;
+        policy.checkContiguity |= source.dimension == 1;
+        auto targets = detail::PartitionNativeGraph(source.spaces.at(EntityKind::Cell), mpi, std::move(graph), policy);
         ReorderInput input;
         source.LocalStage(mpi, [&]
                           {
@@ -511,7 +559,8 @@ namespace DNDS::Geom
         // needs only temporary facial incidence, never a published mesh.
         const bool readerGraph = !facial[0] && !facial[1] && activeRanks <= 1 && options.edgeWeightMethod == 0;
         auto owned = NativeMeshAssembler::CaptureOwned(source, mpi);
-        const bool completeBefore = !facial[0] && !readerGraph;
+        const bool line = owned.dimension == 1;
+        const bool completeBefore = !line && !facial[0] && !readerGraph;
         if (completeBefore)
             owned = NativeMeshTopology::Build(std::move(owned), mpi);
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
@@ -534,7 +583,9 @@ namespace DNDS::Geom
                      : primaryCellGraph
                          ? detail::BuildOwnedPrimaryCellGraph(owned, mpi)
                          : detail::BuildOwnedPartitionGraph(owned, mpi, options.edgeWeightMethod);
-        auto targets = detail::PartitionNativeGraph(owned.spaces.at(EntityKind::Cell), mpi, std::move(graph), options);
+        auto policy = options;
+        policy.checkContiguity |= line;
+        auto targets = detail::PartitionNativeGraph(owned.spaces.at(EntityKind::Cell), mpi, std::move(graph), policy);
         ReorderInput input;
         FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
                                         {
@@ -546,7 +597,7 @@ namespace DNDS::Geom
                 if (completeBefore) input.follows.push_back({EntityKind::Face, EntityKind::Cell, Adj::Face2Cell});
             } });
         auto moved = NativeMeshTransition::BuildOwned(owned, mpi, input);
-        const bool completeAfter = readerGraph && !options.deferNewFacesUntilPreparation;
+        const bool completeAfter = !line && readerGraph && !options.deferNewFacesUntilPreparation;
         if (completeAfter)
             moved.owned = NativeMeshTopology::Build(std::move(moved.owned), mpi);
         if (completeBefore || completeAfter)
