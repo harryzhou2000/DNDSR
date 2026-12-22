@@ -9,18 +9,23 @@ namespace DNDS::CFV
     /// A solid neighbor remains available through mesh/RawOther for geometry,
     /// while Other returns only a numerical fluid neighbor. The enclosing read
     /// retains both publications through execution. No cell metric is stored.
-    template <int dim>
+    /// Persistent descriptors own their view metadata. A kernel can instead
+    /// bind references to the fields of an existing immutable descriptor.
+    template <int dim, bool Borrowed = false>
     struct CartesianNumericalTopologyView
     {
-        Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
-        Geom::TreeOverset::ActiveCellFacesView activeFaces;
+        using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
+        using Activity = Geom::TreeOverset::ActiveCellFacesView;
+        std::conditional_t<Borrowed, const Mesh &, Mesh> mesh;
+        std::conditional_t<Borrowed, const Activity &, Activity> activeFaces;
         /// Compatibility for standalone geometric bank construction only.
         /// FiniteVolumePlan always supplies an explicit activity publication.
         bool implicitAllActive = false;
 
-        DNDS_DEVICE_CALLABLE static CartesianNumericalTopologyView AllActiveGeometry(
+        DNDS_HD_INLINE static CartesianNumericalTopologyView AllActiveGeometry(
             Geom::Cartesian::CartesianMeshKernelView<dim> geometry)
         {
+            static_assert(!Borrowed, "standalone geometric topology must retain its descriptors");
             return {geometry, {}, true};
         }
         void ValidateDevice(Runtime::Device device) const
@@ -33,17 +38,17 @@ namespace DNDS::CFV
                                       "Cartesian numerical topology needs matching active cell extents");
             }
         }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        DNDS_HD_INLINE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < mesh.localCells);
             return implicitAllActive || activeFaces.IsActive(cell);
         }
-        DNDS_DEVICE_CALLABLE index FaceCount(index cell) const
+        DNDS_HD_INLINE index FaceCount(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < mesh.ownedCells);
             return IsActive(cell) ? index(mesh.CellFaces(cell).size()) : 0;
         }
-        DNDS_DEVICE_CALLABLE Geom::TreeOverset::ActiveFaceIncidence FaceInfo(index cell, index slot) const
+        DNDS_HD_INLINE Geom::TreeOverset::ActiveFaceIncidence FaceInfo(index cell, index slot) const
         {
             DNDS_HD_assert(slot >= 0 && slot < FaceCount(cell));
             if (!implicitAllActive)
@@ -61,29 +66,29 @@ namespace DNDS::CFV
                     other == UnInitIndex ? Geom::TreeOverset::ActiveFaceKind::PhysicalBoundary : Geom::TreeOverset::ActiveFaceKind::Neighbor,
                     raw.CellIsFaceBack(cell, face, rowsize(slot))};
         }
-        DNDS_DEVICE_CALLABLE Geom::TreeOverset::ActiveFaceIncidence Incidence(index cell, index face, index slot) const
+        DNDS_HD_INLINE Geom::TreeOverset::ActiveFaceIncidence Incidence(index cell, index face, index slot) const
         {
             const auto result = FaceInfo(cell, slot);
             DNDS_HD_assert(result.face == face);
             return result;
         }
-        DNDS_DEVICE_CALLABLE index Other(index cell, index face, index slot) const { return Incidence(cell, face, slot).neighbor; }
-        DNDS_DEVICE_CALLABLE index RawOther(index cell, index face, index slot) const
+        DNDS_HD_INLINE index Other(index cell, index face, index slot) const { return Incidence(cell, face, slot).neighbor; }
+        DNDS_HD_INLINE index RawOther(index cell, index face, index slot) const
         {
             if (implicitAllActive)
                 return mesh.OtherCell(cell, face);
             // Historical CellIsFaceBack is true for canonical parent zero.
             return mesh.FaceCells(face)[Back(cell, face, slot) ? 1 : 0];
         }
-        DNDS_DEVICE_CALLABLE bool Back(index cell, index face, index slot) const { return Incidence(cell, face, slot).back; }
-        DNDS_DEVICE_CALLABLE int32_t Zone(index cell, index face, index slot) const { return Incidence(cell, face, slot).zone; }
-        DNDS_DEVICE_CALLABLE Geom::TreeOverset::ActiveFaceKind Role(index cell, index face, index slot) const
+        DNDS_HD_INLINE bool Back(index cell, index face, index slot) const { return Incidence(cell, face, slot).back; }
+        DNDS_HD_INLINE int32_t Zone(index cell, index face, index slot) const { return Incidence(cell, face, slot).zone; }
+        DNDS_HD_INLINE Geom::TreeOverset::ActiveFaceKind Role(index cell, index face, index slot) const
         {
             return Incidence(cell, face, slot).kind;
         }
         /// First active parent in canonical order; -1 if both are holes.
         /// Physical-boundary consumers additionally require one active parent.
-        DNDS_DEVICE_CALLABLE int ActiveParentSlot(index face) const
+        DNDS_HD_INLINE int ActiveParentSlot(index face) const
         {
             const auto parents = mesh.FaceCells(face);
             for (int parent = 0; parent < 2; ++parent)
@@ -93,10 +98,13 @@ namespace DNDS::CFV
         }
         /// IDs and slots are unchanged by the activity projection. This span
         /// borrows the retained geometry directly, never this transient view.
-        DNDS_DEVICE_CALLABLE Runtime::RowSpan<const index> Faces(index cell) const
+        DNDS_HD_INLINE Runtime::RowSpan<const index> Faces(index cell) const
         {
             const auto row = mesh.CellFaces(cell);
             return {row.data(), FaceCount(cell), row.ElementStride()};
         }
     };
+
+    template <int dim>
+    using CartesianNumericalTopologyRef = CartesianNumericalTopologyView<dim, true>;
 }

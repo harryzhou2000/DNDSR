@@ -21,8 +21,12 @@ namespace DNDS::CFV
         bool hasFacePenaltyDistances = false;
         bool axisymmetric = false;
 
-        DNDS_DEVICE_CALLABLE CartesianNumericalTopologyView<dim> NumericalTopology() const { return {mesh, activeFaces, false}; }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return NumericalTopology().IsActive(cell); }
+        DNDS_HD_INLINE CartesianNumericalTopologyView<dim> NumericalTopology() const { return {mesh, activeFaces, false}; }
+        /// Only borrow from a live lvalue. NumericalTopology() remains the
+        /// owning metadata snapshot for plan construction and placement.
+        DNDS_HD_INLINE CartesianNumericalTopologyRef<dim> BorrowTopology() const & { return {mesh, activeFaces}; }
+        CartesianNumericalTopologyRef<dim> BorrowTopology() const && = delete;
+        DNDS_HD_INLINE bool IsActive(index cell) const { return NumericalTopology().IsActive(cell); }
 
         void ValidateDevice(Runtime::Device expected) const
         {
@@ -36,14 +40,14 @@ namespace DNDS::CFV
                                       cellPoints.TotalSamples() == mesh.localCells * cellRule.RowCount(),
                                   "Cartesian FV quadrature extent differs from geometry");
         }
-        DNDS_DEVICE_CALLABLE index NumCellProc() const { return mesh.localCells; }
-        DNDS_DEVICE_CALLABLE bool Axisymmetric() const { return axisymmetric; }
-        DNDS_DEVICE_CALLABLE real GetCellVol(index cell) const
+        DNDS_HD_INLINE index NumCellProc() const { return mesh.localCells; }
+        DNDS_HD_INLINE bool Axisymmetric() const { return axisymmetric; }
+        DNDS_HD_INLINE real GetCellVol(index cell) const
         {
             const real volume = mesh.CellVolume(cell);
             return axisymmetric ? volume * mesh.CellCenter(cell)[1] : volume;
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellCent(index cell) const
+        DNDS_HD_INLINE Geom::tPoint GetCellCent(index cell) const
         {
             const auto point = mesh.CellCenter(cell);
             Geom::tPoint result = Geom::tPoint::Zero();
@@ -51,12 +55,12 @@ namespace DNDS::CFV
                 result[axis] = point[axis];
             return result;
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellBary(index cell) const { return CartesianCellBarycenter<dim>(mesh, cell, axisymmetric); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetRadialMoment(index cell) const
+        DNDS_HD_INLINE Geom::tPoint GetCellBary(index cell) const { return CartesianCellBarycenter<dim>(mesh, cell, axisymmetric); }
+        DNDS_HD_INLINE Geom::tPoint GetRadialMoment(index cell) const
         {
             return axisymmetric ? Geom::tPoint((GetCellCent(cell) - GetCellBary(cell)) / GetCellCent(cell)[1]) : Geom::tPoint::Zero();
         }
-        DNDS_DEVICE_CALLABLE real GetCellScale(index cell) const { return .5 * mesh.CellSide(cell); }
+        DNDS_HD_INLINE real GetCellScale(index cell) const { return .5 * mesh.CellSide(cell); }
         /// Root-frame maximum box extent. No principal-axis eigensolve is needed.
         DNDS_DEVICE_CALLABLE real GetCellMaxLenScale(index cell) const
         {
@@ -73,15 +77,15 @@ namespace DNDS::CFV
             }
             return 2 * half;
         }
-        DNDS_DEVICE_CALLABLE index FaceQuadratureBegin(index face) const { return facePoints.Begin(face); }
-        DNDS_DEVICE_CALLABLE index FaceQuadratureEnd(index face) const { return facePoints.End(face); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index point) const
+        DNDS_HD_INLINE index FaceQuadratureBegin(index face) const { return facePoints.Begin(face); }
+        DNDS_HD_INLINE index FaceQuadratureEnd(index face) const { return facePoints.End(face); }
+        DNDS_HD_INLINE Geom::tPoint GetFacePoint(index point) const
         {
             return GetFacePoint(point / faceRule.RowCount(), point);
         }
         /// A face-rooted traversal already knows the parent patch. Retain
         /// global quadrature numbering for the boundary and basis tables.
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index face, index point) const
+        DNDS_HD_INLINE Geom::tPoint GetFacePoint(index face, index point) const
         {
             const index q = point - FaceQuadratureBegin(face);
             Geom::Cartesian::Point<dim - 1> reference;
@@ -93,17 +97,17 @@ namespace DNDS::CFV
                 result[axis] = coordinate[axis];
             return result;
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index point) const { return GetFaceMeanNorm(point / faceRule.RowCount()); }
-        DNDS_DEVICE_CALLABLE real GetFaceWeight(index point) const
+        DNDS_HD_INLINE Geom::tPoint GetFaceNorm(index point) const { return GetFaceMeanNorm(point / faceRule.RowCount()); }
+        DNDS_HD_INLINE real GetFaceWeight(index point) const
         {
             return GetFaceWeight(point / faceRule.RowCount(), point);
         }
-        DNDS_DEVICE_CALLABLE real GetFaceWeight(index face, index point) const
+        DNDS_HD_INLINE real GetFaceWeight(index face, index point) const
         {
             const real weight = mesh.FaceJacobian(face) * faceRule(point - FaceQuadratureBegin(face), 3);
             return axisymmetric ? weight * GetFacePoint(face, point)[1] : weight;
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceCent(index face) const
+        DNDS_HD_INLINE Geom::tPoint GetFaceCent(index face) const
         {
             const auto point = mesh.FacePointInParent(face, 0, {});
             Geom::tPoint result = Geom::tPoint::Zero();
@@ -111,7 +115,7 @@ namespace DNDS::CFV
                 result[axis] = point[axis];
             return result;
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceMeanNorm(index face) const
+        DNDS_HD_INLINE Geom::tPoint GetFaceMeanNorm(index face) const
         {
             const auto normal = mesh.FaceGeometry(face).normal;
             Geom::tPoint result = Geom::tPoint::Zero();
@@ -119,12 +123,12 @@ namespace DNDS::CFV
                 result[axis] = normal[axis];
             return result;
         }
-        DNDS_DEVICE_CALLABLE real GetFaceArea(index face) const
+        DNDS_HD_INLINE real GetFaceArea(index face) const
         {
             const real area = mesh.FaceGeometry(face).measure;
             return axisymmetric ? area * GetFaceCent(face)[1] : area;
         }
-        DNDS_DEVICE_CALLABLE CartesianPeriodicFrame<dim> Periodic() const { return CartesianPeriodicFrame<dim>::From(mesh); }
+        DNDS_HD_INLINE CartesianPeriodicFrame<dim> Periodic() const { return CartesianPeriodicFrame<dim>::From(mesh); }
         /// Same volume/patch-area clamp as the stored FV baseline. A physical
         /// solid boundary uses only its active cell, even for parent-one walls.
         DNDS_DEVICE_CALLABLE real GetFacePenaltyDistance(index face, index point) const
@@ -165,9 +169,9 @@ namespace DNDS::CFV
             const real distance = std::fmax(.25 * scale, std::fmin(2 * scale, projection));
             return boundary ? .5 * distance : distance;
         }
-        DNDS_DEVICE_CALLABLE index CellQuadratureBegin(index cell) const { return cellPoints.Begin(cell); }
-        DNDS_DEVICE_CALLABLE index CellQuadratureEnd(index cell) const { return cellPoints.End(cell); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellPoint(index point) const
+        DNDS_HD_INLINE index CellQuadratureBegin(index cell) const { return cellPoints.Begin(cell); }
+        DNDS_HD_INLINE index CellQuadratureEnd(index cell) const { return cellPoints.End(cell); }
+        DNDS_HD_INLINE Geom::tPoint GetCellPoint(index point) const
         {
             const index count = cellRule.RowCount(), cell = point / count, q = point % count;
             Geom::Cartesian::Point<dim> reference;
@@ -179,7 +183,7 @@ namespace DNDS::CFV
                 result[axis] = coordinate[axis];
             return result;
         }
-        DNDS_DEVICE_CALLABLE real GetCellWeight(index point) const
+        DNDS_HD_INLINE real GetCellWeight(index point) const
         {
             const index count = cellRule.RowCount();
             const real weight = mesh.CellJacobian(point / count) * cellRule(point % count, 3);

@@ -8,6 +8,7 @@
 #include "CFV/Detail/CartesianRadialReconstructionKernels.hpp"
 #include "DNDS/Math/ComputeScalar.hpp"
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
+#include "CFV/Plans/CartesianPointBasisView.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "DNDS/Runtime/Array/ArrayView.hpp"
 #include "DNDS/Core/RowRanges.hpp"
@@ -15,8 +16,8 @@
 
 namespace DNDS::CFV::Detail
 {
-    DNDS_DEVICE_CALLABLE inline bool CartesianPenaltyValid(Runtime::ArrayView<const real> target,
-                                                           Runtime::ArrayView<const real> alpha, index cell)
+    DNDS_HD_INLINE bool CartesianPenaltyValid(Runtime::ArrayView<const real> target,
+                                              Runtime::ArrayView<const real> alpha, index cell)
     {
         const real value = alpha(cell, 0);
         if (!std::isfinite(value) || value < 0 || value > 1)
@@ -52,7 +53,7 @@ namespace DNDS::CFV::Detail
         bool all, resetStatus, coreFirst, core, limited, quantizedSweepMaps;
 
         template <class Fixed, class Fields>
-        DNDS_DEVICE_CALLABLE CartesianSweepOperands(const Fixed &fixed, const Fields &fields)
+        DNDS_HD_INLINE CartesianSweepOperands(const Fixed &fixed, const Fields &fields)
             : geometry(fixed.geometry), bank(fixed.bank), sweep(fixed.sweep), immersed(fixed.immersed),
               radialParameters(fixed.radialParameters), radialBoundaryWeights(fixed.radialBoundaryWeights),
               boundaryFaces(fixed.boundaryFaces), workers(fixed.workers), coreFirstPosition(fixed.coreFirstPosition),
@@ -62,7 +63,7 @@ namespace DNDS::CFV::Detail
               resetStatus(fields.resetStatus), coreFirst(fields.coreFirst), core(fields.core), limited(fields.limited),
               quantizedSweepMaps(fields.quantizedSweepMaps) {}
 
-        DNDS_DEVICE_CALLABLE index Position(index cell) const
+        DNDS_HD_INLINE index Position(index cell) const
         {
             return coreFirst ? index(coreFirstPosition[cell]) : cell;
         }
@@ -70,7 +71,9 @@ namespace DNDS::CFV::Detail
         template <bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
         DNDS_DEVICE_CALLABLE bool SweepCell(index cell, WorkerRowRanges worker = {}) const
         {
-            const auto topology = geometry.NumericalTopology();
+            // A local snapshot is faster for the 2D sweep. The larger 3D
+            // sweep can read the fixed views directly from the plan.
+            const CartesianNumericalTopologyView<dim, dim == 3> topology{geometry.mesh, geometry.activeFaces};
             if (!topology.IsActive(cell))
                 return true;
             const real penalty = Limited ? alpha(cell, 0) : 0;
@@ -251,8 +254,6 @@ namespace DNDS::CFV::Detail
         Runtime::ArrayView<const real> radialBoundaryWeights;
         Runtime::ArrayView<const LocalIndex> boundaryFaces;
         Runtime::ArrayView<const index> selected;
-        Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
-        Runtime::ArrayView<const uint8_t> sampleActive;
         Runtime::PairReadView<real> mean, coefficients;
         Runtime::ArrayView<const real> boundary, target, alpha;
         Runtime::ArrayView<real> output;
@@ -265,42 +266,49 @@ namespace DNDS::CFV::Detail
         real relaxation = 1;
         bool all = true, resetStatus = true, sor = false, coreFirst = false, core = false, limited = false;
 
-        DNDS_DEVICE_CALLABLE bool ValidPenalty(index cell) const
+        DNDS_HD_INLINE bool ValidPenalty(index cell) const
         {
             return !geometry.IsActive(cell) || CartesianPenaltyValid(target, alpha, cell);
         }
 
         template <bool Ordered, bool Limited = false, class Compute = real, bool FullAccumulation = false>
-        DNDS_DEVICE_CALLABLE bool Sweep(index row) const
+        DNDS_HD_INLINE bool Sweep(index row) const
         {
             return CartesianSweepOperands<dim>(*this, *this).template Sweep<Ordered, Limited, Compute, FullAccumulation>(row);
         }
+    };
+
+    /// Checked samples use the retained point basis directly. No reconstruction
+    /// bank, solver scratch, or full FV geometry is needed for a point query.
+    template <int dim>
+    struct CartesianReconstructionSampleView
+    {
+        CartesianPointBasisView<dim> basis;
+        Runtime::PairReadView<real> mean, coefficients;
+        Runtime::ArrayView<real> output;
+        index components = 0;
 
         template <bool IdentityFrame>
         DNDS_DEVICE_CALLABLE bool Sample(index row, Runtime::ArrayView<const index> cells,
                                          Runtime::ArrayView<const real> points, int derivative) const
         {
             const index cell = cells(row, 0);
-            if (cell < 0 || cell >= geometry.mesh.localCells)
+            if (cell < 0 || cell >= basis.mesh.localCells)
                 return false;
-            if (!sampleActive(cell, 0))
+            if (!basis.IsActive(cell))
                 return false;
             for (int axis = 0; axis < 3; ++axis)
                 if (!std::isfinite(points(row, axis)))
                     return false;
-            const auto center = geometry.GetCellCent(cell);
-            const auto point = basis(0, 0).template Point<IdentityFrame>(
-                {points(row, 0), points(row, 1), points(row, 2)}, {center[0], center[1], center[2]}, geometry.GetCellScale(cell));
+            const auto point = basis.template PreparePointInFrame<IdentityFrame>(
+                cell, {points(row, 0), points(row, 1), points(row, 2)});
             for (index component = 0; component < components; ++component)
             {
                 real value = derivative ? 0 : mean(cell, component);
-                for (int mode = 0; mode < basis(0, 0).basis.size - 1; ++mode)
+                for (int mode = 0; mode < basis.modes; ++mode)
                 {
-                    real term = basis(0, 0).template ReconstructionDerivative<IdentityFrame>(derivative, mode, point);
-                    if (!derivative && geometry.axisymmetric)
-                        term += basis(0, 0).Moment(mode + 1) - basis(0, 0).RadialMoment(mode + 1,
-                                                                                        center[1], geometry.GetCellScale(cell), CartesianRadialDirection<dim>(geometry.mesh));
-                    value += term * coefficients(cell, (basis(0, 0).basis.size - 1) * component + mode);
+                    const real term = basis.template EvaluateAtPointInFrame<IdentityFrame>(cell, point, derivative, mode);
+                    value += term * coefficients(cell, basis.modes * component + mode);
                 }
                 if (!std::isfinite(value))
                     return false;
@@ -314,8 +322,8 @@ namespace DNDS::CFV::Detail
     void LaunchCartesianSweep(Runtime::ExecutionContext, CartesianReconstructionKernelView<3>, Runtime::ArrayView<int>);
     void LaunchCartesianCommit(Runtime::ExecutionContext, Runtime::ArrayView<const uint8_t>, Runtime::ArrayView<const real>,
                                Runtime::ArrayView<real>, Runtime::ArrayView<const int>);
-    void LaunchCartesianSample(Runtime::ExecutionContext, CartesianReconstructionKernelView<2>, Runtime::ArrayView<const index>,
+    void LaunchCartesianSample(Runtime::ExecutionContext, CartesianReconstructionSampleView<2>, Runtime::ArrayView<const index>,
                                Runtime::ArrayView<const real>, int, bool, Runtime::ArrayView<int>);
-    void LaunchCartesianSample(Runtime::ExecutionContext, CartesianReconstructionKernelView<3>, Runtime::ArrayView<const index>,
+    void LaunchCartesianSample(Runtime::ExecutionContext, CartesianReconstructionSampleView<3>, Runtime::ArrayView<const index>,
                                Runtime::ArrayView<const real>, int, bool, Runtime::ArrayView<int>);
 }

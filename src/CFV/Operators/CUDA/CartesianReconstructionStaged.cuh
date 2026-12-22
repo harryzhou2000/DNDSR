@@ -14,7 +14,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
                                index cell, index slot, real *destination, int rank, int teamSize,
                                CartesianRadialReconstructionRow<dim> *radial, int *failure)
     {
-        const auto topology = view.geometry.NumericalTopology();
+        const auto topology = view.geometry.BorrowTopology();
         const auto face = topology.Faces(cell)[slot];
         const auto other = topology.Other(cell, face, rowsize(slot));
         const int modes = view.bank.modes, width = modes * int(view.components);
@@ -102,7 +102,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
         auto *tile = reinterpret_cast<Tile *>(local + tileOffset);
         const int radialOffset = tileOffset + (Tensor ? int(sizeof(Tile) / sizeof(real)) : 0);
         auto *radial = view.geometry.axisymmetric ? reinterpret_cast<CartesianRadialReconstructionRow<dim> *>(local + radialOffset) : nullptr;
-        const auto topology = view.geometry.NumericalTopology();
+        const auto topology = view.geometry.BorrowTopology();
         const index stride = index(gridDim.x) * teams;
         for (index work = index(blockIdx.x) * teams + team; work < view.count; work += stride)
         {

@@ -56,7 +56,7 @@ namespace DNDS::Cauchy::CUDA::Combined
             __device__ real &operator()(int i, int j) { return data[i + N * j]; }
         };
         template <int N>
-        __global__ void AddGroups(SpanView<const Group> rows, SpanView<const Sample> samples, InterfacePhysics physics,
+        __global__ void AddGroups(SpanView<const Group> rows, SpanView<const Sample> samples, const __grid_constant__ InterfacePhysics physics,
                                   real scale, VectorReadRows local, VectorReadRows remote, VectorReadRows radius,
                                   MatrixWriteRows diagonal, Blocks edges, Flags<int> error)
         {

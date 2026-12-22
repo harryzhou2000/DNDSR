@@ -41,7 +41,7 @@ namespace DNDS::Cauchy
     /// independently for each selected solver. All RHS kernel mappings use
     /// this dispatch, including reduced dissipation precision.
     template <class DissipationScalar = real, class Scalar>
-    DNDS_DEVICE_CALLABLE inline Riemann::FluxResultT<Scalar> EvaluatePerfectGasRiemann(
+    DNDS_HD_INLINE Riemann::FluxResultT<Scalar> EvaluatePerfectGasRiemann(
         const PerfectGasT<Scalar> &gas, Riemann::Solver solver,
         const Riemann::AcousticStateT<Scalar> &left, const Riemann::AcousticStateT<Scalar> &right,
         const Riemann::AcousticStateT<Scalar> &leftMean, const Riemann::AcousticStateT<Scalar> &rightMean,

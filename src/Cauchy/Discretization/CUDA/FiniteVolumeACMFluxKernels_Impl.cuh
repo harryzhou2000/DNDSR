@@ -26,13 +26,10 @@ namespace DNDS::Cauchy::CUDA::Detail
         RHSInput boundaryData;
     };
 
-    // Keep the quadrature-point calculation separate from row traversal and
-    // summation. Inlining across this boundary changed FP64 contraction in
-    // CUDA 13.2 when the row selector was reduced to an index lookup.
     template <int C, class Fields, class Output, class Geometry>
-    __device__ __noinline__ NumericalStatus ACMFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
-                                                         const Fields &fields, const Output &output,
-                                                         index iFace, index first, index entry, std::array<real, C> &value)
+    __device__ __forceinline__ NumericalStatus ACMFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
+                                                            const Fields &fields, const Output &output,
+                                                            index iFace, index first, index entry, std::array<real, C> &value)
     {
         const auto &physics = geometry.acm(0, 0);
         index unusedFallbacks = 0;
@@ -205,9 +202,37 @@ namespace DNDS::Cauchy::CUDA::Detail
         return {};
     }
 
+    template <int C, ReconstructionForm Form, class Fields, class Output, class Geometry>
+    __device__ __forceinline__ NumericalStatus ACMThreadFacePoint(const Geometry &geometry, const RHSKernelControls &published,
+                                                                  const Fields &fields, const Output &output,
+                                                                  index iFace, index first, index entry, std::array<real, C> &value)
+    {
+        // Keep the parameter shared and the reconstruction switches
+        // constant inside the point calculation.
+        auto controls = published;
+        if constexpr (Form != ReconstructionForm::Generic)
+        {
+            controls.direct = Form != ReconstructionForm::Modal;
+            controls.linear = Form == ReconstructionForm::DirectGradient;
+            controls.firstOrder = Form == ReconstructionForm::MeanOnly;
+        }
+        return ACMFacePoint<C>(geometry, controls, fields, output, iFace, first, entry, value);
+    }
+
+    // Preserve a separate point evaluation for modal reconstruction.
+    // Even a rounded outer sum did not preserve the modal arithmetic when
+    // CUDA 13.2 inlined the entire evaluation into the quadrature loop.
     template <int C, class Fields, class Output, class Geometry>
-    __device__ NumericalStatus ACMFace(const Geometry &geometry, const RHSKernelControls &controls,
-                                       const Fields &fields, const Output &output, index iFace)
+    __device__ __noinline__ NumericalStatus ACMModalFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
+                                                              const Fields &fields, const Output &output,
+                                                              index iFace, index first, index entry, std::array<real, C> &value)
+    {
+        return ACMThreadFacePoint<C, ReconstructionForm::Modal>(geometry, controls, fields, output, iFace, first, entry, value);
+    }
+
+    template <int C, ReconstructionForm Form, class Fields, class Output, class Geometry>
+    __device__ __forceinline__ NumericalStatus ACMFace(const Geometry &geometry, const RHSKernelControls &controls,
+                                                       const Fields &fields, const Output &output, index iFace)
     {
         const index face = geometry.FaceIndex(iFace);
         const index first = geometry.FaceBegin(face), end = geometry.FaceEnd(face);
@@ -215,11 +240,17 @@ namespace DNDS::Cauchy::CUDA::Detail
         for (index entry = first; entry < end; ++entry)
         {
             std::array<real, C> value{};
-            const auto status = ACMFacePoint<C>(geometry, controls, fields, output, iFace, first, entry, value);
+            NumericalStatus status;
+            if constexpr (Form == ReconstructionForm::Modal)
+                status = ACMModalFacePoint<C>(geometry, controls, fields, output, iFace, first, entry, value);
+            else
+                status = ACMThreadFacePoint<C, Form>(geometry, controls, fields, output, iFace, first, entry, value);
             if (!status)
                 return status;
+            // Match the separately rounded weighted point flux used by
+            // the segmented mapping even when the point routine is inlined.
             for (int j = 0; j < C; ++j)
-                integrated[j] += value[j];
+                integrated[j] = __dadd_rn(integrated[j], value[j]);
         }
         for (int j = 0; j < C; ++j)
             output.high(iFace, j) = integrated[j];
@@ -230,22 +261,16 @@ namespace DNDS::Cauchy::CUDA::Detail
     // variants share the same types but have different coefficient inputs.
     template <int C, ReconstructionForm Form, class Fields, class Output, class GeometryView>
     __global__ void ACMFluxFaceThreads(const __grid_constant__ GeometryView geometry,
-                                       RHSKernelControls controls,
+                                       const __grid_constant__ RHSKernelControls controls,
                                        const __grid_constant__ Fields fields,
                                        const __grid_constant__ Output output,
                                        const __grid_constant__ RHSIndices selected)
     {
-        if constexpr (Form != ReconstructionForm::Generic)
-        {
-            controls.direct = Form != ReconstructionForm::Modal;
-            controls.linear = Form == ReconstructionForm::DirectGradient;
-            controls.firstOrder = Form == ReconstructionForm::MeanOnly;
-        }
         const auto count = selected.RowCount();
         for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < count; iRow += index(gridDim.x) * blockDim.x)
         {
             const index iFace = selected.RowAt(iRow);
-            output.status(iFace, 0) = ACMFace<C>(geometry(0, 0), controls, fields, output, iFace);
+            output.status(iFace, 0) = ACMFace<C, Form>(geometry(0, 0), controls, fields, output, iFace);
             if (output.fallbackCounts.RowCount())
                 output.fallbackCounts(iFace, 0) = 0;
         }

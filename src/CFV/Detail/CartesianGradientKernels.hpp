@@ -25,8 +25,8 @@ namespace DNDS::CFV::Detail
     /// is the ordinary gradient and remains available to viscous consumers.
     template <int dim>
     DNDS_DEVICE_CALLABLE void CartesianGradientCell(const CartesianGradientView<dim> &plan,
-                                                    GradientVectorRanges vectors, GradientField mean, GradientInput boundary,
-                                                    GradientOutput raw, GradientOutput limited, bool barth, index cell)
+                                                    const GradientVectorRanges &vectors, const GradientField &mean, const GradientInput &boundary,
+                                                    const GradientOutput &raw, const GradientOutput &limited, bool barth, index cell)
     {
         if (!plan.IsActive(cell))
             return;

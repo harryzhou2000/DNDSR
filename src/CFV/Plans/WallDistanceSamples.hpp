@@ -28,7 +28,7 @@ namespace DNDS::CFV
     /// center sample, and the sentinel retains the uncovered state per site.
     struct WallDistanceView
     {
-        DNDS_DEVICE_CALLABLE static bool Covered(real value) { return value < veryLargeReal; }
+        DNDS_HD_INLINE static bool Covered(real value) { return value < veryLargeReal; }
         SampledScalarRows<const real> cells, faces;
         Runtime::ArrayView<const real, false, Runtime::FixedRows<1>> cellMean;
         void ValidateDevice(Runtime::Device device) const

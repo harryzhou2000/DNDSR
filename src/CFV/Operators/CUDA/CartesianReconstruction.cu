@@ -31,45 +31,9 @@ namespace DNDS::CFV::Detail
                   resetStatus(v.resetStatus), coreFirst(v.coreFirst), core(v.core), limited(v.limited),
                   quantizedSweepMaps(v.quantizedSweepMaps) {}
 
-            __device__ CartesianSweepOperands<dim> Borrow() const
+            __device__ __forceinline__ CartesianSweepOperands<dim> Borrow() const
             {
                 return {descriptor(0, 0), *this};
-            }
-        };
-
-        template <int dim>
-        struct SampleArguments
-        {
-            using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
-            decltype(Mesh::cellKeys) keys;
-            decltype(Mesh::root) root;
-            unsigned height;
-            index local;
-            R::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
-            R::ArrayView<const uint8_t> active;
-            R::PairReadView<real> mean, coefficients;
-            R::ArrayView<real> output;
-            index components;
-            bool axisymmetric;
-            explicit SampleArguments(const CartesianReconstructionKernelView<dim> &v)
-                : keys(v.geometry.mesh.cellKeys), root(v.geometry.mesh.root), height(v.geometry.mesh.height),
-                  local(v.geometry.mesh.localCells), basis(v.basis), active(v.sampleActive), mean(v.mean), coefficients(v.coefficients),
-                  output(v.output), components(v.components), axisymmetric(v.geometry.axisymmetric) {}
-            DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
-            {
-                CartesianReconstructionKernelView<dim> v;
-                v.geometry.mesh.cellKeys = keys;
-                v.geometry.mesh.root = root;
-                v.geometry.mesh.height = height;
-                v.geometry.mesh.localCells = local;
-                v.geometry.axisymmetric = axisymmetric;
-                v.basis = basis;
-                v.sampleActive = active;
-                v.mean = mean;
-                v.coefficients = coefficients;
-                v.output = output;
-                v.components = components;
-                return v;
             }
         };
 
@@ -110,10 +74,9 @@ namespace DNDS::CFV::Detail
                     atomicExch(&status(0, 0), 1);
         }
         template <int dim, bool IdentityFrame>
-        __global__ void Sample(SampleArguments<dim> arguments, R::ArrayView<const index> cells,
+        __global__ void Sample(const __grid_constant__ CartesianReconstructionSampleView<dim> view, R::ArrayView<const index> cells,
                                R::ArrayView<const real> points, int derivative, R::ArrayView<int> status)
         {
-            const auto view = arguments.Expand();
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < cells.RowCount(); row += index(gridDim.x) * blockDim.x)
                 if (!view.template Sample<IdentityFrame>(row, cells, points, derivative))
                     atomicExch(&status(0, 0), 1);
@@ -253,20 +216,20 @@ namespace DNDS::CFV::Detail
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian reconstruction CUDA launch failed");
         }
         template <int dim>
-        void LaunchSample(R::ExecutionContext context, const CartesianReconstructionKernelView<dim> &view,
+        void LaunchSample(R::ExecutionContext context, const CartesianReconstructionSampleView<dim> &view,
                           R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative,
                           bool identity, R::ArrayView<int> status)
         {
-            R::CheckKernelArgumentBudget<SampleArguments<dim>, decltype(cells), decltype(points), int, decltype(status)>();
+            R::CheckKernelArgumentBudget<CartesianReconstructionSampleView<dim>, decltype(cells), decltype(points), int, decltype(status)>();
             const auto stream = R::CUDAStream(context);
             DNDS_check_throw_info(cudaMemsetAsync(status.data, 0, sizeof(int), stream) == cudaSuccess, "Cartesian sample status initialization failed");
             if (cells.RowCount())
             {
                 const unsigned blocks = unsigned(std::min<index>(256, (cells.RowCount() + 127) / 128));
                 if (identity)
-                    Sample<dim, true><<<blocks, 128, 0, stream>>>(SampleArguments<dim>(view), cells, points, derivative, status);
+                    Sample<dim, true><<<blocks, 128, 0, stream>>>(view, cells, points, derivative, status);
                 else
-                    Sample<dim, false><<<blocks, 128, 0, stream>>>(SampleArguments<dim>(view), cells, points, derivative, status);
+                    Sample<dim, false><<<blocks, 128, 0, stream>>>(view, cells, points, derivative, status);
             }
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian sampling CUDA launch failed");
         }
@@ -288,12 +251,12 @@ namespace DNDS::CFV::Detail
             CommitActive<<<unsigned(std::min<index>(256, (output.RowCount() * output.Width() + 127) / 128)), 128, 0, R::CUDAStream(context)>>>(active, input, output, status);
         DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian active reconstruction commit launch failed");
     }
-    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionKernelView<2> view,
+    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionSampleView<2> view,
                                R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative, bool identity, R::ArrayView<int> status)
     {
         LaunchSample(context, view, cells, points, derivative, identity, status);
     }
-    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionKernelView<3> view,
+    void LaunchCartesianSample(R::ExecutionContext context, CartesianReconstructionSampleView<3> view,
                                R::ArrayView<const index> cells, R::ArrayView<const real> points, int derivative, bool identity, R::ArrayView<int> status)
     {
         LaunchSample(context, view, cells, points, derivative, identity, status);

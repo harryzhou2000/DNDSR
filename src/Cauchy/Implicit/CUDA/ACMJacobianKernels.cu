@@ -10,7 +10,7 @@ namespace DNDS::Cauchy::CUDA
     namespace
     {
         template <int Width, class T, class Policy>
-        __device__ auto TightRows(R::ArrayView<T, R::AccessBoundsChecks, Policy> source)
+        __device__ __forceinline__ auto TightRows(const R::ArrayView<T, R::AccessBoundsChecks, Policy> &source)
         {
             return R::ArrayView<T, R::AccessBoundsChecks, R::FixedRows<Width, Width>>{
                 source.data, source.offsets, source.rows, source.width, source.stride, source.sizes, source.kind, source.device};
@@ -19,9 +19,9 @@ namespace DNDS::Cauchy::CUDA
         struct FixedBlocks
         {
             R::ArrayView<real, R::AccessBoundsChecks, R::FixedRows<C * C, C * C>> values;
-            R::ArrayView<const index, R::AccessBoundsChecks, R::FixedRows<1>> offsets;
+            const R::ArrayView<const index, R::AccessBoundsChecks, R::FixedRows<1>> &offsets;
             bool rowMajorBlocks;
-            Algebra::BlockColumnPartitionView partition;
+            const Algebra::BlockColumnPartitionView &partition;
             __device__ index BlockNumber(index row) const { return offsets(row + 1, 0) - offsets(row, 0); }
             __device__ auto operator()(index row, index slot) const { return values[partition.Slot(row, offsets(row, 0), slot)]; }
             __device__ real &Element(index row, index slot, index i, index j) const
@@ -29,14 +29,15 @@ namespace DNDS::Cauchy::CUDA
                 return (*this)(row, slot)[Algebra::DenseBlockEntry(i, j, C, rowMajorBlocks)];
             }
         };
-        template <int C, class Stencil>
-        struct FixedRequest : ACMJacobianInputT<Stencil>
+        template <int C>
+        struct FixedRowLayout
         {
             R::PairReadView<real, R::AccessBoundsChecks, R::FixedRows<C, C>> input;
             R::ArrayView<real, R::AccessBoundsChecks, R::FixedRows<C * C, C * C>> diagonal;
             FixedBlocks<C> offDiagonal;
-            __device__ explicit FixedRequest(const ACMJacobianInputT<Stencil> &source)
-                : ACMJacobianInputT<Stencil>(source), input{TightRows<C>(source.input.owned), TightRows<C>(source.input.ghost)},
+            template <class Stencil>
+            __device__ explicit FixedRowLayout(const ACMJacobianInputT<Stencil> &source)
+                : input{TightRows<C>(source.input.owned), TightRows<C>(source.input.ghost)},
                   diagonal(TightRows<C * C>(source.diagonal)),
                   offDiagonal{TightRows<C * C>(source.offDiagonal.values), source.offDiagonal.offsets, source.offDiagonal.rowMajorBlocks, source.offDiagonal.partition} {}
         };
@@ -44,7 +45,7 @@ namespace DNDS::Cauchy::CUDA
         // blocks on SM80. Other layouts keep the single-block register budget.
         template <int C, bool ScalarColumns = false, class Stencil>
         __global__ void __launch_bounds__(C == 4 ? 64 : 256, C == 4 && std::is_same_v<Stencil, CartesianFiniteVolumeStencilView<3>> ? 6 : 1)
-            AssembleACMFluxJacobianRows(ACMJacobianInputT<Stencil> request, LocalRowSelection rows, ACMJacobianStatusRows status, bool tight)
+            AssembleACMFluxJacobianRows(const __grid_constant__ ACMJacobianInputT<Stencil> request, const __grid_constant__ LocalRowSelection rows, const __grid_constant__ ACMJacobianStatusRows status, bool tight)
         {
             for (index slot = index(blockIdx.x) * blockDim.x + threadIdx.x; slot < rows.RowCount(); slot += index(blockDim.x) * gridDim.x)
             {
@@ -54,7 +55,7 @@ namespace DNDS::Cauchy::CUDA
                     for (int j = 0; j < C * C; ++j)
                         request.diagonal(target, j) = request.localSource(cell, j);
                 if (tight)
-                    status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(FixedRequest<C, Stencil>(request), request.stencil(0, 0), cell, request.mapping);
+                    status(cell, 0) = ACM::AssembleRowWithLayout<C, ScalarColumns>(request, FixedRowLayout<C>(request), request.stencil(0, 0), cell, request.mapping);
                 else
                     status(cell, 0) = ACM::AssembleRow<C, ScalarColumns>(request, request.stencil(0, 0), cell, request.mapping);
             }

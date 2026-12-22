@@ -44,19 +44,19 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const ACM::SpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acm;
         Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acmBC;
         void ValidateDevice(Runtime::Device device) const;
-        DNDS_DEVICE_CALLABLE index FaceBegin(index face) const { return stencil.metric.FaceQuadratureBegin(face); }
-        DNDS_DEVICE_CALLABLE index FaceEnd(index face) const { return stencil.metric.FaceQuadratureEnd(face); }
-        DNDS_DEVICE_CALLABLE real FaceWeight(index face, index point) const { return stencil.metric.GetFaceWeight(face, point); }
-        DNDS_DEVICE_CALLABLE index FaceIndex(index auxiliary) const { return stencil.stencilFaces(auxiliary, 0); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint CellCenter(index cell) const { return stencil.metric.GetCellCent(cell); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint CellBarycenter(index cell) const { return stencil.metric.GetCellBary(cell); }
-        DNDS_DEVICE_CALLABLE index LocalCells() const { return stencil.metric.NumCellProc(); }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint) const
+        DNDS_HD_INLINE index FaceBegin(index face) const { return stencil.metric.FaceQuadratureBegin(face); }
+        DNDS_HD_INLINE index FaceEnd(index face) const { return stencil.metric.FaceQuadratureEnd(face); }
+        DNDS_HD_INLINE real FaceWeight(index face, index point) const { return stencil.metric.GetFaceWeight(face, point); }
+        DNDS_HD_INLINE index FaceIndex(index auxiliary) const { return stencil.stencilFaces(auxiliary, 0); }
+        DNDS_HD_INLINE Geom::tPoint CellCenter(index cell) const { return stencil.metric.GetCellCent(cell); }
+        DNDS_HD_INLINE Geom::tPoint CellBarycenter(index cell) const { return stencil.metric.GetCellBary(cell); }
+        DNDS_HD_INLINE index LocalCells() const { return stencil.metric.NumCellProc(); }
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint) const
         {
             const index face = FaceIndex(iAux);
             return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint);
         }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
         {
             const index face = FaceIndex(iAux);
             return FaceSample(iAux, FaceBegin(face));

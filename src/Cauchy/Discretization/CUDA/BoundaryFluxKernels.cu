@@ -23,8 +23,8 @@ namespace DNDS::Cauchy::CUDA
         }
 
         template <class Normals>
-        __global__ void BoundaryFluxPartials(Rows rows, SpanView<const RowInterval> ranges, index zones,
-                                             Values flux, Momentum momentum, Normals normals, Output partials)
+        __global__ void BoundaryFluxPartials(const __grid_constant__ Rows rows, SpanView<const RowInterval> ranges, index zones,
+                                             Values flux, const __grid_constant__ Momentum momentum, const __grid_constant__ Normals normals, Output partials)
         {
             __shared__ Sum::TempStorage storage;
             const auto tile = ranges[zones + blockIdx.x];

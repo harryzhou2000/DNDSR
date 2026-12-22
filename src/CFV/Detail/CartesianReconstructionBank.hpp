@@ -67,12 +67,12 @@ namespace DNDS::CFV::Detail
         const void *publicationIdentity = nullptr;
         const void *activityIdentity = nullptr;
 
-        DNDS_DEVICE_CALLABLE int SignColumn() const { return ModeColumn + modes; }
-        DNDS_DEVICE_CALLABLE int FaceColumn() const { return SignColumn() + modes; }
-        DNDS_DEVICE_CALLABLE int InverseColumn() const { return FaceColumn() + Capacity; }
-        DNDS_DEVICE_CALLABLE int CouplingWidth() const { return modes * modes + modes + 1; }
-        DNDS_DEVICE_CALLABLE int DiagnosticsColumn() const { return hasInverse ? modes * modes : 0; }
-        DNDS_DEVICE_CALLABLE int InverseWidth() const
+        DNDS_HD_INLINE int SignColumn() const { return ModeColumn + modes; }
+        DNDS_HD_INLINE int FaceColumn() const { return SignColumn() + modes; }
+        DNDS_HD_INLINE int InverseColumn() const { return FaceColumn() + Capacity; }
+        DNDS_HD_INLINE int CouplingWidth() const { return modes * modes + modes + 1; }
+        DNDS_HD_INLINE int DiagnosticsColumn() const { return hasInverse ? modes * modes : 0; }
+        DNDS_HD_INLINE int InverseWidth() const
         {
             return hasInverse || hasDiagnostics ? DiagnosticsColumn() + (hasDiagnostics ? 4 : 0) : modes * modes;
         }
@@ -103,7 +103,7 @@ namespace DNDS::CFV::Detail
                                   "invalid Cartesian reconstruction bank views");
         }
 
-        DNDS_DEVICE_CALLABLE uint32_t BoundaryClass(int32_t zone) const
+        DNDS_HD_INLINE uint32_t BoundaryClass(int32_t zone) const
         {
             // The direct-bank compatibility profile has one default class.
             if (!activityIdentity && boundaryZones.RowCount() == 0)
@@ -120,7 +120,7 @@ namespace DNDS::CFV::Detail
             DNDS_HD_assert(first < boundaryZones.RowCount() && boundaryZones(first, 0) == zone);
             return uint32_t(boundaryZones(first, 1));
         }
-        DNDS_DEVICE_CALLABLE bool Mirror(int32_t zone) const
+        DNDS_HD_INLINE bool Mirror(int32_t zone) const
         {
             index first = 0, end = boundaryZones.RowCount();
             while (first < end)
@@ -136,7 +136,8 @@ namespace DNDS::CFV::Detail
 
         /// Raw inactive-neighbor keys define patch geometry; the numerical
         /// incidence alone determines whether a face supplies a donor or BC.
-        DNDS_DEVICE_CALLABLE uint32_t FaceToken(const CartesianNumericalTopologyView<dim> &topology,
+        template <bool Borrowed>
+        DNDS_DEVICE_CALLABLE uint32_t FaceToken(const CartesianNumericalTopologyView<dim, Borrowed> &topology,
                                                 index cell, index face, rowsize slot) const
         {
             const auto &mesh = topology.mesh;
@@ -174,8 +175,8 @@ namespace DNDS::CFV::Detail
                    (other == cell ? 1u << 17 : 0);
         }
 
-        DNDS_DEVICE_CALLABLE static uint32_t FaceToken(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
-                                                       index cell, index face)
+        DNDS_HD_INLINE static uint32_t FaceToken(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                                 index cell, index face)
         {
             CartesianReconstructionBankView compatibility;
             // A face-only query has no unique answer for a self-periodic
@@ -189,8 +190,9 @@ namespace DNDS::CFV::Detail
             return compatibility.FaceToken(CartesianNumericalTopologyView<dim>::AllActiveGeometry(mesh), cell, face, slot);
         }
 
+        template <bool Borrowed>
         DNDS_DEVICE_CALLABLE CartesianReconstructionCellTemplate Select(
-            const CartesianNumericalTopologyView<dim> &topology, index cell, uint8_t *ordinalBySlot = nullptr) const
+            const CartesianNumericalTopologyView<dim, Borrowed> &topology, index cell, uint8_t *ordinalBySlot = nullptr) const
         {
             const auto &mesh = topology.mesh;
             DNDS_HD_assert(mesh.publicationIdentity == publicationIdentity && cell >= 0 && cell < mesh.ownedCells);
@@ -249,16 +251,17 @@ namespace DNDS::CFV::Detail
                     dim == 2 ? side : side * side, levelRow, unsigned(level)};
         }
 
-        DNDS_DEVICE_CALLABLE CartesianReconstructionCellTemplate Select(
+        DNDS_HD_INLINE CartesianReconstructionCellTemplate Select(
             const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, index cell) const
         {
             return Select(CartesianNumericalTopologyView<dim>::AllActiveGeometry(mesh), cell);
         }
 
         /// Sorted raw-key ordinal, not the mesh incidence slot or global face.
-        DNDS_DEVICE_CALLABLE index RawFaceOrdinal(const CartesianReconstructionCellTemplate &selected,
-                                                  const CartesianNumericalTopologyView<dim> &topology,
-                                                  index cell, index face, rowsize slot) const
+        template <bool Borrowed>
+        DNDS_HD_INLINE index RawFaceOrdinal(const CartesianReconstructionCellTemplate &selected,
+                                            const CartesianNumericalTopologyView<dim, Borrowed> &topology,
+                                            index cell, index face, rowsize slot) const
         {
             const uint32_t token = FaceToken(topology, cell, face, slot);
             index first = 0, end = lookup(selected.raw, 0);
@@ -273,9 +276,9 @@ namespace DNDS::CFV::Detail
             DNDS_HD_assert(first < lookup(selected.raw, 0) && lookup(selected.raw, 1 + first) == token);
             return first;
         }
-        DNDS_DEVICE_CALLABLE index RawFaceOrdinal(const CartesianReconstructionCellTemplate &selected,
-                                                  const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
-                                                  index cell, index face) const
+        DNDS_HD_INLINE index RawFaceOrdinal(const CartesianReconstructionCellTemplate &selected,
+                                            const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
+                                            index cell, index face) const
         {
             DNDS_HD_assert(mesh.FaceCells(face)[0] != mesh.FaceCells(face)[1]);
             const auto faces = mesh.CellFaces(cell);
@@ -285,20 +288,20 @@ namespace DNDS::CFV::Detail
             DNDS_HD_assert(slot < faces.size());
             return RawFaceOrdinal(selected, CartesianNumericalTopologyView<dim>::AllActiveGeometry(mesh), cell, face, slot);
         }
-        DNDS_DEVICE_CALLABLE real ModeSign(const CartesianReconstructionCellTemplate &selected, int mode) const
+        DNDS_HD_INLINE real ModeSign(const CartesianReconstructionCellTemplate &selected, int mode) const
         {
             return lookup(selected.raw, SignColumn() + mode) ? 1 : -1;
         }
-        DNDS_DEVICE_CALLABLE int CanonicalMode(const CartesianReconstructionCellTemplate &selected, int mode) const
+        DNDS_HD_INLINE int CanonicalMode(const CartesianReconstructionCellTemplate &selected, int mode) const
         {
             return int(lookup(selected.raw, ModeColumn + mode));
         }
-        DNDS_DEVICE_CALLABLE index CanonicalFace(const CartesianReconstructionCellTemplate &selected, index ordinal) const
+        DNDS_HD_INLINE index CanonicalFace(const CartesianReconstructionCellTemplate &selected, index ordinal) const
         {
             // Oriented interaction rows are interned across entire stencils.
             return lookup(selected.raw, FaceColumn() + ordinal);
         }
-        DNDS_DEVICE_CALLABLE index CouplingRow(const CartesianReconstructionCellTemplate &selected, index ordinal) const
+        DNDS_HD_INLINE index CouplingRow(const CartesianReconstructionCellTemplate &selected, index ordinal) const
         {
             const index interaction = CanonicalFace(selected, ordinal);
             if (!directLevels)
@@ -307,39 +310,39 @@ namespace DNDS::CFV::Detail
             DNDS_HD_assert(row > 0);
             return index(row) - 1;
         }
-        DNDS_DEVICE_CALLABLE real Matrix(const CartesianReconstructionCellTemplate &selected, int row, int column) const
+        DNDS_HD_INLINE real Matrix(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
             DNDS_HD_assert(hasMatrix);
             return selected.measure * ModeSign(selected, row) * ModeSign(selected, column) *
                    matrix(levelWeighted ? selected.levelRow : selected.canonical, CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
-        DNDS_DEVICE_CALLABLE real Inverse(const CartesianReconstructionCellTemplate &selected, int row, int column) const
+        DNDS_HD_INLINE real Inverse(const CartesianReconstructionCellTemplate &selected, int row, int column) const
         {
             DNDS_HD_assert(hasInverse && selected.inverse >= 0);
             return ModeSign(selected, row) * ModeSign(selected, column) *
                    inverse(selected.inverse, CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
-        DNDS_DEVICE_CALLABLE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
+        DNDS_HD_INLINE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
         {
             return Coupling(selected, ordinal, row, column, FaceMeasure(selected, ordinal));
         }
         /// Transient per-face factor: callers cache it across component/mode
         /// loops. The table is shared by interaction and logical level only.
-        DNDS_DEVICE_CALLABLE real FaceMeasure(const CartesianReconstructionCellTemplate &selected, index ordinal) const
+        DNDS_HD_INLINE real FaceMeasure(const CartesianReconstructionCellTemplate &selected, index ordinal) const
         {
             return selected.measure * (levelWeighted && !directLevels ? levelFactors(CanonicalFace(selected, ordinal), selected.level) : real(1));
         }
-        DNDS_DEVICE_CALLABLE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column, real faceMeasure) const
+        DNDS_HD_INLINE real Coupling(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column, real faceMeasure) const
         {
             DNDS_HD_assert(hasCoupling);
             return faceMeasure * ModeSign(selected, row) * ModeSign(selected, column) *
                    coupling(CouplingRow(selected, ordinal), CanonicalMode(selected, row) + modes * CanonicalMode(selected, column));
         }
-        DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row) const
+        DNDS_HD_INLINE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row) const
         {
             return Mean(selected, ordinal, row, FaceMeasure(selected, ordinal));
         }
-        DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, real faceMeasure) const
+        DNDS_HD_INLINE real Mean(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, real faceMeasure) const
         {
             DNDS_HD_assert(hasCoupling);
             return faceMeasure * ModeSign(selected, row) * coupling(CouplingRow(selected, ordinal), modes * modes + CanonicalMode(selected, row));
@@ -349,7 +352,7 @@ namespace DNDS::CFV::Detail
         /// the receiver order. No physical solution-vector reflection is done.
         /// A root boundary uses xi'_normal=2*side-xi_normal, i.e. the reflected
         /// self polynomial; the limiter independently chooses mirrored zones.
-        DNDS_DEVICE_CALLABLE real Secondary(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
+        DNDS_HD_INLINE real Secondary(const CartesianReconstructionCellTemplate &selected, index ordinal, int row, int column) const
         {
             DNDS_HD_assert(hasSecondary && row >= 0 && row < modes && column >= 0 && column < modes);
             return ModeSign(selected, row) * ModeSign(selected, column) *
@@ -357,7 +360,7 @@ namespace DNDS::CFV::Detail
         }
         /// A negative level difference encodes the coarse donor's center
         /// relative to the receiver. Its subface bits point the opposite way.
-        DNDS_DEVICE_CALLABLE static unsigned FaceTemplate(uint32_t token, bool donor = false)
+        DNDS_HD_INLINE static unsigned FaceTemplate(uint32_t token, bool donor = false)
         {
             const unsigned side = 2 * (token & 3u) + (((token >> 2) & 1u) ^ unsigned(donor));
             const unsigned relation = (token >> 3) & 3u;
@@ -365,11 +368,11 @@ namespace DNDS::CFV::Detail
             const unsigned patch = ((token >> 5) & mask) ^ (donor ? mask : 0u);
             return side * Patches + (relation == (donor ? 0u : 2u) ? patch + 1 : 0u);
         }
-        DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row) const
+        DNDS_HD_INLINE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row) const
         {
             return Injection(selected, ordinal, q, row, FaceMeasure(selected, ordinal));
         }
-        DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row, real faceMeasure) const
+        DNDS_HD_INLINE real Injection(const CartesianReconstructionCellTemplate &selected, index ordinal, index q, int row, real faceMeasure) const
         {
             DNDS_HD_assert(hasCoupling);
             const auto token = lookup(selected.raw, 1 + ordinal);
@@ -377,7 +380,7 @@ namespace DNDS::CFV::Detail
             const real value = faceBasis(FaceTemplate(token) * rule.RowCount() + q, row);
             return faceMeasure * coupling(CouplingRow(selected, ordinal), modes * modes + modes) * rule(q, 3) * value;
         }
-        DNDS_DEVICE_CALLABLE int Rank(const CartesianReconstructionCellTemplate &selected) const
+        DNDS_HD_INLINE int Rank(const CartesianReconstructionCellTemplate &selected) const
         {
             DNDS_HD_assert(hasDiagnostics && selected.inverse >= 0);
             return int(inverse(selected.inverse, DiagnosticsColumn()));

@@ -53,12 +53,14 @@ namespace DNDS::CFV
             result.publicationIdentity = publicationIdentity;
             return result;
         }
-        DNDS_DEVICE_CALLABLE Geom::Cartesian::Point<dim> CellCenter(index cell) const { return Geometry().CellCenter(cell); }
-        DNDS_DEVICE_CALLABLE real CellSide(index cell) const { return Geometry().CellSide(cell); }
-        DNDS_DEVICE_CALLABLE auto FaceCells(index face) const { return Geometry().FaceCells(face); }
-        DNDS_DEVICE_CALLABLE Geom::Cartesian::FaceParentMap FaceInParent(index face, unsigned parent) const
+        DNDS_HD_INLINE Geom::Cartesian::CartesianCellMap<dim> CellMap() const & { return {cellKeys, root, height}; }
+        Geom::Cartesian::CartesianCellMap<dim> CellMap() const && = delete;
+        DNDS_HD_INLINE Geom::Cartesian::Point<dim> CellCenter(index cell) const { return CellMap().CellCenter(cell); }
+        DNDS_HD_INLINE real CellSide(index cell) const { return CellMap().CellSide(cell); }
+        DNDS_HD_INLINE auto FaceCells(index face) const { return faceCells[face]; }
+        DNDS_HD_INLINE Geom::Cartesian::FaceParentMap FaceInParent(index face, unsigned parent) const
         {
-            return Geometry().FaceInParent(face, parent);
+            return Geom::Cartesian::ReadFaceParentMap(faceCells, parentMaps, face, parent);
         }
     };
     static_assert(std::is_trivially_copyable_v<CartesianPointGeometryView<2>>);

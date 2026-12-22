@@ -144,8 +144,8 @@ namespace DNDS::CFV::Detail
         // Keeping the wall fit separate avoids allocating its register file
         // on the entire volume. Indexed work lists may be in arbitrary order.
         template <int dim>
-        __global__ void EvaluateImmersedGradient(Arguments<dim> arguments, LocalRowSelection selection, index count,
-                                                 GradientField mean, GradientInput boundary, GradientOutput raw)
+        __global__ void EvaluateImmersedGradient(const __grid_constant__ Arguments<dim> arguments, const __grid_constant__ LocalRowSelection selection, index count,
+                                                 const __grid_constant__ GradientField mean, const __grid_constant__ GradientInput boundary, const __grid_constant__ GradientOutput raw)
         {
             const auto view = arguments.Expand();
             const auto regions = selection.shape;
@@ -170,8 +170,8 @@ namespace DNDS::CFV::Detail
         }
 
         template <int dim>
-        __global__ void Evaluate(Arguments<dim> arguments, LocalRowSelection selection, GradientVectorRanges vectors,
-                                 GradientField mean, GradientInput boundary, GradientOutput raw, GradientOutput limited, bool barth)
+        __global__ void Evaluate(const __grid_constant__ Arguments<dim> arguments, const __grid_constant__ LocalRowSelection selection, const __grid_constant__ GradientVectorRanges vectors,
+                                 const __grid_constant__ GradientField mean, const __grid_constant__ GradientInput boundary, const __grid_constant__ GradientOutput raw, const __grid_constant__ GradientOutput limited, bool barth)
         {
             const auto view = arguments.Expand();
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < selection.RowCount(); row += index(gridDim.x) * blockDim.x)

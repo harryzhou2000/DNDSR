@@ -125,13 +125,13 @@ namespace DNDS::Cauchy::CUDA::Detail
                 }
             }
             const int localLane = ownSlot >= 0 ? int(threadIdx.x) - segment.firstLane : 0;
-            StagedFaceFields<Components, Modes, Dimension> staged;
+            StagedFaceFields<Components, Modes, Dimension> staged{fields, {}};
             index firstPoint = 0;
             if (ownSlot >= 0)
             {
                 const index face = geometry.stencil.stencilFaces(segment.auxiliaryFace, 0);
                 const auto parents = geometry.stencil.topology.FaceCells(face);
-                staged = BindFaceStage(bank, prepared.shape, ownSlot, parents[0], controls, fields);
+                BindFaceStage(staged, bank, prepared.shape, ownSlot, parents[0], controls);
                 firstPoint = geometry.FaceBegin(face);
             }
             std::array<real, Components> total{}, totalLow{};
@@ -268,8 +268,8 @@ namespace DNDS::Cauchy::CUDA::Detail
     struct BorrowedFaceRows
     {
         const NativeThreadRows<Width> *pair = nullptr;
-        __device__ auto operator[](index cell) const { return (*pair)[cell]; }
-        __device__ real operator()(index cell, index column) const { return (*pair)(cell, column); }
+        __device__ __forceinline__ auto operator[](index cell) const { return (*pair)[cell]; }
+        __device__ __forceinline__ real operator()(index cell, index column) const { return (*pair)(cell, column); }
     };
 
     template <int Width>
@@ -278,17 +278,19 @@ namespace DNDS::Cauchy::CUDA::Detail
         using Row = typename NativeThreadRows<Width>::RowType;
         index own = UnInitIndex;
         Row left, right;
-        __device__ Row operator[](index cell) const { return cell == own ? left : right; }
-        __device__ real operator()(index cell, index column) const { return (*this)[cell][column]; }
+        __device__ __forceinline__ Row operator[](index cell) const { return cell == own ? left : right; }
+        __device__ __forceinline__ real operator()(index cell, index column) const { return (*this)[cell][column]; }
     };
 
     template <int C, int M, int D, bool Bind>
-    __device__ auto ThreadOperands(const RHSShapeFields<C, M, D> &input, const RHSKernelControls &controls,
-                                   const FiniteVolumeDetail::SampleRecord &anchor)
+    __device__ __forceinline__ auto ThreadOperands(const RHSShapeFields<C, M, D> &input, const RHSKernelControls &controls,
+                                                   const FiniteVolumeDetail::SampleRecord &anchor)
     {
-        using Native = StaticFaceOperands<C, M, D, BorrowedFaceRows>;
-        using Bound = StaticFaceOperands<C, M, D, BoundFaceRows>;
-        std::conditional_t<Bind, Bound, Native> fields{};
+        // The pitched prepared-mean prefix stays in the launch parameters.
+        using Prepared = const decltype(input.preparedMean) &;
+        using Native = StaticFaceOperands<C, M, D, BorrowedFaceRows, Prepared>;
+        using Bound = StaticFaceOperands<C, M, D, BoundFaceRows, Prepared>;
+        std::conditional_t<Bind, Bound, Native> fields{input, input.preparedMean};
         const auto source = [&](const auto &pair)
         {
             using Pair = std::decay_t<decltype(pair)>;
@@ -320,32 +322,16 @@ namespace DNDS::Cauchy::CUDA::Detail
             fields.primitiveGradients = source(input.viscous.primitive);
         fields.waveJump = source(input.waveJump);
         fields.pressureMinimum = source(input.pressureMinimum);
-        fields.centerViscosity = input.centerViscosity;
-        fields.incoming = input.incoming;
-        fields.boundaryData = input.boundaryData;
-        fields.hasIncoming = input.hasIncoming;
-        fields.hasWave = input.hasWave;
-        fields.hasPressure = input.hasPressure;
         return fields;
     }
 
-    /// The prepared means are a whole-array local-only prefix whose parent
-    /// pitch may exceed its width. Preserve that borrowed view in both modes.
-    template <class Base, class Prepared>
-    struct ThreadPointOperands : Base
-    {
-        Prepared preparedMean;
-    };
-
     template <bool Bind, int C, int M, int D, class Output, class Geometry>
-    __device__ NumericalStatus EvaluateThreadFace(const Geometry &geometry, const RHSKernelParameters &physics,
-                                                  const RHSKernelControls &controls, const RHSShapeFields<C, M, D> &input,
-                                                  const Output &output, index face, index &fallbacks)
+    __device__ __forceinline__ NumericalStatus EvaluateThreadFace(const Geometry &geometry, const RHSKernelParameters &physics,
+                                                                  const RHSKernelControls &controls, const RHSShapeFields<C, M, D> &input,
+                                                                  const Output &output, index face, index &fallbacks)
     {
         const auto anchor = geometry.FaceAnchor(face);
-        auto fields = ThreadOperands<C, M, D, Bind>(input, controls, anchor);
-        fields.hasPreparedMean = input.hasPreparedMean;
-        const ThreadPointOperands<decltype(fields), decltype(input.preparedMean)> point{fields, input.preparedMean};
+        const auto point = ThreadOperands<C, M, D, Bind>(input, controls, anchor);
         return EvaluateFace<C>(geometry, physics, controls, point, output, face, fallbacks);
     }
 

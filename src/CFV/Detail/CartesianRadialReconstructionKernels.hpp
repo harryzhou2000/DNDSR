@@ -9,6 +9,12 @@
 
 namespace DNDS::CFV::Detail
 {
+    enum class CartesianRadialStorage
+    {
+        AsPrepared,
+        PhysicalFP64
+    };
+
     /// Physical radial operator assembled in bounded worker-local scratch.
     /// Only one face's coupling/injection is live; no incidence map or radius
     /// class is published. Public arrays are column-major with leading modes.
@@ -26,6 +32,7 @@ namespace DNDS::CFV::Detail
         const CartesianReconstructionBankView<dim> *bank = nullptr;
         const CartesianRadialReconstructionParameters *parameters = nullptr;
         Runtime::ArrayView<const real> boundaryWeights;
+        bool raw = false;
 
         DNDS_DEVICE_CALLABLE real MomentCorrection(index material, int mode) const
         {
@@ -68,13 +75,14 @@ namespace DNDS::CFV::Detail
         DNDS_DEVICE_CALLABLE bool PrepareCell(const CartesianFiniteVolumeView<dim> &metric,
                                               const CartesianReconstructionBankView<dim> &shared,
                                               const CartesianRadialReconstructionParameters &recipe, Runtime::ArrayView<const real> palette,
-                                              index material, bool wantInverse)
+                                              index material, bool wantInverse, CartesianRadialStorage storage = CartesianRadialStorage::AsPrepared)
         {
             if constexpr (dim != 2)
                 return false;
             geometry = &metric;
             bank = &shared;
             parameters = &recipe;
+            raw = storage == CartesianRadialStorage::AsPrepared && recipe.raw;
             boundaryWeights = palette;
             cell = material;
             modes = bank->modes;
@@ -86,7 +94,7 @@ namespace DNDS::CFV::Detail
                 value = 0;
             for (auto &value : inverse)
                 value = 0;
-            const auto topology = metric.NumericalTopology();
+            const auto topology = metric.BorrowTopology();
             for (rowsize slot = 0; slot < topology.Faces(cell).size(); ++slot)
                 if (!PrepareFace(slot, true))
                     return false;
@@ -98,7 +106,7 @@ namespace DNDS::CFV::Detail
             if (!Math::SmallFilteredInverse<MaxModes>(matrix.data(), modes, modes, inverse.data(),
                                                       recipe.relativeCutoff, recipe.absoluteCutoff, diagnostics))
                 return false;
-            if (recipe.raw)
+            if (raw)
             {
                 if (recipe.inverseTriangle)
                     for (int column = 0; column < modes; ++column)
@@ -120,7 +128,7 @@ namespace DNDS::CFV::Detail
             for (auto &value : injection)
                 value = 0;
             const auto &mesh = geometry->mesh;
-            const auto topology = geometry->NumericalTopology();
+            const auto topology = geometry->BorrowTopology();
             const index face = topology.Faces(cell)[slot], other = topology.Other(cell, face, slot);
             const unsigned side = topology.Back(cell, face, slot) ? 0 : 1;
             const bool boundary = other == UnInitIndex;
@@ -237,7 +245,7 @@ namespace DNDS::CFV::Detail
             {
                 if (!std::isfinite(coupling[entry]))
                     return false;
-                if (!accumulateMatrix && parameters->raw && parameters->rawBFP32 && !Narrow(coupling[entry]))
+                if (!accumulateMatrix && raw && parameters->rawBFP32 && !Narrow(coupling[entry]))
                     return false;
             }
             for (int mode = 0; mode < modes; ++mode)
@@ -250,7 +258,7 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE bool ProjectFace(bool quantizedMaps)
         {
-            if (parameters->raw)
+            if (raw)
                 return true;
             real scratch[MaxModes]{};
             for (int column = 0; column < modes; ++column)
@@ -301,7 +309,7 @@ namespace DNDS::CFV::Detail
         CartesianRadialReconstructionRow<dim> row;
         if (!row.PrepareCell(plan.geometry, plan.bank, recipe, plan.radialBoundaryWeights, cell, true))
             return false;
-        const auto topology = plan.geometry.NumericalTopology();
+        const auto topology = plan.geometry.BorrowTopology();
         const auto faces = topology.Faces(cell);
         const real penalty = Limited ? plan.alpha(cell, 0) : 0;
         const real scale = plan.relaxation * (1 - penalty);

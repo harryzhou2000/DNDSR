@@ -84,10 +84,9 @@ namespace DNDS::CFV::CPU
             if (!g.topology.IsActive(cell)) return;
             if (g.metric.axisymmetric)
             {
-                auto recipe = g.radialParameters(0, 0);
-                recipe.raw = false;
+                const auto &recipe = g.radialParameters(0, 0);
                 Detail::CartesianRadialReconstructionRow<dim> physical;
-                bool valid = physical.PrepareCell(g.metric, g.bank, recipe, g.radialBoundaryWeights, cell, true);
+                bool valid = physical.PrepareCell(g.metric, g.bank, recipe, g.radialBoundaryWeights, cell, true, Detail::CartesianRadialStorage::PhysicalFP64);
                 DNDS_assert(valid); // ValidateHost completed before any CSR writes.
                 if (!valid) return;
                 const auto faces = g.topology.Faces(cell);

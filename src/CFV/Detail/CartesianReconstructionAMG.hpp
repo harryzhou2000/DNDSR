@@ -65,10 +65,9 @@ namespace DNDS::CFV::Detail
                     continue;
                 if (metric.axisymmetric)
                 {
-                    auto recipe = radialParameters(0, 0);
-                    recipe.raw = false;
+                    const auto &recipe = radialParameters(0, 0);
                     CartesianRadialReconstructionRow<dim> row;
-                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true),
+                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true, CartesianRadialStorage::PhysicalFP64),
                                           "radial Cartesian AMG row is invalid or its local inverse did not converge");
                 }
                 const auto faces = topology.Faces(cell);
@@ -88,8 +87,8 @@ namespace DNDS::CFV::Detail
         /// assembling the local raw right-hand side preserves the established
         /// filtered-inverse fixed point, including null modes. Self images
         /// have already entered the bank's effective diagonal before its SVD.
-        template <class Read, class Write>
-        DNDS_DEVICE_CALLABLE void Defect(index cell, index component, Read mean, Read input, Read boundary, Write output) const
+        template <bool AllowRadial = true, class Read, class Write>
+        DNDS_DEVICE_CALLABLE void Defect(index cell, index component, const Read &mean, const Read &input, const Read &boundary, const Write &output) const
         {
             const int modes = bank.modes;
             if (!topology.IsActive(cell))
@@ -98,12 +97,11 @@ namespace DNDS::CFV::Detail
                     output(cell, component * modes + mode) = 0;
                 return;
             }
-            if (metric.axisymmetric)
+            if (AllowRadial && metric.axisymmetric)
             {
-                auto recipe = radialParameters(0, 0);
-                recipe.raw = false;
+                const auto &recipe = radialParameters(0, 0);
                 CartesianRadialReconstructionRow<dim> row;
-                bool valid = row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true);
+                bool valid = row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true, CartesianRadialStorage::PhysicalFP64);
                 DNDS_HD_assert(valid);
                 if (!valid)
                     return;

@@ -22,7 +22,6 @@ namespace DNDS::CFV::Detail
         CartesianSweepView sweep;
         ImmersedRowView immersed{};
         Runtime::ArrayView<const LocalIndex> boundaryFaces;
-        Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
         Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
         Runtime::ArrayView<const real> radialBoundaryWeights;
         SpanView<const WorkerRowRanges> workers;

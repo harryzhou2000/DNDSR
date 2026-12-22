@@ -17,8 +17,8 @@ namespace DNDS::Cauchy::CUDA
         }
 
         template <class Select>
-        __device__ void ApplyOnFace(const RHSGeometry &g, WallModel::RayRow ray,
-                                    RHSFaceOutputs output, bool produceLow, Select select)
+        __device__ void ApplyOnFace(const RHSGeometry &g, const WallModel::RayRow &ray,
+                                    const RHSFaceOutputs &output, bool produceLow, Select select)
         {
             index face = ray.face;
             if (face < 0)
@@ -35,7 +35,7 @@ namespace DNDS::Cauchy::CUDA
                 }
             }
             DNDS_HD_assert(face != UnInitIndex);
-            const auto route = g.stencil.routing(face, 0);
+            const auto &route = g.stencil.routing(face, 0);
             const auto &condition = g.conditions(route.zoneSlot, 0);
             const index row = route.auxiliaryFace;
             const auto first = g.faceOffsets(face, 0);
@@ -99,14 +99,14 @@ namespace DNDS::Cauchy::CUDA
         }
 
         template <bool EquilibriumOnly>
-        __global__ void WallDonors(WallModel::MixedControls controls, Rows<WallModel::DonorRow> tasks,
+        __global__ void WallDonors(const __grid_constant__ WallModel::MixedControls controls, Rows<WallModel::DonorRow> tasks,
                                    Rows<WallModel::PointRow> points, Rows<RHSKernelParameters> physics, Means means,
                                    Means gradient, WMWriteRows output)
         {
             const auto i = index(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= tasks.RowCount())
                 return;
-            const auto task = tasks(i, 0);
+            const auto &task = tasks(i, 0);
             const auto &gas = physics(0, 0).physics.gas;
             if constexpr (EquilibriumOnly)
                 WallModel::WriteStation(output, i, 0, ReduceEquilibrium(gas, task.wall, task.begin, task.end, points, means));
@@ -115,8 +115,8 @@ namespace DNDS::Cauchy::CUDA
         }
 
         template <bool EquilibriumOnly>
-        __global__ void ApplyWall(Rows<RHSGeometry> geometry, Rows<RHSKernelParameters> physics, WallModel::MixedControls controls,
-                                  WallModel::WallRows rows, Means means, Means gradient, Means received, RHSFaceOutputs output,
+        __global__ void ApplyWall(Rows<RHSGeometry> geometry, Rows<RHSKernelParameters> physics, const __grid_constant__ WallModel::MixedControls controls,
+                                  const __grid_constant__ WallModel::WallRows rows, Means means, Means gradient, Means received, const __grid_constant__ RHSFaceOutputs output,
                                   bool produceLow)
         {
             const auto i = index(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -124,8 +124,8 @@ namespace DNDS::Cauchy::CUDA
                 return;
             const bool local = i < rows.local.RowCount();
             const auto row = local ? i : i - rows.local.RowCount();
-            const auto ray = local ? rows.local(row, 0) : rows.exchanged(row, 0);
-            const auto wall = local ? rows.localReference(row, 0) : rows.exchangedReference(row, 0);
+            const auto &ray = local ? rows.local(row, 0) : rows.exchanged(row, 0);
+            const auto &wall = local ? rows.localReference(row, 0) : rows.exchangedReference(row, 0);
             const auto &g = geometry(0, 0);
             const auto &gas = physics(0, 0).physics.gas;
             ApplyOnFace(g, ray, output, produceLow, [&](Vector3 normal, real temperature, const Vector3 &point)

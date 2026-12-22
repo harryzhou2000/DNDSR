@@ -24,8 +24,8 @@ namespace DNDS::CFV::Detail
         }
 
         template <bool IdentityFrame>
-        DNDS_DEVICE_CALLABLE void Evaluate(index query, SamplingField mean, SamplingField coefficients,
-                                           SamplingOutput output, int derivative) const
+        DNDS_DEVICE_CALLABLE void Evaluate(index query, const SamplingField &mean, const SamplingField &coefficients,
+                                           const SamplingOutput &output, int derivative) const
         {
             const index cell = cells(query, 0);
             const index destination = outputRows.RowCount() ? outputRows(query, 0) : query;

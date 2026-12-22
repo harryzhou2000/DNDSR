@@ -114,7 +114,7 @@ namespace DNDS::CFV::Detail
         }
     }
 
-    DNDS_DEVICE_CALLABLE inline real IdealWallPressure(const real *u, real gamma)
+    DNDS_HD_INLINE real IdealWallPressure(const real *u, real gamma)
     {
         if (!(u[0] > 0))
             return -1;
@@ -180,12 +180,15 @@ namespace DNDS::CFV::Detail
         return true;
     }
 
+    // A separate device call makes the caller materialize the numerical
+    // topology and sweep operands in thread-local memory for their addresses.
+    // Inline the immersed branch so the compiler can use the underlying views.
     // Only affected rows read the shared raw couplings. A precontracted
     // inverse of A0 would lose information when a penalty restores rank.
     // The target-only shortcut runs before entering this function.
     template <bool Ordered, bool Limited, class Kernel, class Topology>
-    DNDS_DEVICE_CALLABLE bool ImmersedSweep(const Kernel &k, const Topology &topology, index entry, WorkerRowRanges worker,
-                                            real scale, real penalty)
+    DNDS_HD_INLINE bool ImmersedSweep(
+        const Kernel &k, const Topology &topology, index entry, WorkerRowRanges worker, real scale, real penalty)
     {
         const auto &row = k.immersed.rows(entry, 0);
         const auto cell = row.cell;

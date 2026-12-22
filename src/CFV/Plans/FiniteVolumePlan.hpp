@@ -175,46 +175,46 @@ namespace DNDS::CFV
             if (periodic.parameters.RowCount())
                 Runtime::ValidateViewDevices(device, periodic);
         }
-        DNDS_DEVICE_CALLABLE index NumCellProc() const { return cellVolume.RowCount(); }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        DNDS_HD_INLINE index NumCellProc() const { return cellVolume.RowCount(); }
+        DNDS_HD_INLINE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < NumCellProc());
             return !active || active[cell] != 0;
         }
-        DNDS_DEVICE_CALLABLE real GetCellVol(index iCell) const { return cellVolume(iCell, 0); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellCent(index iCell) const
+        DNDS_HD_INLINE real GetCellVol(index iCell) const { return cellVolume(iCell, 0); }
+        DNDS_HD_INLINE Geom::tPoint GetCellCent(index iCell) const
         {
             return {cellCent(iCell, 0), cellCent(iCell, 1), cellCent(iCell, 2)};
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetCellBary(index iCell) const
+        DNDS_HD_INLINE Geom::tPoint GetCellBary(index iCell) const
         {
             return {cellBary(iCell, 0), cellBary(iCell, 1), cellBary(iCell, 2)};
         }
-        DNDS_DEVICE_CALLABLE real GetCellScale(index iCell) const { return cellScale(iCell, 0); }
-        DNDS_DEVICE_CALLABLE real GetCellMaxLenScale(index iCell) const { return cellMaxLenScale(iCell, 0); }
-        DNDS_DEVICE_CALLABLE index FaceQuadratureBegin(index iFace) const { return faceOffsets(iFace, 0); }
-        DNDS_DEVICE_CALLABLE index FaceQuadratureEnd(index iFace) const { return faceOffsets(iFace + 1, 0); }
+        DNDS_HD_INLINE real GetCellScale(index iCell) const { return cellScale(iCell, 0); }
+        DNDS_HD_INLINE real GetCellMaxLenScale(index iCell) const { return cellMaxLenScale(iCell, 0); }
+        DNDS_HD_INLINE index FaceQuadratureBegin(index iFace) const { return faceOffsets(iFace, 0); }
+        DNDS_HD_INLINE index FaceQuadratureEnd(index iFace) const { return faceOffsets(iFace + 1, 0); }
         /// In a face-rooted loop the point is still the global quadrature
         /// row. Only procedural metrics need the parent to locate the rule.
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index, index point) const { return GetFacePoint(point); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index, index point) const { return GetFaceNorm(point); }
-        DNDS_DEVICE_CALLABLE real GetFaceWeight(index, index point) const { return GetFaceWeight(point); }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFacePoint(index iPoint) const
+        DNDS_HD_INLINE Geom::tPoint GetFacePoint(index, index point) const { return GetFacePoint(point); }
+        DNDS_HD_INLINE Geom::tPoint GetFaceNorm(index, index point) const { return GetFaceNorm(point); }
+        DNDS_HD_INLINE real GetFaceWeight(index, index point) const { return GetFaceWeight(point); }
+        DNDS_HD_INLINE Geom::tPoint GetFacePoint(index iPoint) const
         {
             return {quadrature(iPoint, 0), quadrature(iPoint, 1), quadrature(iPoint, 2)};
         }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceNorm(index iPoint) const
+        DNDS_HD_INLINE Geom::tPoint GetFaceNorm(index iPoint) const
         {
             return {quadrature(iPoint, 3), quadrature(iPoint, 4), quadrature(iPoint, 5)};
         }
-        DNDS_DEVICE_CALLABLE real GetFaceWeight(index iPoint) const { return quadrature(iPoint, 6); }
+        DNDS_HD_INLINE real GetFaceWeight(index iPoint) const { return quadrature(iPoint, 6); }
         /// Reference-center position, normalized integral(n dS), scalar area.
         /// Geometry is integrated at setup; approximate face operators use one
         /// record regardless of reconstruction/RHS integration degree.
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceCent(index iFace) const { return {faceCent(iFace, 0), faceCent(iFace, 1), faceCent(iFace, 2)}; }
-        DNDS_DEVICE_CALLABLE Geom::tPoint GetFaceMeanNorm(index iFace) const { return {faceMeanNorm(iFace, 0), faceMeanNorm(iFace, 1), faceMeanNorm(iFace, 2)}; }
-        DNDS_DEVICE_CALLABLE real GetFaceArea(index iFace) const { return faceArea(iFace, 0); }
-        DNDS_DEVICE_CALLABLE real GetFacePenaltyDistance(index face, index point) const
+        DNDS_HD_INLINE Geom::tPoint GetFaceCent(index iFace) const { return {faceCent(iFace, 0), faceCent(iFace, 1), faceCent(iFace, 2)}; }
+        DNDS_HD_INLINE Geom::tPoint GetFaceMeanNorm(index iFace) const { return {faceMeanNorm(iFace, 0), faceMeanNorm(iFace, 1), faceMeanNorm(iFace, 2)}; }
+        DNDS_HD_INLINE real GetFaceArea(index iFace) const { return faceArea(iFace, 0); }
+        DNDS_HD_INLINE real GetFacePenaltyDistance(index face, index point) const
         {
             DNDS_HD_assert(hasFacePenaltyDistances && face >= 0 && face + 1 < faceOffsets.RowCount() &&
                            point >= FaceQuadratureBegin(face) && point < FaceQuadratureEnd(face));
@@ -644,13 +644,13 @@ namespace DNDS::CFV
         /// Column-major derivatives-by-modes view, borrowing this scope's cache.
         /// Rows retain their component stride; no Eigen or host-only owner is
         /// carried into a kernel. The parent stencil validates iPoint and side.
-        DNDS_DEVICE_CALLABLE auto FaceMatrix(index iPoint, int side) const
+        DNDS_HD_INLINE auto FaceMatrix(index iPoint, int side) const
         {
             return Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::ColMajorTable>{
                 face[2 * iPoint + side].data(), nullptr, derivatives, modes, derivatives, nullptr, Runtime::RowLayoutKind::ColMajorTable, face.device};
         }
         /// Column-major derivatives-by-modes matrix; derivative includes order0.
-        DNDS_DEVICE_CALLABLE real FaceDerivative(index iPoint, int side, int derivative, int mode) const
+        DNDS_HD_INLINE real FaceDerivative(index iPoint, int side, int derivative, int mode) const
         {
             return FaceMatrix(iPoint, side)(derivative, mode);
         }
@@ -685,7 +685,7 @@ namespace DNDS::CFV
         /// Prepare only when requested derivatives exceed cachedDerivatives.
         /// Fully cached placements need no cell-geometry allocation at all.
         template <class Scalar = real>
-        DNDS_DEVICE_CALLABLE Math::TaylorPointEvaluationT<Scalar> PreparePoint(
+        DNDS_HD_INLINE Math::TaylorPointEvaluationT<Scalar> PreparePoint(
             index iCell, const std::array<real, 3> &point) const noexcept
         {
             return Math::TaylorPointEvaluationT<Scalar>::FromPoint(
@@ -694,16 +694,16 @@ namespace DNDS::CFV
         /// Reuse this point context across all modes and field components;
         /// cached derivative rows still take precedence over direct evaluation.
         template <class Scalar>
-        DNDS_DEVICE_CALLABLE Scalar Evaluate(index iCell, index iPoint, int side, const Math::TaylorPointEvaluationT<Scalar> &point,
-                                             int derivative, int mode) const noexcept
+        DNDS_HD_INLINE Scalar Evaluate(index iCell, index iPoint, int side, const Math::TaylorPointEvaluationT<Scalar> &point,
+                                       int derivative, int mode) const noexcept
         {
             DNDS_HD_assert(derivative >= 0 && derivative < availableDerivatives && mode >= 0 && mode < polynomial.size - 1);
             if (derivative < cachedDerivatives)
                 return DNDS::Math::ScalarCast<Scalar>(cached(2 * iPoint + side, mode * cachedDerivatives + derivative));
             return polynomial.ReconstructionDerivative(derivative, mode, point, moments, iCell);
         }
-        DNDS_DEVICE_CALLABLE real Evaluate(index iCell, index iPoint, int side, const std::array<real, 3> &point,
-                                           int derivative, int mode) const noexcept
+        DNDS_HD_INLINE real Evaluate(index iCell, index iPoint, int side, const std::array<real, 3> &point,
+                                     int derivative, int mode) const noexcept
         {
             DNDS_HD_assert(derivative >= 0 && derivative < availableDerivatives && mode >= 0 && mode < polynomial.size - 1);
             if (derivative < cachedDerivatives)
@@ -714,8 +714,8 @@ namespace DNDS::CFV
         /// cannot index a face-quadrature cache. Reuse one prepared Taylor
         /// context across all modes/components and retain its central moments.
         template <class Scalar>
-        DNDS_DEVICE_CALLABLE Scalar EvaluateAtPoint(index iCell, const Math::TaylorPointEvaluationT<Scalar> &point,
-                                                    int derivative, int mode) const noexcept
+        DNDS_HD_INLINE Scalar EvaluateAtPoint(index iCell, const Math::TaylorPointEvaluationT<Scalar> &point,
+                                              int derivative, int mode) const noexcept
         {
             return polynomial.ReconstructionDerivative(derivative, mode, point, moments, iCell);
         }

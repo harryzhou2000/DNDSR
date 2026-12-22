@@ -24,31 +24,31 @@ namespace DNDS::CFV::Detail
         index quadratures = 0;
         bool raw = false, triangle = false, quantized = false;
 
-        DNDS_DEVICE_CALLABLE index FaceRow(const CartesianReconstructionCellTemplate &cell, index ordinal) const
+        DNDS_HD_INLINE index FaceRow(const CartesianReconstructionCellTemplate &cell, index ordinal) const
         {
             const auto offset = groups(cell.raw, 2 * cell.level);
             DNDS_HD_assert(offset > 0);
             return offset - 1 + ordinal;
         }
-        DNDS_DEVICE_CALLABLE real Coupling(const CartesianReconstructionCellTemplate &cell, index ordinal, int row, int column) const
+        DNDS_HD_INLINE real Coupling(const CartesianReconstructionCellTemplate &cell, index ordinal, int row, int column) const
         {
             const index face = FaceRow(cell, ordinal), col = row + modes * column;
             return matrices32.data ? real(matrices32(face, col)) : matrices(face, col);
         }
-        DNDS_DEVICE_CALLABLE real Source(const CartesianReconstructionCellTemplate &cell, index ordinal, index column) const
+        DNDS_HD_INLINE real Source(const CartesianReconstructionCellTemplate &cell, index ordinal, index column) const
         {
             const auto face = FaceRow(cell, ordinal);
             return sources32.data ? real(sources32(face, column)) : sources(face, column);
         }
-        DNDS_DEVICE_CALLABLE real Mean(const CartesianReconstructionCellTemplate &cell, index ordinal, int row) const
+        DNDS_HD_INLINE real Mean(const CartesianReconstructionCellTemplate &cell, index ordinal, int row) const
         {
             return Source(cell, ordinal, row);
         }
-        DNDS_DEVICE_CALLABLE real Injection(const CartesianReconstructionCellTemplate &cell, index ordinal, index q, int row) const
+        DNDS_HD_INLINE real Injection(const CartesianReconstructionCellTemplate &cell, index ordinal, index q, int row) const
         {
             return Source(cell, ordinal, modes * (q + 1) + row);
         }
-        DNDS_DEVICE_CALLABLE real Inverse(const CartesianReconstructionCellTemplate &cell, int row, int column) const
+        DNDS_HD_INLINE real Inverse(const CartesianReconstructionCellTemplate &cell, int row, int column) const
         {
             DNDS_HD_assert(raw);
             const auto group = groups(cell.raw, 2 * cell.level + 1) - 1;

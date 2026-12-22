@@ -22,14 +22,14 @@ namespace DNDS::Cauchy::Detail
         DNDS_DEVICE_CALLABLE real Initial(index cell) const
         {
             real area = 0;
-            const auto topology = geometry.NumericalTopology();
+            const auto topology = geometry.BorrowTopology();
             for (const auto face : topology.Faces(cell))
                 area += geometry.GetFaceArea(face);
             return geometry.GetCellVol(cell) / (area + verySmallReal);
         }
         DNDS_DEVICE_CALLABLE void Run(index cell) const
         {
-            const auto topology = geometry.NumericalTopology();
+            const auto topology = geometry.BorrowTopology();
             if (!topology.IsActive(cell))
             {
                 output(cell, 0) = 1;

@@ -16,14 +16,14 @@ namespace DNDS::CFV::Detail
         int constrained = 0, coupling = 0, sites = 0, count = 0;
         int freeRank = 0, constrainedRank = 0;
         real gamma = 0, rt = 0;
-        DNDS_DEVICE_CALLABLE bool OnWall(int slot) const { return (wallSlots & (1u << slot)) != 0; }
+        DNDS_HD_INLINE bool OnWall(int slot) const { return (wallSlots & (1u << slot)) != 0; }
     };
 
     struct ImmersedRowView
     {
         Runtime::ArrayView<const ImmersedRow> rows;
         Runtime::ArrayView<const real> maps;
-        DNDS_DEVICE_CALLABLE index Find(index cell) const
+        DNDS_HD_INLINE index Find(index cell) const
         {
             if (!rows.data)
                 return -1;

@@ -12,7 +12,7 @@ namespace DNDS::CFV::Detail
     {
         using Read = R::ArrayView<const real, R::AccessBoundsChecks, R::TableRows>;
         using Write = R::ArrayView<real, R::AccessBoundsChecks, R::TableRows>;
-        template <int dim>
+        template <bool AllowRadial, int dim>
         __global__ void CartesianDefect(R::ArrayView<const CartesianReconstructionAMGGeometry<dim>> descriptor,
                                         Read mean, Read input, Read boundary, Write output)
         {
@@ -20,7 +20,7 @@ namespace DNDS::CFV::Detail
             const index components = mean.Width();
             for (index work = index(blockIdx.x) * blockDim.x + threadIdx.x;
                  work < output.RowCount() * components; work += index(gridDim.x) * blockDim.x)
-                geometry.Defect(work / components, work % components, mean, input, boundary, output);
+                geometry.template Defect<AllowRadial>(work / components, work % components, mean, input, boundary, output);
         }
         __global__ void CartesianScatter(R::ArrayView<const uint8_t> active, Read input, Read packed, Write output,
                                          index component, int modes)
@@ -101,9 +101,23 @@ namespace DNDS::CFV::Detail
         R::CheckKernelArgumentBudget<decltype(descriptor), Read, Read, Read, Write>();
         if (!defect.RowCount())
             return;
-        CartesianDefect<<<Blocks(CheckedSize::Multiply(defect.RowCount(), mean.Width())), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
-            descriptor, R::ProjectKernelView<R::TableRows>(mean), R::ProjectKernelView<R::TableRows>(input),
-            R::ProjectKernelView<R::TableRows>(boundary), R::ProjectKernelView<R::TableRows>(defect));
+        // Axisymmetry is known at launch. Keep the radial factorization
+        // workspace out of the ordinary two-dimensional defect kernel.
+        const auto launch = [&](auto allowRadial)
+        {
+            CartesianDefect<decltype(allowRadial)::value><<<Blocks(CheckedSize::Multiply(defect.RowCount(), mean.Width())), 128, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
+                descriptor, R::ProjectKernelView<R::TableRows>(mean), R::ProjectKernelView<R::TableRows>(input),
+                R::ProjectKernelView<R::TableRows>(boundary), R::ProjectKernelView<R::TableRows>(defect));
+        };
+        if constexpr (dim == 2)
+        {
+            if (geometry.metric.axisymmetric)
+                launch(std::true_type{});
+            else
+                launch(std::false_type{});
+        }
+        else
+            launch(std::true_type{});
         CheckLaunch();
     }
     template void BuildCartesianReconstructionAMGDefect(R::ExecutionContext, const CartesianReconstructionAMGGeometry<2> &,

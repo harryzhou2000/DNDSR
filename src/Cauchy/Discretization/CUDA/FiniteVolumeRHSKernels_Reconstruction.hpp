@@ -7,7 +7,7 @@
 namespace DNDS::Cauchy::CUDA::Detail
 {
     template <class Fields>
-    DNDS_DEVICE_CALLABLE bool IsShifted(const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample)
+    DNDS_HD_INLINE bool IsShifted(const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample)
     {
         return sample.other == UnInitIndex && sample.boundaryPoint >= 0 &&
                sample.boundaryPoint < fields.boundaryData.RowCount() && fields.boundaryData.Width() == ShiftedWall::Width &&
@@ -15,7 +15,7 @@ namespace DNDS::Cauchy::CUDA::Detail
     }
 
     template <class Fields>
-    DNDS_DEVICE_CALLABLE real Coefficient(const Fields &fields, index cell, int j, bool viscous)
+    DNDS_HD_INLINE real Coefficient(const Fields &fields, index cell, int j, bool viscous)
     {
         if constexpr (Fields::separate_roles)
         {
@@ -69,7 +69,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
     }
     template <int Components, class Fields>
-    DNDS_DEVICE_CALLABLE void MeanPoint(const Fields &fields, index iCell, PerfectGasKernelPoint<Components> &point) noexcept
+    DNDS_HD_INLINE void MeanPoint(const Fields &fields, index iCell, PerfectGasKernelPoint<Components> &point) noexcept
     {
         // Share the auxiliary/RHS mean loader. Gradients are explicitly absent
         // here; reconstructed point gradients are filled below, not borrowed
@@ -77,14 +77,14 @@ namespace DNDS::Cauchy::CUDA::Detail
         point.Load(iCell, fields.mean, fields.mean, 0, false);
     }
     template <int Components, class Fields>
-    DNDS_DEVICE_CALLABLE void MeanValuesOnly(const Fields &fields, index iCell, PerfectGasKernelPoint<Components> &point) noexcept
+    DNDS_HD_INLINE void MeanValuesOnly(const Fields &fields, index iCell, PerfectGasKernelPoint<Components> &point) noexcept
     {
         const auto row = fields.mean[iCell];
         for (int j = 0; j < Components; ++j)
             point.values[j] = row[j];
     }
     template <int Components>
-    DNDS_DEVICE_CALLABLE void RotateValuesOnly(std::array<real, Components> &values, const std::array<real, 9> &rotation, int vectorFirst) noexcept
+    DNDS_HD_INLINE void RotateValuesOnly(std::array<real, Components> &values, const std::array<real, 9> &rotation, int vectorFirst) noexcept
     {
         const real v0 = values[vectorFirst], v1 = values[vectorFirst + 1], v2 = values[vectorFirst + 2];
         for (int j = 0; j < 3; ++j)
@@ -93,7 +93,7 @@ namespace DNDS::Cauchy::CUDA::Detail
     /// The sample's other center is already a periodic coordinate image in
     /// the anchor frame. Undo only the vector map, then add the native center.
     template <class Geometry>
-    DNDS_DEVICE_CALLABLE inline Vector3 ParentPoint(const Geometry &geometry, const FiniteVolumeDetail::SampleRecord &sample, bool other) noexcept
+    DNDS_HD_INLINE Vector3 ParentPoint(const Geometry &geometry, const FiniteVolumeDetail::SampleRecord &sample, bool other) noexcept
     {
         if (!other)
             return sample.ownPoint;
@@ -255,7 +255,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                 RotateValuesOnly<Components>(*viscousValues, sample.rotation, std::is_same_v<Point, ACM::KernelPoint<Components>> ? 0 : 1);
         }
     }
-    DNDS_DEVICE_CALLABLE inline NumericalResult<Riemann::AcousticState> Acoustic(const PerfectGas &gas, const FlowState &flow) noexcept
+    DNDS_HD_INLINE NumericalResult<Riemann::AcousticState> Acoustic(const PerfectGas &gas, const FlowState &flow) noexcept
     {
         const auto point = TryPerfectGasPoint(gas, flow, false);
         if (!point)
@@ -263,10 +263,10 @@ namespace DNDS::Cauchy::CUDA::Detail
         return Riemann::AcousticState{{flow, point.value.thermo.pressure}, point.value.thermo.soundSpeed};
     }
     template <int Components, class Fields>
-    DNDS_DEVICE_CALLABLE NumericalResult<Riemann::AcousticState> PointAcoustic(const RHSKernelParameters &parameters,
-                                                                               const RHSKernelControls &controls, const Fields &fields,
-                                                                               const FiniteVolumeDetail::SampleRecord &sample, bool other,
-                                                                               PerfectGasKernelPoint<Components> &point, index &fallbacks) noexcept
+    DNDS_HD_INLINE NumericalResult<Riemann::AcousticState> PointAcoustic(const RHSKernelParameters &parameters,
+                                                                         const RHSKernelControls &controls, const Fields &fields,
+                                                                         const FiniteVolumeDetail::SampleRecord &sample, bool other,
+                                                                         PerfectGasKernelPoint<Components> &point, index &fallbacks) noexcept
     {
         auto result = Acoustic(parameters.physics.gas, point.Flow());
         if (!result && (controls.positivity || controls.faceFallback) && Physics::AllowsMeanFallback(result.status))

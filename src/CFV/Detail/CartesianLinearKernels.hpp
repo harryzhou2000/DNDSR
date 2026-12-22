@@ -14,21 +14,26 @@ namespace DNDS::CFV::Detail
         Inverse
     };
 
-    /// Original physical-scale operators. No inverse or relaxation enters
-    /// Apply/RHS/Residual; truncated inverses remain a separate operation.
+    /// Borrow fixed plan data and current launch fields for the duration of an operation.
     template <int dim>
-    struct CartesianLinearView
+    struct CartesianLinearOperands
     {
-        CartesianFiniteVolumeView<dim> geometry;
-        Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
-        CartesianReconstructionBankView<dim> bank;
-        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
-        Runtime::ArrayView<const real> radialBoundaryWeights;
-        Runtime::ArrayView<const LocalIndex> boundaryFaces;
-        Runtime::PairReadView<real> input;
-        Runtime::ArrayView<const real> rhs, boundary;
-        Runtime::ArrayView<real> output;
-        index components = 0, nq = 0;
+        const CartesianFiniteVolumeView<dim> &geometry;
+        const CartesianReconstructionBankView<dim> &bank;
+        const Runtime::ArrayView<const CartesianRadialReconstructionParameters> &radialParameters;
+        const Runtime::ArrayView<const real> &radialBoundaryWeights;
+        const Runtime::ArrayView<const LocalIndex> &boundaryFaces;
+        const Runtime::PairReadView<real> &input;
+        const Runtime::ArrayView<const real> &rhs, &boundary;
+        const Runtime::ArrayView<real> &output;
+        index components, nq;
+
+        template <class Fixed, class Fields>
+        DNDS_HD_INLINE CartesianLinearOperands(const Fixed &fixed, const Fields &fields)
+            : geometry(fixed.geometry), bank(fixed.bank), radialParameters(fixed.radialParameters),
+              radialBoundaryWeights(fixed.radialBoundaryWeights), boundaryFaces(fixed.boundaryFaces),
+              input(fields.input), rhs(fields.rhs), boundary(fields.boundary), output(fields.output),
+              components(fields.components), nq(fields.nq) {}
 
         template <CartesianLinearOperation operation>
         DNDS_DEVICE_CALLABLE bool EvaluateRadial(index cell) const
@@ -37,11 +42,10 @@ namespace DNDS::CFV::Detail
                 return false;
             // Public raw actions remain FP64 physical operators irrespective
             // of the sweep's optional packed-storage precision.
-            auto recipe = radialParameters(0, 0);
-            recipe.raw = false;
+            const auto &recipe = radialParameters(0, 0);
             CartesianRadialReconstructionRow<dim> row;
             if (!row.PrepareCell(geometry, bank, recipe, radialBoundaryWeights, cell,
-                                 operation == CartesianLinearOperation::Inverse))
+                                 operation == CartesianLinearOperation::Inverse, CartesianRadialStorage::PhysicalFP64))
                 return false;
             const auto topology = geometry.NumericalTopology();
             const auto faces = topology.Faces(cell);
@@ -110,6 +114,7 @@ namespace DNDS::CFV::Detail
         template <CartesianLinearOperation operation>
         DNDS_DEVICE_CALLABLE bool Evaluate(index cell) const
         {
+            // Reuse one local topology snapshot across components and faces.
             const auto topology = geometry.NumericalTopology();
             if (!topology.IsActive(cell))
                 return true;
@@ -188,6 +193,28 @@ namespace DNDS::CFV::Detail
                 }
             }
             return finite;
+        }
+    };
+    /// Original physical-scale operators. No inverse or relaxation enters
+    /// Apply/RHS/Residual; truncated inverses remain a separate operation.
+    template <int dim>
+    struct CartesianLinearView
+    {
+        CartesianFiniteVolumeView<dim> geometry;
+        Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
+        CartesianReconstructionBankView<dim> bank;
+        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
+        Runtime::ArrayView<const real> radialBoundaryWeights;
+        Runtime::ArrayView<const LocalIndex> boundaryFaces;
+        Runtime::PairReadView<real> input;
+        Runtime::ArrayView<const real> rhs, boundary;
+        Runtime::ArrayView<real> output;
+        index components = 0, nq = 0;
+
+        template <CartesianLinearOperation operation>
+        DNDS_HD_INLINE bool Evaluate(index cell) const
+        {
+            return CartesianLinearOperands<dim>(*this, *this).template Evaluate<operation>(cell);
         }
     };
     void LaunchCartesianLinear(Runtime::ExecutionContext, CartesianLinearView<2>, CartesianLinearOperation, Runtime::ArrayView<int>);

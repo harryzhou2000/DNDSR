@@ -59,7 +59,6 @@ namespace DNDS::CFV::Detail
             std::optional<typename R::Array<CartesianReconstructionLaunchView<dim>>::ReadLease> launchDescriptor;
             R::Array<LocalIndex>::ReadLease boundaries;
             R::Array<index>::ReadLease selected;
-            R::Array<Math::CartesianTaylorBasisParameters>::ReadLease basis;
             std::optional<R::Array<WorkerRowRanges>::ReadLease> workers;
             std::optional<R::Array<LocalIndex>::ReadLease> positions;
             CartesianReconstructionKernelView<dim> view;
@@ -70,8 +69,7 @@ namespace DNDS::CFV::Detail
                   radialParameters(owner->Cartesian()->radialParameters.Read(context)),
                   radialBoundaryWeights(owner->Cartesian()->radialBoundaryWeights.Read(context)),
                   boundaries(owner->Cartesian()->boundaryFaces.Read(context)),
-                  selected((region == ReconstructionRegion::Core ? owner->Cartesian()->core : owner->Cartesian()->dependent).Read(context)),
-                  basis(owner->Cartesian()->basis.Read(context))
+                  selected((region == ReconstructionRegion::Core ? owner->Cartesian()->core : owner->Cartesian()->dependent).Read(context))
             {
                 geometry.VisitTyped([&](const auto &values)
                                     {
@@ -99,7 +97,6 @@ namespace DNDS::CFV::Detail
                 std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.geometry.NumericalTopology());
                 view.boundaryFaces = boundaries.View();
                 view.selected = selected.View();
-                view.basis = basis.View();
                 view.all = region == ReconstructionRegion::All;
                 view.resetStatus = region != ReconstructionRegion::HaloDependent;
                 view.count = view.all ? owner->metrics.NumCell() : view.selected.RowCount();
@@ -138,7 +135,6 @@ namespace DNDS::CFV::Detail
                     launchDescriptor->Complete(done);
                 boundaries.Complete(done);
                 selected.Complete(done);
-                basis.Complete(done);
                 if (workers)
                     workers->Complete(done);
                 if (positions)
@@ -278,14 +274,12 @@ namespace DNDS::CFV::Detail
             const CartesianBasisPublication publication(data->metrics, payload.basis, data->settings.maxOrder, payload.identityAxes,
                                                         payload.referenceFaceBasis, payload.cachedDerivatives, payload.nq);
             auto retained = std::make_shared<CartesianBasisRead>(publication.AcquireRead(stream.Context()));
-            CartesianReconstructionKernelView<dim> view;
+            CartesianReconstructionSampleView<dim> view;
             retained->VisitTyped([&](const auto &basis)
                                  {
                 if constexpr (std::is_same_v<std::decay_t<decltype(basis)>, CartesianPointBasisView<dim>>)
                 {
-                    view.geometry.mesh = basis.mesh.Geometry();
-                    view.basis = basis.parameters;
-                    view.sampleActive = basis.active;
+                    view.basis = basis;
                 } });
             view.components = mean.Owned().Layout().Width();
             const bool identity = data->Cartesian()->identityAxes;
@@ -474,11 +468,11 @@ namespace DNDS::CFV::Detail
     {
         DNDS_check_throw_info(false, "Cartesian CUDA reconstruction unavailable");
     }
-    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionKernelView<2>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
+    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionSampleView<2>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
     {
         DNDS_check_throw_info(false, "Cartesian CUDA sampling unavailable");
     }
-    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionKernelView<3>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
+    void LaunchCartesianSample(R::ExecutionContext, CartesianReconstructionSampleView<3>, R::ArrayView<const index>, R::ArrayView<const real>, int, bool, R::ArrayView<int>)
     {
         DNDS_check_throw_info(false, "Cartesian CUDA sampling unavailable");
     }

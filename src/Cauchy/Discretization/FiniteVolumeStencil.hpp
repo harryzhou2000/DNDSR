@@ -139,12 +139,12 @@ namespace DNDS::Cauchy
         bool quadratureBoundaryValues = true;
         bool mirrorBarthBounds = false;
 
-        DNDS_DEVICE_CALLABLE const Topology &NumericalTopology() const { return topology; }
-        DNDS_DEVICE_CALLABLE bool IsActive(index cell) const
+        DNDS_HD_INLINE const Topology &NumericalTopology() const { return topology; }
+        DNDS_HD_INLINE bool IsActive(index cell) const
         {
             return metric.IsActive(cell);
         }
-        DNDS_DEVICE_CALLABLE int EvaluationSide(index face) const
+        DNDS_HD_INLINE int EvaluationSide(index face) const
         {
             const int cut = routing(face, 0).internalInterfaceSide;
             if (cut >= 0)
@@ -153,17 +153,17 @@ namespace DNDS::Cauchy
             return parents[0] != UnInitIndex ? 0 : parents[1] != UnInitIndex ? 1
                                                                              : -1;
         }
-        DNDS_DEVICE_CALLABLE bool IsOppositeEvaluation(index face, int side) const { return side != EvaluationSide(face); }
-        DNDS_DEVICE_CALLABLE index BoundaryCenterRow(index face) const { return routing(face, 0).boundaryFace; }
-        DNDS_DEVICE_CALLABLE index BoundaryQuadratureBegin(index face) const { return routing(face, 0).boundaryBegin; }
-        DNDS_DEVICE_CALLABLE int FaceZone(index face) const
+        DNDS_HD_INLINE bool IsOppositeEvaluation(index face, int side) const { return side != EvaluationSide(face); }
+        DNDS_HD_INLINE index BoundaryCenterRow(index face) const { return routing(face, 0).boundaryFace; }
+        DNDS_HD_INLINE index BoundaryQuadratureBegin(index face) const { return routing(face, 0).boundaryBegin; }
+        DNDS_HD_INLINE int FaceZone(index face) const
         {
             if constexpr (std::is_same_v<Topology, Geom::CellFaceIncidenceView>)
                 return topology.GetFaceZone(face);
             else
                 return routing(face, 0).zone;
         }
-        DNDS_DEVICE_CALLABLE real PenaltyDistance(index face, index point) const
+        DNDS_HD_INLINE real PenaltyDistance(index face, index point) const
         {
             if constexpr (std::is_same_v<Metric, CFV::FiniteVolumeHostView>)
                 return viscousDistance(point, 0);
@@ -192,11 +192,11 @@ namespace DNDS::Cauchy
                                          coreCells, dependentCells, allCells, inactiveCells, auxiliaryInterfaceIndependentFaces, auxiliaryInterfaceFaces,
                                          interfaceIndependentCells, interfaceCoreCells);
         }
-        DNDS_DEVICE_CALLABLE index IncidenceNumber() const
+        DNDS_HD_INLINE index IncidenceNumber() const
         {
             return jacobianOffsets.RowCount() ? jacobianOffsets(jacobianOffsets.RowCount() - 1, 0) : 0;
         }
-        DNDS_DEVICE_CALLABLE bool MirrorsBoundary(index face) const
+        DNDS_HD_INLINE bool MirrorsBoundary(index face) const
         {
             if constexpr (std::is_same_v<Metric, CFV::FiniteVolumeHostView>)
                 return metric.boundaryFlags.flags && routing(face, 0).boundaryFace >= 0 &&
@@ -204,7 +204,7 @@ namespace DNDS::Cauchy
             else
                 return routing(face, 0).mirror;
         }
-        DNDS_DEVICE_CALLABLE Vector3 FluxFaceNormal(index iFace, int side) const
+        DNDS_HD_INLINE Vector3 FluxFaceNormal(index iFace, int side) const
         {
             const auto left = metric.GetFaceMeanNorm(iFace);
             const auto normal = side == 0 ? left : Geom::tPoint(-metric.periodic.OtherRotation(iFace, side) * left);
@@ -248,13 +248,13 @@ namespace DNDS::Cauchy
             result.changesFrame = metric.periodic.Rotates(iFace);
             return result;
         }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord CanonicalFaceSample(index iFace, index iPoint,
-                                                                                  FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord CanonicalFaceSample(index iFace, index iPoint,
+                                                                            FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
         {
             return EvaluationFaceSample(iFace, iPoint, location);
         }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord EvaluationFaceSample(index face, index point,
-                                                                                   FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord EvaluationFaceSample(index face, index point,
+                                                                             FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
         {
             const int side = EvaluationSide(face);
             DNDS_HD_assert(side >= 0);
@@ -263,34 +263,34 @@ namespace DNDS::Cauchy
         /// Direct FV is a midpoint consumer, sharing the independently prepared
         /// center packet. Its scalar viscous distance remains the prepared
         /// quadrature-normal value; the high-order path is unchanged.
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint) const
         {
             return RHSFaceSample(iFace, side, iPoint, PenaltyDistance(iFace, iPoint));
         }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint, real distance) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint, real distance) const
         {
             auto sample = FaceSample(iFace, side, iPoint, quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center, false);
             sample.viscousDistance = distance;
             return sample;
         }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord CellSample(index iCell, rowsize slot, index iPoint,
-                                                                         FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord CellSample(index iCell, rowsize slot, index iPoint,
+                                                                   FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
         {
             const auto iFace = topology.CellFaces(iCell)[slot];
             return FaceSample(iFace, topology.CellIsFaceBack(iCell, iFace, slot) ? 0 : 1, iPoint, location);
         }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord GradientSample(index iCell, rowsize slot) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord GradientSample(index iCell, rowsize slot) const
         {
             const auto iFace = topology.CellFaces(iCell)[slot];
             return CellSample(iCell, slot, metric.FaceQuadratureBegin(iFace), FaceEvaluationLocation::Center);
         }
-        DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord JacobianSample(index iCell, index entry) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord JacobianSample(index iCell, index entry) const
         {
             return GradientSample(iCell, rowsize(entry - jacobianOffsets(iCell, 0)));
         }
         /// Physical gradients represent an affine field about the cell mean's
         /// barycenter. Preserve that origin on curved cells and periodic images.
-        DNDS_DEVICE_CALLABLE Geom::tPoint GradientDisplacement(index iCell, rowsize slot) const
+        DNDS_HD_INLINE Geom::tPoint GradientDisplacement(index iCell, rowsize slot) const
         {
             const auto iFace = topology.CellFaces(iCell)[slot];
             const int side = topology.CellIsFaceBack(iCell, iFace, slot) ? 0 : 1;

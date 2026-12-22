@@ -371,6 +371,32 @@ namespace
         auto mean = resident.BuildField(Components), input = plan.BuildCoefficients(Components), output = plan.BuildCoefficients(Components);
         Upload(mean, means);
         Upload(input, coefficients);
+
+        // A point query must retain the radial basis flag on CPU and CUDA.
+        // At the box center each nonconstant raw monomial is zero, leaving
+        // only its independently integrated volume-weighted mean to subtract.
+        for (I cell = 0; cell < owned; ++cell)
+        {
+            if (!fixture.active[size_t(cell)])
+                continue;
+            R::Array<I> ids(R::RowLayout::Dense(1, 1));
+            {
+                auto write = ids.Write();
+                write.View()(0, 0) = cell;
+            }
+            R::Array<double> points(R::RowLayout::Dense(1, 3), device), values(R::RowLayout::Dense(1, Components), device);
+            Upload(points, fixture.physical.centers[size_t(cell)].transpose());
+            const auto selected = device == R::Device::Host() ? ids : ids.To(device, Context());
+            plan.Evaluate(mean, input, selected, points, values);
+            const auto actual = Read(values);
+            const auto moments = fixture.Moments(cell, Orders(degree));
+            for (int c = 0; c < Components; ++c)
+            {
+                const double expected = means(cell, c) - coefficients.row(cell).segment(c * modes, modes).dot(moments.tail(modes));
+                CHECK(actual(0, c) == doctest::Approx(expected).epsilon(2e-12).scale(1));
+            }
+            break;
+        }
         auto packet = host.BuildBoundaryValues(Components);
         {
             auto write = packet.values.Write();

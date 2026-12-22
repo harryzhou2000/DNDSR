@@ -7,7 +7,6 @@ namespace DNDS::CFV::Detail
     {
         const auto geometry = metrics.AcquireRead(context);
         const auto boundaries = payload.boundaryFaces.Read(context);
-        const auto basis = payload.basis.Read(context);
         std::optional<ImmersedRows::Read> immersed;
         if (payload.immersed)
             immersed.emplace(*payload.immersed, context);
@@ -30,7 +29,6 @@ namespace DNDS::CFV::Detail
                 view.bank = bank.View();
                 if (sweep) view.sweep = sweep->View();
                 view.boundaryFaces = boundaries.View();
-                view.basis = basis.View();
                 view.radialParameters = radial.View();
                 view.radialBoundaryWeights = weights.View();
                 if (immersed) view.immersed = immersed->View();

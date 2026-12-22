@@ -196,7 +196,7 @@ namespace DNDS::CFV
                     payload->boundaryFaces.SetName("CFV/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
                     payload->core.SetName("CFV/Cartesian/coreRows", DNDS_ALLOCATION_SITE());
                     payload->dependent.SetName("CFV/Cartesian/dependentRows", DNDS_ALLOCATION_SITE());
-                    if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner)
+                    if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner || capabilities.wbap)
                         Detail::PrepareCartesianLaunchDescriptor(metrics, *payload, R::ExecutionContext::Host());
                 } }, metrics._data->payload); });
         if (capabilities.inverseDiagnostics)
@@ -381,7 +381,7 @@ namespace DNDS::CFV::Detail
                 auto shallow = std::make_shared<CartesianReconstructionData>(source);
                 if (changeRetention)
                     shallow->hostSource.reset();
-                if (sharedMetrics && (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner))
+                if (sharedMetrics && (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner || capabilities.wbap))
                     PrepareCartesianLaunchDescriptor(metrics, *shallow, context);
                 payload = std::move(shallow);
             }
@@ -422,7 +422,7 @@ namespace DNDS::CFV::Detail
             placed->identityAxes = source.identityAxes;
             if (options.retainHostPayloads)
                 placed->hostSource = data;
-            if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner)
+            if (capabilities.sweeps || capabilities.linearSystem || capabilities.localPreconditioner || capabilities.wbap)
                 PrepareCartesianLaunchDescriptor(metrics, *placed, context);
             payload = std::move(placed);
         }
