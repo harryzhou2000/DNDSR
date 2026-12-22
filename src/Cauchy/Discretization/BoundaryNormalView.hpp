@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Cauchy/IO/BoundaryOutputGeometry.hpp"
+
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "CFV/Plans/CartesianFiniteVolumeView.hpp"
 
@@ -50,5 +52,33 @@ namespace DNDS::Cauchy
     CartesianBoundaryNormalView<dim> BoundaryNormals(const CFV::CartesianFiniteVolumeView<dim> &view)
     {
         return {view.mesh.faceKeys, view.mesh.normalSigns, view.mesh.root, view.mesh.height};
+    }
+    /// Outward flux convention, projected with each quadrature point's own
+    /// normal. A zero-area axis face contributes nothing and needs no trace.
+    template <class Normals>
+    DNDS_DEVICE_CALLABLE Vector3 BoundaryTangentialForce(const BoundaryOutputRow &row,
+                                                         BoundaryOutputDetail::Momentum momentum,
+                                                         const Normals &normals)
+    {
+        Vector3 tangent{};
+        if (row.area == 0)
+            return tangent;
+        for (index iPoint = 0; iPoint < row.count; ++iPoint)
+        {
+            Vector3 n = row.normal;
+            if (!row.centerNormal)
+            {
+                const auto normal = normals.Normal(row.face, row.quadratureBegin + iPoint);
+                for (int d = 0; d < 3; ++d)
+                    n[d] = normal[d];
+            }
+            const auto weighted = momentum[row.boundaryBegin + iPoint];
+            real normalMomentum = 0;
+            for (int d = 0; d < 3; ++d)
+                normalMomentum += weighted[d] * n[d];
+            for (int d = 0; d < 3; ++d)
+                tangent[d] -= weighted[d] - normalMomentum * n[d];
+        }
+        return tangent;
     }
 }

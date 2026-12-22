@@ -20,9 +20,10 @@ namespace DNDS::Cauchy::CUDA::Detail
      */
     template <int Components, int Modes, int Dimension, class GeometryView>
     __global__ __launch_bounds__(512) void PerfectGasFluxCTASegments(
-        GeometryView publication, RHSParametersView parameters, RHSKernelControls controls,
-        RHSShapeFields<Components, Modes, Dimension> fields,
-        RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output, RHSFacePackageView prepared)
+        const __grid_constant__ GeometryView publication, const __grid_constant__ RHSParametersView parameters,
+        const __grid_constant__ RHSKernelControls controls, const __grid_constant__ RHSShapeFields<Components, Modes, Dimension> fields,
+        const __grid_constant__ RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output,
+        const __grid_constant__ RHSFacePackageView prepared)
     {
         extern __shared__ real shared[];
         const index stageWords = index(prepared.maximumFaces) * 2 * prepared.shape.width;
@@ -261,6 +262,16 @@ namespace DNDS::Cauchy::CUDA::Detail
     using NativeThreadRows = Runtime::PairReadView<real, Runtime::AccessBoundsChecks,
                                                    Runtime::FixedRows<(Width ? Width : 1), (Width ? Width : 1)>>;
 
+    // Without row hoisting keep pointers into the grid-constant input.
+    // These never reference a temporary projected field or a per-face copy.
+    template <int Width>
+    struct BorrowedFaceRows
+    {
+        const NativeThreadRows<Width> *pair = nullptr;
+        __device__ auto operator[](index cell) const { return (*pair)[cell]; }
+        __device__ real operator()(index cell, index column) const { return (*pair)(cell, column); }
+    };
+
     template <int Width>
     struct BoundFaceRows
     {
@@ -275,21 +286,22 @@ namespace DNDS::Cauchy::CUDA::Detail
     __device__ auto ThreadOperands(const RHSShapeFields<C, M, D> &input, const RHSKernelControls &controls,
                                    const FiniteVolumeDetail::SampleRecord &anchor)
     {
-        using Native = StaticFaceOperands<C, M, D, NativeThreadRows>;
+        using Native = StaticFaceOperands<C, M, D, BorrowedFaceRows>;
         using Bound = StaticFaceOperands<C, M, D, BoundFaceRows>;
         std::conditional_t<Bind, Bound, Native> fields{};
-        const auto source = [&](auto pair)
+        const auto source = [&](const auto &pair)
         {
+            using Pair = std::decay_t<decltype(pair)>;
+            constexpr int width = int(Pair::row_width);
             if constexpr (Bind)
             {
-                constexpr int width = int(decltype(pair)::row_width);
-                using Row = typename decltype(pair)::RowType;
+                using Row = typename Pair::RowType;
                 return BoundFaceRows<width>{
                     anchor.cell, pair.RowCount() ? pair[anchor.cell] : Row{},
                     pair.RowCount() && anchor.other != UnInitIndex ? pair[anchor.other] : Row{}};
             }
             else
-                return pair;
+                return BorrowedFaceRows<width>{&pair};
         };
         fields.mean = source(input.mean);
         if constexpr (M == 0)
@@ -327,7 +339,7 @@ namespace DNDS::Cauchy::CUDA::Detail
 
     template <bool Bind, int C, int M, int D, class Output, class Geometry>
     __device__ NumericalStatus EvaluateThreadFace(const Geometry &geometry, const RHSKernelParameters &physics,
-                                                  RHSKernelControls controls, const RHSShapeFields<C, M, D> &input,
+                                                  const RHSKernelControls &controls, const RHSShapeFields<C, M, D> &input,
                                                   const Output &output, index face, index &fallbacks)
     {
         const auto anchor = geometry.FaceAnchor(face);
@@ -337,23 +349,22 @@ namespace DNDS::Cauchy::CUDA::Detail
         return EvaluateFace<C>(geometry, physics, controls, point, output, face, fallbacks);
     }
 
-    template <int Components, int Modes, int Dimension, ReconstructionForm Form, class GeometryView>
+    template <int Components, int Modes, int Dimension, class GeometryView>
     __global__ void PerfectGasFluxFaceThreads(
-        GeometryView publication, RHSParametersView parameters, RHSKernelControls controls,
-        RHSShapeFields<Components, Modes, Dimension> fields,
-        RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output, RHSIndices selected)
+        const __grid_constant__ GeometryView publication, const __grid_constant__ RHSParametersView parameters,
+        const __grid_constant__ RHSKernelControls controls, const __grid_constant__ RHSShapeFields<Components, Modes, Dimension> fields,
+        const __grid_constant__ RHSFaceOutputsT<Runtime::FixedRows<Components, Components>> output,
+        const __grid_constant__ RHSIndices selected)
     {
-        controls.direct = Form != ReconstructionForm::Modal;
-        controls.linear = Form == ReconstructionForm::DirectGradient;
-        controls.firstOrder = Form == ReconstructionForm::MeanOnly;
         const auto &geometry = publication(0, 0);
         const auto &physics = parameters(0, 0);
         const index thread = index(blockIdx.x) * blockDim.x + threadIdx.x;
-        selected.Visit([&](auto rowAt)
-                       {
-            for (index row = thread; row < selected.RowCount(); row += index(gridDim.x) * blockDim.x)
+        // Resolve only the index inside Visit. The full numerical body would
+        // otherwise instantiate a large callback frame for each row shape.
+        const auto count = selected.RowCount();
+        for (index row = thread; row < count; row += index(gridDim.x) * blockDim.x)
         {
-            const index face = rowAt(row);
+            const index face = selected.RowAt(row);
             index fallbacks = 0;
             NumericalStatus status{NumericalError::InvalidInput, 1};
             if (physics.physics.rans.Supported() && physics.physics.rans.ComponentNumber() + 5 == Components &&
@@ -365,7 +376,7 @@ namespace DNDS::Cauchy::CUDA::Detail
             }
             output.status(face, 0) = status;
             output.fallbackCounts(face, 0) = fallbacks;
-        } });
+        }
     }
 
     /// Resolve typed operand roles once; numerical work contains no host access,
@@ -389,18 +400,13 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                decltype(fields), decltype(output), RHSIndices>();
             const index blocks = std::min<index>((a.selected.RowCount() + a.controls.blockSize - 1) / a.controls.blockSize,
                                                  a.controls.gridBlocks ? a.controls.gridBlocks : 1024);
-            const auto run = [&](auto form)
-            {
-                PerfectGasFluxFaceThreads<Components, Modes, Dimension, decltype(form)::value>
-                    <<<unsigned(blocks), a.controls.blockSize, 0, Runtime::CUDAStream(a.context)>>>(
-                        publication, a.parameters, a.controls, fields, output, a.selected);
-            };
-            if constexpr (Modes > 0)
-                run(std::integral_constant<ReconstructionForm, ReconstructionForm::Modal>{});
-            else if (!a.controls.firstOrder && a.controls.linear)
-                run(std::integral_constant<ReconstructionForm, ReconstructionForm::DirectGradient>{});
-            else
-                run(std::integral_constant<ReconstructionForm, ReconstructionForm::MeanOnly>{});
+            const auto form = Modes > 0 ? ReconstructionForm::Modal
+                                        : (!a.controls.firstOrder && a.controls.linear
+                                               ? ReconstructionForm::DirectGradient
+                                               : ReconstructionForm::MeanOnly);
+            PerfectGasFluxFaceThreads<Components, Modes, Dimension>
+                <<<unsigned(blocks), a.controls.blockSize, 0, Runtime::CUDAStream(a.context)>>>(
+                    publication, a.parameters, a.ThreadControls(form), fields, output, a.selected);
             return;
         }
         Runtime::CheckKernelArgumentBudget<RHSGeometryView, RHSParametersView, RHSKernelControls,

@@ -216,6 +216,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
     constexpr int rotatedReducedDissipation = rotatedCTA + 1;
     constexpr int rotatedReducedFlux = rotatedCTA + 2;
     constexpr int sharedViscous = rotatedReducedFlux + 1;
+    constexpr int splitCoreThread = sharedViscous + 1;
     const auto experiments = [&](int dimension, const std::string &model, int reconstruction)
     {
         std::vector<int> cases{0};
@@ -245,6 +246,8 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
         if (dimension == 3 && (model == "SA" || model == "KOmegaSST") &&
             (reconstruction == 1 || reconstruction == 5))
             cases.push_back(sharedViscous);
+        if (dimension == 3 && model == "none" && reconstruction < 2)
+            cases.push_back(splitCoreThread);
         return cases;
     };
     for (const int dimension : {2, 3})
@@ -339,7 +342,7 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                     // Two points per face exercise idle lanes and both fixed CTA
                     // reductions against the same independent CPU physics oracle.
                     controls.fluxPolicy.required = C::Riemann::RequiredInputs(controls.solver);
-                    const bool rotated = experiment >= rotatedThread;
+                    const bool rotated = experiment >= rotatedThread && experiment != splitCoreThread;
                     if (rotated)
                     {
                         controls.solver = C::Riemann::Solver::Roe_M9;
@@ -350,6 +353,11 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                     controls.fluxPolicy.noRsOnWall = reconstruction % 2;
                     if (experiment == sharedViscous)
                         controls.mapping = reconstruction == 1 ? K::RHSFaceMapping::Thread : K::RHSFaceMapping::CTASegments;
+                    if (experiment == splitCoreThread)
+                    {
+                        controls.mapping = K::RHSFaceMapping::Thread;
+                        controls.hoistFaceRows = reconstruction == 1;
+                    }
                     controls.fluxPolicy.noGRPOnWall = reconstruction == 2;
                     controls.useStencil = controls.fluxPolicy.transverseSignal = controls.fluxPolicy.pressureStencil = true;
                     controls.Validate();
@@ -595,7 +603,15 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                             coreFields.viscousData.ghost = {};
                             coreFields.waveJump.ghost = {};
                             coreFields.pressureMinimum.ghost = {};
-                            K::EvaluateFluxFaces(context, published, parametersRead.View<R::FixedRows<1>>(), controls, coreFields, outputs, core.View<R::FixedRows<1>>(), false,
+                            // Same three core faces in two runs, with no index buffer.
+                            // The single dependent face still needs the ghost views.
+                            K::RHSIndices coreRows = core.View<R::FixedRows<1>>();
+                            if (experiment == splitCoreThread)
+                            {
+                                coreRows = K::RHSIndices{R::RowSelectionShape::FromIndices({3, 0, 1}, 4)};
+                                REQUIRE(coreRows.shape.form == R::RowSelectionForm::RowRangePair);
+                            }
+                            K::EvaluateFluxFaces(context, published, parametersRead.View<R::FixedRows<1>>(), controls, coreFields, outputs, coreRows, false,
                                                  corePackages ? corePackages->View() : K::RHSFacePackageView{});
                             K::EvaluateFluxFaces(context, published, parametersRead.View<R::FixedRows<1>>(), controls, fields, outputs, dependent.View<R::FixedRows<1>>(), true,
                                                  dependentPackages ? dependentPackages->View() : K::RHSFacePackageView{});

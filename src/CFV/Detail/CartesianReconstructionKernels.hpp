@@ -27,37 +27,40 @@ namespace DNDS::CFV::Detail
         return true;
     }
 
+    /// Borrow fixed tables from the placed descriptor and current fields from
+    /// the launch. These references are created where the sweep executes and
+    /// never cross the host/device boundary. CPU execution borrows both sets
+    /// from its single kernel view.
     template <int dim>
-    struct CartesianReconstructionKernelView
+    struct CartesianSweepOperands
     {
-        CartesianFiniteVolumeView<dim> geometry;
-        CartesianReconstructionBankView<dim> bank;
-        CartesianSweepView sweep;
-        ImmersedRowView immersed{};
-        CartesianRegularSweep regular;
-        Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
-        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
-        Runtime::ArrayView<const real> radialBoundaryWeights;
-        Runtime::ArrayView<const LocalIndex> boundaryFaces;
-        Runtime::ArrayView<const index> selected;
-        Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
-        Runtime::ArrayView<const uint8_t> sampleActive;
-        Runtime::PairReadView<real> mean, coefficients;
-        Runtime::ArrayView<const real> boundary, target, alpha;
-        Runtime::ArrayView<real> output;
-        SpanView<const WorkerRowRanges> workers;
-        SpanView<const LocalIndex> coreFirstPosition;
-        index components = 0, count = 0, coreCount = 0;
-        ReconstructionDeviceKernel kernel = ReconstructionDeviceKernel::FP64;
-        int cudaSweepThreads = 0, cudaSweepBlocks = 0;
-        bool quantizedSweepMaps = false;
-        real relaxation = 1;
-        bool all = true, resetStatus = true, sor = false, coreFirst = false, core = false, limited = false;
+        const CartesianFiniteVolumeView<dim> &geometry;
+        const CartesianReconstructionBankView<dim> &bank;
+        const CartesianSweepView &sweep;
+        const ImmersedRowView &immersed;
+        const Runtime::ArrayView<const CartesianRadialReconstructionParameters> &radialParameters;
+        const Runtime::ArrayView<const real> &radialBoundaryWeights;
+        const Runtime::ArrayView<const LocalIndex> &boundaryFaces;
+        const SpanView<const WorkerRowRanges> &workers;
+        const SpanView<const LocalIndex> &coreFirstPosition;
+        const Runtime::ArrayView<const index> &selected;
+        const Runtime::PairReadView<real> &mean, &coefficients;
+        const Runtime::ArrayView<const real> &boundary, &target, &alpha;
+        const Runtime::ArrayView<real> &output;
+        index components, count, coreCount;
+        real relaxation;
+        bool all, resetStatus, coreFirst, core, limited, quantizedSweepMaps;
 
-        DNDS_DEVICE_CALLABLE bool ValidPenalty(index cell) const
-        {
-            return !geometry.IsActive(cell) || CartesianPenaltyValid(target, alpha, cell);
-        }
+        template <class Fixed, class Fields>
+        DNDS_DEVICE_CALLABLE CartesianSweepOperands(const Fixed &fixed, const Fields &fields)
+            : geometry(fixed.geometry), bank(fixed.bank), sweep(fixed.sweep), immersed(fixed.immersed),
+              radialParameters(fixed.radialParameters), radialBoundaryWeights(fixed.radialBoundaryWeights),
+              boundaryFaces(fixed.boundaryFaces), workers(fixed.workers), coreFirstPosition(fixed.coreFirstPosition),
+              selected(fields.selected), mean(fields.mean), coefficients(fields.coefficients), boundary(fields.boundary),
+              target(fields.target), alpha(fields.alpha), output(fields.output), components(fields.components),
+              count(fields.count), coreCount(fixed.coreCount), relaxation(fields.relaxation), all(fields.all),
+              resetStatus(fields.resetStatus), coreFirst(fields.coreFirst), core(fields.core), limited(fields.limited),
+              quantizedSweepMaps(fields.quantizedSweepMaps) {}
 
         DNDS_DEVICE_CALLABLE index Position(index cell) const
         {
@@ -67,9 +70,9 @@ namespace DNDS::CFV::Detail
         template <bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
         DNDS_DEVICE_CALLABLE bool SweepCell(index cell, WorkerRowRanges worker = {}) const
         {
-            if (!geometry.IsActive(cell))
-                return true;
             const auto topology = geometry.NumericalTopology();
+            if (!topology.IsActive(cell))
+                return true;
             const real penalty = Limited ? alpha(cell, 0) : 0;
             const real scale = Limited ? relaxation * (1 - penalty) : relaxation;
             if constexpr (Limited)
@@ -89,9 +92,12 @@ namespace DNDS::CFV::Detail
                     return true;
                 }
             if (const auto entry = immersed.Find(cell); entry >= 0)
-                return ImmersedSweep<Ordered, Limited>(*this, entry, worker, scale, penalty);
-            if (geometry.axisymmetric)
-                return CartesianRadialSweep<Ordered, Limited, Compute, FullAccumulation>(*this, cell, worker);
+                return ImmersedSweep<Ordered, Limited>(*this, topology, entry, worker, scale, penalty);
+            // Cartesian preparation admits radial geometry in 2D only. Keep
+            // its dense local factorization out of every 3D thread's frame.
+            if constexpr (dim == 2)
+                if (geometry.axisymmetric)
+                    return CartesianRadialSweep<Ordered, Limited, Compute, FullAccumulation>(*this, cell, worker);
             const auto faces = topology.Faces(cell);
 #ifdef __CUDA_ARCH__
             const auto entry = bank.Select(topology, cell);
@@ -229,6 +235,45 @@ namespace DNDS::CFV::Detail
                 }
                 return true;
             }
+        }
+    };
+
+    template <int dim>
+    struct CartesianReconstructionKernelView
+    {
+        CartesianFiniteVolumeView<dim> geometry;
+        CartesianReconstructionBankView<dim> bank;
+        CartesianSweepView sweep;
+        ImmersedRowView immersed{};
+        CartesianRegularSweep regular;
+        Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
+        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
+        Runtime::ArrayView<const real> radialBoundaryWeights;
+        Runtime::ArrayView<const LocalIndex> boundaryFaces;
+        Runtime::ArrayView<const index> selected;
+        Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> basis;
+        Runtime::ArrayView<const uint8_t> sampleActive;
+        Runtime::PairReadView<real> mean, coefficients;
+        Runtime::ArrayView<const real> boundary, target, alpha;
+        Runtime::ArrayView<real> output;
+        SpanView<const WorkerRowRanges> workers;
+        SpanView<const LocalIndex> coreFirstPosition;
+        index components = 0, count = 0, coreCount = 0;
+        ReconstructionDeviceKernel kernel = ReconstructionDeviceKernel::FP64;
+        int cudaSweepThreads = 0, cudaSweepBlocks = 0;
+        bool quantizedSweepMaps = false;
+        real relaxation = 1;
+        bool all = true, resetStatus = true, sor = false, coreFirst = false, core = false, limited = false;
+
+        DNDS_DEVICE_CALLABLE bool ValidPenalty(index cell) const
+        {
+            return !geometry.IsActive(cell) || CartesianPenaltyValid(target, alpha, cell);
+        }
+
+        template <bool Ordered, bool Limited = false, class Compute = real, bool FullAccumulation = false>
+        DNDS_DEVICE_CALLABLE bool Sweep(index row) const
+        {
+            return CartesianSweepOperands<dim>(*this, *this).template Sweep<Ordered, Limited, Compute, FullAccumulation>(row);
         }
 
         template <bool IdentityFrame>

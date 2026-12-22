@@ -26,10 +26,13 @@ namespace DNDS::Cauchy::CUDA::Detail
         RHSInput boundaryData;
     };
 
+    // Keep the quadrature-point calculation separate from row traversal and
+    // summation. Inlining across this boundary changed FP64 contraction in
+    // CUDA 13.2 when the row selector was reduced to an index lookup.
     template <int C, class Fields, class Output, class Geometry>
-    __device__ NumericalStatus ACMFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
-                                            const Fields &fields, const Output &output,
-                                            index iFace, index first, index entry, std::array<real, C> &value)
+    __device__ __noinline__ NumericalStatus ACMFacePoint(const Geometry &geometry, const RHSKernelControls &controls,
+                                                         const Fields &fields, const Output &output,
+                                                         index iFace, index first, index entry, std::array<real, C> &value)
     {
         const auto &physics = geometry.acm(0, 0);
         index unusedFallbacks = 0;
@@ -223,9 +226,14 @@ namespace DNDS::Cauchy::CUDA::Detail
         return {};
     }
 
+    // Retain the compile-time reconstruction form. The direct and mean
+    // variants share the same types but have different coefficient inputs.
     template <int C, ReconstructionForm Form, class Fields, class Output, class GeometryView>
-    __global__ void ACMFluxFaceThreads(GeometryView geometry, RHSKernelControls controls, Fields fields,
-                                       Output output, RHSIndices selected)
+    __global__ void ACMFluxFaceThreads(const __grid_constant__ GeometryView geometry,
+                                       RHSKernelControls controls,
+                                       const __grid_constant__ Fields fields,
+                                       const __grid_constant__ Output output,
+                                       const __grid_constant__ RHSIndices selected)
     {
         if constexpr (Form != ReconstructionForm::Generic)
         {
@@ -233,24 +241,25 @@ namespace DNDS::Cauchy::CUDA::Detail
             controls.linear = Form == ReconstructionForm::DirectGradient;
             controls.firstOrder = Form == ReconstructionForm::MeanOnly;
         }
-
-        selected.Visit([&](auto rowAt)
-                       {
-            for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < selected.RowCount(); iRow += index(gridDim.x) * blockDim.x)
+        const auto count = selected.RowCount();
+        for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x; iRow < count; iRow += index(gridDim.x) * blockDim.x)
         {
-            const index iFace = rowAt(iRow);
+            const index iFace = selected.RowAt(iRow);
             output.status(iFace, 0) = ACMFace<C>(geometry(0, 0), controls, fields, output, iFace);
             if (output.fallbackCounts.RowCount())
                 output.fallbackCounts(iFace, 0) = 0;
-        } });
+        }
     }
 
     // This mapping uses the same complete-face packages as the compressible
     // mapping. Each lane evaluates one quadrature point; its segment leader
     // integrates in rule order, preserving the thread-per-face sum.
     template <int C, class Fields, class Output, class GeometryView>
-    __global__ void ACMFluxCTASegments(GeometryView publication, RHSKernelControls controls, Fields fields,
-                                       Output output, RHSFacePackageView prepared)
+    __global__ void ACMFluxCTASegments(const __grid_constant__ GeometryView publication,
+                                       const __grid_constant__ RHSKernelControls controls,
+                                       const __grid_constant__ Fields fields,
+                                       const __grid_constant__ Output output,
+                                       const __grid_constant__ RHSFacePackageView prepared)
     {
         extern __shared__ real shared[];
         real *values = shared;

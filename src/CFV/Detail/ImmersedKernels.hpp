@@ -183,13 +183,12 @@ namespace DNDS::CFV::Detail
     // Only affected rows read the shared raw couplings. A precontracted
     // inverse of A0 would lose information when a penalty restores rank.
     // The target-only shortcut runs before entering this function.
-    template <bool Ordered, bool Limited, class Kernel>
-    DNDS_DEVICE_CALLABLE bool ImmersedSweep(const Kernel &k, index entry, WorkerRowRanges worker,
+    template <bool Ordered, bool Limited, class Kernel, class Topology>
+    DNDS_DEVICE_CALLABLE bool ImmersedSweep(const Kernel &k, const Topology &topology, index entry, WorkerRowRanges worker,
                                             real scale, real penalty)
     {
         const auto &row = k.immersed.rows(entry, 0);
         const auto cell = row.cell;
-        const auto topology = k.geometry.NumericalTopology();
         const auto stencil = k.bank.Select(topology, cell);
         const int n = k.bank.modes;
         if (k.components != (row.gamma > 0 ? 5 : 4))

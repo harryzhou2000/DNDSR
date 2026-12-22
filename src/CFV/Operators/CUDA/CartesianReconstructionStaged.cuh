@@ -9,7 +9,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
     /// Geometry remains compact and immutable. Only the current cell's shared
     /// face map and coefficient row are staged, never a per-cell operator bank.
     template <bool Pipeline, bool Warp, int dim>
-    __device__ void StageEntry(const CartesianReconstructionKernelView<dim> &view,
+    __device__ void StageEntry(const CartesianSweepOperands<dim> &view,
                                const CartesianReconstructionCellTemplate &entry,
                                index cell, index slot, real *destination, int rank, int teamSize,
                                CartesianRadialReconstructionRow<dim> *radial, int *failure)
@@ -75,10 +75,10 @@ namespace DNDS::CFV::Detail::CartesianStaged
     }
 
     template <int dim, class Arguments, class Scalar, bool Warp, bool Tensor, bool TF32, bool Pipeline, bool FullUpdate>
-    __global__ void Sweep(Arguments arguments, Runtime::ArrayView<int> status, int teamWords)
+    __global__ void Sweep(const __grid_constant__ Arguments arguments, Runtime::ArrayView<int> status, int teamWords)
     {
         static_assert(!Tensor || Warp);
-        const auto view = arguments.Expand();
+        const auto view = arguments.Borrow();
         extern __shared__ __align__(32) real shared[];
         const int team = Warp ? int(threadIdx.x / 32) : 0;
         const int rank = Warp ? int(threadIdx.x % 32) : int(threadIdx.x);
@@ -107,7 +107,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
         for (index work = index(blockIdx.x) * teams + team; work < view.count; work += stride)
         {
             const index cell = view.all ? work : view.selected(work, 0);
-            if (!view.geometry.IsActive(cell))
+            if (!topology.IsActive(cell))
                 continue;
             if (rank == 0)
                 *failure = 0;

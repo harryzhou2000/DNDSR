@@ -31,38 +31,9 @@ namespace DNDS::CFV::Detail
                   resetStatus(v.resetStatus), coreFirst(v.coreFirst), core(v.core), limited(v.limited),
                   quantizedSweepMaps(v.quantizedSweepMaps) {}
 
-            DNDS_DEVICE_CALLABLE CartesianReconstructionKernelView<dim> Expand() const
+            __device__ CartesianSweepOperands<dim> Borrow() const
             {
-                const auto &fixed = descriptor(0, 0);
-                CartesianReconstructionKernelView<dim> v;
-                v.geometry = fixed.geometry;
-                v.bank = fixed.bank;
-                v.sweep = fixed.sweep;
-                v.boundaryFaces = fixed.boundaryFaces;
-                v.basis = fixed.basis;
-                v.immersed = fixed.immersed;
-                v.radialParameters = fixed.radialParameters;
-                v.radialBoundaryWeights = fixed.radialBoundaryWeights;
-                v.workers = fixed.workers;
-                v.coreFirstPosition = fixed.coreFirstPosition;
-                v.coreCount = fixed.coreCount;
-                v.selected = selected;
-                v.mean = mean;
-                v.coefficients = coefficients;
-                v.boundary = boundary;
-                v.target = target;
-                v.alpha = alpha;
-                v.output = output;
-                v.components = components;
-                v.count = count;
-                v.relaxation = relaxation;
-                v.all = all;
-                v.resetStatus = resetStatus;
-                v.coreFirst = coreFirst;
-                v.core = core;
-                v.limited = limited;
-                v.quantizedSweepMaps = quantizedSweepMaps;
-                return v;
+                return {descriptor(0, 0), *this};
             }
         };
 
@@ -124,9 +95,9 @@ namespace DNDS::CFV::Detail
             }
         }
         template <int dim, bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
-        __global__ void Sweep(SweepArguments<dim> arguments, R::ArrayView<int> status)
+        __global__ void Sweep(const __grid_constant__ SweepArguments<dim> arguments, R::ArrayView<int> status)
         {
-            const auto view = arguments.Expand();
+            const auto view = arguments.Borrow();
             // Earlier core failure leaves the entire sweep unusable. A stream
             // dependency makes that status visible before dependent execution.
             if constexpr (Ordered || Limited)
