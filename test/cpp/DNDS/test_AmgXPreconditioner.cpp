@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
@@ -16,10 +17,12 @@ TEST_CASE("Guarded Gauss-Jordan replays exceptional original diagonals")
 {
     const auto device = R::Device::CUDA(0);
     const auto context = R::ExecutionContext::CUDA(0);
-    for (const int width : {2, 3, 4, 5, 6, 7, 8, 9, 10, 19})
+    // Incomplete final groups and noncontiguous diagonals. Exercise both
+    // sparse and dense replay for the large reconstruction block.
+    for (const auto &[width, rows] : {std::pair{2, 47}, {3, 47}, {4, 47}, {5, 47}, {6, 47}, {7, 47}, {8, 47}, {9, 47}, {10, 47}, {19, 47}, {19, 513}})
     {
         CAPTURE(width);
-        constexpr int rows = 47; // Incomplete final warp/group, noncontiguous diagonals.
+        CAPTURE(rows);
         const int entries = width * width;
         R::Array<int> diagonal(R::RowLayout::Dense(rows, 1));
         R::Array<double> input(R::RowLayout::Dense((2 * rows + 1) * entries, 1));
@@ -85,6 +88,8 @@ TEST_CASE("Guarded Gauss-Jordan replays exceptional original diagonals")
                                                                   xw.View().data, &statistics) == 0);
         }
         CHECK(statistics.fallbackBlocks > 0);
+        if (width == 19)
+            CHECK((statistics.fallbackBlocks <= 128) == (rows == 47));
         CHECK(statistics.rejectedPivots > 0);
         CHECK(statistics.excessiveGrowth > 0);
         CHECK(statistics.nonfiniteInputs == 0);

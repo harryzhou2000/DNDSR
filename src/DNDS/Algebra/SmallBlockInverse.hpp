@@ -214,9 +214,9 @@ namespace DNDS::Direct
      */
     template <int N, bool Refine>
     DNDS_DEVICE_CALLABLE bool SmallSVDInverse(const SmallDenseMatrix<N> &a,
-                                              SmallDenseMatrix<N> &inverse, int &truncated, int steps = 0)
+                                              SmallDenseMatrix<N> &inverse, int &truncated,
+                                              SmallDenseMatrix<N> &b, SmallDenseMatrix<N> &v, int steps = 0)
     {
-        SmallDenseMatrix<N> b, v;
         real scale = 0;
         for (int j = 0; j < N; ++j)
             for (int i = 0; i < N; ++i)
@@ -312,5 +312,13 @@ namespace DNDS::Direct
             RefineSVDInverse(a, u, v, Singular{singular}, inverse, c, z, residual, trial, N, steps);
         }
         return true;
+    }
+
+    template <int N, bool Refine>
+    DNDS_DEVICE_CALLABLE bool SmallSVDInverse(const SmallDenseMatrix<N> &a,
+                                              SmallDenseMatrix<N> &inverse, int &truncated, int steps = 0)
+    {
+        SmallDenseMatrix<N> b, v;
+        return SmallSVDInverse<N, Refine>(a, inverse, truncated, b, v, steps);
     }
 }

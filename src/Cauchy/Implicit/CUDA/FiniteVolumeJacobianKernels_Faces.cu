@@ -8,6 +8,7 @@
 #include "Cauchy/Riemann/RiemannFluxMath.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace DNDS::Cauchy::CUDA
 {
@@ -34,22 +35,51 @@ namespace DNDS::Cauchy::CUDA
             const FlowState left{mean[0], mean[1], mean[2], mean[3], mean[4]};
             for (index entry = stencil.jacobianOffsets(iCell, 0); entry < stencil.jacobianOffsets(iCell + 1, 0); ++entry)
             {
+                const auto addRadius = [&](real factor, real lambda)
+                {
+                    for (int i = 0; i < N; ++i)
+                        own[i + N * i] += factor * lambda;
+                };
+                real weight, factor, lambda, convection, diffusion;
+                const auto rates = [&](index face, index auxiliary)
+                {
+                    weight = stencil.metric.GetFaceArea(face);
+                    convection = q.radius(auxiliary, 0);
+                    diffusion = q.radius(auxiliary, 1);
+                    factor = .5 * p.scale * weight;
+                    lambda = convection + diffusion;
+                    return std::isfinite(weight) && weight >= 0 && std::isfinite(convection) && convection >= 0 &&
+                           std::isfinite(diffusion) && diffusion >= 0;
+                };
+                // A distinct Cartesian neighbor only contributes the scalar
+                // diagonal radius here. Boundaries, self-periodic faces and
+                // directed interface cuts still need the complete sample.
+                if constexpr (!Roe && !std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                {
+                    const auto incidence = stencil.topology.Incidence(iCell, rowsize(entry - stencil.jacobianOffsets(iCell, 0)));
+                    const auto &route = stencil.routing(incidence.face, 0);
+                    if (incidence.kind == Geom::TreeOverset::ActiveFaceKind::Neighbor &&
+                        incidence.neighbor != iCell && route.internalInterfaceSide < 0)
+                    {
+                        if (!rates(incidence.face, route.auxiliaryFace))
+                            return NumericalStatus{NumericalError::InvalidState, 1, iCell, entry};
+                        if (weight != 0)
+                            addRadius(factor, lambda);
+                        continue;
+                    }
+                }
                 const auto sample = stencil.JacobianSample(iCell, entry);
-                const real weight = stencil.metric.GetFaceArea(sample.face), convection = q.radius(sample.auxiliaryFace, 0), diffusion = q.radius(sample.auxiliaryFace, 1);
-                if (!(std::isfinite(weight) && weight >= 0 && std::isfinite(convection) && convection >= 0 && std::isfinite(diffusion) && diffusion >= 0))
+                if (!rates(sample.face, sample.auxiliaryFace))
                     return NumericalStatus{NumericalError::InvalidState, 1, iCell, entry};
-                // The axisymmetric axis has zero weighted area but a valid
-                // geometric normal. It contributes no approximate flux block.
+                // Axisymmetric faces on the axis have zero weighted area.
                 if (weight == 0)
                     continue;
-                const real factor = .5 * p.scale * weight, lambda = convection + diffusion;
                 const bool boundary = sample.other == UnInitIndex;
                 // The directed interface operator supplies BOTH blocks.
                 if (q.mapping && boundary && q.conditions(sample.zoneSlot, 0).kind == BoundaryKind::Interface)
                     continue;
                 if (!Roe)
-                    for (int i = 0; i < N; ++i)
-                        own[i + N * i] += factor * lambda;
+                    addRadius(factor, lambda);
                 if (boundary && !Roe && !q.physicalBoundary)
                     continue; // Euler scalar approximation does not evaluate BCs.
                 if (!boundary && !Roe && sample.other != iCell)

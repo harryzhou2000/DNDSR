@@ -237,8 +237,10 @@ namespace DNDS::Cauchy::WallModel
         const double input[]{height, p, wall.temperature, temp, tangent[0], tangent[1], tangent[2],
                              gp[0], gp[1], gp[2], acceleration[0], acceleration[1], acceleration[2], energy};
         const double settings[]{.9, molecular ? 0. : .41, 17};
-        const auto linear = SolveForcedColumn<48>(gas, settings, input, 1);
-        const auto square = SolveForcedColumn<48>(gas, settings, input, 2);
+        // The two forcing profiles run sequentially, including Picard retries.
+        ForcedColumnWorkspace<48> workspace;
+        const auto linear = SolveForcedColumn<48>(workspace, gas, settings, input, 1);
+        const auto square = SolveForcedColumn<48>(workspace, gas, settings, input, 2);
         if (linear.status <= 0 || square.status <= 0)
             return out;
         Direction delta{};
