@@ -2,6 +2,8 @@
 #include "Cauchy/Implicit/CUDA/NonlinearKernels_Detail.hpp"
 #include <limits>
 
+#include <type_traits>
+
 namespace DNDS::Cauchy::CUDA
 {
     namespace R = Runtime;
@@ -51,7 +53,7 @@ namespace DNDS::Cauchy::CUDA
                                       : std::numeric_limits<real>::quiet_NaN();
             }
         }
-        template <class Cells>
+        template <bool Forecast, class Cells>
         __global__ void PseudoTime(const __grid_constant__ Cells cells, const __grid_constant__ LinearReadRows mean, const __grid_constant__ LinearWriteRows defect,
                                    LinearReadRows spectral, LinearReadRows smoothScale, LinearWriteRows inverseTau, LinearWriteRows alpha,
                                    const __grid_constant__ PseudoTimeParameters parameters, NonlinearSummaryOutput scratch)
@@ -80,7 +82,7 @@ namespace DNDS::Cauchy::CUDA
                     continue;
                 }
                 real fraction = 1;
-                if (parameters.positivity)
+                if constexpr (Forecast)
                 {
                     // PP POLICY -- forecast the WHOLE coupled defect. Only
                     // flow thermal bounds restrict this scalar; RANS scalar
@@ -274,8 +276,17 @@ namespace DNDS::Cauchy::CUDA
                               "CUDA pseudo-time outputs alias");
         R::CheckKernelArgumentBudget<Cells, LinearReadRows, LinearWriteRows, LinearReadRows, LinearReadRows,
                                      LinearWriteRows, LinearWriteRows, PseudoTimeParameters, NonlinearSummaryOutput>();
-        PseudoTime<<<unsigned(scratch.RowCount()), D::Threads, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
-            cells, mean, defect, spectral, smoothScale, inverseTau, alpha, parameters, scratch);
+        // A uniform flag still reserves the thermal forecast workspace.
+        // Select the specialization once per launch, keeping one row body.
+        const auto launch = [&](auto forecast)
+        {
+            PseudoTime<decltype(forecast)::value><<<unsigned(scratch.RowCount()), D::Threads, 0, ::DNDS::Runtime::CUDAStream(context)>>>(
+                cells, mean, defect, spectral, smoothScale, inverseTau, alpha, parameters, scratch);
+        };
+        if (parameters.positivity)
+            launch(std::true_type{});
+        else
+            launch(std::false_type{});
         D::Finish(context, scratch, result);
     }
     template <class Cells>
