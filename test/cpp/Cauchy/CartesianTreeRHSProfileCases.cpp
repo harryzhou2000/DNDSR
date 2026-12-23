@@ -50,6 +50,26 @@ namespace
                 profile.execution.kernels.rhsDoubleBuffer = variant;
                 M::Compare(M::Run(source, cells, profile, false, mode, 2, M::Seed::Analytic), expected, true, 2e-8);
             }
+            if constexpr (dim == 3)
+                for (int degree : {2, 3})
+                {
+                    auto polynomial = mode;
+                    polynomial.degree = degree;
+                    auto profile = M::Settings(cells, false, polynomial);
+                    profile.numerics.viscousGradient = "polynomial";
+                    profile.execution.kernels.rhsMapping = "ctaSegments";
+                    for (const char *flux : {"Roe_M1", "rusanov"})
+                    {
+                        profile.numerics.flux = flux;
+                        const auto reference = M::Run(source, cells, profile, false, polynomial, 0, M::Seed::Analytic);
+                        for (int threads : {128, 512})
+                        {
+                            INFO("degree=", degree, ", flux=", flux, ", threads=", threads);
+                            profile.execution.kernels.rhsBlockSize = threads;
+                            M::Compare(M::Run(source, cells, profile, false, polynomial, 2, M::Seed::Analytic), reference, true, 2e-8);
+                        }
+                    }
+                }
 #ifdef DNDS_CAUCHY_CUDA_REDUCED_PRECISION
             // Exercise actual modal polynomial loads and nonlinear fluxes,
             // rather than merely admitting a selector on an empty/P0 kernel.

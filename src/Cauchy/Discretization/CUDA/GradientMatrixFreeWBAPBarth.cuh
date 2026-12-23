@@ -7,17 +7,18 @@ __device__ __noinline__ NumericalStatus SlowCompactGradientPP(GradientLimiterGeo
     return PositiveCell<Components>(geometry, mean, output, cell, p, beta);
 }
 
+template <bool Cartesian>
 struct CompactSharedFaceData
 {
     index face, neighbor;
     int side;
     bool rotates;
-    real displacement[3], rotation[9], otherMean[7];
+    real displacement[3], rotation[Cartesian ? 1 : 9], otherMean[7];
 };
 // Each row address is resolved once. Separate unrolled copies expose
 // independent loads without repeating characteristic or limiter arithmetic.
-template <int Components>
-__device__ void StageCompactFace(const CompactSharedFaceData &face, GradientMeans gradients, real *stage, int lane)
+template <int Components, bool Cartesian>
+__device__ void StageCompactFace(const CompactSharedFaceData<Cartesian> &face, GradientMeans gradients, real *stage, int lane)
 {
     if (face.neighbor == UnInitIndex)
         return;
@@ -37,16 +38,21 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
     constexpr int Group = 8, Threads = 128, Groups = Threads / Group;
     const int lane = threadIdx.x % Group, group = threadIdx.x / Group;
     const unsigned mask = (0xffffffffu >> (32 - Group)) << ((threadIdx.x & 31) / Group * Group);
-    __shared__ real scratch[Groups * 96];
-    __shared__ CompactSharedFaceData faceData[Groups * 8];
-    __shared__ real neighborGradients[Groups * 32], baseData[Groups * 8];
+    constexpr bool Cartesian = std::is_same_v<Stencil, CartesianFiniteVolumeStencilView<3>> ||
+                               std::is_same_v<Stencil, CartesianFiniteVolumeStencilView<2>>;
+    using FaceData = CompactSharedFaceData<Cartesian>;
+    // Offset the four subwarps' shared rows by one bank pair.
+    constexpr int Pad = Cartesian ? 1 : 0;
+    __shared__ real scratch[Groups * (96 + Pad)];
+    __shared__ FaceData faceData[Groups * 8];
+    __shared__ real neighborGradients[Groups * (32 + Pad)], baseData[Groups * 8];
     __shared__ InlineCharacteristicScratch<Threads> diagnostics;
     extern __shared__ real preparedFaces[];
     constexpr int BasisStride = CompactGradientCharacteristics::Width + 1;
     real *prepared = preparedFaces + group * 8 * BasisStride;
-    CompactSharedFaceData *sharedFaces = faceData + group * 8;
-    real *neighborGradient = neighborGradients + group * 32, *baseShared = baseData + group * 8;
-    real *centerShared = scratch + group * 96, *otherShared = centerShared + 32, *limitedShared = centerShared + 64;
+    FaceData *sharedFaces = faceData + group * 8;
+    real *neighborGradient = neighborGradients + group * (32 + Pad), *baseShared = baseData + group * 8;
+    real *centerShared = scratch + group * (96 + Pad), *otherShared = centerShared + 32, *limitedShared = centerShared + 64;
     const auto &stencil = geometry.stencil(0, 0);
     PositivityReductionDetail::SummaryValue stats{{}, 0, 1};
     NumericalStatus characteristicStatus;
@@ -84,18 +90,29 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
         for (int s = lane; s < int(faces.size()); s += Group)
         {
             auto &data = sharedFaces[s];
-            data.face = faces[s];
-            data.neighbor = stencil.topology.CellFaceOther(cell, data.face, s);
-            data.side = stencil.topology.CellIsFaceBack(cell, data.face, s) ? 0 : 1;
+            if constexpr (Cartesian)
+            {
+                const auto incidence = stencil.topology.Incidence(cell, s);
+                data.face = incidence.face;
+                data.neighbor = incidence.neighbor;
+                data.side = incidence.back ? 0 : 1;
+            }
+            else
+            {
+                data.face = faces[s];
+                data.neighbor = stencil.topology.CellFaceOther(cell, data.face, s);
+                data.side = stencil.topology.CellIsFaceBack(cell, data.face, s) ? 0 : 1;
+            }
             const bool mirror = data.neighbor == UnInitIndex && stencil.MirrorsBoundary(data.face);
             if (mirror)
                 data.neighbor = cell;
             data.rotates = mirror || stencil.metric.periodic.Rotates(data.face);
             const auto rotation = mirror ? GradientBoundaryReflection(stencil, data.face) : data.rotates ? stencil.metric.periodic.OtherRotation(data.face, data.side)
                                                                                                          : Eigen::Matrix3d::Identity().eval();
-            for (int d = 0; d < 3; ++d)
-                for (int k = 0; k < 3; ++k)
-                    data.rotation[d * 3 + k] = rotation(d, k);
+            if constexpr (!Cartesian)
+                for (int d = 0; d < 3; ++d)
+                    for (int k = 0; k < 3; ++k)
+                        data.rotation[d * 3 + k] = rotation(d, k);
             const auto displacement = Geom::tPoint(stencil.metric.periodic.FacePoint(data.face, data.side,
                                                                                      stencil.metric.GetFaceCent(data.face)) -
                                                    stencil.metric.GetCellBary(cell));
@@ -145,6 +162,19 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
                 __syncwarp(mask);
                 if (data.rotates)
                 {
+                    // Cartesian periodicity is translational even with a rotated
+                    // root. Only mirrored walls need this matrix, so reconstruct
+                    // it here instead of staging nine doubles for every face.
+                    Eigen::Matrix3d reflection;
+                    if constexpr (Cartesian)
+                        reflection = GradientBoundaryReflection(stencil, data.face);
+                    const auto entry = [&](int row, int col)
+                    {
+                        if constexpr (Cartesian)
+                            return reflection(row, col);
+                        else
+                            return data.rotation[row * 3 + col];
+                    };
 
 #pragma unroll
                     for (int d = 0; d < 3; ++d)
@@ -153,10 +183,10 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
                         if (lane >= 1 && lane <= 3)
                             for (int v = 0; v < 3; ++v)
                                 for (int k = 0; k < 3; ++k)
-                                    value += data.rotation[(lane - 1) * 3 + v] * otherShared[(v + 1) * 3 + k] * data.rotation[d * 3 + k];
+                                    value += entry(lane - 1, v) * otherShared[(v + 1) * 3 + k] * entry(d, k);
                         else if (lane < Components)
                             for (int k = 0; k < 3; ++k)
-                                value += data.rotation[d * 3 + k] * otherShared[lane * 3 + k];
+                                value += entry(d, k) * otherShared[lane * 3 + k];
                         other[d] = value;
                     }
                     __syncwarp(mask);

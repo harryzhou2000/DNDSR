@@ -75,6 +75,19 @@ for example reduced dissipation requires the Roe family, double buffering
 requires FP64 CTA segments, and row hoisting requires FP64 thread mapping.
 An unavailable or incompatible selector remains an error.
 
+Stationary 3D Cartesian modal fluxes can address cached bases and derivatives
+by point index. Ordinary interior samples then omit the physical point and
+opposite centroid unless primitive diffusion needs them. Boundaries, internal
+interfaces and moving frames retain physical coordinates. The compact
+WBAP/Barth gradient kernel reads a Cartesian face incidence once and rebuilds
+the reflection on mirrored walls. Cartesian periodic images are translations,
+including for a rotated root.
+
+Each limited Cartesian Jacobi transaction checks all active weights and
+target coefficients before commit, even for zero weights. Fully active,
+tightly packed targets use a linear scan. Other layouts use one warp per
+row and skip inactive entries. Any invalid active row blocks the commit.
+
 Volume sources use the same generated model/component/dimension/order kernels.
 The Cartesian launch projection carries only the fields and arithmetic geometry
 needed by those kernels; it does not upload a fresh descriptor or expand metrics

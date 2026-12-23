@@ -143,6 +143,21 @@ namespace
                     }
             }
         }
+        if (!adaptive && metrics.NumCell())
+        {
+            // Exercise a nonzero lane in the last, partial warp of both
+            // 45- and 95-column targets, even with zero penalty weight.
+            {
+                auto weight = alpha.Write();
+                auto goal = target.Owned().Write();
+                weight.View()(metrics.NumCell() - 1, 0) = 0;
+                goal.View()(metrics.NumCell() - 1, width - 1) = std::numeric_limits<double>::infinity();
+            }
+            const auto penalty = alpha.To(device, context);
+            inputTarget.Owned().CopyFrom(target.Owned(), context).Wait();
+            CHECK_THROWS(plan.DoReconstructionIterLimitedTo(inputMeans, input, work, inputBoundary, inputTarget, penalty));
+            CHECK_THROWS(plan.CommitReconstruction(input, work));
+        }
     }
 
     template <int dim>

@@ -95,7 +95,7 @@ namespace DNDS::CFV
         DNDS_HD_INLINE real EvaluateFaceRow(index cell, const Math::CartesianBasisRow<dim> &row, int derivative, int mode) const noexcept
         {
             const real value = row(derivative, mode);
-            return derivative == 0 && axisymmetric ? value + MomentCorrection(cell, mode + 1) : value;
+            return dim == 2 && derivative == 0 && axisymmetric ? value + MomentCorrection(cell, mode + 1) : value;
         }
         DNDS_HD_INLINE real CachedFaceDerivative(index cell, index globalPoint, int side, int derivative, int mode) const noexcept
         {

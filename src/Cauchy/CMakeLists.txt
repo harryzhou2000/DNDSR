@@ -274,6 +274,13 @@ if(DNDS_USE_CUDA)
         endif()
     endif()
     if(DNDS_CAUCHY_ENABLE_COMPRESSIBLE)
+        if(DNDS_CAUCHY_ENABLE_3D)
+            # P2/P3 gas fluxes on small CTAs can spend registers to avoid
+            # spilling. Retain the portable 512-thread catalog below.
+            list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSKernels_ModalCTA.cu)
+            set_property(SOURCE Discretization/CUDA/FiniteVolumeRHSKernels_ModalCTA.cu
+                APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--maxrregcount=255>")
+        endif()
         # Keep reduced-precision face kernels in bounded instantiation groups.
         # Their host dispatcher does not include the numerical kernel definitions.
         list(APPEND CPPS Discretization/CUDA/FiniteVolumeRHSKernels_Compute.cpp)

@@ -41,9 +41,39 @@ namespace DNDS::CFV::Detail
 
         __global__ void ValidatePenalty(R::ArrayView<const uint8_t> active, R::ArrayView<const real> target, R::ArrayView<const real> alpha, R::ArrayView<int> status)
         {
-            for (index cell = index(blockIdx.x) * blockDim.x + threadIdx.x; cell < target.RowCount(); cell += index(gridDim.x) * blockDim.x)
-                if (active(cell, 0) && !CartesianPenaltyValid(target, alpha, cell))
+            const index first = index(blockIdx.x) * blockDim.x + threadIdx.x;
+            const index stride = index(gridDim.x) * blockDim.x;
+            if (!active.data && target.kind == R::RowLayoutKind::Table && target.stride == target.Width())
+            {
+                // Fully active dense tables can be checked as one linear span.
+                // A zero penalty still requires a finite target.
+                for (index cell = first; cell < target.RowCount(); cell += stride)
+                {
+                    const real weight = alpha(cell, 0);
+                    if (!(weight >= 0 && weight <= 1))
+                        atomicExch(&status(0, 0), 1);
+                }
+                for (index i = first; i < target.RowCount() * target.Width(); i += stride)
+                    if (!std::isfinite(target.data[i]))
+                        atomicExch(&status(0, 0), 1);
+                return;
+            }
+            // Consecutive lanes read consecutive coefficients of one row.
+            // Every invocation validates the complete active penalty field,
+            // including rows outside the selected core or halo transaction.
+            constexpr int Width = 32;
+            const int lane = threadIdx.x % Width;
+            for (index cell = first / Width; cell < target.RowCount(); cell += stride / Width)
+            {
+                if (active.data && !active(cell, 0))
+                    continue;
+                const real weight = alpha(cell, 0);
+                bool valid = weight >= 0 && weight <= 1;
+                for (index column = lane; column < target.Width(); column += Width)
+                    valid = valid && std::isfinite(target(cell, column));
+                if (!valid)
                     atomicExch(&status(0, 0), 1);
+            }
         }
         __global__ void CommitActive(R::ArrayView<const uint8_t> active, R::ArrayView<const real> input,
                                      R::ArrayView<real> output, R::ArrayView<const int> status)
@@ -213,7 +243,11 @@ namespace DNDS::CFV::Detail
             if (view.limited && view.target.RowCount())
             {
                 R::CheckKernelArgumentBudget<decltype(view.geometry.activeFaces.active), decltype(view.target), decltype(view.alpha), decltype(status)>();
-                ValidatePenalty<<<unsigned(std::min<index>(256, (view.target.RowCount() + 127) / 128)), 128, 0, stream>>>(view.geometry.activeFaces.active, view.target, view.alpha, status);
+                const auto &activity = view.geometry.activeFaces;
+                const bool full = activity.owned.RowCount() == activity.ownedCells;
+                const auto active = full ? R::ArrayView<const uint8_t>{} : activity.active;
+                const unsigned blocks = unsigned(std::min<index>(2048, (view.target.RowCount() + 3) / 4));
+                ValidatePenalty<<<blocks, 128, 0, stream>>>(active, view.target, view.alpha, status);
             }
             // Jacobi launches read the same frozen iterate. The core/halo
             // selections and transaction status are shared by both launches.

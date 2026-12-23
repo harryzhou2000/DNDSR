@@ -51,10 +51,10 @@ namespace DNDS::Cauchy::CUDA
         DNDS_HD_INLINE Geom::tPoint CellCenter(index cell) const { return stencil.metric.GetCellCent(cell); }
         DNDS_HD_INLINE Geom::tPoint CellBarycenter(index cell) const { return stencil.metric.GetCellBary(cell); }
         DNDS_HD_INLINE index LocalCells() const { return stencil.metric.NumCellProc(); }
-        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceSample(index iAux, index iPoint, bool internalCoordinates = true) const
         {
             const index face = FaceIndex(iAux);
-            return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint);
+            return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint, stencil.PenaltyDistance(face, iPoint), internalCoordinates);
         }
         DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
         {

@@ -211,17 +211,18 @@ namespace DNDS::Cauchy
             return {normal[0], normal[1], normal[2]};
         }
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceSample(index iFace, int side, index iPoint,
-                                                                         FaceEvaluationLocation location, bool withDistance = true) const
+                                                                         FaceEvaluationLocation location, bool withDistance = true, bool internalCoordinates = true) const
         {
             const auto parents = topology.FaceCells(iFace);
             const auto route = routing(iFace, 0);
             const auto rotation = metric.periodic.OtherRotation(iFace, side);
-            const auto physicalPoint = location == FaceEvaluationLocation::Center ? metric.GetFaceCent(iFace) : metric.GetFacePoint(iFace, iPoint);
-            const auto point = metric.periodic.FacePoint(iFace, side, physicalPoint);
+            const bool coordinates = internalCoordinates || route.internalInterfaceSide >= 0 || parents[1 - side] == UnInitIndex;
+            const auto point = coordinates ? metric.periodic.FacePoint(iFace, side, location == FaceEvaluationLocation::Center ? metric.GetFaceCent(iFace) : metric.GetFacePoint(iFace, iPoint))
+                                           : Geom::tPoint::Zero();
             const auto leftNormal = location == FaceEvaluationLocation::Center ? metric.GetFaceMeanNorm(iFace) : metric.GetFaceNorm(iFace, iPoint);
             const auto normal = side == 0 ? leftNormal : Geom::tPoint(-rotation * leftNormal);
             const index otherCell = parents[1 - side] == UnInitIndex ? parents[side] : parents[1 - side];
-            const auto other = otherCell >= 0 && otherCell < metric.NumCellProc()
+            const auto other = coordinates && otherCell >= 0 && otherCell < metric.NumCellProc()
                                    ? metric.periodic.OtherPoint(iFace, side, metric.GetCellCent(otherCell))
                                    : Geom::tPoint::Zero();
             FiniteVolumeDetail::SampleRecord result{};
@@ -267,9 +268,9 @@ namespace DNDS::Cauchy
         {
             return RHSFaceSample(iFace, side, iPoint, PenaltyDistance(iFace, iPoint));
         }
-        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint, real distance) const
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord RHSFaceSample(index iFace, int side, index iPoint, real distance, bool internalCoordinates = true) const
         {
-            auto sample = FaceSample(iFace, side, iPoint, quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center, false);
+            auto sample = FaceSample(iFace, side, iPoint, quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center, false, internalCoordinates);
             sample.viscousDistance = distance;
             return sample;
         }

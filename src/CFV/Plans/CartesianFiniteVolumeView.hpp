@@ -26,7 +26,7 @@ namespace DNDS::CFV
         /// owning metadata snapshot for plan construction and placement.
         DNDS_HD_INLINE CartesianNumericalTopologyRef<dim> BorrowTopology() const & { return {mesh, activeFaces}; }
         CartesianNumericalTopologyRef<dim> BorrowTopology() const && = delete;
-        DNDS_HD_INLINE bool IsActive(index cell) const { return NumericalTopology().IsActive(cell); }
+        DNDS_HD_INLINE bool IsActive(index cell) const { return BorrowTopology().IsActive(cell); }
 
         void ValidateDevice(Runtime::Device expected) const
         {
@@ -41,11 +41,11 @@ namespace DNDS::CFV
                                   "Cartesian FV quadrature extent differs from geometry");
         }
         DNDS_HD_INLINE index NumCellProc() const { return mesh.localCells; }
-        DNDS_HD_INLINE bool Axisymmetric() const { return axisymmetric; }
+        DNDS_HD_INLINE bool Axisymmetric() const { return dim == 2 && axisymmetric; }
         DNDS_HD_INLINE real GetCellVol(index cell) const
         {
             const real volume = mesh.CellVolume(cell);
-            return axisymmetric ? volume * mesh.CellCenter(cell)[1] : volume;
+            return Axisymmetric() ? volume * mesh.CellCenter(cell)[1] : volume;
         }
         DNDS_HD_INLINE Geom::tPoint GetCellCent(index cell) const
         {
@@ -55,16 +55,16 @@ namespace DNDS::CFV
                 result[axis] = point[axis];
             return result;
         }
-        DNDS_HD_INLINE Geom::tPoint GetCellBary(index cell) const { return CartesianCellBarycenter<dim>(mesh, cell, axisymmetric); }
+        DNDS_HD_INLINE Geom::tPoint GetCellBary(index cell) const { return CartesianCellBarycenter<dim>(mesh, cell, Axisymmetric()); }
         DNDS_HD_INLINE Geom::tPoint GetRadialMoment(index cell) const
         {
-            return axisymmetric ? Geom::tPoint((GetCellCent(cell) - GetCellBary(cell)) / GetCellCent(cell)[1]) : Geom::tPoint::Zero();
+            return Axisymmetric() ? Geom::tPoint((GetCellCent(cell) - GetCellBary(cell)) / GetCellCent(cell)[1]) : Geom::tPoint::Zero();
         }
         DNDS_HD_INLINE real GetCellScale(index cell) const { return .5 * mesh.CellSide(cell); }
         /// Root-frame maximum box extent. No principal-axis eigensolve is needed.
         DNDS_DEVICE_CALLABLE real GetCellMaxLenScale(index cell) const
         {
-            if (!axisymmetric)
+            if (!Axisymmetric())
                 return mesh.CellSide(cell);
             const Geom::tPoint offset = GetCellBary(cell) - GetCellCent(cell);
             real half = 0;
@@ -105,7 +105,7 @@ namespace DNDS::CFV
         DNDS_HD_INLINE real GetFaceWeight(index face, index point) const
         {
             const real weight = mesh.FaceJacobian(face) * faceRule(point - FaceQuadratureBegin(face), 3);
-            return axisymmetric ? weight * GetFacePoint(face, point)[1] : weight;
+            return Axisymmetric() ? weight * GetFacePoint(face, point)[1] : weight;
         }
         DNDS_HD_INLINE Geom::tPoint GetFaceCent(index face) const
         {
@@ -126,7 +126,7 @@ namespace DNDS::CFV
         DNDS_HD_INLINE real GetFaceArea(index face) const
         {
             const real area = mesh.FaceGeometry(face).measure;
-            return axisymmetric ? area * GetFaceCent(face)[1] : area;
+            return Axisymmetric() ? area * GetFaceCent(face)[1] : area;
         }
         DNDS_HD_INLINE CartesianPeriodicFrame<dim> Periodic() const { return CartesianPeriodicFrame<dim>::From(mesh); }
         /// Same volume/patch-area clamp as the stored FV baseline. A physical
@@ -135,14 +135,14 @@ namespace DNDS::CFV
         {
             DNDS_HD_assert(hasFacePenaltyDistances && face >= 0 && face < mesh.localFaces &&
                            point >= FaceQuadratureBegin(face) && point < FaceQuadratureEnd(face));
-            const auto topology = NumericalTopology();
+            const auto topology = BorrowTopology();
             const int side = topology.ActiveParentSlot(face);
             DNDS_HD_assert(side >= 0);
             const auto parents = mesh.FaceCells(face);
             const index own = parents[side], rawOther = parents[1 - side];
             const bool boundary = rawOther == UnInitIndex || !topology.IsActive(rawOther);
             const real ownVolume = GetCellVol(own);
-            if (!axisymmetric)
+            if (!Axisymmetric())
             {
                 // Tangential offsets on split patches and periodic translations
                 // do not affect normal separation in the orthonormal root frame.
@@ -187,7 +187,7 @@ namespace DNDS::CFV
         {
             const index count = cellRule.RowCount();
             const real weight = mesh.CellJacobian(point / count) * cellRule(point % count, 3);
-            return axisymmetric ? weight * GetCellPoint(point)[1] : weight;
+            return Axisymmetric() ? weight * GetCellPoint(point)[1] : weight;
         }
     };
 }
