@@ -11,18 +11,18 @@ namespace DNDS::CFV::Detail::CartesianStaged
     template <bool Pipeline, bool Warp, int dim>
     __device__ void StageEntry(const CartesianSweepOperands<dim> &view,
                                const CartesianReconstructionCellTemplate &entry,
-                               index cell, index slot, real *destination, int rank, int teamSize,
+                               index cell, const Geom::TreeOverset::ActiveFaceIncidence &link,
+                               real *destination, int rank, int teamSize,
                                CartesianRadialReconstructionRow<dim> *radial, int *failure)
     {
         const auto topology = view.geometry.BorrowTopology();
-        const auto &link = topology.ActiveIncidences(cell)[slot];
         const auto other = link.neighbor;
         const int modes = view.bank.modes, width = modes * int(view.components);
         if (other == cell || *failure)
             return;
         if (radial)
         {
-            if (rank == 0 && (!radial->PrepareFace(rowsize(slot)) || !radial->ProjectFace(view.quantizedSweepMaps)))
+            if (rank == 0 && (!radial->PrepareFace(link) || !radial->ProjectFace(view.quantizedSweepMaps)))
                 *failure = 1;
             Staged::Join<Warp>();
             if (*failure)
@@ -173,21 +173,21 @@ namespace DNDS::CFV::Detail::CartesianStaged
             if constexpr (Pipeline)
                 if (faces.size())
                 {
-                    StageEntry<true, Warp>(view, entry, cell, 0, local, rank, teamSize, radial, failure);
+                    StageEntry<true, Warp>(view, entry, cell, faces[0], local, rank, teamSize, radial, failure);
                     Staged::CommitCopies<true>();
                 }
             for (index slot = 0; slot < faces.size(); ++slot)
             {
                 real *current = local + (Pipeline ? int(slot % 2) * entryWords : 0);
                 if constexpr (!Pipeline)
-                    StageEntry<false, Warp>(view, entry, cell, slot, current, rank, teamSize, radial, failure);
+                    StageEntry<false, Warp>(view, entry, cell, faces[slot], current, rank, teamSize, radial, failure);
                 Staged::WaitCopies<Warp, Pipeline>();
                 if (*failure)
                     break;
                 if constexpr (Pipeline)
                     if (slot + 1 < faces.size())
                     {
-                        StageEntry<true, Warp>(view, entry, cell, slot + 1, local + (1 - int(slot % 2)) * entryWords, rank, teamSize, radial, failure);
+                        StageEntry<true, Warp>(view, entry, cell, faces[slot + 1], local + (1 - int(slot % 2)) * entryWords, rank, teamSize, radial, failure);
                         Staged::CommitCopies<true>();
                     }
                 if (*failure)

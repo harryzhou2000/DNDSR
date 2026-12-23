@@ -47,7 +47,7 @@ namespace DNDS::CFV::Detail
             if (!row.PrepareCell(geometry, bank, recipe, radialBoundaryWeights, cell,
                                  operation == CartesianLinearOperation::Inverse, CartesianRadialStorage::PhysicalFP64))
                 return false;
-            const auto topology = geometry.NumericalTopology();
+            const auto topology = geometry.BorrowTopology();
             const auto faces = topology.ActiveIncidences(cell);
             for (index component = 0; component < components; ++component)
             {
@@ -70,7 +70,7 @@ namespace DNDS::CFV::Detail
                         if constexpr (operation != CartesianLinearOperation::RightHandSide)
                             if (other == UnInitIndex)
                                 continue;
-                        if (!row.PrepareFace(slot))
+                        if (!row.PrepareFace(faces[slot]))
                             return false;
                         if constexpr (operation != CartesianLinearOperation::RightHandSide)
                             for (int i = 0; i < row.modes; ++i)
@@ -114,14 +114,15 @@ namespace DNDS::CFV::Detail
         template <CartesianLinearOperation operation>
         DNDS_DEVICE_CALLABLE bool Evaluate(index cell) const
         {
-            // Reuse one local topology snapshot across components and faces.
-            const auto topology = geometry.NumericalTopology();
+            // Borrow the published topology across components and faces.
+            const auto topology = geometry.BorrowTopology();
             if (!topology.IsActive(cell))
                 return true;
             if (geometry.axisymmetric)
                 return EvaluateRadial<operation>(cell);
             const auto selected = bank.Select(topology, cell);
             const index modes = bank.modes;
+            const auto faces = topology.ActiveIncidences(cell);
             bool finite = true;
             for (index component = 0; component < components; ++component)
             {
@@ -138,7 +139,6 @@ namespace DNDS::CFV::Detail
                         for (index row = 0; row < modes; ++row)
                             for (index column = 0; column < modes; ++column)
                                 values[row] += bank.Matrix(selected, row, column) * input(cell, component * modes + column);
-                    const auto faces = topology.ActiveIncidences(cell);
                     for (index slot = 0; slot < faces.size(); ++slot)
                     {
                         const index face = faces[slot].face, other = faces[slot].neighbor;

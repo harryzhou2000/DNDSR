@@ -95,9 +95,9 @@ namespace DNDS::CFV::Detail
                 value = 0;
             for (auto &value : inverse)
                 value = 0;
-            const auto topology = metric.BorrowTopology();
-            for (rowsize slot = 0; slot < topology.ActiveIncidences(cell).size(); ++slot)
-                if (!PrepareFace(slot, true))
+            const auto faces = metric.BorrowTopology().ActiveIncidences(cell);
+            for (rowsize slot = 0; slot < faces.size(); ++slot)
+                if (!PrepareFace(faces[slot], true))
                     return false;
             for (int entry = 0; entry < modes * modes; ++entry)
                 if (!std::isfinite(matrix[entry]))
@@ -130,7 +130,7 @@ namespace DNDS::CFV::Detail
             }
             return true;
         }
-        DNDS_DEVICE_CALLABLE bool PrepareFace(rowsize slot, bool accumulateMatrix = false)
+        DNDS_DEVICE_CALLABLE bool PrepareFace(const Geom::TreeOverset::ActiveFaceIncidence &link, bool accumulateMatrix = false)
         {
             for (auto &value : coupling)
                 value = 0;
@@ -139,8 +139,6 @@ namespace DNDS::CFV::Detail
             for (auto &value : injection)
                 value = 0;
             const auto &mesh = geometry->mesh;
-            const auto topology = geometry->BorrowTopology();
-            const auto &link = topology.ActiveIncidences(cell)[slot];
             const index face = link.face, other = link.neighbor;
             const unsigned side = link.back ? 0 : 1;
             const bool boundary = other == UnInitIndex;
@@ -335,7 +333,7 @@ namespace DNDS::CFV::Detail
                 const index face = faces[slot].face, neighbor = faces[slot].neighbor;
                 if (neighbor == cell)
                     continue;
-                if (!row.PrepareFace(slot) || !row.ProjectFace(plan.quantizedSweepMaps))
+                if (!row.PrepareFace(faces[slot]) || !row.ProjectFace(plan.quantizedSweepMaps))
                     return false;
                 index boundaryRow = -1;
                 if (neighbor == UnInitIndex)

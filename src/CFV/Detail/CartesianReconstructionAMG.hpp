@@ -112,7 +112,7 @@ namespace DNDS::CFV::Detail
                     const index face = faces[slot].face, other = faces[slot].neighbor;
                     if (other == cell)
                         continue;
-                    valid = row.PrepareFace(slot) && row.ProjectFace(false);
+                    valid = row.PrepareFace(faces[slot]) && row.ProjectFace(false);
                     DNDS_HD_assert(valid);
                     if (!valid)
                         return;

@@ -94,7 +94,7 @@ namespace DNDS::CFV::CPU
                 {
                     const index other = faces[slot].neighbor;
                     if (other == UnInitIndex || other == cell) continue;
-                    valid = physical.PrepareFace(slot) && physical.ProjectFace(false);
+                    valid = physical.PrepareFace(faces[slot]) && physical.ProjectFace(false);
                     DNDS_assert(valid);
                     if (!valid) return;
                     const index target = ordinal(other);
