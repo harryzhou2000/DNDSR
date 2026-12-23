@@ -190,11 +190,11 @@ namespace DNDS::CFV::Detail
                     (R::ExecutionContext context, auto policy, auto left, auto right, auto status)
                     {
 #ifdef DNDS_USE_CUDA
-                        LaunchValidateCharacteristics(context, {left, right, first, count}, {faces, policy, 1, 2}, status);
+                        LaunchValidateCharacteristics(context, {left, right, first, count}, CartesianCharacteristicFacesView<2>{faces, policy}, status);
 #else
                         DNDS_check_throw_info(false, "queued CUDA characteristic validation unavailable");
 #endif
                         geometry->Complete(R::Completion::Record(context));
-                    }, R::Read(data->boundaryPolicies), R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus)); });
+                    }, R::ReadAs<R::FixedRows<2, 2>>(data->boundaryPolicies), R::Read(transform.forward), R::Read(transform.inverse), R::ReadWrite(work.deviceStatus)); });
     }
 }

@@ -16,7 +16,7 @@ namespace DNDS::CFV::Detail
         template <int dim>
         struct SweepArguments
         {
-            R::ArrayView<const CartesianReconstructionLaunchView<dim>> descriptor;
+            Geom::GeometryRows<CartesianReconstructionLaunchView<dim>, 1> descriptor;
             R::ArrayView<const index> selected;
             R::PairReadView<real> mean, coefficients;
             R::ArrayView<const real> boundary, target, alpha;

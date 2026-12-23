@@ -292,7 +292,7 @@ namespace DNDS::CFV::Detail
         const Geom::Elem::Quadrature reference(Geom::Elem::Element{dim == 2 ? Geom::Elem::Line2 : Geom::Elem::Quad4}, settings.intOrder);
         DNDS_check_throw_info(faceRule.RowCount() == reference.GetNumPoints(), "Cartesian bank rule differs from configured quadrature");
         const auto ruleRead = faceRule.Read();
-        const auto inputRule = ruleRead.View();
+        const auto inputRule = Geom::ReadGeometryRows<4>(ruleRead);
         for (index q = 0; q < inputRule.RowCount(); ++q)
         {
             const auto [point, weight] = reference.GetQuadraturePointInfo(int(q));

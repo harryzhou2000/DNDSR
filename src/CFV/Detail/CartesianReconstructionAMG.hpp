@@ -70,10 +70,10 @@ namespace DNDS::CFV::Detail
                     DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true, CartesianRadialStorage::PhysicalFP64),
                                           "radial Cartesian AMG row is invalid or its local inverse did not converge");
                 }
-                const auto faces = topology.Faces(cell);
+                const auto faces = topology.ActiveIncidences(cell);
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
-                    const index face = faces[slot], other = topology.Other(cell, face, slot);
+                    const index face = faces[slot].face, other = faces[slot].neighbor;
                     if (other == UnInitIndex)
                         DNDS_check_throw_info(BoundaryOrdinal(face) != UnInitIndex, "Cartesian AMG physical boundary packet is missing");
                     else
@@ -106,10 +106,10 @@ namespace DNDS::CFV::Detail
                 if (!valid)
                     return;
                 real rhs[CartesianRadialReconstructionRow<dim>::MaxModes]{};
-                const auto faces = topology.Faces(cell);
+                const auto faces = topology.ActiveIncidences(cell);
                 for (rowsize slot = 0; slot < faces.size(); ++slot)
                 {
-                    const index face = faces[slot], other = topology.Other(cell, face, slot);
+                    const index face = faces[slot].face, other = faces[slot].neighbor;
                     if (other == cell)
                         continue;
                     valid = row.PrepareFace(slot) && row.ProjectFace(false);
@@ -139,13 +139,13 @@ namespace DNDS::CFV::Detail
             }
             const auto selected = bank.Select(topology, cell);
             real rhs[19]{};
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (index slot = 0; slot < faces.size(); ++slot)
             {
-                const index face = faces[slot], other = topology.Other(cell, face, slot);
+                const index face = faces[slot].face, other = faces[slot].neighbor;
                 if (other == cell)
                     continue;
-                const index ordinal = bank.RawFaceOrdinal(selected, topology, cell, face, rowsize(slot));
+                const index ordinal = bank.RawFaceOrdinal(selected, topology.mesh, cell, faces[slot]);
                 const real measure = bank.FaceMeasure(selected, ordinal);
                 if (other != UnInitIndex)
                 {

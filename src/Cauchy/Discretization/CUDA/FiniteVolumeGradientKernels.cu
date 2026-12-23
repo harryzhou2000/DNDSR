@@ -169,7 +169,7 @@ namespace DNDS::Cauchy::CUDA
         {
             std::array<real, Components> mean;
             std::array<Vector3, Components> gradients{};
-            Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+            Geom::GeometryRows<Stencil, 1> stencil;
             index cell = 0;
             mutable index cachedPoint = -1;
             mutable Vector3 displacement{};

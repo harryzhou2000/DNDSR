@@ -64,9 +64,9 @@ namespace DNDS::CFV::CPU
             }
             DNDS_check_throw_info(diagonal, "Cartesian AMG diagonal is missing");
             const SpanView<const int> columns{col.data + first, end - first};
-            const auto faces = g.topology.Faces(cell);
+            const auto faces = g.topology.ActiveIncidences(cell);
             for (index slot = 0; slot < faces.size(); ++slot)
-                if (const index other = g.topology.Other(cell, faces[slot], slot); other != UnInitIndex)
+                if (const index other = faces[slot].neighbor; other != UnInitIndex)
                     DNDS::CheckedLowerBoundRow(columns, int(other), "Cartesian AMG donor column is missing");
         }
         OMP::ForSetupRows(0, rows, [&](index cell)
@@ -89,10 +89,10 @@ namespace DNDS::CFV::CPU
                 bool valid = physical.PrepareCell(g.metric, g.bank, recipe, g.radialBoundaryWeights, cell, true, Detail::CartesianRadialStorage::PhysicalFP64);
                 DNDS_assert(valid); // ValidateHost completed before any CSR writes.
                 if (!valid) return;
-                const auto faces = g.topology.Faces(cell);
+                const auto faces = g.topology.ActiveIncidences(cell);
                 for (rowsize slot = 0; slot < faces.size(); ++slot)
                 {
-                    const index other = g.topology.Other(cell, faces[slot], slot);
+                    const index other = faces[slot].neighbor;
                     if (other == UnInitIndex || other == cell) continue;
                     valid = physical.PrepareFace(slot) && physical.ProjectFace(false);
                     DNDS_assert(valid);
@@ -105,12 +105,12 @@ namespace DNDS::CFV::CPU
                 return;
             }
             const auto selected = g.bank.Select(g.topology, cell);
-            const auto faces = g.topology.Faces(cell);
+            const auto faces = g.topology.ActiveIncidences(cell);
             for (index slot = 0; slot < faces.size(); ++slot)
             {
-                const index face = faces[slot], other = g.topology.Other(cell, face, slot);
+                const index other = faces[slot].neighbor;
                 if (other == UnInitIndex || other == cell) continue;
-                const index target = ordinal(other), localFace = g.bank.RawFaceOrdinal(selected, g.topology, cell, face, rowsize(slot));
+                const index target = ordinal(other), localFace = g.bank.RawFaceOrdinal(selected, g.topology.mesh, cell, faces[slot]);
                 const real measure = g.bank.FaceMeasure(selected, localFace);
                 for (index row = 0; row < modes; ++row)
                     for (index column = 0; column < modes; ++column)

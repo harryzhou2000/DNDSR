@@ -14,7 +14,7 @@ namespace DNDS::CFV::Detail
         template <int dim>
         struct Arguments
         {
-            R::ArrayView<const CartesianReconstructionLaunchView<dim>> descriptor;
+            Geom::GeometryRows<CartesianReconstructionLaunchView<dim>, 1> descriptor;
             R::PairReadView<real> input;
             R::ArrayView<const real> rhs, boundary;
             R::ArrayView<real> output;

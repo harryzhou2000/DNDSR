@@ -38,6 +38,9 @@ namespace DNDS::CFV
                                       "Cartesian numerical topology needs matching active cell extents");
             }
         }
+        /// Check once when publishing a new host ordering or activity mask.
+        /// The immutable device projection then needs only the slot bounds.
+        void ValidateHostIncidences(bool allowOversetHoles = false) const;
         DNDS_HD_INLINE bool IsActive(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < mesh.cellKeys.RowCount());
@@ -45,22 +48,27 @@ namespace DNDS::CFV
                 return false; // A retained geometric parent outside the numerical support.
             return implicitAllActive || activeFaces.IsActive(cell);
         }
+        /// Numerical sweeps consume the complete ordered CSR row, including
+        /// repeated self-periodic slots. Only standalone bank setup has no row.
+        DNDS_HD_INLINE auto ActiveIncidences(index cell) const
+        {
+            DNDS_HD_assert(!implicitAllActive && cell >= 0 && cell < mesh.ownedCells);
+            return activeFaces.CellFaces(cell);
+        }
         DNDS_HD_INLINE index FaceCount(index cell) const
         {
             DNDS_HD_assert(cell >= 0 && cell < mesh.ownedCells);
-            return IsActive(cell) ? index(mesh.CellFaces(cell).size()) : 0;
+            return implicitAllActive ? index(mesh.CellFaces(cell).size()) : index(activeFaces.CellFaces(cell).size());
         }
         DNDS_HD_INLINE Geom::TreeOverset::ActiveFaceIncidence FaceInfo(index cell, index slot) const
         {
-            DNDS_HD_assert(slot >= 0 && slot < FaceCount(cell));
             if (!implicitAllActive)
             {
-                // ActiveCellFaces publishes every original slot, in order,
-                // for an active owned cell, including repeated periodic faces.
-                const auto incidence = activeFaces.CellFaces(cell)[slot];
-                DNDS_HD_assert(incidence.slot == slot && incidence.face == mesh.CellFaces(cell)[slot]);
-                return incidence;
+                const auto row = ActiveIncidences(cell);
+                DNDS_HD_assert(slot >= 0 && slot < row.size());
+                return row[slot];
             }
+            DNDS_HD_assert(slot >= 0 && slot < FaceCount(cell));
             const auto raw = mesh.Incidence();
             const auto face = mesh.CellFaces(cell)[slot];
             const auto other = raw.CellFaceOther(cell, face, rowsize(slot));
@@ -88,24 +96,75 @@ namespace DNDS::CFV
         {
             return Incidence(cell, face, slot).kind;
         }
+        /// Numerical parents retain their canonical side. Projected meshes
+        /// can keep geometry-only keys beyond the active/ghost prefix.
+        DNDS_HD_INLINE std::array<index, 2> FaceCells(index face) const
+        {
+            const auto raw = mesh.FaceCells(face);
+            if ((implicitAllActive || activeFaces.allLocalActive) && mesh.cellKeys.RowCount() == mesh.localCells)
+                return {raw[0], raw[1]};
+            return {raw[0] != UnInitIndex && IsActive(raw[0]) ? raw[0] : UnInitIndex,
+                    raw[1] != UnInitIndex && IsActive(raw[1]) ? raw[1] : UnInitIndex};
+        }
         /// First active parent in canonical order; -1 if both are holes.
         /// Physical-boundary consumers additionally require one active parent.
         DNDS_HD_INLINE int ActiveParentSlot(index face) const
         {
-            const auto parents = mesh.FaceCells(face);
-            for (int parent = 0; parent < 2; ++parent)
-                if (parents[parent] != UnInitIndex && IsActive(parents[parent]))
-                    return parent;
-            return -1;
+            const auto parents = FaceCells(face);
+            return parents[0] != UnInitIndex ? 0 : parents[1] != UnInitIndex ? 1
+                                                                             : -1;
         }
         /// IDs and slots are unchanged by the activity projection. This span
         /// borrows the retained geometry directly, never this transient view.
         DNDS_HD_INLINE Runtime::RowSpan<const index> Faces(index cell) const
         {
             const auto row = mesh.CellFaces(cell);
-            return {row.data(), FaceCount(cell), row.ElementStride()};
+            return {row.data(), IsActive(cell) ? row.size() : 0, row.ElementStride()};
         }
     };
+
+    namespace Detail
+    {
+        /// Common geometric part of the gradient and VR lookup keys. The
+        /// operators append their own BC policy and self-coupling bits.
+        struct CartesianPatchSignature
+        {
+            uint32_t bits;
+            bool exterior;
+        };
+
+        template <int dim>
+        DNDS_HD_INLINE CartesianPatchSignature PatchSignature(
+            const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, index cell,
+            const Geom::TreeOverset::ActiveFaceIncidence &link)
+        {
+            const auto key = mesh.CellKey(cell);
+            const auto patch = mesh.IntegrationFaceKey(link.face);
+            const auto parent = mesh.FaceInParent(link.face, link.back ? 0 : 1);
+            const auto other = link.neighbor == UnInitIndex ? mesh.FaceCells(link.face)[link.back ? 1 : 0] : link.neighbor;
+            const bool exterior = other == UnInitIndex;
+            const auto neighbor = exterior ? key : mesh.CellKey(other);
+            const int difference = int(neighbor.level) - int(key.level);
+            const uint32_t relation = exterior ? 3u : uint32_t(difference + 1);
+            uint32_t mask = 0;
+            int tangent = 0;
+            for (int axis = 0; axis < dim; ++axis)
+                if (axis != patch.axis)
+                {
+                    bool positive = difference == 1 && patch.anchor[axis] > key.anchor[axis];
+                    if (difference == -1)
+                    {
+                        const int64_t a = 2 * int64_t(key.anchor[axis]) + (int64_t(1) << (mesh.height - key.level));
+                        const int64_t b = 2 * int64_t(neighbor.anchor[axis]) + (int64_t(1) << (mesh.height - neighbor.level));
+                        positive = b > a;
+                    }
+                    if (positive)
+                        mask |= 1u << tangent;
+                    ++tangent;
+                }
+            return {uint32_t(patch.axis) | (uint32_t(parent.boxSide % 2) << 2) | (relation << 3) | (mask << 5), exterior};
+        }
+    }
 
     template <int dim>
     using CartesianNumericalTopologyRef = CartesianNumericalTopologyView<dim, true>;

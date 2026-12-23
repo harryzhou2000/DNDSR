@@ -44,7 +44,14 @@ namespace DNDS::Geom::TreeOverset
         GeometryRows<ActiveFaceReceiver, 1> receivers;
         index ownedCells = 0, localCells = 0;
         const void *publicationIdentity = nullptr;
-        DNDS_HD_INLINE bool IsActive(index localCell) const { return localCell >= 0 && localCell < localCells && active(localCell, 0) != 0; }
+        /// Exact for a complete publication, including ghosts. Narrow views
+        /// can conservatively leave this false. Geometry-only rows are outside
+        /// localCells even when every numerical row is active.
+        bool allLocalActive = false;
+        DNDS_HD_INLINE bool IsActive(index localCell) const
+        {
+            return localCell >= 0 && localCell < localCells && (allLocalActive || active(localCell, 0) != 0);
+        }
         DNDS_HD_INLINE auto CellFaces(index ownedCell) const { return faces[ownedCell]; }
         void ValidateDevice(Runtime::Device device) const
         {

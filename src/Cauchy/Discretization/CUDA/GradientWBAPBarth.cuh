@@ -52,7 +52,7 @@ __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimite
                 centerShared[lane * 3 + d] = center[d];
         }
         __syncwarp(mask);
-        const auto faces = stencil.topology.CellFaces(cell);
+        const auto faces = GradientFaces(stencil, cell);
         if (faces.size() > 8)
         {
             if (lane == 0)
@@ -65,9 +65,7 @@ __global__ __launch_bounds__(Threads) void ComponentGroupGradient(GradientLimite
         for (int s = lane; s < int(faces.size()); s += Group)
         {
             auto &data = sharedFaces[s];
-            data.face = faces[s];
-            data.neighbor = stencil.topology.CellFaceOther(cell, data.face, s);
-            data.side = stencil.topology.CellIsFaceBack(cell, data.face, s) ? 0 : 1;
+            LoadGradientIncidence(stencil, cell, faces, s, data);
             const bool mirror = data.neighbor == UnInitIndex && stencil.MirrorsBoundary(data.face);
             if (mirror)
                 data.neighbor = cell;

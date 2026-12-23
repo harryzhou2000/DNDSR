@@ -16,9 +16,7 @@ namespace DNDS::Cauchy
         DNDS_HD_INLINE auto RawFaceCells(index face) const { return numerical.mesh.FaceCells(face); }
         DNDS_HD_INLINE std::array<index, 2> FaceCells(index face) const
         {
-            const auto raw = RawFaceCells(face);
-            return {raw[0] == UnInitIndex || !IsActive(raw[0]) ? UnInitIndex : raw[0],
-                    raw[1] == UnInitIndex || !IsActive(raw[1]) ? UnInitIndex : raw[1]};
+            return numerical.FaceCells(face);
         }
         DNDS_HD_INLINE auto Incidence(index cell, rowsize slot) const { return numerical.FaceInfo(cell, slot); }
         DNDS_HD_INLINE index CellFaceOther(index cell, index face, rowsize slot) const { return numerical.Other(cell, face, slot); }

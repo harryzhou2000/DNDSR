@@ -61,7 +61,7 @@ namespace DNDS::CFV::Detail
     {
         const auto &row = plan.immersed.rows(entry, 0);
         const real *weights = plan.immersed.maps.Row(entry);
-        const auto faces = plan.Faces(row.cell);
+        const auto faces = plan.activeFaces.CellFaces(row.cell);
         const bool gas = row.gamma > 0, slip = row.law == ImmersedLaw::Slip;
         const int count = gas ? 5 : 4, first = int(gas);
         DNDS_HD_assert(mean.owned.Width() == count);
@@ -79,9 +79,9 @@ namespace DNDS::CFV::Detail
             }
             else
             {
-                const auto face = faces[i];
-                const auto other = plan.Other(row.cell, face, i);
-                const auto b = other == UnInitIndex ? plan.BoundaryRow(row.cell, face, i) : index(UnInitIndex);
+                const auto &link = faces[i];
+                const auto other = link.neighbor;
+                const auto b = other == UnInitIndex ? plan.BoundaryRow(link) : index(UnInitIndex);
                 if (other == UnInitIndex && b < 0)
                     continue;
                 for (int c = 0; c < count; ++c)
@@ -208,16 +208,16 @@ namespace DNDS::CFV::Detail
         for (int c = 0; c < k.components; ++c)
             for (int i = lane; i < n; i += Lanes)
                 rhs[c][i] = 0;
-        const auto faces = topology.Faces(cell);
+        const auto faces = topology.ActiveIncidences(cell);
         for (int slot = 0; slot < int(faces.size()); ++slot)
         {
             if (row.OnWall(slot))
                 continue;
-            const auto face = faces[slot];
-            const auto neighbor = topology.Other(cell, face, slot);
+            const auto face = faces[slot].face;
+            const auto neighbor = faces[slot].neighbor;
             if (neighbor == cell)
                 continue;
-            const auto ordinal = k.Ordinal(stencil, topology, cell, face, slot);
+            const auto ordinal = k.Ordinal(stencil, topology, cell, faces[slot]);
             if (neighbor != UnInitIndex)
             {
                 const auto measure = k.bank.FaceMeasure(stencil, ordinal);

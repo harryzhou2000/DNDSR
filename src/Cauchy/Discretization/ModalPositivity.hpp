@@ -102,7 +102,7 @@ namespace DNDS::Cauchy
     template <class Stencil>
     struct ModalPositivityGeometryT
     {
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         typename StencilBasisTraits<Stencil>::PointBasis basis;
         typename StencilBasisTraits<Stencil>::VolumeSampling volume;
         index maximumCellPoints = 0;
@@ -181,7 +181,7 @@ namespace DNDS::Cauchy
     template <class Geometry>
     struct ModalPositivityGeometryReference
     {
-        Runtime::ArrayView<const Geometry, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> descriptor;
+        Geom::GeometryRows<Geometry, 1> descriptor;
         int modes = 0;
         index parents = 0, maximumCellPoints = 0;
         void ValidateDevice(Runtime::Device device) const

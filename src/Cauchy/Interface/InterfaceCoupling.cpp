@@ -553,7 +553,7 @@ namespace DNDS::Cauchy
                     auto write = connection.receiverRows.Write();
                     auto pointWrite = connection.receiverReferencePoints.Write();
                     const auto rows = write.View<R::FixedRows<1>>();
-                    const auto locations = pointWrite.View<R::FixedRows<3>>();
+                    const auto locations = pointWrite.View<R::FixedRows<3, 3>>();
                     for (index iRow = 0; iRow < rows.RowCount(); ++iRow)
                     {
                         rows(iRow, 0) = selectedRows[size_t(iRow)];
@@ -1011,9 +1011,9 @@ namespace DNDS::Cauchy
                         auto p=points.Write(); auto key=ids.Write();
                         const auto reference = connection.receiverReferencePoints.Read();
                         CPU::InterfaceQueryRequest request;
-                        request.referencePoints = reference.View<R::FixedRows<3>>();
-                        request.worldPoints = p.View<R::FixedRows<3>>();
-                        request.ids = key.View<R::FixedRows<1>>();
+                        request.referencePoints = reference.View<R::FixedRows<3, 3>>();
+                        request.worldPoints = p.View<R::FixedRows<3, 3>>();
+                        request.ids = key.View<R::FixedRows<1, 1>>();
                         request.moving = frame.moving;
                         for (int d = 0; d < 3; ++d)
                         {

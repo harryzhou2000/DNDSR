@@ -73,8 +73,8 @@ namespace DNDS::CFV
             {
                 auto cellWrite = _cells.Write();
                 auto pointWrite = _points.Write();
-                const auto cellsOut = cellWrite.View<R::FixedRows<1>>();
-                const auto pointsOut = pointWrite.View<R::FixedRows<3>>();
+                const auto cellsOut = cellWrite.View<R::FixedRows<1, 1>>();
+                const auto pointsOut = pointWrite.View<R::FixedRows<3, 3>>();
                 OMP::ForSetupRows(0, cells.RowCount(), [&](index query)
                                   {
                     const index cell = ids(query, 0);

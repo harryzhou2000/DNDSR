@@ -15,8 +15,9 @@ namespace DNDS::CFV::Detail
         Geom::GeometryRows<uint8_t, 1> active;
         Geom::IncidenceRows<Geom::TreeOverset::ActiveFaceIncidence> faces;
         const void *identity;
+        bool allLocalActive;
         explicit CartesianActiveFaceArguments(const Geom::TreeOverset::ActiveCellFacesView &view)
-            : active(view.active), faces(view.faces), identity(view.publicationIdentity) {}
+            : active(view.active), faces(view.faces), identity(view.publicationIdentity), allLocalActive(view.allLocalActive) {}
         DNDS_DEVICE_CALLABLE Geom::TreeOverset::ActiveCellFacesView Expand() const
         {
             Geom::TreeOverset::ActiveCellFacesView view;
@@ -25,6 +26,7 @@ namespace DNDS::CFV::Detail
             view.ownedCells = faces.RowCount();
             view.localCells = active.RowCount();
             view.publicationIdentity = identity;
+            view.allLocalActive = allLocalActive;
             return view;
         }
     };
@@ -141,39 +143,17 @@ namespace DNDS::CFV::Detail
         DNDS_DEVICE_CALLABLE uint32_t FaceToken(const CartesianNumericalTopologyView<dim, Borrowed> &topology,
                                                 index cell, index face, rowsize slot) const
         {
-            const auto &mesh = topology.mesh;
-            const auto key = mesh.CellKey(cell);
-            const auto patch = mesh.IntegrationFaceKey(face);
-            const auto parent = mesh.FaceInParent(face, topology.Back(cell, face, slot) ? 0 : 1);
-            const auto other = topology.RawOther(cell, face, slot);
-            const bool rootBoundary = other == UnInitIndex;
-            const bool boundary = topology.Other(cell, face, slot) == UnInitIndex;
-            const auto role = rootBoundary ? Math::CartesianFaceRole::DomainBoundary : boundary ? Math::CartesianFaceRole::PhysicalSolid
-                                                                                                : Math::CartesianFaceRole::Interior;
-            const auto neighbor = rootBoundary ? key : mesh.CellKey(other);
-            const int difference = int(neighbor.level) - int(key.level);
-            const uint32_t relation = rootBoundary ? 3u : uint32_t(difference + 1);
-            uint32_t mask = 0;
-            int tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-                if (axis != patch.axis)
-                {
-                    bool positive = false;
-                    if (!rootBoundary && difference == 1)
-                        positive = patch.anchor[axis] > key.anchor[axis];
-                    if (!rootBoundary && difference == -1)
-                    {
-                        const int64_t a = 2 * int64_t(key.anchor[axis]) + (int64_t(1) << (mesh.height - key.level));
-                        const int64_t b = 2 * int64_t(neighbor.anchor[axis]) + (int64_t(1) << (mesh.height - neighbor.level));
-                        positive = b > a;
-                    }
-                    if (positive)
-                        mask |= 1u << tangent;
-                    ++tangent;
-                }
-            return uint32_t(patch.axis) | (uint32_t(parent.boxSide % 2) << 2) | (relation << 3) | (mask << 5) |
-                   (uint32_t(role) << 7) | (boundary ? BoundaryClass(topology.Zone(cell, face, slot)) << 9 : 0) |
-                   (other == cell ? 1u << 17 : 0);
+            return FaceToken(topology.mesh, cell, topology.Incidence(cell, face, slot));
+        }
+        DNDS_HD_INLINE uint32_t FaceToken(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, index cell,
+                                          const Geom::TreeOverset::ActiveFaceIncidence &link) const
+        {
+            const auto patch = Detail::PatchSignature(mesh, cell, link);
+            const bool boundary = link.neighbor == UnInitIndex;
+            const auto role = patch.exterior ? Math::CartesianFaceRole::DomainBoundary : boundary ? Math::CartesianFaceRole::PhysicalSolid
+                                                                                                  : Math::CartesianFaceRole::Interior;
+            return patch.bits | (uint32_t(role) << 7) | (boundary ? BoundaryClass(link.zone) << 9 : 0) |
+                   (link.neighbor == cell ? 1u << 17 : 0);
         }
 
         DNDS_HD_INLINE static uint32_t FaceToken(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh,
@@ -200,12 +180,12 @@ namespace DNDS::CFV::Detail
             DNDS_HD_assert(topology.IsActive(cell) && (topology.implicitAllActive ? activityIdentity == nullptr : topology.activeFaces.publicationIdentity == activityIdentity));
             std::array<uint32_t, KeyWidth> key{};
             uint8_t sortedSlots[Capacity];
-            const auto faces = topology.Faces(cell);
-            DNDS_HD_assert(faces.size() <= Capacity);
-            key[0] = uint32_t(faces.size());
-            for (index slot = 0; slot < faces.size(); ++slot)
+            const auto count = topology.FaceCount(cell);
+            DNDS_HD_assert(count <= Capacity);
+            key[0] = uint32_t(count);
+            for (index slot = 0; slot < count; ++slot)
             {
-                const uint32_t token = FaceToken(topology, cell, faces[slot], rowsize(slot));
+                const uint32_t token = FaceToken(mesh, cell, topology.FaceInfo(cell, slot));
                 index position = slot;
                 while (position > 0 && key[size_t(position)] > token)
                 {
@@ -219,7 +199,7 @@ namespace DNDS::CFV::Detail
                     sortedSlots[position] = uint8_t(slot);
             }
             if (ordinalBySlot)
-                for (int ordinal = 0; ordinal < faces.size(); ++ordinal)
+                for (int ordinal = 0; ordinal < count; ++ordinal)
                     ordinalBySlot[sortedSlots[ordinal]] = uint8_t(ordinal);
             index first = 0, end = lookup.RowCount();
             while (first < end)
@@ -264,7 +244,13 @@ namespace DNDS::CFV::Detail
                                             const CartesianNumericalTopologyView<dim, Borrowed> &topology,
                                             index cell, index face, rowsize slot) const
         {
-            const uint32_t token = FaceToken(topology, cell, face, slot);
+            return RawFaceOrdinal(selected, topology.mesh, cell, topology.Incidence(cell, face, slot));
+        }
+        DNDS_HD_INLINE index RawFaceOrdinal(const CartesianReconstructionCellTemplate &selected,
+                                            const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, index cell,
+                                            const Geom::TreeOverset::ActiveFaceIncidence &link) const
+        {
+            const uint32_t token = FaceToken(mesh, cell, link);
             index first = 0, end = lookup(selected.raw, 0);
             while (first < end)
             {

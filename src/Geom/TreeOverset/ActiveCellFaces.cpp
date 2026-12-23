@@ -15,6 +15,7 @@ namespace DNDS::Geom::TreeOverset
         Runtime::Array<index> owned;
         Runtime::Array<ActiveFaceIncidence> faces;
         Runtime::Array<ActiveFaceReceiver> receivers;
+        bool allLocalActive = false;
         State(EntitySpace space, std::shared_ptr<const void> source, std::shared_ptr<const void> mask,
               std::function<void()> guard)
             : cells(std::move(space)), geometry(std::move(source)), masks(std::move(mask)), validate(std::move(guard)) {}
@@ -75,6 +76,7 @@ namespace DNDS::Geom::TreeOverset
             for (index row = 0; row < cells.NumGhost(); ++row)
                 active[size_t(cells.NumOwned()+row)] = ghosts.View()(row,0);
             std::vector<index> owned;
+            result->allLocalActive = std::all_of(active.begin(), active.end(), [](uint8_t flag) { return flag == 1; });
             std::vector<size_t> offsets{0};
             std::vector<ActiveFaceIncidence> faces;
             std::vector<ActiveFaceReceiver> receivers;
@@ -182,6 +184,8 @@ namespace DNDS::Geom::TreeOverset
                     receivers.push_back({cell, item});
             }
         }
+        result->allLocalActive = std::all_of(flags.begin(), flags.end(), [](uint8_t flag)
+                                             { return flag == 1; });
         result->active = Runtime::BuildArrayRows<uint8_t>(flags.size(), [](size_t)
                                                           { return size_t(1); }, [&](size_t row, auto out)
                                                           { out[0] = flags[row]; }, 1);
@@ -255,7 +259,7 @@ namespace DNDS::Geom::TreeOverset
     {
         DNDS_check_throw_info(_state && !_completed, "active-face read was moved or sealed");
         return {ReadGeometryRows<1>(_active), ReadGeometryRows<1>(_owned), ReadIncidenceRows(_faces), ReadGeometryRows<1>(_receivers),
-                _state->cells.NumOwned(), _state->cells.NumLocal(), _state->identity.get()};
+                _state->cells.NumOwned(), _state->cells.NumLocal(), _state->identity.get(), _state->allLocalActive};
     }
     ActiveCellFacesView ActiveCellFaces::Read::HostView() const
     {

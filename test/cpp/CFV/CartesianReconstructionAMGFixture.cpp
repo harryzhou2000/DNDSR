@@ -179,7 +179,7 @@ namespace CartesianReconstructionAMGTest
                 auto ids = R::BuildArrayRows<F::LocalIndex>(faces.size(), [](size_t) { return 1; },
                     [&](size_t row, auto out) { out[0] = F::LocalIndex(faces[row]); }, 1);
                 const auto idsRead = ids.Read();
-                const F::Detail::CartesianReconstructionAMGGeometry<dim> geometry{metric.NumericalTopology(), bankRead.View(), idsRead.View()};
+                const F::Detail::CartesianReconstructionAMGGeometry<dim> geometry{metric.NumericalTopology(), bankRead.View(), DNDS::Geom::ReadGeometryRows<1>(idsRead)};
                 const auto means = problem.mean.Owned().Read(), input = problem.input.Owned().Read(), boundary = problem.boundary.values.Read();
                 auto write = output.Write();
                 Matrix held(output.RowCount(), output.Layout().Width());

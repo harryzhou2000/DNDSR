@@ -7,7 +7,7 @@ namespace DNDS::Cauchy::CUDA
     template <class Stencil>
     struct ForceGeometryT
     {
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
         void ValidateDevice(Runtime::Device device) const
         {

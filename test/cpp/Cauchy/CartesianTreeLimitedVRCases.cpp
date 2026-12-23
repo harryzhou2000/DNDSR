@@ -340,7 +340,7 @@ namespace
                     T::C::CartesianFiniteVolumeStencilView<dim> stencil;
                     stencil.metric = T::C::CartesianStencilMetricView<dim>::From(metric);
                     stencil.topology.numerical = metric.NumericalTopology();
-                    stencil.stencilFaces = faceRead.template View<T::R::FixedRows<1>>();
+                    stencil.stencilFaces = faceRead.template View<T::R::FixedRows<1, 1>>();
                     auto write = output.Write(context);
                     if (context.device == T::R::Device::Host())
                         CHECK(bool(T::C::CPU::BuildLVRFaceSensors(stencil,
@@ -358,7 +358,7 @@ namespace
                         T::R::Array<DNDS::NumericalStatus> statuses(T::R::RowLayout::Dense(faces, 1), context.device);
                         {
                             auto status = statuses.Write(context);
-                            T::C::CUDA::BuildLVRFaceSensors(context, stencilRead.template View<T::R::FixedRows<1>>(),
+                            T::C::CUDA::BuildLVRFaceSensors(context, stencilRead.template View<T::R::FixedRows<1, 1>>(),
                                 {meanRead.template View<T::R::TableRows>(), ghostMeanRead.template View<T::R::TableRows>()},
                                 {gradientRead.template View<T::R::TableRows>(), ghostGradientRead.template View<T::R::TableRows>()},
                                 {gradientRead.template View<T::R::TableRows>(), ghostGradientRead.template View<T::R::TableRows>()},

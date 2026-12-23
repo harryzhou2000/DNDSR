@@ -84,7 +84,7 @@ namespace DNDS::CFV::Detail
                 if (owner->capabilities.sweeps)
                 {
                     launchDescriptor.emplace(std::get<R::Array<CartesianReconstructionLaunchView<dim>>>(owner->Cartesian()->launchDescriptor).Read(context));
-                    view.launchDescriptor = launchDescriptor->View();
+                    view.launchDescriptor = Geom::ReadGeometryRows<1>(*launchDescriptor);
                 }
                 view.radialParameters = Geom::ReadGeometryRows<1>(radialParameters);
                 view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(radialBoundaryWeights);

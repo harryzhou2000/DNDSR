@@ -130,8 +130,9 @@ namespace DNDS::Cauchy
         Geom::GeometryRows<LocalIndex, 2> columns;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> viscousDistance;
         Geom::GeometryRows<CFV::LocalIndex, 1> jacobianOffsets, auxiliaryCellOffsets;
-        Indices stencilFaces, auxiliaryCoreFaces, auxiliaryDependentFaces,
-            rhsCoreFaces, rhsDependentFaces, auxiliaryCellFaces,
+        Geom::GeometryRows<LocalIndex, 1> stencilFaces, auxiliaryCellFaces;
+        Indices auxiliaryCoreFaces, auxiliaryDependentFaces,
+            rhsCoreFaces, rhsDependentFaces,
             coreCells, dependentCells, allCells, inactiveCells,
             auxiliaryInterfaceIndependentFaces, auxiliaryInterfaceFaces,
             interfaceIndependentCells, interfaceCoreCells;
@@ -146,10 +147,14 @@ namespace DNDS::Cauchy
         }
         DNDS_HD_INLINE int EvaluationSide(index face) const
         {
+            return EvaluationSide(face, topology.FaceCells(face));
+        }
+        template <class Parents>
+        DNDS_HD_INLINE int EvaluationSide(index face, const Parents &parents) const
+        {
             const int cut = routing(face, 0).internalInterfaceSide;
             if (cut >= 0)
                 return cut;
-            const auto parents = topology.FaceCells(face);
             return parents[0] != UnInitIndex ? 0 : parents[1] != UnInitIndex ? 1
                                                                              : -1;
         }
@@ -213,7 +218,13 @@ namespace DNDS::Cauchy
         DNDS_DEVICE_CALLABLE FiniteVolumeDetail::SampleRecord FaceSample(index iFace, int side, index iPoint,
                                                                          FaceEvaluationLocation location, bool withDistance = true, bool internalCoordinates = true) const
         {
-            const auto parents = topology.FaceCells(iFace);
+            return FaceSampleWithParents(iFace, side, iPoint, topology.FaceCells(iFace), location, withDistance, internalCoordinates);
+        }
+        template <class Parents>
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceSampleWithParents(
+            index iFace, int side, index iPoint, const Parents &parents,
+            FaceEvaluationLocation location, bool withDistance, bool internalCoordinates) const
+        {
             const auto route = routing(iFace, 0);
             const auto rotation = metric.periodic.OtherRotation(iFace, side);
             const bool coordinates = internalCoordinates || route.internalInterfaceSide >= 0 || parents[1 - side] == UnInitIndex;
@@ -245,7 +256,15 @@ namespace DNDS::Cauchy
             result.jacobianColumn = columns(iFace, side);
             result.boundaryPoint = result.other != UnInitIndex ? UnInitIndex : location == FaceEvaluationLocation::Center || !quadratureBoundaryValues ? route.boundaryFace
                                                                                                                                                        : route.boundaryBegin + iPoint - metric.FaceQuadratureBegin(iFace);
-            result.viscousDistance = withDistance && location == FaceEvaluationLocation::Quadrature ? PenaltyDistance(iFace, iPoint) : 0;
+            if (withDistance && location == FaceEvaluationLocation::Quadrature)
+            {
+                if constexpr (std::is_same_v<Metric, CFV::FiniteVolumeHostView>)
+                    result.viscousDistance = PenaltyDistance(iFace, iPoint);
+                else
+                    result.viscousDistance = metric.geometry.GetFacePenaltyDistance(iFace, iPoint, parents);
+            }
+            else
+                result.viscousDistance = 0;
             result.changesFrame = metric.periodic.Rotates(iFace);
             return result;
         }
@@ -257,9 +276,10 @@ namespace DNDS::Cauchy
         DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord EvaluationFaceSample(index face, index point,
                                                                              FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
         {
-            const int side = EvaluationSide(face);
+            const auto parents = topology.FaceCells(face);
+            const int side = EvaluationSide(face, parents);
             DNDS_HD_assert(side >= 0);
-            return FaceSample(face, side, point, location);
+            return FaceSampleWithParents(face, side, point, parents, location, true, true);
         }
         /// Direct FV is a midpoint consumer, sharing the independently prepared
         /// center packet. Its scalar viscous distance remains the prepared
@@ -277,8 +297,16 @@ namespace DNDS::Cauchy
         DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord CellSample(index iCell, rowsize slot, index iPoint,
                                                                    FaceEvaluationLocation location = FaceEvaluationLocation::Quadrature) const
         {
-            const auto iFace = topology.CellFaces(iCell)[slot];
-            return FaceSample(iFace, topology.CellIsFaceBack(iCell, iFace, slot) ? 0 : 1, iPoint, location);
+            if constexpr (std::is_same_v<Topology, Geom::CellFaceIncidenceView>)
+            {
+                const auto iFace = topology.CellFaces(iCell)[slot];
+                return FaceSample(iFace, topology.CellIsFaceBack(iCell, iFace, slot) ? 0 : 1, iPoint, location);
+            }
+            else
+            {
+                const auto link = topology.Incidence(iCell, slot);
+                return FaceSample(link.face, link.back ? 0 : 1, iPoint, location);
+            }
         }
         DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord GradientSample(index iCell, rowsize slot) const
         {
@@ -380,14 +408,19 @@ namespace DNDS::Cauchy
                         indices.push_back(array.Read({geometry.Device(), nullptr}));
                         return indices.back().View<Runtime::FixedRows<1>>();
                     };
+                    const auto faceIds = [&](const Runtime::Array<LocalIndex> &array)
+                    {
+                        indices.push_back(array.Read({geometry.Device(), nullptr}));
+                        return Geom::ReadGeometryRows<1>(indices.back());
+                    };
                     view.jacobianOffsets = Geom::ReadGeometryRows<1>(incidence);
-                    view.stencilFaces = capture(s.stencilFaces);
+                    view.stencilFaces = faceIds(s.stencilFaces);
                     view.auxiliaryCoreFaces = capture(s.auxiliaryCoreFaces);
                     view.auxiliaryDependentFaces = capture(s.auxiliaryDependentFaces);
                     view.rhsCoreFaces = capture(s.rhsCoreFaces);
                     view.rhsDependentFaces = capture(s.rhsDependentFaces);
                     view.auxiliaryCellOffsets = view.jacobianOffsets;
-                    view.auxiliaryCellFaces = capture(s.auxiliaryCellFaces);
+                    view.auxiliaryCellFaces = faceIds(s.auxiliaryCellFaces);
                     view.rhsRegions = s.rhsRegions;
                     view.allCells = capture(s.allCells);
                     view.inactiveCells = capture(s.inactiveCells);
@@ -461,11 +494,11 @@ namespace DNDS::Cauchy
                     const auto device = descriptor.GetDevice();
                     const auto values = descriptor.View(device);
                     using View = std::remove_const_t<std::remove_reference_t<decltype(values[0])>>;
-                    const Runtime::ArrayView<const View, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> view{
+                    const Geom::GeometryRows<View, 1> view{
                         values.data(), nullptr, index(values.size()), 1, 1, nullptr, Runtime::RowLayoutKind::Table, device};
                     return fn(view); }, _owner->descriptor);
             }
-            Runtime::ArrayView<const FiniteVolumeStencilView, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> KernelDescriptor() const
+            Geom::GeometryRows<FiniteVolumeStencilView, 1> KernelDescriptor() const
             {
                 (void)View();
                 const auto &descriptor = std::get<Runtime::MetadataBuffer<FiniteVolumeStencilView>>(_owner->descriptor);

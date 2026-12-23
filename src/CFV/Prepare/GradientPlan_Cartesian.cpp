@@ -67,10 +67,10 @@ namespace DNDS::CFV::Detail
                 continue;
             const real h = mesh.CellSide(cell);
             DNDS_check_throw_info(h > 0 && std::isfinite(1 / h), "Cartesian gradient scale is not representable");
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
             {
-                const auto other = topology.RawOther(cell, faces[slot], slot);
+                const auto other = mesh.FaceCells(faces[slot].face)[faces[slot].back ? 1 : 0];
                 DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.cellKeys.RowCount() &&
                                                                std::abs(int(mesh.CellKey(other).level) - int(mesh.CellKey(cell).level)) <= 1),
                                       "Cartesian gradient requires complete 2:1 face closure");
@@ -98,11 +98,12 @@ namespace DNDS::CFV::Detail
                 Eigen::MatrixXd design(count, dim), initial(dim, count);
                 Eigen::VectorXd scales(count);
                 Eigen::MatrixXd correction = Eigen::MatrixXd::Identity(dim, dim);
-                const auto faces = topology.Faces(cell);
+                const auto faces = topology.ActiveIncidences(cell);
                 for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
                 {
-                    const auto face = faces[slot];
-                    const auto token = descriptor.Token(cell, face, slot);
+                    const auto &link = faces[slot];
+                    const auto face = link.face;
+                    const auto token = descriptor.Token(cell, link);
                     index ordinal = 0;
                     while (key[1 + ordinal] != token)
                         ++ordinal;
@@ -113,7 +114,7 @@ namespace DNDS::CFV::Detail
                     const real ratio = relation == 2 ? .5 : relation == 0 ? 2
                                                                           : 1;
                     Geom::tPoint point = Geom::tPoint::Zero(), delta = Geom::tPoint::Zero(), normal = Geom::tPoint::Zero();
-                    const auto reference = mesh.FaceReferenceInParent(face, topology.Back(cell, face, slot) ? 0 : 1, {});
+                    const auto reference = mesh.FaceReferenceInParent(face, link.back ? 0 : 1, {});
                     int tangent = 0;
                     for (int j = 0; j < dim; ++j)
                     {
@@ -193,20 +194,20 @@ namespace DNDS::CFV::Detail
                     continue;
                 }
                 const auto selected = descriptor.Select(cell);
-                const auto faces = topology.Faces(cell);
+                const auto faces = topology.ActiveIncidences(cell);
                 for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
                     for (int d = 0; d < dim; ++d)
-                        DNDS_check_throw_info(std::isfinite(descriptor.Weight(selected, cell, faces[slot], slot, d)),
+                        DNDS_check_throw_info(std::isfinite(descriptor.Weight(selected, cell, faces[slot].face, slot, d)),
                                               "physical Cartesian gradient weight is not representable");
             }
         }
         std::vector<std::array<LocalIndex, 3>> boundaries;
         for (index cell = 0; cell < mesh.ownedCells; ++cell)
         {
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
-                if (topology.Other(cell, faces[slot], slot) == UnInitIndex)
-                    boundaries.push_back({IndexBounds::Cast<LocalIndex>(faces[slot], "Cartesian gradient boundary face"),
+                if (faces[slot].neighbor == UnInitIndex)
+                    boundaries.push_back({IndexBounds::Cast<LocalIndex>(faces[slot].face, "Cartesian gradient boundary face"),
                                           IndexBounds::Cast<LocalIndex>(cell, "Cartesian gradient boundary cell"),
                                           IndexBounds::Cast<LocalIndex>(slot, "Cartesian gradient boundary slot")});
         }

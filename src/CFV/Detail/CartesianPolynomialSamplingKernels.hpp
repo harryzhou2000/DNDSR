@@ -11,8 +11,8 @@ namespace DNDS::CFV::Detail
     struct CartesianPolynomialSamplingView
     {
         CartesianPointBasisView<dim> basis;
-        SamplingIndices cells, outputRows;
-        SamplingFixedInput<3> points;
+        Geom::GeometryRows<LocalIndex, 1> cells, outputRows;
+        Geom::GeometryRows<real, 3> points;
 
         void ValidateDevice(Runtime::Device expected) const
         {
@@ -48,7 +48,7 @@ namespace DNDS::CFV::Detail
 
     template <int dim>
     CartesianPolynomialSamplingView<dim> MakeCartesianPolynomialSamplingView(
-        CartesianPointBasisView<dim> basis, SamplingIndices cells, SamplingIndices outputRows, SamplingFixedInput<3> points)
+        CartesianPointBasisView<dim> basis, Geom::GeometryRows<LocalIndex, 1> cells, Geom::GeometryRows<LocalIndex, 1> outputRows, Geom::GeometryRows<real, 3> points)
     {
         return {basis, cells, outputRows, points};
     }

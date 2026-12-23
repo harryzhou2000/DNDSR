@@ -46,7 +46,7 @@ namespace DNDS::CFV::Detail
                                     { if constexpr (std::is_same_v<std::decay_t<decltype(metric)>, CartesianFiniteVolumeView<dim>>) view.geometry = metric; });
                 std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(CartesianNumericalTopologyView<dim>{view.geometry.mesh, view.geometry.activeFaces});
                 view.bank = bank.View();
-                view.launchDescriptor = launchDescriptor.View();
+                view.launchDescriptor = Geom::ReadGeometryRows<1>(launchDescriptor);
                 view.radialParameters = Geom::ReadGeometryRows<1>(radialParameters);
                 view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(radialBoundaryWeights);
                 view.nq = owner->Cartesian()->nq;

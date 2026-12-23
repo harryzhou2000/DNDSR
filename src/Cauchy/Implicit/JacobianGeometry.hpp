@@ -47,7 +47,7 @@ namespace DNDS::Cauchy
         Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> columns;
         Geom::GeometryRows<LocalIndex, 1> blockOffsets;
         Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::CSRRows> incidences;
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return stencil(0, 0).IsActive(cell); }
         DNDS_DEVICE_CALLABLE auto Points(index iCell, index iBlock) const
         {

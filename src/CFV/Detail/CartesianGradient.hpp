@@ -79,7 +79,7 @@ namespace DNDS::CFV::Detail
             RadialWeights result;
             if constexpr (dim != 2)
                 return result;
-            const auto faces = Faces(cell);
+            const auto faces = activeFaces.CellFaces(cell);
             const int count = int(faces.size());
             if (!count || count > Capacity)
                 return result;
@@ -88,8 +88,9 @@ namespace DNDS::CFV::Detail
             real design[Capacity * dim]{}, initial[dim * Capacity]{}, scales[Capacity]{};
             for (rowsize slot = 0; slot < count; ++slot)
             {
-                const index face = faces[slot], other = Other(cell, face, slot);
-                const unsigned side = Back(cell, face, slot) ? 0 : 1;
+                const auto &link = faces[slot];
+                const index face = link.face, other = link.neighbor;
+                const unsigned side = link.back ? 0 : 1;
                 const auto rawPoint = mesh.FacePointInParent(face, side, {});
                 Geom::tPoint point = Geom::tPoint::Zero(), neighbor = Geom::tPoint::Zero(), normal = Geom::tPoint::Zero();
                 for (int d = 0; d < dim; ++d)
@@ -118,7 +119,7 @@ namespace DNDS::CFV::Detail
                 real scale = 1, fraction = 1;
                 if (method == GradientMethod::LeastSquares)
                 {
-                    scale = other == UnInitIndex && (BoundaryFlags(cell, face, slot) & 1u) ? 0 : (leastSquares.areaPower == 0 ? 1 : std::pow(area, .5 * leastSquares.areaPower)) * (leastSquares.distancePower == 0 ? 1 : std::pow(length, .5 * leastSquares.distancePower));
+                    scale = other == UnInitIndex && (BoundaryFlags(link.zone) & 1u) ? 0 : (leastSquares.areaPower == 0 ? 1 : std::pow(area, .5 * leastSquares.areaPower)) * (leastSquares.distancePower == 0 ? 1 : std::pow(length, .5 * leastSquares.distancePower));
                     if (!std::isfinite(scale) || scale < 0)
                         return result;
                 }
@@ -166,11 +167,14 @@ namespace DNDS::CFV::Detail
             result.valid = true;
             return result;
         }
-        DNDS_DEVICE_CALLABLE CartesianNumericalTopologyView<dim> Topology() const { return {mesh, activeFaces}; }
+        DNDS_DEVICE_CALLABLE CartesianNumericalTopologyRef<dim> Topology() const & { return {mesh, activeFaces}; }
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return activeFaces.IsActive(cell); }
         DNDS_DEVICE_CALLABLE unsigned BoundaryFlags(index cell, index face, rowsize slot) const
         {
-            const int32_t zone = Topology().Zone(cell, face, slot);
+            return BoundaryFlags(Topology().Zone(cell, face, slot));
+        }
+        DNDS_DEVICE_CALLABLE unsigned BoundaryFlags(int32_t zone) const
+        {
             index first = 0, end = boundaryPolicies.RowCount();
             while (first < end)
             {
@@ -190,45 +194,24 @@ namespace DNDS::CFV::Detail
         /// bits: a solid wall can occupy any conforming split-face patch.
         DNDS_DEVICE_CALLABLE uint32_t Token(index cell, index face, rowsize slot) const
         {
-            const auto key = mesh.CellKey(cell);
-            const auto patch = mesh.IntegrationFaceKey(face);
-            const auto topology = Topology();
-            const auto parent = mesh.FaceInParent(face, topology.Back(cell, face, slot) ? 0 : 1);
-            const index other = topology.RawOther(cell, face, slot);
-            const bool rootBoundary = other == UnInitIndex;
-            const bool boundary = topology.Other(cell, face, slot) == UnInitIndex;
-            const auto neighbor = rootBoundary ? key : mesh.CellKey(other);
-            const int difference = int(neighbor.level) - int(key.level);
-            uint32_t mask = 0;
-            int tangent = 0;
-            for (int axis = 0; axis < dim; ++axis)
-                if (axis != patch.axis)
-                {
-                    bool positive = !rootBoundary && difference == 1 && patch.anchor[axis] > key.anchor[axis];
-                    if (!rootBoundary && difference == -1)
-                    {
-                        const int64_t a = 2 * int64_t(key.anchor[axis]) + (int64_t(1) << (mesh.height - key.level));
-                        const int64_t b = 2 * int64_t(neighbor.anchor[axis]) + (int64_t(1) << (mesh.height - neighbor.level));
-                        positive = b > a;
-                    }
-                    if (positive)
-                        mask |= 1u << tangent;
-                    ++tangent;
-                }
-            return uint32_t(patch.axis) | (uint32_t(parent.boxSide % 2) << 2) |
-                   ((rootBoundary ? 3u : uint32_t(difference + 1)) << 3) | (mask << 5) |
-                   (boundary ? 1u << 7 : 0) |
-                   (boundary && (BoundaryFlags(cell, face, slot) & 1u) ? 1u << 8 : 0);
+            return Token(cell, Topology().Incidence(cell, face, slot));
+        }
+        DNDS_HD_INLINE uint32_t Token(index cell, const Geom::TreeOverset::ActiveFaceIncidence &link) const
+        {
+            const auto patch = PatchSignature(mesh, cell, link);
+            const bool boundary = link.neighbor == UnInitIndex;
+            return patch.bits | (boundary ? 1u << 7 : 0) |
+                   (boundary && (BoundaryFlags(link.zone) & 1u) ? 1u << 8 : 0);
         }
         DNDS_DEVICE_CALLABLE Key MakeKey(index cell) const
         {
             Key key{};
-            const auto faces = Faces(cell);
+            const auto faces = activeFaces.CellFaces(cell);
             DNDS_HD_assert(faces.size() <= Capacity);
             key[0] = uint32_t(faces.size());
             for (index slot = 0; slot < faces.size(); ++slot)
             {
-                const auto token = Token(cell, faces[slot], rowsize(slot));
+                const auto token = Token(cell, faces[slot]);
                 index position = slot;
                 while (position > 0 && key[size_t(position)] > token)
                 {
@@ -262,7 +245,12 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE index BoundaryRow(index cell, index face, rowsize slot) const
         {
-            if (BoundaryFlags(cell, face, slot) & 1u)
+            return BoundaryRow(Topology().Incidence(cell, face, slot));
+        }
+        DNDS_HD_INLINE index BoundaryRow(const Geom::TreeOverset::ActiveFaceIncidence &link) const
+        {
+            const auto face = link.face;
+            if (BoundaryFlags(link.zone) & 1u)
                 return -1;
             index first = 0, end = boundaryFaces.RowCount();
             while (first < end)

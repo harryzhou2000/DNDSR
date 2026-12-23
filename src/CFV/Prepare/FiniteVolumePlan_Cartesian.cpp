@@ -7,6 +7,61 @@
 namespace DNDS::CFV
 {
     namespace R = Runtime;
+
+    template <int dim, bool Borrowed>
+    void CartesianNumericalTopologyView<dim, Borrowed>::ValidateHostIncidences(bool allowOversetHoles) const
+    {
+        using Kind = Geom::TreeOverset::ActiveFaceKind;
+        ValidateDevice(R::Device::Host());
+        DNDS_check_throw_info(!implicitAllActive, "Cartesian FV needs a published activity mask");
+        bool all = true;
+        for (index cell = 0; cell < mesh.localCells; ++cell)
+        {
+            const auto flag = activeFaces.active(cell, 0);
+            DNDS_check_throw_info(flag <= 1, "Cartesian activity must be Boolean");
+            all = all && flag != 0;
+        }
+        DNDS_check_throw_info(all == activeFaces.allLocalActive, "Cartesian activity summary is stale");
+        const auto material = mesh.Incidence();
+        for (index cell = 0; cell < mesh.ownedCells; ++cell)
+        {
+            const auto raw = mesh.CellFaces(cell);
+            const auto row = activeFaces.CellFaces(cell);
+            DNDS_check_throw_info(row.size() == (IsActive(cell) ? raw.size() : 0), "Cartesian active row lost a material slot");
+            for (index slot = 0; slot < index(row.size()); ++slot)
+            {
+                const auto &item = row[slot];
+                const index face = raw[slot];
+                DNDS_check_throw_info(face >= 0 && face < mesh.localFaces && item.face == face && item.slot == slot,
+                                      "Cartesian active face or slot mismatch");
+                const auto parents = mesh.FaceCells(face);
+                DNDS_check_throw_info(parents[item.back ? 0 : 1] == cell &&
+                                          item.back == material.CellIsFaceBack(cell, face, rowsize(slot)),
+                                      "Cartesian active face changed parent side");
+                const auto other = parents[item.back ? 1 : 0];
+                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < index(mesh.cellKeys.RowCount())),
+                                      "Cartesian face parent outside geometric closure");
+                const bool live = other != UnInitIndex && IsActive(other);
+                DNDS_check_throw_info(item.neighbor == (live ? other : UnInitIndex),
+                                      "Cartesian active neighbor mismatch");
+                if (live)
+                    DNDS_check_throw_info(item.kind == Kind::Neighbor && item.zone == material.GetFaceZone(face),
+                                          "Cartesian active interior has a boundary role");
+                else if (other == UnInitIndex)
+                    DNDS_check_throw_info(item.kind == Kind::PhysicalBoundary &&
+                                              item.zone == material.GetFaceZone(face),
+                                          "Cartesian exterior boundary role or zone mismatch");
+                else
+                    DNDS_check_throw_info((item.kind == Kind::PhysicalSolid || (allowOversetHoles && item.kind == Kind::OversetHole)) && item.zone > 0,
+                                          "Cartesian inactive parent needs a solid or overset boundary");
+            }
+        }
+    }
+    template void CartesianNumericalTopologyView<2>::ValidateHostIncidences(bool) const;
+    template void CartesianNumericalTopologyView<3>::ValidateHostIncidences(bool) const;
+    template void CartesianNumericalTopologyRef<2>::ValidateHostIncidences(bool) const;
+    template void CartesianNumericalTopologyRef<3>::ValidateHostIncidences(bool) const;
+
     namespace
     {
         R::Array<real> ReferenceRule(Geom::Elem::ElemType type, int order, const char *name)
@@ -15,7 +70,7 @@ namespace DNDS::CFV
             R::Array<real> result(R::RowLayout::Dense(quadrature.GetNumPoints(), 4));
             result.SetName(name, DNDS_ALLOCATION_SITE());
             auto write = result.Write();
-            const auto values = write.View<R::FixedRows<4>>();
+            const auto values = write.View<R::FixedRows<4, 4>>();
             for (index q = 0; q < quadrature.GetNumPoints(); ++q)
             {
                 const auto [point, weight] = quadrature.GetQuadraturePointInfo(int(q));
@@ -28,7 +83,7 @@ namespace DNDS::CFV
         std::array<real, 2> RuleWeightRange(const R::Array<real> &rule)
         {
             const auto read = rule.Read();
-            const auto values = read.View<R::FixedRows<4>>();
+            const auto values = Geom::ReadGeometryRows<4>(read);
             std::array<real, 2> range{std::numeric_limits<real>::infinity(), 0};
             for (index q = 0; q < values.RowCount(); ++q)
             {
@@ -109,7 +164,7 @@ namespace DNDS::CFV
                 }
                 const auto activityRead = numericalFaces.AcquireRead();
                 const CartesianNumericalTopologyView<dim> numerical{mesh, activityRead.View(), false};
-                numerical.ValidateDevice(R::Device::Host());
+                numerical.ValidateHostIncidences(bool(options.activity));
                 IndexBounds::Cast<LocalIndex>(mesh.localCells, "CFV Cartesian cell slots");
                 IndexBounds::Cast<LocalIndex>(mesh.localFaces, "CFV Cartesian face slots");
                 auto faceRule = ReferenceRule(dim == 2 ? Line2 : Quad4, faceOrder, "CFV/Cartesian/referenceFaceRule");
@@ -125,6 +180,7 @@ namespace DNDS::CFV
                                 maximumReferenceCoordinate = std::max(maximumReferenceCoordinate, std::abs(std::get<0>(rule.GetQuadraturePointInfo(q))[axis]));
                     }
                 const auto faceRuleRead = faceRule.Read();
+                const auto referenceRule = Geom::ReadGeometryRows<4>(faceRuleRead);
                 for (index face = 0; face < mesh.localFaces; ++face)
                 {
                     // Geom INTERNAL_ZONE (-1) is not a periodic-BC declaration.
@@ -139,8 +195,8 @@ namespace DNDS::CFV
                         for (index q = 0; q < faceRule.RowCount(); ++q)
                         {
                             Geom::Cartesian::Point<dim - 1> reference;
-                            for (int axis = 0; axis < dim - 1; ++axis) reference[axis] = faceRuleRead.View()(q, axis);
-                            const real weight = mesh.FaceJacobian(face) * faceRuleRead.View()(q, 3) * mesh.FacePointInParent(face, 0, reference)[1];
+                            for (int axis = 0; axis < dim - 1; ++axis) reference[axis] = referenceRule(q, axis);
+                            const real weight = mesh.FaceJacobian(face) * referenceRule(q, 3) * mesh.FacePointInParent(face, 0, reference)[1];
                             DNDS_check_throw_info(std::isfinite(weight) && weight >= 0, "invalid Cartesian radial face weight");
                         }
                     }
@@ -166,29 +222,6 @@ namespace DNDS::CFV
                     }
                     cellJacobianRange[0] = std::min(cellJacobianRange[0], lower);
                     cellJacobianRange[1] = std::max(cellJacobianRange[1], upper);
-                }
-                for (index cell = 0; cell < mesh.ownedCells; ++cell)
-                {
-                    const auto incidences = numerical.activeFaces.CellFaces(cell);
-                    DNDS_check_throw_info(index(incidences.size()) == numerical.FaceCount(cell), "Cartesian numerical activity changed face slots");
-                    for (index slot = 0; slot < index(incidences.size()); ++slot)
-                    {
-                        const auto item = incidences[slot];
-                        const auto raw = mesh.Incidence();
-                        DNDS_check_throw_info(item.slot == slot && item.face == mesh.CellFaces(cell)[slot] &&
-                            item.back == raw.CellIsFaceBack(cell, item.face, rowsize(slot)), "Cartesian numerical incidence differs from material geometry");
-                        const auto other = raw.CellFaceOther(cell, item.face, rowsize(slot));
-                        using Kind = Geom::TreeOverset::ActiveFaceKind;
-                        if (item.kind == Kind::Neighbor)
-                            DNDS_check_throw_info(other != UnInitIndex && item.neighbor == other && numerical.IsActive(other), "Cartesian numerical neighbor is not active");
-                        else
-                        {
-                            DNDS_check_throw_info(item.neighbor == UnInitIndex, "Cartesian physical wall retains a numerical neighbor");
-                            DNDS_check_throw_info((item.kind == Kind::PhysicalBoundary && other == UnInitIndex) ||
-                                ((item.kind == Kind::PhysicalSolid || (options.activity && item.kind == Kind::OversetHole)) && other != UnInitIndex && !numerical.IsActive(other) && item.zone > 0),
-                                "invalid Cartesian boundary incidence");
-                        }
-                    }
                 }
                 if (options.activity)
                     options.activity = std::make_shared<const Geom::TreeOverset::ActiveCellFaces>(numericalFaces);
@@ -284,7 +317,11 @@ namespace DNDS::CFV
             // Equal extents alone cannot justify reusing a time-method field.
             solid.ValidateFor(source->space);
             updated = std::make_shared<Detail::FiniteVolumeData>(*_data);
-            std::get<Payload>(updated->payload).SetSolid(solid, solid.Faces().Project(source->projected.Numbering()));
+            auto faces = solid.Faces().Project(source->projected.Numbering());
+            const auto meshRead = source->projected.AcquireRead();
+            const auto faceRead = faces.AcquireRead();
+            CartesianNumericalTopologyView<dim>{meshRead.View(), faceRead.View()}.ValidateHostIncidences();
+            std::get<Payload>(updated->payload).SetSolid(solid, std::move(faces));
             updated->workPartition.reset(); });
         return FiniteVolumePlan(std::move(updated));
     }

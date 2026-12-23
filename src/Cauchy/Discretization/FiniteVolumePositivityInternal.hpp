@@ -37,7 +37,7 @@ namespace DNDS::Cauchy
                 const auto values = buffer.View(buffer.GetDevice());
                 using Geometry = std::remove_cv_t<std::remove_reference_t<decltype(values[0])>>;
                 const auto &host = std::get<Geometry>(geometry);
-                const R::ArrayView<const Geometry, R::AccessBoundsChecks, R::FixedRows<1>> view{
+                const Geom::GeometryRows<Geometry, 1> view{
                     values.data(), nullptr, index(values.size()), 1, 1, nullptr, R::RowLayoutKind::Table, buffer.GetDevice()};
                 return fn(ModalPositivityGeometryReference<Geometry>{view, host.ModeCount(), host.VolumeParentCount(), host.maximumCellPoints}); }, *deviceGeometry);
         }

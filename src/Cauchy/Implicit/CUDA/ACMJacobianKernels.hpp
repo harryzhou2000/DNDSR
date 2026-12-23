@@ -23,7 +23,7 @@ namespace DNDS::Cauchy::CUDA
                 return row < owned.RowCount() ? owned(row, j) : ghost(row - owned.RowCount(), j);
             }
         } input;
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         struct BoundaryCollection
         {
             Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> rows;

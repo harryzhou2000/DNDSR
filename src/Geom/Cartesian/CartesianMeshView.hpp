@@ -30,9 +30,11 @@ namespace DNDS::Geom::Cartesian
         DNDS_HD_INLINE DyadicTree::DyadicNodeKey<dim> CellKey(index cell) const
         {
             DyadicTree::DyadicNodeKey<dim> key;
+            const auto row = cellKeys[cell];
+            DNDS_HD_assert(row.data());
             for (int axis = 0; axis < dim; ++axis)
-                key.anchor[axis] = cellKeys(cell, axis);
-            key.level = uint8_t(cellKeys(cell, dim));
+                key.anchor[axis] = row[axis];
+            key.level = uint8_t(row[dim]);
             return key;
         }
         DNDS_HD_INLINE double CellSide(index cell) const { return ScaleDown(root.side, cellKeys(cell, dim)); }
@@ -231,10 +233,12 @@ namespace DNDS::Geom::Cartesian
         DNDS_HD_INLINE FaceKey<dim> IntegrationFaceKey(index face) const
         {
             FaceKey<dim> key;
+            const auto row = faceKeys[face];
+            DNDS_HD_assert(row.data());
             for (int axis = 0; axis < dim; ++axis)
-                key.anchor[axis] = faceKeys(face, axis);
-            key.level = uint8_t(faceKeys(face, dim));
-            key.axis = uint8_t(faceKeys(face, dim + 1));
+                key.anchor[axis] = row[axis];
+            key.level = uint8_t(row[dim]);
+            key.axis = uint8_t(row[dim + 1]);
             return key;
         }
         /// Exact face lattice in the selected material parent's frame; use

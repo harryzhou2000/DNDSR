@@ -56,7 +56,7 @@ TEST_CASE("Cartesian CUDA face admission validates optional operands even for an
         }
         else FAIL("expected real Cartesian metric publication"); });
     geometry.stencil.jacobianOffsets = offsetsRead.View<T::R::FixedRows<1, 1>>();
-    geometry.stencil.stencilFaces = faceIdsRead.View<T::R::FixedRows<1>>();
+    geometry.stencil.stencilFaces = faceIdsRead.View<T::R::FixedRows<1, 1>>();
     T::C::PerfectGasBoundaryParameters extrapolate;
     extrapolate.kind = T::C::BoundaryKind::Extrapolate;
     auto conditions = Filled<T::C::PerfectGasBoundaryParameters>(1, 1, extrapolate, context);

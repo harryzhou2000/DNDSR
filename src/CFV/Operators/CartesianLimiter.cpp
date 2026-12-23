@@ -194,7 +194,7 @@ namespace DNDS::CFV::Detail
         {
             constexpr int dim = decltype(dimension)::value;
             auto retained = std::make_shared<Read<dim>>(data, stream.Context(), ReconstructionRegion::All, 1);
-            const CartesianCharacteristicFacesView selection{retained->view.activeFaces.faces, retained->view.bank.boundaryZones, 2, 1};
+            const CartesianCharacteristicFacesView<3> selection{retained->view.activeFaces.faces, retained->view.bank.boundaryZones};
             selection.ValidateDevice(stream.Context().device);
             R::SubmitArrays(engine, stream, [retained, selection, first = transform.first, count = transform.count](R::ExecutionContext context, auto left, auto right, auto status)
                             {
@@ -234,7 +234,7 @@ namespace DNDS::CFV::Detail
             {
                 constexpr int dim = std::is_same_v<View, CartesianFiniteVolumeView<2>> ? 2 : 3;
                 const auto bank = std::get<CartesianReconstructionBank<dim>>(data->Cartesian()->bank).AcquireRead();
-                const CartesianCharacteristicFacesView selection{metric.activeFaces.faces, bank.View().boundaryZones, 2, 1};
+                const CartesianCharacteristicFacesView<3> selection{metric.activeFaces.faces, bank.View().boundaryZones};
                 selection.ValidateDevice(R::Device::Host());
                 OMP::ForSetupRows(0, metric.mesh.ownedCells, [&](index cell)
                     {

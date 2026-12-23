@@ -81,12 +81,12 @@ namespace DNDS::CFV::Detail
         template <bool Borrowed>
         DNDS_HD_INLINE index Ordinal(const CartesianReconstructionCellTemplate &entry,
                                      const CartesianNumericalTopologyView<dim, Borrowed> &topology,
-                                     index cell, index face, rowsize slot) const
+                                     index cell, const Geom::TreeOverset::ActiveFaceIncidence &link) const
         {
             if constexpr (dim == 3)
                 if (sweep.routes.rows)
-                    return sweep.routes.ordinals[geometry.activeFaces.faces.offsets[cell] + slot];
-            return bank.RawFaceOrdinal(entry, topology, cell, face, slot);
+                    return sweep.routes.ordinals[geometry.activeFaces.faces.offsets[cell] + link.slot];
+            return bank.RawFaceOrdinal(entry, topology.mesh, cell, link);
         }
 
         template <bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false, bool AllowRadial = dim == 2>
@@ -129,29 +129,27 @@ namespace DNDS::CFV::Detail
             if constexpr (AllowRadial)
                 if (geometry.axisymmetric)
                     return CartesianRadialSweep<Ordered, Limited, Compute, FullAccumulation>(*this, cell, worker);
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
 #ifdef __CUDA_ARCH__
             const auto entry = Select(topology, cell);
 #else
             uint8_t ordinals[CartesianReconstructionBankView<dim>::Capacity];
             const auto entry = bank.Select(topology, cell, ordinals);
             const auto firstRow = sweep.FaceRow(entry, 0);
-            index neighbors[CartesianReconstructionBankView<dim>::Capacity];
-            for (index slot = 0; slot < faces.size(); ++slot)
-                neighbors[slot] = topology.FaceInfo(cell, slot).neighbor;
+
 #endif
             for (index component = 0; component < components; ++component)
             {
                 Compute rhs[19]{};
                 for (index slot = 0; slot < faces.size(); ++slot)
                 {
-                    const index face = faces[slot];
+                    const auto &link = faces[slot];
+                    const index face = link.face, neighbor = link.neighbor;
 #ifdef __CUDA_ARCH__
-                    const index neighbor = topology.Other(cell, face, rowsize(slot));
-                    const index ordinal = Ordinal(entry, topology, cell, face, rowsize(slot));
+                    const index ordinal = Ordinal(entry, topology, cell, link);
                     const index matrixRow = sweep.FaceRow(entry, ordinal);
 #else
-                    const index matrixRow = firstRow + ordinals[slot], neighbor = neighbors[slot];
+                    const index matrixRow = firstRow + ordinals[slot];
 #endif
                     // This image's coefficient coupling is already part of
                     // the shared effective diagonal, before its SVD inverse.
@@ -277,7 +275,7 @@ namespace DNDS::CFV::Detail
         CartesianSweepView sweep;
         ImmersedRowView immersed{};
         CartesianRegularSweep regular;
-        Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
+        Geom::GeometryRows<CartesianReconstructionLaunchView<dim>, 1> launchDescriptor;
         Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> radialParameters;
         Geom::GeometryRows<real, 4> radialBoundaryWeights;
         Geom::GeometryRows<LocalIndex, 1> boundaryFaces;

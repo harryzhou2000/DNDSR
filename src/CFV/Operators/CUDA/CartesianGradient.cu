@@ -32,7 +32,7 @@ namespace DNDS::CFV::Detail
             index ownedCells, localCells;
             unsigned height;
             bool identity;
-            bool radial;
+            bool radial, allLocalActive;
             GradientMethod method;
             LeastSquaresWeights leastSquares;
             real relativeCutoff;
@@ -43,7 +43,7 @@ namespace DNDS::CFV::Detail
                   active(view.activeFaces.active), incidences(view.activeFaces.faces), policies(view.boundaryPolicies),
                   weights(view.weights), boundaries(view.boundaryFaces), root(view.mesh.root), periodic(view.mesh.periodic),
                   inverse(view.inverseAxes), ownedCells(view.mesh.ownedCells), localCells(view.mesh.localCells),
-                  height(view.mesh.height), identity(view.identityAxes), radial(view.axisymmetric), method(view.method),
+                  height(view.mesh.height), identity(view.identityAxes), radial(view.axisymmetric), allLocalActive(view.activeFaces.allLocalActive), method(view.method),
                   leastSquares(view.leastSquares), relativeCutoff(view.relativeCutoff), immersed(view.immersed) {}
             DNDS_DEVICE_CALLABLE CartesianGradientView<dim> Expand() const
             {
@@ -65,6 +65,7 @@ namespace DNDS::CFV::Detail
                 // Activity is defined on the numerical prefix alone.
                 result.activeFaces.ownedCells = ownedCells;
                 result.activeFaces.localCells = localCells;
+                result.activeFaces.allLocalActive = allLocalActive;
                 result.signatures = signatures;
                 result.weights = weights;
                 result.boundaryFaces = boundaries;
@@ -110,7 +111,7 @@ namespace DNDS::CFV::Detail
                     // Its sparse least-squares row consumes the whole stencil.
                     if (plan.immersed.Find(cell) >= 0)
                         return;
-                    sample = plan.BoundaryRow(cell, link.face, slot);
+                    sample = plan.BoundaryRow(link);
                     if (sample < 0)
                         continue;
                 }

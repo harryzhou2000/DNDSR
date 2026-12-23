@@ -107,7 +107,7 @@ namespace DNDS::CFV
                                     {
                     if constexpr (!std::is_same_v<std::decay_t<decltype(metric)>, FiniteVolumeHostView>)
                     {
-                        const Detail::CartesianCharacteristicFacesView selection{metric.activeFaces.faces, policies.View(), 1, 2};
+                        const Detail::CartesianCharacteristicFacesView<2> selection{metric.activeFaces.faces, Geom::ReadGeometryRows<2>(policies)};
                         selection.ValidateDevice(R::Device::Host());
                         const Detail::DeviceCharacteristicView matrices{forward.View(), inverse.View(), transform.first, count};
                         OMP::ForSetupRows(0, metric.mesh.ownedCells, [&](index cell)

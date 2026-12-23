@@ -53,7 +53,7 @@ namespace DNDS::Cauchy::CUDA
     struct AuxiliaryFaceRequestT
     {
         AuxiliaryStateInput state;
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         index faceNumber = 0, allCells = 0;
         Runtime::ArrayView<const BoundaryKind, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
         CFV::SampledScalarRows<const real> wallFaces;
@@ -68,7 +68,7 @@ namespace DNDS::Cauchy::CUDA
     template <class Stencil>
     struct AuxiliaryCellRequestT
     {
-        Runtime::ArrayView<const Stencil, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> stencil;
+        Geom::GeometryRows<Stencil, 1> stencil;
         index ownedCells = 0, faceNumber = 0;
         AuxiliaryInput spectral, wave, pressure, scratch;
         AuxiliaryOutput spectralSum, waveMaximum, pressureMinimum;

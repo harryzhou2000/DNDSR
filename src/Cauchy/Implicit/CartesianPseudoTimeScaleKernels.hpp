@@ -23,8 +23,8 @@ namespace DNDS::Cauchy::Detail
         {
             real area = 0;
             const auto topology = geometry.BorrowTopology();
-            for (const auto face : topology.Faces(cell))
-                area += geometry.GetFaceArea(face);
+            for (const auto &link : topology.ActiveIncidences(cell))
+                area += geometry.GetFaceArea(link.face);
             return geometry.GetCellVol(cell) / (area + verySmallReal);
         }
         DNDS_DEVICE_CALLABLE void Run(index cell) const
@@ -47,10 +47,10 @@ namespace DNDS::Cauchy::Detail
                 return;
             }
             real sum = 0, count = 0;
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (index slot = 0; slot < faces.size(); ++slot)
             {
-                const index other = topology.Other(cell, faces[slot], slot);
+                const index other = faces[slot].neighbor;
                 if (other == UnInitIndex)
                     continue;
                 sum += input(other, 0);

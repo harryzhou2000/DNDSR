@@ -133,14 +133,18 @@ namespace DNDS::CFV
         /// solid boundary uses only its active cell, even for parent-one walls.
         DNDS_DEVICE_CALLABLE real GetFacePenaltyDistance(index face, index point) const
         {
+            return GetFacePenaltyDistance(face, point, BorrowTopology().FaceCells(face));
+        }
+        DNDS_HD_INLINE real GetFacePenaltyDistance(index face, index point, const std::array<index, 2> &parents) const
+        {
             DNDS_HD_assert(hasFacePenaltyDistances && face >= 0 && face < mesh.localFaces &&
                            point >= FaceQuadratureBegin(face) && point < FaceQuadratureEnd(face));
-            const auto topology = BorrowTopology();
-            const int side = topology.ActiveParentSlot(face);
-            DNDS_HD_assert(side >= 0);
-            const auto parents = mesh.FaceCells(face);
+            // Use the first numerical parent even for a routed interface
+            // whose evaluation side is overridden by the receiving domain.
+            const int side = parents[0] != UnInitIndex ? 0 : 1;
             const index own = parents[side], rawOther = parents[1 - side];
-            const bool boundary = rawOther == UnInitIndex || !topology.IsActive(rawOther);
+            DNDS_HD_assert(own != UnInitIndex);
+            const bool boundary = rawOther == UnInitIndex;
             const real ownVolume = GetCellVol(own);
             if (!Axisymmetric())
             {

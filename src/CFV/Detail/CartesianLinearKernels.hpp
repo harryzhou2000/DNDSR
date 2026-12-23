@@ -48,7 +48,7 @@ namespace DNDS::CFV::Detail
                                  operation == CartesianLinearOperation::Inverse, CartesianRadialStorage::PhysicalFP64))
                 return false;
             const auto topology = geometry.NumericalTopology();
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (index component = 0; component < components; ++component)
             {
                 real values[CartesianRadialReconstructionRow<dim>::MaxModes]{};
@@ -64,7 +64,7 @@ namespace DNDS::CFV::Detail
                                 values[i] += row.matrix[i + row.modes * j] * input(cell, component * row.modes + j);
                     for (rowsize slot = 0; slot < faces.size(); ++slot)
                     {
-                        const index face = faces[slot], other = topology.Other(cell, face, slot);
+                        const index face = faces[slot].face, other = faces[slot].neighbor;
                         if (other == cell)
                             continue;
                         if constexpr (operation != CartesianLinearOperation::RightHandSide)
@@ -138,10 +138,10 @@ namespace DNDS::CFV::Detail
                         for (index row = 0; row < modes; ++row)
                             for (index column = 0; column < modes; ++column)
                                 values[row] += bank.Matrix(selected, row, column) * input(cell, component * modes + column);
-                    const auto faces = topology.Faces(cell);
+                    const auto faces = topology.ActiveIncidences(cell);
                     for (index slot = 0; slot < faces.size(); ++slot)
                     {
-                        const index face = faces[slot], other = topology.Other(cell, face, rowsize(slot));
+                        const index face = faces[slot].face, other = faces[slot].neighbor;
                         // Matrix stores A minus the self-image B blocks. The
                         // corresponding material mean difference is zero.
                         if (other == cell)
@@ -150,7 +150,7 @@ namespace DNDS::CFV::Detail
                         {
                             if (other == UnInitIndex)
                                 continue;
-                            const index ordinal = bank.RawFaceOrdinal(selected, topology, cell, face, rowsize(slot));
+                            const index ordinal = bank.RawFaceOrdinal(selected, topology.mesh, cell, faces[slot]);
                             const real faceMeasure = bank.FaceMeasure(selected, ordinal);
                             for (index row = 0; row < modes; ++row)
                                 for (index column = 0; column < modes; ++column)
@@ -158,7 +158,7 @@ namespace DNDS::CFV::Detail
                         }
                         else
                         {
-                            const index ordinal = bank.RawFaceOrdinal(selected, topology, cell, face, rowsize(slot));
+                            const index ordinal = bank.RawFaceOrdinal(selected, topology.mesh, cell, faces[slot]);
                             const real faceMeasure = bank.FaceMeasure(selected, ordinal);
                             if (other != UnInitIndex)
                                 for (index row = 0; row < modes; ++row)
@@ -201,7 +201,7 @@ namespace DNDS::CFV::Detail
     struct CartesianLinearView
     {
         CartesianFiniteVolumeView<dim> geometry;
-        Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
+        Geom::GeometryRows<CartesianReconstructionLaunchView<dim>, 1> launchDescriptor;
         CartesianReconstructionBankView<dim> bank;
         Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> radialParameters;
         Geom::GeometryRows<real, 4> radialBoundaryWeights;

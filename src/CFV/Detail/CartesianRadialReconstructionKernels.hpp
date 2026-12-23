@@ -96,7 +96,7 @@ namespace DNDS::CFV::Detail
             for (auto &value : inverse)
                 value = 0;
             const auto topology = metric.BorrowTopology();
-            for (rowsize slot = 0; slot < topology.Faces(cell).size(); ++slot)
+            for (rowsize slot = 0; slot < topology.ActiveIncidences(cell).size(); ++slot)
                 if (!PrepareFace(slot, true))
                     return false;
             for (int entry = 0; entry < modes * modes; ++entry)
@@ -140,8 +140,9 @@ namespace DNDS::CFV::Detail
                 value = 0;
             const auto &mesh = geometry->mesh;
             const auto topology = geometry->BorrowTopology();
-            const index face = topology.Faces(cell)[slot], other = topology.Other(cell, face, slot);
-            const unsigned side = topology.Back(cell, face, slot) ? 0 : 1;
+            const auto &link = topology.ActiveIncidences(cell)[slot];
+            const index face = link.face, other = link.neighbor;
+            const unsigned side = link.back ? 0 : 1;
             const bool boundary = other == UnInitIndex;
             const real ownHalf = .5 * mesh.CellSide(cell);
             const auto periodic = geometry->Periodic();
@@ -165,7 +166,7 @@ namespace DNDS::CFV::Detail
                 return false;
             if (boundary)
             {
-                const index boundaryClass = index(bank->BoundaryClass(topology.Zone(cell, face, slot))) - 1;
+                const index boundaryClass = index(bank->BoundaryClass(link.zone)) - 1;
                 if (boundaryClass < 0 || boundaryClass >= boundaryWeights.RowCount() || boundaryWeights.Width() != 4)
                     return false;
                 for (int order = 0; order <= bank->degree; ++order)
@@ -321,7 +322,7 @@ namespace DNDS::CFV::Detail
         if (!row.template PrepareCell<true>(plan.geometry, plan.bank, recipe, plan.radialBoundaryWeights, cell, true))
             return false;
         const auto topology = plan.geometry.BorrowTopology();
-        const auto faces = topology.Faces(cell);
+        const auto faces = topology.ActiveIncidences(cell);
         const real penalty = Limited ? plan.alpha(cell, 0) : 0;
         const real scale = plan.relaxation * (1 - penalty);
         constexpr int Chunk = 4;
@@ -331,7 +332,7 @@ namespace DNDS::CFV::Detail
             const index count = std::min(index(Chunk), plan.components - firstComponent);
             for (rowsize slot = 0; slot < faces.size(); ++slot)
             {
-                const index face = faces[slot], neighbor = topology.Other(cell, face, slot);
+                const index face = faces[slot].face, neighbor = faces[slot].neighbor;
                 if (neighbor == cell)
                     continue;
                 if (!row.PrepareFace(slot) || !row.ProjectFace(plan.quantizedSweepMaps))

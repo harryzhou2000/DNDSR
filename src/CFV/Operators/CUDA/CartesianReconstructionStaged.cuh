@@ -15,8 +15,8 @@ namespace DNDS::CFV::Detail::CartesianStaged
                                CartesianRadialReconstructionRow<dim> *radial, int *failure)
     {
         const auto topology = view.geometry.BorrowTopology();
-        const auto face = topology.Faces(cell)[slot];
-        const auto other = topology.Other(cell, face, rowsize(slot));
+        const auto &link = topology.ActiveIncidences(cell)[slot];
+        const auto other = link.neighbor;
         const int modes = view.bank.modes, width = modes * int(view.components);
         if (other == cell || *failure)
             return;
@@ -39,7 +39,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
         {
             if (other == UnInitIndex)
                 return;
-            const auto ordinal = view.Ordinal(entry, topology, cell, face, rowsize(slot));
+            const auto ordinal = view.Ordinal(entry, topology, cell, link);
             const auto row = view.sweep.FaceRow(entry, ordinal);
             for (int i = rank; i < modes * modes; i += teamSize)
                 if (view.sweep.matrices32.data)
@@ -166,7 +166,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
             }
             else
                 entry = view.Select(topology, cell);
-            const auto faces = topology.Faces(cell);
+            const auto faces = topology.ActiveIncidences(cell);
             for (int i = rank; i < width; i += teamSize)
                 right[i].value = Scalar(0);
             Staged::Join<Warp>();
@@ -192,13 +192,13 @@ namespace DNDS::CFV::Detail::CartesianStaged
                     }
                 if (*failure)
                     break;
-                const index face = faces[slot], other = topology.Other(cell, face, rowsize(slot));
+                const index face = faces[slot].face, other = faces[slot].neighbor;
                 if (other == cell)
                 {
                     Staged::Join<Warp>();
                     continue;
                 }
-                const auto ordinal = radial ? index(0) : view.Ordinal(entry, topology, cell, face, rowsize(slot));
+                const auto ordinal = radial ? index(0) : view.Ordinal(entry, topology, cell, faces[slot]);
                 if (other != UnInitIndex)
                 {
                     Convert<Scalar, Warp>(current, modes, width, !radial && bool(view.sweep.matrices32.data), rank, teamSize);

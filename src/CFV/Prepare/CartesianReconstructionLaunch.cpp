@@ -32,13 +32,13 @@ namespace DNDS::CFV::Detail
                 view.radialParameters = Geom::ReadGeometryRows<1>(radial);
                 view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(weights);
                 if (immersed) view.immersed = immersed->View();
-                const auto ranges = workers.template View<Runtime::FixedRows<1>>();
-                const auto order = positions.template View<Runtime::FixedRows<1>>();
+                const auto ranges = Geom::ReadGeometryRows<1>(workers);
+                const auto order = Geom::ReadGeometryRows<1>(positions);
                 view.workers = {ranges.data, ranges.RowCount()};
                 view.coreFirstPosition = {order.data, order.RowCount()};
                 view.coreCount = payload.sorCoreCount;
                 Runtime::Array<CartesianReconstructionLaunchView<dim>> host(Runtime::RowLayout::Dense(1, 1));
-                { auto write = host.Write(); write.View()(0, 0) = view; }
+                { auto write = host.Write(); write.template View<Runtime::FixedRows<1, 1>>()(0, 0) = view; }
                 payload.launchDescriptor = context.device == Runtime::Device::Host() ? host : host.To(context.device, context);
             } });
     }

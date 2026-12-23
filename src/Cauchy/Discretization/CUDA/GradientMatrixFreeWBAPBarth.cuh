@@ -77,7 +77,7 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
                 centerShared[lane * 3 + d] = center[d];
         }
         __syncwarp(mask);
-        const auto faces = stencil.topology.CellFaces(cell);
+        const auto faces = GradientFaces(stencil, cell);
         if (faces.size() > 8)
         {
             if (lane == 0)
@@ -90,19 +90,7 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
         for (int s = lane; s < int(faces.size()); s += Group)
         {
             auto &data = sharedFaces[s];
-            if constexpr (Cartesian)
-            {
-                const auto incidence = stencil.topology.Incidence(cell, s);
-                data.face = incidence.face;
-                data.neighbor = incidence.neighbor;
-                data.side = incidence.back ? 0 : 1;
-            }
-            else
-            {
-                data.face = faces[s];
-                data.neighbor = stencil.topology.CellFaceOther(cell, data.face, s);
-                data.side = stencil.topology.CellIsFaceBack(cell, data.face, s) ? 0 : 1;
-            }
+            LoadGradientIncidence(stencil, cell, faces, s, data);
             const bool mirror = data.neighbor == UnInitIndex && stencil.MirrorsBoundary(data.face);
             if (mirror)
                 data.neighbor = cell;
@@ -131,10 +119,23 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
             }
             if (data.neighbor != UnInitIndex)
             {
-                const auto result = PrepareCompactGradientFace(stencil, means, 0, data.face, producer.gas, CheckInverse);
+                // Reconstruct both canonical parents from this slot before
+                // reflecting a wall. The mirror's synthetic neighbor is local.
+                const auto parents = [&]()
+                {
+                    if constexpr (Cartesian)
+                    {
+                        const index other = mirror ? UnInitIndex : data.neighbor;
+                        return data.side ? std::array<index, 2>{other, cell} : std::array<index, 2>{cell, other};
+                    }
+                    else
+                        return stencil.topology.FaceCells(data.face);
+                }();
+                const auto result = PrepareCompactGradientFace(stencil, means, 0, data.face, producer.gas, CheckInverse, parents);
                 if (!result && characteristicStatus)
                     characteristicStatus = result.status.At(cell, data.face);
-                if (result && result.value.value[14] == 0 && GradientCharacteristicCountOwner(stencil, data.face, cell, geometry.ownedCells))
+                const index owner = parents[0] == UnInitIndex ? parents[1] : parents[0];
+                if (result && result.value.value[14] == 0 && (owner == cell || owner >= geometry.ownedCells))
                     ++characteristicFallbacks;
                 for (int k = 0; k < CompactGradientCharacteristics::Width; ++k)
                     prepared[s * BasisStride + k] = result.value.value[k];
