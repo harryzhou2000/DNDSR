@@ -112,7 +112,8 @@ namespace DNDS::Algebra
             // an ill-conditioned normalized SVD problem. This fallback
             // uses row maxima for every equation system. The signed-diagonal
             // implementation remains in ScaledBlockInverse.hpp for comparison.
-            const auto status = InvertBlock<N, RowNormalization::MaximumMagnitude>(
+            // The sparse matrix and the output inverse are distinct arrays.
+            const auto status = InvertBlock<N, RowNormalization::MaximumMagnitude, N == 19>(
                 values + size_t(diag[row]) * N * N, output + row * N * N, &details);
             if (details.svd)
                 atomicAdd(record + 5, 1);

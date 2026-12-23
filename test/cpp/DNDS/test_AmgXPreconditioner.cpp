@@ -13,6 +13,58 @@
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 
+TEST_CASE("Width 19 keeps the same filtered inverse across the sparse replay threshold")
+{
+    constexpr int width = 19, block = width * width, rows = 263;
+    const auto device = R::Device::CUDA(0);
+    const auto context = R::ExecutionContext::CUDA(0);
+    for (const int rejected : {0, 1, 128, 129})
+    {
+        CAPTURE(rejected);
+        R::Array<int> diagonal(R::RowLayout::Dense(rows, 1));
+        R::Array<double> input(R::RowLayout::Dense(rows * block, 1));
+        {
+            auto d = diagonal.Write();
+            auto a = input.Write();
+            for (int row = 0; row < rows; ++row)
+            {
+                d.View()(row, 0) = rows - 1 - row;
+                const bool singular = row % 2 == 0 && row / 2 < rejected;
+                for (int k = 0; k < block; ++k)
+                    a.View()((rows - 1 - row) * block + k, 0) = k % (width + 1) == 0 && !(singular && k == block - 1) ? 2.0 : 0.0;
+            }
+        }
+        const auto d = diagonal.To(device);
+        const auto a = input.To(device);
+        R::Array<double> output(R::RowLayout::Dense(rows * block, 1), device);
+        DNDS::Algebra::GuardedAmgXInverseStatistics stats;
+        {
+            const auto dr = d.Read(context);
+            const auto ar = a.Read(context);
+            auto x = output.Write(context);
+            REQUIRE(DNDS::Algebra::ComputeGuardedAmgXBlockInverse(rows, width, dr.View().data, ar.View().data,
+                                                                  x.View().data, &stats) == 0);
+        }
+        CHECK(stats.fallbackBlocks == rejected);
+        CHECK(stats.svdBlocks == rejected);
+        CHECK(stats.truncatedModes == rejected);
+        CHECK(stats.failedRow == -1);
+        const auto host = output.To(R::Device::Host());
+        const auto x = host.Read();
+        bool correct = true;
+        for (int row = 0; row < rows; ++row)
+        {
+            const bool singular = row % 2 == 0 && row / 2 < rejected;
+            for (int k = 0; k < block; ++k)
+            {
+                const double expected = k % (width + 1) == 0 && !(singular && k == block - 1) ? .5 : 0.;
+                correct &= std::abs(x.View()(row * block + k, 0) - expected) < 1e-13;
+            }
+        }
+        CHECK(correct);
+    }
+}
+
 TEST_CASE("Guarded Gauss-Jordan replays exceptional original diagonals")
 {
     const auto device = R::Device::CUDA(0);
