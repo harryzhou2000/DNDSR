@@ -11,7 +11,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : scenario == 0 ? T::Solid::Low
                                                                                                  : T::Solid::None,
                                     dim - 1, false, false, scenario == 0 ? 2 : 0);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             if (!scenario)
                 T::CheckTwoActiveSizes(fixture);
             for (bool acm : {false, true})
@@ -157,7 +157,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : scenario == 0 ? T::Solid::Low
                                                                                                  : T::Solid::None,
                                     dim - 1, false, false, scenario ? 0 : 2);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto settings = T::Settings(g, true);
             const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                           T::C::EquationSystem::Resolve(settings.equation));
@@ -213,7 +213,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : scenario == 0 ? T::Solid::Low
                                                                                                  : T::Solid::None,
                                     dim - 1, false, false, scenario ? 0 : 2);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto settings = T::Settings(g, false);
             const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                           T::C::EquationSystem::Resolve(settings.equation));

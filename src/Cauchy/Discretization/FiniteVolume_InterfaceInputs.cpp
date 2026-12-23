@@ -132,8 +132,9 @@ namespace DNDS::Cauchy
                     continue;
                 const auto parents = mesh.FaceCells(range.face);
                 const index cell = range.cell;
-                const int side = parents[0] == cell ? 0 : 1;
-                DNDS_check_throw_info(cell >= 0 && cell < mesh.ownedCells && parents[side] == cell,
+                const index leaf = source.numbering->CellToLeaf(cell);
+                const int side = parents[0] == leaf ? 0 : 1;
+                DNDS_check_throw_info(leaf >= 0 && leaf < mesh.ownedCells && parents[side] == leaf,
                                       "boundary snapshot requires the owned receiver");
                 auto normal = mesh.FaceGeometry(range.face).normal;
                 if (side)

@@ -7,9 +7,9 @@
 namespace CartesianReconstructionAMGTest
 {
     Projected Project(const S::Geometry &geometry, const std::vector<S::CellOperator> &raw,
-                      const Matrix &means, const std::vector<I> &material)
+                      const Matrix &means, const std::vector<I> &material, I modes)
     {
-        const I owned = geometry.physical.owned, modes = raw.empty() ? (geometry.physical.dim == 2 ? 2 : 3) : raw.front().matrix.rows();
+        const I owned = geometry.physical.owned;
         Projected result{std::vector<std::map<I, Matrix>>(size_t(owned)), Matrix::Zero(owned, Components * modes)};
         for (I cell = 0; cell < owned; ++cell)
         {
@@ -51,7 +51,7 @@ namespace CartesianReconstructionAMGTest
             material.resize(geometry.physical.centers.size());
             std::iota(material.begin(), material.end(), I(0));
         }
-        projected = Project(geometry, raw, means, material);
+        projected = Project(geometry, raw, means, material, plan.NRecDOF());
         S::Upload(mean, S::Poison(geometry, means).topRows(metrics.NumCellProc()));
         S::Upload(input, S::Poison(geometry, coefficients).topRows(metrics.NumCellProc()));
         auto bc = boundary.values.Write();
@@ -185,7 +185,8 @@ namespace CartesianReconstructionAMGTest
                 Matrix held(output.RowCount(), output.Layout().Width());
                 for (I row = 0; row < held.rows(); ++row)
                     for (I col = 0; col < held.cols(); ++col) held(row, col) = write.View()(row, col);
-                CHECK_THROWS(F::CPU::BuildCartesianReconstructionAMGDefect(geometry, means.View(), write.View().ConstView(), boundary.View(), write.View()));
+                if (output.RowCount())
+                    CHECK_THROWS(F::CPU::BuildCartesianReconstructionAMGDefect(geometry, means.View(), write.View().ConstView(), boundary.View(), write.View()));
                 auto wrong = write.View(); --wrong.rows;
                 CHECK_THROWS(F::CPU::BuildCartesianReconstructionAMGDefect(geometry, means.View(), input.View(), boundary.View(), wrong));
                 if (geometry.boundaryFaces.RowCount())

@@ -43,6 +43,7 @@ namespace DNDS::Geom
     class MeshFacade;
     namespace Cartesian
     {
+        class CartesianCellNumbering;
         template <int dim>
         class CartesianCellSpace;
         template <int dim>
@@ -320,6 +321,8 @@ namespace DNDS::CFV
         std::vector<CellQuadratureRequest> cellQuadratures;
         /// Settled CPU activity preserves all material rows and original face slots.
         std::shared_ptr<const Geom::TreeOverset::ActiveCellFaces> activity;
+        /// Optional prebuilt support shared by all operators of a moving step.
+        std::shared_ptr<const Geom::Cartesian::CartesianCellNumbering> cartesianNumbering;
         int interfaceZone = 0;
     };
 
@@ -445,6 +448,7 @@ namespace DNDS::CFV
         int FaceIntegrationOrder() const;
         bool Axisymmetric() const;
         const Geom::EntitySpace &Cells() const;
+        const Geom::Cartesian::CartesianCellNumbering &CartesianNumbering() const;
         const Algebra::DofSpace &Space() const;
         /// Preparation/transfer policy shared by this immutable plan's halos.
         /// Does not change mesh numbering, numerical collectives or access checks.

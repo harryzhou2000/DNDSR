@@ -2,6 +2,7 @@
 #include "CartesianGradientFixture.hpp"
 #include "CFV/Plans/CellPolynomialSampling.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "../Geom/NativeMeshOverlapFixture.hpp"
 #include "../Geom/NativePeriodicFixtures.hpp"
@@ -105,6 +106,8 @@ namespace
         C::CartesianSolidMask<2> solid;
         P::Geometry physical;
         std::vector<uint8_t> active;
+        std::vector<uint8_t> leafActive;
+        std::vector<I> leafToCell, cellToLeaf;
         Fixture(D::SfcOrdering order, bool adaptive, bool rotated, bool holes, unsigned level = 2)
             : space(Build(order, adaptive, rotated, level)), solid(Mask(space, holes)), physical(P::MakeGeometry(space))
         {
@@ -126,6 +129,33 @@ namespace
                 for (auto &face : physical.cells[size_t(cell)])
                     if (face.other != DNDS::UnInitIndex && !active[size_t(face.other)])
                         face.other = DNDS::UnInitIndex, face.zone = 23;
+            leafActive = active;
+            leafToCell.assign(active.size(), DNDS::UnInitIndex);
+            for (I leaf = 0; leaf < I(active.size()); ++leaf)
+                if (active[size_t(leaf)])
+                {
+                    leafToCell[size_t(leaf)] = I(cellToLeaf.size());
+                    cellToLeaf.push_back(leaf);
+                }
+            P::Geometry compact;
+            compact.dim = physical.dim;
+            compact.axes = physical.axes;
+            compact.faces = physical.faces;
+            for (const auto leaf : cellToLeaf)
+            {
+                compact.centers.push_back(physical.centers[size_t(leaf)]);
+                compact.side.push_back(physical.side[size_t(leaf)]);
+                if (leaf < physical.owned)
+                {
+                    ++compact.owned;
+                    compact.cells.push_back(physical.cells[size_t(leaf)]);
+                    for (auto &face : compact.cells.back())
+                        if (face.other != DNDS::UnInitIndex)
+                            face.other = leafToCell[size_t(face.other)];
+                }
+            }
+            physical = std::move(compact);
+            active.assign(cellToLeaf.size(), 1);
         }
         static C::CartesianCellSpace<2> Build(D::SfcOrdering order, bool adaptive, bool rotated, unsigned level)
         {
@@ -198,7 +228,12 @@ namespace
         options.axisymmetric = true;
         options.facePenaltyDistances = true;
         options.cellQuadratures.push_back({6, true, true, true});
-        return F::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.solid, options);
+        const auto metrics = F::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.solid, options);
+        CHECK(metrics.NumCell() == fixture.physical.owned);
+        CHECK(metrics.NumCellProc() == I(fixture.cellToLeaf.size()));
+        for (I leaf = 0; leaf < I(fixture.leafToCell.size()); ++leaf)
+            CHECK(metrics.CartesianNumbering().LeafToCell(leaf) == fixture.leafToCell[size_t(leaf)]);
+        return metrics;
     }
     F::ReconstructionSettings Settings(int degree)
     {
@@ -607,14 +642,14 @@ namespace
         const std::array<std::array<int, 2>, 4> edge{{{3, 0}, {1, 2}, {0, 1}, {2, 3}}};
         for (I cell = 0; cell < view.ownedCells; ++cell)
         {
-            if (!fixture.active[size_t(cell)])
+            if (!fixture.leafActive[size_t(cell)])
                 continue;
             const auto key = view.CellKey(cell);
             REQUIRE(key.level == 2);
             const I step = I(1) << (view.height - key.level);
             const I x = key.anchor[0] / step, y = key.anchor[1] / step;
             cones.push_back({node(x, y), node(x + 1, y), node(x + 1, y + 1), node(x, y + 1)});
-            for (const auto &face : fixture.physical.cells[size_t(cell)])
+            for (const auto &face : fixture.physical.cells[size_t(fixture.leafToCell[size_t(cell)])])
                 if (face.other == DNDS::UnInitIndex)
                 {
                     boundaries.push_back({cones.back()[size_t(edge[size_t(face.side)][0])],

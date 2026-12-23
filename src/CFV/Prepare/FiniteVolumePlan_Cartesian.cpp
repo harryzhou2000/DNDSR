@@ -46,12 +46,12 @@ namespace DNDS::CFV
         }
         template <int dim>
         std::shared_ptr<Detail::FiniteVolumeData> CartesianMetrics(const Geom::Cartesian::CartesianCellSpace<dim> &space,
-                                                                   const FiniteVolumeMetricOptions &options,
+                                                                   FiniteVolumeMetricOptions options,
                                                                    const Geom::Cartesian::CartesianSolidMask<dim> *suppliedSolid = nullptr)
         {
             auto stage = options.progress.Stage("FV/CartesianMetrics");
             const auto communication = space.Mesh().Topology().Context()->WithPreflight(options.collectivePreflight);
-            Geom::Setup::AgreeControl(communication, std::array<uint64_t, 1>{bool(suppliedSolid)});
+            Geom::Setup::AgreeControl(communication, std::array<uint64_t, 3>{bool(suppliedSolid), bool(options.activity), bool(options.cartesianNumbering)});
             communication->LocalStage([&]
                                       {
                 space.ValidateFor(space.Mesh());
@@ -64,6 +64,15 @@ namespace DNDS::CFV
             // This is a matching collective outside LocalStage. Even the
             // all-fluid Cartesian path has one authoritative Geom mask.
             const auto solid = suppliedSolid ? *suppliedSolid : Geom::Cartesian::CartesianSolidMask<dim>::Prepare(space, {});
+            const auto &materialFaces = options.activity ? *options.activity : solid.Faces();
+            communication->LocalStage([&]
+                                      {
+                materialFaces.Validate();
+                DNDS_check_throw_info(materialFaces.Cells().SameOrder(space.Cells()) && materialFaces.GetDevice() == R::Device::Host(),
+                                      "Cartesian activity must use the material leaf order"); });
+            if (!options.cartesianNumbering)
+                options.cartesianNumbering = std::make_shared<Geom::Cartesian::CartesianCellNumbering>(
+                    Geom::Cartesian::CartesianCellNumbering::Build(materialFaces));
             std::shared_ptr<Detail::FiniteVolumeData> data;
             communication->LocalStage([&]
                                       {
@@ -80,7 +89,9 @@ namespace DNDS::CFV
                 // numerical state on Cartesian meshes, not this metric owner.
                 DNDS_check_throw_info(space.Mesh().GetDevice() == R::Device::Host(), "construct Cartesian FV metrics on the host, then place the plan");
                 space.ValidateFor(space.Mesh());
-                const auto read = space.Mesh().AcquireRead();
+                const auto projected = Geom::Cartesian::CartesianActiveSpace<dim>::Build(space, *options.cartesianNumbering);
+                const auto numericalFaces = materialFaces.Project(*options.cartesianNumbering);
+                const auto read = projected.AcquireRead();
                 const auto mesh = read.View();
                 if (options.axisymmetric)
                 {
@@ -96,7 +107,7 @@ namespace DNDS::CFV
                             std::abs(mesh.root.side * mesh.root.axes[1][axis]) < 1e-12,
                             "axisymmetric periodic transforms must preserve radius=y");
                 }
-                const auto activityRead = (options.activity ? *options.activity : solid.Faces()).AcquireRead();
+                const auto activityRead = numericalFaces.AcquireRead();
                 const CartesianNumericalTopologyView<dim> numerical{mesh, activityRead.View(), false};
                 numerical.ValidateDevice(R::Device::Host());
                 IndexBounds::Cast<LocalIndex>(mesh.localCells, "CFV Cartesian cell slots");
@@ -179,7 +190,9 @@ namespace DNDS::CFV
                         }
                     }
                 }
-                data = std::make_shared<Detail::FiniteVolumeData>(space, solid, options, std::move(faceRule), std::move(cellRule), mesh.localFaces, communication);
+                if (options.activity)
+                    options.activity = std::make_shared<const Geom::TreeOverset::ActiveCellFaces>(numericalFaces);
+                data = std::make_shared<Detail::FiniteVolumeData>(projected, numericalFaces, solid, options, std::move(faceRule), std::move(cellRule), mesh.localFaces, communication);
                 std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).hasFacePenaltyDistances = options.facePenaltyDistances;
                 std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).axisymmetric = options.axisymmetric;
                 std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).cellJacobianRange = cellJacobianRange;
@@ -200,13 +213,13 @@ namespace DNDS::CFV
             const auto space = data.space;
             DNDS_check_throw_info(space.Mesh().GetDevice() == R::Device::Host(),
                                   "prepare Cartesian face dependencies before device placement");
-            const auto read = space.Mesh().AcquireRead();
+            const auto read = data.projected.AcquireRead();
             const auto view = read.View();
             const auto solid = data.solid;
-            const auto activity = solid.Faces().AcquireRead();
+            const auto activity = data.numericalFaces.AcquireRead();
             const CartesianNumericalTopologyView<dim> numerical{view, activity.View(), false};
             Geom::EntityWorkPartition::DependencyRows dependencies{
-                space.Cells(), std::vector<std::vector<index>>(size_t(view.ownedCells))};
+                data.projected.Numbering().Cells(), std::vector<std::vector<index>>(size_t(view.ownedCells))};
             for (index cell = 0; cell < view.ownedCells; ++cell)
                 for (const auto &incidence : numerical.activeFaces.CellFaces(cell))
                 {
@@ -217,9 +230,8 @@ namespace DNDS::CFV
                         dependencies.rows[size_t(cell)].push_back(other);
                     }
                 }
-            // Hole rows have no input dependencies. Keep the common full-row
-            // partition contract; numerical operators filter their eligibility.
-            return Geom::EntityWorkPartition::Build(space.Cells(), {dependencies}, solid.Publication(),
+            // Only moving support can include temporary non-equation rows.
+            return Geom::EntityWorkPartition::Build(data.projected.Numbering().Cells(), {dependencies}, solid.Publication(),
                                                     [space, solid]
                                                     { space.ValidateFor(space.Mesh()); solid.ValidateFor(space); });
         }
@@ -272,7 +284,7 @@ namespace DNDS::CFV
             // Equal extents alone cannot justify reusing a time-method field.
             solid.ValidateFor(source->space);
             updated = std::make_shared<Detail::FiniteVolumeData>(*_data);
-            std::get<Payload>(updated->payload).solid = solid;
+            std::get<Payload>(updated->payload).SetSolid(solid, solid.Faces().Project(source->projected.Numbering()));
             updated->workPartition.reset(); });
         return FiniteVolumePlan(std::move(updated));
     }
@@ -290,6 +302,12 @@ namespace DNDS::CFV
                 return Geom::MeshFacade(payload.space); }, _data->payload);
     }
     bool FiniteVolumePlan::IsCartesian() const { return !_data->IsUnstructured(); }
+    const Geom::Cartesian::CartesianCellNumbering &FiniteVolumePlan::CartesianNumbering() const
+    {
+        DNDS_check_throw_info(_data && IsCartesian() && _data->options.cartesianNumbering,
+                              "Cartesian numbering requires a prepared tree plan");
+        return *_data->options.cartesianNumbering;
+    }
     bool FiniteVolumePlan::SameNumericalDomain(const FiniteVolumePlan &other) const
     {
         Validate();

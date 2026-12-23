@@ -21,7 +21,12 @@ namespace DNDS::CFV
             data->metrics = data->metrics->Placed(device, context);
         if (data->sampling)
             data->sampling = data->sampling->Placed(device, context);
+        data->donorCells = data->donorCells.To(device, context);
+#if DNDS_CFV_LOCAL_IDX_WIDTH == 64
+        data->cells = data->donorCells;
+#else
         data->cells = data->cells.To(device, context);
+#endif
         data->points = data->points.To(device, context);
         return DistributedInterfaceSamplingPlan(std::move(data));
     }

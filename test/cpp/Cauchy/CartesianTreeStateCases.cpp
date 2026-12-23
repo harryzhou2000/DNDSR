@@ -11,7 +11,7 @@ namespace
             T::Fixture<dim> fixture(scenario == 0, scenario == 2 ? T::Solid::All : scenario == 0 ? T::Solid::Low
                                                                                                  : T::Solid::None,
                                     dim - 1, false, false, scenario == 0 ? 2 : 0);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             if (!scenario)
                 T::CheckTwoActiveSizes(fixture);
             for (bool acm : {false, true})
@@ -20,6 +20,23 @@ namespace
                 const auto settings = T::Settings(g, acm);
                 const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                               T::C::EquationSystem::Resolve(settings.equation));
+                // Check the published numbering against the independently
+                // classified material leaves, including excluded holes.
+                const auto &numbering = host.PreparedGeometry().CartesianNumbering();
+                T::I expectedCell = 0;
+                for (T::I leaf = 0; leaf < T::I(fixture.geometry.active.size()); ++leaf)
+                {
+                    const auto cell = numbering.LeafToCell(leaf);
+                    if (fixture.geometry.active[size_t(leaf)])
+                    {
+                        REQUIRE(cell == expectedCell);
+                        CHECK(numbering.CellToLeaf(cell) == leaf);
+                        ++expectedCell;
+                    }
+                    else
+                        CHECK(cell == DNDS::UnInitIndex);
+                }
+                CHECK(expectedCell == host.Metrics().NumCellProc());
                 {
                     const auto read = host.Metrics().AcquireRead();
                     read.VisitCells([&](const auto &cells)
@@ -108,7 +125,7 @@ namespace
     void Initialization()
     {
         T::Fixture<dim> fixture(true, T::Solid::Low, dim - 1, true);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         for (bool acm : {false, true})
         {
             auto settings = T::Settings(g, acm);
@@ -157,7 +174,7 @@ namespace
     void Profiles()
     {
         T::Fixture<dim> fixture(true, T::Solid::Low, dim - 1, true);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         const auto settings = T::Settings(g, false);
         const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                       T::C::EquationSystem::Resolve(settings.equation));

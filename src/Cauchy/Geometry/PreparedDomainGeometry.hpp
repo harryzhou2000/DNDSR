@@ -4,6 +4,7 @@
 
 #include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "Geom/Cartesian/SourceMotion.hpp"
 #include <optional>
 #include <variant>
@@ -22,6 +23,7 @@ namespace DNDS::Cauchy
     {
         Geom::Cartesian::CartesianCellSpace<dim> space;
         Geom::Cartesian::CartesianSolidMask<dim> solid;
+        std::shared_ptr<const Geom::Cartesian::CartesianCellNumbering> numbering{};
     };
 
     /// Prepared host geometry retained independently of numerical placement.
@@ -63,6 +65,11 @@ namespace DNDS::Cauchy
         /// transfers, searches or synchronization. Source validation callbacks
         /// obey the corresponding Geom pure-local readiness contract.
         bool IsCurrent() const;
+        /// Explicit collective on the domain communicator. Pure geometry
+        /// operations and constructors never create a numerical halo.
+        PreparedDomainGeometry PrepareNumericalSpace() const;
+        PreparedDomainGeometry WithCartesianNumbering(const Geom::Cartesian::CartesianCellNumbering &numbering) const;
+        const Geom::Cartesian::CartesianCellNumbering &CartesianNumbering() const;
         PreparedDomainGeometry WithActivity(Geom::TreeOverset::ActiveCellFaces active, int interfaceZone,
                                             std::optional<Runtime::Array<uint32_t>> age = {}) const;
         const auto &BackgroundAge() const { return _backgroundAge; }

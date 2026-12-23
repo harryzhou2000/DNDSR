@@ -22,7 +22,7 @@ namespace DNDS::CFV
 
         static CartesianPointGeometryView From(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh)
         {
-            return {mesh.cellKeys, mesh.faceCells, mesh.parentMaps, mesh.root, mesh.height,
+            return {mesh.NumericalKeys(), mesh.faceCells, mesh.parentMaps, mesh.root, mesh.height,
                     mesh.ownedCells, mesh.localCells, mesh.ownedFaces, mesh.localFaces, mesh.publicationIdentity};
         }
         void ValidateDevice(Runtime::Device device) const

@@ -7,6 +7,7 @@
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/IO/VTKHDFOutput.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
+#include <limits>
 
 namespace DNDS::Cauchy
 {
@@ -18,6 +19,8 @@ namespace DNDS::Cauchy
         std::optional<Geom::MeshReadAccess> read;
         std::variant<std::monostate, Geom::Cartesian::CartesianTreeMesh<2>, Geom::Cartesian::CartesianTreeMesh<3>> tree;
         R::Array<uint8_t> holes;
+        // Output snapshots retain this map independently of later geometry publications.
+        std::vector<index> leafToCell;
         Geom::VTKHDFArrayList cellArrays;
         MPI_Comm sourceCommunicator = MPI_COMM_NULL;
         bool includeHoles, hasForegroundMask = false;
@@ -69,12 +72,21 @@ namespace DNDS::Cauchy
                 {
                     tree = source.space.Mesh();
                     const index rows = source.space.Mesh().Topology().OwnedCount();
-                    DNDS_check_throw_info(fields.RowCount() == rows, "Cartesian visualization volume field shape differs");
+                    DNDS_check_throw_info(source.numbering && fields.RowCount() == source.numbering->Cells().NumOwned(),
+                                          "Cartesian visualization volume field shape differs");
+                    leafToCell.resize(size_t(rows));
                     holes = R::Array<uint8_t>(R::RowLayout::Dense(rows, 1));
                     const auto solidRead = (geometry.Activity() ? *geometry.Activity() : source.solid.Faces()).AcquireRead();
                     const auto solid = solidRead.HostView();
                     auto holeWrite = holes.Write();
-                    for (index row = 0; row < rows; ++row) holeWrite.View()(row, 0) = !solid.IsActive(row);
+                    for (index row = 0; row < rows; ++row)
+                    {
+                        const auto cell = source.numbering->LeafToCell(row);
+                        leafToCell[size_t(row)] = cell;
+                        holeWrite.View()(row, 0) = !solid.IsActive(row);
+                        DNDS_check_throw_info(!solid.IsActive(row) || (cell >= 0 && cell < fields.RowCount()),
+                                              "active output leaf has no owned numerical cell");
+                    }
                     // Output-only scalar arrays, detached on the controller.
                     // They never become numerical per-cell metric storage.
                     const auto valueRead = fields.Read();
@@ -82,7 +94,12 @@ namespace DNDS::Cauchy
                     {
                         R::Array<real> column(R::RowLayout::Dense(rows, 1));
                         auto write = column.Write();
-                        for (index row = 0; row < rows; ++row) write.View()(row, 0) = valueRead.View()(row, field);
+                        for (index row = 0; row < rows; ++row)
+                        {
+                            const auto cell = leafToCell[size_t(row)];
+                            write.View()(row, 0) = !holeWrite.View()(row, 0) && cell >= 0
+                                                       ? valueRead.View()(cell, field) : std::numeric_limits<real>::quiet_NaN();
+                        }
                         cellArrays.emplace_back(names[size_t(field)], std::move(column));
                     }
                 } });
@@ -125,11 +142,17 @@ namespace DNDS::Cauchy
             const auto rows = read.View<R::TableRows>();
             for (index j = 0; j < rows.Width(); ++j)
             {
-                R::Array<real> column(R::RowLayout::Dense(rows.RowCount(), 1));
+                R::Array<real> column(R::RowLayout::Dense(index(data.leafToCell.size()), 1));
                 auto write = column.Write();
                 const auto dest = write.View();
-                for (index i = 0; i < rows.RowCount(); ++i)
-                    dest(i, 0) = rows(i, j);
+                const auto holes = data.holes.Read();
+                for (index i = 0; i < index(data.leafToCell.size()); ++i)
+                {
+                    const auto cell = data.leafToCell[size_t(i)];
+                    dest(i, 0) = !holes.View()(i, 0) && cell >= 0
+                                     ? rows(cell, j)
+                                     : std::numeric_limits<real>::quiet_NaN();
+                }
                 data.cellArrays.emplace_back(frame.cellNames[j], std::move(column));
             }
         }

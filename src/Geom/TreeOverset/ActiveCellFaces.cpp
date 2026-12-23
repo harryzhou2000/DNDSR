@@ -1,4 +1,5 @@
 #include "ActiveCellFaces.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include <algorithm>
 
@@ -130,6 +131,69 @@ namespace DNDS::Geom::TreeOverset
                 [&](size_t row, auto out) { std::copy(faces.begin()+offsets[row], faces.begin()+offsets[row+1], out.begin()); });
             result->receivers = Runtime::BuildArrayRows<ActiveFaceReceiver>(receivers.size(), [](size_t) { return size_t(1); },
                 [&](size_t row, auto out) { out[0] = receivers[row]; }, 1); });
+        return ActiveCellFaces(std::move(result));
+    }
+
+    ActiveCellFaces ActiveCellFaces::Project(const Cartesian::CartesianCellNumbering &numbering) const
+    {
+        Validate();
+        DNDS_check_throw_info(GetDevice() == Runtime::Device::Host(), "active-face projection requires host placement");
+        DNDS_check_throw_info(Cells().SameOrder(numbering.Leaves()), "active faces and numbering have different leaf order");
+        if (Cells().SameOrder(numbering.Cells()))
+            return *this;
+        const auto source = AcquireRead();
+        const auto view = source.HostView();
+        const auto &cells = numbering.Cells();
+        for (index leaf = 0; leaf < view.localCells; ++leaf)
+            DNDS_check_throw_info(!view.IsActive(leaf) || numbering.LeafToCell(leaf) != UnInitIndex,
+                                  "active cell is excluded from compact numbering");
+        auto result = std::make_shared<State>(cells, _state->geometry, _state->masks,
+                                              [sourceState = _state, numbering]()
+                                              {
+                                                  sourceState->cells.Validate();
+                                                  sourceState->validate();
+                                                  numbering.Leaves().Validate();
+                                                  numbering.Cells().Validate();
+                                              });
+        // Activity is unchanged by a projection. Numerical order has its
+        // own identity (cells), checked independently by consumers such as pMG.
+        result->identity = _state->identity;
+        std::vector<index> owned;
+        std::vector<ActiveFaceReceiver> receivers;
+        std::vector<std::vector<ActiveFaceIncidence>> rows(size_t(cells.NumOwned()));
+        std::vector<uint8_t> flags(size_t(cells.NumLocal()));
+        for (index cell = 0; cell < cells.NumLocal(); ++cell)
+        {
+            const auto leaf = numbering.CellToLeaf(cell);
+            flags[size_t(cell)] = view.IsActive(leaf);
+            if (cell >= cells.NumOwned() || !flags[size_t(cell)])
+                continue;
+            DNDS_check_throw_info(leaf < view.ownedCells, "compact owned row maps to a ghost leaf");
+            owned.push_back(cell);
+            for (auto item : view.CellFaces(leaf))
+            {
+                if (item.kind == ActiveFaceKind::Neighbor)
+                {
+                    item.neighbor = numbering.LeafToCell(item.neighbor);
+                    DNDS_check_throw_info(item.neighbor != UnInitIndex, "active neighbor is excluded from compact numbering");
+                }
+                rows[size_t(cell)].push_back(item);
+                if (item.IsOverset())
+                    receivers.push_back({cell, item});
+            }
+        }
+        result->active = Runtime::BuildArrayRows<uint8_t>(flags.size(), [](size_t)
+                                                          { return size_t(1); }, [&](size_t row, auto out)
+                                                          { out[0] = flags[row]; }, 1);
+        result->owned = Runtime::BuildArrayRows<index>(owned.size(), [](size_t)
+                                                       { return size_t(1); }, [&](size_t row, auto out)
+                                                       { out[0] = owned[row]; }, 1);
+        result->faces = Runtime::BuildArrayRows<ActiveFaceIncidence>(rows.size(), [&](size_t row)
+                                                                     { return rows[row].size(); }, [&](size_t row, auto out)
+                                                                     { std::copy(rows[row].begin(), rows[row].end(), out.begin()); });
+        result->receivers = Runtime::BuildArrayRows<ActiveFaceReceiver>(receivers.size(), [](size_t)
+                                                                        { return size_t(1); }, [&](size_t row, auto out)
+                                                                        { out[0] = receivers[row]; }, 1);
         return ActiveCellFaces(std::move(result));
     }
 

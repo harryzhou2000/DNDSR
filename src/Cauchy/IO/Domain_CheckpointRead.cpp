@@ -106,6 +106,17 @@ namespace DNDS::Cauchy
             pressure.emplace(Runtime::ReadArray<index, Runtime::FixedRows<4>>(serializer, "pressure_components", mpi, shard));
         if (entries.count("overset_activity"))
             activity.emplace(Runtime::ReadArray<index>(serializer, "overset_activity", mpi, shard));
+        std::optional<Runtime::Array<index>> archivedLeafIds, archivedLeafActivity;
+        DNDS_check_throw_info(bool(entries.count("overset_leaf_ids")) == bool(entries.count("overset_leaf_activity")),
+                              "incomplete overset leaf history");
+        if (entries.count("overset_leaf_ids"))
+        {
+            const auto total = StoredRows(serializer, "overset_leaf_ids");
+            const auto range = EvenSplitRange(mpi.rank, mpi.size, total);
+            const Serializer::ArrayGlobalOffset leafShard{range.second - range.first, range.first};
+            archivedLeafIds.emplace(Runtime::ReadArray<index, Runtime::FixedRows<1>>(serializer, "overset_leaf_ids", mpi, leafShard));
+            archivedLeafActivity.emplace(Runtime::ReadArray<index>(serializer, "overset_leaf_activity", mpi, leafShard));
+        }
         if (!meansOnly && entries.count("last_accepted_dt"))
             serializer->ReadReal("last_accepted_dt", lastDt);
         if (!meansOnly && entries.count("reconstruction_guess"))
@@ -213,7 +224,15 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(version == 6 ? meshEnvelope == 3 : (meshEnvelope == 1 || meshEnvelope == 2), "unsupported Cauchy mesh envelope");
         auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm);
         const auto targetIds = CellIds(*this);
-        const auto route = Runtime::BuildRowTransferById(context, ids, targetIds, true);
+        const bool cartesian = _problem.finiteVolume.Metrics().IsCartesian();
+        const auto rowFormat = metadata.is_object() ? metadata.value("cartesian_field_rows", std::string{}) : std::string{};
+        DNDS_check_throw_info(!cartesian || rowFormat.empty() || rowFormat == "compact_morton_v1",
+                              "unsupported Cartesian checkpoint field row format");
+        // Earlier Cartesian archives contain one numerical row per leaf. The
+        // validated full-tree envelope below binds Morton starts to leaf keys;
+        // select represented rows while requiring every target to exist.
+        const bool legacyDense = cartesian && rowFormat.empty();
+        const auto route = Runtime::BuildRowTransferById(context, ids, targetIds, !legacyDense);
         const auto transfer = [&](const auto &source, auto &destination)
         {
             using T = typename std::decay_t<decltype(source)>::value_type;
@@ -256,6 +275,38 @@ namespace DNDS::Cauchy
                     const auto a=left.BorrowRow(i),b=right.BorrowRow(i);
                     DNDS_check_throw_info(a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin()),
                                           "restart changes active cells or effective boundary roles");
+                } });
+        }
+        // Validate every leaf, including holes whose rows are absent from the
+        // numerical field route. This also checks dense legacy archives before
+        // allowing their extra field rows to be discarded.
+        if (activity && cartesian)
+        {
+            const bool leafSection = bool(archivedLeafIds);
+            DNDS_check_throw_info(leafSection || legacyDense, "compact checkpoint lacks overset leaf history");
+            auto leafIds = ids;
+            auto leafActivity = *activity;
+            if (leafSection)
+            {
+                leafIds = *archivedLeafIds;
+                leafActivity = *archivedLeafActivity;
+            }
+            const auto targetLeafIds = CellIds(*this, true);
+            const auto leafRoute = Runtime::BuildRowTransferById(context, leafIds, targetLeafIds, true);
+            const auto currentLeaves = OversetActivity(_problem.finiteVolume, true);
+            Runtime::Array<index> mapped(leafRoute.DestinationLayout(leafActivity.Layout()));
+            Runtime::PayloadPlan(leafRoute, leafActivity.Layout(), mapped.Layout(), Runtime::ElementSchema::For<index>())
+                .Bind(leafActivity, mapped, Runtime::TransferTransport::Direct, {Runtime::TransferMode::Transient, context, 0})
+                .Begin()
+                .Wait();
+            MPI::LocalStage(mpi, [&]
+                            {
+                auto left = currentLeaves->Read(), right = mapped.Read();
+                for (index i = 0; i < mapped.RowCount(); ++i)
+                {
+                    const auto a = left.BorrowRow(i), b = right.BorrowRow(i);
+                    DNDS_check_throw_info(a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin()),
+                                          "restart changes full-leaf activity, roles, or age");
                 } });
         }
         DNDS_check_throw_info(!pressure || _state.pressureComponents, "restart has an unexpected pressure graph");

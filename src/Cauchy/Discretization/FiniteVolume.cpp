@@ -71,8 +71,10 @@ namespace DNDS::Cauchy
             reconstruction = _data->reconstruction->Redistribute(metrics, transfer, policy, progress,
                                                                  _data->settings.execution.device == "cpu");
         auto destination = transfer.IsCartesian()
-                               ? transfer.VisitCartesian([](const auto &geometry)
-                                                         { return PreparedDomainGeometry(geometry.destinationSpace, geometry.destinationSolid); })
+                               ? transfer.VisitCartesian([&](const auto &geometry)
+                                                         { return PreparedDomainGeometry(geometry.destinationSpace, geometry.destinationSolid,
+                                                                                         _data->geometry.Immersed(), {}, _data->geometry.ImportedWall(),
+                                                                                         _data->geometry.PassiveSizing()); })
                                : PreparedDomainGeometry(transfer.Mesh().DestinationMesh());
         FiniteVolume result(std::move(destination), _data->settings, _data->equation, progress,
                             std::move(metrics), std::move(reconstruction), policy == CFV::DerivedDataPolicy::Migrate ? this : nullptr, &transfer);
@@ -155,6 +157,9 @@ namespace DNDS::Cauchy
                                   "LVR requires degree2/3 variational reconstruction");
             DNDS_check_throw_info(settings.numerics.viscousGradient == "primitive" || settings.numerics.viscousGradient == "polynomial",
                                   "unknown Cauchy viscous gradient scheme"); }, "invalid Cauchy finite-volume setup");
+        if (geometry.IsCartesian())
+            geometry = preparedMetrics ? geometry.WithCartesianNumbering(preparedMetrics->CartesianNumbering())
+                                       : geometry.PrepareNumericalSpace();
         auto data = std::make_shared<Data>(std::move(geometry), ResolveSweepOrdering(settings), equation, progress,
                                            std::move(preparedMetrics), std::move(preparedReconstruction));
         if (equation.HasRANS())

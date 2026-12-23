@@ -65,6 +65,8 @@ Cartesian/PreparedCartesianWall.cpp
 Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp
 Cartesian/CartesianSolidSnapshot.cpp
 Cartesian/CartesianActiveComponents.cpp
+Cartesian/CartesianCellNumbering.cpp
+Cartesian/CartesianActiveSpace.cpp
 IO/BoundaryCGNS.cpp
 IO/BoundaryArchive.cpp
 Elements/Elements.cpp

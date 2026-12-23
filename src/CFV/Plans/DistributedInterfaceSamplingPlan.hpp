@@ -6,6 +6,7 @@
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include "DNDS/Core/IndexBounds.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 
 namespace DNDS::CFV
 {
@@ -57,6 +58,7 @@ namespace DNDS::CFV
         {
             std::optional<FiniteVolumePlan> metrics;
             Geom::DistributedDonorPointRoute map;
+            Runtime::Array<index> donorCells;
             Runtime::Array<LocalIndex> cells;
             Runtime::Array<real> points;
             Runtime::RowTransferPlan returnRoute;
@@ -64,10 +66,10 @@ namespace DNDS::CFV
             Data(std::optional<FiniteVolumePlan> finiteVolume,
                  std::optional<VariationalReconstructionPlan> rec,
                  Geom::DistributedDonorPointRoute correspondence,
-                 Runtime::Array<LocalIndex> rows, Runtime::Array<real> locations, Runtime::RowTransferPlan route,
+                 Runtime::Array<index> donorRows, Runtime::Array<LocalIndex> rows, Runtime::Array<real> locations, Runtime::RowTransferPlan route,
                  Runtime::ExecutionContext execution)
                 : metrics(std::move(finiteVolume)),
-                  map(std::move(correspondence)), cells(std::move(rows)),
+                  map(std::move(correspondence)), donorCells(std::move(donorRows)), cells(std::move(rows)),
                   points(std::move(locations)), returnRoute(std::move(route))
             {
                 if (rec)
@@ -79,7 +81,12 @@ namespace DNDS::CFV
                         metrics = metrics->Placed(execution.device, execution);
                     if (sampling)
                         sampling = sampling->Placed(execution.device, execution);
+                    donorCells = donorCells.To(execution.device, execution);
+#if DNDS_CFV_LOCAL_IDX_WIDTH == 64
+                    cells = donorCells;
+#else
                     cells = cells.To(execution.device, execution);
+#endif
                     points = points.To(execution.device, execution);
                 }
                 DNDS_check_throw_info(!metrics || metrics->Device() == execution.device, "sampling plan placement differs from its donor metrics");
@@ -140,9 +147,12 @@ namespace DNDS::CFV
                 {
                     metrics->Validate();
                     geometryPin.emplace(metrics->AcquireRead(metrics->Device() == Runtime::Device::Host() ? Runtime::ExecutionContext::Host() : execution));
+                    const auto *numbering = metrics->IsCartesian() ? &metrics->CartesianNumbering() : nullptr;
                     DNDS_check_throw_info(
-                        map.DonorCells().SameOrder(metrics->Cells()),
+                        map.DonorCells().SameOrder(numbering ? numbering->Leaves() : metrics->Cells()),
                         "distributed interface and reconstruction mesh/order differ");
+                    DNDS_check_throw_info(!numbering || numbering->Cells().SameOrder(metrics->Cells()),
+                                          "distributed interface compact donor space differs from metrics");
                     if (reconstruction)
                     {
                         reconstruction->Validate();
@@ -153,15 +163,32 @@ namespace DNDS::CFV
                 }
                 // Extract shared immutable buffers before moving map: C++17
                 // does not order arguments to the Data constructor.
-#if DNDS_CFV_LOCAL_IDX_WIDTH == 64
-                auto cells = map.DonorQueryCells();
-#else
-                // Geometry owns the wide donor identities and the route.
-                // Narrow only the already routed local sampling addresses.
                 const auto &sourceCells = map.DonorQueryCells();
+                auto donorCells = sourceCells;
+                const auto *numbering = metrics && metrics->IsCartesian() ? &metrics->CartesianNumbering() : nullptr;
+                if (numbering && !numbering->IsIdentity())
+                {
+                    donorCells = Runtime::Array<index>(Runtime::RowLayout::Dense(sourceCells.RowCount(), 1));
+                    const auto source = sourceCells.Read();
+                    auto destination = donorCells.Write();
+                    for (index row = 0; row < sourceCells.RowCount(); ++row)
+                    {
+                        const index leaf = source.View()(row, 0);
+                        DNDS_check_throw_info(leaf >= 0 && leaf < numbering->Leaves().NumOwned(),
+                                              "interface donor leaf is not locally owned");
+                        const index cell = numbering->LeafToCell(leaf);
+                        DNDS_check_throw_info(cell >= 0 && cell < numbering->Cells().NumOwned(),
+                                              "interface donor leaf has no active numerical row");
+                        destination.View()(row, 0) = cell;
+                    }
+                }
+#if DNDS_CFV_LOCAL_IDX_WIDTH == 64
+                auto cells = donorCells;
+#else
+                // Narrow only after translating the routed owner-local leaf.
                 Runtime::Array<LocalIndex> cells(Runtime::RowLayout::Dense(sourceCells.RowCount(), 1));
                 {
-                    const auto source = sourceCells.Read();
+                    const auto source = donorCells.Read();
                     auto destination = cells.Write();
                     for (index row = 0; row < cells.RowCount(); ++row)
                         destination.View()(row, 0) = IndexBounds::Cast<LocalIndex>(
@@ -172,7 +199,7 @@ namespace DNDS::CFV
                 auto returnRoute = map.ReturnRoute();
                 _data = std::make_shared<Data>(
                     std::move(metrics), std::move(reconstruction), std::move(map),
-                    std::move(cells), std::move(points), std::move(returnRoute), execution); });
+                    std::move(donorCells), std::move(cells), std::move(points), std::move(returnRoute), execution); });
         }
         index Size() const { return _data->map.Size(); }
         Geom::DonorRouteIdentity GeometryIdentity() const { return _data->map.Identity(); }
@@ -182,6 +209,9 @@ namespace DNDS::CFV
             Validate();
         }
         Runtime::Device Device() const { return _data->cells.GetDevice(); }
+        /// Owner-local numerical rows, in geometric route order, for auxiliary
+        /// field and admissibility evaluation on the same execution device.
+        const Runtime::Array<index> &DonorCells() const { return _data->donorCells; }
         /// Explicit immutable setup placement; routing and identity are shared.
         /// Retains only the sampling cache, not a VR matrix/workspace owner.
         DistributedInterfaceSamplingPlan Placed(Runtime::Device, Runtime::ExecutionContext) const;

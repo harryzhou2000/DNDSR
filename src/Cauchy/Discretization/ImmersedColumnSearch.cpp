@@ -158,8 +158,10 @@ namespace DNDS::Cauchy
                             const auto hit=query.Intersection(key);
                             DNDS_check_throw_info(hit,"lost immersed ray interval");
                             const tPoint center=root.Sample(key,1u<<dim);
+                            const auto numeric=source.numbering->LeafToCell(cell);
+                            DNDS_check_throw_info(!active[cell] || numeric != UnInitIndex,"active wall station has no numerical cell");
                             back[peer].push_back(index(crossings.size()));
-                            crossings.push_back({v[0],real(Slot(cell)),hit->begin*v[7],hit->end*v[7],
+                            crossings.push_back({v[0],real(active[cell] ? Slot(numeric) : 0),hit->begin*v[7],hit->end*v[7],
                                                  center.x(),center.y(),center.z(),real(active[cell])});
                         });
                     } });
@@ -334,7 +336,7 @@ namespace DNDS::Cauchy
                 columnRows=ArrayOf(columns);
                 stationRows=ArrayOf(stations);
                 faceRows=ArrayOf(faces); });
-            R::RowTransferPlan route(context, source.space.Mesh().Topology().OwnedCount(), index(requests.size()), requests);
+            R::RowTransferPlan route(context, source.numbering->Cells().NumOwned(), index(requests.size()), requests);
             return {std::move(columnRows), std::move(stationRows), std::move(faceRows), std::move(route), index(sites.size()), remote};
         }
     }

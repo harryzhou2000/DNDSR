@@ -18,7 +18,7 @@ namespace DNDS::Cauchy
             topologyRead.emplace(metrics.AcquireTopologyRead());
         const auto metricRead = metrics.AcquireRead();
         std::optional<Geom::TreeOverset::ActiveCellFaces::Read> active;
-        if (geometry.Activity())
+        if (!metrics.IsCartesian() && geometry.Activity())
             active.emplace(geometry.Activity()->AcquireRead());
         const auto *eligible = metrics.OversetRows();
         const auto &coreCells = eligible ? eligible->core : partition.Core();
@@ -107,10 +107,19 @@ namespace DNDS::Cauchy
                     const auto face = row[slot];
                     if (topology.CellFaceOther(cell, face, slot) != UnInitIndex) continue;
                     auto &route = routing(face, 0);
+                    bool hole = false;
                     if constexpr (std::is_same_v<std::decay_t<decltype(topology)>, Geom::CellFaceIncidenceView>)
+                    {
                         route.zone = topology.GetFaceZone(face);
-                    else route.zone = topology.Incidence(cell, slot).zone;
-                    if (active && activeView.CellFaces(cell)[slot].kind == Geom::TreeOverset::ActiveFaceKind::OversetHole)
+                        hole = active && activeView.CellFaces(cell)[slot].kind == Geom::TreeOverset::ActiveFaceKind::OversetHole;
+                    }
+                    else
+                    {
+                        const auto incidence = topology.Incidence(cell, slot);
+                        route.zone = incidence.zone;
+                        hole = incidence.kind == Geom::TreeOverset::ActiveFaceKind::OversetHole;
+                    }
+                    if (hole)
                         route.internalInterfaceSide = topology.CellIsFaceBack(cell, face, slot) ? 0 : 1;
                     route.zoneSlot = zoneSlots.at(route.zone);
                     localZones.insert(route.zone);

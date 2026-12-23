@@ -21,11 +21,11 @@ namespace DNDS::Cauchy
     static std::shared_ptr<const DomainGeometryArchive> CaptureArchive(const Domain &domain, const MPIInfo &mpi)
     {
         const auto &fv = domain.Discretization();
-        // A regridded background cannot be recovered from the initial
-        // size specification. Its compact tree is accepted state. Material
-        // meshes retain the ordinary optional full-mesh policy.
+        // A regridded Cartesian tree cannot be recovered from the initial
+        // size specification. Its full leaf geometry is accepted state.
+        // Material meshes retain the optional full-mesh policy.
         const auto &geometry = fv.PreparedGeometry();
-        const bool needed = geometry.IsCartesian() && bool(geometry.Activity());
+        const bool needed = geometry.IsCartesian();
         const int count = MPI::AllreduceValue<MPI::Reduction::Sum>(int(needed || fv.Settings().checkpointFullMesh), mpi.comm);
         DNDS_check_throw_info(count == 0 || count == mpi.size, "checkpoint mesh storage option differs between ranks");
         if (!count)
@@ -69,6 +69,8 @@ namespace DNDS::Cauchy
         Json metadata{{"schema_version", 1}, {"mesh_envelope", 3}, {"flow", EquationMetadata(_problem.equation)}, {"reconstruction", _problem.finiteVolume.ReconstructionMetadata()}, {"time_method", snapshot.TimeMethod()}, {"history", history}, {"limited_vr_history", limitedVRHistory}, {"limited_vr_history_schema", 1}, {"frame", FrameMetadata(_problem.finiteVolume, snapshot.Time())}};
         metadata["restart_scope"] = latestIterate ? "latest_iterate" : "accepted_step";
         metadata["geometry_kind"] = _problem.finiteVolume.PreparedGeometry().IsCartesian() ? "cartesian" : "unstructured";
+        if (_problem.finiteVolume.PreparedGeometry().IsCartesian())
+            metadata["cartesian_field_rows"] = "compact_morton_v1";
         if (auto gauge = snapshot.PressureGauge())
             metadata["acm_pressure_mean"] = *gauge;
         metadata["update_policy"] = snapshot.UpdatePolicy();
@@ -85,6 +87,11 @@ namespace DNDS::Cauchy
             auto ids = CellIds(*this);
             auto envelope = DescribeMesh(*this);
             envelope.activity=OversetActivity(_problem.finiteVolume);
+            if (_problem.finiteVolume.PreparedGeometry().IsCartesian() && envelope.activity)
+            {
+                envelope.leafIds = CellIds(*this, true);
+                envelope.leafActivity = OversetActivity(_problem.finiteVolume, true);
+            }
             envelope.pressureComponents=_state.pressureComponents;
             envelope.archive = std::move(archive);
             result.emplace(PreparedCheckpoint(std::move(snapshot), std::move(metadata), std::move(ids),
@@ -93,6 +100,24 @@ namespace DNDS::Cauchy
             {
                 auto stats = _statistics->Archive();
                 result->AttachStatistics(std::move(stats.first), std::move(stats.second));
+            }
+            if (!latestIterate && _problem.finiteVolume.PreparedGeometry().IsCartesian())
+            {
+                const auto &geometry = _problem.finiteVolume.PreparedGeometry();
+                geometry.VisitSource([&](const auto &source)
+                {
+                    using Source = std::decay_t<decltype(source)>;
+                    if constexpr (!std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
+                    {
+                        const auto activeRead = (geometry.Activity() ? *geometry.Activity() : source.solid.Faces()).AcquireRead();
+                        const auto active = activeRead.HostView();
+                        std::vector<index> rows;
+                        for (index cell = 0; cell < source.numbering->Cells().NumOwned(); ++cell)
+                            if (active.IsActive(source.numbering->CellToLeaf(cell))) rows.push_back(cell);
+                        if (index(rows.size()) != source.numbering->Cells().NumOwned())
+                            result->SelectRows(rows);
+                    }
+                });
             } });
         return std::move(*result);
     }
@@ -190,6 +215,8 @@ namespace DNDS::Cauchy
         if (acceptedSnapshot.Reconstruction())
             metadata["reconstruction_storage"] = DescribeEquationStorage(*acceptedSnapshot.Reconstruction());
         metadata["geometry_kind"] = _problem.finiteVolume.PreparedGeometry().IsCartesian() ? "cartesian" : "unstructured";
+        if (_problem.finiteVolume.PreparedGeometry().IsCartesian())
+            metadata["cartesian_field_rows"] = "compact_morton_v1";
         if (auto gauge = acceptedSnapshot.PressureGauge())
             metadata["acm_pressure_mean"] = *gauge;
         const auto context = _execution.ComputeStream().Context();
@@ -239,6 +266,11 @@ namespace DNDS::Cauchy
             auto ids = CellIds(*this);
             auto envelope = DescribeMesh(*this);
             envelope.activity=OversetActivity(_problem.finiteVolume);
+            if (_problem.finiteVolume.PreparedGeometry().IsCartesian() && envelope.activity)
+            {
+                envelope.leafIds = CellIds(*this, true);
+                envelope.leafActivity = OversetActivity(_problem.finiteVolume, true);
+            }
             envelope.pressureComponents=_state.pressureComponents;
             envelope.archive = std::move(archive);
             result.emplace(PreparedCheckpoint(std::move(acceptedSnapshot), std::move(metadata), std::move(ids),

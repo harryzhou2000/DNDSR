@@ -5,6 +5,11 @@
 #include "ActiveCellFacesView.hpp"
 #include <functional>
 
+namespace DNDS::Geom::Cartesian
+{
+    class CartesianCellNumbering;
+}
+
 namespace DNDS::Geom::TreeOverset
 {
     /// Shared topology projection policy for an inactive interior neighbor.
@@ -73,6 +78,8 @@ namespace DNDS::Geom::TreeOverset
             InactiveBoundaryPolicy inactiveBoundary = {});
 
         void Validate() const;
+        /// Locally reindex a prepared projection into a retained compact order.
+        ActiveCellFaces Project(const Cartesian::CartesianCellNumbering &numbering) const;
         void ValidateFor(const EntitySpace &cells, const std::shared_ptr<const void> &geometry,
                          const std::shared_ptr<const void> &masks) const;
         const EntitySpace &Cells() const;

@@ -12,7 +12,7 @@ namespace
         settings.implicit.nIterCellSmoothScale = passes;
         const T::C::FiniteVolume host(T::C::PreparedDomainGeometry(fixture.space, fixture.mask), settings,
                                       T::C::EquationSystem::Resolve(settings.equation));
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         const auto &physical = g.physical;
         std::vector<double> initial(size_t(physical.owned), 1), expected(size_t(physical.owned), 1);
         auto oracle = host.Metrics().BuildField(1);

@@ -128,9 +128,14 @@ TEST_CASE("Cartesian real AMG providers skip poisoned solid physics and preserve
     REQUIRE(planar.geometry.parentOneWalls > 0);
     REQUIRE(planar.geometry.splitWalls > 0);
     Provider(planar, false);
+    auto planarUnion = T::Solid<2>(3, T::W::Profile::Power, true, false, T::S::SolidCase::Low,
+                                   T::P::D::SfcOrdering::Morton, true, MPI_COMM_SELF, true);
+    REQUIRE(std::count(planarUnion.geometry.active.begin(), planarUnion.geometry.active.end(), uint8_t(0)) > 0);
+    Provider(planarUnion, false);
     auto volume = T::Solid<3>(3, T::W::Profile::Manual, true, true, T::S::SolidCase::Low, T::P::D::SfcOrdering::Hilbert);
     Provider(volume, false);
-    auto allHole = T::Solid<3>(1, T::W::Profile::Manual, false, false, T::S::SolidCase::All, T::P::D::SfcOrdering::Morton);
+    auto allHole = T::Solid<3>(1, T::W::Profile::Manual, false, false, T::S::SolidCase::All,
+                               T::P::D::SfcOrdering::Morton, true, MPI_COMM_SELF, true);
     REQUIRE(std::count(allHole.geometry.active.begin(), allHole.geometry.active.end(), uint8_t(1)) == 0);
     Provider(allHole, false);
     auto constrained = T::Solid<2>(1, T::W::Profile::Manual, false, false, T::S::SolidCase::Low, T::P::D::SfcOrdering::Morton, false);

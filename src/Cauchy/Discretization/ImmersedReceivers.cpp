@@ -72,9 +72,10 @@ namespace DNDS::Cauchy
                     {
                         const auto &f=faces[j];
                         if (f.zone!=surface.Zone()) continue;
-                        const auto x=World(grid.CellCenter(f.cell));
-                        const auto patch=wall.stationary ? wall.stationary->Project(Geom::tPointConstMap(f.point.data()),2*grid.CellSide(f.cell),x).patch : index(-1);
-                        rows[f.cell].emplace_back(patch,index(j));
+                        const auto leaf=source.numbering->CellToLeaf(f.cell);
+                        const auto x=World(grid.CellCenter(leaf));
+                        const auto patch=wall.stationary ? wall.stationary->Project(Geom::tPointConstMap(f.point.data()),2*grid.CellSide(leaf),x).patch : index(-1);
+                        rows[leaf].emplace_back(patch,index(j));
                     }
                     for (size_t j=0;j<rule.size();++j)
                     {
@@ -174,7 +175,9 @@ namespace DNDS::Cauchy
                                 if (receiver<0 || key<best) {receiver=j;best=key;}
                             }
                             DNDS_check_throw_info(receiver>=0,"missing routed immersed receiver");
-                            sites.push_back({surface.Body(),cell,receiver,point,Geom::tPointConstMap(v+3),point-origin,
+                            const auto numeric=source.numbering->LeafToCell(cell);
+                            DNDS_check_throw_info(numeric != UnInitIndex,"immersed receiver has no numerical cell");
+                            sites.push_back({surface.Body(),numeric,receiver,point,Geom::tPointConstMap(v+3),point-origin,
                                              World(grid.CellCenter(cell)),v[6],grid.CellSide(cell),surface.Zone(),rank!=tree.Rank(),keysRead.View()(i,2)});
                         } });
             }
@@ -207,14 +210,17 @@ namespace DNDS::Cauchy
                     {
                         if (curvature.count(q.cell)) continue;
                         std::vector<std::pair<index,tPoint>> offsets;
-                        for (auto f:grid.CellFaces(q.cell))
+                        const auto leaf=source.numbering->CellToLeaf(q.cell);
+                        for (auto f:grid.CellFaces(leaf))
                         {
-                            const auto other=grid.OtherCell(q.cell,f);
+                            const auto other=grid.OtherCell(leaf,f);
                             if (other<0 || !active.IsActive(other) || grid.IsPeriodicFace(f)) continue;
-                            offsets.emplace_back(other,World(grid.CellCenter(other))-q.center);
+                            const auto numeric=source.numbering->LeafToCell(other);
+                            DNDS_check_throw_info(numeric != UnInitIndex,"active curvature neighbor has no numerical cell");
+                            offsets.emplace_back(numeric,World(grid.CellCenter(other))-q.center);
                         }
                         auto fit=ImmersedCurvature::Fit(dim,q.side,offsets);
-                        for (auto &entry:fit.entries) entry.side=grid.CellSide(entry.neighbor);
+                        for (auto &entry:fit.entries) entry.side=grid.CellSide(source.numbering->CellToLeaf(entry.neighbor));
                         curvature.emplace(q.cell,std::move(fit));
                     }
                 });

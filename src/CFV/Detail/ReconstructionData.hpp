@@ -11,6 +11,7 @@
 #include "Geom/Access/EntityWorkPartition.hpp"
 #include "Geom/Access/CellFaceIncidence.hpp"
 #include "Geom/Cartesian/CartesianCellSpace.hpp"
+#include "Geom/Cartesian/CartesianActiveSpace.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
 #include "Geom/TreeOverset/ActiveCellFaces.hpp"
 #include "Geom/Quadratures/QuadratureBase.hpp"
@@ -156,8 +157,11 @@ namespace DNDS::CFV::Detail
     template <int dim>
     struct CartesianFiniteVolumeData
     {
+        Geom::Cartesian::CartesianActiveSpace<dim> projected;
         Geom::Cartesian::CartesianCellSpace<dim> space;
         Geom::Cartesian::CartesianSolidMask<dim> solid;
+        Geom::TreeOverset::ActiveCellFaces numericalFaces;
+        Runtime::Array<Geom::Cartesian::SolidCellRecord> records;
         Runtime::Array<real> faceRule, cellRule;
         std::map<int, CellQuadrature> cellQuadratures;
         std::optional<WallDistanceSamples> wallDistance;
@@ -168,17 +172,37 @@ namespace DNDS::CFV::Detail
         index faces;
         UniformQuadratureView<LocalIndex> facePoints, cellPoints;
 
-        CartesianFiniteVolumeData(Geom::Cartesian::CartesianCellSpace<dim> source,
+        void SetSolid(Geom::Cartesian::CartesianSolidMask<dim> material, Geom::TreeOverset::ActiveCellFaces projectedFaces)
+        {
+            solid = std::move(material);
+            numericalFaces = std::move(projectedFaces);
+            const auto &numbering = projected.Numbering();
+            const auto read = solid.AcquireRead();
+            const auto source = read.View().records;
+            records = Runtime::BuildArrayRows<Geom::Cartesian::SolidCellRecord>(
+                size_t(numbering.Cells().NumLocal()), [](size_t)
+                { return size_t(1); },
+                [&](size_t row, auto out)
+                { out[0] = source(numbering.CellToLeaf(index(row)), 0); }, 1);
+            records.SetName("CFV/Cartesian/solidRecords", DNDS_ALLOCATION_SITE());
+        }
+        CartesianFiniteVolumeData(Geom::Cartesian::CartesianActiveSpace<dim> source,
                                   Geom::Cartesian::CartesianSolidMask<dim> activity,
+                                  Geom::TreeOverset::ActiveCellFaces projectedFaces,
                                   Runtime::Array<real> face, Runtime::Array<real> cell, index faceCount)
-            : space(std::move(source)), solid(std::move(activity)), faceRule(std::move(face)), cellRule(std::move(cell)), faces(faceCount),
+            : projected(std::move(source)), space(projected.LeafSpace()), solid(activity), numericalFaces(projectedFaces),
+              faceRule(std::move(face)), cellRule(std::move(cell)), faces(faceCount),
               facePoints(UniformQuadratureView<LocalIndex>::Create(faces, faceRule.RowCount(), space.Mesh().GetDevice())),
-              cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), space.Mesh().GetDevice())) {}
+              cellPoints(UniformQuadratureView<LocalIndex>::Create(projected.Numbering().Cells().NumLocal(), cellRule.RowCount(), space.Mesh().GetDevice()))
+        {
+            SetSolid(std::move(activity), std::move(projectedFaces));
+        }
         CartesianFiniteVolumeData(const CartesianFiniteVolumeData &source, Runtime::Device device, Runtime::ExecutionContext context)
-            : space(source.space.Placed(device, context)), solid(source.solid.Placed(device, context)), faceRule(source.faceRule.To(device, context)),
+            : projected(source.projected.Placed(device, context)), space(projected.LeafSpace()), solid(source.solid),
+              numericalFaces(source.numericalFaces.Placed(device, context)), records(source.records.To(device, context)), faceRule(source.faceRule.To(device, context)),
               cellRule(source.cellRule.To(device, context)), faces(source.faces),
               facePoints(UniformQuadratureView<LocalIndex>::Create(faces, faceRule.RowCount(), device)),
-              cellPoints(UniformQuadratureView<LocalIndex>::Create(space.Cells().NumLocal(), cellRule.RowCount(), device))
+              cellPoints(UniformQuadratureView<LocalIndex>::Create(projected.Numbering().Cells().NumLocal(), cellRule.RowCount(), device))
         {
             hasFacePenaltyDistances = source.hasFacePenaltyDistances;
             axisymmetric = source.axisymmetric;
@@ -218,12 +242,13 @@ namespace DNDS::CFV::Detail
               dofs(communication, cells.NumOwned(), cells.NumGhost(), "FV cells"), dim(mesh->getDim()),
               intOrder(order), faceIntOrder(faceOrder), geometryOrder(geomOrder), axisymmetric(axis) {}
         template <int dimension>
-        FiniteVolumeData(Geom::Cartesian::CartesianCellSpace<dimension> space,
+        FiniteVolumeData(Geom::Cartesian::CartesianActiveSpace<dimension> space,
+                         Geom::TreeOverset::ActiveCellFaces numericalFaces,
                          Geom::Cartesian::CartesianSolidMask<dimension> solid, FiniteVolumeMetricOptions settings,
                          Runtime::Array<real> faceRule, Runtime::Array<real> cellRule, index faces,
                          std::shared_ptr<Runtime::CommunicationContext> context)
-            : payload(std::in_place_type<CartesianFiniteVolumeData<dimension>>, space, std::move(solid), std::move(faceRule), std::move(cellRule), faces),
-              cells(space.Cells()), communication(std::move(context)),
+            : payload(std::in_place_type<CartesianFiniteVolumeData<dimension>>, space, std::move(solid), std::move(numericalFaces), std::move(faceRule), std::move(cellRule), faces),
+              cells(space.Numbering().Cells()), communication(std::move(context)),
               dofs(communication, cells.NumOwned(), cells.NumGhost(), "FV cells"), dim(dimension),
               intOrder(settings.integrationOrder), faceIntOrder(settings.faceIntegrationOrder ? settings.faceIntegrationOrder : settings.integrationOrder),
               geometryOrder(settings.geometryOrder ? settings.geometryOrder : Geom::Elem::INT_ORDER_MAX),
@@ -240,7 +265,12 @@ namespace DNDS::CFV::Detail
               geometryOrder(source.geometryOrder), axisymmetric(source.axisymmetric), options(source.options)
         {
             if (options.activity && device != Runtime::Device::Host())
-                placedActivity = std::make_shared<Geom::TreeOverset::ActiveCellFaces>(options.activity->Placed(device, context));
+                std::visit([&](const auto &value)
+                           {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(value)>, UnstructuredFiniteVolumeData>)
+                        placedActivity = std::make_shared<Geom::TreeOverset::ActiveCellFaces>(options.activity->Placed(device, context));
+                    else
+                        placedActivity = std::make_shared<Geom::TreeOverset::ActiveCellFaces>(value.numericalFaces); }, payload);
         }
         bool IsUnstructured() const { return std::holds_alternative<UnstructuredFiniteVolumeData>(payload); }
         UnstructuredFiniteVolumeData &Unstructured()
@@ -271,7 +301,9 @@ namespace DNDS::CFV::Detail
                 {
                     value.space.ValidateFor(value.space.Mesh());
                     value.solid.ValidateFor(value.space);
-                    DNDS_check_throw_info(value.solid.GetDevice() == value.space.Mesh().GetDevice(), "Cartesian FV activity placement differs");
+                    DNDS_check_throw_info(value.numericalFaces.GetDevice() == value.space.Mesh().GetDevice() &&
+                                              value.numericalFaces.Cells().SameOrder(value.projected.Numbering().Cells()),
+                                          "Cartesian FV activity order or placement differs");
                 } }, payload);
         }
         Runtime::Device Device() const

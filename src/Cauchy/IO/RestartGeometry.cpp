@@ -19,11 +19,15 @@ namespace DNDS::Cauchy
             const auto entries = input->ListCurrentPath();
             DNDS_check_throw_info(entries.count("cell_ids") && entries.count("overset_activity"),
                                   "checkpoint lacks committed overset state");
-            const auto total = CheckpointMetadata::StoredRows(input, "cell_ids");
+            DNDS_check_throw_info(bool(entries.count("overset_leaf_ids")) == bool(entries.count("overset_leaf_activity")),
+                                  "incomplete overset leaf history");
+            const char *idName = entries.count("overset_leaf_ids") ? "overset_leaf_ids" : "cell_ids";
+            const char *activityName = entries.count("overset_leaf_activity") ? "overset_leaf_activity" : "overset_activity";
+            const auto total = CheckpointMetadata::StoredRows(input, idName);
             const auto range = EvenSplitRange(mpi.rank, mpi.size, total);
             const Serializer::ArrayGlobalOffset shard{range.second - range.first, range.first};
-            auto ids = Runtime::ReadArray<index, Runtime::FixedRows<1>>(input, "cell_ids", mpi, shard);
-            auto active = Runtime::ReadArray<index>(input, "overset_activity", mpi, shard);
+            auto ids = Runtime::ReadArray<index, Runtime::FixedRows<1>>(input, idName, mpi, shard);
+            auto active = Runtime::ReadArray<index>(input, activityName, mpi, shard);
             input->CloseFile();
             Runtime::Array<index> flags(Runtime::RowLayout::Dense(ids.RowCount(), 2));
             MPI::LocalStage(mpi, [&]

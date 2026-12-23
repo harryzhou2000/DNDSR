@@ -97,11 +97,14 @@ namespace DNDS::Cauchy
             return ActivePatches(mesh.Topology().Context(), rows, std::move(names), [](const auto &)
                                  { return width; }, [&](BoundaryOutputRow &selected, Geom::tSmallCoords &face)
                                  {
-                    DNDS_check_throw_info(selected.cell >= 0 && selected.cell < view.ownedCells && solid.IsActive(selected.cell) &&
+                    DNDS_check_throw_info(source.numbering && selected.cell >= 0 && selected.cell < source.numbering->Cells().NumOwned(),
+                        "Cartesian output requires an owned numerical boundary parent");
+                    const auto leaf = source.numbering->CellToLeaf(selected.cell);
+                    DNDS_check_throw_info(leaf >= 0 && leaf < view.ownedCells && solid.IsActive(leaf) &&
                         selected.face >= 0 && selected.face < view.localFaces, "Cartesian output requires an owned active boundary parent");
                     const auto parents=view.FaceCells(selected.face);
-                    const unsigned parent=parents[0]==selected.cell ? 0u : 1u;
-                    DNDS_check_throw_info(parents[parent]==selected.cell &&
+                    const unsigned parent=parents[0]==leaf ? 0u : 1u;
+                    DNDS_check_throw_info(parents[parent]==leaf &&
                         (parents[1-parent]==UnInitIndex || !solid.IsActive(parents[1-parent])), "invalid output boundary");
                     constexpr unsigned order[]{0,1,3,2};
                     face.setZero(3,width);

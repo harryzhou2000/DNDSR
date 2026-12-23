@@ -44,7 +44,7 @@ namespace DNDS::Geom::TreeOverset
         Runtime::ArrayView<const ActiveFaceReceiver> receivers;
         index ownedCells = 0, localCells = 0;
         const void *publicationIdentity = nullptr;
-        DNDS_HD_INLINE bool IsActive(index localCell) const { return active(localCell, 0) != 0; }
+        DNDS_HD_INLINE bool IsActive(index localCell) const { return localCell >= 0 && localCell < localCells && active(localCell, 0) != 0; }
         DNDS_HD_INLINE auto CellFaces(index ownedCell) const { return faces[ownedCell]; }
         void ValidateDevice(Runtime::Device device) const
         {

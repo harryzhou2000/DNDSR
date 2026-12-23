@@ -46,7 +46,11 @@ namespace DNDS::Cauchy
         const Serializer::ArrayGlobalOffset shard{range.second - range.first, range.first};
         auto ids = Runtime::ReadArray<index, Runtime::FixedRows<1>>(serializer, "cell_ids", mpi, shard);
         auto context = std::make_shared<Runtime::CommunicationContext>(mpi.comm);
-        const auto route = Runtime::BuildRowTransferById(context, ids, CellIds(*this), true);
+        const bool cartesian = _problem.finiteVolume.Metrics().IsCartesian();
+        const auto rowFormat = metadata.value("cartesian_field_rows", std::string{});
+        DNDS_check_throw_info(!cartesian || rowFormat.empty() || rowFormat == "compact_morton_v1",
+                              "unsupported Cartesian checkpoint field row format");
+        const auto route = Runtime::BuildRowTransferById(context, ids, CellIds(*this), !(cartesian && rowFormat.empty()));
         const auto transfer = [&](const auto &source, auto &destination)
         {
             using T = typename std::decay_t<decltype(source)>::value_type;

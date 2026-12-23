@@ -77,8 +77,10 @@ namespace DNDS::Cauchy
             if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
             {
                 const auto &tree = source.space.Mesh().Topology();
-                for (index i = 0; i < tree.OwnedCount(); ++i)
-                    _level[i] = tree.OwnedNode(i).level;
+                DNDS_check_throw_info(source.numbering && source.numbering->Cells().NumOwned() == index(_level.size()),
+                                      "statistics require Cartesian numerical numbering");
+                for (index i = 0; i < index(_level.size()); ++i)
+                    _level[i] = tree.OwnedNode(source.numbering->CellToLeaf(i)).level;
                 if (!mask)
                     mask = &source.solid.Faces();
             }
@@ -86,8 +88,13 @@ namespace DNDS::Cauchy
             {
                 const auto read = mask->AcquireRead();
                 const auto view = read.HostView();
-                for (index i = 0; i < view.ownedCells; ++i)
-                    _active[i] = view.IsActive(i);
+                for (index i = 0; i < index(_active.size()); ++i)
+                {
+                    index leaf = i;
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                        leaf = source.numbering->CellToLeaf(i);
+                    _active[i] = view.IsActive(leaf);
+                }
             } });
         if (boundary)
         {

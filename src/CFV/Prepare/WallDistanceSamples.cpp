@@ -3,6 +3,7 @@
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "Geom/Boundary/PreparedBoundaryQueries.hpp"
 #include "Geom/Access/MeshFacade.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include <map>
 #include "DNDS/Core/IndexBounds.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
@@ -56,6 +57,9 @@ namespace DNDS::CFV
             const auto communication = plan.Communication();
             const auto &mesh = metric.mesh;
             const auto topology = metric.NumericalTopology();
+            const auto &numbering = plan.CartesianNumbering();
+            const auto materialRead = plan.MeshOwnerFacade().AcquireRead();
+            const auto material = materialRead.HostView();
             const index nc = cellRule.GetNumPoints(), nf = faceRule.GetNumPoints();
             Geom::WallDistanceSampling::Coverage counts;
             auto field = plan.BuildField(nc + 1);
@@ -78,7 +82,8 @@ namespace DNDS::CFV
                 for (index i=0; i<mesh.ownedCells; ++i)
                 {
                     const bool active = topology.IsActive(i);
-                    const real center = active ? sample(i,mesh.CellCenter(i),0,true) : veryLargeReal;
+                    const auto leaf = numbering.CellToLeaf(i);
+                    const real center = active ? sample(leaf,mesh.CellCenter(i),0,true) : veryLargeReal;
                     out.View()(i,0) = center;
                     if (active)
                         data.localMinimumCellCenter = std::min(data.localMinimumCellCenter,center);
@@ -92,7 +97,7 @@ namespace DNDS::CFV
                             {
                                 Geom::Cartesian::Point<dim> reference;
                                 for (int axis=0; axis<dim; ++axis) reference[axis] = (corner>>axis)&1u ? 1 : -1;
-                                const real d = sample(i,mesh.CellPoint(i,reference),0,false);
+                                const real d = sample(leaf,mesh.CellPoint(i,reference),0,false);
                                 if (d == veryLargeReal) { maximum = 0; break; }
                                 maximum = std::max(maximum,d);
                             }
@@ -111,7 +116,7 @@ namespace DNDS::CFV
                         const auto r = std::get<0>(cellRule.GetQuadraturePointInfo(int(q)));
                         Geom::Cartesian::Point<dim> xi;
                         std::copy_n(r.data(),dim,xi.begin());
-                        const real d = active ? sample(i,mesh.CellPoint(i,xi),1,true) : veryLargeReal;
+                        const real d = active ? sample(leaf,mesh.CellPoint(i,xi),1,true) : veryLargeReal;
                         out.View()(i,q+1) = options.centerQuadratureSamples ? center :
                             firstLayer[i] && options.replaceFirstLayerSamples ? first : d;
                     }
@@ -119,8 +124,10 @@ namespace DNDS::CFV
                 auto faces = data.faces.Write();
                 for (index face=0; face<mesh.localFaces; ++face)
                 {
-                    const auto parents = mesh.FaceCells(face);
-                    const auto owned = [&](index row) { return row>=0 && row<mesh.ownedCells; };
+                    // The fitted wall index is attached to original owned leaves,
+                    // including an inactive local parent of a remote fluid cell.
+                    const auto parents = material.FaceCells(face);
+                    const auto owned = [&](index row) { return row>=0 && row<numbering.Leaves().NumOwned(); };
                     const auto leaf = owned(parents[0]) ? parents[0] : parents[1];
                     const auto slot = topology.ActiveParentSlot(face);
                     DNDS_check_throw_info(owned(leaf),"no local support for a fitted face");

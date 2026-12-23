@@ -275,7 +275,10 @@ namespace DNDS::Cauchy
                 if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
                     return CFV::FiniteVolumePlan::ConstructMetrics(source, options);
                 else
-                    return CFV::FiniteVolumePlan::ConstructMetrics(source.space, source.solid, options); });
+                {
+                    options.cartesianNumbering = source.numbering;
+                    return CFV::FiniteVolumePlan::ConstructMetrics(source.space, source.solid, options);
+                } });
         }
         static std::vector<int> GradientExtrapolatedZones(const DomainSettings &settings)
         {

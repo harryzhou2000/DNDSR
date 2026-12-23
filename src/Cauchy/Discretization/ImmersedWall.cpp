@@ -111,12 +111,13 @@ namespace DNDS::Cauchy
                     const auto &surface = wall.bodies[b].surface;
                     std::vector<tPoint> points;
                     std::vector<real> sizes, ranges;
+                    const size_t firstFace = _faces.size();
                     for (size_t i = 0; i < faces.size(); ++i)
                         if (faces[i].zone == surface.Zone())
                         {
                             _faces.push_back(index(i));
                             points.emplace_back(tPointConstMap(faces[i].point.data()));
-                            sizes.push_back(view.CellSide(faces[i].cell));
+                            sizes.push_back(view.CellSide(source.numbering->CellToLeaf(faces[i].cell)));
                             ranges.push_back(2 * sizes.back());
                         }
                     std::vector<C::WallIntercept> intercepts;
@@ -124,7 +125,7 @@ namespace DNDS::Cauchy
                         context->LocalStage([&] {
                             for (size_t i = 0; i < points.size(); ++i)
                             {
-                                const auto center = view.CellCenter(faces[_faces[i]].cell);
+                                const auto center = view.CellCenter(source.numbering->CellToLeaf(faces[_faces[firstFace + i]].cell));
                                 tPoint owner = tPoint::Zero();
                                 std::copy(center.begin(), center.end(), owner.data());
                                 intercepts.push_back(wall.stationary->Project(points[i], ranges[i], owner));
@@ -141,7 +142,7 @@ namespace DNDS::Cauchy
                         } });
                 }
                 _values = Runtime::Array<real>(Runtime::RowLayout::Dense(faces.size(), 4));
-                return CFV::ImmersedExtension::Prepare(source.space, source.solid.Activity(), sites); });
+                return CFV::ImmersedExtension::Prepare(source.space, source.solid.Activity(), sites, source.numbering.get()); });
             _time = time;
         }
         const auto result = _plan->Apply(owned, wall.viscosity);
@@ -183,7 +184,7 @@ namespace DNDS::Cauchy
                     } });
             }
             DNDS_check_throw_info(found, "unknown immersed load body ID");
-            const auto plan = CFV::ImmersedExtension::Prepare(source.space, source.solid.Activity(), sites);
+            const auto plan = CFV::ImmersedExtension::Prepare(source.space, source.solid.Activity(), sites, source.numbering.get());
             const auto values = plan.Apply(state, viscosity);
             ImmersedLoads loads;
             loads.minimumPressure = std::numeric_limits<real>::infinity();

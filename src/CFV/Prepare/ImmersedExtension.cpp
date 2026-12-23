@@ -114,13 +114,13 @@ namespace DNDS::CFV
             return fit;
         }
 
-        R::Array<uint8_t> FetchActivity(const R::RowTransferPlan &route, const std::vector<uint8_t> &flags)
+        R::Array<index> FetchRows(const R::RowTransferPlan &route, const std::vector<index> &flags)
         {
-            const auto input = R::BuildArrayRows<uint8_t>(flags.size(), [](size_t)
-                                                          { return size_t(1); }, [&](size_t i, auto row)
-                                                          { row[0] = flags[i]; }, 1);
-            const R::PayloadPlan plan(route, input.Layout(), R::ElementSchema::Arithmetic<uint8_t>());
-            R::Array<uint8_t> dest(plan.DestinationLayout());
+            const auto input = R::BuildArrayRows<index>(flags.size(), [](size_t)
+                                                        { return size_t(1); }, [&](size_t i, auto row)
+                                                        { row[0] = flags[i]; }, 1);
+            const R::PayloadPlan plan(route, input.Layout(), R::ElementSchema::Arithmetic<index>());
+            R::Array<index> dest(plan.DestinationLayout());
             auto binding = plan.Bind(input, dest);
             binding.Begin().Wait();
             return dest;
@@ -138,7 +138,8 @@ namespace DNDS::CFV
     template <int dim>
     ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<dim> &space,
                                                  const C::CellActivity &active,
-                                                 const std::vector<ImmersedSite> &sites)
+                                                 const std::vector<ImmersedSite> &sites,
+                                                 const C::CartesianCellNumbering *numbering)
     {
         const auto &tree = space.Mesh().Topology();
         const auto &context = tree.Context();
@@ -191,7 +192,19 @@ namespace DNDS::CFV
                 }
             } });
         const R::RowTransferPlan lookup(context, tree.OwnedCount(), index(requests.size()), requests);
-        const auto flags = FetchActivity(lookup, active.Flags());
+        std::vector<index> donorRows(active.Flags().size(), -1);
+        context->LocalStage([&]
+                            {
+            if (numbering)
+                DNDS_check_throw_info(numbering->Leaves().SameOrder(space.Cells()), "immersed numbering does not match leaf space");
+            for (index leaf = 0; leaf < index(donorRows.size()); ++leaf)
+                if (active.Flags()[size_t(leaf)])
+                {
+                    const index row = numbering ? numbering->LeafToCell(leaf) : leaf;
+                    DNDS_check_throw_info(row >= 0, "active immersed donor missing numerical row");
+                    donorRows[size_t(leaf)] = row;
+                } });
+        const auto flags = FetchRows(lookup, donorRows);
         std::vector<R::RowRequest> selected;
         context->LocalStage([&]
                             {
@@ -200,7 +213,7 @@ namespace DNDS::CFV
             for (size_t q = 0; q < sites.size(); ++q)
             {
                 auto &donors = candidates[q];
-                donors.erase(std::remove_if(donors.begin(), donors.end(), [&](const auto &d) { return !read.View()(d.slot, 0); }), donors.end());
+                donors.erase(std::remove_if(donors.begin(), donors.end(), [&](const auto &d) { return read.View()(d.slot, 0) < 0; }), donors.end());
                 auto fit = FitSite(dim, sites[q], donors, data->stats);
                 for (auto &w : fit.support)
                 {
@@ -209,6 +222,7 @@ namespace DNDS::CFV
                     {
                         slot = index(selected.size());
                         auto request = requests[w.slot];
+                        request.sourceRow = read.View()(w.slot, 0);
                         request.destinationRow = slot;
                         selected.push_back(request);
                         data->stats.remoteDonors += request.sourceRank != tree.Rank();
@@ -218,8 +232,9 @@ namespace DNDS::CFV
                 data->fits.push_back(std::move(fit));
             }
             data->stats.uniqueDonors = index(selected.size()); });
-        const R::RowTransferPlan route(context, tree.OwnedCount(), index(selected.size()), selected);
-        data->plan.emplace(route, R::RowLayout::Dense(tree.OwnedCount(), 4), R::ElementSchema::Arithmetic<real>());
+        const index ownedRows = numbering ? numbering->Cells().NumOwned() : tree.OwnedCount();
+        const R::RowTransferPlan route(context, ownedRows, index(selected.size()), selected);
+        data->plan.emplace(route, R::RowLayout::Dense(ownedRows, 4), R::ElementSchema::Arithmetic<real>());
         return ImmersedExtension(std::move(data));
     }
 
@@ -295,6 +310,6 @@ namespace DNDS::CFV
         return output;
     }
 
-    template ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<2> &, const C::CellActivity &, const std::vector<ImmersedSite> &);
-    template ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<3> &, const C::CellActivity &, const std::vector<ImmersedSite> &);
+    template ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<2> &, const C::CellActivity &, const std::vector<ImmersedSite> &, const C::CartesianCellNumbering *);
+    template ImmersedExtension ImmersedExtension::Prepare(const C::CartesianCellSpace<3> &, const C::CellActivity &, const std::vector<ImmersedSite> &, const C::CartesianCellNumbering *);
 }

@@ -607,7 +607,14 @@ namespace DNDS::Cauchy
                     const auto read = mesh.AcquireRead();
                     auto projection = O::ActiveCellFaces::Prepare(domainContext, bg->space.Cells(), read.HostView().Incidence(),
                         std::move(mask), {}, mesh.Publication(), active.Publication(), [active] { active.Validate(); }, policy);
-                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid, {}, fittedWalls).WithActivity(std::move(projection), group.interfaceZone,epoch.Masks().BackgroundAge()); }, "background active topology failed on a domain member");
+                    sources[background] = PreparedDomainGeometry(bg->space, bg->solid, {}, fittedWalls)
+                        .WithActivity(std::move(projection), group.interfaceZone, epoch.Masks().BackgroundAge())
+                        .PrepareNumericalSpace();
+                    sources[background]->VisitSource([&](const auto &source)
+                    {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(source)>, CartesianDomainSource<dim>>)
+                            bg->numbering = source.numbering;
+                    }); }, "background active topology failed on a domain member");
 
                 auto result = Connect(placement, frame, acceptedTime, plan, lanes);
                 for (auto id : ids)
@@ -661,10 +668,15 @@ namespace DNDS::Cauchy
                 const auto planned = MPI_Wtime();
                 diagnostics.projectionSeconds = planned - projected;
                 const O::OversetTransition<dim> transition(prepared, current->active, next->active, false);
-                std::optional<Geom::EntitySpace> bgCells;
+                std::optional<Geom::EntitySpace> bgCells, nextBgCells;
                 if (current->bg)
                     bgCells = current->bg->space.Cells();
-                const auto transfer = CFV::CellAverageTransferPlan<dim>::Prepare(transition, group.transferOrder, bgCells);
+                if (next->bg)
+                    nextBgCells = next->bg->space.Cells();
+                const auto transfer = CFV::CellAverageTransferPlan<dim>::Prepare(
+                    transition, group.transferOrder, bgCells, nextBgCells,
+                    current->bg ? current->bg->numbering.get() : nullptr,
+                    next->bg ? next->bg->numbering.get() : nullptr);
                 const auto &stats = transfer.Counters();
                 diagnostics.copies = stats.copies;
                 diagnostics.prolongations = stats.prolongations;

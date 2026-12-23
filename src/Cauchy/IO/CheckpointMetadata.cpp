@@ -443,7 +443,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         DNDS_check_throw_info(rows >= 0, "negative restart row count");
         return rows;
     }
-    std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv)
+    std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv, bool fullLeaves)
     {
         const auto &active = fv.PreparedGeometry().Activity();
         if (!active)
@@ -455,37 +455,47 @@ namespace DNDS::Cauchy::CheckpointMetadata
             ages.emplace(age->Read());
         // Encode effective face roles and zones in material slot order. The
         // numerical rank and local offsets are deliberately absent.
-        return Runtime::BuildArrayRows<index>(view.ownedCells, [&](size_t i)
-                                              { return size_t(1 + 2 * view.CellFaces(i).size() + bool(ages)); }, [&](size_t i, auto row)
+        const bool compact = !fullLeaves && fv.PreparedGeometry().IsCartesian();
+        const index rows = compact ? fv.PreparedGeometry().CartesianNumbering().Cells().NumOwned() : view.ownedCells;
+        const auto leaf = [&](size_t i)
+        { return compact ? fv.PreparedGeometry().CartesianNumbering().CellToLeaf(index(i)) : index(i); };
+        return Runtime::BuildArrayRows<index>(rows, [&](size_t i)
+                                              { return size_t(1 + 2 * view.CellFaces(leaf(i)).size() + bool(ages)); }, [&](size_t i, auto row)
                                               {
-                row[0]=view.IsActive(i);
+                const auto cell = leaf(i);
+                row[0]=view.IsActive(cell);
                 size_t column=1;
-                for (const auto &face:view.CellFaces(i))
+                for (const auto &face:view.CellFaces(cell))
                 {
                     row[column++]=index(face.kind);
                     row[column++]=face.zone;
                 }
-                if (ages) row[column]=ages->View()(i,0); });
+                if (ages) row[column]=ages->View()(cell,0); });
     }
-    Runtime::Array<index> CellIds(const Domain &domain)
+    Runtime::Array<index> CellIds(const Domain &domain, bool fullLeaves)
     {
         const auto &cells = domain.Discretization().Metrics().Cells();
-        Runtime::Array<index> ids(Runtime::RowLayout::Dense(cells.NumOwned(), 1));
+        const auto &geometry = domain.Discretization().PreparedGeometry();
+        const index rows = fullLeaves && geometry.IsCartesian() ? geometry.CartesianNumbering().Leaves().NumOwned() : cells.NumOwned();
+        Runtime::Array<index> ids(Runtime::RowLayout::Dense(rows, 1));
         auto write = ids.Write();
         domain.Discretization().PreparedGeometry().VisitSource([&](const auto &source)
                                                                {
             using Source = std::decay_t<decltype(source)>;
             if constexpr (std::is_same_v<Source, ssp<Geom::UnstructuredMesh>>)
-                for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                for (index cell = 0; cell < rows; ++cell)
                     write.View()(cell, 0) = source->OriginalEntityId(Geom::EntityKind::Cell, cell);
             else
             {
                 constexpr int dim = std::is_same_v<Source, CartesianDomainSource<2>> ? 2 : 3;
                 const auto &tree = source.space.Mesh().Topology();
                 const Geom::DyadicTree::SfcCodec<dim> identity(tree.Topology().Height(), Geom::DyadicTree::SfcOrdering::Morton);
-                for (index cell = 0; cell < cells.NumOwned(); ++cell)
+                for (index cell = 0; cell < rows; ++cell)
                 {
-                    const auto code = identity.Interval(tree.OwnedNode(cell)).begin;
+                    DNDS_check_throw_info(source.numbering, "Cartesian checkpoint requires numerical numbering");
+                    const auto leaf = fullLeaves ? cell : source.numbering->CellToLeaf(cell);
+                    DNDS_check_throw_info(leaf >= 0 && leaf < tree.OwnedCount(), "Cartesian checkpoint cell has no owned leaf");
+                    const auto code = identity.Interval(tree.OwnedNode(leaf)).begin;
                     DNDS_check_throw_info(code <= uint64_t(INT64_MAX), "Cartesian checkpoint cell identity overflow");
                     write.View()(cell, 0) = index(code);
                 }

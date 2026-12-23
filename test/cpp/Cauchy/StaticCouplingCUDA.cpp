@@ -51,7 +51,7 @@ namespace
         double change = 0;
     };
     // Explicit observation boundary. Compare owned data in the same
-    // material ordering, including inactive rows, after each accepted step.
+    // numerical ordering after each accepted step.
     std::vector<double> Observe(const C::Simulation &sim, bool resident)
     {
         std::vector<double> out;

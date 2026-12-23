@@ -632,7 +632,11 @@ namespace DNDS::Cauchy
                     {
                         const auto &sample = input.samples[i];
                         auto found = slots.find({sample.face,sample.quadrature});
-                        DNDS_check_throw_info(found != slots.end() && found->second.point.cell == sample.cell,
+                        const auto &geometry = fv->PreparedGeometry();
+                        const index cell = geometry.IsCartesian()
+                                               ? geometry.CartesianNumbering().LeafToCell(sample.cell)
+                                               : sample.cell;
+                        DNDS_check_throw_info(cell >= 0 && found != slots.end() && found->second.point.cell == cell,
                                               "volume receiver disagrees with active FV side or quadrature");
                         const auto &slot = found->second;
                         const auto match = connection.volume->Get(i);
@@ -1073,12 +1077,12 @@ namespace DNDS::Cauchy
                     ++route.mapGeneration; });
                 route.fields.clear();
                 route.shield.reset();
-                route.donorCells = map.DonorQueryCells();
                 route.receiverRows = connection.receiverRows;
                 route.sampling.reset();
                 route.sampling.emplace(std::move(metrics),
                                        std::move(reconstruction),
                                        std::move(map), data.Lane(connection.receiver).compute.Context());
+                route.donorCells = route.sampling->DonorCells();
                 data.control->LocalStage([&]
                                          {
                     const index fields = connection.donorDescriptor[1];
@@ -1123,7 +1127,6 @@ namespace DNDS::Cauchy
                     const auto execution=data.Lane(connection.receiver).compute.Context();
                     if (execution.device!=R::Device::Host())
                     {
-                        route.donorCells=route.donorCells.To(execution.device,execution);
                         if (data.usesShield[connection.receiver])
                             route.receiverRows=route.receiverRows.To(execution.device,execution);
                     } });

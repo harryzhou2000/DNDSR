@@ -91,6 +91,21 @@ namespace DNDS::Geom::Cartesian
         const void *publicationIdentity = nullptr;
         Runtime::ArrayView<const NodePeriodicBits> cellFaceBits{};
         PeriodicAxes<dim> periodic{};
+        /// Compact numerical rows may be followed by geometry-only parents.
+        bool projectedCells = false;
+
+        /// Cell-only operators borrow just the numerical prefix. Geometric
+        /// face parents after that prefix remain addressable by the mesh.
+        Runtime::ArrayView<const uint32_t> NumericalKeys() const
+        {
+            auto keys = cellKeys;
+            if (projectedCells)
+            {
+                DNDS_check_throw_info(keys.RowCount() >= localCells, "projected Cartesian key table is incomplete");
+                keys.rows = localCells;
+            }
+            return keys;
+        }
 
         /// Validate placement and extents once on the host before submission.
         /// Valid topology and root geometry are established by mesh preparation.
@@ -100,7 +115,7 @@ namespace DNDS::Geom::Cartesian
                                          cellOwners, sideOffsets, parentMaps, faceOwners, normalSigns, faceInfo);
             DNDS_check_throw_info(publicationIdentity && ownedCells >= 0 && localCells >= ownedCells &&
                                       ownedFaces >= 0 && localFaces >= ownedFaces &&
-                                      cellKeys.RowCount() == localCells && cellFaces.RowCount() == ownedCells &&
+                                      (projectedCells ? cellKeys.RowCount() >= localCells : cellKeys.RowCount() == localCells) && cellFaces.RowCount() == ownedCells &&
                                       cellOwners.RowCount() == localCells && sideOffsets.RowCount() == ownedCells &&
                                       faceKeys.RowCount() == localFaces && faceCells.RowCount() == localFaces &&
                                       parentMaps.RowCount() == localFaces && faceOwners.RowCount() == localFaces &&

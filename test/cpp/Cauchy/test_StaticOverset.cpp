@@ -37,17 +37,23 @@ namespace
     std::vector<Signature> Samples(const C::Simulation &simulation)
     {
         using Address = std::array<T::I, 3>;
-        std::vector<std::array<T::I, 4>> local;
+        std::vector<std::array<T::I, 4>> local, localLeaves;
         for (const auto d : simulation.Placement().LocalDomains())
         {
             const auto ids = C::CheckpointMetadata::CellIds(simulation.GetDomain(d));
             const auto read = ids.Read();
             for (T::I i = 0; i < ids.RowCount(); ++i)
                 local.push_back({d, mpi.rank, i, read.View()(i, 0)});
+            const auto leafIds = C::CheckpointMetadata::CellIds(simulation.GetDomain(d), true);
+            const auto leaves = leafIds.Read();
+            for (T::I i = 0; i < leafIds.RowCount(); ++i)
+                localLeaves.push_back({d, mpi.rank, i, leaves.View()(i, 0)});
         }
-        std::map<Address, T::I> persistent;
+        std::map<Address, T::I> persistent, leafPersistent;
         for (auto [d, rank, row, id] : Gather(local))
             persistent.emplace(Address{d, rank, row}, id);
+        for (auto [d, rank, row, id] : Gather(localLeaves))
+            leafPersistent.emplace(Address{d, rank, row}, id);
         std::vector<Signature> samples;
         const auto donors = simulation.LocalInterfaceDonors();
         for (const auto d : simulation.Placement().LocalDomains())
@@ -60,7 +66,7 @@ namespace
                     const auto &p = (edge.center ? centers : points).at(edge.packetRow);
                     samples.push_back({d, persistent.at({d, mpi.rank, p.cell}), edge.center,
                                        std::llround(p.point[0] * 1e10), std::llround(p.point[1] * 1e10),
-                                       edge.donor, persistent.at({edge.donor, edge.donorRank, edge.donorOwnedCell})});
+                                       edge.donor, leafPersistent.at({edge.donor, edge.donorRank, edge.donorOwnedCell})});
                 }
         }
         return Gather(samples);
@@ -107,12 +113,22 @@ TEST_CASE("Static overset preserves active receivers across retained and weighte
                 const auto holes = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(
                     activity->Cells().NumOwned() - activity->NumActiveOwned(), domain.Communicator());
                 CHECK(holes > 0);
-                const auto ids = C::CheckpointMetadata::CellIds(domain);
+                const auto ids = C::CheckpointMetadata::CellIds(domain, true);
                 const auto read = ids.Read();
                 const auto view = activity->AcquireRead();
                 for (T::I i = 0; i < ids.RowCount(); ++i)
+                {
                     if (!view.HostView().IsActive(i))
                         holesByDomain.push_back(3 * read.View()(i, 0) + d);
+                    if (domain.Discretization().PreparedGeometry().IsCartesian())
+                    {
+                        const auto &numbering = domain.Discretization().PreparedGeometry().CartesianNumbering();
+                        const auto cell = numbering.LeafToCell(i);
+                        CHECK((cell >= 0) == view.HostView().IsActive(i));
+                        if (cell >= 0)
+                            CHECK(numbering.CellToLeaf(cell) == i);
+                    }
+                }
                 if (mode == 2)
                 {
                     const auto prefix = (std::filesystem::temp_directory_path() /
@@ -206,7 +222,10 @@ namespace
         {
             REQUIRE(std::isfinite(actual[j]));
             error = std::max(error, std::abs(actual[j] - baseline[j]));
-            if (!active.HostView().IsActive(j / 5))
+            const auto cell = T::I(j / 5);
+            const auto &geometry = fv.PreparedGeometry();
+            const auto leaf = geometry.IsCartesian() ? geometry.CartesianNumbering().CellToLeaf(cell) : cell;
+            if (!active.HostView().IsActive(leaf))
                 inactive = std::max(inactive, std::abs(actual[j]));
         }
         CHECK(error < 2.e-11);
@@ -360,7 +379,8 @@ TEST_CASE("Static overset matches a three-dimensional shell across split Cartesi
     const auto &activity = *fg.PreparedGeometry().Activity();
     CHECK(activity.NumActiveOwned() == fg.Metrics().NumCell());
     CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(activity.NumReceivers(), mpi.comm) == 54);
-    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(bg.Metrics().NumCell(), mpi.comm) > 512);
+    CHECK(bg.Metrics().CartesianNumbering().Leaves().NumGlobal() > 512);
+    CHECK(bg.Metrics().NumCell() == bg.PreparedGeometry().Activity()->NumActiveOwned());
     REQUIRE(simulation.Advance(1.e-4).accepted);
 }
 

@@ -207,14 +207,19 @@ namespace DNDS::Cauchy
                 {
                     for (index k = 0; k < columns.RowSize(cell); ++k)
                         w(begin + k, 0) = 0;
+                    if (!s.IsActive(cell))
+                    {
+                        begin += columns.RowSize(cell);
+                        continue;
+                    }
                     const auto faces = s.topology.CellFaces(cell);
                     for (rowsize i = 0; i < faces.size(); ++i)
                     {
                         const index face = faces[i];
                         const auto cells = s.topology.FaceCells(face);
                         const int side = s.topology.CellIsFaceBack(cell, face, i) ? 0 : 1;
-                        const index other = cells[1 - side];
-                        if (other == UnInitIndex || other == cell)
+                        const index other = s.topology.CellFaceOther(cell, face, i);
+                        if (other == UnInitIndex || other == cell || !s.IsActive(other))
                             continue;
                         const index slot = s.columns(face, side);
                         DNDS_check_throw_info(cells[side] == cell && slot >= 0 && slot < columns.RowSize(cell) && columns(cell, slot) == other,

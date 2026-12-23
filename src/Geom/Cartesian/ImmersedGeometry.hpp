@@ -1,0 +1,131 @@
+#pragma once
+
+#include "Geom/Cartesian/ImmersedSurface.hpp"
+#include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
+
+namespace DNDS::Geom::Cartesian
+{
+    /// Geometry-only input for a sampled, oriented immersed body. The caller
+    /// owns the surfaces and provides physical poses and conservative travel.
+    struct ImmersedGeometryBody
+    {
+        const ImmersedSurface *surface;
+        RigidPose pose;
+    };
+
+    struct ImmersedGeometryPhase
+    {
+        /// Index into the body catalog, or -1 for a fluid center.
+        std::vector<int> owner;
+    };
+
+    template <int dim>
+    ImmersedGeometryPhase ClassifyImmersedGeometry(const CartesianCellSpace<dim> &space,
+                                                   const std::vector<ImmersedGeometryBody> &bodies,
+                                                   real travel, real support)
+    {
+        const auto &tree = space.Mesh().Topology();
+        const auto &context = tree.Context();
+        const auto &root = space.Mesh().Root();
+        ImmersedGeometryPhase phase{std::vector<int>(size_t(tree.OwnedCount()), -1)};
+        std::vector<index> counts(bodies.size());
+        for (size_t i = 0; i < bodies.size(); ++i)
+        {
+            const auto &surface = *bodies[i].surface;
+            const auto [center, radius] = surface.BoundingBall(bodies[i].pose);
+            Point<dim> point;
+            std::copy_n(center.data(), dim, point.begin());
+            for (auto x : root.Normalized(point))
+                DNDS_check_throw_info(std::min(x, 1 - x) * root.side > radius + travel,
+                                      "immersed wall travel envelope touches a Cartesian outer boundary");
+            for (size_t j = 0; j < i; ++j)
+            {
+                const auto [other, r] = bodies[j].surface->BoundingBall(bodies[j].pose);
+                DNDS_check_throw_info((center - other).norm() > radius + r + 2 * travel + support,
+                                      "insufficient clearance for the swept immersed donor neighborhood");
+            }
+            const auto fluid = surface.Classify(space, bodies[i].pose);
+            context->LocalStage([&]
+                                {
+                for (size_t k = 0; k < fluid.size(); ++k)
+                    if (!fluid[k])
+                    {
+                        DNDS_check_throw_info(phase.owner[k] == -1, "overlapping immersed center masks");
+                        phase.owner[k] = int(i);
+                        ++counts[i];
+                    } });
+        }
+        MPI::AllreduceInPlace<MPI::Reduction::Sum, index>({counts.data(), counts.size()}, context->Communicator());
+        for (index count : counts)
+            DNDS_check_throw_info(count > 0, "immersed body does not cover a cell center");
+        return phase;
+    }
+
+    template <int dim>
+    CartesianSolidMask<dim> PrepareImmersedGeometryMask(const CartesianCellSpace<dim> &space,
+                                                        const std::vector<ImmersedGeometryBody> &bodies,
+                                                        const ImmersedGeometryPhase &phase,
+                                                        SolidGuardSettings guards)
+    {
+        std::vector<SolidCellRecord> records(phase.owner.size());
+        for (size_t i = 0; i < records.size(); ++i)
+            if (phase.owner[i] >= 0)
+            {
+                const auto &body = *bodies.at(size_t(phase.owner[i])).surface;
+                records[i] = {body.Body(), body.Zone(), SolidCellKind::Hole};
+            }
+        return CartesianSolidMask<dim>::PrepareImmersed(space, records, std::move(guards));
+    }
+
+    /// Geometry publication for an ordered set of poses on one candidate tree.
+    /// Each sample retains its own center activity; support is their union.
+    /// Surfaces are borrowed from the stationary material catalog and must
+    /// outlive this preparation object. All participants construct it together.
+    template <int dim>
+    class ImmersedGeometry
+    {
+        CartesianCellSpace<dim> _space;
+        std::vector<std::vector<ImmersedGeometryBody>> _bodies;
+        std::vector<ImmersedGeometryPhase> _phases;
+        std::vector<std::vector<uint8_t>> _activity;
+        std::vector<uint8_t> _support;
+
+    public:
+        ImmersedGeometry(CartesianCellSpace<dim> space,
+                         std::vector<std::vector<ImmersedGeometryBody>> bodies,
+                         const std::vector<real> &travel, real supportRadius)
+            : _space(std::move(space)), _bodies(std::move(bodies)),
+              _support(size_t(_space.Mesh().Topology().OwnedCount()), 0)
+        {
+            DNDS_check_throw_info(!_bodies.empty() && _bodies.size() == travel.size(),
+                                  "invalid immersed geometry sample list");
+            for (size_t sample = 0; sample < _bodies.size(); ++sample)
+            {
+                _phases.push_back(ClassifyImmersedGeometry(_space, _bodies[sample], travel[sample], supportRadius));
+                _activity.emplace_back(_support.size(), 0);
+                for (size_t leaf = 0; leaf < _support.size(); ++leaf)
+                {
+                    _activity.back()[leaf] = _phases.back().owner[leaf] < 0;
+                    _support[leaf] |= _activity.back()[leaf];
+                }
+            }
+        }
+
+        size_t Samples() const { return _phases.size(); }
+        const ImmersedGeometryPhase &Phase(size_t sample) const { return _phases.at(sample); }
+        const std::vector<uint8_t> &Activity(size_t sample) const { return _activity.at(sample); }
+        const std::vector<uint8_t> &Support() const { return _support; }
+        /// Collective publication; callers retain the returned immutable map
+        /// for the entire interval and all stage operators.
+        CartesianCellNumbering BuildNumbering() const
+        {
+            return CartesianCellNumbering::Build(_space.Cells(), _support);
+        }
+        CartesianSolidMask<dim> Mask(size_t sample, SolidGuardSettings guards) const
+        {
+            return PrepareImmersedGeometryMask(_space, _bodies.at(sample), _phases.at(sample), std::move(guards));
+        }
+    };
+
+}

@@ -40,7 +40,9 @@ namespace DNDS::CFV
         }
         DNDS_HD_INLINE bool IsActive(index cell) const
         {
-            DNDS_HD_assert(cell >= 0 && cell < mesh.localCells);
+            DNDS_HD_assert(cell >= 0 && cell < mesh.cellKeys.RowCount());
+            if (cell >= mesh.localCells)
+                return false; // A retained geometric parent outside the numerical support.
             return implicitAllActive || activeFaces.IsActive(cell);
         }
         DNDS_HD_INLINE index FaceCount(index cell) const

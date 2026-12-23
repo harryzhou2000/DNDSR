@@ -83,8 +83,12 @@ namespace
                 const auto &flags = source.solid.Activity().Flags();
                 for (size_t i = 0; i < flags.size(); ++i)
                     if (flags[i])
+                    {
+                        const auto cell = source.numbering->LeafToCell(DNDS::index(i));
+                        REQUIRE(cell != DNDS::UnInitIndex);
                         for (int d = 0; d < 4; ++d)
-                            values.push_back(read.View()(i, d));
+                            values.push_back(read.View()(cell, d));
+                    }
             } });
         return values;
     }
@@ -414,7 +418,10 @@ TEST_CASE("immersed BDF1 coflow crosses centers both ways and resumes full-tree 
     CHECK_THROWS((void)resume.Advance(.08));
     resume.ReadCheckpoint(path);
     CHECK(resume.Time() == flow.Time());
-    CHECK(resume.GetDomain(0).Dofs().CoupledField().Owned().RowCount() ==
+    // Restart publishes only the accepted endpoint. The live interval may
+    // also retain cells that were active at an earlier stage.
+    CHECK(resume.GetDomain(0).Dofs().CoupledField().Owned().RowCount() * 4 == DNDS::index(Active(flow).size()));
+    CHECK(resume.GetDomain(0).Dofs().CoupledField().Owned().RowCount() <=
           flow.GetDomain(0).Dofs().CoupledField().Owned().RowCount());
     CHECK(Active(resume) == Active(flow));
     // Same pose at the saved instant and therefore the same center mask,
@@ -699,7 +706,9 @@ namespace
                     }
                     for (int j = 0; j < 4; ++j)
                     {
-                        const double v = state.View()(i, j);
+                        const auto cell = source.numbering->LeafToCell(i);
+                        REQUIRE(cell != DNDS::UnInitIndex);
+                        const double v = state.View()(cell, j);
                         bad += !std::isfinite(v);
                         error = std::max(error, std::abs(v - (j ? 0. : .25)));
                     }
@@ -834,16 +843,24 @@ TEST_CASE("each physical stage publishes its own center mask and only the requir
                             return std::hypot(x[0] - center, x[1]) <= .5;
                         };
                         errors += view.Record(row).IsActive() == inside(j);
+                        const double initialCenter = x[0] < 0 ? -.8 : .8;
+                        bool inUnion = std::hypot(x[0] - initialCenter, x[1]) > .5;
+                        for (size_t k = 0; k < fractions.size(); ++k)
+                            inUnion = inUnion || !inside(k);
+                        const auto numeric = source.numbering->LeafToCell(row);
+                        errors += (numeric != DNDS::UnInitIndex) != inUnion;
                         if (!inside(j)) continue;
                         errors += view.Record(row).body != (x[0] < 0 ? 19 : 6);
                         for (size_t k = coupled ? 0 : j + 1; k < fractions.size(); ++k)
                             if (!inside(k))
                             {
-                                expected.push_back(row);
+                                REQUIRE(numeric != DNDS::UnInitIndex);
+                                expected.push_back(numeric);
                                 break;
                             }
                     }
                     auto actual = stage.rows;
+                    std::sort(expected.begin(), expected.end());
                     std::sort(actual.begin(), actual.end());
                     errors += expected != actual;
                 } });

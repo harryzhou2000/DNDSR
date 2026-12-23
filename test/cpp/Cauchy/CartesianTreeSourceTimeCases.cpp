@@ -146,7 +146,7 @@ namespace
                              g.physical.centers[size_t(cell)][a] + extent[a] >= bounds.first[a];
             result[size_t(cell)] = intersects;
         }
-        return result;
+        return T::CompactOwned(g, result);
     }
     struct Spectrum
     {
@@ -204,7 +204,7 @@ namespace
             const auto solid = scenario == 2 ? T::Solid::All : T::Solid::Low;
             T::Fixture<dim> fixture(scenario == 0, solid, dim - 1, scenario == 0, false, scenario ? 0 : 2,
                                     dim == 2 ? T::D::SfcOrdering::Hilbert : T::D::SfcOrdering::Morton);
-            const auto &g = fixture.geometry;
+            const auto g = T::CompactGeometry(fixture.geometry);
             const auto band = Band(fixture, solid, dim - 1);
             if (scenario == 0)
             {
@@ -286,7 +286,7 @@ namespace
     Error Advance(const T::Fixture<dim> &fixture, bool acm, const std::string &method, int steps, int backend, bool lifecycle = false)
     {
         INFO("time dim=", dim, ", ACM=", acm, ", method=", method, ", steps=", steps, ", backend=", backend);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         auto settings = SourceTimeSettings(g, acm, true, backend);
         settings.implicit.sourceJacobianMode = method == "trapz" ? "rhsQuadrature" : "center";
         C::DomainExecutionContext execution(settings.execution);
@@ -428,7 +428,7 @@ namespace
     void ThermalRetry()
     {
         T::Fixture<2> fixture(false, T::Solid::Low, 0, false, false, 1);
-        const auto &g = fixture.geometry;
+        const auto g = T::CompactGeometry(fixture.geometry);
         for (int backend : {0, 2})
         {
             const auto settings = SourceTimeSettings(g, false, true, backend);

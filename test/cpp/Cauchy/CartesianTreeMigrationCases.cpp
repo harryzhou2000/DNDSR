@@ -1,4 +1,5 @@
 #include "CartesianTreeCellFixture.hpp"
+#include "CartesianGeometryCases.hpp"
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
 #include "Cauchy/Core/Simulation.hpp"
@@ -6,6 +7,7 @@
 namespace
 {
     namespace T = CartesianTreeCellTest;
+    namespace G = CartesianGeometryTest;
     namespace C = DNDS::Cauchy;
     namespace R = DNDS::Runtime;
     using T::I;
@@ -71,7 +73,7 @@ namespace
                 const C::FiniteVolume host(source, settings, C::EquationSystem::Resolve(settings.equation));
                 T::Backends(host, [&](const auto &plan, auto &, const auto &lane, int layout)
                             {
-                    auto transition = C::PreparedGeometryRedistribution::Prepare(source, request, 1, communication);
+                    auto transition = C::PreparedGeometryRedistribution::Prepare(plan.PreparedGeometry(), request, 1, communication);
                     CHECK(transition->Transfer().IsCartesian());
                     CHECK_THROWS(transition->Transfer().Mesh());
                     auto destination = plan.Redistribute(transition->Transfer(), DNDS::CFV::DerivedDataPolicy::Migrate, lane.Context());
@@ -99,21 +101,22 @@ namespace
                     CHECK(cachedPacket.SamePublication(movedPacket));
                     auto original = T::Field(plan, layout);
                     const auto expectedSource = Marker<dim>(fixture.geometry, acm);
-                    T::Upload(original.CoupledField().Owned(), expectedSource.topRows(fixture.geometry.physical.owned), lane.Context());
+                    const auto sourceRows = G::CompactRows(expectedSource, plan.PreparedGeometry().CartesianNumbering());
+                    T::Upload(original.CoupledField().Owned(), sourceRows, lane.Context());
                     T::Upload(original.CoupledField().Ghost(), Matrix::Constant(original.CoupledField().Ghost().RowCount(), expectedSource.cols(), T::Poison), lane.Context());
                     const C::FieldMigration fields(destination, transition->Transfer());
                     const auto moved = fields.Move(original);
                     CHECK(moved.CoupledField().Owned().Layout().Kind() == original.CoupledField().Owned().Layout().Kind());
                     CHECK(moved.CoupledField().Width() == original.CoupledField().Width());
-                    EqualBytes(T::Read(original.CoupledField().Owned()), expectedSource.topRows(fixture.geometry.physical.owned));
+                    EqualBytes(T::Read(original.CoupledField().Owned()), sourceRows);
                     transition->Transfer().VisitCartesian([&](const auto &geometry)
                     {
                         if constexpr (std::decay_t<decltype(geometry)>::dimension == dim)
                         {
                             const auto target = T::Fixture<dim>::BuildGeometry(geometry.destinationSpace, T::Solid::Low, dim - 1);
                             const auto expected = Marker<dim>(target, acm);
-                            EqualBytes(T::Read(moved.CoupledField().Owned()), expected.topRows(target.physical.owned));
-                            EqualBytes(T::Read(moved.CoupledField().Ghost()), expected.bottomRows(expected.rows() - target.physical.owned));
+                            EqualBytes(T::Read(moved.CoupledField().Owned()), G::CompactRows(expected, *geometry.destinationNumbering));
+                            EqualBytes(T::Read(moved.CoupledField().Ghost()), G::CompactRows(expected, *geometry.destinationNumbering, true));
                             CHECK(geometry.sourceSolid.Generation() == geometry.destinationSolid.Generation());
                             if (mpi.size > 1) CHECK((geometry.destinationSpace.Cells().NumOwned() == 0) == (mpi.rank != 0));
                         }
@@ -140,6 +143,7 @@ namespace
                 for (I row = 0; row < tree.OwnedCount(); ++row)
                 {
                     const auto key = tree.OwnedNode(row);
+                    const I cell = geometry.numbering->LeafToCell(row);
                     local.push_back(key.anchor[0]);
                     local.push_back(key.anchor[1]);
                     if constexpr (std::is_same_v<std::decay_t<decltype(geometry)>, C::CartesianDomainSource<3>>) local.push_back(key.anchor[2]);
@@ -149,7 +153,10 @@ namespace
                     for (I j = 0; j < state.cols(); ++j)
                     {
                         uint64_t bits;
-                        std::memcpy(&bits, &state(row, j), sizeof(double));
+                        if (cell == DNDS::UnInitIndex)
+                            bits = 0;
+                        else
+                            std::memcpy(&bits, &state(cell, j), sizeof(double));
                         local.push_back(bits);
                     }
                 }
@@ -281,11 +288,10 @@ namespace
         const auto factory = [&](I, const auto &, const auto &)
         { return C::PreparedDomainGeometry(fixture.space, fixture.mask); };
         C::Simulation reference(config, MPI_COMM_WORLD, factory), changed(config, MPI_COMM_WORLD, factory);
-        auto seed = Marker<dim>(fixture.geometry, acm).topRows(fixture.geometry.physical.owned).eval();
+        auto seed = G::CompactRows(Marker<dim>(fixture.geometry, acm), reference.GetDomain(0).Discretization().PreparedGeometry().CartesianNumbering());
         if (acm)
             for (I row = 0; row < seed.rows(); ++row)
-                if (fixture.geometry.active[size_t(row)])
-                    seed(row, 3) = 1;
+                seed(row, 3) = 1;
         for (auto *simulation : {&reference, &changed})
             T::Upload(simulation->GetDomain(0).Dofs().CoupledField().Owned(), seed,
                       {simulation->GetDomain(0).Discretization().Device(), nullptr});

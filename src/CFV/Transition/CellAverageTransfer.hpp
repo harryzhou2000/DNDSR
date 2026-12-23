@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Geom/TreeOverset/OversetTransition.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 
 namespace DNDS::CFV
 {
@@ -33,7 +34,10 @@ namespace DNDS::CFV
         explicit CellAverageTransferPlan(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
         static CellAverageTransferPlan Build(const Geom::Cartesian::CartesianTransition<dim> &,
                                              const Geom::TreeOverset::OversetTransition<dim> *,
-                                             int order, const std::optional<Geom::EntitySpace> *background);
+                                             int order, const std::optional<Geom::EntitySpace> *background,
+                                             bool compact, const Geom::Cartesian::CartesianCellNumbering *oldNumbering,
+                                             const Geom::Cartesian::CartesianCellNumbering *newNumbering,
+                                             const std::optional<Geom::EntitySpace> *nextBackground = nullptr);
 
     public:
         using Array = Runtime::Array<real>;
@@ -42,22 +46,38 @@ namespace DNDS::CFV
         using Evaluator = std::function<Array(size_t, const Geom::DistributedDonorPointRoute &)>;
         static CellAverageTransferPlan Prepare(const Geom::Cartesian::CartesianTransition<dim> &change, int order = 2)
         {
-            return Build(change, nullptr, order, nullptr);
+            return Build(change, nullptr, order, nullptr, false, nullptr, nullptr);
         }
         static CellAverageTransferPlan Prepare(const Geom::TreeOverset::OversetTransition<dim> &change, int order = 2)
         {
-            return Build(change.Background(), &change, order, nullptr);
+            return Build(change.Background(), &change, order, nullptr, false, nullptr, nullptr);
         }
         /// When the BG solver lives on a subgroup, pass its old domain
         /// cell space on members and nullopt on other coupling ranks.
         static CellAverageTransferPlan Prepare(const Geom::TreeOverset::OversetTransition<dim> &change, int order,
                                                const std::optional<Geom::EntitySpace> &background)
         {
-            return Build(change.Background(), &change, order, &background);
+            return Build(change.Background(), &change, order, &background, false, nullptr, nullptr);
+        }
+        /// Numberings are present on BG members and null on absent coupling ranks.
+        /// Destination slots outside transition activity are left zero for stage extension.
+        static CellAverageTransferPlan Prepare(const Geom::Cartesian::CartesianTransition<dim> &change, int order,
+                                               const Geom::Cartesian::CartesianCellNumbering *oldNumbering,
+                                               const Geom::Cartesian::CartesianCellNumbering *newNumbering)
+        {
+            return Build(change, nullptr, order, nullptr, true, oldNumbering, newNumbering);
+        }
+        static CellAverageTransferPlan Prepare(const Geom::TreeOverset::OversetTransition<dim> &change, int order,
+                                               const std::optional<Geom::EntitySpace> &background,
+                                               const std::optional<Geom::EntitySpace> &nextBackground,
+                                               const Geom::Cartesian::CartesianCellNumbering *oldNumbering,
+                                               const Geom::Cartesian::CartesianCellNumbering *newNumbering)
+        {
+            return Build(change.Background(), &change, order, &background, true, oldNumbering, newNumbering, &nextBackground);
         }
         /// Pass host arrays in source owned order. Absent domains have no
         /// array. Without an evaluator use a bounded constant per source.
-        /// Holes are never read and are zero in the returned dense storage.
+        /// Holes are never read; unfilled destination slots are zero.
         using Transform = std::function<void(size_t donor, size_t receiver, real *components)>;
         std::vector<Array> Apply(const std::vector<std::optional<Array>> &source, index width,
                                  const Evaluator &evaluate = {}, const Transform &transform = {}) const;

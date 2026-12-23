@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Geom/Cartesian/ImmersedSurface.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 
 namespace DNDS::CFV
 {
@@ -43,7 +44,8 @@ namespace DNDS::CFV
         template <int dim>
         static ImmersedExtension Prepare(const Geom::Cartesian::CartesianCellSpace<dim> &space,
                                          const Geom::Cartesian::CellActivity &active,
-                                         const std::vector<ImmersedSite> &sites);
+                                         const std::vector<ImmersedSite> &sites,
+                                         const Geom::Cartesian::CartesianCellNumbering *numbering = nullptr);
         const ImmersedFitCounters &Counters() const;
         /// Input is dense owned [u,v,w,p]. Recompute dependent values from
         /// the current iterate, including pressure's acceleration/viscous term.

@@ -372,7 +372,7 @@ namespace DNDS::CFV::Detail
             for (index slot = 0; slot < incidence.size(); ++slot)
             {
                 const auto face = incidence[slot], other = topology.RawOther(cell, face, rowsize(slot));
-                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.localCells), "Cartesian reconstruction lacks actual face closure");
+                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.cellKeys.RowCount()), "Cartesian reconstruction lacks actual face closure");
                 const bool rootBoundary = other == UnInitIndex;
                 const bool boundary = topology.Other(cell, face, rowsize(slot)) == UnInitIndex;
                 const auto role = rootBoundary ? Math::CartesianFaceRole::DomainBoundary : boundary ? Math::CartesianFaceRole::PhysicalSolid

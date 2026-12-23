@@ -1,5 +1,6 @@
 #include "PressureComponents.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include <numeric>
 
@@ -12,6 +13,7 @@ namespace DNDS::Cauchy::Pressure
         {
             std::vector<index> fragment;
             std::vector<BoundaryPoint> centers, quadrature;
+            const Geom::Cartesian::CartesianCellNumbering *numbering = nullptr;
         };
         struct Edge
         {
@@ -51,6 +53,8 @@ namespace DNDS::Cauchy::Pressure
                 const auto ids = CheckpointMetadata::CellIds(domain);
                 const auto persistent = ids.Read();
                 auto &local = domains[d];
+                if (metrics.IsCartesian())
+                    local.numbering = &metrics.CartesianNumbering();
                 local.centers = fv.BoundaryFaces();
                 local.quadrature = fv.BoundaryPoints();
                 auto &labels = local.fragment;
@@ -137,7 +141,15 @@ namespace DNDS::Cauchy::Pressure
                                     {
                     for (index j=0;j<m;++j)
                     {
-                        donor[j]=domains.at(keys.View()(j,0)).fragment.at(keys.View()(j,1));
+                        const auto &domain=domains.at(keys.View()(j,0));
+                        index cell=keys.View()(j,1);
+                        // Ordinary partition edges already carry owner compact
+                        // rows. Directed interface samples carry material leaves.
+                        if (!keys.View()(j,2) && domain.numbering)
+                            cell=domain.numbering->LeafToCell(cell);
+                        DNDS_check_throw_info(cell>=0 && cell<index(domain.fragment.size()),
+                                              "invalid pressure donor row");
+                        donor[j]=domain.fragment[cell];
                         DNDS_check_throw_info(donor[j]>=0,"pressure graph has an inactive donor");
                     } });
                 // Requests and replies are one-to-one per edge. Only interface

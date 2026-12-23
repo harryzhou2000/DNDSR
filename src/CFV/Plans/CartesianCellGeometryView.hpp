@@ -19,7 +19,7 @@ namespace DNDS::CFV
 
         static CartesianCellGeometryView From(const Geom::Cartesian::CartesianMeshKernelView<dim> &mesh, bool radial = false)
         {
-            return {mesh.cellKeys, mesh.root, mesh.height, mesh.ownedCells, mesh.localCells, mesh.publicationIdentity, radial};
+            return {mesh.NumericalKeys(), mesh.root, mesh.height, mesh.ownedCells, mesh.localCells, mesh.publicationIdentity, radial};
         }
         void ValidateDevice(Runtime::Device device) const
         {

@@ -28,6 +28,7 @@ namespace DNDS::Cauchy
     {
         friend class Domain;
         void AttachStatistics(Json metadata, Runtime::Array<real> values);
+        void SelectRows(const std::vector<index> &rows);
         struct InternalFields
         {
             size_t ownedEquations = 0;

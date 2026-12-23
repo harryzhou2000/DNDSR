@@ -89,8 +89,9 @@ namespace DNDS::Cauchy
                         const auto found = constraints->zones.find(row.zone);
                         if (found==constraints->zones.end()) continue;
                         const auto &bc = found->second;
-                        const auto x = mesh.CellCenter(row.cell);
-                        const real h = mesh.CellSide(row.cell);
+                        const auto leaf = source.numbering->CellToLeaf(row.cell);
+                        const auto x = mesh.CellCenter(leaf);
+                        const real h = mesh.CellSide(leaf);
                         Geom::tPoint center = Geom::tPoint::Zero();
                         std::copy_n(x.begin(),dim,center.data());
                         const auto sample = constraints->project(row.zone,Geom::tPointConstMap(row.point.data()),center,h);

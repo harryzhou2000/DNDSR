@@ -8,6 +8,7 @@
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "DNDS/Runtime/Communication/SparseBatchExchange.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include <map>
@@ -19,7 +20,9 @@ namespace DNDS::Cauchy
     namespace
     {
         using Field = LinearSolver::Field;
-        using Address = std::tuple<int, index, index>; // simulation rank, domain, owned row
+        // Ordinary columns name compact owner rows. Interface discovery names
+        // material leaf rows and must be translated on the donor owner.
+        using Address = std::tuple<int, index, index, bool>; // rank, domain, row, material leaf
 
         struct InterfaceSample
         {
@@ -35,6 +38,15 @@ namespace DNDS::Cauchy
             std::vector<InterfaceSample> samples;
             std::optional<EquationDofs> increment;
             std::shared_ptr<const RankLinearGeometry> geometry;
+            const Geom::Cartesian::CartesianCellNumbering *numbering = nullptr;
+
+            index NumericalRow(index row, bool leaf) const
+            {
+                if (leaf && numbering)
+                    row = numbering->LeafToCell(row);
+                DNDS_check_throw_info(row >= 0 && row < index(rows.size()), "invalid linear donor row");
+                return row;
+            }
         };
 
         // Request each remote (domain, owned row) once per receiving rank.
@@ -44,16 +56,17 @@ namespace DNDS::Cauchy
         {
             const auto context = placement.ControlContext();
             std::vector<std::vector<index>> targets(placement.Size());
-            R::Array<index> keys(R::RowLayout::Dense(ghosts.size(), 2));
+            R::Array<index> keys(R::RowLayout::Dense(ghosts.size(), 3));
             {
                 auto write = keys.Write();
-                auto values = write.View<R::FixedRows<2>>();
+                auto values = write.View<R::FixedRows<3>>();
                 for (index i = 0; i < index(ghosts.size()); ++i)
                 {
-                    const auto [rank, domain, cell] = ghosts[i];
+                    const auto [rank, domain, cell, leaf] = ghosts[i];
                     targets.at(rank).push_back(i);
                     values(i, 0) = domain;
                     values(i, 1) = cell;
+                    values(i, 2) = leaf;
                 }
             }
             const auto batch = R::SparseBatchExchange::Build(context, index(ghosts.size()), std::move(targets));
@@ -64,13 +77,14 @@ namespace DNDS::Cauchy
             context->LocalStage([&]
                                 {
                 const auto read = requests.Read();
-                const auto rows = read.View<R::FixedRows<2>>();
+                const auto rows = read.View<R::FixedRows<3>>();
                 for (int peer = 0; peer < placement.Size(); ++peer)
                 {
                     receive[peer] = batch.Route().SendRows()[peer];
                     for (index i = batch.ReceiveOffsets()[peer]; i < batch.ReceiveOffsets()[peer + 1]; ++i)
                     {
-                        const index row = maps.at(rows(i, 0)).rows.at(rows(i, 1));
+                        const auto &map = maps.at(rows(i, 0));
+                        const index row = map.rows.at(map.NumericalRow(rows(i, 1), rows(i, 2)));
                         DNDS_check_throw_info(row >= 0, "remote linear column names an inactive donor");
                         send[peer].push_back(row);
                     }
@@ -194,6 +208,8 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(input.state.ComponentNumber() == width,
                                           "incompatible rank-local domain matrix");
                     const auto &metrics = input.fv.Metrics();
+                    if (input.fv.Metrics().IsCartesian())
+                        map.numbering = &input.fv.Metrics().CartesianNumbering();
                     if(!map.geometry)
                     {
                         DNDS_check_throw_info(device==R::Device::Host(),"missing pre-placement rank geometry");
@@ -210,16 +226,17 @@ namespace DNDS::Cauchy
                 }
                 columns.resize(owned);
                 std::map<Address, index> remote;
-                const auto column = [&](int rank, index domain, index cell)
+                const auto column = [&](int rank, index domain, index cell, bool leaf)
                 {
                     DNDS_check_throw_info(rank >= 0 && rank < placement.Size(), "invalid linear donor rank");
                     if (rank == placement.Rank())
                     {
-                        const auto row = maps.at(domain).rows.at(cell);
+                        const auto &map = maps.at(domain);
+                        const auto row = map.rows.at(map.NumericalRow(cell, leaf));
                         DNDS_check_throw_info(row >= 0, "linear column names an inactive local cell");
                         return row;
                     }
-                    const Address key{rank, domain, cell};
+                    const Address key{rank, domain, cell, leaf};
                     auto [it, added] = remote.emplace(key, owned + index(ghosts.size()));
                     if (added)
                         ghosts.push_back(key);
@@ -241,7 +258,7 @@ namespace DNDS::Cauchy
                         for (auto &other : map.slots[cell])
                         {
                             const auto [owner, source] = numbering.OwnerRow(numbering.LocalToGlobal(other));
-                            other = column(placement.SimulationRank(domain, owner), domain, source);
+                            other = column(placement.SimulationRank(domain, owner), domain, source, false);
                         }
                         columns[row] = map.slots[cell];
                         if (amgx)
@@ -261,7 +278,7 @@ namespace DNDS::Cauchy
                             DNDS_check_throw_info(p.interface && !assigned[edge.packetRow], "duplicate or invalid receiver linearization");
                             assigned[edge.packetRow] = true;
                             const auto row = map.rows.at(p.cell);
-                            const auto target = column(edge.donorRank, edge.donor, edge.donorOwnedCell);
+                            const auto target = column(edge.donorRank, edge.donor, edge.donorOwnedCell, true);
                             const auto &sample=map.geometry->samples.at(edge.packetRow);
                             DNDS_check_throw_info(row >= 0 && target != row && sample.auxiliary>=0,
                                                   "invalid active interface face");

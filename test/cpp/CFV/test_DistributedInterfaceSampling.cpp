@@ -3,6 +3,7 @@
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
 #include "../Geom/NativeMeshOverlapFixture.hpp"
 #include "../Geom/InterfaceFixture.hpp"
+#include "CartesianSolidNumericsFixture.hpp"
 #include <cstdint>
 #include <limits>
 
@@ -11,6 +12,84 @@ namespace G = DNDS::Geom;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Cartesian volume routes sample compact rows while retaining geometric donor identities")
+{
+    namespace S = CartesianSolidNumericsTest;
+    const S::Fixture<2> fixture(S::T::D::SfcOrdering::Morton, false, S::SolidCase::Low, true, 2);
+    const auto metrics = C::FiniteVolumePlan::ConstructMetrics(fixture.space, fixture.mask);
+    const auto &leaves = fixture.space.Cells();
+    const auto &numbering = metrics.CartesianNumbering();
+    auto mean = metrics.BuildField(1), gradient = metrics.BuildField(2);
+    struct Candidate
+    {
+        I leaf = -1, id = -1;
+        double x = 0, y = 0;
+    };
+    Candidate candidate;
+    I shifted = 0;
+    {
+        auto u = mean.Owned().Write(), g = gradient.Owned().Write();
+        for (I leaf = 0; leaf < leaves.NumOwned(); ++leaf)
+        {
+            const bool active = fixture.geometry.leafActive[size_t(leaf)];
+            const I cell = numbering.LeafToCell(leaf);
+            CHECK((cell >= 0) == active);
+            if (!active)
+                continue;
+            CHECK(numbering.CellToLeaf(cell) == leaf);
+            shifted += cell != leaf;
+            const auto &p = fixture.geometry.leafPhysical.centers[size_t(leaf)];
+            u.View()(cell, 0) = 4 + 2 * p[0] - .5 * p[1] + 10 * mpi.rank;
+            g.View()(cell, 0) = 2;
+            g.View()(cell, 1) = -.5;
+            // Offset within the independently reconstructed cell so that the
+            // gradient path, as well as the compact mean row, is exercised.
+            candidate = {leaf, leaves.LocalToGlobal(leaf),
+                         p[0] + .1 * fixture.geometry.leafPhysical.side[size_t(leaf)], p[1]};
+        }
+    }
+    const auto shiftedGlobal = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(shifted, mpi.comm);
+    if (mpi.size == 1)
+        CHECK(shiftedGlobal > 0);
+    std::vector<Candidate> candidates(size_t(mpi.size));
+    MPI_Allgather(&candidate, int(sizeof(Candidate)), MPI_BYTE, candidates.data(), int(sizeof(Candidate)), MPI_BYTE, mpi.comm);
+    std::vector<G::DonorPointMatch> matches;
+    for (int owner = 0; owner < mpi.size; ++owner)
+    {
+        const auto &entry = candidates[size_t(owner)];
+        if (entry.leaf < 0)
+            continue;
+        const G::tPoint p{entry.x, entry.y, 0};
+        matches.push_back({I(owner), owner, entry.leaf, entry.id, p, p, G::DonorPointKind::VolumeContainment, 0.});
+    }
+    REQUIRE_FALSE(matches.empty());
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    const auto publication = fixture.space.Mesh().Publication();
+    const auto validate = [leaves]
+    { leaves.Validate(); };
+    const auto original = [leaves](I leaf)
+    { return leaves.LocalToGlobal(leaf); };
+    const auto route = G::DistributedDonorPointRoute::Prepare(context, leaves, matches, publication, validate, original, {1, 2, 3, 4});
+    C::DistributedInterfaceSamplingPlan sampler(std::make_optional(metrics), std::nullopt, route);
+    auto work = sampler.BuildWorkspace(1);
+    R::Array<double> values(R::RowLayout::Dense(matches.size(), 1));
+    auto binding = sampler.BindResult(work, values);
+    for (int refresh = 0; refresh < 2; ++refresh)
+    {
+        sampler.EvaluateDonors(std::make_optional(C::DonorInputs::Gradient(mean, gradient)), work);
+        binding.Begin().Wait();
+        const auto read = values.Read();
+        for (I row = 0; row < I(matches.size()); ++row)
+        {
+            const auto &m = matches[size_t(row)];
+            CHECK(read.View()(row, 0) == doctest::Approx(4 + refresh + 2 * m.donorPoint[0] - .5 * m.donorPoint[1] + 10 * m.donorRank));
+        }
+        auto write = mean.Owned().Write();
+        for (I cell = 0; cell < metrics.NumCell(); ++cell)
+            write.View()(cell, 0) += 1;
+    }
+}
 
 TEST_CASE("Volume donor routes preserve wide identities and evaluate CFV in the retained physical reference frame")
 {

@@ -76,7 +76,8 @@ namespace DNDS::Cauchy
                         });
                         route.emplace(R::RowTransferPlan::Known(treeContext, tree.OwnedCount(), tree.OwnedCount(), std::move(send), std::move(receive)));
                     }
-                    result->transfer = std::make_unique<CFV::DerivedDataTransfer>(geometry.space, geometry.solid, destination, std::move(*route));
+                    result->transfer = std::make_unique<CFV::DerivedDataTransfer>(geometry.space, geometry.solid, destination,
+                                                                                  std::move(*route), geometry.numbering);
                 } });
         return std::unique_ptr<PreparedGeometryRedistribution>(new PreparedGeometryRedistribution(std::move(result)));
     }

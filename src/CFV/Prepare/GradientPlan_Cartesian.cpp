@@ -71,7 +71,7 @@ namespace DNDS::CFV::Detail
             for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
             {
                 const auto other = topology.RawOther(cell, faces[slot], slot);
-                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.localCells &&
+                DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < mesh.cellKeys.RowCount() &&
                                                                std::abs(int(mesh.CellKey(other).level) - int(mesh.CellKey(cell).level)) <= 1),
                                       "Cartesian gradient requires complete 2:1 face closure");
             }

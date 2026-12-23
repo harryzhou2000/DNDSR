@@ -28,8 +28,9 @@ namespace
                                                     [&](const auto &center)
                                                     { return (center - centers[size_t(row)]).norm() < 2e-12; });
                     REQUIRE(found != g.centers.begin() + g.owned);
-                    treeRows.push_back(T::I(found - g.centers.begin()));
-                    REQUIRE(fixture.geometry.active[size_t(treeRows.back())]);
+                    const auto leaf = T::I(found - g.centers.begin());
+                    REQUIRE(fixture.geometry.active[size_t(leaf)]);
+                    treeRows.push_back(std::count(fixture.geometry.active.begin(), fixture.geometry.active.begin() + leaf, uint8_t(1)));
                 }
                 const std::vector<uint8_t> storedActive(centers.size(), 1);
                 const bool capture = variant != 2, auxiliary = variant != 0;

@@ -233,6 +233,48 @@ TEST_CASE("Stationary AMR and separating foregrounds sample the retiring assembl
     CHECK(manager.Current()->Publication() == source.AssemblyEpoch().Publication());
 }
 
+TEST_CASE("Compact Cartesian transfer keeps geometry and numeric rows distinct")
+{
+    const auto context = R::CommunicationContext::Duplicate(world.comm);
+    const auto tree = D::DistributedDyadicTree<2>::Uniform(context, 7, 3, D::SfcOrdering::Morton);
+    const auto space = C::CartesianCellSpace<2>::Build(C::CartesianTreeMesh<2>::Build(tree, {}));
+    std::vector<uint8_t> active(space.Cells().NumOwned()), support(active.size());
+    for (Row leaf = 0; leaf < Row(active.size()); ++leaf)
+    {
+        active[leaf] = leaf % 3 == 1;
+        support[leaf] = leaf % 3 != 2;
+    }
+    const C::CellActivity mask(space.Cells(), active);
+    const auto old = C::CartesianCellNumbering::Build(space.Cells(), active);
+    const auto next = C::CartesianCellNumbering::Build(space.Cells(), support);
+    const C::CartesianTransition<2> transition(space, space, &mask, &mask);
+    const auto plan = DNDS::CFV::CellAverageTransferPlan<2>::Prepare(transition, 1, &old, &next);
+    CHECK_FALSE(plan.SameSupports());
+    const auto means = R::BuildArrayRows<double>(old.Cells().NumOwned(), [](size_t)
+                                                 { return 1; }, [&](size_t row, auto out)
+                                                 { out[0] = 100. + old.CellToLeaf(row); }, 1);
+    const auto labels = R::BuildArrayRows<Row>(old.Cells().NumOwned(), [](size_t)
+                                               { return 1; }, [&](size_t row, auto out)
+                                               { out[0] = (Row(1) << 54) + old.CellToLeaf(row); }, 1);
+    const auto result = plan.Apply({means}, 1).front();
+    const auto transferredLabels = plan.TransferLabels({labels}, 1).front();
+    const auto read = result.Read();
+    const auto labelRead = transferredLabels.Read();
+    CHECK(result.RowCount() == next.Cells().NumOwned());
+    for (Row row = 0; row < result.RowCount(); ++row)
+    {
+        const auto leaf = next.CellToLeaf(row);
+        CHECK(read.View()(row, 0) == (active[leaf] ? 100. + leaf : 0.));
+        CHECK(labelRead.View()(row, 0) == (active[leaf] ? (Row(1) << 54) + leaf : -1));
+    }
+    const auto identity = DNDS::CFV::CellAverageTransferPlan<2>::Prepare(transition, 1, &old, &old);
+    CHECK(identity.SameSupports());
+    const auto warm = identity.CopyCompatible(0, means, 1);
+    const auto warmRead = warm.Read();
+    for (Row row = 0; row < warm.RowCount(); ++row)
+        CHECK(warmRead.View()(row, 0) == 100. + old.CellToLeaf(row));
+}
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
