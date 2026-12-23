@@ -56,6 +56,10 @@ namespace DNDS::CFV::Detail
                 result.mesh.localFaces = faces.RowCount();
                 result.activeFaces.active = active;
                 result.activeFaces.faces = incidences;
+                // The key array may also contain geometry-only parents.
+                // Activity is defined on the numerical prefix alone.
+                result.activeFaces.ownedCells = ownedCells;
+                result.activeFaces.localCells = localCells;
                 result.signatures = signatures;
                 result.weights = weights;
                 result.boundaryFaces = boundaries;
