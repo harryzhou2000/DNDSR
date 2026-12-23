@@ -206,6 +206,7 @@ set(CPPS
     IO/OutputMeasurementPlatform.cpp
     IO/BoundaryOutputPlan.cpp
     IO/PreparedVisualization.cpp
+    IO/PreparedImmersedWall.cpp
     IO/OutputQueue.cpp
     IO/HistorySelection.cpp
     IO/AsyncOutput.cpp

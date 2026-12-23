@@ -102,9 +102,13 @@ namespace DNDS::Cauchy::CUDA::Detail
                 }
             if (shifted)
             {
-                const auto status = ShiftTrace(controls, fields, sample, right.values, true);
+                std::array<real, C> atWall{};
+                const auto status = ShiftTrace(controls, fields, sample, right.values, true, nullptr, &atWall);
                 if (!status)
                     return status.At(sample.cell, entry);
+                if (kind == BoundaryKind::NoSlipWall)
+                    for (int j = 4; j < C; ++j)
+                        right.values[j] += 2 * ((j == 5 ? omega : 0) - atWall[j]);
             }
             else if (kind == BoundaryKind::Interface)
             {
@@ -121,9 +125,13 @@ namespace DNDS::Cauchy::CUDA::Detail
                 if (shifted)
                 {
                     rightViscous = vLeft;
-                    const auto status = ShiftTrace(controls, fields, sample, rightViscous, false);
+                    std::array<real, C> atWall{};
+                    const auto status = ShiftTrace(controls, fields, sample, rightViscous, false, nullptr, &atWall);
                     if (!status)
                         return status.At(sample.cell, entry);
+                    if (kind == BoundaryKind::NoSlipWall)
+                        for (int j = 4; j < C; ++j)
+                            rightViscous[j] += (j == 5 ? omega : 0) - atWall[j];
                 }
                 else if (separateViscous && kind != BoundaryKind::Interface)
                 {

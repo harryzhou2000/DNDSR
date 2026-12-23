@@ -354,19 +354,17 @@ namespace DNDS::Cauchy::CPU
                             if (shifted)
                             {
                                 if (sample.boundaryPoint < 0 || sample.boundaryPoint >= request.incoming.RowCount() ||
-                                    request.incoming.Width() != ShiftedWall::Width || width != (acm ? 4 : 5))
+                                    request.incoming.Width() != ShiftedWall::Width || width < (acm ? 4 : 5) ||
+                                    width > (acm ? 6 : 7) || request.flowFirst != 0)
                                     return NumericalStatus{NumericalError::InvalidInput, 6260, iCell, sample.point};
                                 const auto site = request.incoming[sample.boundaryPoint];
                                 if (site[ShiftedWall::Law] < 0)
                                     return NumericalStatus{NumericalError::InvalidInput, 6261, iCell, sample.point};
                                 const bool exterior = kind == BoundaryPointStateKind::ExteriorState;
                                 const bool useViscous = !exterior && distinctViscous;
-                                ShiftedWall::State atWall{}, trace{};
+                                auto &atWall = scratch.immersedWall;
                                 for (int c = 0; c < width; ++c)
-                                {
-                                    trace[c] = values[c];
                                     atWall[c] = owned(iCell, c);
-                                }
                                 const auto evaluate = [&](const auto &row, int first, int offset, int columns, int count)
                                 {
                                     for (int c = 0; c < columns; ++c)
@@ -394,9 +392,34 @@ namespace DNDS::Cauchy::CPU
                                 }
                                 const auto apply = [&]
                                 {
-                                    if (!ShiftedWall::Apply(site, atWall, trace, exterior))
+                                    ShiftedWall::State flowWall{}, trace{};
+                                    const int flowCount = acm ? 4 : 5;
+                                    for (int c = 0; c < flowCount; ++c)
+                                    {
+                                        flowWall[c] = atWall[c];
+                                        trace[c] = values[c];
+                                    }
+                                    if (!ShiftedWall::Apply(site, flowWall, trace, exterior))
                                         return false;
-                                    std::copy_n(trace.begin(), width, values.begin());
+                                    if (ransModel && sample.boundary.kind == BoundaryKind::NoSlipWall)
+                                    {
+                                        auto &target = scratch.immersedTarget;
+                                        target = atWall;
+                                        const auto status = boundary.TryEvaluate(target, sample.boundary, sample.boundaryPoint,
+                                                                                 {sample.normal[0], sample.normal[1], sample.normal[2]},
+                                                                                 {sample.ownPoint[0], sample.ownPoint[1], sample.ownPoint[2]},
+                                                                                 evaluator, frame, request.time, BoundaryPointStateKind::ViscousPenaltyTrace,
+                                                                                 boundaryMean, request.hasWall ? wallValues.cellMean(sample.cell, 0) : 0,
+                                                                                 request.incoming);
+                                        if (!status)
+                                            return false;
+                                        for (int c = 0; c < ransModel->ComponentNumber(); ++c)
+                                        {
+                                            const int j = request.ransFirst + c;
+                                            values[j] += (exterior ? 2 : 1) * (target[j] - atWall[j]);
+                                        }
+                                    }
+                                    std::copy_n(trace.begin(), flowCount, values.begin());
                                     return true;
                                 };
                                 if (apply())
@@ -405,10 +428,7 @@ namespace DNDS::Cauchy::CPU
                                 {
                                     ++localFallbacks;
                                     for (int c = 0; c < width; ++c)
-                                    {
                                         atWall[c] = owned(iCell, c);
-                                        trace[c] = values[c];
-                                    }
                                     if (apply())
                                         return NumericalStatus{};
                                 }

@@ -39,6 +39,8 @@ namespace DNDS::Cauchy::CPU
         WallDistanceView wallDistance;
         RigidFrame frame;
         InterfaceBoundaryRows incoming;
+        /// Optional stationary physical wall sites in this output's row order.
+        Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows> shifted;
         index ransFirst = -1;
         int modes = 0;
         real time = 0;

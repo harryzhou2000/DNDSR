@@ -90,6 +90,16 @@ namespace DNDS::Geom::Cartesian
         const auto context = tree.Context();
         const MPIInfo mpi(context->Communicator());
         const auto &source = boundary.Source();
+        unsigned parityAxis = 0;
+        int parityDirection = 1;
+        if (source.Symmetry())
+        {
+            const auto &normal = source.Symmetry()->inward;
+            for (unsigned axis = 1; axis < unsigned(dim); ++axis)
+                if (std::abs(normal[axis]) > std::abs(normal[parityAxis]))
+                    parityAxis = axis;
+            parityDirection = normal[parityAxis] < 0 ? -1 : 1;
+        }
         context->LocalStage([&]
                             {
             space.ValidateFor(mesh);
@@ -155,7 +165,7 @@ namespace DNDS::Geom::Cartesian
             for (index row = 0; row < source.Size(); ++row)
                 if (source.Primitive(row).bodyId >= 0)
                 {
-                    const auto face = source.Geometry(row);
+                    const auto face = source.PredicateGeometry(row);
                     facets[size_t(row)].emplace(Q::PreparedSimplex::Prepare(Q::P1GeometryView(face.Type(), face.Coordinates().data(), face.Coordinates().cols())));
                     DNDS_check_throw_info(facets[size_t(row)]->ValidateGeometry() == Q::QueryStatus::Inside,
                                           "invalid represented wall simplex");
@@ -223,12 +233,12 @@ namespace DNDS::Geom::Cartesian
                                     component.push_back(other);
                                 }
                             }
-                        queries.push_back({body.id, geometry.ExactSample(tree.OwnedNode(index(seed)), 1u << dim), 0});
+                        queries.push_back({body.id, geometry.ExactSample(tree.OwnedNode(index(seed)), 1u << dim), parityAxis, parityDirection});
                         components.push_back(std::move(component));
                     }
                 data->counters.localComponents += components.size();
                 for (const auto &probe : fluidProbes)
-                    queries.push_back({body.id, Q::GeometryPoint::FromCoordinates(probe), 0}); });
+                    queries.push_back({body.id, Q::GeometryPoint::FromCoordinates(probe), parityAxis, parityDirection}); });
             BoundaryQueryCounters measured;
             const auto relations = boundary.ClassifyPoints(queries, &measured);
             context->LocalStage([&]

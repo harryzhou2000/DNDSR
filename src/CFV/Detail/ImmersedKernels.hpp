@@ -63,19 +63,27 @@ namespace DNDS::CFV::Detail
         const real *weights = plan.immersed.maps.Row(entry);
         const auto faces = plan.activeFaces.CellFaces(row.cell);
         const bool gas = row.gamma > 0, slip = row.law == ImmersedLaw::Slip;
-        const int count = gas ? 5 : 4, first = int(gas);
-        DNDS_HD_assert(mean.owned.Width() == count);
+        const int flowCount = gas ? 5 : 4, first = int(gas);
+        const int count = int(mean.owned.Width());
+        DNDS_HD_assert(count >= flowCount && count <= 7);
         const WallLinearization map(row, mean);
-        real slopes[dim][5]{};
+        real slopes[dim][7]{};
         for (int i = 0; i < row.count; ++i)
         {
-            real delta[5]{};
+            real delta[7]{};
             if (row.OnWall(i))
             {
                 for (int a = 0; a < 3; ++a)
                     delta[first + a] = -map.u[a];
                 if (row.law == ImmersedLaw::Isothermal)
                     delta[4] = row.rt - map.rt;
+                if (!slip && count > flowCount)
+                {
+                    const auto b = plan.BoundaryRow(faces[i]);
+                    DNDS_HD_assert(b >= 0);
+                    for (int c = flowCount; c < count; ++c)
+                        delta[c] = boundary(b, c) - mean(row.cell, c);
+                }
             }
             else
             {
@@ -100,7 +108,8 @@ namespace DNDS::CFV::Detail
                     }
                     else
                     {
-                        const bool prescribed = velocity || (gas && c == 4 && row.law == ImmersedLaw::Isothermal);
+                        const bool prescribed = velocity || (gas && c == 4 && row.law == ImmersedLaw::Isothermal) ||
+                                                (c >= flowCount && !slip);
                         slopes[axis][c] += weights[(prescribed ? row.constrained : 0) + axis + dim * i] * delta[c];
                     }
                 }
@@ -127,14 +136,15 @@ namespace DNDS::CFV::Detail
     template <int Lanes = 1, class Field>
     DNDS_DEVICE_CALLABLE bool ImmersedCandidate(const ImmersedRow &row, const real *map, int n,
                                                 const Field &mean, const Field &coefficients,
-                                                const real (&rhs)[5][19], real (&z)[5][19], int lane = 0)
+                                                int count, const real (&rhs)[7][19], real (&z)[7][19], int lane = 0)
     {
         const bool gas = row.gamma > 0, slip = row.law == ImmersedLaw::Slip;
-        const int count = gas ? 5 : 4, first = int(gas);
+        const int flowCount = gas ? 5 : 4, first = int(gas);
         for (int c = 0; c < count; ++c)
         {
             const bool momentum = c >= first && c < first + 3;
-            const bool constraint = momentum || row.law == ImmersedLaw::Isothermal;
+            const bool constraint = momentum || (gas && c < flowCount && row.law == ImmersedLaw::Isothermal) ||
+                                    (c >= flowCount && !slip);
             const int width = momentum && slip ? 3 : 1;
             const int base = width == 3 ? first : c;
             const real *inverse = map + (constraint ? row.constrained : 0);
@@ -146,13 +156,13 @@ namespace DNDS::CFV::Detail
                 {
                     for (int j = 0; j < n; ++j)
                         sum += inverse[a + width * n * (b * n + j)] * rhs[base + b][j];
-                    if (momentum)
+                    if (momentum || (c >= flowCount && !slip))
                         sum -= map[row.coupling + a + width * n * b] * mean(row.cell, base + b);
                 }
                 z[c][i] = sum;
             }
         }
-        for (int q = 0; q < row.count; ++q)
+        for (int q = 0; row.law == ImmersedLaw::Isothermal && q < row.count; ++q)
         {
             const auto *basis = map + row.sites + q * 2 * n;
             real u[5];
@@ -188,7 +198,7 @@ namespace DNDS::CFV::Detail
     // The target-only shortcut runs before entering this function.
     struct ImmersedSweepWork
     {
-        real rhs[5][19], z[5][19];
+        real rhs[7][19], z[7][19];
     };
 
     template <bool Ordered, bool Limited, int Lanes, class Kernel, class Topology>
@@ -201,7 +211,8 @@ namespace DNDS::CFV::Detail
         const auto cell = row.cell;
         const auto stencil = k.bank.Select(topology, cell);
         const int n = k.bank.modes;
-        if (k.components != (row.gamma > 0 ? 5 : 4))
+        const int flowCount = row.gamma > 0 ? 5 : 4;
+        if (k.components < flowCount || k.components > 7)
             return false;
         auto &rhs = work.rhs;
         auto &z = work.z;
@@ -263,8 +274,41 @@ namespace DNDS::CFV::Detail
         if constexpr (Lanes > 1)
             __syncwarp();
 #endif
-        if (!ImmersedCandidate<Lanes>(row, k.immersed.maps.Row(entry), n, k.mean, k.coefficients, rhs, z, lane))
+        if (!ImmersedCandidate<Lanes>(row, k.immersed.maps.Row(entry), n, k.mean, k.coefficients, k.components, rhs, z, lane))
             return false;
+        if (k.components > flowCount && row.law != ImmersedLaw::Slip)
+        {
+            int site = 0;
+            const real *map = k.immersed.maps.Row(entry);
+            for (int slot = 0; slot < int(faces.size()); ++slot)
+            {
+                if (!row.OnWall(slot))
+                    continue;
+                const auto face = faces[slot].face;
+                index lo = 0, hi = k.boundaryFaces.RowCount();
+                while (lo < hi)
+                {
+                    const auto mid = lo + (hi - lo) / 2;
+                    if (k.boundaryFaces(mid, 0) < face)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if (lo == k.boundaryFaces.RowCount() || k.boundaryFaces(lo, 0) != face)
+                    return false;
+                for (int q = 0; q < k.bank.rule.RowCount(); ++q, ++site)
+                {
+                    if (site >= row.count)
+                        return false;
+                    const real *gain = map + row.sites + site * 2 * n + n;
+                    for (int c = flowCount; c < k.components; ++c)
+                        for (int i = lane; i < n; i += Lanes)
+                            z[c][i] += gain[i] * k.boundary(lo * k.bank.rule.RowCount() + q, c);
+                }
+            }
+            if (site != row.count)
+                return false;
+        }
         for (int c = 0; c < k.components; ++c)
             for (int i = lane; i < n; i += Lanes)
             {

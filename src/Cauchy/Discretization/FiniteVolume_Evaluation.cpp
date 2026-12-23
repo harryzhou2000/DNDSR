@@ -299,6 +299,58 @@ namespace DNDS::Cauchy
                      *work.reconstruction, *work.work, engine, stream, stream,
                      time);
     }
+    void FiniteVolume::ObserveBoundary(EquationDofs &state, EquationDofs &scratch, ReconstructionState &reconstruction,
+                                       Workspace &work, DomainExecutionContext &context, real time) const
+    {
+        const TimelineScope timeline("Cauchy/FV/EndpointFlux");
+        // A restored warm guess can predate its limiter publication. Only
+        // that exceptional case needs isolated modal storage. Keep ordinary
+        // VR observations on the actual finalized modes, including LVR.
+        const bool valid = Reductions().Value<Runtime::Reduction::Min>(int(reconstruction.FinalizedCurrent())) != 0;
+        std::shared_ptr<ReconstructionState> detached;
+        if (!valid)
+        {
+            detached = BuildReconstructionState(state);
+            RestoreReconstructionGuess(*detached, reconstruction.WarmValues(), {}, context.ComputeStream());
+        }
+        const auto iterations = work.iterations;
+        const auto relative = work.relativeUpdate;
+        const auto fallbacks = work.faceFallbacks;
+        const auto characteristic = work.characteristicFallbacks;
+        const auto limited = work.directPPLimited;
+        const auto minimum = work.directPPMinimum;
+        const auto positivity = work.positivity;
+        const auto restoreDiagnostics = [&]
+        {
+            work.iterations = iterations;
+            work.relativeUpdate = relative;
+            work.faceFallbacks = fallbacks;
+            work.characteristicFallbacks = characteristic;
+            work.directPPLimited = limited;
+            work.directPPMinimum = minimum;
+            work.positivity = positivity;
+        };
+        work.physicalLoads.reset();
+        try
+        {
+            // A warm-only restart can require a bounded positivity pass.
+            // Its per-cell decisions must not replace the solver's statistics.
+            if (detached && positivity)
+                Reductions().LocalStage([&]
+                                        { work.positivity = std::make_shared<PositivityWorkspace>(_data, state, work.workers); });
+            EvaluateImpl(state, OptionalRef<EquationDofs>(scratch), detached ? *detached : reconstruction,
+                         work, context.Engine(), context.ComputeStream(), context.CommunicationStream(), time,
+                         {}, {}, {}, {}, {}, false, detached ? SpatialPurpose::FinalizeForObservation : SpatialPurpose::Observe);
+        }
+        catch (...)
+        {
+            work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false;
+            restoreDiagnostics();
+            throw;
+        }
+        restoreDiagnostics();
+    }
+
     void FiniteVolume::EvaluateImpl(EquationDofs &state,
                                     OptionalRef<EquationDofs> residual,
                                     ReconstructionState &reconstruction, Workspace &work, Runtime::EagerEngine &engine,
@@ -307,9 +359,11 @@ namespace DNDS::Cauchy
                                     OptionalRef<AuxiliaryValues> auxiliary,
                                     OptionalRef<const QueuedEvaluationDependency> dependency, OptionalRef<R::Array<real>> sourceDerivative,
                                     const std::function<void()> &submitResidualConsumer, OptionalRef<SpatialPublication> publication,
-                                    bool seedSweep) const
+                                    bool seedSweep, SpatialPurpose purpose) const
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
+        const bool observation = purpose != SpatialPurpose::Solver;
+        const bool frozen = purpose == SpatialPurpose::Observe;
         if (!auxiliary && work.rhsAuxiliary)
             auxiliary.Emplace(*work.rhsAuxiliary);
         const bool gradientAuxiliary = auxiliary && (_data->fluxPolicy.UsesDESDissipation() ||
@@ -500,7 +554,8 @@ namespace DNDS::Cauchy
         const bool variational = !work.meanOnly && numerics.reconstruction == "variational";
         DNDS_check_throw_info(!seedSweep || (variational && !_data->reconstructionAMG && !residual),
                               "a local VR seed requires the Jacobi reconstruction operator");
-        const int sweeps = seedSweep ? 1 : numerics.reconstructionIterations;
+        const int sweeps = observation ? 0 : seedSweep ? 1
+                                                       : numerics.reconstructionIterations;
         const bool firstSweep = overlap && variational && !_data->reconstructionAMG && !work.limitedVR && sweeps > 0;
         if (firstSweep)
             firstCoefficients = schedule.BeginAfterCompute(reconstruction.coefficientHalo);
@@ -582,7 +637,7 @@ namespace DNDS::Cauchy
         }
         if (gradientWork)
             gradient(rest);
-        if (directGradientWork)
+        if (directGradientWork && !frozen)
             for (index iField = 0; iField < index(work.fields.size()); ++iField)
             {
                 auto &field = work.fields[iField];
@@ -599,7 +654,7 @@ namespace DNDS::Cauchy
         std::optional<R::TransferOperation> primitiveGradientOperation;
         if (work.primitiveGradientHalo)
             primitiveGradientOperation.emplace(schedule.BeginAfterCompute(*work.primitiveGradientHalo));
-        const bool refreshWeak = work.limitedVR && numerics.limitedVR.weakAlphaMax > 0 &&
+        const bool refreshWeak = !observation && work.limitedVR && numerics.limitedVR.weakAlphaMax > 0 &&
                                  (!numerics.limitedVR.weakFreezeWithinImplicitStage || reconstruction.newLimitedVRStage);
         std::vector<R::TransferOperation> rawGradientOperations;
         if (work.prepareP1)
@@ -654,7 +709,7 @@ namespace DNDS::Cauchy
                 work.EndQueuedPhase(engine, stream, timing);
             }
         }
-        if (work.limitedVR)
+        if (work.limitedVR && !observation)
         {
             DNDS_check_throw_info(reconstruction.limitedVRHistory, "LVR reconstruction state has no history");
             schedule.Await(rawGradientOperations);
@@ -715,7 +770,7 @@ namespace DNDS::Cauchy
                     break;
             }
         }
-        else if (!directGradientWork && _data->reconstruction)
+        else if (!frozen && !directGradientWork && _data->reconstruction)
             local([&]
                   {
                 for (index iField = 0; iField < index(work.fields.size()); ++iField)
@@ -725,13 +780,13 @@ namespace DNDS::Cauchy
         // A preceding conventional WBAP needs its own warm copy before PP.
         const bool ppRefreshFromWarm = useFluxScratch && work.positivity &&
                                        !(variational && numerics.limiter == "WBAP");
-        if (useFluxScratch && !ppRefreshFromWarm)
+        if (!frozen && useFluxScratch && !ppRefreshFromWarm)
             for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
                 Algebra::Copy(engine, stream, reconstruction.MutableFinalized().PhysicalField(iField),
                               reconstruction.WarmValues().PhysicalField(iField));
         // Direct P1 is prepared before any VR sweep. The conventional
         // modal WBAP acts on the reconstructed polynomial here.
-        if (variational && numerics.limiter == "WBAP")
+        if (!frozen && variational && numerics.limiter == "WBAP")
         {
             if (work.flowCharacteristic && !characteristicSubmission)
                 characteristicSubmission = work.SubmitCharacteristics(engine, stream, state, OptionalRef<const AuxiliaryValues>(auxiliary));
@@ -761,10 +816,10 @@ namespace DNDS::Cauchy
                 // exchange; no host observation is needed between orders.
             }
         }
-        const auto positivityTiming = work.positivity
+        const auto positivityTiming = !frozen && work.positivity
                                           ? work.BeginQueuedPhase(engine, stream, Workspace::PPPhase)
                                           : nullptr;
-        if (work.positivity)
+        if (!frozen && work.positivity)
             local([&]
                   {
                 // One controller sequence for inline CPU, worker CPU and CUDA.
@@ -778,7 +833,7 @@ namespace DNDS::Cauchy
         // The unlimited viscous route can read warm coefficients independently.
         const bool separateViscous = useFluxScratch && _data->equation.Viscous() &&
                                      FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(_data->settings);
-        if (ransP1Overlay)
+        if (ransP1Overlay && !frozen)
         {
             const auto block = state.LocateBlock("rans");
             const auto &meanGradient = work.meanGradients->fields[block.physicalField];
@@ -825,6 +880,8 @@ namespace DNDS::Cauchy
                 else
                     work.CaptureDeviceRHSStatus(*checks, false);
             }
+            if (observation)
+                return;
             // Flux initializes these residual rows; the volume term accumulates
             // into them before handing execution to a different region.
             work.SubmitVolumeSource(engine, stream, state, *residual, time, region, {},
@@ -850,7 +907,7 @@ namespace DNDS::Cauchy
             submitSpatialRows(rest);
         if (submitResidualConsumer)
             local(submitResidualConsumer);
-        auto publish = [this, &work, &state, &reconstruction, residual, auxiliary, time, boundary, checks,
+        auto publish = [this, &work, &state, &reconstruction, residual, auxiliary, time, boundary, checks, frozen, observation,
                         separateMeanGradient, gradientAuxiliary, rhsSubmissions = std::move(rhsSubmissions),
                         characteristicSubmission, inlineCharacteristicSubmission, gradientPositivitySubmission, preparation = std::move(auxiliaryPreparation),
                         binding = std::move(activeReconstruction), session, reconstructionSession]() mutable
@@ -858,9 +915,10 @@ namespace DNDS::Cauchy
             work.CheckNumericalStatus(bool(residual), residual && checks);
             if (separateMeanGradient)
                 CheckMeanGradientBoundary(*work.meanGradients);
-            if (work.positivity)
+            if (!frozen && work.positivity)
                 (void)work.positivity->LocalStatistics();
-            reconstruction.PublishFinalized();
+            if (!frozen)
+                reconstruction.PublishFinalized();
             if (_data->settings.CheckHaloFreshness())
                 for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
                     reconstruction.meanHalo[iField].RequireCurrent(state.PhysicalField(iField), reconstruction.meanEpoch);
@@ -882,7 +940,7 @@ namespace DNDS::Cauchy
             for (const auto &record : rhsSubmissions)
                 work.PublishRHS(record, bool(checks));
             work.PublishQueuedPhases();
-            if (residual)
+            if (residual && !observation)
                 work.PublishSpatialObservation(*residual);
             work.boundaryMomentumCurrent = bool(residual);
             work.boundaryFacialFluxCurrent = bool(residual) && work.captureBoundaryFlux;

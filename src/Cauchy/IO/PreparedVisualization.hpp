@@ -15,8 +15,8 @@ namespace DNDS::Cauchy
         std::vector<std::string> cellNames, faceNames;
         nlohmann::ordered_json metadata;
     };
-    /// Last finest RHS associated with a saved state. In particular, SSPRK3
-    /// evaluates its last rate at the midpoint of the accepted step.
+    /// Provenance of an internal spatial evaluation or accepted endpoint.
+    /// A refreshed endpoint uses the accepted clock and iteration -1.
     struct BoundaryFluxOrigin
     {
         StateEpoch epoch;

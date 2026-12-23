@@ -397,13 +397,15 @@ namespace DNDS::Cauchy::CUDA::Detail
                         return status.At(sample.cell, sample.point);
                 }
                 const real distance = geometry.hasWall ? geometry.wallFaces(sample.face, sample.point - geometry.FaceBegin(sample.face)) : 0;
-                if constexpr (Components == 5)
-                    if (shifted && wall && !condition.isothermal)
-                    {
-                        const auto primitive = gas.PrimitiveGradient(face.Flow(), face.gradients);
-                        ShiftedWall::Insulate(fields.boundaryData[sample.boundaryPoint], primitive[4],
-                                              face.values[0] * gas.gasConstant / (gas.gamma - 1), face.gradients[4]);
-                    }
+                if (shifted && wall && !condition.isothermal)
+                {
+                    FlowGradient flowGradients{};
+                    for (int j = 0; j < 5; ++j)
+                        flowGradients[j] = face.gradients[j];
+                    const auto primitive = gas.PrimitiveGradient(face.Flow(), flowGradients);
+                    ShiftedWall::Insulate(fields.boundaryData[sample.boundaryPoint], primitive[4],
+                                          face.values[0] * gas.gasConstant / (gas.gamma - 1), face.gradients[4]);
+                }
                 auto diffusion = [&]() -> NumericalResult<std::array<real, Components>>
                 {
                     if constexpr (std::is_same_v<FluxScalar, real>)

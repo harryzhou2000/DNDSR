@@ -10,11 +10,13 @@
 namespace DNDS::Geom::Cartesian
 {
     BoundaryGeometry ReadCartesianWallSource(int dim, const CartesianInput::CartesianWallSettings &settings,
-                                             const std::shared_ptr<Runtime::CommunicationContext> &context);
+                                             const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                             std::optional<BoundarySymmetry> symmetry = {});
     /// Read one immutable material surface with the same labels and query
     /// budgets for Cartesian sizing, static masks and immersed geometry.
     PreparedBoundaryQueries ReadCartesianWall(int dim, const CartesianInput::CartesianWallSettings &settings,
-                                              const std::shared_ptr<Runtime::CommunicationContext> &context);
+                                              const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                              std::optional<BoundarySymmetry> symmetry = {});
 
     DyadicTree::BalanceMode StaticBalance(const CartesianInput::CartesianMeshSettings &settings);
 
@@ -38,7 +40,8 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     CartesianCellSpace<dim> UpdateAnalyticalSizing(const CartesianCellSpace<dim> &current,
                                                    const CartesianInput::CartesianMeshSettings &settings,
-                                                   const PreparedMeshSizing *passive = nullptr, const SourceMotion &motion = {});
+                                                   const PreparedMeshSizing *passive = nullptr, const SourceMotion &motion = {},
+                                                   bool solverPlacement = true);
 
     /// Collective static construction with optional solid-aware refinement.
     template <int dim>

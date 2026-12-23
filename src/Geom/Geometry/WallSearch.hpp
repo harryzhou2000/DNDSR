@@ -32,6 +32,9 @@ namespace DNDS::Geom
     {
         uint64_t prefixBytes = 0, requestedIds = 0, acquiredNodes = 0, acquiredFacets = 0, localTests = 0;
         uint64_t rounds = 0, requestBytes = 0, replyBytes = 0, controlBytes = 0, peakOwnerBytes = 0, peakCachedBytes = 0;
+        /// In streamed mode track repeated IDs in bounded slots. Refetches
+        /// give a lower bound when the tracking table has evicted entries.
+        uint64_t refetchedFacets = 0, refetchTrackingEvictions = 0, peakRemoteFacets = 0;
     };
     struct WallPatch
     {
@@ -61,12 +64,24 @@ namespace DNDS::Geom
         WallSearchCounters counters;
     };
 
+    /// Collective search at arbitrary rank-local coordinates against owned P1
+    /// pieces. Empty point and source lists are valid on individual ranks;
+    /// every rank must participate in the same ordered selections. Distances
+    /// and their error intervals describe the represented pieces only.
+    /// Positive pointBatchSize streams the remote BVH and keeps at most
+    /// replyBytes of serialized remote primitive records at a time.
+    std::vector<NodalWallResult> SearchWallDistance(
+        const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<WallSelection> &selections, const std::vector<tPoint> &points,
+        const WallSearchOptions &search = {}, int execution = 0, index pointBatchSize = 0);
+
     namespace WallSearchDetail
     {
         using Context = std::shared_ptr<Runtime::CommunicationContext>;
         NodalWallResult Replicated(const Context &, const WallSelection &, const std::vector<tPoint> &, int);
         NodalWallResult PointQuery(const Context &, const WallSelection &, const std::vector<tPoint> &, int);
         NodalWallResult Distributed(const Context &context, const WallSelection &source,
-                                    const std::vector<tPoint> &points, const WallSearchOptions &options, int concurrency);
+                                    const std::vector<tPoint> &points, const WallSearchOptions &options, int concurrency,
+                                    index pointBatchSize = 0);
     }
 }

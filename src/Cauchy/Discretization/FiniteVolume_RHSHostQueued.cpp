@@ -459,7 +459,10 @@ namespace DNDS::Cauchy
         RequireNumericalSuccess(result->fluxStatus, "queued equation RHS");
         RequireNumericalSuccess(result->sourceStatus, "queued volume source");
         if (result->fixedDiagnostics)
+        {
             diagnostics.Merge(*result->fixedDiagnostics);
+            faceFallbacks = {diagnostics.FaceFallbacks(), 0};
+        }
         else
         {
             const index slot = result->region == CFV::ReconstructionRegion::HaloDependent ? 1 : 0;

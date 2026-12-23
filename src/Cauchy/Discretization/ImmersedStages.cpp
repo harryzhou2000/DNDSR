@@ -4,6 +4,7 @@
 #include "CFV/Transition/CellAverageTransfer.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
 #include "Geom/Cartesian/ImmersedGeometry.hpp"
+#include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Solver/TimeIntegration/DIRKTableau.hpp"
 
 namespace DNDS::Cauchy
@@ -16,6 +17,46 @@ namespace DNDS::Cauchy
         using Array = Runtime::Array<real>;
         using Context = ImmersedWall::Context;
         using Poses = std::vector<ImmersedWall::Stage>;
+
+        // Cost the numerical center activity, not whole-box certificates.
+        // Return no route when the existing cuts already meet the trigger.
+        template <int dim>
+        std::optional<std::pair<C::CartesianCellSpace<dim>, Runtime::RowTransferPlan>> Place(
+            const C::CartesianCellSpace<dim> &space, const std::vector<uint8_t> &active, real ratio)
+        {
+            const auto &tree = space.Mesh().Topology();
+            const auto &context = tree.Context();
+            Geom::Setup::AgreeControl(context, std::array<uint64_t, 1>{C::SolidDetail::Bits(ratio)});
+            std::vector<double> weights;
+            context->LocalStage([&]
+                                {
+                DNDS_check_throw_info(std::isfinite(ratio) && ratio >= 1, "invalid IBM placement ratio");
+                DNDS_check_throw_info(active.size() == size_t(tree.OwnedCount()), "IBM placement activity size differs from the tree");
+                weights.reserve(active.size());
+                for (auto flag : active) weights.push_back(flag ? ratio : 1.0); });
+            const double local = std::accumulate(weights.begin(), weights.end(), 0.0);
+            const double total = MPI::AllreduceValue<MPI::Reduction::Sum>(local, context->Communicator());
+            const double peak = MPI::AllreduceValue<MPI::Reduction::Max>(local, context->Communicator());
+            DNDS_check_throw_info(std::isfinite(total), "IBM placement weights exceed the distributed weight range");
+            if (peak <= 1.1 * total / tree.Size() + ratio)
+                return {};
+            const auto cuts = tree.WeightedCuts(weights);
+            std::optional<Runtime::RowTransferPlan> route;
+            auto next = tree.Repartition(cuts, &route);
+            if (!route)
+                return {};
+            auto target = C::CartesianCellSpace<dim>::Build(space.Mesh().Rebuilt(std::move(next)));
+            return std::make_pair(std::move(target), std::move(*route));
+        }
+
+        template <int dim>
+        C::CartesianSolidMask<dim> RouteMask(const C::CartesianCellSpace<dim> &source,
+                                             const C::CartesianSolidMask<dim> &mask,
+                                             const C::CartesianCellSpace<dim> &target,
+                                             const Runtime::RowTransferPlan &route)
+        {
+            return C::CartesianSolidSnapshot<dim>::Capture(source, mask).Routed(route, target).Replay(target);
+        }
 
         std::vector<C::ImmersedGeometryBody> GeometryBodies(const ImmersedWall &wall, const Poses &poses)
         {
@@ -248,7 +289,7 @@ namespace DNDS::Cauchy
     }
 
     PreparedDomainGeometry ImmersedWall::Initialize(const PreparedDomainGeometry &input, const DomainSettings &settings,
-                                                    real time, ImmersedUpdate &update)
+                                                    real time, ImmersedUpdate &update, bool place)
     {
         DNDS_check_throw_info(input.IsCartesian() && !input.Activity(), "immersed wall requires bare Cartesian geometry");
         return input.VisitSource([&](const auto &source) -> PreparedDomainGeometry
@@ -257,8 +298,8 @@ namespace DNDS::Cauchy
                 throw std::logic_error("immersed wall on unstructured mesh");
             else
             {
-                const auto &space = source.space;
-                const auto &context = space.Mesh().Topology().Context();
+                auto space = source.space;
+                const auto context = space.Mesh().Topology().Context();
                 const auto &cart = settings.mesh.cartesian;
                 const auto &control = settings.immersedWall;
                 const int dim = settings.mesh.dimension;
@@ -300,6 +341,15 @@ namespace DNDS::Cauchy
                             fluid.push_back(record.IsActive());
                     });
                     auto mask = surface.Mask(space, fluid, 1);
+                    if (place)
+                        if (auto change = Place(space, mask.Activity().Flags(), control.activeToInactiveWeight))
+                        {
+                            auto solid = RouteMask(space, source.solid, change->first, change->second);
+                            mask = RouteMask(space, mask, change->first, change->second);
+                            space = std::move(change->first);
+                            wall->stationary.emplace(C::StationaryWallSupport::Prepare(space, solid, *input.ImportedWall(),
+                                surface.Body(), surface.Zone(), size_t(cart.wall.maximumFacetsPerRound)));
+                        }
                     wall->stationary->ValidateFaces(space, mask, settings.numerics.RHSIntegrationOrder(), settings.numerics.cfv.intOrder);
                     update.finestSide = wall->finest;
                     Count(mask, update);
@@ -310,6 +360,12 @@ namespace DNDS::Cauchy
                     std::vector<std::vector<C::ImmersedGeometryBody>>{GeometryBodies(*wall, poses)},
                     std::vector<real>{0}, CFV::ImmersedExtension::SupportRadius * wall->finest);
                 auto mask = Mask(geometry, 0, cart, 1);
+                if (place)
+                    if (auto change = Place(space, mask.Activity().Flags(), control.activeToInactiveWeight))
+                    {
+                        mask = RouteMask(space, mask, change->first, change->second);
+                        space = std::move(change->first);
+                    }
                 update.finestSide = wall->finest;
                 Count(mask, update);
                 return PreparedDomainGeometry(space, std::move(mask), std::move(wall),nullptr,input.ImportedWall(),passive);
@@ -361,11 +417,9 @@ namespace DNDS::Cauchy
                 {
                     CartesianMeshSettings posed;
                     context->LocalStage([&] { posed = Sizing(settings, end); });
-                    space = C::UpdateAnalyticalSizing(space, posed,geometry.PassiveSizing().get(),PassiveMotion(settings,begin,end));
+                    space = C::UpdateAnalyticalSizing(space, posed,geometry.PassiveSizing().get(),PassiveMotion(settings,begin,end), false);
                     DNDS_check_throw_info(Finest(space) == finest, "moving wall sizing changed the finest travel scale");
                 }
-                const bool regrid = MPI::AllreduceValue<MPI::Reduction::Max>(
-                    int(!space.Cells().SameOrder(source.space.Cells())), comm);
                 std::vector<Poses> poses;
                 std::vector<std::vector<C::ImmersedGeometryBody>> samples;
                 std::vector<real> travel;
@@ -375,8 +429,20 @@ namespace DNDS::Cauchy
                     samples.push_back(GeometryBodies(*this, poses.back()));
                     travel.push_back(t == begin ? update.travelBound : 0);
                 }
-                const C::ImmersedGeometry interval(space, std::move(samples), travel,
-                                                   CFV::ImmersedExtension::SupportRadius * finest);
+                const auto makeInterval = [&](const auto &candidate)
+                {
+                    return C::ImmersedGeometry(candidate, samples, travel,
+                                               CFV::ImmersedExtension::SupportRadius * finest);
+                };
+                auto intervalStorage = makeInterval(space);
+                if (auto change = Place(space, intervalStorage.Support(), settings.immersedWall.activeToInactiveWeight))
+                {
+                    space = std::move(change->first);
+                    intervalStorage = makeInterval(space);
+                }
+                const auto &interval = intervalStorage;
+                const bool regrid = MPI::AllreduceValue<MPI::Reduction::Max>(
+                    int(!space.Cells().SameOrder(source.space.Cells())), comm);
                 const auto &start = interval.Phase(0).owner, &last = interval.Phase(interval.Samples() - 1).owner;
                 // Preserve the exact endpoint tie check at the unsnapped time.
                 if (end != begin + dt)

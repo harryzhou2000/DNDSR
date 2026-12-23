@@ -156,13 +156,16 @@ namespace DNDS::Cauchy
         return _values;
     }
 
-    ImmersedLoads ImmersedWall::Measure(const PreparedDomainGeometry &geometry, const Runtime::Array<real> &state, real time, std::optional<index> body) const
+    ImmersedLoads ImmersedWall::Measure(const PreparedDomainGeometry &geometry, const Runtime::Array<real> &state, real time, std::optional<index> body,
+                                        std::vector<ImmersedSiteObservation> *rows) const
     {
+        if (rows)
+            rows->clear();
         return Cartesian<ImmersedLoads>(geometry, [&](const auto &source)
                                         {
             const auto &context = source.space.Mesh().Topology().Context();
             const auto comm = context->Communicator();
-            Geom::Setup::AgreeControl(context, std::array<uint64_t, 2>{bool(body), uint64_t(body.value_or(0))});
+            Geom::Setup::AgreeControl(context, std::array<uint64_t, 3>{bool(body), uint64_t(body.value_or(0)), bool(rows)});
             const auto stage = At(time, context);
             std::vector<CFV::ImmersedSite> sites;
             std::vector<size_t> owners;
@@ -196,6 +199,24 @@ namespace DNDS::Cauchy
                 const tPoint pressure = -v.wallPressure * b.weight * b.normal;
                 const tPoint shear = viscosity * b.weight * (v.wallGradient + v.wallGradient.transpose()) * b.normal;
                 const tPoint arm = b.point - tPointConstMap(stage[owners[i]].sample.center.data());
+                if (rows)
+                {
+                    ImmersedSiteObservation row;
+                    row.body = bodies[owners[i]].surface.Body(); row.zone = bodies[owners[i]].surface.Zone();
+                    row.primitive = b.primitive; row.site = b.site; row.ownerRank = b.ownerRank; row.ownerRow = b.ownerRow;
+                    std::copy(b.point.data(), b.point.data() + 3, row.point.begin());
+                    std::copy(b.normal.data(), b.normal.data() + 3, row.normal.begin());
+                    for (int d = 0; d < 3; ++d) row.pivot[d] = b.point[d] - arm[d];
+                    const tPoint moment = arm.cross(pressure + shear);
+                    std::copy(pressure.data(), pressure.data() + 3, row.loads.pressureForce.begin());
+                    std::copy(shear.data(), shear.data() + 3, row.loads.viscousForce.begin());
+                    std::copy(moment.data(), moment.data() + 3, row.loads.moment.begin());
+                    row.loads.area = b.weight; row.loads.sites = 1;
+                    row.loads.minimumPressure = row.loads.maximumPressure = v.wallPressure;
+                    row.mechanicalPower = (pressure + shear).dot(sites[i].velocity);
+                    row.powerAvailable = row.shearAvailable = true;
+                    rows->push_back(row);
+                }
                 Geom::tPointMap(loads.pressureForce.data()) += pressure;
                 Geom::tPointMap(loads.viscousForce.data()) += shear;
                 Geom::tPointMap(loads.moment.data()) += arm.cross(pressure + shear);

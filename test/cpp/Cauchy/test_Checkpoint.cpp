@@ -131,7 +131,7 @@ TEST_CASE("Checkpoint staging excludes competing trial writers until commit or a
     Remove({a, b});
 }
 
-TEST_CASE("Accepted boundary output excludes active and rolled back trials and records the actual SSPRK stage")
+TEST_CASE("Accepted boundary output observes SSPRK endpoints after rollback, writes and restart")
 {
     C::DomainSettings settings;
     settings.mesh.dimension = 3;
@@ -159,7 +159,7 @@ TEST_CASE("Accepted boundary output excludes active and rolled back trials and r
         if (flux)
         {
             CHECK(ReadVTKField<double>(boundary, "FieldData/flux_evaluation_time", H5T_NATIVE_DOUBLE).at(0) == doctest::Approx(rhsTime));
-            CHECK(ReadVTKField<int>(boundary, "FieldData/flux_stage", H5T_NATIVE_INT).at(0) == (rhsTime ? 2 : 0));
+            CHECK(ReadVTKField<int>(boundary, "FieldData/flux_stage", H5T_NATIVE_INT).at(0) == 0);
         }
         Remove({prefix + ".vtkhdf", boundary});
     };
@@ -174,8 +174,8 @@ TEST_CASE("Accepted boundary output excludes active and rolled back trials and r
     CHECK_THROWS(domain.PrepareCheckpoint(restart, config));
     checkOutput(domain.PrepareVisualization(0), false);
     domain.DiscardStep();
-    CHECK(domain.MeasureBoundaryFluxes({7}).empty());
-    checkOutput(domain.PrepareVisualization(0), false);
+    CHECK(domain.MeasureBoundaryFluxes({7}).size() == 1);
+    checkOutput(domain.PrepareVisualization(0), true);
     domain.Residual();
     REQUIRE(domain.PrepareStep(dt).accepted);
     CHECK_THROWS(domain.Residual());
@@ -185,11 +185,122 @@ TEST_CASE("Accepted boundary output excludes active and rolled back trials and r
         auto write = domain.Dofs().WriteOwned();
         write.CancelUnmodified();
     }
-    checkOutput(domain.PrepareVisualization(0), false);
+    checkOutput(domain.PrepareVisualization(0), true, dt);
     domain.ReadCheckpoint(restart, config);
-    checkOutput(domain.PrepareVisualization(0), false);
-    checkOutput(accepted, true, .5 * dt);
+    checkOutput(domain.PrepareVisualization(0), true);
+    checkOutput(accepted, true, dt);
     Remove({restart});
+}
+
+TEST_CASE("Endpoint flux matches an independent evaluation and preserves SSPRK evolution")
+{
+    C::DomainSettings s;
+    s.mesh.dimension = 3;
+    auto &bc = s.boundaries["7"];
+    bc.kind = "analytic";
+    bc.profile.kind = "isentropicVortex";
+    bc.profile.strength = .2;
+    bc.profile.period = 10;
+    bc.primitive = {1., .4, .2, 0., 1.};
+    s.boundaryFacialFluxes = true;
+    s.numerics.reconstruction = "gradient";
+    s.numerics.p1Limiter = "Barth";
+    SUBCASE("direct P1") {}
+    SUBCASE("frozen LVR v3")
+    {
+        s.numerics.reconstruction = "variational";
+        s.numerics.cfv.maxOrder = 2;
+        s.numerics.cfv.intOrder = 3;
+        s.numerics.cfv.SORInstead = false;
+        s.numerics.limiter = "LVR";
+        s.numerics.limitedVR = DNDS::CFV::LimitedVRSettings::ForVariant("v3");
+    }
+    C::TimeSettings time;
+    time.method = "ssprk3";
+    C::Domain observed("observed", CFVTest::CartesianHexes(mpi, 3), s, time);
+    C::Domain control("control", CFVTest::CartesianHexes(mpi, 3), s, time);
+    Initialize(observed);
+    Initialize(control);
+    constexpr double dt = .001;
+    REQUIRE(observed.Advance(dt).accepted);
+    REQUIRE(control.Advance(dt).accepted);
+    const auto diagnostics = observed.Diagnostics(s, {});
+    {
+        const auto snapshot = observed.CaptureStateSnapshot(true);
+        if (s.numerics.limiter == "LVR")
+        {
+            REQUIRE(snapshot.Reconstruction());
+            REQUIRE(snapshot.LimitedVRHistory());
+        }
+        const auto flux = observed.MeasureBoundaryFluxes({7});
+        REQUIRE(flux.size() == 1);
+        REQUIRE(observed.VisualizationFluxOrigin(false));
+        CHECK(observed.VisualizationFluxOrigin(false)->evaluationTime == dt);
+        CHECK(observed.MeasureBoundaryFluxes({7}).front().flux == flux.front().flux);
+        CHECK(observed.Diagnostics(s, {}) == diagnostics);
+        CompareEquation(observed.Dofs(), control.Dofs());
+        if (s.numerics.reconstruction == "gradient")
+        {
+            control.Residual();
+            const auto reference = control.MeasureBoundaryFluxes({7});
+            REQUIRE(reference.size() == 1);
+            CHECK(reference.front().flux == flux.front().flux);
+        }
+    }
+    REQUIRE(observed.Advance(dt).accepted);
+    REQUIRE(control.Advance(dt).accepted);
+    CompareEquation(observed.Dofs(), control.Dofs());
+}
+
+TEST_CASE("Endpoint flux follows same-time interface replacements and one-rank writes")
+{
+    C::DomainSettings s;
+    s.mesh.dimension = 3;
+    s.numerics.reconstruction = "constant";
+    s.numerics.flux = "rusanov";
+    s.boundaries["7"].kind = "interface";
+    s.boundaryFacialFluxes = true;
+    C::Domain domain("endpoint", CFVTest::CartesianHexes(mpi, 3), s);
+    Initialize(domain);
+    const auto &fv = domain.Discretization();
+    const auto bind = [&](double rho)
+    {
+        auto input = fv.BuildBoundaryInputs();
+        const auto state = domain.Equation().Gas().Conservative({rho, .3, -.1, .2, 1.});
+        for (auto *section : {&input.FaceCenterValues(), &input.QuadratureValues()})
+        {
+            auto write = section->WriteOwned();
+            auto rows = write.Block("flow");
+            for (DNDS::index i = 0; i < rows.RowCount(); ++i)
+                for (int j = 0; j < 5; ++j)
+                    rows(i, j) = state[j];
+        }
+        fv.PublishBoundaryInputs(input, domain.Time());
+        domain.BindInterfaceInputs(input);
+        return input;
+    };
+    const auto packet = bind(1.);
+    const auto first = domain.MeasureBoundaryFluxes({7});
+    REQUIRE(first.size() == 1);
+    domain.BindInterfaceInputs(packet);
+    CHECK(domain.VisualizationFluxOrigin(false).has_value());
+    const auto replacement = bind(1.5);
+    CHECK_FALSE(domain.VisualizationFluxOrigin(false));
+    const auto next = domain.MeasureBoundaryFluxes({7});
+    REQUIRE(next.size() == 1);
+    CHECK(next[0].flux != first[0].flux);
+    if (mpi.rank == 0)
+    {
+        auto write = domain.Dofs().CoupledField().Owned().Write();
+        for (DNDS::index i = 0; i < write.View().RowCount(); ++i)
+            write.View()(i, 4) += .5;
+    }
+    const auto changed = domain.MeasureBoundaryFluxes({7});
+    REQUIRE(changed.size() == 1);
+    CHECK(domain.VisualizationFluxOrigin(false).has_value());
+    CHECK(changed[0].flux != next[0].flux);
+    domain.Residual();
+    CHECK(changed[0].flux == domain.MeasureBoundaryFluxes({7}).front().flux);
 }
 
 TEST_CASE("Modeled-wall exact restart preserves the projected time input independently of accepted means")
@@ -445,9 +556,10 @@ TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation a
     }
     const auto file = H5Fopen(boundary.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
     REQUIRE(file >= 0);
-    CHECK(H5Lexists(file, "VTKHDF/CellData/force_tangential", H5P_DEFAULT) == 0);
+    CHECK(H5Lexists(file, "VTKHDF/CellData/force_tangential", H5P_DEFAULT) > 0);
     CHECK(H5Lexists(file, "VTKHDF/CellData/mean_shear_x", H5P_DEFAULT) > 0);
     H5Fclose(file);
+    CHECK(ReadVTKField<double>(boundary, "FieldData/flux_evaluation_time", H5T_NATIVE_DOUBLE).at(0) == doctest::Approx(.001));
     CHECK_FALSE(std::filesystem::exists(volume + "_surface_rank" + std::to_string(mpi.rank) + ".csv"));
     if (mpi.rank == 0)
     {
@@ -1967,7 +2079,8 @@ TEST_CASE("Temporal statistics match independent clipped time and density weight
         const auto first = *direct.ReadStatistics();
         CHECK(first.metadata.at("volume").at("samples") == 1);
         CHECK(first.metadata.at("boundary").at("samples") == 1);
-        CHECK(first.metadata.at("lastFluxTime").get<double>() == doctest::Approx(.0005));
+        CHECK(first.metadata.at("lastFluxTime").get<double>() == doctest::Approx(.001));
+        CHECK(first.metadata.at("boundarySampling") == "acceptedEndpoint");
         const auto path = Path("temporal-restart-");
         direct.WriteCheckpoint(path, C::Json::object());
         C::Domain resumed("sample", mesh, settings, time);

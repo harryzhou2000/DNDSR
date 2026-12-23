@@ -87,6 +87,7 @@ namespace DNDS::Cauchy::CUDA
         JacobianAssemblyMap mapping{};
         VectorReadRows localDiagonal{};
         bool rowMajorBlocks = false;
+        LinearReadRows shiftedWallCenters{};
     };
     using JacobianFaceInput = JacobianFaceInputT<FiniteVolumeStencilView>;
     /** @brief Add face dissipation, wall chain rules and self-periodic terms.

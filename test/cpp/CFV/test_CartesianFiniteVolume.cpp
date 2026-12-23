@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "CartesianFVFixture.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
+#include "Geom/Quadratures/Quadrature.hpp"
 #include "ReconstructionFixture.hpp"
 #include "DNDS/MPI/MPI.hpp"
 
@@ -160,6 +161,111 @@ TEST_CASE("FV facade preserves unstructured typed reads and stored metric getter
         CHECK(read.HostView().GetCellVol(cell) == stored.View()(cell, 0));
         CHECK(plan.GetCellVol(cell) == doctest::Approx(.125).epsilon(3e-13));
     }
+}
+
+TEST_CASE("Stationary physical sphere distances sample active Cartesian sites and extend into solid")
+{
+    namespace G = DNDS::Geom;
+    const auto space = T::Space<2>(T::D::SfcOrdering::Morton, true);
+    const auto geometry = space.Mesh().AcquireRead();
+    const auto original = geometry.HostView();
+    const G::tPoint center(0, 0, 0);
+    const double radius = .55, floor = 1e-9;
+    std::vector<uint8_t> fluid(size_t(space.Cells().NumOwned()));
+    for (I cell = 0; cell < I(fluid.size()); ++cell)
+    {
+        const auto x = original.CellCenter(cell);
+        fluid[cell] = std::hypot(x[0] - center[0], x[1] - center[1]) > radius;
+    }
+    const auto mask = T::C::CartesianSolidMask<2>::PrepareImmersed(space, fluid, 0, 99);
+    F::FiniteVolumeMetricOptions options;
+    options.integrationOrder = options.faceIntegrationOrder = 3;
+    auto &wall = options.wallDistance.emplace();
+    wall.integrationOrder = 3;
+    wall.minimumDistance = floor;
+    wall.wallZones = {99};
+    wall.retainFirstLayer = true;
+    auto physical = std::make_shared<F::ImmersedWallDistanceSource>();
+    physical->imported = {"no imported facets", 2, {}};
+    physical->search.backend = "distributedBVH";
+    physical->requirePhysicalSurface = true;
+    physical->spheres.push_back({center, radius});
+    physical->fluid = [center, radius](I, const G::tPoint &x, double)
+    { return (x - center).norm() > radius; };
+    wall.immersedSampling = physical;
+    const auto plan = F::FiniteVolumePlan::ConstructMetrics(space, mask, options);
+    REQUIRE(plan.WallDistance());
+    const auto distances = plan.WallDistance()->AcquireRead();
+    const auto sampled = distances.HostView();
+    const G::Elem::Quadrature rule(G::Elem::Element{G::Elem::Quad4}, 3);
+    const auto read = plan.AcquireRead();
+    read.VisitTyped([&](const auto &metric)
+                    {
+        using Metric = std::decay_t<decltype(metric)>;
+        if constexpr (std::is_same_v<Metric, F::CartesianFiniteVolumeView<2>>)
+        {
+            const auto topology = metric.NumericalTopology();
+            for (I cell = 0; cell < metric.mesh.ownedCells; ++cell)
+            {
+                if (!topology.IsActive(cell)) continue;
+                const auto c = metric.mesh.CellCenter(cell);
+                const double dc = std::max(floor, std::hypot(c[0], c[1]) - radius);
+                CHECK(sampled.cellMean(cell, 0) == doctest::Approx(dc).epsilon(1e-12));
+                for (I q = 0; q < rule.GetNumPoints(); ++q)
+                {
+                    G::Cartesian::Point<2> xi;
+                    const auto r = std::get<0>(rule.GetQuadraturePointInfo(int(q)));
+                    std::copy_n(r.data(), 2, xi.begin());
+                    const auto x = metric.mesh.CellPoint(cell, xi);
+                    const double raw = std::hypot(x[0], x[1]) - radius;
+                    const double expected = raw <= 0 ? dc : std::max(floor, raw);
+                    CHECK(sampled.cells(cell, q) == doctest::Approx(expected).epsilon(1e-12));
+                }
+            }
+        }
+        else FAIL("expected 2D Cartesian metrics"); });
+}
+
+TEST_CASE("Stationary imported wall sampling uses the remote physical segment")
+{
+    namespace G = DNDS::Geom;
+    const auto space = T::Space<2>(T::D::SfcOrdering::Morton, true);
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    F::FiniteVolumeMetricOptions options;
+    options.integrationOrder = options.faceIntegrationOrder = 3;
+    auto &wall = options.wallDistance.emplace();
+    wall.integrationOrder = 3;
+    wall.minimumDistance = 1e-9;
+    auto physical = std::make_shared<F::ImmersedWallDistanceSource>();
+    physical->imported = {"remote segment", 2, {}};
+    physical->search.backend = "distributedBVH";
+    physical->requirePhysicalSurface = true;
+    physical->fluid = [](I, const G::tPoint &, double)
+    { return true; };
+    if (mpi.rank == mpi.size - 1)
+    {
+        auto &patch = physical->imported.patches.emplace_back();
+        patch.source = 21;
+        patch.xyz.col(0) = G::tPoint(4, -10, 0);
+        patch.xyz.col(1) = G::tPoint(4, 10, 0);
+    }
+    wall.immersedSampling = physical;
+    const auto plan = F::FiniteVolumePlan::ConstructMetrics(G::MeshFacade(space), options);
+    REQUIRE(plan.WallDistance());
+    const auto samples = plan.WallDistance()->AcquireRead();
+    const auto sampled = samples.HostView();
+    const auto read = plan.AcquireRead();
+    read.VisitTyped([&](const auto &metric)
+                    {
+        using Metric = std::decay_t<decltype(metric)>;
+        if constexpr (std::is_same_v<Metric, F::CartesianFiniteVolumeView<2>>)
+            for (I cell = 0; cell < metric.mesh.ownedCells; ++cell)
+            {
+                const auto center = metric.mesh.CellCenter(cell);
+                CHECK(sampled.cellMean(cell, 0) == doctest::Approx(4 - center[0]).epsilon(1e-12));
+            }
+        else FAIL("expected 2D Cartesian metrics"); });
+    REQUIRE(plan.WallDistance()->SearchCounters().size() == 2);
 }
 
 TEST_CASE("Cartesian FV admits arithmetic facilities and rejects unsupported profiles collectively")

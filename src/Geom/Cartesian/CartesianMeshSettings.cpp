@@ -54,6 +54,11 @@ namespace DNDS::Geom::CartesianInput
         DNDS_check_throw_info(dimension != 2 || (origin[2] == 0 && axes[0][2] == 0 && axes[1][2] == 0 && axes[2][0] == 0 && axes[2][1] == 0 && axes[2][2] == 1),
                               "2D Cartesian root must preserve the XY plane");
         DNDS_check_throw_info(dimension != 2 || !periodicAxes[2], "2D Cartesian periodicity must preserve the XY plane");
+        DNDS_check_throw_info(wall.symmetrySide >= -1 && wall.symmetrySide < 2 * dimension &&
+                                  std::isfinite(wall.symmetryTolerance) && wall.symmetryTolerance >= 0,
+                              "invalid Cartesian wall symmetry side or tolerance");
+        if (wall.symmetrySide >= 0)
+            DNDS_check_throw_info(!periodicAxes[wall.symmetrySide / 2], "Cartesian wall symmetry side must be nonperiodic");
         for (int axis = 0; axis < dimension; ++axis)
             if (!periodicAxes[axis])
                 DNDS_check_throw_info(boundaryZones[2 * axis] >= 0 && boundaryZones[2 * axis + 1] >= 0,

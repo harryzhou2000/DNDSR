@@ -69,6 +69,8 @@ namespace DNDS::Cauchy
         placed->metrics = _data->metrics.Placed(device, context);
         if (_data->shiftedWallSites)
             placed->shiftedWallSites.emplace(_data->shiftedWallSites->To(device, context));
+        if (_data->shiftedWallCenters)
+            placed->shiftedWallCenters.emplace(_data->shiftedWallCenters->To(device, context));
         if (_data->immersedColumns)
             placed->immersedColumns = std::make_shared<ImmersedColumnPlan>(_data->immersedColumns->Placed(context));
         if (_data->immersedObservations)

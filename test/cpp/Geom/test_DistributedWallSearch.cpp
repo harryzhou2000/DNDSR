@@ -127,6 +127,73 @@ TEST_CASE("Empty wall and collective invalid controls permit retry")
     CHECK(result.owned[0].absoluteError == -1);
 }
 
+TEST_CASE("Arbitrary point wall search accepts empty local batches and reuses identical selections")
+{
+    auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    G::WallSelection wall{"first", 2, {}};
+    if (mpi.rank == mpi.size - 1)
+        wall.patches.push_back(Patch(42, Point(0, 0), Point(1, 0)));
+    auto duplicate = wall;
+    duplicate.name = "second";
+    std::vector<P> points;
+    if (mpi.rank == 0)
+        points = {Point(.25, .5), Point(2, 0)};
+    G::WallSearchOptions options;
+    options.backend = "distributedBVH";
+    const auto results = G::SearchWallDistance(context, {wall, duplicate}, points, options);
+    const auto batched = G::SearchWallDistance(context, {wall}, points, options, 0, 1);
+    REQUIRE(results.size() == 2);
+    CHECK(results[1].name == "second");
+    CHECK(results[1].counters.rounds == 0);
+    REQUIRE(results[0].owned.size() == points.size());
+    REQUIRE(results[1].owned.size() == points.size());
+    REQUIRE(batched.size() == 1);
+    REQUIRE(batched[0].owned.size() == points.size());
+    for (size_t i = 0; i < points.size(); ++i)
+    {
+        CHECK(results[0].owned[i].Certified());
+        CHECK(results[0].owned[i].source == 42);
+        CHECK(results[0].owned[i].distance == doctest::Approx(i == 0 ? .5 : 1.));
+        CHECK(results[1].owned[i].distance == results[0].owned[i].distance);
+        CHECK(batched[0].owned[i].distance == results[0].owned[i].distance);
+        CHECK(batched[0].owned[i].source == results[0].owned[i].source);
+    }
+    if (mpi.size > 1 && mpi.rank == 0)
+        CHECK(batched[0].counters.refetchedFacets == 1);
+}
+
+TEST_CASE("Streamed wall batches preserve exact ties across a bounded remote cache")
+{
+    const auto context = R::CommunicationContext::Duplicate(mpi.comm);
+    G::WallSelection wall{"coincident", 2, {}};
+    if (mpi.rank == mpi.size - 1)
+        for (int i = 23; i > 0; --i)
+            wall.patches.push_back(Patch(i, Point(0, 0), Point(1, 0)));
+    std::vector<P> points;
+    if (mpi.rank == 0)
+        points = {Point(.25, .5), Point(.75, 0)};
+    G::WallSearchOptions options;
+    options.backend = "distributedBVH";
+    options.prefixDepth = 0;
+    options.replyBytes = 2 * 13 * 8;
+    const auto rows = G::SearchWallDistance(context, {wall}, points, options, 0, 1);
+    if (mpi.rank == 0)
+    {
+        const auto &result = rows.front();
+        REQUIRE(result.owned.size() == 2);
+        CHECK(result.owned[0].source == 1);
+        CHECK(result.owned[1].source == 1);
+        CHECK(result.owned[0].distance == .5);
+        CHECK(result.owned[1].distance == 0);
+        if (mpi.size > 1)
+        {
+            CHECK(result.counters.peakRemoteFacets == 2);
+            CHECK(result.counters.acquiredFacets == 46);
+            CHECK(result.counters.refetchTrackingEvictions > 0);
+        }
+    }
+}
+
 TEST_CASE("Wall uncertainty covers translated subcell distances and stable tied witnesses")
 {
     const auto context = R::CommunicationContext::Duplicate(mpi.comm);

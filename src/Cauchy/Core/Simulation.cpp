@@ -140,7 +140,8 @@ namespace DNDS::Cauchy
             if (domain.settings.immersedWall.enabled)
             {
                 auto stage = progress.Stage(domain.settings.immersedWall.Reconstructed() ? "IBM/reconstruction" : "IBM/projected");
-                geometry = ImmersedWall::Initialize(geometry, domain.settings, _time, _immersedUpdate);
+                geometry = ImmersedWall::Initialize(geometry, domain.settings, _time, _immersedUpdate,
+                                                    !checkpoint || domain.settings.mesh.repartition);
             }
             sources[iDomain].emplace(std::move(geometry));
             progressByDomain[iDomain].emplace(std::move(progress));

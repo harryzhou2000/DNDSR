@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Geom/Geometry/WallDistanceSampling.hpp"
+#include "Geom/Geometry/WallSearch.hpp"
 
 #include "DNDS/Core/OptionalRef.hpp"
 #include "DNDS/Config/IndexWidths.hpp"
@@ -68,6 +69,24 @@ namespace DNDS::CFV
         HalfMaxNodal,
     };
 
+    /// Frozen physical IBM source and rank-local side predicate. The predicate
+    /// is called only for points in an owned material leaf and does no MPI.
+    struct ImmersedWallDistanceSource
+    {
+        struct Sphere
+        {
+            Geom::tPoint center = Geom::tPoint::Zero();
+            real radius = 0;
+        };
+        Geom::WallSelection imported;
+        std::vector<Sphere> spheres;
+        Geom::WallSearchOptions search;
+        int symmetrySide = -1;
+        bool requirePhysicalSurface = false;
+        real localRepresentationError = 0;
+        std::function<bool(index, const Geom::tPoint &, real)> fluid;
+    };
+
     /// Geometry-only sampling request. Zone IDs are resolved by the caller.
     /// An absent request retains no wall samples or first-layer mask.
     struct WallDistanceOptions
@@ -81,6 +100,8 @@ namespace DNDS::CFV
         bool centerQuadratureSamples = false;
         /// Optional fitted distance sampled directly at each Cartesian site.
         std::shared_ptr<const Geom::WallDistanceSampling> externalSampling;
+        /// Physical stationary IBM source; mutually exclusive with fitted sampling.
+        std::shared_ptr<const ImmersedWallDistanceSource> immersedSampling;
     };
 
     /// Optional cache of a Geom-owned nodal wall-distance field. This does
@@ -144,5 +165,14 @@ namespace DNDS::CFV
         const Runtime::Array<LocalIndex> &CellOffsets() const;
         const Runtime::Array<LocalIndex> &FaceOffsets() const;
         int IntegrationOrder() const;
+        /// Rank-local setup counters by selected surface and maximum-rank
+        /// collective query time. Empty/zero for other sampling paths.
+        const std::vector<Geom::WallSearchCounters> &SearchCounters() const;
+        real MaximumSearchSeconds() const;
+        /// Global upper bounds for P1 nearest-query arithmetic and physical
+        /// source-to-represented geometry discrepancy, respectively. The
+        /// analytical radial formula is not included in the first bound.
+        real MaximumSearchError() const;
+        real MaximumRepresentationError() const;
     };
 }

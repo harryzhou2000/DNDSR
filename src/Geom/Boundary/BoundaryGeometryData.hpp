@@ -16,6 +16,8 @@ namespace DNDS::Geom::Detail
         std::shared_ptr<Runtime::CommunicationContext> distribution;
         std::vector<BoundaryLabel> labels;
         std::vector<BoundaryBody> bodies;
+        std::optional<BoundarySymmetry> symmetry;
+        bool selfIntersectionChecked = false;
         std::shared_ptr<UnstructuredMesh> mesh;
         // Per source cell: persistent ID, first primitive ID, source element,
         // section, BC and body. Query pieces are derived after placement.

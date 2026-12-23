@@ -3,6 +3,7 @@
 #include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/RunControl.hpp"
+#include "Cauchy/IO/PreparedImmersedWall.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Discretization/ImmersedWall.hpp"
@@ -10,7 +11,10 @@
 #include "Cauchy/Discretization/ImmersedColumnKernels.hpp"
 #include "Geom/Cartesian/SegmentQueries.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
+#include <cstdlib>
 #include <filesystem>
+#include <hdf5.h>
+#include <numeric>
 #include <unistd.h>
 
 namespace
@@ -115,6 +119,80 @@ namespace
         if (mpi.size > 1)
             CHECK(loads.remoteDonors > 0);
     }
+}
+
+TEST_CASE("IBM placement weights numerical active centers")
+{
+    if (mpi.size < 2)
+        return;
+    auto settings = Settings();
+    settings.immersedWall.motion = {};
+    // Put the obstacle in one quadrant so equal leaf cuts exceed the
+    // weighted trigger on both two and four ranks.
+    settings.mesh.cartesian.solids.front().region.center = {.55, .54, 0};
+    settings.mesh.cartesian.solids.front().region.radius = .9;
+    settings.mesh.cartesian.sizeRegions.clear();
+    settings.mesh.cartesian.baseSize = .125;
+    settings.immersedWall.activeToInactiveWeight = 1;
+    C::Simulation equal(Config(settings), mpi.comm);
+    settings.immersedWall.activeToInactiveWeight = 20;
+    C::Simulation weighted(Config(settings), mpi.comm);
+    const auto measure = [&](const C::Simulation &sim)
+    {
+        std::array<double, 3> result{};
+        sim.GetDomain(0).Discretization().PreparedGeometry().VisitSource([&](const auto &source)
+                                                                         {
+            if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, DNDS::ssp<DNDS::Geom::UnstructuredMesh>>)
+            {
+                for (auto active : source.solid.Activity().Flags())
+                    ++result[active ? 0 : 1];
+                result[2] = 20 * result[0] + result[1];
+            } });
+        result[0] = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(result[0], mpi.comm);
+        result[1] = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(result[1], mpi.comm);
+        result[2] = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Max>(result[2], mpi.comm);
+        return result;
+    };
+    const auto a = measure(equal), b = measure(weighted);
+    CHECK(a[0] == b[0]);
+    CHECK(a[1] == b[1]);
+    CHECK(b[2] <= a[2] + 20);
+    if (mpi.size == 2 || mpi.size == 4)
+    {
+        CHECK(a[2] > 1.1 * (20 * a[0] + a[1]) / mpi.size + 20);
+        CHECK(b[2] < a[2]);
+        CHECK(b[2] <= (20 * b[0] + b[1]) / mpi.size + 20);
+    }
+    if (!mpi.rank)
+        MESSAGE("IBM placement active=", a[0], " inactive=", a[1], " peak(20A+I) equal=", a[2], " weighted=", b[2]);
+    for (auto value : Active(weighted))
+        CHECK(std::isfinite(value));
+}
+
+TEST_CASE("Stationary reconstructed IBM uses one physical half disk on a slip root side")
+{
+    auto s = Settings();
+    s.immersedWall.motion = {};
+    CHECK(s.immersedWall.activeToInactiveWeight == 20);
+    auto &mesh = s.mesh.cartesian;
+    mesh.sizeRegions.front().size = .125;
+    mesh.wall.symmetrySide = 2;
+    mesh.origin[1] = 0;
+    mesh.boundaryZones[2] = 5;
+    s.boundaries["5"].kind = "slipWall";
+    C::Simulation simulation(Config(s), mpi.comm);
+    const auto before = simulation.MeasureImmersedLoads();
+    CHECK(before.area == doctest::Approx(std::acos(-1.) * .5));
+    REQUIRE(simulation.GetDomain(0).Residual().ComponentNumber() == 4);
+    CHECK(simulation.MeasureImmersedLoads().area == doctest::Approx(before.area));
+    s.immersedWall.activeToInactiveWeight = .5;
+    CHECK_THROWS(Config(s));
+    s.immersedWall.activeToInactiveWeight = 1;
+    s.boundaries["5"].kind = "noSlipWall";
+    CHECK_THROWS(Config(s));
+    s.boundaries["5"].kind = "slipWall";
+    s.immersedWall.motion.translationVelocity = {.01, 0., 0.};
+    CHECK_THROWS(Config(s));
 }
 
 TEST_CASE("A fixed imported reentrant wall uses the final tree certificates and one physical force rule")
@@ -1098,6 +1176,361 @@ TEST_CASE("immersed settings fail closed and trajectory guard is collective")
     };
     CHECK_THROWS(C::Simulation(Config(s).WithImmersedTrajectory(missing), mpi.comm));
 }
+
+namespace
+{
+    std::vector<double> ReadImmersedOutput(hid_t file, const char *name)
+    {
+        const auto dataset = H5Dopen2(file, name, H5P_DEFAULT);
+        DNDS_check_throw_info(dataset >= 0, "missing physical wall output field");
+        const auto space = H5Dget_space(dataset);
+        const auto n = H5Sget_simple_extent_npoints(space);
+        DNDS_check_throw_info(n >= 0, "invalid physical wall output field shape");
+        std::vector<double> result(size_t(n), 0);
+        double unused = 0;
+        const auto error = H5Dread(dataset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+                                   result.empty() ? &unused : result.data());
+        H5Sclose(space);
+        H5Dclose(dataset);
+        DNDS_check_throw_info(error >= 0, "cannot read physical wall output field");
+        return result;
+    }
+}
+
+TEST_CASE("physical wall output reintegrates a moved projected ACM observation")
+{
+    auto settings = Settings();
+    C::Simulation simulation(Config(settings), mpi.comm);
+    REQUIRE(simulation.Advance(.08).accepted);
+    const auto &domain = simulation.GetDomain(0);
+    const auto &fv = domain.Discretization();
+    const auto &geometry = fv.PreparedGeometry();
+    const auto &wall = *geometry.Immersed();
+    const auto context = fv.Metrics().Communication();
+    std::vector<C::ImmersedSiteObservation> rows;
+    const auto loads = wall.Measure(geometry, domain.Dofs().CoupledField().Owned(), simulation.Time(), {}, &rows);
+    const auto stages = wall.At(simulation.Time(), context);
+    std::vector<DNDS::Geom::Cartesian::PhysicalWallCell> cells;
+    for (size_t b = 0; b < wall.bodies.size(); ++b)
+    {
+        auto part = wall.bodies[b].surface.OutputCells(stages[b].pose);
+        cells.insert(cells.end(), part.begin(), part.end());
+    }
+    const auto output = C::PreparedImmersedWall::Capture(context, std::move(cells), rows, simulation.Time(), 2, true, {});
+    int tag = mpi.rank == 0 ? int(getpid()) : 0;
+    MPI_Bcast(&tag, 1, MPI_INT, 0, mpi.comm);
+    const auto prefix = (std::filesystem::temp_directory_path() / ("dnds-immersed-output-" + std::to_string(tag))).string();
+    output.Write(prefix, context);
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+    {
+        const auto file = H5Fopen((prefix + "_ibm.vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        REQUIRE(file >= 0);
+        const auto area = ReadImmersedOutput(file, "/VTKHDF/CellData/Area");
+        CHECK(std::accumulate(area.begin(), area.end(), 0.) == doctest::Approx(loads.area).epsilon(1.e-11));
+        const auto pressure = ReadImmersedOutput(file, "/VTKHDF/CellData/PressureForce");
+        const auto viscous = ReadImmersedOutput(file, "/VTKHDF/CellData/ViscousForce");
+        const auto moment = ReadImmersedOutput(file, "/VTKHDF/CellData/Moment");
+        REQUIRE(pressure.size() == 3 * area.size());
+        REQUIRE(viscous.size() == pressure.size());
+        REQUIRE(moment.size() == pressure.size());
+        for (int d = 0; d < 3; ++d)
+        {
+            double p = 0, v = 0, m = 0;
+            for (size_t i = 0; i < area.size(); ++i)
+            {
+                p += pressure[3 * i + d];
+                v += viscous[3 * i + d];
+                m += moment[3 * i + d];
+            }
+            CHECK(p == doctest::Approx(loads.pressureForce[d]).epsilon(1.e-10));
+            CHECK(v == doctest::Approx(loads.viscousForce[d]).epsilon(1.e-10));
+            CHECK(m == doctest::Approx(loads.moment[d]).epsilon(1.e-10));
+        }
+        H5Fclose(file);
+        std::filesystem::remove(prefix + "_ibm.vtkhdf");
+    }
+}
+
+namespace
+{
+    C::DomainSettings ImmersedRANSSettings(bool gas, const std::string &name, bool modal)
+    {
+        const auto *model = name.c_str();
+        auto s = Settings();
+        s.immersedWall.motion = {};
+        s.mesh.cartesian.solids[0].region.center = {.013, .021, 0};
+        s.mesh.cartesian.sizeRegions.front().size = .125;
+        s.equation.rans.model = model;
+        s.equation.rans.viscosityReference = .001;
+        s.numerics.firstLayerCenterWallDistance = true;
+        s.numerics.reconstruction = modal ? "variational" : "gradient";
+        s.numerics.cfv.maxOrder = modal ? 2 : 1;
+        s.numerics.cfv.intOrder = 3;
+        s.numerics.cfv.SORInstead = false;
+        s.numerics.reconstructionIterations = 2;
+        const bool sa = name == "SA";
+        if (gas)
+        {
+            s.equation = C::EquationSettings{};
+            s.equation.transport = "NewtonianFourier";
+            s.equation.viscosity = .001;
+            s.equation.rans.model = model;
+            s.equation.rans.viscosityReference = .001;
+            s.initialState = nullptr;
+            s.initialPrimitive = {1., .02, 0., 0., 1.};
+            s.initialRANS = sa                       ? std::map<std::string, double>{{"rhoNuTilde", .01}}
+                            : name == "RealizableKE" ? std::map<std::string, double>{{"rhoK", .01}, {"rhoEpsilon", .1}}
+                                                     : std::map<std::string, double>{{"rhoK", .01}, {"rhoOmega", 2.}};
+            s.numerics.ransState.referenceConservative = s.initialRANS;
+            for (const auto *zone : {"3", "4"})
+            {
+                s.boundaries[zone] = C::BoundarySettings{};
+                s.boundaries[zone].kind = "farfield";
+                s.boundaries[zone].primitive = s.initialPrimitive;
+                s.boundaries[zone].ransConservative = s.initialRANS;
+            }
+        }
+        else
+        {
+            s.initialState = {{"type", "primUP"}, {"state", sa ? std::vector<double>{.02, 0., 0., 0., .01} : std::vector<double>{.02, 0., 0., 0., .01, 2.}}};
+            s.referenceState = s.initialState;
+            s.boundaries["3"].state = s.boundaries["4"].state = s.initialState;
+        }
+        s.implicit.linear.method = "jacobi";
+        s.implicit.iterations = 2;
+        s.implicit.rejectUnconvergedStages = false;
+        return s;
+    }
+}
+
+TEST_CASE("Stationary immersed RANS evaluates direct and modal residuals with physical wall distance")
+{
+    for (const bool gas : {false, true})
+        for (const char *model : {"SA", "KOmegaSST", "KOmegaWilcox", "RealizableKE"})
+            for (const bool modal : {false, true})
+            {
+                const auto name = std::string(model);
+                if ((name == "KOmegaWilcox" && (gas || !modal)) ||
+                    (name == "RealizableKE" && (!gas || !modal)))
+                    continue;
+                INFO("gas=", gas, " model=", model, " modal=", modal);
+                auto s = ImmersedRANSSettings(gas, name, modal);
+                C::Simulation simulation(Config(s), mpi.comm);
+                auto &domain = simulation.GetDomain(0);
+                const auto &fv = domain.Discretization();
+                REQUIRE(fv.Metrics().WallDistance());
+                const auto walls = fv.Metrics().WallDistance()->CellMeans().Read();
+                const auto rows = walls.View();
+                DNDS::index count = 0;
+                fv.PreparedGeometry().VisitSource([&](const auto &source)
+                                                  {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, DNDS::ssp<DNDS::Geom::UnstructuredMesh>>)
+                    {
+                        const auto &flags = source.solid.Activity().Flags();
+                        for (size_t i = 0; i < flags.size(); ++i)
+                            if (flags[i])
+                            {
+                                const auto cell = source.numbering->LeafToCell(DNDS::index(i));
+                                const auto x = fv.Metrics().GetCellCent(cell);
+                                const double exact = std::hypot(x[0] - .013, x[1] - .021) - .5;
+                                CHECK(rows(cell, 0) == doctest::Approx(exact).epsilon(1.e-10).scale(1));
+                                CHECK(rows(cell, 0) > 0);
+                                ++count;
+                            }
+                    } });
+                count = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(count, mpi.comm);
+                CHECK(count > 0);
+                const auto residual = domain.Residual().ReadOwned();
+                const auto values = residual.Block("rans");
+                double magnitude = 0;
+                for (DNDS::index i = 0; i < values.RowCount(); ++i)
+                    for (DNDS::index j = 0; j < values.ComponentNumber(); ++j)
+                    {
+                        CHECK(std::isfinite(values(i, j)));
+                        magnitude = std::max(magnitude, std::abs(values(i, j)));
+                    }
+                MPI_Allreduce(MPI_IN_PLACE, &magnitude, 1, MPI_DOUBLE, MPI_MAX, mpi.comm);
+                CHECK(magnitude > 0);
+                const auto loads = simulation.MeasureImmersedLoads();
+                CHECK(loads.area == doctest::Approx(std::acos(-1.)));
+                CHECK(loads.sites > 0);
+                CHECK(loads.stateFallbacks == 0);
+                for (int d = 0; d < 3; ++d)
+                {
+                    CHECK(std::isfinite(loads.viscousForce[d]));
+                    CHECK(std::isfinite(loads.pressureForce[d]));
+                }
+            }
+}
+
+TEST_CASE("Stationary immersed RANS on a rotated upper hemisphere integrates the physical area once")
+{
+    auto s = ImmersedRANSSettings(false, "SA", false);
+    s.mesh.dimension = 3;
+    auto &tree = s.mesh.cartesian;
+    tree.axes = {{{.8, 0, .6}, {0, 1, 0}, {-.6, 0, .8}}};
+    tree.origin = {-4, -2, -2};
+    tree.solids[0].region.center = {};
+    tree.boundaryZones[4] = 3;
+    tree.boundaryZones[5] = 5;
+    tree.wall.symmetrySide = 5;
+    s.mesh.includeSlipWallDistance = true;
+    s.boundaries["5"].kind = "slipWall";
+    s.initialState = {{"type", "primUP"}, {"state", {0., 0., 0., 1., .01}}};
+    s.referenceState = s.boundaries["3"].state = s.boundaries["4"].state = s.initialState;
+    C::Simulation simulation(Config(s), mpi.comm);
+    auto &domain = simulation.GetDomain(0);
+    const auto &metric = domain.Discretization().Metrics();
+    REQUIRE(metric.WallDistance());
+    const auto values = metric.WallDistance()->CellMeans().Read();
+    for (DNDS::index i = 0; i < metric.NumCell(); ++i)
+    {
+        const auto &x = metric.GetCellCent(i);
+        const double distance = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) - .5;
+        CHECK(values.View()(i, 0) == doctest::Approx(distance).epsilon(1.e-11).scale(1.));
+    }
+    (void)domain.Residual();
+    const auto loads = simulation.MeasureImmersedLoads();
+    CHECK(loads.sites == 1024);
+    CHECK(loads.area == doctest::Approx(.5 * std::acos(-1.)));
+    // For p=1 the projected disk force is pi*r^2 along the upper normal.
+    const tPoint expected = .25 * std::acos(-1.) * tPoint(.6, 0, .8);
+    CHECK((DNDS::Geom::tPointConstMap(loads.pressureForce.data()) - expected).norm() < 1.e-10);
+    CHECK(DNDS::Geom::tPointConstMap(loads.viscousForce.data()).norm() < 1.e-11);
+    (void)domain.CaptureImmersedWall(false, 1);
+}
+
+TEST_CASE("Resolved IBM samples a nonconvex imported half wall without counting the symmetry plane")
+{
+    const BoundaryWallTest::Fixture fixture(mpi, 2, {{{0, 0, 0}, {5, 5, 0}}}, false, 0, 5, true);
+    auto s = ImmersedRANSSettings(false, "SA", false);
+    auto &mesh = s.mesh.cartesian;
+    mesh.solids.clear();
+    mesh.sizeRegions.clear();
+    // Resolve all corners of the notch. A face ray on the coarser
+    // offset grid can enter and leave the body at the reentrant tip.
+    mesh.side = 16;
+    mesh.origin = {-5.5, 0, 0};
+    mesh.baseSize = .5;
+    mesh.wall.file = fixture.path;
+    mesh.wall.bodies.push_back({23, 2, "notched", {{-1, "Box0"}}, .125, 0.});
+    mesh.wall.maximumFacetsPerRound = 3;
+    mesh.wall.symmetrySide = 2;
+    mesh.boundaryZones[2] = 5;
+    s.boundaries["5"].kind = "slipWall";
+    C::Simulation simulation(Config(s), mpi.comm);
+    auto &domain = simulation.GetDomain(0);
+    const auto &fv = domain.Discretization();
+    REQUIRE(fv.Metrics().WallDistance());
+    const auto distance = fv.Metrics().WallDistance()->CellMeans().Read();
+    const std::array<tPoint, 8> vertices{{{5, 0, 0}, {5, 5, 0}, {4, 5, 0}, {4, 1, 0}, {2, 1, 0}, {2, 5, 0}, {0, 5, 0}, {0, 0, 0}}};
+    double error = 0;
+    for (DNDS::index cell = 0; cell < fv.Metrics().NumCell(); ++cell)
+    {
+        const auto &p = fv.Metrics().GetCellCent(cell);
+        const tPoint x{p[0], p[1], 0};
+        double expected = 1.e10;
+        for (size_t i = 1; i < vertices.size(); ++i)
+        {
+            const tPoint d = vertices[i] - vertices[i - 1];
+            const double t = std::clamp(d.dot(x - vertices[i - 1]) / d.squaredNorm(), 0., 1.);
+            expected = std::min(expected, (x - vertices[i - 1] - t * d).norm());
+        }
+        error = std::max(error, std::abs(expected - distance.View()(cell, 0)));
+    }
+    CHECK(error < 1.e-11);
+    (void)domain.Residual();
+    const auto loads = simulation.MeasureImmersedLoads();
+    CHECK(loads.area == doctest::Approx(23.));
+    CHECK(loads.sites == 7);
+    CHECK(loads.stateFallbacks == 0);
+    (void)domain.CaptureImmersedWall(false, 1);
+}
+
+#ifdef DNDS_USE_CUDA
+TEST_CASE("Stationary immersed SST residual agrees on CPU and CUDA")
+{
+    // Explicit opt-in avoids reserving the shared GPU in ordinary CPU CTest.
+    if (!std::getenv("DNDS_TEST_IMMERSED_CUDA") || mpi.size != 1)
+        return;
+    for (const bool gas : {false, true})
+        for (const bool modal : {false, true})
+        {
+            INFO("gas=", gas, " modal=", modal);
+            auto s = ImmersedRANSSettings(gas, "KOmegaSST", modal);
+            if (gas && modal)
+            {
+                s.boundaries["2"].thermal = "isothermal";
+                s.boundaries["2"].temperature = 1.1;
+            }
+            s.execution.device = "cpu";
+            C::Simulation cpu(Config(s), mpi.comm);
+            const auto cpuValues = cpu.GetDomain(0).Residual().CoupledField().Owned().To(DNDS::Runtime::Device::Host());
+            s.execution.device = "cuda";
+            s.execution.deviceOrdinal = 0;
+            C::Simulation gpu(Config(s), mpi.comm);
+            const auto gpuValues = gpu.GetDomain(0).Residual().CoupledField().Owned().To(DNDS::Runtime::Device::Host());
+            const auto compare = [](const auto &host, const auto &accelerated, double tolerance)
+            {
+                const auto a = host.Read(), b = accelerated.Read();
+                REQUIRE(a.View().RowCount() == b.View().RowCount());
+                REQUIRE(a.View().Width() == b.View().Width());
+                double error = 0;
+                for (DNDS::index i = 0; i < a.View().RowCount(); ++i)
+                    for (DNDS::index j = 0; j < a.View().Width(); ++j)
+                    {
+                        const double x = a.View()(i, j), y = b.View()(i, j);
+                        REQUIRE(std::isfinite(x));
+                        REQUIRE(std::isfinite(y));
+                        error = std::max(error, std::abs(y - x) / (1 + std::abs(x)));
+                    }
+                CHECK(error < tolerance);
+                return error;
+            };
+            const auto residual = compare(cpuValues, gpuValues, 3.e-7);
+            const auto reference = cpu.MeasureImmersedLoads(), actual = gpu.MeasureImmersedLoads();
+            REQUIRE(reference.sites == actual.sites);
+            CHECK(actual.stateFallbacks == 0);
+            for (int d = 0; d < 3; ++d)
+            {
+                CHECK(reference.viscousForce[d] == doctest::Approx(actual.viscousForce[d]).epsilon(1.e-8).scale(1.));
+                CHECK(reference.pressureForce[d] == doctest::Approx(actual.pressureForce[d]).epsilon(1.e-8).scale(1.));
+            }
+            CHECK(reference.heatIntoWall == doctest::Approx(actual.heatIntoWall).epsilon(1.e-8).scale(1.));
+            if (gas && modal)
+            {
+                REQUIRE(std::abs(reference.heatIntoWall) > 1.e-9);
+                // Request a detached site dump after the aggregate-only hit.
+                // The GPU produces the same physical rows before reduction.
+                auto &domain = gpu.GetDomain(0);
+                const auto frame = domain.CaptureImmersedWall(false, 1);
+                const auto prefix = (std::filesystem::temp_directory_path() /
+                                     ("dnds-immersed-sst-" + std::to_string(getpid())))
+                                        .string();
+                frame.Write(prefix, domain.Discretization().Metrics().Communication());
+                const auto file = H5Fopen((prefix + "_ibm.vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+                REQUIRE(file >= 0);
+                const auto heat = ReadImmersedOutput(file, "/VTKHDF/CellData/HeatIntoWall");
+                const auto available = ReadImmersedOutput(file, "/VTKHDF/CellData/HeatAvailable");
+                const auto area = ReadImmersedOutput(file, "/VTKHDF/CellData/Area");
+                H5Fclose(file);
+                std::filesystem::remove(prefix + "_ibm.vtkhdf");
+                CHECK(heat.size() == size_t(actual.sites));
+                CHECK(std::accumulate(available.begin(), available.end(), 0.) == double(actual.sites));
+                CHECK(std::accumulate(area.begin(), area.end(), 0.) == doctest::Approx(actual.area).epsilon(1.e-11));
+                CHECK(std::accumulate(heat.begin(), heat.end(), 0.) == doctest::Approx(actual.heatIntoWall).epsilon(1.e-10).scale(1.));
+            }
+            // One bounded solve also exercises the assembled wall blocks.
+            REQUIRE(cpu.Advance(1.e-6).accepted);
+            REQUIRE(gpu.Advance(1.e-6).accepted);
+            const auto advanced = gpu.GetDomain(0).Dofs().CoupledField().Owned().To(DNDS::Runtime::Device::Host());
+            const auto step = compare(cpu.GetDomain(0).Dofs().CoupledField().Owned(), advanced, 3.e-7);
+            MESSAGE("SST gas=", gas, " modal=", modal, " scaled residual=", residual, " step=", step,
+                    " heat=", actual.heatIntoWall);
+        }
+}
+#endif
 
 int main(int argc, char **argv)
 {

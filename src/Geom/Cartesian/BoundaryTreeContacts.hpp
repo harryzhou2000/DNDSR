@@ -162,8 +162,21 @@ namespace DNDS::Geom::Cartesian::WallDetail
                     const index body = recordRows(row, 4);
                     const auto gap = padding(body, errorRows(row, 0));
                     DNDS_check_throw_info(gap, "wall facet receiver has no matching body padding");
+                    // Keep the received physical coordinates for quadrature. Both
+                    // ends of the pruning test use the same logical seam.
+                    const real *points = coordinateRows[row].data();
+                    std::array<real, 3 * dim> logical;
+                    if (const auto &plane = source.Symmetry(); plane && body >= 0)
+                    {
+                        for (int node = 0; node < dim; ++node)
+                        {
+                            const tPoint x = plane->Snap(tPointConstMap(points + 3 * node));
+                            std::copy_n(x.data(), 3, logical.data() + 3 * node);
+                        }
+                        points = logical.data();
+                    }
                     const auto facet = ElementsGeometry::PreparedSimplex::Prepare(ElementsGeometry::P1GeometryView(
-                        dim == 2 ? Elem::Line2 : Elem::Tri3, coordinateRows[row].data(), dim));
+                        dim == 2 ? Elem::Line2 : Elem::Tri3, points, dim));
                     const auto bounds = facet.Bounds();
                     bool retained = false;
                     tree.VisitOwnedLeaves(latticeRoot, [&](const auto &node)

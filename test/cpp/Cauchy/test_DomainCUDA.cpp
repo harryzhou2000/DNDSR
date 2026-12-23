@@ -333,6 +333,8 @@ TEST_CASE("CUDA temporal statistics match CPU cell and wall moments after detach
     const auto a = *cpu.ReadStatistics(), b = *gpu.ReadStatistics();
     CHECK(a.metadata == b.metadata);
     REQUIRE(a.metadata.at("boundary").at("samples") == 2);
+    CHECK(a.metadata.at("lastFluxTime").get<double>() == doctest::Approx(.0003));
+    CHECK(a.metadata.at("boundarySampling") == "acceptedEndpoint");
     const auto compare = [](const auto &left, const auto &right)
     {
         REQUIRE(left.RowCount() == right.RowCount());

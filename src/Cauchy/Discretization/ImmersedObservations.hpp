@@ -32,7 +32,9 @@ namespace DNDS::Cauchy
         real weight, side;
         int zone;
         bool remote;
-        index primitive;
+        index primitive, site;
+        int ownerRank;
+        index ownerRow;
     };
 
     struct ImmersedCurvature
@@ -62,7 +64,8 @@ namespace DNDS::Cauchy
         ImmersedObservations Placed(Runtime::ExecutionContext context) const;
         const std::vector<ImmersedReceiver> &Sites() const { return _sites; }
         ImmersedLoads Measure(const FiniteVolume &, const CFV::DonorInputs &, std::optional<index>,
-                              const ImmersedColumnWorkspace *columns, Runtime::ExecutionContext context) const;
+                              const ImmersedColumnWorkspace *columns, Runtime::ExecutionContext context,
+                              std::vector<ImmersedSiteObservation> *rows = nullptr) const;
         static const ImmersedObservations &Of(const FiniteVolume &);
     };
 }

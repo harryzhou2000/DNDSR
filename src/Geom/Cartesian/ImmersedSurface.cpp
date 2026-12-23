@@ -1,5 +1,6 @@
 #include "ImmersedSurface.hpp"
 #include "StaticMesh.hpp"
+#include "LogicalSymmetryPlane.hpp"
 #include "DNDS/Runtime/Communication/IdRowTransfer.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "DNDS/IO/ContentHash.hpp"
@@ -12,23 +13,49 @@ namespace DNDS::Geom::Cartesian
 
     namespace
     {
-        std::vector<WallIntercept> SphereRule(int dim, const MPIInfo &mpi, const tPoint &center, real radius)
+        // The physical site and the optional display cell use the same
+        // material patch index, independent of rank count and body pose.
+        struct AngularRule
         {
-            // Midpoints in azimuth and cos(polar angle). Partition the rule
-            // independently of the owners of the flow-field donors.
-            std::vector<WallIntercept> result;
-            const int nPhi = dim == 2 ? 256 : 64, nZ = dim == 2 ? 1 : 32;
-            const real twoPi = 2 * std::acos(real(-1));
-            for (int i = mpi.rank; i < nPhi * nZ; i += mpi.size)
+            int dim = 0, nPhi = 0, nZ = 0;
+            bool half = false;
+            tGPoint frame = tGPoint::Identity();
+
+            tPoint Direction(real i, real j) const
             {
-                const real phi = (i % nPhi + .5) * twoPi / nPhi;
-                const real z = 2 * (i / nPhi + .5) / nZ - 1, r = std::sqrt(1 - z * z);
+                const real pi = std::acos(real(-1));
+                const real phi = half && dim == 2 ? (i / nPhi - .5) * pi : i * (2 * pi) / nPhi;
+                const real z = dim == 2 ? 0 : half ? j / nZ
+                                                   : 2 * j / nZ - 1;
+                const real r = std::sqrt(std::max(real(0), 1 - z * z));
                 const tPoint n{r * std::cos(phi), r * std::sin(phi), z};
-                const real weight = radius * twoPi / nPhi * (dim == 2 ? 1 : 2 * radius / nZ);
-                result.push_back({center + radius * n, n, weight});
+                return frame * n;
             }
-            return result;
-        }
+
+            void Corners(PhysicalWallCell &cell, const tPoint &center, real radius, const RigidPose &pose) const
+            {
+                const int i = int(cell.site % nPhi), j = int(cell.site / nPhi);
+                auto append = [&](int u, int v)
+                {
+                    if (dim == 3 && ((!half && v == 0) || v == nZ))
+                        u = 0; // one vertex at each pole
+                    else if (u == nPhi && !(dim == 2 && half))
+                        u = 0;
+                    const int k = cell.nodeCount++;
+                    cell.nodeIds[k] = v * (nPhi + 1) + u;
+                    cell.nodes[k] = pose.Apply(center + radius * Direction(u, v));
+                };
+                append(i, j);
+                if (dim == 2 || half || j != 0)
+                    append(i + 1, j);
+                if (dim == 3)
+                {
+                    append(i + 1, j + 1);
+                    if (j + 1 != nZ)
+                        append(i, j + 1);
+                }
+            }
+        };
     }
 
     struct ImmersedSurface::Data
@@ -41,6 +68,8 @@ namespace DNDS::Geom::Cartesian
         R::Array<real> normals;
         SolidGuardSettings guards;
         std::vector<WallIntercept> rule;
+        AngularRule angular;
+        int symmetrySide = -1;
         tPoint lower, upper, center = tPoint::Zero();
         real radius = 0;
 
@@ -87,11 +116,53 @@ namespace DNDS::Geom::Cartesian
             Setup::AgreeControl(context, SolidDetail::BoxControl({data->lower, data->upper}));
             const std::array<real, 4> shape{data->center.x(), data->center.y(), data->center.z(), region.radius};
             data->fingerprint = IO::ContentHash(uint64_t(dim), shape.data(), sizeof(shape));
-            data->rule = SphereRule(dim, MPIInfo(context->Communicator()), data->center, data->radius);
+            auto &a = data->angular;
+            a.dim = dim;
+            data->symmetrySide = settings.wall.symmetrySide;
+            if (data->symmetrySide >= 0)
+            {
+                const auto plane = LogicalSymmetryPlane::FromSettings(settings, dim);
+                const real distance = plane.Distance(data->center);
+                a.half = std::abs(distance) <= plane.tolerance;
+                DNDS_check_throw_info(a.half || distance + plane.tolerance >= data->radius,
+                                      "a symmetry plane crossing a sphere must pass through its center");
+                if (a.half)
+                {
+                    if (dim == 2)
+                    {
+                        a.frame.col(0) = plane.inward;
+                        a.frame.col(1) = tPoint::UnitZ().cross(plane.inward);
+                    }
+                    else
+                    {
+                        a.frame.col(2) = plane.inward;
+                        a.frame.col(0) = plane.inward.unitOrthogonal();
+                        a.frame.col(1) = plane.inward.cross(a.frame.col(0));
+                    }
+                }
+                data->fingerprint ^= IO::ContentHash(uint64_t(data->symmetrySide), plane.inward.data(), 3 * sizeof(real));
+            }
+            a.nPhi = dim == 2 ? (a.half ? 128 : 256) : 64;
+            a.nZ = dim == 2 ? 1 : (a.half ? 16 : 32);
+            const MPIInfo mpi(context->Communicator());
+            const real weight = data->radius * (2 * std::acos(real(-1))) / (dim == 2 ? 256 : 64) *
+                                (dim == 2 ? 1 : 2 * data->radius / 32);
+            for (int i = mpi.rank; i < a.nPhi * a.nZ; i += mpi.size)
+            {
+                const auto n = a.Direction(i % a.nPhi + .5, i / a.nPhi + .5);
+                WallIntercept site{data->center + data->radius * n, n, weight};
+                site.site = site.primitive = i;
+                site.ownerRow = index(data->rule.size());
+                site.ownerRank = mpi.rank;
+                data->rule.push_back(std::move(site));
+            }
         }
         else
         {
-            data->boundary.emplace(imported ? *imported : ReadCartesianWall(dim, settings.wall, context));
+            std::optional<BoundarySymmetry> symmetry;
+            if (settings.wall.symmetrySide >= 0)
+                symmetry = LogicalSymmetryPlane::FromSettings(settings, dim).AsBoundarySymmetry();
+            data->boundary.emplace(imported ? *imported : ReadCartesianWall(dim, settings.wall, context, symmetry));
             const auto &surface = data->boundary->Source();
             context->LocalStage([&]
                                 {
@@ -101,6 +172,7 @@ namespace DNDS::Geom::Cartesian
                 DNDS_check_throw_info(surface.Bodies().front().convex || (stationary && imported),
                     "moving immersed walls require a convex closed surface"); });
             const auto &body = surface.Bodies().front();
+            const int owner = MPIInfo(context->Communicator()).rank;
             data->lower = body.lower;
             data->upper = body.upper;
             context->LocalStage([&]
@@ -123,7 +195,13 @@ namespace DNDS::Geom::Cartesian
                             const real area = n.norm();
                             DNDS_check_throw_info(std::isfinite(area) && area > 0, "degenerate immersed wall facet");
                             n *= body.orientation / area;
-                            data->rule.push_back({x.rowwise().mean(), n, area});
+                            WallIntercept site{x.rowwise().mean(), n, area};
+                            site.site = site.primitive = primitive.id;
+                            // Projected surfaces have no patch selection. Only
+                            // StationaryWallSupport carries visible patch IDs.
+                            site.ownerRank = owner;
+                            site.ownerRow = index(data->rule.size());
+                            data->rule.push_back(std::move(site));
                         }
                         for (int d = 0; d < 3; ++d) out[d] = n[d];
                     }, 3); });
@@ -136,6 +214,7 @@ namespace DNDS::Geom::Cartesian
     int ImmersedSurface::Dimension() const { return _data->dim; }
     index ImmersedSurface::Body() const { return _data->body; }
     int ImmersedSurface::Zone() const { return _data->zone; }
+    int ImmersedSurface::SymmetrySide() const { return _data->symmetrySide; }
     real ImmersedSurface::RadiusAbout(const tPoint &center) const
     {
         if (!_data->boundary)
@@ -249,6 +328,54 @@ namespace DNDS::Geom::Cartesian
             p.normal = pose.rotation * p.normal;
         }
         return points;
+    }
+
+    PhysicalWallCell PhysicalWallCell::Imported(const BoundaryPrimitive &id, int zone, const tSmallCoords &coordinates, const RigidPose &pose)
+    {
+        PhysicalWallCell result;
+        result.body = id.bodyId;
+        result.primitive = result.site = id.id;
+        result.parent = id.sourceElement;
+        result.source = id.sectionLabel;
+        result.patch = id.boundaryLabel >= 0 ? id.boundaryLabel : id.sectionLabel;
+        result.zone = zone;
+        result.nodeCount = int(coordinates.cols());
+        DNDS_check_throw_info(result.nodeCount == 2 || result.nodeCount == 3, "invalid physical wall primitive");
+        for (int i = 0; i < result.nodeCount; ++i)
+        {
+            const tPoint material = coordinates.col(i);
+            result.nodes[i] = pose.Apply(material);
+            result.nodeIds[i] = index(IO::ContentHash(uint64_t(id.bodyId), material.data(), 3 * sizeof(real)) &
+                                      uint64_t(std::numeric_limits<index>::max()));
+        }
+        return result;
+    }
+
+    std::vector<PhysicalWallCell> ImmersedSurface::OutputCells(const RigidPose &pose) const
+    {
+        pose.Validate();
+        std::vector<PhysicalWallCell> result;
+        result.reserve(_data->rule.size());
+        if (_data->boundary)
+        {
+            const auto &wall = _data->boundary->Source();
+            for (index r = 0; r < wall.Size(); ++r)
+            {
+                const auto id = wall.Primitive(r);
+                if (id.bodyId == Body())
+                    result.push_back(PhysicalWallCell::Imported(id, Zone(), wall.Geometry(r).Coordinates(), pose));
+            }
+        }
+        else
+            for (const auto &q : _data->rule)
+            {
+                auto &cell = result.emplace_back();
+                cell.body = Body();
+                cell.zone = Zone();
+                cell.parent = cell.primitive = cell.site = q.site;
+                _data->angular.Corners(cell, _data->center, _data->radius, pose);
+            }
+        return result;
     }
 
     template <int dim>

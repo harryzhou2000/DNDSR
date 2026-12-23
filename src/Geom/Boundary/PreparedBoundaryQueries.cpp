@@ -73,6 +73,7 @@ namespace DNDS::Geom
         std::map<index, size_t> bodySlots;
         std::vector<index> sourceCounts, ownedRows;
         std::vector<Q::PreparedBoundarySimplex> simplices;
+        std::vector<Q::PreparedBoundarySimplex> paritySimplices;
         std::unique_ptr<const BoundingBoxTree> localIndex;
         std::vector<RankBodyBounds> rankBounds;
 
@@ -89,8 +90,13 @@ namespace DNDS::Geom
             auto box = query.point->Bounds();
             if (kind == QueryKind::Nearest)
                 box = box.Expanded(query.radius);
-            else
+            else if (query.axis < unsigned(source.PhysicalDimension()))
                 box.upper[query.axis] = std::max(box.upper[query.axis], source.Bodies()[BodySlot(query.body)].upper[query.axis]);
+            else
+            {
+                const auto axis = query.axis - unsigned(source.PhysicalDimension());
+                box.lower[axis] = std::min(box.lower[axis], source.Bodies()[BodySlot(query.body)].lower[axis]);
+            }
             return {box.lower, box.upper};
         }
         std::vector<int> CandidatePeers(const QueryRef &query, QueryKind kind) const
@@ -98,9 +104,11 @@ namespace DNDS::Geom
             const auto body = BodySlot(query.body);
             const auto point = query.point->Bounds();
             const auto &definition = source.Bodies()[body];
-            if (kind == QueryKind::Parity &&
-                ((point.upper.array() < definition.lower.array()).any() || (definition.upper.array() < point.lower.array()).any()))
-                return {};
+            if (kind == QueryKind::Parity)
+                for (unsigned axis = 0; axis < unsigned(source.PhysicalDimension()); ++axis)
+                    if (axis != query.axis % unsigned(source.PhysicalDimension()) &&
+                        (point.upper[axis] < definition.lower[axis] || definition.upper[axis] < point.lower[axis]))
+                        return {};
             const auto box = QueryBounds(query, kind);
             std::vector<int> peers;
             for (int rank = 0; rank < mpi.size; ++rank)
@@ -158,12 +166,16 @@ namespace DNDS::Geom
                 const auto geometry = data->source.Geometry(row);
                 auto exact = Q::PreparedBoundarySimplex::Prepare(Q::P1GeometryView(geometry.Type(), geometry.Coordinates().data(), geometry.Coordinates().cols()));
                 const auto bounds = exact.Bounds();
-                const SpatialBox box{bounds.lower, bounds.upper};
+                auto logical = data->source.PredicateGeometry(row);
+                auto parity = Q::PreparedBoundarySimplex::Prepare(Q::P1GeometryView(logical.Type(), logical.Coordinates().data(), logical.Coordinates().cols()));
+                const auto logicalBounds = parity.Bounds();
+                const SpatialBox box{bounds.lower.cwiseMin(logicalBounds.lower), bounds.upper.cwiseMax(logicalBounds.upper)};
                 auto &body = localBounds[data->BodySlot(primitive.bodyId)];
                 body.present = true;
                 body.bounds.Add(box);
                 data->ownedRows.push_back(row);
                 data->simplices.push_back(std::move(exact));
+                data->paritySimplices.push_back(std::move(parity));
                 boxes.push_back(box);
             }
             data->localIndex = std::make_unique<const BoundingBoxTree>(boxes, settings.localIndex); });
@@ -220,7 +232,7 @@ namespace DNDS::Geom
             box.Validate();
             DNDS_check_throw_info(source.PhysicalDimension() != 2 || (box.lower[2] == 0 && box.upper[2] == 0),
                                   "2D boundary query requires the XY plane");
-            DNDS_check_throw_info(kind != QueryKind::Parity || query.axis < unsigned(source.PhysicalDimension()),
+            DNDS_check_throw_info(kind != QueryKind::Parity || query.axis < 2 * unsigned(source.PhysicalDimension()),
                                   "boundary parity axis outside dimension");
             DNDS_check_throw_info(kind != QueryKind::Nearest || (std::isfinite(query.radius) && query.radius >= 0),
                                   "boundary nearest radius must be finite and nonnegative");
@@ -361,7 +373,9 @@ namespace DNDS::Geom
                             if (kind == QueryKind::Parity)
                             {
                                 ++stats.tests;
-                                const auto ray = simplices[size_t(item)].RayParity(point, source.PhysicalDimension(), query.axis);
+                                const auto dimension = unsigned(source.PhysicalDimension());
+                                const auto ray = paritySimplices[size_t(item)].RayParity(point, int(dimension), query.axis % dimension,
+                                                                                   query.axis < dimension ? 1 : -1);
                                 out[2] ^= index(ray.crosses);
                                 out[3] |= index(ray.originOnSurface);
                             }
@@ -523,7 +537,11 @@ namespace DNDS::Geom
             DNDS_check_throw_info(_data->source.SupportsClassification(), "nearest-only boundary patch union has no inside/outside classification");
             refs.reserve(queries.size());
             for (const auto &query : queries)
-                refs.push_back({query.body, &query.point, query.axis, 0}); });
+            {
+                DNDS_check_throw_info(query.axis < unsigned(_data->source.PhysicalDimension()) &&
+                                          (query.direction == 1 || query.direction == -1), "invalid boundary parity direction");
+                refs.push_back({query.body, &query.point, query.axis + (query.direction < 0 ? unsigned(_data->source.PhysicalDimension()) : 0), 0});
+            } });
         std::vector<BoundaryPointRelation> result;
         std::vector<std::optional<BoundaryNearestWitness>> unused;
         BoundaryQueryCounters measured;

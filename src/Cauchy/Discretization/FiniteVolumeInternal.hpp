@@ -114,6 +114,8 @@ namespace DNDS::Cauchy
         CFV::ReconstructionDeviceKernel reconstructionKernel = CFV::ReconstructionDeviceKernel::FP64;
         CFV::GradientPlan gradient;
         std::optional<Runtime::Array<real>> shiftedWallSites;
+        /// Center-site physical normals for the frozen implicit wall closure.
+        std::optional<Runtime::Array<real>> shiftedWallCenters;
         std::shared_ptr<const ImmersedObservations> immersedObservations;
         std::shared_ptr<const struct ImmersedColumnPlan> immersedColumns;
         Geom::EntityWorkPartition partition;
@@ -250,7 +252,9 @@ namespace DNDS::Cauchy
                 wall.replaceFirstLayerSamples = settings.numerics.firstLayerCenterWallDistance;
                 wall.centerQuadratureSamples = settings.numerics.cellCenterWallDistanceForQuadrature;
                 for (const auto &[zone, condition] : settings.boundaries)
-                    if (condition.kind == "noSlipWall")
+                    if ((condition.kind == "noSlipWall" || (settings.mesh.includeSlipWallDistance && condition.kind == "slipWall")) &&
+                        !(settings.immersedWall.Reconstructed() && settings.mesh.cartesian.wall.symmetrySide >= 0 &&
+                          std::stoi(zone) == settings.mesh.cartesian.boundaryZones.at(size_t(settings.mesh.cartesian.wall.symmetrySide))))
                         wall.wallZones.push_back(std::stoi(zone));
             }
             for (const auto &[zone, condition] : settings.boundaries)
@@ -267,7 +271,67 @@ namespace DNDS::Cauchy
             if (settings.immersedWall.Reconstructed())
                 options.immersed = ImmersedWall::Constraints(geometry, settings);
             if (options.wallDistance)
+            {
                 options.wallDistance->externalSampling = geometry.ExternalWallSampling();
+                if (settings.immersedWall.Reconstructed() && settings.immersedWall.Stationary())
+                {
+                    auto communication = Runtime::CommunicationContext::Duplicate(geometry.Communicator());
+                    communication->LocalStage([&]
+                                              {
+                    auto physical = std::make_shared<CFV::ImmersedWallDistanceSource>();
+                    physical->imported.name = "immersed physical wall";
+                    physical->imported.vertices = settings.mesh.dimension;
+                    physical->search = settings.mesh.wallSearch;
+                    physical->search.backend = "distributedBVH";
+                    physical->symmetrySide = settings.mesh.cartesian.wall.symmetrySide;
+                    const auto wall = geometry.Immersed();
+                    DNDS_check_throw_info(wall && !options.wallDistance->externalSampling, "stationary IBM needs its own physical wall source");
+                    std::vector<CFV::ImmersedWallDistanceSource::Sphere> solids;
+                    for (const auto &body : wall->bodies)
+                    {
+                        const auto &zones = options.wallDistance->wallZones;
+                        const bool selected = std::find(zones.begin(), zones.end(), body.surface.Zone()) != zones.end();
+                        physical->requirePhysicalSurface |= selected;
+                        if (!wall->stationary)
+                        {
+                            const auto [center, radius] = body.surface.BoundingBall({});
+                            solids.push_back({center, radius});
+                            if (selected) physical->spheres.push_back({center, radius});
+                        }
+                        else if (selected)
+                        {
+                            DNDS_check_throw_info(geometry.ImportedWall(), "imported IBM lacks its owned physical surface");
+                            const auto &source = geometry.ImportedWall()->Source();
+                            for (index row = 0; row < source.Size(); ++row)
+                            {
+                                const auto id = source.Primitive(row);
+                                if (id.bodyId != body.surface.Body()) continue;
+                                Geom::WallPatch patch;
+                                patch.source = id.sourceElement;
+                                patch.piece = id.piece;
+                                const auto coordinates = source.Geometry(row).Coordinates();
+                                patch.xyz.leftCols(settings.mesh.dimension) = coordinates;
+                                physical->localRepresentationError = std::max(physical->localRepresentationError, source.RepresentationError(row));
+                                physical->imported.patches.push_back(std::move(patch));
+                            }
+                        }
+                    }
+                    physical->fluid = [wall, solids = std::move(solids)](index leaf, const Geom::tPoint &point, real h)
+                    {
+                        if (wall->stationary)
+                        {
+                            const auto certificate = wall->stationary->CertificateKind(leaf);
+                            if (certificate == Geom::Cartesian::SolidCellKind::Fluid) return true;
+                            if (certificate == Geom::Cartesian::SolidCellKind::Hole) return false;
+                            return wall->stationary->IsFluid(point, 2 * h);
+                        }
+                        for (const auto &sphere : solids)
+                            if ((point - sphere.center).norm() <= sphere.radius) return false;
+                        return true;
+                    };
+                    options.wallDistance->immersedSampling = std::move(physical); });
+                }
+            }
             options.activity = geometry.Activity();
             options.interfaceZone = geometry.InterfaceZone();
             return geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan

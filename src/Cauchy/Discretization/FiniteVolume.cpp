@@ -201,6 +201,10 @@ namespace DNDS::Cauchy
         {
             auto stage = progress.Stage("FV/immersed-reconstruction");
             data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data)));
+            if (equation.HasRANS())
+                data->shiftedWallCenters.emplace(settings.numerics.reconstruction == "variational"
+                                                     ? ImmersedWall::PrepareFaceSites(FiniteVolume(data), true)
+                                                     : *data->shiftedWallSites);
             data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
             if (settings.numerics.wallModel.search.enabled)
                 data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));

@@ -49,7 +49,7 @@ namespace DNDS::Cauchy
             std::vector<EquationBlockLocation> means, coefficients, targets;
             std::optional<EquationBlockLocation> ransMean;
             index fieldNumber = 0, componentNumber = 0;
-            index primitiveOutput = -1, incomingInput = -1, centerInput = -1, coefficientFirst = -1;
+            index primitiveOutput = -1, incomingInput = -1, centerInput = -1, coefficientFirst = -1, shiftedInput = -1;
             index ransFirst = -1, flowFirst = -1;
             std::shared_ptr<PointEvaluator> evaluator;
             std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
@@ -96,6 +96,9 @@ namespace DNDS::Cauchy
         };
         pin->incomingInput = addPacket(incoming);
         pin->centerInput = addPacket(incomingCenters);
+        if (owner->equation.HasRANS() && owner->shiftedWallSites &&
+            owner->shiftedWallSites->RowCount() == owner->BoundaryValueRows())
+            pin->shiftedInput = addPacket(OptionalRef<const R::Array<real>>(*owner->shiftedWallSites));
         for (index iField = 0; iField < pin->fieldNumber; ++iField)
             outputs.push_back(R::WriteAs<R::UniformTableRows>(boundary.PhysicalField(iField).Owned()));
         if (primitiveBoundary)
@@ -164,6 +167,7 @@ namespace DNDS::Cauchy
             request.time = time;
             request.centers = !pin->owner->stencil.quadratureBoundaryValues;
             if (pin->incomingInput >= 0) request.incoming = inputs[pin->incomingInput];
+            if (pin->shiftedInput >= 0) request.shifted = inputs[pin->shiftedInput];
             const SpanView<const BoundaryCondition> conditions{pin->owner->boundaryConditions.data(), index(pin->owner->boundaryConditions.size())};
             const auto fill = [&]
             {

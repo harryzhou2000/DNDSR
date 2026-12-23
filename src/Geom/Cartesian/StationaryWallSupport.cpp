@@ -18,23 +18,29 @@ namespace DNDS::Geom::Cartesian
             real error;
             Q::PreparedBoundarySimplex geometry;
             tSmallCoords nodes;
-            tPoint normal;
+            tPoint normal, physicalNormal;
             real area;
 
-            Facet(BoundaryPrimitive id, real error, const Q::P1GeometryView &view, int winding)
-                : id(id), error(error), geometry(Q::PreparedBoundarySimplex::Prepare(view)), nodes(view.Coordinates())
+            static tPoint AreaVector(const tSmallCoords &nodes)
             {
                 const tPoint e = nodes.col(1) - nodes.col(0);
                 if (nodes.cols() == 2)
-                    normal = {e.y(), -e.x(), 0};
-                else
-                    normal = .5 * e.cross(tPoint(nodes.col(2) - nodes.col(0)));
-                area = normal.norm();
-                DNDS_check_throw_info(std::isfinite(area) && area > 0, "degenerate stationary wall primitive");
-                normal *= winding / area;
+                    return {e.y(), -e.x(), 0};
+                return .5 * e.cross(tPoint(nodes.col(2) - nodes.col(0)));
             }
 
-            tPoint FeatureNormal(const Q::BoundaryClosestWitness &witness) const
+            Facet(BoundaryPrimitive id, real error, const Q::P1GeometryView &view, int winding, const tSmallCoords &logical)
+                : id(id), error(error), geometry(Q::PreparedBoundarySimplex::Prepare(
+                                            Q::P1GeometryView(view.Type(), logical.data(), logical.cols()))),
+                  nodes(view.Coordinates()), normal(AreaVector(logical)), physicalNormal(AreaVector(nodes))
+            {
+                area = physicalNormal.norm();
+                DNDS_check_throw_info(std::isfinite(area) && area > 0, "degenerate stationary wall primitive");
+                physicalNormal *= winding / area;
+                normal *= winding / normal.norm();
+            }
+
+            tPoint FeatureNormal(const Q::BoundaryClosestWitness &witness, const std::optional<BoundarySymmetry> &plane) const
             {
                 if (nodes.cols() == 2 || witness.FeatureDimension() != 0)
                     return normal;
@@ -42,8 +48,10 @@ namespace DNDS::Geom::Cartesian
                 for (int i = 0; i < 3; ++i)
                     if (weights[i].lower == 1)
                     {
-                        const tPoint a = nodes.col((i + 1) % 3) - nodes.col(i);
-                        const tPoint b = nodes.col((i + 2) % 3) - nodes.col(i);
+                        const auto vertex = [&](int j) -> tPoint
+                        { return plane ? plane->Snap(nodes.col(j)) : tPoint(nodes.col(j)); };
+                        const tPoint a = vertex((i + 1) % 3) - vertex(i);
+                        const tPoint b = vertex((i + 2) % 3) - vertex(i);
                         return normal * std::atan2(a.cross(b).norm(), a.dot(b));
                     }
                 DNDS_check_throw_info(false, "missing incident wall vertex");
@@ -62,8 +70,11 @@ namespace DNDS::Geom::Cartesian
     {
         std::variant<std::monostate, CartesianSolidMask<2>, CartesianSolidMask<3>> certificate;
         std::vector<SolidCellRecord> centers;
+        std::vector<SolidCellKind> certificateKind;
         std::vector<Facet> facets;
+        std::optional<BoundarySymmetry> symmetry;
         std::vector<size_t> quadrature;
+        int owner = -1, zone = -1;
         std::optional<BoundingBoxTree> boxes;
         StationaryWallCounters counters;
 
@@ -98,12 +109,43 @@ namespace DNDS::Geom::Cartesian
                 const auto &[first, hit] = ties[group.front()];
                 const auto feature = hit.FeatureDimension();
                 const int dim = hit.Nodes();
+                const bool seam = symmetry && feature < dim - 1 &&
+                                  std::abs(symmetry->Distance(hit.Point().Approximate().value)) <= symmetry->tolerance;
+                // The importer checked the complete link. Distinguish an open
+                // fan at a seam vertex from a closed body tangent to the plane.
+                bool open = seam && feature == dim - 2 && group.size() == 1;
+                if (seam && dim == 3 && feature == 0)
+                {
+                    std::map<std::array<real, 3>, int> incident;
+                    for (auto entry : group)
+                    {
+                        const auto &[facet, witness] = ties[entry];
+                        const auto weights = witness.BarycentricWeights();
+                        for (int j = 0; j < 3; ++j)
+                            if (weights[j].lower != 1)
+                            {
+                                const tPoint xj = facets[facet].nodes.col(j);
+                                ++incident[{xj.x(), xj.y(), xj.z()}];
+                            }
+                    }
+                    int ends = 0;
+                    for (const auto &[vertex, count] : incident)
+                    {
+                        const bool end = count == 1 && std::abs(symmetry->Distance(tPointConstMap(vertex.data()))) <= symmetry->tolerance;
+                        DNDS_check_throw_info(end || count == 2, "incomplete immersed wall seam link");
+                        ends += int(end);
+                    }
+                    DNDS_check_throw_info(!ends || ends == 2, "invalid immersed wall seam endpoints");
+                    open = ends == 2;
+                }
                 DNDS_check_throw_info((feature == dim - 1 && group.size() == 1) ||
-                                          (feature == dim - 2 && group.size() == 2) || (dim == 3 && feature == 0 && group.size() >= 3),
+                                          (feature == dim - 2 && group.size() == 2) || (dim == 3 && feature == 0 && group.size() >= 3) || open,
                                       "incomplete incident wall star at facet " + std::to_string(facets[first].id.id));
                 tPoint n = tPoint::Zero();
                 for (auto entry : group)
-                    n += facets[ties[entry].first].FeatureNormal(ties[entry].second);
+                    n += facets[ties[entry].first].FeatureNormal(ties[entry].second, symmetry);
+                if (open)
+                    n -= n.dot(symmetry->inward) * symmetry->inward;
                 const auto length = n.norm();
                 DNDS_check_throw_info(length > 128 * std::numeric_limits<real>::epsilon(), "vanishing wall pseudonormal");
                 n /= length;
@@ -188,6 +230,9 @@ namespace DNDS::Geom::Cartesian
         const auto &source = boundary.Source();
         const RootQueryGeometry<dim> root(mesh.Root(), tree.Topology().Height());
         auto data = std::make_shared<Data>();
+        data->owner = tree.Rank();
+        data->zone = zone;
+        data->symmetry = source.Symmetry();
         std::vector<std::optional<Q::PreparedSimplex>> owned;
         context->LocalStage([&]
                             {
@@ -200,7 +245,7 @@ namespace DNDS::Geom::Cartesian
             for (index i = 0; i < source.Size(); ++i)
                 if (source.Primitive(i).bodyId == body)
                 {
-                    const auto face = source.Geometry(i);
+                    const auto face = source.PredicateGeometry(i);
                     // The root is convex and these facets are planar P1
                     // simplices. Checking the owned vertices is sufficient
                     // even for a long, concave body near one side of the root.
@@ -208,8 +253,14 @@ namespace DNDS::Geom::Cartesian
                     {
                         Point<dim> point;
                         std::copy_n(face.Coordinates().col(node).data(),dim,point.begin());
-                        for (const real x:mesh.Root().Normalized(point))
-                            DNDS_check_throw_info(x>0 && x<1,"stationary immersed surface touches or leaves a Cartesian root boundary");
+                        const auto q = mesh.Root().Normalized(point);
+                        for (int axis = 0; axis < dim; ++axis)
+                        {
+                            const bool seam = data->symmetry && std::abs(data->symmetry->Distance(face.Coordinates().col(node))) <= data->symmetry->tolerance;
+                            DNDS_check_throw_info((q[axis] > 0 || (seam && data->symmetry->side == 2 * axis)) &&
+                                                  (q[axis] < 1 || (seam && data->symmetry->side == 2 * axis + 1)),
+                                                  "stationary immersed surface touches or leaves an undeclared Cartesian root boundary");
+                        }
                     }
                     owned[i] = Q::PreparedSimplex::Prepare(Q::P1GeometryView(face.Type(), face.Coordinates().data(), dim));
                     ++data->counters.ownedFacets;
@@ -227,16 +278,26 @@ namespace DNDS::Geom::Cartesian
                 {
                     BoundaryPrimitive id{record[0],record[1],record[2],record[3],record[4],Elem::ElemType(record[5]),record[6]};
                     const Q::P1GeometryView face(dim == 2 ? Elem::Line2 : Elem::Tri3, xyz.data(), dim);
-                    data->facets.emplace_back(id, uncertainty, face, description.orientation);
-                    const auto bounds = face.Bounds();
-                    boxes.push_back({bounds.lower, bounds.upper});
+                    tSmallCoords logical = face.Coordinates();
+                    if (data->symmetry)
+                        for (int j = 0; j < dim; ++j)
+                            logical.col(j) = data->symmetry->Snap(logical.col(j));
+                    data->facets.emplace_back(id, uncertainty, face, description.orientation, logical);
+                    const auto bounds = data->facets.back().geometry.Bounds();
+                    boxes.push_back({bounds.lower.cwiseMin(face.Bounds().lower), bounds.upper.cwiseMax(face.Bounds().upper)});
                 }
                 // The half-open containing leaf owns this physical integral.
                 // This matches the point placement in the force sampler.
                 const tPoint x = data->facets[slot].nodes.rowwise().mean();
                 Point<dim> p;
                 std::copy_n(x.data(), dim, p.begin());
-                const auto q = mesh.Root().Normalized(p);
+                auto q = mesh.Root().Normalized(p);
+                if (data->symmetry && std::abs(data->symmetry->Distance(x)) <= data->symmetry->tolerance)
+                {
+                    const int side = data->symmetry->side;
+                    auto &coord = q[side / 2];
+                    coord = side % 2 ? std::min(coord, std::nextafter(real(1), real(0))) : std::max(coord, real(0));
+                }
                 std::array<uint32_t, dim> location{};
                 for (int axis = 0; axis < dim; ++axis)
                 {
@@ -256,9 +317,11 @@ namespace DNDS::Geom::Cartesian
             const auto lease = certified.AcquireRead();
             const auto rows = lease.HostView();
             data->centers.resize(tree.OwnedCount());
+            data->certificateKind.resize(tree.OwnedCount());
             for (index i = 0; i < tree.OwnedCount(); ++i)
             {
                 auto record = rows.Record(i);
+                data->certificateKind[size_t(i)] = record.kind;
                 if (record.kind == SolidCellKind::ForcingBand)
                 {
                     ++data->counters.bandCenters;
@@ -345,6 +408,12 @@ namespace DNDS::Geom::Cartesian
         return result;
     }
 
+    bool StationaryWallSupport::IsFluid(const tPoint &point, real range) const
+    {
+        DNDS_check_throw_info(std::isfinite(range) && range > 0, "stationary wall side query needs a positive finite range");
+        return _data->Closest(Q::GeometryPoint::FromCoordinates(point), range).fluid;
+    }
+
     bool StationaryWallSupport::ClearLocalSegment(const tPoint &start, const tPoint &end, index emittingPrimitive) const
     {
         const auto a = Q::GeometryPoint::FromCoordinates(start), b = Q::GeometryPoint::FromCoordinates(end);
@@ -364,12 +433,36 @@ namespace DNDS::Geom::Cartesian
         {
             const auto &f = _data->facets[i];
             const auto center = Q::P1GeometryView(f.geometry.Type(), f.nodes.data(), f.nodes.cols()).NodeAverage();
-            rule.push_back(Data::Intercept(_data, i, center, f.normal, f.area));
+            auto site = Data::Intercept(_data, i, center, f.physicalNormal, f.area);
+            site.site = f.id.id;
+            site.ownerRow = index(rule.size());
+            site.ownerRank = _data->owner;
+            rule.push_back(std::move(site));
         }
         return rule;
     }
+    std::vector<PhysicalWallCell> StationaryWallSupport::OutputCells() const
+    {
+        std::vector<PhysicalWallCell> result;
+        result.reserve(_data->quadrature.size());
+        for (auto i : _data->quadrature)
+        {
+            const auto &f = _data->facets[i];
+            result.push_back(PhysicalWallCell::Imported(f.id, _data->zone, f.nodes, {}));
+        }
+        return result;
+    }
     const StationaryWallCounters &StationaryWallSupport::Counters() const { return _data->counters; }
     const std::vector<SolidCellRecord> &StationaryWallSupport::Centers() const { return _data->centers; }
+    bool StationaryWallSupport::IsAmbiguousLeaf(index ownedLeaf) const
+    {
+        return CertificateKind(ownedLeaf) == SolidCellKind::ForcingBand;
+    }
+    SolidCellKind StationaryWallSupport::CertificateKind(index ownedLeaf) const
+    {
+        DNDS_check_throw_info(ownedLeaf >= 0 && size_t(ownedLeaf) < _data->certificateKind.size(), "stationary wall leaf outside owned range");
+        return _data->certificateKind[size_t(ownedLeaf)];
+    }
 
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<2> &, CartesianSolidMask<2>, const PreparedBoundaryQueries &, index, int, size_t);
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<3> &, CartesianSolidMask<3>, const PreparedBoundaryQueries &, index, int, size_t);

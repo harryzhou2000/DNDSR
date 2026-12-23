@@ -41,12 +41,13 @@ namespace DNDS::Cauchy::CUDA::Detail
     template <class Fields, size_t C>
     DNDS_DEVICE_CALLABLE NumericalStatus ShiftTrace(const RHSKernelControls &controls, const Fields &fields,
                                                     const FiniteVolumeDetail::SampleRecord &sample,
-                                                    std::array<real, C> &values, bool exterior, index *fallbacks = nullptr)
+                                                    std::array<real, C> &values, bool exterior, index *fallbacks = nullptr,
+                                                    std::array<real, C> *wallValues = nullptr)
     {
         // Keep status data local in the shapes shared by multiple CUDA
         // units. Literal aggregate returns can alias at device link.
         NumericalStatus status;
-        if constexpr (C != 4 && C != 5)
+        if constexpr (C < 4 || C > 7)
         {
             status.code = NumericalError::UnsupportedRequest;
             status.detail = 6260;
@@ -61,18 +62,26 @@ namespace DNDS::Cauchy::CUDA::Detail
             for (int attempt = 0; attempt < 2; ++attempt)
             {
                 ShiftedWall::State wall{}, face{};
+                std::array<real, C> fullWall{};
                 for (int c = 0; c < int(C); ++c)
                 {
-                    face[c] = values[c];
-                    wall[c] = fields.mean(sample.cell, c);
+                    fullWall[c] = fields.mean(sample.cell, c);
                     if (!attempt)
                         for (int j = 0; j < count; ++j)
-                            wall[c] += Coefficient(fields, sample.cell, c * count + j, viscous) * site[ShiftedWall::Basis + j];
+                            fullWall[c] += Coefficient(fields, sample.cell, c * count + j, viscous) * site[ShiftedWall::Basis + j];
+                }
+                const int flowCount = site[ShiftedWall::Gamma] > 0 ? 5 : 4;
+                for (int c = 0; c < flowCount; ++c)
+                {
+                    face[c] = values[c];
+                    wall[c] = fullWall[c];
                 }
                 if (ShiftedWall::Apply(site, wall, face, exterior))
                 {
-                    for (int c = 0; c < int(C); ++c)
+                    for (int c = 0; c < flowCount; ++c)
                         values[c] = face[c];
+                    if (wallValues)
+                        *wallValues = fullWall;
                     return status;
                 }
                 if (attempt || !(controls.positivity || controls.faceFallback))
@@ -356,7 +365,29 @@ namespace DNDS::Cauchy::CUDA::Detail
     {
         const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         if (IsShifted(fields, sample))
-            return ShiftTrace(controls, fields, sample, values, exterior, fallbacks);
+        {
+            std::array<real, Components> atWall{};
+            auto status = ShiftTrace(controls, fields, sample, values, exterior, fallbacks, &atWall);
+            if (!status)
+                return status;
+            if constexpr (Components > 5)
+            {
+                if (condition.kind == BoundaryKind::NoSlipWall)
+                {
+                    std::array<real, Components> mean{}, target = atWall;
+                    for (int j = 0; j < Components; ++j)
+                        mean[j] = fields.mean(sample.cell, j);
+                    status = TryPerfectGasBoundaryState<Components>(condition, parameters.physics.gas, parameters.physics.rans.kind,
+                                                                    target, mean, geometry.hasWall ? geometry.wallMean(sample.cell, 0) : 0,
+                                                                    sample.normal, sample.ownPoint, controls.time, controls.frame, false);
+                    if (!status)
+                        return status;
+                    for (int j = 5; j < Components; ++j)
+                        values[j] += (exterior ? 2 : 1) * (target[j] - atWall[j]);
+                }
+            }
+            return status;
+        }
         if (condition.kind == BoundaryKind::Interface)
         {
             NumericalStatus status;

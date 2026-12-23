@@ -28,16 +28,26 @@ namespace DNDS::Geom::Cartesian
                                              index body, int zone, size_t budget);
         const StationaryWallCounters &Counters() const;
         const std::vector<SolidCellRecord> &Centers() const;
+        /// Whether the original whole-box certificate requires local side tests.
+        bool IsAmbiguousLeaf(index ownedLeaf) const;
+        SolidCellKind CertificateKind(index ownedLeaf) const;
         template <int dim>
         void ValidateFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
                            int fluxOrder = 1, int reconstructionOrder = 1) const;
         /// Only call for sites on an owned leaf, with range at most 2h.
         WallIntercept Project(const tPoint &point, real range, const tPoint &owner) const;
+        /// Classify an ambiguous site on an owned leaf, using retained local
+        /// closest-feature pseudonormals. The caller must ensure range <= 2h
+        /// for that leaf and that a wall is within range; incomplete support,
+        /// tied inconsistent signs and numerically uncertain signs throw.
+        /// Exact wall contact is solid. No MPI is performed.
+        bool IsFluid(const tPoint &point, real range) const;
         /// Check only retained facets. The caller must route the entire
         /// segment to every intersected tree rank and combine their answers.
         /// Exclude the emitting simplex to allow a rounded centroid origin.
         bool ClearLocalSegment(const tPoint &start, const tPoint &end, index emittingPrimitive) const;
         /// One sample on the rank owning the containing leaf per primitive.
         std::vector<WallIntercept> Quadrature() const;
+        std::vector<PhysicalWallCell> OutputCells() const;
     };
 }

@@ -445,6 +445,11 @@ namespace DNDS::Cauchy
         void Execute(EquationDofs &state, ReconstructionState &reconstruction,
                      Workspace &workspace, DomainExecutionContext &context,
                      FiniteVolumeEvaluation evaluation) const;
+        /// Refresh face products on a quiescent domain. The unused step-start
+        /// vector receives the kernel's cell accumulation. Solver rates,
+        /// reconstruction iterations and limiter history are not advanced.
+        void ObserveBoundary(EquationDofs &state, EquationDofs &scratch, ReconstructionState &reconstruction,
+                             Workspace &workspace, DomainExecutionContext &context, real time) const;
         /// Same synchronous collective/access contract as Evaluate. Only this
         /// trial's private scratch and distinct residual are written; state
         /// owned values and ordinary reconstruction are unchanged.
@@ -1055,6 +1060,12 @@ namespace DNDS::Cauchy
         friend class NonlinearSolver;
         void ExecuteImpl(EquationDofs &, ReconstructionState &, Workspace &, DomainExecutionContext &,
                          FiniteVolumeEvaluation, OptionalRef<SpatialPublication>) const;
+        enum class SpatialPurpose
+        {
+            Solver,
+            Observe,
+            FinalizeForObservation
+        };
         void EvaluateImpl(EquationDofs &state, OptionalRef<EquationDofs> residual,
                           ReconstructionState &reconstruction, Workspace &workspace, Runtime::EagerEngine &engine,
                           const Runtime::ExecutionStream &compute,
@@ -1062,7 +1073,7 @@ namespace DNDS::Cauchy
                           OptionalRef<AuxiliaryValues> auxiliary = {},
                           OptionalRef<const QueuedEvaluationDependency> dependency = {}, OptionalRef<Runtime::Array<real>> sourceDerivative = {},
                           const std::function<void()> &submitResidualConsumer = {}, OptionalRef<SpatialPublication> publication = {},
-                          bool seedSweep = false) const;
+                          bool seedSweep = false, SpatialPurpose purpose = SpatialPurpose::Solver) const;
         void ValidateEquationSourceJacobian(const EquationDofs &state,
                                             const JacobianContext &context, real time) const;
         bool AddEquationSourceJacobian(const EquationDofs &state,

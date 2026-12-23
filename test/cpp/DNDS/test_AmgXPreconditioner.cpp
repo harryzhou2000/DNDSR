@@ -13,6 +13,26 @@
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 
+TEST_CASE("AmgX wide numeric extents require the qualified native geometric profile")
+{
+    using namespace DNDS::Algebra;
+    constexpr auto native = AmgXPatternUse::NativeAttachment, upload = AmgXPatternUse::General;
+    constexpr I rows = 1000000, narrow = 85899345, wide = narrow + 1;
+    CHECK(AmgXPatternFits(rows, narrow - rows, 5, true, upload, false, 2, 0));
+    CHECK_FALSE(AmgXPatternFits(rows, wide - rows, 5, true, native, true, 2, 0));
+    CHECK_FALSE(AmgXPatternFits(rows, wide - rows, 5, true, upload, true, 2, 1));
+    CHECK_FALSE(AmgXPatternFits(rows, wide - rows, 5, true, native, false, 2, 1));
+    CHECK_FALSE(AmgXPatternFits(rows, wide - 1, 5, false, native, true, 2, 1));
+    CHECK_FALSE(AmgXPatternFits(rows, wide - rows, 5, true, native, true, 8, 1));
+    CHECK_FALSE(AmgXPatternFits(rows, wide - rows, 7, true, native, true, 2, 1));
+    CHECK_FALSE(AmgXPatternFits(rows, wide - rows, 19, true, native, true, 2, 1));
+    CHECK_FALSE(AmgXPatternFits(rows, std::numeric_limits<int>::max(), 5, true, native, true, 2, 1));
+    CHECK_FALSE(AmgXPatternFits(std::numeric_limits<int>::max() / 5 + 1, 0, 5, true, native, true, 2, 1));
+    CHECK_FALSE(AmgXPatternFits(86000000, 86000000, 5, true, native, true, 2, 1));
+    CHECK(AmgXPatternFits(rows, wide - rows, 5, true, native, true, 2, 1));
+    CHECK(AmgXPatternFits(rows, 85000000, 5, true, native, true, 4, 1));
+}
+
 TEST_CASE("Width 19 keeps the same filtered inverse across the sparse replay threshold")
 {
     constexpr int width = 19, block = width * width, rows = 263;

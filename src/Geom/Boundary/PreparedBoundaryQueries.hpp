@@ -29,6 +29,8 @@ namespace DNDS::Geom
         index body;
         ElementsGeometry::GeometryPoint point;
         unsigned axis = 0;
+        /// Direction along axis; -1 is needed for a half shell open at an upper root side.
+        int direction = 1;
     };
     enum class BoundaryPointRelation : uint8_t
     {
@@ -79,6 +81,8 @@ namespace DNDS::Geom
         /// Exact even-odd membership within each selected body, independent of
         /// component winding. Boundary contact takes precedence over parity.
         /// Valid closed, non-self-intersecting represented bodies are assumed.
+        /// For an admitted open half wall the caller must use a ray directed
+        /// inward from its logical symmetry plane.
         std::vector<BoundaryPointRelation> ClassifyPoints(const std::vector<BoundaryPointQuery> &queries,
                                                           BoundaryQueryCounters *counters = nullptr) const;
         /// Global nearest represented point of the selected body within the

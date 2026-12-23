@@ -90,24 +90,23 @@ namespace DNDS::Geom
         }
     }
 
-    std::vector<NodalWallResult> UnstructuredMesh::SearchNodeWallDistance(const std::vector<WallSelection> &selections,
-                                                                          const WallSearchOptions &search, int execution) const
+    std::vector<NodalWallResult> SearchWallDistance(const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                                    const std::vector<WallSelection> &selections,
+                                                    const std::vector<tPoint> &points,
+                                                    const WallSearchOptions &search, int execution, index pointBatchSize)
     {
-        auto context = Runtime::CommunicationContext::Duplicate(mpi.comm);
+        const MPIInfo mpi(context->Communicator());
         Setup::AgreeControl(context, search.backend);
-        Setup::AgreeControl(context, std::array<uint64_t, 2>{selections.size(), uint64_t(execution)});
-        context->Preflight(execution >= 0 && (search.backend == "automatic" || search.backend == "legacyReplicated" ||
-                                              search.backend == "pointQuery" || search.backend == "distributedBVH"),
+        Setup::AgreeControl(context, std::array<uint64_t, 3>{selections.size(), uint64_t(execution), uint64_t(pointBatchSize)});
+        context->Preflight(execution >= 0 && pointBatchSize >= 0 && (!pointBatchSize || search.backend == "distributedBVH") &&
+                               (search.backend == "automatic" || search.backend == "legacyReplicated" ||
+                                search.backend == "pointQuery" || search.backend == "distributedBVH"),
                            "invalid wall search settings");
-        std::vector<tPoint> points;
         std::vector<NodalWallResult> results;
         context->LocalStage([&]
                             {
-            const auto state=CurrentNativeState();
-            DNDS_check_throw_info(state,"unpublished mesh in wall search");
-            const auto &view=state->BorrowHostView();
-            points.resize(NumNode());
-            for(index i=0;i<NumNode();++i) points[i]=view.Coord(i);
+            for (const auto &point : points)
+                DNDS_check_throw_info(point.allFinite(), "nonfinite wall query coordinate");
             results.reserve(selections.size()); });
         for (size_t i = 0; i < selections.size(); ++i)
         {
@@ -137,12 +136,27 @@ namespace DNDS::Geom
             if (reused)
                 continue;
             if (search.backend == "distributedBVH")
-                results.push_back(WallSearchDetail::Distributed(context, source, points, search, execution));
+                results.push_back(WallSearchDetail::Distributed(context, source, points, search, execution, pointBatchSize));
             else if (search.backend == "pointQuery")
                 results.push_back(WallSearchDetail::PointQuery(context, source, points, execution));
             else
                 results.push_back(WallSearchDetail::Replicated(context, source, points, execution));
         }
         return results;
+    }
+
+    std::vector<NodalWallResult> UnstructuredMesh::SearchNodeWallDistance(const std::vector<WallSelection> &selections,
+                                                                          const WallSearchOptions &search, int execution) const
+    {
+        auto context = Runtime::CommunicationContext::Duplicate(mpi.comm);
+        std::vector<tPoint> points;
+        context->LocalStage([&]
+                            {
+            const auto state=CurrentNativeState();
+            DNDS_check_throw_info(state,"unpublished mesh in wall search");
+            const auto &view=state->BorrowHostView();
+            points.resize(NumNode());
+            for(index i=0;i<NumNode();++i) points[i]=view.Coord(i); });
+        return SearchWallDistance(context, selections, points, search, execution);
     }
 }

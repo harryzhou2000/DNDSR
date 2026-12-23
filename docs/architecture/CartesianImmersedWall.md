@@ -13,9 +13,10 @@ mpiexec -np 4 app/cauchy.exe --no-control ../cases/cauchy/cartesian/acm_immersed
 ## Scope
 
 Use one Cartesian domain on the supplied communicator, in fixed
-world axes. Specify analytical disks or spheres in `mesh.cartesian.solids`.
-A single embedded, consistently oriented P1 CGNS line loop or triangulated
-shell is also supported on a fixed tree via `mesh.cartesian.wall`. A stationary
+world coordinates. Specify analytical disks or spheres in `mesh.cartesian.solids`.
+A single embedded, consistently oriented P1 CGNS wall is also supported
+on a fixed tree via `mesh.cartesian.wall`. Use a closed loop or shell,
+or a prepared half mesh with logical symmetry. A stationary
 import may be nonconvex. Moving imports still require convexity. Assign each body a distinct
 resolved wall zone with zero extra prescribed velocity. Reserve
 these zones for the immersed bodies. The method is selected by
@@ -25,7 +26,7 @@ these zones for the immersed bodies. The method is selected by
   fit for prescribed motion. Even a fixed center with nonzero rotation
   counts as motion. Setup reports the chosen method.
 * `reconstruction` uses the active owner polynomial on a stationary tree.
-  It supports laminar ACM and perfect gas, direct P1 and relaxation-based
+  It supports ACM and perfect gas, direct P1 and relaxation-based
   variational P1 to P3. Select polynomial viscous gradients for diffusion.
   Slip constrains normal momentum. No slip constrains all components.
   For a perfect gas choose an adiabatic wall or a positive temperature.
@@ -45,7 +46,56 @@ sites, projection, basis and station routes as on CPU. The direct gradient
 or VR kernel applies the wall contribution. The flux kernel evaluates the
 shifted trace at the face. Equilibrium columns exchange candidate states
 on the chosen transport. Force and heat diagnostics evaluate the physical
-surface sites on device and return a reduced record per rank.
+surface sites on device and return a reduced record per rank. An optional
+wall dump also returns a compact row for each locally evaluated site.
+
+### Resolved stationary RANS
+
+Use coupled fields, viscous transport and resolved walls with SA,
+KOmegaWilcox or KOmegaSST. Perfect-gas CPU also accepts RealizableKE.
+For that model with VR, enable `numerics.reconstructionBoundaryFromPolynomial`.
+The RANS path excludes DES, wall-function columns, prescribed motion and
+chemistry. It uses the ordinary model target at the physical intercept
+in the direct fit or the VR wall functional and shifts the trace to the
+numerical face for fluxes and their linearization.
+
+Setup computes distances on the final active numbering. Analytical bodies
+use radial distance. Imported bodies use distributed nearest searches on
+the selected physical facets. All ranks serve requests, even with no local
+sampling points. The tree owner keeps the queries local and streams remote
+geometry in bounded batches. Periodic translations follow the root axes.
+Eligible exterior root walls also participate in the minimum. Surrogate
+Cartesian faces and the symmetry plane contribute no physical distance.
+The resulting center and quadrature data move to the selected backend once.
+
+An active center can have quadrature points on the solid side of a wall.
+Those points and exact contacts use a positive active-parent scale. Two
+active parents share the average scale on their common face. When
+`numerics.firstLayerCenterWallDistance` is enabled, choose `cellCenter`
+or `halfMaxNodal` in `numerics.firstLayerWallDistanceMethod`. The latter
+takes half the largest fluid corner distance, with a center fallback.
+The model floor is applied separately. Inactive interiors have no solver rows.
+
+### Logical symmetry
+
+For a stationary reconstructed wall set `mesh.cartesian.wall.symmetrySide`
+to one nonperiodic root side with its own stationary `slipWall` zone.
+Side numbers run in lower/upper pairs in the root frame, starting with 0
+and 1 for the first axis. For example side 2 is the low face of the second
+axis. The default -1 disables symmetry. An analytical disk or sphere
+centered on the plane uses half-surface quadrature.
+
+Supply a consistently oriented BAR_2 or TRI_3 half mesh whose open boundary
+already lies on that plane. A complete mesh separated into whole facets
+at the seam is also accepted. `mesh.cartesian.wall.symmetryTolerance` is a
+physical length. Zero selects a roundoff allowance. Only geometric
+predicates treat near-plane vertices as lying exactly on the seam.
+Coordinates, IDs, connectivity and integration weights stay physical.
+Facets spanning both strict sides, all-seam facets and off-plane openings
+require preprocessing. The solver never cuts triangles, caps the opening
+or adds a second body. Imported half-wall archives retain the plane and
+validation provenance. Reported forces and moments cover the simulated
+half only.
 
 ## Sizing and clearance
 
@@ -64,10 +114,14 @@ surface sites on device and return a reduced record per rank.
   and 2:1 balance can still leave fine cells on the solid side. A
   solid **center** alone cannot certify interior containment.
 * Update distributed leaves by coarsening, refinement and balancing on
-  the existing tree. This evaluates the field across local leaves. The
-  tree can migrate on its SFC when the peak leaf count exceeds 1.1
-  times the mean plus one. Keep this candidate order for every stage.
-  The finest realized width must stay constant.
+  the existing tree. For initial solver placement and moving recuts,
+  `immersedWall.activeToInactiveWeight` sets the active cost per inactive
+  leaf. The default is 20, so the cost is $20A+I$ for $A$ active rows and
+  $I$ inactive leaves. A finite ratio of one restores equal cost. Use
+  the stage union for the moving solve. Recut the SFC if the maximum rank
+  cost exceeds 1.1 times the mean plus one active leaf. Construction and
+  TreeOverset have separate controls. The finest realized width must stay
+  constant.
 * Keep each body resolved and inside the root, away from periodic seams
   and other surfaces. The initial gap between bounding balls must
   exceed four finest widths plus twice the largest travel bound for the
@@ -79,12 +133,12 @@ surface sites on device and return a reduced record per rank.
 ## What the boundary condition means
 
 The equation set consists of leaf centers outside the posed body.
-Contact is solid. All state arrays keep their tree indexing. A fluid
+Contact is solid. Numerical state uses compact active rows mapped to leaves. A fluid
 row represents a full-box mean of a smooth extension, including in
 boxes touching the wall. Two fluid neighbors exchange a common full-face
 flux, including across 2:1 subfaces. A solid row needed at a fluid face
-has dependent ghost data. Other solid rows are unused. Neither kind
-of solid row supplies an independent residual, history or donor mean.
+has a dependent boundary trace. Solid leaves have no independent
+residual, history or donor mean.
 
 The CGNS reader checks closure, orientation, incident vertex links and
 local convexity while it has the input connectivity. A non-self-intersecting
@@ -302,7 +356,7 @@ guarantee across discrete changes of support.
 
 Use accepted-step output, with `visualizationIncludeHoles` as desired.
 Control requests are processed at step boundaries. Fixed-mask statistics
-and internal snapshots are unavailable. For a restart use a full-mesh
+and internal volume snapshots are unavailable. For a restart use a full-mesh
 checkpoint, the same wall file when applicable, the same motion law
 and the same callbacks if prescribed. `RestartGeometryFactory` rebuilds
 the posed mask at the accepted clock before `ReadCheckpoint`. A same-rank
@@ -322,13 +376,38 @@ individual forces and moments, each taken about its own pivot.
 When `output.forceZones` includes an immersed wall, the initial and
 selected accepted history rows integrate its physical force in both
 steady and transient runs. The separate boundary CSV and
-`output.boundaryFacialFluxes` in `_bnd.vtkhdf` consume the last available
-numerical flux on full Cartesian faces. These outputs do not trigger
-physical load observation or write per-facet flux on the supplied wall.
+`output.boundaryFacialFluxes` in `_bnd.vtkhdf` sample the numerical flux
+on full Cartesian faces at the accepted time. See
+[endpoint refresh](CauchyOutput.md#boundary-visualization) for the reuse
+conditions and cost.
+
+Set `output.immersedWall=true` to add a separate `_ibm.vtkhdf` artifact to
+accepted visualizations. Set `output.implicit.immersedWallInterval` to a
+positive iteration interval for wall-only internal output. Both are off
+by default. An internal dump samples the observed iterate and its current
+pose. DITR selects coupled stage 1, the endpoint. The trial, attempt,
+stage, iteration and observation sequence distinguish retries. The
+`ObservationProvenance` and `EvaluationTime` fields follow the detached
+snapshot through asynchronous output. No internal checkpoint is created.
+
+Each display cell represents one original facet or one deterministic
+angular patch. Recombine identity fields with `(High32 << 32) | Low32`.
+Use `Area`, the physical quadrature weight, for surface integrals.
+Analytical chords can have a different area. `PressureForce` and
+`ViscousForce` are **integrated forces on the body** with conventions
+$-p n$ and $\tau n$ for body-outward normal $n$. Sum them directly.
+`Moment` is about `MomentPivot`. `TangentialTraction` is per area.
+`HeatIntoWall` is integrated heating. `MechanicalPower` uses the local
+rigid velocity dotted with the force. `UnsignedLeakage` is a velocity
+defect. These estimates do not define a conservative mass, species or
+energy flux. Inspect the `Available` flags and `StateFallbacks` before
+interpreting zero entries. Capturing the wall retains site rows only
+for the requested artifact. Accompanying body history uses the same
+integration.
 
 The stationary observer reads the direct P1 gradient or finalized
 polynomial used in the matching spatial evaluation, including limiting
-and positivity adjustments. It launches no reconstruction sweeps or RHS.
+and positivity adjustments. The physical load observer launches no reconstruction sweeps or RHS.
 The solver must publish any startup reconstruction before observation.
 Output alone leaves the initialized modes unchanged. All requested
 bodies share those inputs. Only integrated results and weak input

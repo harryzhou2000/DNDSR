@@ -3,6 +3,7 @@
 #include "Cauchy/Implicit/CUDA/FiniteVolumeJacobianKernels.hpp"
 #include "Cauchy/Implicit/CUDA/FrozenJacobianKernels_Point.hpp"
 #include "Cauchy/Boundary/BoundaryJacobian.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Physics/PerfectGasCompute.hpp"
 #include "Cauchy/Physics/PerfectGasPoint.hpp"
 #include "Cauchy/Riemann/RiemannFluxMath.hpp"
@@ -75,6 +76,7 @@ namespace DNDS::Cauchy::CUDA
                 if (weight == 0)
                     continue;
                 const bool boundary = sample.other == UnInitIndex;
+                const auto wallNormal = ShiftedWall::PhysicalNormal(q.shiftedWallCenters, sample.boundaryPoint, sample.normal);
                 // The directed interface operator supplies BOTH blocks.
                 if (q.mapping && boundary && q.conditions(sample.zoneSlot, 0).kind == BoundaryKind::Interface)
                     continue;
@@ -105,7 +107,7 @@ namespace DNDS::Cauchy::CUDA
                     {
                         const auto checked = TryPerfectGasBoundaryState<N>(condition, p.gas, q.rans, right, mean,
                                                                            q.wallMean.RowCount() ? q.wallMean(iCell, 0) : 0,
-                                                                           sample.normal, sample.ownPoint, q.time, p.frame, true);
+                                                                           wallNormal, sample.ownPoint, q.time, p.frame, true);
                         if (!checked)
                             return checked.At(iCell, entry);
                     }
@@ -186,7 +188,7 @@ namespace DNDS::Cauchy::CUDA
                 // Apply the complete exterior derivative first, then project
                 // the completed diagonal. This preserves cross-component wall
                 // reflection even when only some equation columns are active.
-                const auto wall = ApproximateFlowExteriorJacobian(kind, sample.normal, wallVelocity);
+                const auto wall = ApproximateFlowExteriorJacobian(kind, wallNormal, wallVelocity);
                 for (int j = 0; j < N; ++j)
                 {
                     std::array<real, N> direction{}, contribution{};

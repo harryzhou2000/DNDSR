@@ -31,6 +31,9 @@ namespace DNDS::CFV
             int intOrder;
             real localMinimumCellCenter = std::numeric_limits<real>::infinity();
             real localMinimumFirstLayer = std::numeric_limits<real>::infinity();
+            std::vector<Geom::WallSearchCounters> searchCounters;
+            real maximumSearchSeconds = 0;
+            real maximumSearchError = 0, maximumRepresentationError = 0;
             R::Array<real> cells, faces, mean;
             QuadratureLayout cellLayout, faceLayout;
             std::optional<R::Array<WallCellDistance>> firstLayerCells;
@@ -162,6 +165,252 @@ namespace DNDS::CFV
                 options.externalSampling->report(counts);
         }
 
+        // Physical IBM sampling is collective and runs once at setup. The
+        // local side predicate only sees prepared support on owned material
+        // leaves. Solid-side sites use their active parent's positive scale.
+        template <int dim>
+        void SampleImmersed(const FiniteVolumePlan &plan, const CartesianFiniteVolumeView<dim> &metric,
+                            const WallDistanceOptions &options, const std::vector<uint8_t> &firstLayer,
+                            const std::vector<std::array<real, 9>> &rootPatches,
+                            const Geom::Elem::Quadrature &cellRule, const Geom::Elem::Quadrature &faceRule,
+                            Detail::WallDistanceData &data)
+        {
+            const auto context = plan.Communication();
+            const auto &source = *options.immersedSampling;
+            const auto &mesh = metric.mesh;
+            const auto topology = metric.NumericalTopology();
+            const auto &numbering = plan.CartesianNumbering();
+            const auto materialRead = plan.MeshOwnerFacade().AcquireRead();
+            const auto material = materialRead.HostView();
+            const MPIInfo mpi(context->Communicator());
+            const index nc = cellRule.GetNumPoints(), nf = faceRule.GetNumPoints();
+            std::string controls;
+            context->LocalStage([&]
+                                {
+                nlohmann::ordered_json value = {source.symmetrySide, source.requirePhysicalSurface};
+                for (const auto &sphere : source.spheres)
+                    value.push_back({sphere.center[0], sphere.center[1], sphere.center[2], sphere.radius});
+                controls = value.dump(); });
+            Geom::Setup::AgreeControl(context, controls);
+            Geom::WallSelection roots{"selected Cartesian root walls", dim, {}};
+            std::map<std::array<real, 3>, index> ids;
+            std::vector<Geom::tPoint> points;
+            std::vector<index> centers, cells, corners, faces;
+            const auto add = [&](index leaf, real h, const auto &point) -> index
+            {
+                Geom::tPoint x = Geom::tPoint::Zero();
+                for (int d = 0; d < dim; ++d)
+                    x[d] = point[d];
+                if (!source.fluid(leaf, x, h))
+                    return -1;
+                const std::array<real, 3> key{x[0], x[1], x[2]};
+                const auto [entry, inserted] = ids.emplace(key, index(points.size()));
+                if (inserted)
+                    points.push_back(x);
+                return entry->second;
+            };
+            context->LocalStage([&]
+                                {
+                DNDS_check_throw_info(source.fluid && options.minimumDistance > 0,
+                                      "immersed wall sampling needs a side predicate and positive floor");
+                DNDS_check_throw_info(source.symmetrySide >= -1 && source.symmetrySide < 2 * dim,
+                                      "invalid immersed symmetry side");
+                for (const auto &sphere : source.spheres)
+                    DNDS_check_throw_info(sphere.center.allFinite() && std::isfinite(sphere.radius) && sphere.radius > 0,
+                                          "invalid analytical immersed wall");
+                DNDS_check_throw_info(std::isfinite(source.localRepresentationError) && source.localRepresentationError >= 0,
+                                      "invalid physical wall representation error");
+                centers.assign(size_t(mesh.ownedCells), -1);
+                cells.assign(size_t(mesh.ownedCells * nc), -1);
+                corners.assign(size_t(mesh.ownedCells * (1 << dim)), -1);
+                faces.assign(size_t(mesh.localFaces * nf), -1);
+                for (size_t i = 0; i < rootPatches.size(); ++i)
+                {
+                    auto &patch = roots.patches.emplace_back();
+                    patch.source = mpi.rank;
+                    patch.piece = index(i);
+                    for (int j = 0; j < 3 * dim; ++j) patch.xyz.data()[j] = rootPatches[i][j];
+                }
+                for (index cell = 0; cell < mesh.ownedCells; ++cell)
+                {
+                    if (!topology.IsActive(cell)) continue;
+                    const index leaf = numbering.CellToLeaf(cell);
+                    const real h = mesh.CellSide(cell);
+                    centers[cell] = add(leaf, h, mesh.CellCenter(cell));
+                    DNDS_check_throw_info(centers[cell] >= 0, "active IBM center is not on the fluid side");
+                    for (index q = 0; q < nc; ++q)
+                    {
+                        Geom::Cartesian::Point<dim> xi;
+                        const auto r = std::get<0>(cellRule.GetQuadraturePointInfo(int(q)));
+                        std::copy_n(r.data(), dim, xi.begin());
+                        cells[cell * nc + q] = add(leaf, h, mesh.CellPoint(cell, xi));
+                    }
+                    if (firstLayer[cell] && options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
+                        for (unsigned corner = 0; corner < (1u << dim); ++corner)
+                        {
+                            Geom::Cartesian::Point<dim> xi;
+                            for (int d = 0; d < dim; ++d) xi[d] = (corner >> d) & 1u ? 1 : -1;
+                            corners[cell * (1 << dim) + corner] = add(leaf, h, mesh.CellPoint(cell, xi));
+                        }
+                }
+                for (index face = 0; face < mesh.localFaces; ++face)
+                {
+                    const int slot = topology.ActiveParentSlot(face);
+                    if (slot < 0) continue;
+                    const auto parents = material.FaceCells(face);
+                    const auto owned = [&](index leaf) { return leaf >= 0 && leaf < numbering.Leaves().NumOwned(); };
+                    const int materialSlot = owned(parents[0]) ? 0 : 1;
+                    const auto leaf = parents[materialSlot];
+                    DNDS_check_throw_info(owned(leaf), "IBM face has no owned material support");
+                    const real h = 2 * material.CellMap(leaf, Geom::tPoint::Zero()).derivative.col(0).norm();
+                    for (index q = 0; q < nf; ++q)
+                    {
+                        Geom::Cartesian::Point<dim - 1> xi;
+                        const auto r = std::get<0>(faceRule.GetQuadraturePointInfo(int(q)));
+                        std::copy_n(r.data(), dim - 1, xi.begin());
+                        faces[face * nf + q] = add(leaf, h, mesh.FacePointInParent(face, materialSlot, xi));
+                    }
+                } });
+
+            const index globalImported = MPI::AllreduceValue<MPI::Reduction::Sum>(index(source.imported.patches.size()), context->Communicator());
+            const index globalRoots = MPI::AllreduceValue<MPI::Reduction::Sum>(index(roots.patches.size()), context->Communicator());
+            data.maximumRepresentationError = MPI::AllreduceValue<MPI::Reduction::Max>(source.localRepresentationError, context->Communicator());
+            context->Preflight(!source.requirePhysicalSurface || globalImported || !source.spheres.empty(),
+                               "selected resolved IBM wall has no physical primitives");
+            context->Preflight(options.wallZones.empty() || globalImported || globalRoots || !source.spheres.empty(),
+                               "selected resolved wall zones contain no physical wall primitives");
+            std::vector<Geom::tPoint> images;
+            context->LocalStage([&]
+                                {
+            images.push_back(Geom::tPoint::Zero());
+            for (int axis = 0; axis < dim; ++axis)
+                if (mesh.periodic.Mask() & (1u << axis))
+                {
+                    const auto original = images;
+                    for (const auto &image : original)
+                        for (int sign : {-1, 1})
+                        {
+                            auto shifted = image;
+                            for (int d = 0; d < dim; ++d) shifted[d] += sign * mesh.root.side * mesh.root.axes[d][axis];
+                            images.push_back(shifted);
+                        }
+                } });
+            std::vector<Geom::tPoint> queries;
+            context->LocalStage([&]
+                                {
+                queries.reserve(points.size() * images.size());
+                for (const auto &point : points)
+                    for (const auto &image : images) queries.push_back(point + image); });
+            const real start = MPI_Wtime();
+            const auto found = Geom::SearchWallDistance(context, {source.imported, roots}, queries, source.search, 0, 2048);
+            data.maximumSearchSeconds = MPI::AllreduceValue<MPI::Reduction::Max>(MPI_Wtime() - start, context->Communicator());
+            context->LocalStage([&]
+                                { for (const auto &selection : found) data.searchCounters.push_back(selection.counters); });
+            std::vector<real> distance;
+            real localSearchError = 0;
+            context->LocalStage([&]
+                                {
+                distance.assign(points.size(), veryLargeReal);
+                for (size_t i = 0; i < points.size(); ++i)
+                    for (size_t image = 0; image < images.size(); ++image)
+                    {
+                        const auto row = i * images.size() + image;
+                        for (const auto &selection : found)
+                        {
+                            const auto &hit = selection.owned[row];
+                            if (hit.Available())
+                            {
+                                DNDS_check_throw_info(hit.Certified(), "uncertified represented wall distance");
+                                localSearchError = std::max(localSearchError, hit.absoluteError);
+                                distance[i] = std::min(distance[i], hit.distance);
+                            }
+                        }
+                        for (const auto &sphere : source.spheres)
+                            distance[i] = std::min(distance[i], std::abs((queries[row] - sphere.center).norm() - sphere.radius));
+                    } });
+            data.maximumSearchError = MPI::AllreduceValue<MPI::Reduction::Max>(localSearchError, context->Communicator());
+            auto field = plan.BuildField(nc + 2);
+            std::vector<WallCellDistance> marked;
+            context->LocalStage([&]
+                                {
+                auto out = field.Owned().Write();
+                for (index cell = 0; cell < mesh.ownedCells; ++cell)
+                {
+                    if (!topology.IsActive(cell))
+                    {
+                        for (index q = 0; q < nc + 2; ++q) out.View()(cell, q) = veryLargeReal;
+                        continue;
+                    }
+                    const real raw = distance[size_t(centers[cell])];
+                    const real center = std::max(options.minimumDistance, raw);
+                    data.localMinimumCellCenter = std::min(data.localMinimumCellCenter, raw);
+                    real first = center;
+                    if (firstLayer[cell])
+                    {
+                        if (options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
+                        {
+                            real maximum = 0;
+                            for (int k = 0; k < (1 << dim); ++k)
+                            {
+                                const auto id = corners[cell * (1 << dim) + k];
+                                if (id >= 0) maximum = std::max(maximum, distance[size_t(id)]);
+                            }
+                            if (maximum > 0) first = std::max(options.minimumDistance, .5 * maximum);
+                        }
+                        data.localMinimumFirstLayer = std::min(data.localMinimumFirstLayer, first);
+                        if (options.retainFirstLayer)
+                        {
+                            DNDS_check_throw_info(first > 0 && first < veryLargeReal, "resolved omega needs a covered first-layer wall");
+                            marked.push_back({IndexBounds::Cast<LocalIndex>(cell, "immersed first-layer cell"), first});
+                        }
+                    }
+                    out.View()(cell, 0) = firstLayer[cell] && options.replaceFirstLayerSamples ? first : center;
+                    out.View()(cell, 1) = center;
+                    for (index q = 0; q < nc; ++q)
+                    {
+                        const auto id = cells[cell * nc + q];
+                        const real sample = id < 0 ? center : std::max(options.minimumDistance, distance[size_t(id)]);
+                        out.View()(cell, q + 2) = options.centerQuadratureSamples ? center :
+                            firstLayer[cell] && options.replaceFirstLayerSamples ? first : sample;
+                    }
+                } });
+            plan.BindHalo(field).Begin().Wait();
+            context->LocalStage([&]
+                                {
+                const auto owned = field.Owned().Read(), ghost = field.Ghost().Read();
+                const auto row = [&](index cell) { return cell < mesh.ownedCells ? owned.View()[cell] : ghost.View()[cell - mesh.ownedCells]; };
+                auto cellOut = data.cells.Write(), faceOut = data.faces.Write(), meanOut = data.mean.Write();
+                for (index cell = 0; cell < mesh.localCells; ++cell)
+                {
+                    const auto values = row(cell);
+                    meanOut.View()(cell, 0) = values[0];
+                    for (index q = 0; q < nc; ++q) cellOut.View()(cell * nc + q, 0) = values[q + 2];
+                }
+                for (index face = 0; face < mesh.localFaces; ++face)
+                {
+                    const auto parents = topology.FaceCells(face);
+                    const int slot = topology.ActiveParentSlot(face);
+                    real scale = 0;
+                    if (slot >= 0)
+                    {
+                        scale = row(parents[slot])[1];
+                        if (parents[1 - slot] != UnInitIndex) scale = .5 * (scale + row(parents[1 - slot])[1]);
+                    }
+                    for (index q = 0; q < nf; ++q)
+                    {
+                        const auto id = faces[face * nf + q];
+                        faceOut.View()(face * nf + q, 0) = slot < 0 ? 0 : options.centerQuadratureSamples || id < 0 ? scale :
+                            std::max(options.minimumDistance, distance[size_t(id)]);
+                    }
+                }
+                if (options.retainFirstLayer)
+                {
+                    data.firstLayerCells.emplace(R::RowLayout::Dense(marked.size(), 1));
+                    auto write = data.firstLayerCells->Write();
+                    for (size_t i = 0; i < marked.size(); ++i) write.View()(i, 0) = marked[i];
+                } });
+        }
+
         template <int dim>
         std::shared_ptr<Detail::WallDistanceData> CartesianWallSamples(
             const FiniteVolumePlan &plan, const CartesianFiniteVolumeView<dim> &metric, const WallDistanceOptions &options)
@@ -172,7 +421,7 @@ namespace DNDS::CFV
             auto zones = options.wallZones;
             DNDS::SortUnique(zones);
             Geom::Setup::AgreeControl(communication, nlohmann::ordered_json{
-                                                         options.integrationOrder, options.minimumDistance, zones, int(options.firstLayerMethod), bool(options.externalSampling),
+                                                         options.integrationOrder, options.minimumDistance, zones, int(options.firstLayerMethod), bool(options.externalSampling), bool(options.immersedSampling),
                                                          options.retainFirstLayer, options.replaceFirstLayerSamples, options.centerQuadratureSamples}
                                                          .dump());
             std::vector<std::array<real, 9>> patches;
@@ -182,13 +431,37 @@ namespace DNDS::CFV
                 DNDS_check_throw_info(options.integrationOrder >= 1 && options.integrationOrder <= Geom::Elem::INT_ORDER_MAX &&
                     std::isfinite(options.minimumDistance) && options.minimumDistance >= 0,
                     "invalid Cartesian wall sampling options");
+                DNDS_check_throw_info(!(options.externalSampling && options.immersedSampling), "incompatible Cartesian wall sampling sources");
+                DNDS_check_throw_info(!options.immersedSampling ||
+                                          (options.immersedSampling->symmetrySide >= -1 && options.immersedSampling->symmetrySide < 2 * dim),
+                                      "invalid immersed symmetry side");
                 for (index cell = 0; cell < mesh.ownedCells; ++cell)
+                {
+                    if (options.immersedSampling && !topology.IsActive(cell)) continue;
                     for (index slot = 0; slot < topology.FaceCount(cell); ++slot)
                     {
                         const auto incidence = topology.FaceInfo(cell, slot);
                         if (incidence.neighbor != UnInitIndex || !std::binary_search(zones.begin(), zones.end(), incidence.zone)) continue;
+                        const auto rawParents = mesh.FaceCells(incidence.face);
+                        const bool rootFace = rawParents[0] == UnInitIndex || rawParents[1] == UnInitIndex;
+                        if (options.immersedSampling && rootFace && options.immersedSampling->symmetrySide >= 0)
+                        {
+                            const int side = options.immersedSampling->symmetrySide;
+                            const int axis = side / 2;
+                            Geom::Cartesian::Point<dim - 1> origin{};
+                            const auto p = mesh.FacePointInParent(incidence.face, incidence.back ? 0 : 1, origin);
+                            real coordinate = 0, magnitude = std::max(real(1), mesh.root.side);
+                            for (int d = 0; d < dim; ++d)
+                            {
+                                coordinate += (p[d] - mesh.root.origin[d]) * mesh.root.axes[d][axis];
+                                magnitude = std::max({magnitude, std::abs(p[d]), std::abs(mesh.root.origin[d])});
+                            }
+                            const real target = side % 2 ? mesh.root.side : 0;
+                            const real tolerance = 256 * std::numeric_limits<real>::epsilon() * magnitude;
+                            if (std::abs(coordinate - target) <= tolerance) continue;
+                        }
                         firstLayer[size_t(cell)] = 1;
-                        if (options.externalSampling) continue;
+                        if (options.externalSampling || (options.immersedSampling && !rootFace)) continue;
                         std::array<Geom::tPoint, 1 << (dim - 1)> corners;
                         for (unsigned corner = 0; corner < corners.size(); ++corner)
                         {
@@ -207,7 +480,8 @@ namespace DNDS::CFV
                         };
                         if constexpr (dim == 2) append({0, 1, 0});
                         else { append({0, 1, 3}); append({0, 3, 2}); }
-                    } });
+                    }
+                } });
             auto data = std::make_shared<Detail::WallDistanceData>();
             const auto source = plan.MeshOwnerFacade();
             data->validateCartesian = [source]
@@ -232,6 +506,11 @@ namespace DNDS::CFV
             if (options.externalSampling)
             {
                 SampleFitted(plan, metric, options, firstLayer, cellRule, faceRule, *data);
+                return data;
+            }
+            if (options.immersedSampling)
+            {
+                SampleImmersed(plan, metric, options, firstLayer, patches, cellRule, faceRule, *data);
                 return data;
             }
             auto flags = plan.BuildField(1);
@@ -759,4 +1038,24 @@ namespace DNDS::CFV
         return WallDistanceSamples(std::move(copy));
     }
     int WallDistanceSamples::IntegrationOrder() const { return _data->intOrder; }
+    const std::vector<Geom::WallSearchCounters> &WallDistanceSamples::SearchCounters() const
+    {
+        _data->Validate();
+        return _data->searchCounters;
+    }
+    real WallDistanceSamples::MaximumSearchSeconds() const
+    {
+        _data->Validate();
+        return _data->maximumSearchSeconds;
+    }
+    real WallDistanceSamples::MaximumSearchError() const
+    {
+        _data->Validate();
+        return _data->maximumSearchError;
+    }
+    real WallDistanceSamples::MaximumRepresentationError() const
+    {
+        _data->Validate();
+        return _data->maximumRepresentationError;
+    }
 }

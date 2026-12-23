@@ -3,6 +3,7 @@
 #include "Geom/Cartesian/CartesianSolid.hpp"
 #include "Geom/Cartesian/SizeField.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
+#include "Geom/Cartesian/LogicalSymmetryPlane.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -14,6 +15,34 @@ namespace O = G::TreeOverset;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+
+TEST_CASE("Logical symmetry selects whole facets and honors rotated upper sides")
+{
+    G::CartesianInput::CartesianMeshSettings settings;
+    settings.origin = {2, 3, 0};
+    settings.axes = {{{0, -1, 0}, {1, 0, 0}, {0, 0, 1}}};
+    settings.side = 4;
+    settings.wall.symmetrySide = 1;
+    settings.wall.symmetryTolerance = .01;
+    const auto plane = C::LogicalSymmetryPlane::FromSettings(settings, 2);
+    CHECK(plane.rayAxis == 1);
+    CHECK(plane.rayDirection == -1);
+    CHECK(plane.Distance(G::tPoint(2, 6, 0)) == doctest::Approx(1));
+    CHECK(plane.Reflect(G::tPoint(2, 6, 0)).y() == doctest::Approx(8));
+    G::tSmallCoords nodes(3, 2);
+    nodes.col(0) = G::tPoint(2, 7.005, 0);
+    nodes.col(1) = G::tPoint(3, 6, 0);
+    double seam = 0;
+    CHECK(plane.Select(nodes, &seam) == C::LogicalSymmetryPlane::FacetSide::Inside);
+    CHECK(seam == doctest::Approx(.005));
+    CHECK(plane.Snap(nodes.col(0)).y() == doctest::Approx(7));
+    nodes.col(0).y() = 7.02;
+    CHECK(plane.Select(nodes) == C::LogicalSymmetryPlane::FacetSide::Spanning);
+    nodes.col(1).y() = 7.03;
+    CHECK(plane.Select(nodes) == C::LogicalSymmetryPlane::FacetSide::Outside);
+    nodes.col(0).y() = nodes.col(1).y() = 7;
+    CHECK(plane.Select(nodes) == C::LogicalSymmetryPlane::FacetSide::AllSeam);
+}
 
 TEST_CASE("Constant sizing and all-fluid masks reject an unrepresentable world extent")
 {

@@ -87,14 +87,18 @@ namespace DNDS::Geom::CartesianInput
         bool repartition = false;
         bool checkSelfIntersections = false;
         int readerRank = 0;
+        int symmetrySide = -1;
+        real symmetryTolerance = 0;
         index maximumRequestsPerRound = 256, maximumFacetsPerRound = 256;
         std::vector<CartesianWallBodySettings> bodies;
         DNDS_DECLARE_CONFIG(CartesianWallSettings)
         {
-            DNDS_FIELD(file, "Closed 2D BAR2 lines or 3D TRI3/QUAD4 shell in CGNS or native wall HDF5");
+            DNDS_FIELD(file, "Closed wall, or selected half wall at a symmetry plane, in CGNS or native wall HDF5; symmetry requires BAR2/TRI3");
             DNDS_FIELD(distribution, "Fresh wall graph partition or equal source counts", Config::enum_values({"metis", "even"}));
             DNDS_FIELD(repartition, "Repartition a distributed wall archive on import");
             DNDS_FIELD(checkSelfIntersections, "Run exact facet intersection checks when importing selected CGNS wall bodies");
+            DNDS_FIELD(symmetrySide, "Logical root symmetry side: -1 disables, otherwise lower/upper sides in axis order");
+            DNDS_FIELD(symmetryTolerance, "Explicit nonnegative seam tolerance in physical length units; zero uses roundoff allowance");
             DNDS_FIELD(readerRank, "Domain rank that reads the CGNS file");
             DNDS_FIELD(maximumRequestsPerRound, "Receiver-credit bound for distributed point queries");
             DNDS_FIELD(maximumFacetsPerRound, "Receiver-credit bound for distributed wall contacts");

@@ -5,6 +5,7 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/IO/DomainGeometryArchive.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
+#include "Geom/Cartesian/LogicalSymmetryPlane.hpp"
 #include "Geom/IO/BoundaryCGNS.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "Cauchy/IO/HDFOutputCompression.hpp"
@@ -261,7 +262,10 @@ namespace DNDS::Cauchy
                     context->LocalStage([&]
                                         { if (!mpi.rank && std::filesystem::path(path).has_parent_path())
                                               std::filesystem::create_directories(std::filesystem::path(path).parent_path()); });
-                    auto wall = Geom::Cartesian::ReadCartesianWallSource(settings.dimension, settings.cartesian.wall, context);
+                    std::optional<Geom::BoundarySymmetry> symmetry;
+                    if (settings.cartesian.wall.symmetrySide >= 0)
+                        symmetry = Geom::Cartesian::LogicalSymmetryPlane::FromSettings(settings.cartesian, settings.dimension).AsBoundarySymmetry();
+                    auto wall = Geom::Cartesian::ReadCartesianWallSource(settings.dimension, settings.cartesian.wall, context, symmetry);
                     Geom::WriteBoundaryArchive(wall, path);
                     continue;
                 }

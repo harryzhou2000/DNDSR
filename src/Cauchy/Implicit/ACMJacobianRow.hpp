@@ -1,6 +1,7 @@
 #pragma once
 #include "Cauchy/Implicit/JacobianAssemblyMap.hpp"
 #include "Cauchy/Boundary/ACMBoundary.hpp"
+#include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Discretization/FiniteVolumeStencil.hpp"
 #include "DNDS/Algebra/BlockMatrixStorage.hpp"
 #include "Physics/RANS/PointKernels.hpp"
@@ -163,6 +164,7 @@ namespace DNDS::Cauchy::ACM
         {
             const auto sample = stencil.JacobianSample(cell, entry);
             const auto &bc = request.conditions[sample.zoneSlot];
+            const auto wallNormal = ShiftedWall::PhysicalNormal(request.shiftedWallCenters, sample.boundaryPoint, sample.normal);
             const bool boundary = sample.other == UnInitIndex;
             if (boundary && mapping && bc.kind == BoundaryKind::Interface)
                 continue;
@@ -203,7 +205,7 @@ namespace DNDS::Cauchy::ACM
                         for (int j = 0; j < C; ++j)
                             right[j] = request.incoming(sample.boundaryPoint, j);
                     }
-                    else if (!ACM::ExteriorAt(request.physics, bc.kind, left, bc, sample.normal, sample.ownPoint, request.frame,
+                    else if (!ACM::ExteriorAt(request.physics, bc.kind, left, bc, wallNormal, sample.ownPoint, request.frame,
                                               right, C, wallOmega))
                         return {NumericalError::UnsupportedRequest};
                 }

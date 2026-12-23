@@ -53,14 +53,14 @@ namespace DNDS::Cauchy
         bool HasZone(int zone) const;
         static std::shared_ptr<const CFV::ImmersedConstraints> Constraints(const PreparedDomainGeometry &geometry,
                                                                            const DomainSettings &settings);
-        static Array PrepareFaceSites(const FiniteVolume &volume);
+        static Array PrepareFaceSites(const FiniteVolume &volume, bool centers = false);
         std::vector<Stage> At(real time, const Context &context) const;
         void CheckSupport(const std::vector<Stage> &poses, size_t body, const CFV::ImmersedSite &site) const;
         static Geom::Cartesian::SourceMotion PassiveMotion(const DomainSettings &settings, real begin, real end);
         static real MinimumPassiveCap(const DomainSettings &settings);
         static CartesianMeshSettings Sizing(const DomainSettings &settings, real time);
         static PreparedDomainGeometry Initialize(const PreparedDomainGeometry &input, const DomainSettings &settings,
-                                                 real time, ImmersedUpdate &update);
+                                                 real time, ImmersedUpdate &update, bool place = true);
         struct Replacement
         {
             PreparedDomainGeometry geometry;
@@ -73,7 +73,7 @@ namespace DNDS::Cauchy
                                            const Sample &sample, real begin, real dt, real end,
                                            const TimeSettings &time, ImmersedUpdate &update) const;
         ImmersedLoads Measure(const PreparedDomainGeometry &geometry, const Array &state, real time,
-                              std::optional<index> body = {}) const;
+                              std::optional<index> body = {}, std::vector<ImmersedSiteObservation> *rows = nullptr) const;
     };
 
     /// Per-workspace frozen geometry. Dependent traces are refreshed at every

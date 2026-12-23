@@ -20,6 +20,9 @@ namespace DNDS::Geom
         bool repartition = false;
         /// Opt in to exact intersection tests between selected CGNS facets.
         bool checkSelfIntersections = false;
+        /// Optional logical plane. Input tolerance is explicit or the root's
+        /// computed roundoff allowance; maximumSeamOffset is measured at ingress.
+        std::optional<BoundarySymmetry> symmetry;
     };
 
     /// Process-local file ingress, with serial scratch. Supports unstructured
@@ -27,7 +30,9 @@ namespace DNDS::Geom
     /// BC PointList/PointRange must use CellCenter. P2, MIXED, vertex BCs and
     /// connectivity/periodic nodes are explicitly unsupported. Selected patches
     /// are assembled by body, with exact-coordinate seam and oriented incidence
-    /// sanity checks. The optional exact sweep verifies the non-self-intersection
+    /// sanity checks. Collective ingress can select a whole-facet logical half
+    /// wall and admits open incidence only on its declared symmetry seam.
+    /// The optional exact sweep verifies the non-self-intersection
     /// assumption for selected bodies.
     BoundaryGeometry ReadBoundaryCGNSSerial(const std::string &path, int physicalDimension,
                                             const std::vector<BoundaryWallSelection> &walls = {},

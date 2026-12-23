@@ -73,6 +73,7 @@ namespace DNDS::Cauchy
         if (boundary)
             ValidateBoundaryInputs(*boundary, time);
         const auto &incoming = boundary ? boundary->FaceCenterValues().CoupledField().Owned() : _data->deviceEmpty;
+        const auto &shiftedWallCenters = _data->shiftedWallCenters ? *_data->shiftedWallCenters : _data->deviceEmpty;
         checkAlias(incoming);
         // Volume operators use domain indices. Keep only their accumulator
         // local, and write the completed rows straight to the combined matrix.
@@ -118,7 +119,7 @@ namespace DNDS::Cauchy
                     scratch->SubmitSource(work, engine, lane, state, accumulator(scratch), full, controls.residualScale, output.RowMajorBlocks());
             }
             auto blocks = output.OffDiagonal().Values();
-            R::SubmitArrays(engine, lane, [scratch, physics, active, mapping = controls.mapping, partition = output.OffDiagonal().Partition(), profile = ResolveEquationPhysicsProfile(_data->equation), scale = controls.residualScale, mass = controls.physicalMass, rowMajor = output.RowMajorBlocks(), frame = _data->motion.At(time).KernelParameters(), physicalBoundary = controls.scalarBoundaryDerivative](auto where, auto owned, auto ghost, auto tau, auto radius, auto incoming, auto offsets, auto source, auto diagonal, auto blocks, auto status)
+            R::SubmitArrays(engine, lane, [scratch, physics, active, mapping = controls.mapping, partition = output.OffDiagonal().Partition(), profile = ResolveEquationPhysicsProfile(_data->equation), scale = controls.residualScale, mass = controls.physicalMass, rowMajor = output.RowMajorBlocks(), frame = _data->motion.At(time).KernelParameters(), physicalBoundary = controls.scalarBoundaryDerivative](auto where, auto owned, auto ghost, auto tau, auto radius, auto incoming, auto offsets, auto source, auto diagonal, auto blocks, auto status, auto shifted)
                             {
                 const auto batches = scratch->stencil.VisitTyped([&](const auto &view)
                     { return JacobianRowBatches(view, owned.RowCount(), scratch->owner->settings.execution.overlap); });
@@ -136,6 +137,7 @@ namespace DNDS::Cauchy
                 q.tau = tau;
                 q.radius = radius;
                 q.incoming = incoming;
+                q.shiftedWallCenters = shifted;
                 if (scratch->walls) q.wallMean = scratch->walls->View().cellMean;
                 q.diagonal = diagonal;
                 q.offDiagonal = {blocks,offsets,owned.Width(),rowMajor,partition.View(where.device)};
@@ -150,7 +152,7 @@ namespace DNDS::Cauchy
                 q.sourcePrepared = scratch->owner->quadrature.source;
                 for (const auto &rows : batches)
                     CUDA::PrepareACMFluxJacobian(where,q,rows,status);
-                }); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(field.Ghost()), R::ReadAs<R::TableRows>(inversePseudoTime), R::ReadAs<R::TableRows>(*auxiliary.faceSpectralRadius), R::ReadAs<R::TableRows>(incoming), R::ReadAs<R::FixedRows<1>>(output.OffDiagonal().OffsetArray()), R::ReadAs<R::UniformTableRows>(controls.mapping && _data->quadrature.source ? scratch->localDiagonal : _data->deviceEmpty), R::ReadWriteAs<R::UniformTableRows>(output.Diagonal()), R::ReadWriteAs<R::UniformTableRows>(blocks), R::WriteAs<R::FixedRows<1>>(scratch->rowsStatus));
+                }); }, R::ReadAs<R::TableRows>(field.Owned()), R::ReadAs<R::TableRows>(field.Ghost()), R::ReadAs<R::TableRows>(inversePseudoTime), R::ReadAs<R::TableRows>(*auxiliary.faceSpectralRadius), R::ReadAs<R::TableRows>(incoming), R::ReadAs<R::FixedRows<1>>(output.OffDiagonal().OffsetArray()), R::ReadAs<R::UniformTableRows>(controls.mapping && _data->quadrature.source ? scratch->localDiagonal : _data->deviceEmpty), R::ReadWriteAs<R::UniformTableRows>(output.Diagonal()), R::ReadWriteAs<R::UniformTableRows>(blocks), R::WriteAs<R::FixedRows<1>>(scratch->rowsStatus), R::ReadAs<R::TableRows>(shiftedWallCenters));
             scratch->AppendStatus(engine, lane, scratch->rowsStatus);
             if (context.checks)
             {
@@ -248,7 +250,7 @@ namespace DNDS::Cauchy
             freezeSignal(*auxiliary.cellWaveJump, scratch->waveJump, "Cauchy/Jacobian/waveJump");
         if (pressure)
             freezeSignal(*auxiliary.cellPressureMinimum, scratch->pressureMinimum, "Cauchy/Jacobian/pressureMinimum");
-        R::SubmitArrays(engine, stream, [scratch, splitRows = output.HasAssembledOffDiagonal() && _data->settings.execution.overlap, parameters, physics, controls, full, time, rowMajorBlocks = output.RowMajorBlocks()](R::ExecutionContext context, auto means, auto p, auto dp, auto radius, auto incoming, auto wave, auto minimum, auto initial, auto diagonal, auto magnitudes, auto status)
+        R::SubmitArrays(engine, stream, [scratch, splitRows = output.HasAssembledOffDiagonal() && _data->settings.execution.overlap, parameters, physics, controls, full, time, rowMajorBlocks = output.RowMajorBlocks()](R::ExecutionContext context, auto means, auto p, auto dp, auto radius, auto incoming, auto wave, auto minimum, auto initial, auto diagonal, auto magnitudes, auto status, auto shifted)
                         {
             const auto conditions = scratch->conditions.View<PerfectGasBoundaryParameters>();
             const auto batches = scratch->stencil.VisitTyped([&](const auto &view)
@@ -263,6 +265,7 @@ namespace DNDS::Cauchy
             request.conditions = {conditions.data, nullptr, index(conditions.size), 1, 1, nullptr, R::RowLayoutKind::Table, context.device};
             request.means = means; request.pressure = p; request.pressureDerivative = dp; request.radius = radius;
             request.incoming = incoming; request.waveJump = wave; request.pressureMinimum = minimum;
+            request.shiftedWallCenters = shifted;
             if (scratch->walls)
             {
                 const auto mean = scratch->walls->View().cellMean;
@@ -276,7 +279,7 @@ namespace DNDS::Cauchy
             request.time = time; request.physicalBoundary = controls.scalarBoundaryDerivative;
             for (const auto &rows : batches)
                 CUDA::AssemblePerfectGasFluxJacobian(context, request, rows, diagonal, full, magnitudes, status);
-            }); }, R::ReadAs<R::UniformTableRows>(values.means), R::ReadAs<R::TableRows>(values.pressure), R::ReadAs<R::TableRows>(values.pressureDerivative), R::ReadAs<R::TableRows>(values.radius), R::ReadAs<R::TableRows>(incoming), R::ReadAs<R::TableRows>(wave ? scratch->waveJump : _data->deviceEmpty), R::ReadAs<R::TableRows>(pressure ? scratch->pressureMinimum : _data->deviceEmpty), R::ReadAs<R::UniformTableRows>(controls.mapping ? scratch->localDiagonal : _data->deviceEmpty), R::ReadWriteAs<R::UniformTableRows>(output.Diagonal()), R::WriteAs<R::TableRows>(values.magnitudes), R::ReadWriteAs<R::FixedRows<1>>(scratch->rowsStatus));
+            }); }, R::ReadAs<R::UniformTableRows>(values.means), R::ReadAs<R::TableRows>(values.pressure), R::ReadAs<R::TableRows>(values.pressureDerivative), R::ReadAs<R::TableRows>(values.radius), R::ReadAs<R::TableRows>(incoming), R::ReadAs<R::TableRows>(wave ? scratch->waveJump : _data->deviceEmpty), R::ReadAs<R::TableRows>(pressure ? scratch->pressureMinimum : _data->deviceEmpty), R::ReadAs<R::UniformTableRows>(controls.mapping ? scratch->localDiagonal : _data->deviceEmpty), R::ReadWriteAs<R::UniformTableRows>(output.Diagonal()), R::WriteAs<R::TableRows>(values.magnitudes), R::ReadWriteAs<R::FixedRows<1>>(scratch->rowsStatus), R::ReadAs<R::TableRows>(shiftedWallCenters));
         scratch->AppendStatus(engine, stream, scratch->rowsStatus);
         if (output.HasAssembledOffDiagonal())
         {

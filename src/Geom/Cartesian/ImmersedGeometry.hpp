@@ -36,9 +36,11 @@ namespace DNDS::Geom::Cartesian
             const auto [center, radius] = surface.BoundingBall(bodies[i].pose);
             Point<dim> point;
             std::copy_n(center.data(), dim, point.begin());
-            for (auto x : root.Normalized(point))
-                DNDS_check_throw_info(std::min(x, 1 - x) * root.side > radius + travel,
-                                      "immersed wall travel envelope touches a Cartesian outer boundary");
+            const auto x = root.Normalized(point);
+            for (int side = 0; side < 2 * dim; ++side)
+                if (side != surface.SymmetrySide())
+                    DNDS_check_throw_info((side % 2 ? 1 - x[side / 2] : x[side / 2]) * root.side > radius + travel,
+                                          "immersed wall travel envelope touches a Cartesian outer boundary");
             for (size_t j = 0; j < i; ++j)
             {
                 const auto [other, r] = bodies[j].surface->BoundingBall(bodies[j].pose);

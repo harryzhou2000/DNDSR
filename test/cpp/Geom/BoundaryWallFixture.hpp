@@ -27,7 +27,7 @@ namespace BoundaryWallTest
         std::string path;
         DNDS::Geom::BoundaryCGNSOptions options;
         Fixture(DNDS::MPIInfo communicator, int dimension, const std::vector<Box> &boxes,
-                bool quads = false, double warp = 0, double notchOuter = 0) : mpi(communicator)
+                bool quads = false, double warp = 0, double notchOuter = 0, bool openNotchBase = false) : mpi(communicator)
         {
             long long pid = getpid();
             MPI_Bcast(&pid, 1, MPI_LONG_LONG, 0, mpi.comm);
@@ -107,7 +107,10 @@ namespace BoundaryWallTest
                                     for (int j = 0; j < 3; ++j) connectivity.push_back(8+t[j]);
                                 }
                             }
-                            for (cgsize_t a = 1; a <= 8; ++a)
+                            // A supplied half-wall fixture has no physical
+                            // segment between the two bottom seam vertices.
+                            DNDS_check_throw_info(!openNotchBase || dimension == 2, "open notched fixture is 2D");
+                            for (cgsize_t a = openNotchBase ? 2 : 1; a <= 8; ++a)
                             {
                                 const cgsize_t b = a%8+1;
                                 if (dimension == 2)

@@ -14,6 +14,8 @@ namespace DNDS::Cauchy
     struct ResolvedPhysicalInputs;
     struct ImmersedExecution;
     struct ImmersedLoads;
+    struct ImmersedSiteObservation;
+    class PreparedImmersedWall;
     /// One participating domain. Placement/context ownership belongs to the
     /// simulation; this object owns only local mesh, equation, fields and
     /// numerical workspace. Simulation coordinates its accepted clock;
@@ -45,7 +47,12 @@ namespace DNDS::Cauchy
         Runtime::SessionAccess::Lease _stepClaim;
         std::optional<BoundaryFluxOrigin> _acceptedFlux;
         std::vector<uint64_t> _fluxMeanEpochs;
+        /// A warm-only restart can lack finalized coefficients. The isolated
+        /// endpoint trace remains reusable while this warm publication holds.
+        std::vector<uint64_t> _observedWarmEpochs;
         void PublishFluxOrigin(bool fromTrial);
+        bool EndpointTraceCurrent() const;
+        void EnsureEndpointFlux(bool forceOnly = false);
         TimeSettings _timeSettings;
         std::vector<NonlinearIterationReport> _lastImplicit;
         std::function<void(const NonlinearProgress &)> _progressObserver;
@@ -69,7 +76,8 @@ namespace DNDS::Cauchy
         StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
         std::shared_ptr<ImmersedExecution> _immersed;
         void PrepareImmersedStage();
-        std::vector<ImmersedLoads> ObserveImmersed(const std::vector<std::optional<index>> &bodies);
+        std::vector<ImmersedLoads> ObserveImmersed(const std::vector<std::optional<index>> &bodies,
+                                                   std::vector<ImmersedSiteObservation> *rows = nullptr);
         NonlinearSolver &StageSolver(int stage) const;
         std::optional<DomainCoupledStageOperator> _coupledMiddle;
         PhysicalTimePositivitySettings _timePP;
@@ -250,8 +258,9 @@ namespace DNDS::Cauchy
         /// Domain-wide (min,max) pairs for all owned cell-mean components.
         /// A trial observation uses the active endpoint for coupled DITR.
         std::vector<real> MeasureStateBounds(bool trial);
-        /// Domain-wide integrated conservative flux, tangential force, and area
-        /// for each requested boundary zone from the last completed RHS evaluation.
+        /// Domain-wide integrated conservative flux, tangential force and area
+        /// for requested zones. Refresh accepted fluxes on demand. An active
+        /// trial continues to report its last completed spatial evaluation.
         std::vector<BoundaryFluxIntegral> MeasureBoundaryFluxes(const std::vector<int> &zones);
         /// Synchronous local point refresh using this domain's explicit worker
         /// capacity. No halo exchange; caller ensures ready ghosts when used.
@@ -365,13 +374,20 @@ namespace DNDS::Cauchy
         /// warm work and returns overwriteable scratch. Commit or discard an
         /// active step first. Use Diagnostics for passive observation.
         const EquationDofs &Residual();
-        /// Collective diagnostics of accepted means and the last evaluated spatial RHS;
-        /// no state/time update. Returns mass, energy, rho/p minima, residual L2,
+        /// Collective diagnostics of accepted means and the last solver residual.
+        /// Requested step-end forces can refresh the flux without a time or
+        /// reconstruction update. Returns mass, energy, rho/p minima, residual L2,
         /// force xyz, VR sweeps/update, density L1/L2/Linf analytic errors, Tmin.
         std::array<real, 14> Diagnostics(const DomainSettings &settings, const std::vector<int> &forceZones);
         /// Local provenance for the same snapshot used by both output paths.
         std::optional<BoundaryFluxOrigin> VisualizationFluxOrigin(bool internal) const;
+        /// Prepare a requested endpoint before the snapshot manifest is frozen.
+        /// No exchange or numerical work without a facial flux consumer.
+        void PrepareEndpointOutput();
         void WriteVisualization(const std::string &prefix, int hdfDeflateLevel = 0);
+        /// Freeze a physical wall observation at an accepted state or at
+        /// the current nonlinear iterate. DITR selects the endpoint.
+        PreparedImmersedWall CaptureImmersedWall(bool internal, index sequence);
         /// Observe the current nonlinear trial at a synchronous progress
         /// boundary. This uses the stage's already-finalized reconstruction and
         /// packs primary fields and available finest RHS fluxes on the compute lane.

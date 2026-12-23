@@ -336,10 +336,15 @@ static void CheckNotchedWall(D::SfcOrdering order, bool thin)
         const bool inside = x[0] >= 0 && x[0] <= outer && x[1] >= 0 && x[1] <= 5 &&
                             (x[0] <= 2 || x[0] >= 4 || x[1] <= 1) && (dim == 2 || (x[2] >= 0 && x[2] <= 2));
         const auto old = before.HostView().Record(row), now = after.HostView().Record(row);
+        CHECK(local.CertificateKind(row) == old.kind);
+        CHECK(local.IsAmbiguousLeaf(row) == (old.kind == C::SolidCellKind::ForcingBand));
         CHECK(now.IsActive() == !inside);
         CHECK(now.zone == (inside ? 24 : 0));
         if (old.kind == C::SolidCellKind::ForcingBand)
+        {
             ++band;
+            CHECK(local.IsFluid(x, 2) == now.IsActive());
+        }
         else
             CHECK(old.kind == now.kind);
         if (!thin && x[0] == 2.5 && x[1] == 3.5 && (dim == 2 || x[2] == .5))

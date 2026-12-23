@@ -18,6 +18,18 @@ namespace DNDS::Cauchy
 
         using State = std::array<real, 5>;
 
+        /// A frozen mean-state wall closure uses the physical normal at B;
+        /// its flux is still integrated on the numerical Cartesian face.
+        template <class Rows, class NormalType>
+        DNDS_DEVICE_CALLABLE static std::array<real, 3> PhysicalNormal(const Rows &rows, index point, const NormalType &normal)
+        {
+            std::array<real, 3> result{normal[0], normal[1], normal[2]};
+            if (point >= 0 && point < rows.RowCount() && rows.Width() == Width && rows(point, Law) >= 0)
+                for (int d = 0; d < 3; ++d)
+                    result[d] = rows(point, Normal + d);
+            return result;
+        }
+
         /// The caller subtracts diffusion from the outward flux. Keep its
         /// normal stress and associated work, and replace only shear and
         /// heat. The contribution from each physical site is signed outward.

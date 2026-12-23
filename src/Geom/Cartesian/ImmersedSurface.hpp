@@ -7,6 +7,7 @@
 namespace DNDS::Geom
 {
     class PreparedBoundaryQueries;
+    struct BoundaryPrimitive;
 }
 
 namespace DNDS::Geom::Cartesian
@@ -20,6 +21,24 @@ namespace DNDS::Geom::Cartesian
         /// Consumed only during host stencil construction.
         std::function<bool(const tPoint &)> visible;
         index primitive = -1, patch = -1;
+        /// Stable within a body. Owner and row refer to the current physical
+        /// quadrature partition, independent of the winning fluid receiver.
+        index site = -1;
+        int ownerRank = -1;
+        index ownerRow = -1;
+    };
+
+    /// Display connectivity for a physical quadrature site. A curved patch
+    /// keeps its own quadrature weight, independent of its chordal measure.
+    struct PhysicalWallCell
+    {
+        index body = -1, primitive = -1, site = -1, patch = -1, parent = -1, source = -1;
+        int zone = 0, nodeCount = 0;
+        std::array<tPoint, 4> nodes{};
+        std::array<index, 4> nodeIds{};
+
+        static PhysicalWallCell Imported(const BoundaryPrimitive &id, int zone,
+                                         const tSmallCoords &coordinates, const RigidPose &pose);
     };
 
     /// One closed material surface. Moving surfaces must be convex.
@@ -38,6 +57,7 @@ namespace DNDS::Geom::Cartesian
         int Dimension() const;
         index Body() const;
         int Zone() const;
+        int SymmetrySide() const;
         /// Native, rank-independent fingerprint of the selected material
         /// shape. Used to reject changed input on a same-tree restart.
         uint64_t Fingerprint() const;
@@ -50,6 +70,8 @@ namespace DNDS::Geom::Cartesian
         std::vector<WallIntercept> Project(const RigidPose &pose, const std::vector<tPoint> &points,
                                            const std::vector<real> &ranges) const;
         std::vector<WallIntercept> Quadrature(const RigidPose &pose) const;
+        /// Only materialized on request, in local Quadrature order.
+        std::vector<PhysicalWallCell> OutputCells(const RigidPose &pose) const;
         template <int dim>
         std::vector<uint8_t> Classify(const CartesianCellSpace<dim> &space, const RigidPose &pose) const;
         template <int dim>

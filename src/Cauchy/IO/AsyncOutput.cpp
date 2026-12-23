@@ -2,6 +2,7 @@
 #include "Cauchy/IO/OutputQueue.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/IO/PreparedImmersedWall.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
@@ -18,6 +19,8 @@ namespace DNDS::Cauchy
             std::shared_ptr<Runtime::CommunicationContext> communication;
             std::optional<PreparedCheckpoint> checkpoint;
             std::optional<PreparedVisualization> visualization;
+            std::shared_ptr<const PreparedImmersedWall> wall;
+            Geom::VTKHDFSettings wallSettings;
             std::string checkpointPath, visualizationPrefix;
         };
         struct OutputBatch
@@ -39,6 +42,8 @@ namespace DNDS::Cauchy
                         domain.checkpoint->Write(domain.checkpointPath, resolved, direct ? outputController : Json());
                     if (domain.visualization)
                         domain.visualization->Write(domain.visualizationPrefix, domain.communication);
+                    if (domain.wall)
+                        domain.wall->Write(domain.visualizationPrefix, domain.communication, domain.wallSettings);
                 }
                 const MPIInfo mpi(control->Communicator());
                 // All local file handles are closed before global publication.
@@ -109,7 +114,7 @@ namespace DNDS::Cauchy
     void AsyncOutput::Drain() { _data->queue->Drain(); }
     void AsyncOutput::SubmitInternal(Simulation &simulation, const SimulationConfig &config, const OutputPlan &plan,
                                      index iDomain, const std::string &token, const NonlinearSolveState &state,
-                                     bool checkpoint, bool visualization, Json outputController, Json snapshotManifest)
+                                     bool checkpoint, bool visualization, Json outputController, Json snapshotManifest, index wallSequence)
     {
         _data->queue->Enqueue([&]() -> OutputQueue::Action
                               {
@@ -128,6 +133,12 @@ namespace DNDS::Cauchy
             DomainFiles files;
             files.communication = batch->control;
             auto &domain = simulation.GetDomain(iDomain);
+            if (wallSequence)
+            {
+                files.visualizationPrefix = plan.VisualizationPrefix(iDomain, token);
+                files.wall = std::make_shared<PreparedImmersedWall>(domain.CaptureImmersedWall(true, wallSequence));
+                files.wallSettings = ImmersedOutputSettings(config.Output());
+            }
             if (visualization)
             {
                 files.visualizationPrefix = plan.VisualizationPrefix(iDomain, token);
@@ -142,7 +153,8 @@ namespace DNDS::Cauchy
             return [batch] { batch->Write(); }; });
     }
     void AsyncOutput::Submit(Simulation &simulation, const SimulationConfig &config, const OutputPlan &plan,
-                             const std::string &token, bool checkpoint, bool visualization, Json outputController, Json snapshotManifest)
+                             const std::string &token, bool checkpoint, bool visualization, Json outputController, Json snapshotManifest,
+                             std::shared_ptr<const PreparedImmersedWall> wall)
     {
         _data->queue->Enqueue([&, controller = std::move(outputController), manifest = std::move(snapshotManifest)]() mutable -> OutputQueue::Action
                               {
@@ -192,6 +204,12 @@ namespace DNDS::Cauchy
                 auto &domain = simulation.GetDomain(iDomain);
                 DomainFiles files;
                 files.communication = _data->domains[iDomain];
+                if (wall)
+                {
+                    files.visualizationPrefix = plan.VisualizationPrefix(iDomain, token);
+                    files.wall = std::move(wall);
+                    files.wallSettings = ImmersedOutputSettings(config.Output());
+                }
                 if (checkpoint)
                 {
                     files.checkpoint.emplace(domain.CaptureCheckpoint(files.communication, {config.Output().checkpointReconstruction, true}, _data->staging));

@@ -6,7 +6,7 @@
 #include <cfenv>
 #include <cstring>
 #include <numeric>
-#include <set>
+#include <tuple>
 
 namespace DNDS::Geom
 {
@@ -221,7 +221,7 @@ namespace DNDS::Geom
                 return prefix;
             }
 
-            Tree QuerySupport(const Directory &prefix, const std::vector<tPoint> &points)
+            Tree Witnesses(const Directory &prefix)
             {
                 // A nearest available vertex suffices for an upper bound. A
                 // BVH over the prefix witnesses avoids a points x ranks scan.
@@ -234,14 +234,18 @@ namespace DNDS::Geom
                     s.witness = witness;
                     s.box.Add(witness);
                 }
-                const Tree witnesses(samples);
+                return Tree(samples);
+            }
+
+            Tree QuerySupport(const Directory &prefix, const Tree &witnesses, const std::vector<tPoint> &points)
+            {
                 std::vector<Node> boxes(points.size());
                 for (size_t i = 0; i < points.size(); ++i)
                 {
                     const auto &point = points[i];
                     real bound = infinity;
                     auto visit = [&](index id, real &b)
-                    { b = std::min(b, Upper(samples[id].witness, point)); };
+                    { b = std::min(b, Upper(Decode(prefix.words.data() + size_t(id) * nodeWords).witness, point)); };
                     witnesses.Nearest(0, point, bound, visit);
                     const real radius = Up(std::sqrt(bound));
                     auto &box = boxes[i];
@@ -256,64 +260,79 @@ namespace DNDS::Geom
                 return Tree(boxes);
             }
 
-            void Evaluate(const std::vector<WallPatch> &patches, int vertices, const std::vector<tPoint> &points,
-                          NodalWallResult &result)
+            using Simplex = Q::PreparedBoundarySimplex;
+            std::vector<Simplex> PreparePatches(const std::vector<WallPatch> &patches, int vertices)
             {
-                const Tree tree = PatchTree(patches, vertices);
-                using Simplex = Q::PreparedBoundarySimplex;
-                std::vector<Simplex> exact;
-                exact.reserve(patches.size());
+                std::vector<Simplex> result;
+                result.reserve(patches.size());
                 for (const auto &p : patches)
-                    exact.push_back(Simplex::Prepare(Q::P1GeometryView(vertices == 2 ? Elem::Line2 : Elem::Tri3, p.xyz.data(), vertices)));
-                std::vector<uint64_t> tests(points.size());
-                OMP::ForSetupRows(0, index(points.size()), [&](index i)
-                                  {
-                    const auto &x=points[i];
-                    std::optional<Q::BoundaryClosestWitness> winner;
-                    index best=-1;
-                    real upper=infinity,lower=infinity,bound=infinity;
-                    const auto query=Q::GeometryPoint::FromCoordinates(x);
-                    auto visit=[&](index id,real &limit) {
-                        ++tests[i];
-                        auto candidate=exact[id].ClosestPoint(query);
-                        const auto interval=candidate.Distance();
-                        upper=std::min(upper,interval.upper);
-                        lower=std::min(lower,interval.lower);
-                        limit=std::min(limit,candidate.SquaredDistance().upper);
-                        const auto key=[&](index j){return std::tie(patches[j].source,patches[j].piece);};
-                        const int cmp=winner ? candidate.CompareDistance(*winner) : -1;
-                        if(cmp<0 || (cmp==0 && key(id)<key(best)))
+                    result.push_back(Simplex::Prepare(Q::P1GeometryView(vertices == 2 ? Elem::Line2 : Elem::Tri3,
+                                                                        p.xyz.data(), vertices)));
+                return result;
+            }
+
+            // Only the exact winner of each local query survives a remote
+            // batch. Never break a tie with a rounded distance or arrival order.
+            struct Minimum
+            {
+                std::optional<Q::BoundaryClosestWitness> winner;
+                index source = -1, piece = -1;
+                uint64_t tests = 0;
+
+                void Add(const Tree &tree, const std::vector<WallPatch> &patches,
+                         const std::vector<Simplex> &exact, const tPoint &x)
+                {
+                    if (!tree.Size())
+                        return;
+                    const auto query = Q::GeometryPoint::FromCoordinates(x);
+                    real bound = winner ? winner->SquaredDistance().upper : infinity;
+                    auto visit = [&](index id, real &limit)
+                    {
+                        ++tests;
+                        auto candidate = exact[id].ClosestPoint(query);
+                        limit = std::min(limit, candidate.SquaredDistance().upper);
+                        const int cmp = winner ? candidate.CompareDistance(*winner) : -1;
+                        const auto &p = patches[id];
+                        if (cmp < 0 || (cmp == 0 && std::tie(p.source, p.piece) < std::tie(source, piece)))
                         {
-                            best=id;
-                            winner=std::move(candidate);
+                            source = p.source;
+                            piece = p.piece;
+                            winner = std::move(candidate);
                         }
                     };
-                    DNDS_check_throw_info(tree.Size(),"no acquired geometry for wall search");
-                    tree.Nearest(0,x,bound,visit);
-                    DNDS_check_throw_info(winner && std::isfinite(upper),"unrepresentable certified wall minimum");
-                    auto &hit=result.owned[i];
-                    hit.source=patches[best].source;
-                    hit.piece=patches[best].piece;
-                    hit.displacement=x-winner->Point().Approximate().value;
-                    hit.distance=hit.displacement.norm();
-                    DNDS_check_throw_info(std::isfinite(hit.distance),"nonfinite wall vector norm");
-                    hit.absoluteError=Up(std::max({real(0),hit.distance-lower,upper-hit.distance})); });
-                result.counters.localTests = std::accumulate(tests.begin(), tests.end(), uint64_t(0));
-                result.counters.peakCachedBytes += tree.Size() * sizeof(Node) + patches.size() * (sizeof(WallPatch) + sizeof(Simplex));
-            }
+                    tree.Nearest(0, x, bound, visit);
+                }
+
+                NodalWallHit Result(const tPoint &x) const
+                {
+                    DNDS_check_throw_info(winner, "no acquired geometry for wall search");
+                    const auto interval = winner->Distance();
+                    NodalWallHit hit;
+                    hit.source = source;
+                    hit.piece = piece;
+                    hit.displacement = x - winner->Point().Approximate().value;
+                    hit.distance = hit.displacement.norm();
+                    DNDS_check_throw_info(std::isfinite(hit.distance) && std::isfinite(interval.upper),
+                                          "unrepresentable certified wall minimum");
+                    hit.absoluteError = Up(std::max({real(0), hit.distance - interval.lower, interval.upper - hit.distance}));
+                    return hit;
+                }
+            };
         }
 
         NodalWallResult Distributed(const Context &context, const WallSelection &source,
-                                    const std::vector<tPoint> &points, const WallSearchOptions &options, int concurrency)
+                                    const std::vector<tPoint> &points, const WallSearchOptions &options, int concurrency,
+                                    index pointBatchSize)
         {
             const MPIInfo mpi(context->Communicator());
-            Setup::AgreeControl(context, std::array<uint64_t, 7>{uint64_t(source.vertices), uint64_t(options.prefixDepth),
-                                                                 uint64_t(options.replyDepth), uint64_t(options.requestBytes), uint64_t(options.replyBytes), uint64_t(options.prefixBytes), uint64_t(concurrency)});
-            context->Preflight((source.vertices == 2 || source.vertices == 3) && concurrency >= 0 &&
+            Setup::AgreeControl(context, std::array<uint64_t, 8>{uint64_t(source.vertices), uint64_t(options.prefixDepth),
+                                                                 uint64_t(options.replyDepth), uint64_t(options.requestBytes), uint64_t(options.replyBytes), uint64_t(options.prefixBytes), uint64_t(concurrency), uint64_t(pointBatchSize)});
+            context->Preflight((source.vertices == 2 || source.vertices == 3) && concurrency >= 0 && pointBatchSize >= 0 &&
                                    options.prefixDepth >= 0 && options.prefixDepth <= 20 && options.replyDepth > 0 && options.replyDepth <= 16 &&
                                    options.prefixBytes >= 0 && options.requestBytes >= 8 && options.replyBytes >= index(2 * nodeWords * 8),
                                "invalid distributed wall search controls");
-            Tree owned;
+            Tree owned, witnesses;
+            std::vector<Simplex> ownedPatches;
             NodalWallResult result;
             context->LocalStage([&]
                                 {
@@ -325,6 +344,10 @@ namespace DNDS::Geom
             const auto prefix = Prefix(context, owned, options);
             if (prefix.words.empty())
                 return result;
+            context->LocalStage([&]
+                                {
+                witnesses = Witnesses(prefix);
+                ownedPatches = PreparePatches(source.patches, source.vertices); });
             auto &stats = result.counters;
             stats.prefixBytes = prefix.words.size() * sizeof(uint64_t);
             int depth = options.replyDepth;
@@ -332,84 +355,159 @@ namespace DNDS::Geom
                 --depth;
             const int batches = concurrency == 1 ? mpi.size : std::min(mpi.size, std::max(concurrency, 1));
             Setup::RoundCounters traffic;
-            for (int batch = 0; batch < batches; ++batch)
+            const size_t chunk = pointBatchSize ? size_t(pointBatchSize) : std::max(size_t(1), points.size());
+            const index localChunks = index(points.size() / chunk + (points.size() % chunk != 0));
+            const index chunks = MPI::AllreduceValue<MPI::Reduction::Max>(localChunks, mpi.comm);
+            // A streamed search holds at most one reply payload of remote
+            // primitives. Pop frontier entries depth-first in bounded groups
+            // so the pending IDs scale with the prefix and depth, even when
+            // all facets survive the conservative screen.
+            const size_t capacity = pointBatchSize ? size_t(options.replyBytes) / (patchWords * sizeof(uint64_t))
+                                                   : std::numeric_limits<size_t>::max();
+            const size_t burst = std::max(size_t(1), capacity >> depth);
+            const size_t tracked = pointBatchSize ? std::min(size_t(65536), size_t(options.replyBytes) / sizeof(Request)) : 0;
+            std::vector<Request> seen;
+            context->LocalStage([&]
+                                { seen.resize(tracked, Request{-1, {0}}); });
+            for (index part = 0; part < chunks; ++part)
             {
-                const bool active = mpi.rank % batches == batch;
-                Tree queries;
-                std::vector<Request> frontier, leaves;
-                std::vector<WallPatch> acquired;
-                // Within a selection and preparation generation, disjoint
-                // frontier subtrees occur once. The finite trees never merge.
-                auto prune = [&](int peer, const uint64_t *p, int remaining, auto &&self) -> const uint64_t *
+                const size_t begin = part < localChunks ? size_t(part) * chunk : points.size();
+                const size_t end = begin + std::min(chunk, points.size() - begin);
+                std::vector<tPoint> partPoints;
+                std::vector<Minimum> minima;
+                context->LocalStage([&]
+                                    {
+                    partPoints.assign(points.begin() + begin, points.begin() + end);
+                    minima.resize(partPoints.size()); });
+                for (int batch = 0; batch < batches; ++batch)
                 {
-                    const auto id = *p;
-                    const auto node = Decode(p);
-                    p += nodeWords;
-                    if (node.Leaf() || remaining == 0)
+                    const bool active = mpi.rank % batches == batch && !partPoints.empty();
+                    Tree queries;
+                    std::vector<Request> frontier, leaves;
+                    // Within a selection and preparation generation, disjoint
+                    // frontier subtrees occur once. The finite trees never merge.
+                    auto prune = [&](int peer, const uint64_t *p, int remaining, auto &&self) -> const uint64_t *
                     {
-                        if (queries.Intersects(node.box))
+                        const auto id = *p;
+                        const auto node = Decode(p);
+                        p += nodeWords;
+                        if (node.Leaf() || remaining == 0)
                         {
-                            if (node.Leaf())
-                                leaves.push_back({peer, {uint64_t(node.item)}});
-                            else
-                                frontier.push_back({peer, {id}});
+                            if (queries.Intersects(node.box))
+                            {
+                                if (node.Leaf())
+                                    leaves.push_back({peer, {uint64_t(node.item)}});
+                                else
+                                    frontier.push_back({peer, {id}});
+                            }
                         }
-                    }
-                    else
+                        else
+                        {
+                            p = self(peer, p, remaining - 1, self);
+                            p = self(peer, p, remaining - 1, self);
+                        }
+                        return p;
+                    };
+                    const auto evaluate = [&](const Tree &tree, const auto &patches, const auto &exact)
                     {
-                        p = self(peer, p, remaining - 1, self);
-                        p = self(peer, p, remaining - 1, self);
+                        OMP::ForSetupRows(0, index(partPoints.size()), [&](index i)
+                                          { minima[i].Add(tree, patches, exact, partPoints[i]); });
+                    };
+                    context->LocalStage([&]
+                                        {
+                        if (!active) return;
+                        queries = QuerySupport(prefix, witnesses, partPoints);
+                        evaluate(owned, source.patches, ownedPatches);
+                        for (int peer = 0; peer < mpi.size; ++peer)
+                            if (peer != mpi.rank && prefix.starts[peer] != prefix.starts[peer + 1])
+                                prune(peer, prefix.words.data() + prefix.starts[peer], options.prefixDepth, prune); });
+                    for (;;)
+                    {
+                        const uint64_t cached = stats.prefixBytes + (queries.Size() + owned.Size() + witnesses.Size()) * sizeof(Node) +
+                                                (frontier.capacity() + leaves.capacity() + seen.capacity()) * sizeof(Request) +
+                                                ownedPatches.size() * sizeof(Simplex) + minima.size() * sizeof(Minimum);
+                        stats.peakCachedBytes = std::max(stats.peakCachedBytes, cached);
+                        const int need = leaves.size() >= capacity ? 2 : !frontier.empty() ? 1
+                                                                     : leaves.empty()      ? -1
+                                                                                           : 0;
+                        const int phase = MPI::AllreduceValue<MPI::Reduction::Max>(need, mpi.comm);
+                        if (phase == -1)
+                            break;
+                        if (phase == 1)
+                        {
+                            // Pop the current work first. Replies append new
+                            // descendants, and must not displace pending IDs.
+                            std::vector<Request> current;
+                            context->LocalStage([&]
+                                                {
+                                const auto first = frontier.end() - std::min(frontier.size(), burst);
+                                current.assign(first, frontier.end());
+                                frontier.erase(first, frontier.end()); });
+                            size_t cursor = 0;
+                            stats.requestedIds += current.size();
+                            Setup::PullRows<1>(context, options.requestBytes, options.replyBytes, ((size_t(2) << depth) - 2) * nodeWords, [&]() -> std::optional<Request>
+                                               {
+                                    if (cursor == current.size()) return {};
+                                    return current[cursor++]; }, [&](const uint64_t *p, Words &out)
+                                               {
+                                    const auto &node = owned[index(*p)];
+                                    DNDS_check_throw_info(!node.Leaf(), "invalid BVH descent request");
+                                    owned.Emit(node.first, depth - 1, out);
+                                    owned.Emit(node.second, depth - 1, out); }, [&](int peer, const auto &, auto row)
+                                               {
+                                    const auto *next = prune(peer, row.data(), depth - 1, prune);
+                                    next = prune(peer, next, depth - 1, prune);
+                                    DNDS_check_throw_info(next == row.data() + row.size(), "malformed BVH reply");
+                                    stats.acquiredNodes += row.size() / nodeWords; }, traffic);
+                            continue;
+                        }
+                        const size_t count = std::min(capacity, leaves.size());
+                        size_t cursor = 0;
+                        std::vector<WallPatch> acquired;
+                        context->LocalStage([&]
+                                            { acquired.reserve(count); });
+                        stats.requestedIds += count;
+                        Setup::PullRows<1>(context, options.requestBytes, options.replyBytes, patchWords, [&]() -> std::optional<Request>
+                                           {
+                                if (cursor == count) return {};
+                                return leaves[leaves.size() - 1 - cursor++]; }, [&](const uint64_t *p, Words &out)
+                                           {
+                                const auto &piece = source.patches.at(size_t(*p));
+                                out.push_back(uint64_t(piece.source));
+                                out.push_back(uint64_t(piece.piece));
+                                for (int j = 0; j < 9; ++j) out.push_back(Bits(piece.xyz.data()[j])); }, [&](int peer, const auto &request, auto row)
+                                           {
+                                DNDS_check_throw_info(row.size() == patchWords, "malformed wall patch reply");
+                                auto &patch = acquired.emplace_back();
+                                patch.source = index(row[0]);
+                                patch.piece = index(row[1]);
+                                for (int j = 0; j < 9; ++j) patch.xyz.data()[j] = Value(row[j + 2]);
+                                if (tracked)
+                                {
+                                    auto &last = seen[(uint64_t(peer) * 2654435761u + request[0]) % tracked];
+                                    if (last.first == peer && last.second[0] == request[0]) ++stats.refetchedFacets;
+                                    else if (last.first >= 0) ++stats.refetchTrackingEvictions;
+                                    last = {peer, {request[0]}};
+                                }
+                                ++stats.acquiredFacets; }, traffic);
+                        leaves.resize(leaves.size() - count);
+                        context->LocalStage([&]
+                                            {
+                            if (acquired.empty()) return;
+                            const auto remote = PatchTree(acquired, source.vertices);
+                            const auto exact = PreparePatches(acquired, source.vertices);
+                            stats.peakRemoteFacets = std::max(stats.peakRemoteFacets, uint64_t(acquired.size()));
+                            stats.peakCachedBytes = std::max(stats.peakCachedBytes, cached + remote.Size() * sizeof(Node) +
+                                                            acquired.size() * (sizeof(WallPatch) + sizeof(Simplex)));
+                            evaluate(remote, acquired, exact); });
                     }
-                    return p;
-                };
-                context->LocalStage([&]
-                                    {
-                    if(!active || points.empty())return;
-                    queries=QuerySupport(prefix,points);
-                    for(int peer=0;peer<mpi.size;++peer)
-                        if(peer!=mpi.rank && prefix.starts[peer]!=prefix.starts[peer+1])
-                            prune(peer,prefix.words.data()+prefix.starts[peer],options.prefixDepth,prune);
-                    acquired=source.patches; });
-                while (MPI::AllreduceValue<MPI::Reduction::Max>(int(!frontier.empty()), mpi.comm))
-                {
-                    std::vector<Request> current;
-                    current.swap(frontier);
-                    size_t cursor = 0;
-                    stats.requestedIds += current.size();
-                    Setup::PullRows<1>(context, options.requestBytes, options.replyBytes, ((size_t(2) << depth) - 2) * nodeWords, [&]() -> std::optional<Request>
-                                       {if(cursor==current.size())return {}; return current[cursor++]; }, [&](const uint64_t *p, Words &out)
-                                       {
-                            const auto &node=owned[index(*p)];
-                            DNDS_check_throw_info(!node.Leaf(),"invalid BVH descent request");
-                            owned.Emit(node.first,depth-1,out);
-                            owned.Emit(node.second,depth-1,out); }, [&](int peer, const auto &, auto row)
-                                       {
-                            const auto *next=prune(peer,row.data(),depth-1,prune);
-                            next=prune(peer,next,depth-1,prune);
-                            DNDS_check_throw_info(next==row.data()+row.size(),"malformed BVH reply");
-                            stats.acquiredNodes+=row.size()/nodeWords; }, traffic);
                 }
-                size_t cursor = 0;
-                stats.requestedIds += leaves.size();
-                Setup::PullRows<1>(context, options.requestBytes, options.replyBytes, patchWords, [&]() -> std::optional<Request>
-                                   {if(cursor==leaves.size())return {}; return leaves[cursor++]; }, [&](const uint64_t *p, Words &out)
-                                   {
-                        const auto &piece=source.patches.at(size_t(*p));
-                        out.push_back(uint64_t(piece.source));
-                        out.push_back(uint64_t(piece.piece));
-                        for(int j=0;j<9;++j)out.push_back(Bits(piece.xyz.data()[j])); }, [&](int, const auto &, auto row)
-                                   {
-                        DNDS_check_throw_info(row.size()==patchWords,"malformed wall patch reply");
-                        auto &patch=acquired.emplace_back();
-                        patch.source=index(row[0]);patch.piece=index(row[1]);
-                        for(int j=0;j<9;++j)patch.xyz.data()[j]=Value(row[j+2]);
-                        ++stats.acquiredFacets; }, traffic);
                 context->LocalStage([&]
                                     {
-                    if(active && !points.empty())
+                    for (size_t i = 0; i < partPoints.size(); ++i)
                     {
-                        stats.peakCachedBytes=stats.prefixBytes+(queries.Size()+owned.Size())*sizeof(Node)+leaves.size()*sizeof(Request);
-                        Evaluate(acquired,source.vertices,points,result);
+                        result.owned[begin + i] = minima[i].Result(partPoints[i]);
+                        stats.localTests += minima[i].tests;
                     } });
             }
             stats.rounds = traffic.rounds;

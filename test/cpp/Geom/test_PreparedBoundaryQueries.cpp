@@ -217,16 +217,17 @@ TEST_CASE("Prepared boundary bounded collectives retain exact square decisions a
                 // Every rank issues work: reader-owned geometry exercises the
                 // P-to-one receive bound, including an otherwise empty rank.
                 for (unsigned axis = 0; axis < 2; ++axis)
-                    for (const auto &sample : std::vector<std::pair<Q::GeometryPoint, G::BoundaryPointRelation>>{
-                             {Point(.5, .5), G::BoundaryPointRelation::Inside},
-                             {Point(0, .5), G::BoundaryPointRelation::Boundary},
-                             {Point(1, 1), G::BoundaryPointRelation::Boundary},
-                             {Point(2, .5), G::BoundaryPointRelation::Outside},
-                             {Q::GeometryPoint::FromCanonicalEncoding("1/3\n1/3\n0\n"), G::BoundaryPointRelation::Inside}})
-                    {
-                        queries.push_back({23, sample.first, axis});
-                        expected.push_back(sample.second);
-                    }
+                    for (int direction : {-1, 1})
+                        for (const auto &sample : std::vector<std::pair<Q::GeometryPoint, G::BoundaryPointRelation>>{
+                                 {Point(.5, .5), G::BoundaryPointRelation::Inside},
+                                 {Point(0, .5), G::BoundaryPointRelation::Boundary},
+                                 {Point(1, 1), G::BoundaryPointRelation::Boundary},
+                                 {Point(2, .5), G::BoundaryPointRelation::Outside},
+                                 {Q::GeometryPoint::FromCanonicalEncoding("1/3\n1/3\n0\n"), G::BoundaryPointRelation::Inside}})
+                        {
+                            queries.push_back({23, sample.first, axis, direction});
+                            expected.push_back(sample.second);
+                        }
                 G::BoundaryQueryCounters counts;
                 CHECK(prepared.ClassifyPoints(queries, &counts) == expected);
                 CheckBounds(counts, settings);

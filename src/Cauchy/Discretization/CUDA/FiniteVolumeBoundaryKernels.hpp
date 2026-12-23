@@ -35,7 +35,7 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const PerfectGasBoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
         Geom::GeometryRows<Stencil, 1> stencil;
         Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> faces;
-        BoundaryInput means, coefficients, incoming;
+        BoundaryInput means, coefficients, incoming, shifted;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> wallMean;
         typename StencilBasisTraits<Stencil>::PointBasis basis;
         BoundaryOutput output;
@@ -43,7 +43,7 @@ namespace DNDS::Cauchy::CUDA
         RigidFrameParameters frame;
         real time = 0;
         int components = 5, modes = 0;
-        bool centers = false, polynomial = false, exterior = false, hasIncoming = false, repairRANS = true;
+        bool centers = false, polynomial = false, exterior = false, hasIncoming = false, hasShifted = false, repairRANS = true;
         bool forcePointFallback = false;
         Runtime::ArrayView<const ACM::SpatialParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acm;
         Runtime::ArrayView<const ACM::BoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> acmBC;

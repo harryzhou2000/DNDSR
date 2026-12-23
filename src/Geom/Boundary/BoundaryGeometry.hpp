@@ -3,6 +3,8 @@
 #include "Geom/Spatial/ElementGeometry.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
 #include <memory>
+#include <optional>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -58,6 +60,22 @@ namespace DNDS::Geom
         index bodyId = -1;
         std::string name;
         std::vector<BoundarySelector> patches;
+    };
+
+    /// Provenance for a validated logical half wall. Coordinates of the
+    /// published physical source remain unchanged.
+    struct BoundarySymmetry
+    {
+        int side = -1;
+        tPoint point = tPoint::Zero(), inward = tPoint::Zero();
+        real tolerance = 0, maximumSeamOffset = 0;
+        bool selfIntersectionChecked = false;
+        real Distance(const tPoint &x) const { return inward.dot(x - point); }
+        tPoint Snap(const tPoint &x) const
+        {
+            const real d = Distance(x);
+            return std::abs(d) <= tolerance ? tPoint(x - d * inward) : x;
+        }
     };
 
     struct BoundaryBody
@@ -119,8 +137,12 @@ namespace DNDS::Geom
         index GlobalSourceElementCount() const;
         const std::vector<BoundaryLabel> &Labels() const;
         const std::vector<BoundaryBody> &Bodies() const;
+        const std::optional<BoundarySymmetry> &Symmetry() const;
+        bool SelfIntersectionChecked() const;
         BoundaryPrimitive Primitive(index row) const;
         BoundarySimplex Geometry(index row) const;
+        /// Predicate-only coordinates with seam vertices logically snapped.
+        BoundarySimplex PredicateGeometry(index row) const;
         const UnstructuredMesh &Mesh() const;
         const Runtime::Array<index> &CellLabels() const;
         /// Uniform parametric discrepancy from the source element: Quad4 fan

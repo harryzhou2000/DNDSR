@@ -87,16 +87,30 @@ namespace DNDS::Cauchy
         {
             const auto &wall = s.immersedWall;
             const bool reconstruction = wall.Reconstructed();
+            DNDS_check_throw_info(std::isfinite(wall.activeToInactiveWeight) && wall.activeToInactiveWeight >= 1,
+                                  "immersedWall.activeToInactiveWeight must be finite and at least one");
             if (reconstruction)
             {
                 const bool acm = s.equation.system == "incompressibleACM";
                 const bool gas = s.equation.system == "compressible" && s.equation.eos == "perfectGas";
                 DNDS_check_throw_info(wall.Stationary() && !wall.followBand && (acm || gas) &&
-                                          s.equation.source == "none" && s.equation.rans.model == "none" &&
+                                          s.equation.source == "none" &&
                                           (s.numerics.reconstruction == "gradient" || s.numerics.reconstruction == "variational") &&
                                           !s.numerics.reconstructionSolver.UsesAMG() && !s.numerics.firstOrderConvection &&
                                           (s.equation.transport == "inviscid" || s.numerics.viscousGradient == "polynomial"),
-                                      "stationary IBM requires laminar ACM or perfect gas, direct P1 or VR relaxation and polynomial viscous gradients");
+                                      "stationary IBM requires ACM or perfect gas, direct P1 or VR relaxation and polynomial viscous gradients");
+                if (s.equation.rans.model != "none")
+                {
+                    const auto &model = s.numerics.wallModel;
+                    DNDS_check_throw_info(s.execution.fieldGrouping == "coupled" && s.equation.rans.desScale > 100 &&
+                                              !model.search.enabled && model.archive.empty() &&
+                                              std::all_of(s.boundaries.begin(), s.boundaries.end(), [](const auto &item)
+                                                          { return item.second.wallFunction == "resolved"; }),
+                                          "immersed RANS requires coupled fields and resolved walls without DES or wall station models");
+                    DNDS_check_throw_info(s.equation.rans.model != "RealizableKE" || s.numerics.reconstruction != "variational" ||
+                                              s.numerics.reconstructionBoundaryFromPolynomial,
+                                          "immersed RealizableKE VR needs a polynomial boundary density for the dissipation target");
+                }
                 DNDS_check_throw_info(wall.wallPenalty >= 0 && std::isfinite(wall.wallPenalty) &&
                                           wall.absoluteCutoff >= 0 && std::isfinite(wall.absoluteCutoff),
                                       "invalid immersed fit controls");
@@ -108,6 +122,18 @@ namespace DNDS::Cauchy
                                           s.numerics.P1Limiter() == "none" && !s.numerics.firstOrderConvection,
                                       "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
             const auto &cart = s.mesh.cartesian;
+            if (const int side = cart.wall.symmetrySide; side >= 0)
+            {
+                DNDS_check_throw_info(reconstruction && side < 2 * s.mesh.dimension && !cart.periodicAxes[side / 2],
+                                      "logical wall symmetry requires a nonperiodic stationary reconstructed IBM root side");
+                const auto zone = cart.boundaryZones[side];
+                const auto bc = s.boundaries.find(std::to_string(zone));
+                DNDS_check_throw_info(bc != s.boundaries.end() && bc->second.kind == "slipWall" && bc->second.velocity == Vector3{},
+                                      "logical wall symmetry requires a stationary slipWall root boundary");
+                for (int other = 0; other < 2 * s.mesh.dimension; ++other)
+                    DNDS_check_throw_info(side == other || cart.periodicAxes[other / 2] || cart.boundaryZones[other] != zone,
+                                          "logical wall symmetry needs a distinct root boundary zone");
+            }
             const bool analytic = cart.wall.file.empty();
             DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
                                   "immersed wall requires analytical disks/spheres or one closed CGNS body");
@@ -838,6 +864,7 @@ namespace DNDS::Cauchy
                                   data->output.historyPrecision >= 1 && data->output.historyPrecision <= std::numeric_limits<real>::max_digits10 &&
                                   data->output.implicit.consoleInterval >= 0 && data->output.implicit.historyInterval > 0 &&
                                   data->output.implicit.checkpointInterval >= 0 && data->output.implicit.visualizationInterval >= -1 &&
+                                  data->output.implicit.immersedWallInterval >= 0 &&
                                   (data->output.consoleColor == "auto" || data->output.consoleColor == "always" || data->output.consoleColor == "never") &&
                                   (data->output.consoleBold == "auto" || data->output.consoleBold == "always" || data->output.consoleBold == "never") &&
                                   std::find(diagnosticLevels.begin(), diagnosticLevels.end(), data->output.diagnostics.level) != diagnosticLevels.end() &&
@@ -875,9 +902,15 @@ namespace DNDS::Cauchy
         const bool selectedInternalVisualization = hasInternalSnapshots(data->output.visualizationSnapshots, "output.visualizationSnapshots");
         const bool internalCheckpointEnabled = data->output.implicit.checkpointInterval > 0 || selectedInternalCheckpoint;
         const bool internalVisualizationEnabled = internalVisualization > 0 || selectedInternalVisualization;
+        const bool internalWall = data->output.implicit.immersedWallInterval > 0;
+        DNDS_check_throw_info((!data->output.immersedWall && !internalWall) ||
+                                  (data->domains.size() == 1 && data->domains.front().settings.immersedWall.enabled),
+                              "physical immersed-wall output requires an IBM domain");
         for (const auto &domain : data->domains)
         {
             const auto &s = domain.settings;
+            DNDS_check_throw_info(s.mesh.kind != "cartesian" || s.mesh.cartesian.wall.symmetrySide < 0 || s.immersedWall.enabled,
+                                  "logical wall symmetry requires stationary reconstructed IBM");
             if (!s.immersedWall.enabled)
                 continue;
             DNDS_check_throw_info(data->domains.size() == 1 && domain.placement.ranks.size() == size_t(size) &&
@@ -892,7 +925,7 @@ namespace DNDS::Cauchy
         }
         DNDS_check_throw_info(!internalCheckpointEnabled || data->domains.size() == 1,
                               "exact internal checkpoints currently require one domain");
-        DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled) ||
+        DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled && !internalWall) ||
                                   data->time.steady || data->time.method != "ssprk3",
                               "internal-iteration output requires an implicit method");
         return SimulationConfig(std::move(data));

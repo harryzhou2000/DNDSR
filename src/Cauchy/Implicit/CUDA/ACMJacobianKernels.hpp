@@ -44,6 +44,7 @@ namespace DNDS::Cauchy::CUDA
         bool sourcePrepared = false;
         JacobianAssemblyMap mapping{};
         VectorReadRows localSource{};
+        LinearReadRows shiftedWallCenters{};
     };
     using ACMJacobianInput = ACMJacobianInputT<FiniteVolumeStencilView>;
     using ACMJacobianStatusRows = Runtime::ArrayView<NumericalStatus, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;

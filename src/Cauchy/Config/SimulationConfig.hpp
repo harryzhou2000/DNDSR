@@ -1014,6 +1014,7 @@ namespace DNDS::Cauchy
         index historyInterval = 1;
         index checkpointInterval = 0;
         index visualizationInterval = -1;
+        index immersedWallInterval = 0;
         DNDS_DECLARE_CONFIG(ImplicitOutputSettings)
         {
             DNDS_FIELD(consoleInterval, "Nonlinear iteration console cadence; zero suppresses ordinary iteration lines");
@@ -1021,6 +1022,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(checkpointInterval, "Restartable nonlinear-iteration checkpoint cadence; zero disables it");
             DNDS_FIELD(exactCheckpoint, "Save the active nonlinear solve for exact continuation. By default save only the current iterate as fresh initial data at its stage time.");
             DNDS_FIELD(visualizationInterval, "Nonlinear-iteration visualization cadence; -1 inherits checkpointInterval and zero disables it");
+            DNDS_FIELD(immersedWallInterval, "Physical immersed-wall output every N nonlinear iterations. Zero disables it independently of accepted-step output.");
         }
     };
     struct DiagnosticOutputSettings
@@ -1079,6 +1081,7 @@ namespace DNDS::Cauchy
         index interval = -1;
         index checkpointInterval = 1;
         index visualizationInterval = -1;
+        bool immersedWall = false;
         std::vector<OutputSnapshotLocation> checkpointSnapshots;
         std::vector<OutputSnapshotLocation> visualizationSnapshots;
         real checkpointTimeInterval = 0;
@@ -1120,6 +1123,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(interval, "Deprecated alias for checkpointInterval; leave at -1 in new inputs");
             DNDS_FIELD(checkpointInterval, "Accepted-step checkpoint cadence; zero disables periodic checkpoints");
             DNDS_FIELD(visualizationInterval, "Accepted-step visualization cadence; -1 inherits checkpointInterval and zero disables it");
+            DNDS_FIELD(immersedWall, "Include physical immersed surface loads in accepted visualizations as a separate _ibm.vtkhdf file.");
             config.field_array_of<OutputSnapshotLocation>(&T::checkpointSnapshots, "checkpointSnapshots", "Extra checkpoint locations independent of periodic cadence");
             config.field_array_of<OutputSnapshotLocation>(&T::visualizationSnapshots, "visualizationSnapshots", "Extra visualization locations independent of periodic cadence");
             DNDS_FIELD(checkpointTimeInterval, "Physical-time checkpoint cadence; zero disables it");

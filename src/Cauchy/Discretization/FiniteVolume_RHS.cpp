@@ -93,6 +93,7 @@ namespace DNDS::Cauchy
             scope.output.boundaryMomentum = scope.boundaryMomentum->View<R::FixedRows<3>>();
         }
         diagnostics.Merge(fixedFlowRHS->ApplyFluxBorrowedFatal(input, scope.output, region, time));
+        faceFallbacks = {diagnostics.FaceFallbacks(), 0};
     }
     void FiniteVolume::Workspace::ApplyRHS(const EquationDofs &state, EquationDofs &result, CFV::ReconstructionRegion region,
                                            PointEvaluator &evaluator, real time,

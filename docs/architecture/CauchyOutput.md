@@ -62,14 +62,11 @@ CUDA copies just the reduced values to the host.
 Use `output.historyStateBounds=false` to retain the previous CSV header when
 appending to a history produced before these columns were added.
 
-The current force query integrates the last completed RHS wall momentum flux,
-including numerical pressure and viscous/RANS traction, in mesh axes with sign
-`pressure*n - traction`. It can select individual wall zones, but the frontend
-currently writes only their configured aggregate. **Deferred:** add Euler-style
-per-BC selection and segmented integration files for force/moment and mass,
-energy or species flows. Reuse frozen quadrature outputs and extend reduction
-payloads as needed; output writers must not repeat BC/EOS arithmetic. This
-extension is annotated at the force API and history emission point.
+At step end the configured force zones use accepted boundary momentum
+flux in mesh axes, with sign `pressure*n - traction`. Internal history still
+uses the observed iterate. The frontend writes the configured aggregate.
+[Immersed bodies](CartesianImmersedWall.md#output-and-restart) contribute
+their physical wall loads. Writers consume detached observations.
 
 Each domain's communicator root writes its history and console progress.
 In dislocated placement this can be a nonzero world rank, so the output
@@ -100,30 +97,35 @@ element’s scalar nodal wall distances interpolated at its order-one quadrature
 point. It precedes any turbulence-model floor or first-layer substitution.
 Multiply by the reference length for physical units.
 
-With `output.boundaryFacialFluxes=true`, the observation RHS produces
+With `output.boundaryFacialFluxes=true`, boundary output includes
 `flux_<component>_facial` and the three-component `force_tangential`.
 Both are negative outward flux densities averaged over the RHS quadrature.
-Tangential projection is done before averaging, including on curved faces.
-In ACM the pressure field's flux is the continuity flux. An observation with
-no compatible completed RHS omits the flux and force fields. Snapshot
-manifests identify the boundary file and, when available, the observation
-time and flux convention. The writer consumes prepared host fields and
-works identically in synchronous and asynchronous modes.
+Tangential projection precedes averaging, including on curved faces.
+In ACM the pressure component carries the continuity flux.
 
-An accepted snapshot uses the last finest spatial RHS of the committed
-attempt or an idle recomputation on the current accepted means. An active
-trial can supply fluxes to an internal snapshot only. Discard and restart
-retire the observation. A subsequent write reservation on the accepted means
-also invalidates their association with the previous flux. Output never
-evaluates another RHS to recover missing data.
+At accepted physical steps and steady updates the domain checks whether the
+last evaluation still represents the committed means, spatial publication,
+boundary time and incoming interface data. Every rank must agree. An
+implicit endpoint often qualifies. SSPRK3's last stage is at the midpoint
+and requires a fresh evaluation. A restart, rollback, changed state or new
+interface packet can also invalidate the observation.
 
-The volume and boundary state keep the saved state time. Boundary VTKHDF
-`FieldData` records `flux_evaluation_time`, `flux_trial`, `flux_stage`,
-`flux_coupled_stage` and `flux_iteration` when a Domain exports fluxes.
-Stage indices are zero-based. An iteration of -1 denotes a rate outside the
-nonlinear loop. For example, SSPRK3 saves the state at $t+\Delta t$ with
-stage 2 fluxes evaluated at $t+\Delta t/2$. The manifest's
-`facialFluxes.observationTime` records this evaluation time.
+When needed, the first consumer refreshes the face flux on the accepted
+means using idle trial and step-start storage. This can cost a halo
+exchange, gradient preparation and a face pass including interior faces.
+Finalized VR modes stay fixed. If only a warm guess is available it is
+finalized in temporary storage with zero sweeps. The observation skips
+volume sources, time integration and nonlinear corrections. The solver
+retains its means, reconstruction, limiter history and last residual.
+Force-only requests do not require a full facial-flux allocation.
+Repeated requests for the same publication share the result. Internal
+visualizations retain the current stage semantics.
+
+Boundary VTKHDF `FieldData` records `flux_evaluation_time`, `flux_trial`,
+`flux_stage`, `flux_coupled_stage` and `flux_iteration`. An iteration
+of -1 denotes an evaluation outside the nonlinear loop. The manifest's
+`facialFluxes.observationTime` records the sampled time. Capture runs before
+handoff to the asynchronous writer.
 
 ## Controls
 
@@ -144,6 +146,8 @@ output.historySegmentRows
 output.historyPrecision
 output.historyStateBounds
 output.boundaryFacialFluxes              # false by default
+output.immersedWall                     # physical wall with accepted visualization
+output.implicit.immersedWallInterval    # independent wall-only cadence, 0 disables
 output.implicit.consoleInterval
 output.implicit.historyInterval
 output.diagnostics.{perRank,level,maxBytes,rotatedFiles}
@@ -245,11 +249,11 @@ by actual accumulated weight, including during startup.
   adds `mean_energy_into_wall` and `var_energy_into_wall`. Energy into the wall
   is negative outward numerical energy flux per area. Interpret this as heat
   transfer only at a stationary impermeable wall with no other energy exchange.
-* The face sample uses the last finest RHS of the successful attempt. This is
-  an approximation for multistage integrators. For example, the last SSPRK3
-  evaluation is at the midpoint. Missing flux samples contribute no weight or
-  covered time. Exponential decay continues across gaps. Set `boundary` to
-  false for cell statistics alone.
+* Face samples use the same accepted endpoint as the volume sample.
+  Checkpoints identify this convention with `boundarySampling` set to
+  `acceptedEndpoint`. A legacy history with nonzero face coverage needs
+  `output.statistics.resetOnRestart=true` to start a new window. Empty
+  face histories and volume-only histories can resume unchanged.
 
 By default, accepted-step VTKHDF adds named fields alongside instantaneous
 values after the first sample. Set `output.statistics.includeInVisualization`
@@ -460,10 +464,11 @@ Other local or remote domains can be at a different iteration when a domain
 callback runs. For [fitted overset restart](../guides/cauchy_multidomain.md#solution-restart-shape)
 keep the simulation manifest and its geometry and solution parts together.
 
-[Moving immersed walls](CartesianImmersedWall.md#output-and-restart) require
-an accepted step for both checkpoints and visualization. Trial masks and
-the candidate tree are provisional. Startup and live steering enforce the
-same restriction. Internal history and console diagnostics remain available.
+[Immersed walls](CartesianImmersedWall.md#output-and-restart) require
+an accepted step for checkpoints and ordinary visualization. Trial masks
+and the candidate tree are provisional. Internal history, console diagnostics
+and the independent physical wall dump are available. DITR exports the
+endpoint iterate for the latter.
 
 An internal observer is a domain-quiescent callback, not a simulation-wide
 barrier. It flushes and broadcasts only that domain's CSV cursor on the domain

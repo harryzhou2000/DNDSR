@@ -504,11 +504,11 @@ namespace DNDS::Cauchy
             if (_config.Output().statistics.enabled)
             {
                 candidates.clear();
-                _controlReductions.LocalStage([&]
-                                              {
-                    for (auto &domain : _domains)
-                        if (domain)
-                            domain->RecordStatistics(previousTime); });
+                // Endpoint flux preparation may exchange halos collectively
+                // on each domain, even for one stale rank.
+                localPhase([&](index, Domain &domain)
+                           { domain.RecordStatistics(previousTime); },
+                           "accepted statistics");
             }
             return {};
         }

@@ -7,7 +7,10 @@
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "DNDS/Runtime/Array/ArrayIO.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
+#include <algorithm>
+#include <cmath>
 #include <fstream>
+#include <limits>
 
 namespace DNDS::Geom
 {
@@ -21,6 +24,7 @@ namespace DNDS::Geom
             std::vector<std::array<index, 1>> ids;
             std::vector<std::vector<index>> buckets;
             std::vector<index> totals;
+            real localSeamOffset = 0;
             context->LocalStage([&]
                                 {
                 buckets.resize(mpi.size);
@@ -31,6 +35,27 @@ namespace DNDS::Geom
                         const auto entry=selection.emplace(label,index(i));
                         DNDS_check_throw_info(entry.second || entry.first->second==index(i),"ambiguous archived wall selection");
                     }
+                struct Side { real lower, upper, seam; };
+                std::map<index, Side> sides;
+                if (wall.Symmetry())
+                {
+                    const auto labels = wall.CellLabels().Read();
+                    for (index cell = 0; cell < wall.Mesh().NumCell(); ++cell)
+                    {
+                        tSmallCoords coordinates;
+                        wall.Mesh().GetCoordsOnCell(cell, coordinates);
+                        Side side{std::numeric_limits<real>::infinity(), -std::numeric_limits<real>::infinity(), 0};
+                        for (index node = 0; node < coordinates.cols(); ++node)
+                        {
+                            const real d = wall.Symmetry()->Distance(coordinates.col(node));
+                            DNDS_check_throw_info(std::isfinite(d), "nonfinite archived wall symmetry distance");
+                            side.lower = std::min(side.lower, d);
+                            side.upper = std::max(side.upper, d);
+                            if (std::abs(d) <= wall.Symmetry()->tolerance) side.seam = std::max(side.seam, std::abs(d));
+                        }
+                        DNDS_check_throw_info(sides.emplace(labels.View()(cell, 1), side).second, "duplicate archived source primitive identity");
+                    }
+                }
                 for(index row=0;row<wall.Size();++row)
                 {
                     const auto record=wall.Primitive(row);
@@ -43,12 +68,30 @@ namespace DNDS::Geom
                             DNDS_check_throw_info(body<0 || body==it->second,"overlapping archived wall selections");
                             body=it->second;
                         }
+                    if (body >= 0 && wall.Symmetry())
+                    {
+                        DNDS_check_throw_info(record.sourceType != Elem::Quad4,
+                                              "archived symmetry requires original BAR2 or TRI3 facets");
+                        const auto side = sides.at(record.id - record.piece);
+                        const real tolerance = wall.Symmetry()->tolerance;
+                        DNDS_check_throw_info(!(side.lower < -tolerance && side.upper > tolerance) &&
+                                                  (side.lower < -tolerance || side.upper > tolerance),
+                                              "archived wall facet crosses or lies on the logical symmetry seam");
+                        if (side.upper <= tolerance) body = -1;
+                        else localSeamOffset = std::max(localSeamOffset, side.seam);
+                    }
                     DNDS_check_throw_info(record.bodyId==(body<0 ? -1 : wall.Bodies().at(body).id),"archive cell selection differs from metadata");
                     if(body>=0)++totals[body];
                     ids.push_back({record.id});
                     buckets[record.id%mpi.size].push_back(row);
                 } });
             MPI::AllreduceInPlace<MPI::Reduction::Sum, index>({totals.data(), totals.size()}, mpi.comm);
+            if (wall.Symmetry())
+            {
+                const auto globalSeamOffset = MPI::AllreduceValue<MPI::Reduction::Max>(localSeamOffset, mpi.comm);
+                DNDS_check_throw_info(globalSeamOffset == wall.Symmetry()->maximumSeamOffset,
+                                      "archived symmetry seam provenance differs from source coordinates");
+            }
             for (size_t i = 0; i < totals.size(); ++i)
                 DNDS_check_throw_info(totals[i] == wall.Bodies()[i].primitives, "archive body primitive count differs from metadata");
             const auto owned = Setup::ExchangeRecords(context, ids, std::move(buckets));

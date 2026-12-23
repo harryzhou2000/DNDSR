@@ -6,6 +6,7 @@
 namespace DNDS::Cauchy
 {
     class Simulation;
+    class PreparedImmersedWall;
     struct NonlinearSolveState;
     /** @brief Optional accepted-step and nonlinear parallel-HDF5 writer service.
      * @details Construction collectively validates MPI_THREAD_MULTIPLE and
@@ -31,9 +32,10 @@ namespace DNDS::Cauchy
         AsyncOutput(const AsyncOutput &) = delete;
         AsyncOutput &operator=(const AsyncOutput &) = delete;
         void Submit(Simulation &, const SimulationConfig &, const OutputPlan &, const std::string &token,
-                    bool checkpoint, bool visualization, Json outputController, Json snapshotManifest);
+                    bool checkpoint, bool visualization, Json outputController, Json snapshotManifest,
+                    std::shared_ptr<const PreparedImmersedWall> wall = {});
         void SubmitInternal(Simulation &, const SimulationConfig &, const OutputPlan &, index domain, const std::string &token,
-                            const NonlinearSolveState &, bool checkpoint, bool visualization, Json outputController, Json snapshotManifest);
+                            const NonlinearSolveState &, bool checkpoint, bool visualization, Json outputController, Json snapshotManifest, index wallSequence = 0);
         void Drain();
     };
 }

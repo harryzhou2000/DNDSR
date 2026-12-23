@@ -58,7 +58,7 @@ namespace DNDS::Cauchy
         return result;
     }
 
-    ImmersedWall::Array ImmersedWall::PrepareFaceSites(const FiniteVolume &volume)
+    ImmersedWall::Array ImmersedWall::PrepareFaceSites(const FiniteVolume &volume, bool centers)
     {
         const auto &geometry = volume.PreparedGeometry();
         const auto &settings = volume.Settings();
@@ -67,7 +67,7 @@ namespace DNDS::Cauchy
         Array result;
         volume.Metrics().Communication()->LocalStage([&]
                                                      {
-            const auto rows = modal ? volume.BoundaryPoints() : volume.BoundaryFaces();
+            const auto rows = modal && !centers ? volume.BoundaryPoints() : volume.BoundaryFaces();
             result = Array(Runtime::RowLayout::Dense(rows.size(),ShiftedWall::Width));
             const int dim = geometry.Dimension();
             auto output = result.Write();

@@ -108,10 +108,10 @@ namespace DNDS::Geom::ElementsGeometry
         /// +epsilon^2. Exact lexicographic signs select shared-edge/vertex
         /// ownership without numerical displacement or random retries. The
         /// same axis must be used for every primitive in one parity sum.
-        BoundaryRayContribution RayParity(const GeometryPoint &point, int dimension, unsigned axis = 0) const;
-        BoundaryRayContribution RayParity(const tPoint &point, int dimension, unsigned axis = 0) const
+        BoundaryRayContribution RayParity(const GeometryPoint &point, int dimension, unsigned axis = 0, int direction = 1) const;
+        BoundaryRayContribution RayParity(const tPoint &point, int dimension, unsigned axis = 0, int direction = 1) const
         {
-            return RayParity(GeometryPoint::FromCoordinates(point), dimension, axis);
+            return RayParity(GeometryPoint::FromCoordinates(point), dimension, axis, direction);
         }
     };
 }

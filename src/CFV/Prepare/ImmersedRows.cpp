@@ -94,11 +94,10 @@ namespace DNDS::CFV::Detail
         Append(storage, inverse);
         row.coupling = int(storage.size());
         Append(storage, inverse * right);
-        // Only isothermal walls require evaluating an input iterate at B.
-        // Store one basis row and gain per site, never a previous-sweep
-        // surrogate trace. Momentum targets are identically zero.
+        // Keep a basis and scalar gain for every no-slip site. Isothermal
+        // flow targets and resolved turbulence targets are state-dependent.
         row.sites = int(storage.size());
-        if (row.law == ImmersedLaw::Isothermal)
+        if (row.law != ImmersedLaw::Slip)
             for (const auto &s : sites)
             {
                 Append(storage, s.basis);

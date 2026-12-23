@@ -1332,10 +1332,11 @@ namespace DNDS::Geom::ElementsGeometry
             return 0;
         }
     }
-    BoundaryRayContribution PreparedBoundarySimplex::RayParity(const GeometryPoint &point, int dimension, unsigned axis) const
+    BoundaryRayContribution PreparedBoundarySimplex::RayParity(const GeometryPoint &point, int dimension, unsigned axis, int direction) const
     {
         DNDS_check_throw_info(_data && point._data, "boundary simplex or query point was moved");
         DNDS_check_throw_info(dimension == _data->count && axis < unsigned(dimension), "parity ray dimension or axis differs from boundary simplex");
+        DNDS_check_throw_info(direction == 1 || direction == -1, "parity ray direction must be +1 or -1");
         const auto &query = point._data->coordinates;
         if (dimension == 2)
         {
@@ -1357,7 +1358,7 @@ namespace DNDS::Geom::ElementsGeometry
             const std::array<Rational, 3> distanceNumerator{
                 denominator * (a[axis] - query[axis]) + delta[axis] * (query[transverse] - a[transverse]),
                 delta[axis], Rational(0)};
-            return {false, InfinitesimalSign(distanceNumerator) == (denominator > 0 ? 1 : -1)};
+            return {false, InfinitesimalSign(distanceNumerator) == direction * (denominator > 0 ? 1 : -1)};
         }
         const Rational denominator = _data->normal[axis];
         if (denominator == 0)
@@ -1377,7 +1378,7 @@ namespace DNDS::Geom::ElementsGeometry
             for (unsigned degree = 0; degree < 3; ++degree)
                 distanceNumerator[degree] += numerator[degree] * (_data->nodes[size_t(vertex)][axis] - query[axis]);
         }
-        return {false, InfinitesimalSign(distanceNumerator) == orientation};
+        return {false, InfinitesimalSign(distanceNumerator) == direction * orientation};
     }
 
     GeometryPoint GeometryPoint::FromCoordinates(const tPoint &point)

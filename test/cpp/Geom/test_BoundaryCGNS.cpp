@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Geom/IO/BoundaryCGNS.hpp"
+#include "Geom/Boundary/PreparedBoundaryQueries.hpp"
+#include "Geom/Cartesian/StaticMesh.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include <cgnslib.h>
 #include <hdf5.h>
@@ -47,7 +49,14 @@ namespace
         TriShell,
         WarpedQuads,
         RoundedQuad,
-        TinyShell
+        TinyShell,
+        SymmetricLines,
+        HalfLines,
+        NearHalfLines,
+        GapHalfLines,
+        OffPlaneHalfLines,
+        SymmetricTriangles,
+        CrossingSymmetricTriangles
     };
 
     void WriteFixture(const std::string &path, Kind kind)
@@ -55,7 +64,8 @@ namespace
         File file;
         CG(cg_open(path.c_str(), CG_MODE_WRITE, &file.value));
         const bool shell = kind == Kind::TriShell || kind == Kind::WarpedQuads ||
-                           kind == Kind::RoundedQuad || kind == Kind::TinyShell;
+                           kind == Kind::RoundedQuad || kind == Kind::TinyShell || kind == Kind::SymmetricTriangles ||
+                           kind == Kind::CrossingSymmetricTriangles;
         const int dimension = shell ? 3 : 2;
         int base;
         CG(cg_base_write(file.value, "Boundary", dimension - 1, dimension, &base));
@@ -91,6 +101,22 @@ namespace
                 CG(cg_boco_gridlocation_write(file.value, base, z, id, kind == Kind::VertexBC ? Vertex : CellCenter));
             }
         };
+        if (kind == Kind::SymmetricTriangles || kind == Kind::CrossingSymmetricTriangles)
+        {
+            // Octahedron, four triangles on either side of x=0.
+            zone("Shell", {{1, 0, 0}, {-1, 0, 0}, {kind == Kind::CrossingSymmetricTriangles ? -.02 : 0, 1, 0}, {0, 0, 1}, {0, -1, 0}, {0, 0, -1}}, TRI_3,
+                 {1, 3, 4, 1, 4, 5, 1, 5, 6, 1, 6, 3, 2, 4, 3, 2, 5, 4, 2, 6, 5, 2, 3, 6}, 3, {{"WallA", {1, 8}}});
+            return;
+        }
+        if (kind == Kind::SymmetricLines || kind == Kind::HalfLines || kind == Kind::NearHalfLines || kind == Kind::GapHalfLines || kind == Kind::OffPlaneHalfLines)
+        {
+            const double seam = kind == Kind::NearHalfLines ? .005 : (kind == Kind::GapHalfLines || kind == Kind::OffPlaneHalfLines) ? .02
+                                                                                                                                     : 0;
+            const std::vector<Point> points{{-1, 0, 0}, {seam, -1, 0}, {1, 0, 0}, {kind == Kind::OffPlaneHalfLines ? seam : -seam, 1, 0}};
+            const std::vector<cgsize_t> cells = kind == Kind::SymmetricLines ? std::vector<cgsize_t>{1, 2, 2, 3, 3, 4, 4, 1} : std::vector<cgsize_t>{2, 3, 3, 4};
+            zone("Shell", points, BAR_2, cells, 2, {{"WallA", {1, cgsize_t(cells.size() / 2)}}});
+            return;
+        }
         if (kind == Kind::TriShell || kind == Kind::TinyShell)
         {
             std::vector<Point> points{{0, 0, 3}, {1, 0, 3}, {0, 1, 3}, {0, 0, 4}};
@@ -588,6 +614,162 @@ TEST_CASE("Bare CGNS exact self-intersection sweep is opt-in")
     Fixture valid(mpi, Kind::Lines);
     options.walls = Options(mpi).walls;
     CHECK(G::ReadBoundaryCGNS(mpi, valid.path, options).Bodies().front().convex);
+}
+
+TEST_CASE("Logical half walls preserve original geometry and archive provenance")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    for (auto kind : {Kind::SymmetricLines, Kind::HalfLines, Kind::NearHalfLines, Kind::SymmetricTriangles})
+    {
+        const int dim = kind == Kind::SymmetricTriangles ? 3 : 2;
+        Fixture fixture(mpi, kind);
+        auto options = Options(mpi, dim);
+        options.walls[0].patches = {{-1, "WallA"}};
+        G::BoundarySymmetry plane;
+        plane.side = 0;
+        plane.inward = G::tPoint::UnitX();
+        plane.tolerance = .01;
+        options.symmetry = plane;
+        for (bool checked : {false, true})
+        {
+            options.checkSelfIntersections = checked;
+            const auto wall = G::ReadBoundaryCGNS(mpi, fixture.path, options);
+            REQUIRE(wall.Symmetry());
+            CHECK(wall.Symmetry()->side == 0);
+            CHECK(wall.Symmetry()->selfIntersectionChecked == checked);
+            CHECK(wall.Bodies().front().primitives == (dim == 2 ? 2 : 4));
+            CHECK(wall.Bodies().front().orientation == 1);
+            CHECK(wall.Symmetry()->maximumSeamOffset == doctest::Approx(kind == Kind::NearHalfLines ? .005 : 0));
+            const auto query = G::PreparedBoundaryQueries::Prepare(wall, wall.DistributionContext());
+            const auto p = G::ElementsGeometry::GeometryPoint::FromCoordinates(G::tPoint(.25, 0, 0));
+            CHECK(query.ClassifyPoints({{23, p, 0, 1}}).front() == G::BoundaryPointRelation::Inside);
+            if (kind == Kind::NearHalfLines)
+                for (I row = 0; row < wall.Size(); ++row)
+                    if (wall.Primitive(row).bodyId == 23)
+                        for (I node = 0; node < wall.Geometry(row).points.cols(); ++node)
+                        {
+                            const auto physical = wall.Geometry(row).points.col(node).eval();
+                            const auto logical = wall.PredicateGeometry(row).points.col(node).eval();
+                            if (std::abs(physical.x()) < .01)
+                            {
+                                CHECK(std::abs(physical.x()) == doctest::Approx(.005));
+                                CHECK(logical.x() == doctest::Approx(0));
+                            }
+                        }
+            const std::string archive = fixture.path + ".half.h5";
+            G::WriteBoundaryArchive(wall, archive);
+            const auto replay = G::ReadBoundaryArchive(mpi, archive, options);
+            REQUIRE(replay.Symmetry());
+            CHECK(replay.Symmetry()->maximumSeamOffset == wall.Symmetry()->maximumSeamOffset);
+            CHECK(replay.Bodies().front().primitives == wall.Bodies().front().primitives);
+            auto incompatible = options;
+            incompatible.symmetry->tolerance *= 2;
+            CHECK_THROWS(G::ReadBoundaryArchive(mpi, archive, incompatible));
+            if (!checked)
+            {
+                incompatible = options;
+                incompatible.checkSelfIntersections = true;
+                CHECK_THROWS(G::ReadBoundaryArchive(mpi, archive, incompatible));
+            }
+            MPI_Barrier(mpi.comm);
+            if (mpi.rank == 0)
+                std::filesystem::remove(archive);
+            MPI_Barrier(mpi.comm);
+        }
+        if (kind == Kind::SymmetricLines || kind == Kind::SymmetricTriangles)
+        {
+            options.symmetry->side = 1;
+            options.symmetry->inward = -G::tPoint::UnitX();
+            const auto wall = G::ReadBoundaryCGNS(mpi, fixture.path, options);
+            const auto query = G::PreparedBoundaryQueries::Prepare(wall, wall.DistributionContext());
+            const auto p = G::ElementsGeometry::GeometryPoint::FromCoordinates(G::tPoint(-.25, 0, 0));
+            CHECK(query.ClassifyPoints({{23, p, 0, -1}}).front() == G::BoundaryPointRelation::Inside);
+        }
+    }
+    for (auto kind : {Kind::GapHalfLines, Kind::OffPlaneHalfLines})
+    {
+        Fixture gap(mpi, kind);
+        auto options = Options(mpi);
+        options.walls[0].patches = {{-1, "WallA"}};
+        G::BoundarySymmetry plane;
+        plane.side = 0;
+        plane.inward = G::tPoint::UnitX();
+        plane.tolerance = .01;
+        options.symmetry = plane;
+        for (bool checked : {false, true})
+        {
+            options.checkSelfIntersections = checked;
+            CHECK_THROWS(G::ReadBoundaryCGNS(mpi, gap.path, options));
+        }
+    }
+    {
+        Fixture crossing(mpi, Kind::CrossingSymmetricTriangles);
+        auto options = Options(mpi, 3);
+        options.walls[0].patches = {{-1, "WallA"}};
+        G::BoundarySymmetry plane;
+        plane.side = 0;
+        plane.inward = G::tPoint::UnitX();
+        plane.tolerance = .01;
+        options.symmetry = plane;
+        for (bool checked : {false, true})
+        {
+            options.checkSelfIntersections = checked;
+            CHECK_THROWS(G::ReadBoundaryCGNS(mpi, crossing.path, options));
+        }
+    }
+    {
+        Fixture allSeam(mpi, Kind::Lines);
+        auto options = Options(mpi);
+        G::BoundarySymmetry plane;
+        plane.side = 0;
+        plane.inward = G::tPoint::UnitX();
+        plane.tolerance = .01;
+        options.symmetry = plane;
+        CHECK_THROWS(G::ReadBoundaryCGNS(mpi, allSeam.path, options));
+    }
+}
+
+TEST_CASE("Cartesian static preparation reuses an archived half wall")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    Fixture fixture(mpi, Kind::HalfLines);
+    auto context = DNDS::Runtime::CommunicationContext::Duplicate(mpi.comm);
+    G::CartesianInput::CartesianMeshSettings settings;
+    settings.origin = {0, -2, 0};
+    settings.side = 4;
+    settings.baseSize = .25;
+    settings.maximumLevel = 4;
+    settings.wall.file = fixture.path;
+    settings.wall.symmetrySide = 0;
+    settings.wall.symmetryTolerance = .01;
+    G::CartesianInput::CartesianWallBodySettings body;
+    body.id = 23;
+    body.zone = 24;
+    body.name = "half-body";
+    body.patches.push_back({-1, "WallA"});
+    settings.wall.bodies.push_back(body);
+    const auto first = G::Cartesian::BuildStaticMesh<2>(settings, context);
+    REQUIRE(first.wall);
+    REQUIRE(first.wall->Source().Symmetry());
+    const auto archive = fixture.path + ".dnds.h5";
+    G::WriteBoundaryArchive(first.wall->Source(), archive);
+    settings.wall.file = archive;
+    const auto replay = G::Cartesian::BuildStaticMesh<2>(settings, context);
+    const auto a = first.solid.AcquireRead(), b = replay.solid.AcquireRead();
+    REQUIRE(first.space.Cells().NumOwned() == replay.space.Cells().NumOwned());
+    I localHoles = 0;
+    for (I row = 0; row < first.space.Cells().NumOwned(); ++row)
+    {
+        CHECK(a.HostView().Record(row).kind == b.HostView().Record(row).kind);
+        localHoles += a.HostView().Record(row).kind == G::Cartesian::SolidCellKind::Hole;
+    }
+    I globalHoles = 0;
+    MPI_Allreduce(&localHoles, &globalHoles, 1, DNDS::DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
+    CHECK(globalHoles > 0);
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+        std::filesystem::remove(archive);
+    MPI_Barrier(mpi.comm);
 }
 
 TEST_CASE("Bare CGNS rejects unsupported and malformed input while reversed orientation remains bounded")

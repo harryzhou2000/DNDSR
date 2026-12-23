@@ -129,7 +129,7 @@ namespace DNDS::Cauchy::WallLoad
             }
             g[c] = gradient(q.cell, c, point);
         }
-        real pressure = state[3], mu = params.viscosity;
+        real pressure = state[3], mu = params.viscous && !q.slip ? params.viscosity : 0;
         Vector3 velocity{state[0], state[1], state[2]};
         std::array<Vector3, 3> du{g[0], g[1], g[2]};
         if (params.acm)
@@ -234,5 +234,5 @@ namespace DNDS::Cauchy::WallLoad
             result.invalid = 1;
         return result;
     }
-    Partial EvaluateDevice(Runtime::ExecutionContext, const Input &);
+    Partial EvaluateDevice(Runtime::ExecutionContext, const Input &, std::vector<Partial> *rows = nullptr);
 }

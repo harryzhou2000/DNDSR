@@ -244,7 +244,7 @@ namespace DNDS::Cauchy
         {
             return Json{{"samples", c.samples}, {"duration", c.duration}, {"weight", c.weight}, {"lastTime", c.last}};
         };
-        return {{"version", 1}, {"policy", Policy()}, {"volume", clock(_volumeClock)}, {"boundary", clock(_faceClock)}, {"lastStep", _lastStep}, {"lastFluxTime", _lastFlux.evaluationTime}, {"acm", _acm}, {"fluxTrial", _lastFlux.epoch.trial}, {"fluxStage", _lastFlux.epoch.stage}, {"fluxCoupledStage", _lastFlux.epoch.coupledStage}, {"fluxCouplingIteration", _lastFlux.epoch.couplingIteration}, {"fluxIteration", _lastFlux.iteration}};
+        return {{"version", 1}, {"policy", Policy()}, {"volume", clock(_volumeClock)}, {"boundary", clock(_faceClock)}, {"boundarySampling", "acceptedEndpoint"}, {"lastStep", _lastStep}, {"lastFluxTime", _lastFlux.evaluationTime}, {"acm", _acm}, {"fluxTrial", _lastFlux.epoch.trial}, {"fluxStage", _lastFlux.epoch.stage}, {"fluxCoupledStage", _lastFlux.epoch.coupledStage}, {"fluxCouplingIteration", _lastFlux.epoch.couplingIteration}, {"fluxIteration", _lastFlux.iteration}};
     }
 
     void TemporalStatistics::SnapshotVolume(StatisticsFrame &result) const
@@ -394,6 +394,9 @@ namespace DNDS::Cauchy
         auto saved = metadata.at("policy");
         if (!saved.contains("volume"))
             saved["volume"] = true;
+        DNDS_check_throw_info(metadata.at("boundary").at("samples") == 0 ||
+                                  metadata.value("boundarySampling", std::string{}) == "acceptedEndpoint",
+                              "old boundary statistics may contain stage fluxes; use output.statistics.resetOnRestart to reset both windows");
         DNDS_check_throw_info(metadata.at("version") == 1 && metadata.at("acm") == _acm &&
                                   nlohmann::json(saved) == nlohmann::json(Policy()),
                               "incompatible statistics checkpoint policy, use resetOnRestart to discard it");
@@ -489,6 +492,10 @@ namespace DNDS::Cauchy
     {
         const auto &fv = _problem.finiteVolume;
         DNDS_check_throw_info(fv.PreparedGeometry().IsCurrent(), "statistics require fixed mesh topology and hole mask");
+        const auto &settings = fv.Settings().statistics;
+        if (settings.boundary &&
+            std::min(_state.time, settings.endTime.value_or(_state.time)) > std::max(previousTime, settings.startTime))
+            EnsureEndpointFlux();
         const auto origin = fv.Settings().statistics.boundary ? VisualizationFluxOrigin(false) : std::nullopt;
         _statistics->Record(previousTime, _state.time, _state.epoch.acceptedStep, origin,
                             [&](OutputStaging &staging, auto &fields, auto &flux)

@@ -4,6 +4,7 @@
 #include "Geom/Cartesian/PreparedCartesianWall.hpp"
 #include "Geom/Cartesian/PreparedWallSizing.hpp"
 #include "Geom/IO/BoundaryCGNS.hpp"
+#include "LogicalSymmetryPlane.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include "Geom/Access/GeometryRows.hpp"
 #include <chrono>
@@ -201,7 +202,8 @@ namespace DNDS::Geom::Cartesian
     template Sizing::SizeField<3> RegionalSizing<3>(const CartesianInput::CartesianMeshSettings &, uint64_t);
 
     BoundaryGeometry ReadCartesianWallSource(int dim, const CartesianInput::CartesianWallSettings &settings,
-                                             const std::shared_ptr<Runtime::CommunicationContext> &context)
+                                             const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                             std::optional<BoundarySymmetry> symmetry)
     {
         Geom::BoundaryCGNSOptions options;
         context->LocalStage([&]
@@ -212,6 +214,8 @@ namespace DNDS::Geom::Cartesian
             options.distribution = settings.distribution == "metis" ? Geom::BoundaryDistribution::Metis : Geom::BoundaryDistribution::Even;
             options.repartition = settings.repartition;
             options.checkSelfIntersections = settings.checkSelfIntersections;
+            DNDS_check_throw_info(bool(symmetry) == (settings.symmetrySide >= 0), "missing or unexpected Cartesian wall symmetry plane");
+            options.symmetry = std::move(symmetry);
             for (const auto &input : settings.bodies)
             {
                 Geom::BoundaryWallSelection selection{input.id, input.name, {}};
@@ -226,9 +230,10 @@ namespace DNDS::Geom::Cartesian
     }
 
     PreparedBoundaryQueries ReadCartesianWall(int dim, const CartesianInput::CartesianWallSettings &settings,
-                                              const std::shared_ptr<Runtime::CommunicationContext> &context)
+                                              const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                              std::optional<BoundarySymmetry> symmetry)
     {
-        auto wall = ReadCartesianWallSource(dim, settings, context);
+        auto wall = ReadCartesianWallSource(dim, settings, context, std::move(symmetry));
         BoundaryQuerySettings queries;
         queries.maximumRequestsPerRound = size_t(settings.maximumRequestsPerRound);
         return PreparedBoundaryQueries::Prepare(std::move(wall), context, queries);
@@ -303,7 +308,8 @@ namespace DNDS::Geom::Cartesian
                         sizing.push_back({input.id, cap, input.band});
                     surfaceRules.push_back({input.id, cap > 0 ? cap : settings.baseSize, 0});
                 } });
-            boundary.emplace(ReadCartesianWall(dim, settings.wall, context));
+            boundary.emplace(ReadCartesianWall(dim, settings.wall, context,
+                                               settings.wall.symmetrySide < 0 ? std::optional<BoundarySymmetry>{} : std::optional<BoundarySymmetry>{LogicalSymmetryPlane::FromSettings(settings, dim).AsBoundarySymmetry()}));
             wall.emplace(boundary->Source());
             if (!sizing.empty())
                 sizingPreparation = PreparedWallSizing<dim>::Prepare(
@@ -460,7 +466,7 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     CartesianCellSpace<dim> UpdateAnalyticalSizing(const CartesianCellSpace<dim> &current,
                                                    const CartesianInput::CartesianMeshSettings &settings,
-                                                   const PreparedMeshSizing *passive, const SourceMotion &motion)
+                                                   const PreparedMeshSizing *passive, const SourceMotion &motion, bool solverPlacement)
     {
         const auto &mesh = current.Mesh();
         const auto &old = mesh.Topology();
@@ -515,9 +521,13 @@ namespace DNDS::Geom::Cartesian
             tree = PrepareSizeUpdate<dim>(old, mesh.Root(), field, 1, adaptation, {}, nullptr,
                                           {}, {}, nullptr, mesh.Periodic(), &contacts);
         const auto count = tree.OwnedCount();
-        const auto total = MPI::AllreduceValue<MPI::Reduction::Sum>(count, context->Communicator());
-        const auto peak = MPI::AllreduceValue<MPI::Reduction::Max>(count, context->Communicator());
-        const bool redistribute = peak > 1.1 * double(total) / tree.Size() + 1;
+        bool redistribute = false;
+        if (solverPlacement)
+        {
+            const auto total = MPI::AllreduceValue<MPI::Reduction::Sum>(count, context->Communicator());
+            const auto peak = MPI::AllreduceValue<MPI::Reduction::Max>(count, context->Communicator());
+            redistribute = peak > 1.1 * double(total) / tree.Size() + 1;
+        }
         if (redistribute)
         {
             const auto cuts = tree.WeightedCuts(std::vector<double>(size_t(count), 1));
@@ -534,8 +544,8 @@ namespace DNDS::Geom::Cartesian
                                                                             (redistribute || passive) ? nullptr : &contacts));
     }
 
-    template CartesianCellSpace<2> UpdateAnalyticalSizing<2>(const CartesianCellSpace<2> &, const CartesianInput::CartesianMeshSettings &, const PreparedMeshSizing *, const SourceMotion &);
-    template CartesianCellSpace<3> UpdateAnalyticalSizing<3>(const CartesianCellSpace<3> &, const CartesianInput::CartesianMeshSettings &, const PreparedMeshSizing *, const SourceMotion &);
+    template CartesianCellSpace<2> UpdateAnalyticalSizing<2>(const CartesianCellSpace<2> &, const CartesianInput::CartesianMeshSettings &, const PreparedMeshSizing *, const SourceMotion &, bool);
+    template CartesianCellSpace<3> UpdateAnalyticalSizing<3>(const CartesianCellSpace<3> &, const CartesianInput::CartesianMeshSettings &, const PreparedMeshSizing *, const SourceMotion &, bool);
     template StaticMesh<2> BuildStaticMesh<2>(const CartesianInput::CartesianMeshSettings &, const std::shared_ptr<Runtime::CommunicationContext> &, Diagnostics::SetupProgress, bool, const SourceMotion &, real);
     template StaticMesh<3> BuildStaticMesh<3>(const CartesianInput::CartesianMeshSettings &, const std::shared_ptr<Runtime::CommunicationContext> &, Diagnostics::SetupProgress, bool, const SourceMotion &, real);
 }

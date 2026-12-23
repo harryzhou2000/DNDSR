@@ -62,15 +62,21 @@ namespace DNDS::Cauchy
 
     ImmersedLoads ImmersedObservations::Measure(const FiniteVolume &fv, const CFV::DonorInputs &fields,
                                                 std::optional<index> body, const ImmersedColumnWorkspace *columns,
-                                                Runtime::ExecutionContext where) const
+                                                Runtime::ExecutionContext where, std::vector<ImmersedSiteObservation> *rows) const
     {
         const auto &context = fv.Metrics().Communication();
         const auto comm = context->Communicator();
-        Geom::Setup::AgreeControl(context, std::array<uint64_t, 2>{bool(body), uint64_t(body.value_or(0))});
+        Geom::Setup::AgreeControl(context, std::array<uint64_t, 3>{bool(body), uint64_t(body.value_or(0)), bool(rows)});
         ImmersedLoads loads;
+        if (rows)
+            rows->clear();
         const bool direct = fields.kind == CFV::DonorReconstruction::Gradient;
         const bool constant = fields.kind == CFV::DonorReconstruction::Constant;
-        const int width = fv.Equation().IsACM() ? 4 : 5;
+        // The coupled publication includes transported turbulence components.
+        // At a resolved no-slip wall eddy viscosity vanishes, so the physical
+        // traction and heat kernel needs only the leading flow components.
+        const auto &equation = fv.Equation();
+        const int width = (equation.IsACM() ? 4 : 5) + (equation.HasRANS() ? equation.RANS().ComponentNumber() : 0);
         const int modes = direct ? _basis.basis.dimension : _basis.basis.size - 1;
         context->LocalStage([&]
                             {
@@ -95,15 +101,43 @@ namespace DNDS::Cauchy
                                         matches ? matches->View<Rows>() : WallLoad::Read{},
                                         direct, constant, bool(body), body.value_or(0)};
             WallLoad::Partial total;
+            std::vector<WallLoad::Partial> captured;
 #ifdef DNDS_USE_CUDA
-            if(where.device.space==Runtime::MemorySpace::CUDA) total=WallLoad::EvaluateDevice(where,input);
+            if(where.device.space==Runtime::MemorySpace::CUDA) total=WallLoad::EvaluateDevice(where,input,rows ? &captured : nullptr);
             else
 #endif
             {
                 DNDS_check_throw_info(where.device==Runtime::Device::Host(),"unsupported physical observation placement");
-                for(index i=0;i<input.sites.size();++i) total.Add(WallLoad::Evaluate(input,i));
+                if (rows) captured.reserve(size_t(input.sites.size()));
+                for(index i=0;i<input.sites.size();++i)
+                {
+                    auto partial = WallLoad::Evaluate(input,i);
+                    total.Add(partial);
+                    if (rows) captured.push_back(partial);
+                }
             }
             DNDS_check_throw_info(!total.invalid,"invalid projected physical wall state or load");
+            if (rows)
+                for (size_t i = 0; i < captured.size(); ++i)
+                {
+                    if (!captured[i].loads.sites) continue;
+                    const auto &q = _sites[i];
+                    ImmersedSiteObservation row;
+                    row.body = q.body; row.primitive = q.primitive; row.site = q.site;
+                    row.ownerRank = q.ownerRank; row.ownerRow = q.ownerRow; row.zone = q.zone;
+                    std::copy(q.point.data(), q.point.data() + 3, row.point.begin());
+                    std::copy(q.normal.data(), q.normal.data() + 3, row.normal.begin());
+                    for (int d = 0; d < 3; ++d) row.pivot[d] = q.point[d] - q.arm[d];
+                    row.loads = captured[i].loads;
+                    const auto &bc = fv.Settings().boundaries.at(std::to_string(q.zone));
+                    const bool prescribedZero = !equation.Viscous() || bc.kind == "slipWall";
+                    row.shearAvailable = prescribedZero || (!constant && !row.loads.stateFallbacks);
+                    row.heatAvailable = !equation.IsACM() && (row.shearAvailable || bc.thermal != "isothermal" ||
+                                                             row.loads.equilibriumSites || row.loads.molecularSites);
+                    row.leakageAvailable = true;
+                    row.powerAvailable = true; // stationary wall
+                    rows->push_back(row);
+                }
             loads=total.loads;
             if(columns) loads.remoteStations=fv._data->immersedColumns->remote;
             if(!loads.sites)

@@ -772,7 +772,7 @@
               "enabled": {
                 "type": "boolean",
                 "default": false,
-                "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+                "description": "Immersed wall on a Cartesian domain. Stationary reconstruction supports CPU and CUDA, projected motion requires CPU."
               },
               "method": {
                 "type": "string",
@@ -793,6 +793,11 @@
                 "type": "number",
                 "default": 1e-13,
                 "description": "Absolute singular-value floor for scaled direct P1 wall fits"
+              },
+              "activeToInactiveWeight": {
+                "type": "number",
+                "default": 20.0,
+                "description": "SFC placement cost of an active center relative to an inactive leaf"
               },
               "motion": {
                 "type": "object",
@@ -1615,7 +1620,7 @@
                       "file": {
                         "type": "string",
                         "default": "",
-                        "description": "Closed 2D BAR2 lines or 3D TRI3/QUAD4 shell in CGNS or native wall HDF5"
+                        "description": "Closed wall, or selected half wall at a symmetry plane, in CGNS or native wall HDF5; symmetry requires BAR2/TRI3"
                       },
                       "distribution": {
                         "type": "string",
@@ -1635,6 +1640,16 @@
                         "type": "boolean",
                         "default": false,
                         "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
+                      },
+                      "symmetrySide": {
+                        "type": "integer",
+                        "default": -1,
+                        "description": "Logical root symmetry side: -1 disables, otherwise lower/upper sides in axis order"
+                      },
+                      "symmetryTolerance": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Explicit nonnegative seam tolerance in physical length units; zero uses roundoff allowance"
                       },
                       "readerRank": {
                         "type": "integer",
@@ -4690,7 +4705,7 @@
             "enabled": {
               "type": "boolean",
               "default": false,
-              "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+              "description": "Immersed wall on a Cartesian domain. Stationary reconstruction supports CPU and CUDA, projected motion requires CPU."
             },
             "method": {
               "type": "string",
@@ -4711,6 +4726,11 @@
               "type": "number",
               "default": 1e-13,
               "description": "Absolute singular-value floor for scaled direct P1 wall fits"
+            },
+            "activeToInactiveWeight": {
+              "type": "number",
+              "default": 20.0,
+              "description": "SFC placement cost of an active center relative to an inactive leaf"
             },
             "motion": {
               "type": "object",
@@ -5533,7 +5553,7 @@
                     "file": {
                       "type": "string",
                       "default": "",
-                      "description": "Closed 2D BAR2 lines or 3D TRI3/QUAD4 shell in CGNS or native wall HDF5"
+                      "description": "Closed wall, or selected half wall at a symmetry plane, in CGNS or native wall HDF5; symmetry requires BAR2/TRI3"
                     },
                     "distribution": {
                       "type": "string",
@@ -5553,6 +5573,16 @@
                       "type": "boolean",
                       "default": false,
                       "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
+                    },
+                    "symmetrySide": {
+                      "type": "integer",
+                      "default": -1,
+                      "description": "Logical root symmetry side: -1 disables, otherwise lower/upper sides in axis order"
+                    },
+                    "symmetryTolerance": {
+                      "type": "number",
+                      "default": 0.0,
+                      "description": "Explicit nonnegative seam tolerance in physical length units; zero uses roundoff allowance"
                     },
                     "readerRank": {
                       "type": "integer",
@@ -8633,7 +8663,7 @@
                   "enabled": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Center-based ghost extension for rigid walls on a CPU Cartesian domain"
+                    "description": "Immersed wall on a Cartesian domain. Stationary reconstruction supports CPU and CUDA, projected motion requires CPU."
                   },
                   "method": {
                     "type": "string",
@@ -8654,6 +8684,11 @@
                     "type": "number",
                     "default": 1e-13,
                     "description": "Absolute singular-value floor for scaled direct P1 wall fits"
+                  },
+                  "activeToInactiveWeight": {
+                    "type": "number",
+                    "default": 20.0,
+                    "description": "SFC placement cost of an active center relative to an inactive leaf"
                   },
                   "motion": {
                     "type": "object",
@@ -9476,7 +9511,7 @@
                           "file": {
                             "type": "string",
                             "default": "",
-                            "description": "Closed 2D BAR2 lines or 3D TRI3/QUAD4 shell in CGNS or native wall HDF5"
+                            "description": "Closed wall, or selected half wall at a symmetry plane, in CGNS or native wall HDF5; symmetry requires BAR2/TRI3"
                           },
                           "distribution": {
                             "type": "string",
@@ -9496,6 +9531,16 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
+                          },
+                          "symmetrySide": {
+                            "type": "integer",
+                            "default": -1,
+                            "description": "Logical root symmetry side: -1 disables, otherwise lower/upper sides in axis order"
+                          },
+                          "symmetryTolerance": {
+                            "type": "number",
+                            "default": 0.0,
+                            "description": "Explicit nonnegative seam tolerance in physical length units; zero uses roundoff allowance"
                           },
                           "readerRank": {
                             "type": "integer",
@@ -12458,6 +12503,11 @@
           "default": -1,
           "description": "Accepted-step visualization cadence; -1 inherits checkpointInterval and zero disables it"
         },
+        "immersedWall": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include physical immersed surface loads in accepted visualizations as a separate _ibm.vtkhdf file."
+        },
         "checkpointSnapshots": {
           "type": "array",
           "description": "Extra checkpoint locations independent of periodic cadence",
@@ -12705,6 +12755,11 @@
               "type": "integer",
               "default": -1,
               "description": "Nonlinear-iteration visualization cadence; -1 inherits checkpointInterval and zero disables it"
+            },
+            "immersedWallInterval": {
+              "type": "integer",
+              "default": 0,
+              "description": "Physical immersed-wall output every N nonlinear iterations. Zero disables it independently of accepted-step output."
             }
           }
         },

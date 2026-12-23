@@ -328,6 +328,7 @@ TEST_CASE("Boundary primitives reject unsupported and degenerate geometry withou
     const auto line = Simplex({{0, 0, 0}, {1, 0, 0}});
     CHECK_THROWS(line.RayParity(G::tPoint(0, 1, 0), 3));
     CHECK_THROWS(line.RayParity(G::tPoint(0, 1, 0), 2, 2));
+    CHECK_THROWS(line.RayParity(G::tPoint(0, 1, 0), 2, 0, 0));
     CHECK_THROWS(line.RayParity(G::tPoint(0, 1, 1), 2));
     CHECK_THROWS(Simplex({{0, 0, 1}, {1, 0, 1}}).RayParity(G::tPoint(0, 1, 0), 2));
     CHECK_THROWS(line.ClosestPoint(G::tPoint::Constant(std::numeric_limits<double>::quiet_NaN())));
@@ -336,6 +337,19 @@ TEST_CASE("Boundary primitives reject unsupported and degenerate geometry withou
     const Q::P1GeometryView borrowed(E::Line2, mutableLine.data(), 2);
     mutableLine(0, 0) = std::numeric_limits<double>::quiet_NaN();
     CHECK_THROWS(Q::PreparedBoundarySimplex::Prepare(borrowed));
+}
+
+TEST_CASE("Boundary parity supports both signed ray directions")
+{
+    const auto wall = Simplex({{0, -1, 0}, {0, 1, 0}});
+    CHECK(wall.RayParity(G::tPoint(-1, 0, 0), 2, 0, 1).crosses);
+    CHECK_FALSE(wall.RayParity(G::tPoint(-1, 0, 0), 2, 0, -1).crosses);
+    CHECK(wall.RayParity(G::tPoint(1, 0, 0), 2, 0, -1).crosses);
+    CHECK_FALSE(wall.RayParity(G::tPoint(1, 0, 0), 2, 0, 1).crosses);
+    CHECK(wall.RayParity(G::tPoint(0, 0, 0), 2, 0, -1).originOnSurface);
+    const auto triangle = Simplex({{0, -1, -1}, {0, 1, -1}, {0, 0, 1}});
+    CHECK(triangle.RayParity(G::tPoint(1, 0, 0), 3, 0, -1).crosses);
+    CHECK_FALSE(triangle.RayParity(G::tPoint(1, 0, 0), 3, 0, 1).crosses);
 }
 
 TEST_CASE("Contact-box diameters enclose exact lengths including underflow")

@@ -14,6 +14,7 @@
 #include "Cauchy/Implicit/NonlinearOperators.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
+#include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -714,6 +715,8 @@ namespace DNDS::Cauchy
     {
         if (zones.empty())
             return {};
+        if (!_stepClaim)
+            EnsureEndpointFlux();
         _execution.Synchronize();
         if (_immersed && _immersed->alternate && _state.stageGroup && _state.stageGroup->coupledStages == 1)
             return _immersed->alternate->volume.LastBoundaryFluxIntegrals(*_immersed->alternate->workspace, zones, _execution.ComputeStream());
@@ -758,7 +761,9 @@ namespace DNDS::Cauchy
         for (int zone : forceZones)
             if ((!wall || !wall->HasZone(zone)) && settings.boundaries.count(std::to_string(zone)))
                 other.push_back(zone);
-        if (available && !other.empty())
+        if (!other.empty() && !_stepClaim)
+            EnsureEndpointFlux(true);
+        if ((!_stepClaim || available) && !other.empty())
             force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, other, _execution.ComputeStream());
         if (wall)
         {
@@ -799,16 +804,82 @@ namespace DNDS::Cauchy
         OutputStaging staging;
         return CaptureVisualization(hdfDeflateLevel, staging);
     }
+    bool Domain::EndpointTraceCurrent() const
+    {
+        const auto &work = *_execution.workspace;
+        const auto &reconstruction = *_state.reconstruction;
+        if (!work.boundaryMomentumCurrent || !work.rhsState ||
+            !work.rhsState->Current(_state.trial, work.incoming, _state.time))
+            return false;
+        for (index f = 0; f < _state.accepted.PhysicalFieldNumber(); ++f)
+            if (_fluxMeanEpochs[f] != _state.accepted.PhysicalField(f).Owned().MutationEpoch())
+                return false;
+        if (!_observedWarmEpochs.empty())
+        {
+            if (!reconstruction.coefficients || reconstruction.FinalizedCurrent())
+                return false;
+            const auto &warm = reconstruction.WarmValues();
+            for (index f = 0; f < warm.PhysicalFieldNumber(); ++f)
+                if (_observedWarmEpochs[size_t(f)] != warm.PhysicalField(f).Owned().MutationEpoch())
+                    return false;
+            return true;
+        }
+        return !reconstruction.coefficients ||
+               (reconstruction.FinalizedCurrent() && work.rhsCoefficients &&
+                work.rhsCoefficients->Current(reconstruction.FinalizedValues()) &&
+                (!work.rhsUnlimitedViscousCoefficients ||
+                 work.rhsUnlimitedViscousCoefficients->Current(reconstruction.WarmValues())));
+    }
+
+    void Domain::PrepareEndpointOutput()
+    {
+        if (!_stepClaim && _execution.workspace->captureBoundaryFlux)
+            EnsureEndpointFlux();
+    }
+
+    void Domain::EnsureEndpointFlux(bool forceOnly)
+    {
+        auto &work = *_execution.workspace;
+        if (!forceOnly && !work.captureBoundaryFlux)
+            return;
+        const auto &fv = _problem.finiteVolume;
+        _execution.Synchronize();
+        const bool reusable = EndpointTraceCurrent() &&
+                              (!work.captureBoundaryFlux || (_acceptedFlux && work.boundaryFacialFluxCurrent &&
+                                                             _acceptedFlux->epoch.trial == _state.epoch.trial && _acceptedFlux->evaluationTime == _state.time));
+        if (fv.Reductions().Value<Runtime::Reduction::Min>(int(reusable)))
+            return;
+
+        // A retired attempt leaves its trial and step-start vectors idle.
+        // Both are reinitialized in BeginTrial. Keep residual and accepted
+        // storage untouched, even when the last rate is still observed.
+        auto claim = _trialSlot.Acquire();
+        _acceptedFlux.reset();
+        fv.Reductions().LocalStage([&]
+                                   {
+            EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(),
+                                        _state.trial, _state.accepted);
+            _execution.Synchronize(); });
+        fv.ObserveBoundary(_state.trial, _state.initial, *_state.reconstruction, work,
+                           _execution.Context(), _state.time);
+        PublishFluxOrigin(false);
+        if (!_state.reconstruction->FinalizedCurrent())
+        {
+            const auto &warm = _state.reconstruction->WarmValues();
+            for (index f = 0; f < warm.PhysicalFieldNumber(); ++f)
+                _observedWarmEpochs.push_back(warm.PhysicalField(f).Owned().MutationEpoch());
+        }
+    }
+
     void Domain::PublishFluxOrigin(bool fromTrial)
     {
+        _observedWarmEpochs.clear();
         if (fromTrial)
             _acceptedFlux = VisualizationFluxOrigin(true);
         else if (auto time = _problem.finiteVolume.LastBoundaryFluxTime(*_execution.workspace))
             _acceptedFlux = BoundaryFluxOrigin{_state.epoch, -1, *time};
-        // Stationary wall quadrature uses the published reconstruction even
-        // when the run does not save a numerical boundary-flux array.
-        if (!_acceptedFlux && !_problem.finiteVolume.Settings().immersedWall.Reconstructed())
-            return;
+        // Momentum-only and physical wall observations use the same epochs
+        // even when no full boundary-flux array is allocated.
         for (index f = 0; f < _state.accepted.PhysicalFieldNumber(); ++f)
             _fluxMeanEpochs[f] = _state.accepted.PhysicalField(f).Owned().MutationEpoch();
     }
@@ -825,15 +896,14 @@ namespace DNDS::Cauchy
                                                                    : _execution.implicit->State().iteration;
             return BoundaryFluxOrigin{_state.trialEpoch, iteration, *time};
         }
-        if (!_acceptedFlux || _acceptedFlux->epoch.trial != _state.epoch.trial || _acceptedFlux->evaluationTime != *time)
+        if (!_acceptedFlux || _acceptedFlux->epoch.trial != _state.epoch.trial ||
+            _acceptedFlux->evaluationTime != *time || *time != _state.time || !EndpointTraceCurrent())
             return {};
-        for (index f = 0; f < _state.accepted.PhysicalFieldNumber(); ++f)
-            if (_fluxMeanEpochs[f] != _state.accepted.PhysicalField(f).Owned().MutationEpoch())
-                return {};
         return _acceptedFlux;
     }
     PreparedVisualization Domain::CaptureVisualization(int hdfDeflateLevel, OutputStaging &staging)
     {
+        PrepareEndpointOutput();
         auto prepared = _problem.finiteVolume.PackVisualization(_state.accepted, *_state.reconstruction, *_execution.workspace, _state.time,
                                                                 hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
                                                                 _execution.ComputeStream(), staging, VisualizationFluxOrigin(false));

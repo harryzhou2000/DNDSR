@@ -9,6 +9,7 @@
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
+#include <algorithm>
 #include <limits>
 #include <cmath>
 #include <set>
@@ -242,6 +243,14 @@ namespace DNDS::Geom
                     data->centers.emplace(cell, center.first);
                     error = center.second;
                 }
+                if (data->symmetry && labels(cell, 5) >= 0)
+                {
+                    const auto body = std::find_if(data->bodies.begin(), data->bodies.end(),
+                                                   [&](const auto &b)
+                                                   { return b.id == labels(cell, 5); });
+                    DNDS_check_throw_info(body != data->bodies.end(), "missing symmetry wall body metadata");
+                    error = std::max(error, body->maximumRepresentationError);
+                }
                 const index first = labels(cell, 1);
                 DNDS_check_throw_info(first >= 0 && first <= data->globalPrimitives - pieces, "wall primitive ID out of range");
                 for (int piece = 0; piece < pieces; ++piece, ++row)
@@ -282,6 +291,8 @@ namespace DNDS::Geom
     index BoundaryGeometry::GlobalSourceElementCount() const { return _data->globalSourceElements; }
     const std::vector<BoundaryLabel> &BoundaryGeometry::Labels() const { return _data->labels; }
     const std::vector<BoundaryBody> &BoundaryGeometry::Bodies() const { return _data->bodies; }
+    const std::optional<BoundarySymmetry> &BoundaryGeometry::Symmetry() const { return _data->symmetry; }
+    bool BoundaryGeometry::SelfIntersectionChecked() const { return _data->selfIntersectionChecked; }
     BoundaryPrimitive BoundaryGeometry::Primitive(index row) const
     {
         DNDS_check_throw_info(row >= 0 && row < Size(), "boundary row outside snapshot");
@@ -304,6 +315,14 @@ namespace DNDS::Geom
         }
         else
             simplex.points = coords;
+        return simplex;
+    }
+    BoundarySimplex BoundaryGeometry::PredicateGeometry(index row) const
+    {
+        auto simplex = Geometry(row);
+        if (_data->symmetry && Primitive(row).bodyId >= 0)
+            for (index node = 0; node < simplex.points.cols(); ++node)
+                simplex.points.col(node) = _data->symmetry->Snap(simplex.points.col(node));
         return simplex;
     }
     const UnstructuredMesh &BoundaryGeometry::Mesh() const { return *_data->mesh; }
