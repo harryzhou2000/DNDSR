@@ -10,7 +10,7 @@ namespace DNDS::CFV
     template <int dim>
     struct CartesianPeriodicFrame
     {
-        Runtime::ArrayView<const uint32_t> faceKeys;
+        Geom::GeometryRows<uint32_t, dim + 2> faceKeys;
         std::array<std::array<real, 3>, dim> translations{};
         unsigned mask = 0;
 

@@ -3,6 +3,7 @@
 #include "CartesianGeometry.hpp"
 #include "PeriodicAxesPolicy.hpp"
 #include "Geom/Access/MeshView.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 
 namespace DNDS::Geom::Cartesian
 {
@@ -23,7 +24,7 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     struct CartesianCellMap
     {
-        const Runtime::ArrayView<const uint32_t> &cellKeys;
+        const GeometryRows<uint32_t, dim + 1> &cellKeys;
         const CartesianRoot<dim> &root;
         unsigned height;
         DNDS_HD_INLINE DyadicTree::DyadicNodeKey<dim> CellKey(index cell) const
@@ -64,8 +65,8 @@ namespace DNDS::Geom::Cartesian
         }
     };
 
-    DNDS_HD_INLINE FaceParentMap ReadFaceParentMap(const Runtime::ArrayView<const index> &faceCells,
-                                                   const Runtime::ArrayView<const uint8_t> &parentMaps,
+    DNDS_HD_INLINE FaceParentMap ReadFaceParentMap(const GeometryRows<index, 2> &faceCells,
+                                                   const GeometryRows<uint8_t, 4> &parentMaps,
                                                    index face, unsigned parentSlot)
     {
         DNDS_HD_assert(parentSlot < 2 && faceCells(face, parentSlot) != UnInitIndex);
@@ -78,25 +79,28 @@ namespace DNDS::Geom::Cartesian
     template <int dim>
     struct CartesianMeshKernelView
     {
-        Runtime::ArrayView<const uint32_t> cellKeys{}, faceKeys{};
-        Runtime::ArrayView<const index> cellFaces{}, faceCells{}, cellOwners{};
-        Runtime::ArrayView<const uint8_t> sideOffsets{}, parentMaps{};
-        Runtime::ArrayView<const int32_t> faceOwners{};
-        Runtime::ArrayView<const int8_t> normalSigns{};
-        Runtime::ArrayView<const ElemInfo> faceInfo{};
+        GeometryRows<uint32_t, dim + 1> cellKeys{};
+        GeometryRows<uint32_t, dim + 2> faceKeys{};
+        IncidenceRows<index> cellFaces{};
+        GeometryRows<index, 2> faceCells{}, cellOwners{};
+        GeometryRows<uint8_t, 2 * dim + 1> sideOffsets{};
+        GeometryRows<uint8_t, 4> parentMaps{};
+        GeometryRows<int32_t, 1> faceOwners{};
+        GeometryRows<int8_t, 1> normalSigns{};
+        GeometryRows<ElemInfo, 1> faceInfo{};
         CartesianRoot<dim> root;
         unsigned height = 0;
         index ownedCells = 0, localCells = 0, ownedFaces = 0, localFaces = 0;
         uint64_t generation = 0;
         const void *publicationIdentity = nullptr;
-        Runtime::ArrayView<const NodePeriodicBits> cellFaceBits{};
+        IncidenceRows<NodePeriodicBits> cellFaceBits{};
         PeriodicAxes<dim> periodic{};
         /// Compact numerical rows may be followed by geometry-only parents.
         bool projectedCells = false;
 
         /// Cell-only operators borrow just the numerical prefix. Geometric
         /// face parents after that prefix remain addressable by the mesh.
-        Runtime::ArrayView<const uint32_t> NumericalKeys() const
+        GeometryRows<uint32_t, dim + 1> NumericalKeys() const
         {
             auto keys = cellKeys;
             if (projectedCells)
@@ -136,8 +140,8 @@ namespace DNDS::Geom::Cartesian
         {
             CellFaceIncidenceView result;
             result.cellFaces.owned = cellFaces;
-            result.faceCells = SplitFaces(faceCells);
-            result.faceInfo = SplitFaces(faceInfo);
+            result.faceCells = SplitFaces(faceCells.DynamicView());
+            result.faceInfo = SplitFaces(faceInfo.DynamicView());
             result.periodic = periodic.Mask() != 0;
             if (result.periodic)
                 result.cellFaceBits.owned = cellFaceBits;

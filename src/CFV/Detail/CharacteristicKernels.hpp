@@ -38,7 +38,7 @@ namespace DNDS::CFV::Detail
     /// palette. Shared interior faces can be checked twice, without a face mask.
     struct CartesianCharacteristicFacesView
     {
-        Runtime::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> faces;
+        Geom::IncidenceRows<Geom::TreeOverset::ActiveFaceIncidence> faces;
         Runtime::ArrayView<const int32_t> policies;
         index mirrorColumn = 0;
         uint32_t mirrorMask = 0;

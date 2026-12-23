@@ -15,7 +15,7 @@ namespace DNDS::CFV
     {
         static constexpr int Dimension = dim;
         Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
-        Runtime::ArrayView<const real, false, Runtime::FixedRows<4>> faceRule, cellRule;
+        Geom::GeometryRows<real, 4, false> faceRule, cellRule;
         UniformQuadratureView<LocalIndex> facePoints, cellPoints;
         Geom::TreeOverset::ActiveCellFacesView activeFaces;
         bool hasFacePenaltyDistances = false;

@@ -126,10 +126,10 @@ namespace DNDS::Cauchy
         using Indices = Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
         Topology topology;
         Metric metric;
-        Runtime::ArrayView<const FaceRouting, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> routing;
-        Runtime::ArrayView<const LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<2>> columns;
+        Geom::GeometryRows<FaceRouting, 1> routing;
+        Geom::GeometryRows<LocalIndex, 2> columns;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> viscousDistance;
-        Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> jacobianOffsets, auxiliaryCellOffsets;
+        Geom::GeometryRows<CFV::LocalIndex, 1> jacobianOffsets, auxiliaryCellOffsets;
         Indices stencilFaces, auxiliaryCoreFaces, auxiliaryDependentFaces,
             rhsCoreFaces, rhsDependentFaces, auxiliaryCellFaces,
             coreCells, dependentCells, allCells, inactiveCells,
@@ -369,8 +369,8 @@ namespace DNDS::Cauchy
                 }
                 const auto fill = [&](auto &view)
                 {
-                    view.routing = routing.View<Runtime::FixedRows<1>>();
-                    view.columns = columns.View<Runtime::FixedRows<2>>();
+                    view.routing = Geom::ReadGeometryRows<1>(routing);
+                    view.columns = Geom::ReadGeometryRows<2>(columns);
                     if (distance)
                         view.viscousDistance = distance->View<Runtime::FixedRows<1>>();
                     view.quadratureBoundaryValues = s.quadratureBoundaryValues;
@@ -380,7 +380,7 @@ namespace DNDS::Cauchy
                         indices.push_back(array.Read({geometry.Device(), nullptr}));
                         return indices.back().View<Runtime::FixedRows<1>>();
                     };
-                    view.jacobianOffsets = incidence.View<Runtime::FixedRows<1>>();
+                    view.jacobianOffsets = Geom::ReadGeometryRows<1>(incidence);
                     view.stencilFaces = capture(s.stencilFaces);
                     view.auxiliaryCoreFaces = capture(s.auxiliaryCoreFaces);
                     view.auxiliaryDependentFaces = capture(s.auxiliaryDependentFaces);
@@ -441,7 +441,7 @@ namespace DNDS::Cauchy
         public:
             /// Source-specific operands borrow the same retained FV publication
             /// without enlarging the generic stencil/kernel descriptors.
-            Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> SolidRecords() const
+            Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1> SolidRecords() const
             {
                 DNDS_check_throw_info(_owner, "stencil read was moved or released");
                 return _owner->metric.SolidRecords();

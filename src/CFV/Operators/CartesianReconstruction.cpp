@@ -86,8 +86,8 @@ namespace DNDS::CFV::Detail
                     launchDescriptor.emplace(std::get<R::Array<CartesianReconstructionLaunchView<dim>>>(owner->Cartesian()->launchDescriptor).Read(context));
                     view.launchDescriptor = launchDescriptor->View();
                 }
-                view.radialParameters = radialParameters.View();
-                view.radialBoundaryWeights = radialBoundaryWeights.View();
+                view.radialParameters = Geom::ReadGeometryRows<1>(radialParameters);
+                view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(radialBoundaryWeights);
                 if (owner->Cartesian()->sweeps)
                 {
                     sweeps.emplace(owner->Cartesian()->sweeps->AcquireRead(context));
@@ -95,7 +95,7 @@ namespace DNDS::CFV::Detail
                     view.regular = owner->Cartesian()->sweeps->Regular();
                 }
                 std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(view.geometry.NumericalTopology());
-                view.boundaryFaces = boundaries.View();
+                view.boundaryFaces = Geom::ReadGeometryRows<1>(boundaries);
                 view.selected = selected.View();
                 view.all = region == ReconstructionRegion::All;
                 view.resetStatus = region != ReconstructionRegion::HaloDependent;
@@ -400,7 +400,7 @@ namespace DNDS::CFV::Detail
         DNDS_check_throw_info(coefficients.Owned().GetDevice() == data->metrics.Device(), "Cartesian commit device mismatch");
         Disjoint(coefficients.Owned(), work.temporary.Owned());
         std::shared_ptr<FiniteVolumeRead> retained;
-        R::ArrayView<const uint8_t> active;
+        Geom::GeometryRows<uint8_t, 1> active;
         const auto &sweeps = data->Cartesian()->sweeps;
         if (!sweeps || !sweeps->Regular().enabled)
         {
@@ -455,7 +455,7 @@ namespace DNDS::CFV::Detail
     }
 
 #ifndef DNDS_USE_CUDA
-    void LaunchCartesianCommit(R::ExecutionContext, R::ArrayView<const uint8_t>, R::ArrayView<const real>,
+    void LaunchCartesianCommit(R::ExecutionContext, Geom::GeometryRows<uint8_t, 1>, R::ArrayView<const real>,
                                R::ArrayView<real>, R::ArrayView<const int>)
     {
         DNDS_check_throw_info(false, "Cartesian CUDA reconstruction commit unavailable");

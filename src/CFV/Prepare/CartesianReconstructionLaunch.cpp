@@ -28,9 +28,9 @@ namespace DNDS::CFV::Detail
                 view.geometry = metric;
                 view.bank = bank.View();
                 if (sweep) view.sweep = sweep->View();
-                view.boundaryFaces = boundaries.View();
-                view.radialParameters = radial.View();
-                view.radialBoundaryWeights = weights.View();
+                view.boundaryFaces = Geom::ReadGeometryRows<1>(boundaries);
+                view.radialParameters = Geom::ReadGeometryRows<1>(radial);
+                view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(weights);
                 if (immersed) view.immersed = immersed->View();
                 const auto ranges = workers.template View<Runtime::FixedRows<1>>();
                 const auto order = positions.template View<Runtime::FixedRows<1>>();

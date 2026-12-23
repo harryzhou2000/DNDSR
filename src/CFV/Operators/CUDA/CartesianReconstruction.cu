@@ -39,7 +39,7 @@ namespace DNDS::CFV::Detail
             }
         };
 
-        __global__ void ValidatePenalty(R::ArrayView<const uint8_t> active, R::ArrayView<const real> target, R::ArrayView<const real> alpha, R::ArrayView<int> status)
+        __global__ void ValidatePenalty(Geom::GeometryRows<uint8_t, 1> active, R::ArrayView<const real> target, R::ArrayView<const real> alpha, R::ArrayView<int> status)
         {
             const index first = index(blockIdx.x) * blockDim.x + threadIdx.x;
             const index stride = index(gridDim.x) * blockDim.x;
@@ -75,7 +75,7 @@ namespace DNDS::CFV::Detail
                     atomicExch(&status(0, 0), 1);
             }
         }
-        __global__ void CommitActive(R::ArrayView<const uint8_t> active, R::ArrayView<const real> input,
+        __global__ void CommitActive(Geom::GeometryRows<uint8_t, 1> active, R::ArrayView<const real> input,
                                      R::ArrayView<real> output, R::ArrayView<const int> status)
         {
             if (status(0, 0))
@@ -245,7 +245,7 @@ namespace DNDS::CFV::Detail
                 R::CheckKernelArgumentBudget<decltype(view.geometry.activeFaces.active), decltype(view.target), decltype(view.alpha), decltype(status)>();
                 const auto &activity = view.geometry.activeFaces;
                 const bool full = activity.owned.RowCount() == activity.ownedCells;
-                const auto active = full ? R::ArrayView<const uint8_t>{} : activity.active;
+                const auto active = full ? Geom::GeometryRows<uint8_t, 1>{} : activity.active;
                 const unsigned blocks = unsigned(std::min<index>(2048, (view.target.RowCount() + 3) / 4));
                 ValidatePenalty<<<blocks, 128, 0, stream>>>(active, view.target, view.alpha, status);
             }
@@ -341,7 +341,7 @@ namespace DNDS::CFV::Detail
     {
         LaunchSweep(context, view, status);
     }
-    void LaunchCartesianCommit(R::ExecutionContext context, R::ArrayView<const uint8_t> active,
+    void LaunchCartesianCommit(R::ExecutionContext context, Geom::GeometryRows<uint8_t, 1> active,
                                R::ArrayView<const real> input, R::ArrayView<real> output, R::ArrayView<const int> status)
     {
         R::ValidateViewDevices(context.device, active, input, output, status);

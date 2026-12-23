@@ -15,7 +15,7 @@ namespace DNDS::Cauchy
     {
         Cells cells;
         Sampling sampling;
-        Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> solid;
+        Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1> solid;
         bool quadrature = false, reconstructed = false;
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return cells.IsActive(cell); }
         DNDS_DEVICE_CALLABLE real CellVolume(index cell) const { return cells.GetCellVol(cell); }

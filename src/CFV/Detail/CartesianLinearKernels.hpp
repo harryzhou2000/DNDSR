@@ -20,9 +20,9 @@ namespace DNDS::CFV::Detail
     {
         const CartesianFiniteVolumeView<dim> &geometry;
         const CartesianReconstructionBankView<dim> &bank;
-        const Runtime::ArrayView<const CartesianRadialReconstructionParameters> &radialParameters;
-        const Runtime::ArrayView<const real> &radialBoundaryWeights;
-        const Runtime::ArrayView<const LocalIndex> &boundaryFaces;
+        const Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> &radialParameters;
+        const Geom::GeometryRows<real, 4> &radialBoundaryWeights;
+        const Geom::GeometryRows<LocalIndex, 1> &boundaryFaces;
         const Runtime::PairReadView<real> &input;
         const Runtime::ArrayView<const real> &rhs, &boundary;
         const Runtime::ArrayView<real> &output;
@@ -203,9 +203,9 @@ namespace DNDS::CFV::Detail
         CartesianFiniteVolumeView<dim> geometry;
         Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
         CartesianReconstructionBankView<dim> bank;
-        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
-        Runtime::ArrayView<const real> radialBoundaryWeights;
-        Runtime::ArrayView<const LocalIndex> boundaryFaces;
+        Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> radialParameters;
+        Geom::GeometryRows<real, 4> radialBoundaryWeights;
+        Geom::GeometryRows<LocalIndex, 1> boundaryFaces;
         Runtime::PairReadView<real> input;
         Runtime::ArrayView<const real> rhs, boundary;
         Runtime::ArrayView<real> output;

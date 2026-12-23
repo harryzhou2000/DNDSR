@@ -47,13 +47,13 @@ namespace DNDS::CFV::Detail
                 std::get<CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(CartesianNumericalTopologyView<dim>{view.geometry.mesh, view.geometry.activeFaces});
                 view.bank = bank.View();
                 view.launchDescriptor = launchDescriptor.View();
-                view.radialParameters = radialParameters.View();
-                view.radialBoundaryWeights = radialBoundaryWeights.View();
+                view.radialParameters = Geom::ReadGeometryRows<1>(radialParameters);
+                view.radialBoundaryWeights = Geom::ReadGeometryRows<4>(radialBoundaryWeights);
                 view.nq = owner->Cartesian()->nq;
                 if (rhs)
                 {
                     boundaryFaces.emplace(owner->Cartesian()->boundaryFaces.Read(context));
-                    view.boundaryFaces = boundaryFaces->View();
+                    view.boundaryFaces = Geom::ReadGeometryRows<1>(*boundaryFaces);
                 }
             }
             void Complete(R::ExecutionContext context)
@@ -194,7 +194,7 @@ namespace DNDS::CFV::Detail
                     const auto recipe = source->Cartesian()->radialParameters.Read();
                     const auto palette = source->Cartesian()->radialBoundaryWeights.Read();
                     CartesianRadialReconstructionRow<dim> row;
-                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe.View()(0, 0), palette.View(), cell, true),
+                    DNDS_check_throw_info(row.PrepareCell(metric, bank, recipe.View()(0, 0), Geom::ReadGeometryRows<4>(palette), cell, true),
                         "radial Cartesian inverse diagnostics did not converge");
                     const auto &diagnostics = row.diagnostics;
                     result = {diagnostics.modes, diagnostics.rank, diagnostics.relativeCutoff,

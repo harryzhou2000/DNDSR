@@ -47,7 +47,7 @@ namespace DNDS::CFV
                   faceRule(data.faceRule.Read(context)), cellRule(data.cellRule.Read(context)) {}
             CartesianFiniteVolumeView<dim> View(const CartesianFiniteVolumeData<dim> &data) const
             {
-                return {mesh.View(), faceRule.View<R::FixedRows<4>>(), cellRule.View<R::FixedRows<4>>(), data.facePoints, data.cellPoints, active.View(), data.hasFacePenaltyDistances, data.axisymmetric};
+                return {mesh.View(), Geom::ReadGeometryRows<4, false>(faceRule), Geom::ReadGeometryRows<4, false>(cellRule), data.facePoints, data.cellPoints, active.View(), data.hasFacePenaltyDistances, data.axisymmetric};
             }
             void Complete(const R::Completion &completion)
             {
@@ -181,16 +181,16 @@ namespace DNDS::CFV
         DNDS_check_throw_info(_source->context.device == R::Device::Host(), "HostView requested from device FV metrics");
         return View();
     }
-    Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> FiniteVolumeRead::SolidRecords() const DNDS_LIFETIME_BOUND
+    Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1> FiniteVolumeRead::SolidRecords() const DNDS_LIFETIME_BOUND
     {
         CheckReadable();
-        return std::visit([](const auto &read) -> Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord>
+        return std::visit([](const auto &read) -> Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1>
                           {
             using Read = typename std::decay_t<decltype(read)>::element_type;
             if constexpr (std::is_same_v<Read, Detail::UnstructuredMetricRead>)
                 return {};
             else
-                return read->records.View(); }, _source->leases);
+                return Geom::ReadGeometryRows<1>(read->records); }, _source->leases);
     }
     void FiniteVolumeRead::Complete(R::Completion completion)
     {

@@ -21,9 +21,9 @@ namespace DNDS::CFV::Detail
         CartesianReconstructionBankView<dim> bank;
         CartesianSweepView sweep;
         ImmersedRowView immersed{};
-        Runtime::ArrayView<const LocalIndex> boundaryFaces;
-        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
-        Runtime::ArrayView<const real> radialBoundaryWeights;
+        Geom::GeometryRows<LocalIndex, 1> boundaryFaces;
+        Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> radialParameters;
+        Geom::GeometryRows<real, 4> radialBoundaryWeights;
         SpanView<const WorkerRowRanges> workers;
         SpanView<const LocalIndex> coreFirstPosition;
         index coreCount = 0;

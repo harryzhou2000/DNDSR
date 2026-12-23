@@ -13,8 +13,8 @@ namespace DNDS::CFV
     struct CartesianPointBasisView
     {
         CartesianPointGeometryView<dim> mesh;
-        Runtime::ArrayView<const Math::CartesianTaylorBasisParameters> parameters;
-        Runtime::ArrayView<const uint8_t> active;
+        Geom::GeometryRows<Math::CartesianTaylorBasisParameters, 1> parameters;
+        Geom::GeometryRows<uint8_t, 1> active;
         /// All quadrature derivatives on whole and split patches. Each row
         /// stores contiguous modes per derivative, shared by all levels.
         Runtime::ArrayView<const real> referenceFaceBasis;

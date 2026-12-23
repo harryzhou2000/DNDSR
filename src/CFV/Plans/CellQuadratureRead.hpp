@@ -61,8 +61,8 @@ namespace DNDS::CFV
     struct CartesianCellQuadratureView
     {
         CartesianCellGeometryView<dim> geometry;
-        Runtime::ArrayView<const real, false, Runtime::FixedRows<4>> rule;
-        Runtime::ArrayView<const uint8_t> active;
+        Geom::GeometryRows<real, 4, false> rule;
+        Geom::GeometryRows<uint8_t, 1> active;
         UniformQuadratureView<> layout;
         bool coordinates = false, weighted = false;
         DNDS_HD_INLINE index ParentCount() const { return layout.ParentCount(); }

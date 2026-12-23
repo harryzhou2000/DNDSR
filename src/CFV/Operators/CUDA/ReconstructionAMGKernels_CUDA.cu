@@ -22,7 +22,7 @@ namespace DNDS::CFV::Detail
                  work < output.RowCount() * components; work += index(gridDim.x) * blockDim.x)
                 geometry.template Defect<AllowRadial>(work / components, work % components, mean, input, boundary, output);
         }
-        __global__ void CartesianScatter(R::ArrayView<const uint8_t> active, Read input, Read packed, Write output,
+        __global__ void CartesianScatter(Geom::GeometryRows<uint8_t, 1> active, Read input, Read packed, Write output,
                                          index component, int modes)
         {
             for (index i = index(blockIdx.x) * blockDim.x + threadIdx.x; i < packed.RowCount(); i += index(gridDim.x) * blockDim.x)
@@ -127,7 +127,7 @@ namespace DNDS::CFV::Detail
                                                         R::ArrayView<const CartesianReconstructionAMGGeometry<3>>,
                                                         R::ArrayView<const real>, R::ArrayView<const real>, R::ArrayView<const real>, R::ArrayView<real>);
 
-    void ScatterCartesianReconstructionAMGComponent(R::ExecutionContext context, R::ArrayView<const uint8_t> active,
+    void ScatterCartesianReconstructionAMGComponent(R::ExecutionContext context, Geom::GeometryRows<uint8_t, 1> active,
                                                     R::ArrayView<const real> input, R::ArrayView<const real> packed,
                                                     R::ArrayView<real> output, index component, int modes)
     {

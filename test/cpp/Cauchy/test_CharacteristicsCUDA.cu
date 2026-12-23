@@ -133,7 +133,7 @@ TEST_CASE("CUDA analytic mean characteristics match CPU inverse and canonical pe
     const auto faceRead = df.Read(context);
     C::FiniteVolumeStencilView view;
     view.topology.faceCells = {cellRead.View<R::RowLayout>(), {}};
-    view.routing = routeRead.View<R::FixedRows<1>>();
+    view.routing = routeRead.View<R::FixedRows<1, 1>>();
     view.metric.faceMeanNorm = faceRead.View<R::FixedRows<3>>();
     view.metric.periodic = {codeRead.View<R::FixedRows<1>>(), parameterRead.View<R::FixedRows<1>>()};
     const auto publication = R::MetadataBuffer<C::FiniteVolumeStencilView>({view}).CopyTo(device, context);

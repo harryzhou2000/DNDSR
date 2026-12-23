@@ -249,10 +249,10 @@ namespace CauchyTest
             _view.metric.faceMeanNorm = Capture<DNDS::real, CompactR::FixedRows<3>>(_faceMeanNorm);
             _view.metric.faceArea = Capture<DNDS::real, CompactR::FixedRows<1>>(_faceArea);
             _view.metric.periodic = {Capture<uint8_t, CompactR::FixedRows<1>>(_codes), Capture<DNDS::CFV::FacePeriodicParameters, CompactR::FixedRows<1>>(_parameters)};
-            _view.routing = Capture<DNDS::Cauchy::FaceRouting, CompactR::FixedRows<1>>(_routing);
-            _view.columns = Capture<CauchySlot, CompactR::FixedRows<2>>(_columns);
+            _view.routing = Capture<DNDS::Cauchy::FaceRouting, CompactR::FixedRows<1, 1>>(_routing);
+            _view.columns = Capture<CauchySlot, CompactR::FixedRows<2, 2>>(_columns);
             _view.viscousDistance = Capture<DNDS::real, CompactR::FixedRows<1>>(_distances);
-            _view.jacobianOffsets = Capture<CFVSlot, CompactR::FixedRows<1>>(_incidenceOffsets);
+            _view.jacobianOffsets = Capture<CFVSlot, CompactR::FixedRows<1, 1>>(_incidenceOffsets);
             _view.stencilFaces = Capture<CauchySlot, CompactR::FixedRows<1>>(_active);
             _view.coreCells = Capture<CauchySlot, CompactR::FixedRows<1>>(_coreCells);
             _view.dependentCells = Capture<CauchySlot, CompactR::FixedRows<1>>(_dependentCells);

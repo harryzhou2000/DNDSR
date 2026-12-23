@@ -2,6 +2,7 @@
 
 #include "CFV/Plans/ImmersedConstraints.hpp"
 #include "DNDS/Runtime/Array/Array.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 
 namespace DNDS::CFV::Detail
 {
@@ -21,8 +22,8 @@ namespace DNDS::CFV::Detail
 
     struct ImmersedRowView
     {
-        Runtime::ArrayView<const ImmersedRow> rows;
-        Runtime::ArrayView<const real> maps;
+        Geom::GeometryRows<ImmersedRow, 1> rows;
+        Geom::IncidenceRows<real> maps;
         DNDS_HD_INLINE index Find(index cell) const
         {
             if (!rows.data)
@@ -54,7 +55,7 @@ namespace DNDS::CFV::Detail
             Runtime::Array<real>::ReadLease maps;
             Read(const ImmersedRows &owner, Runtime::ExecutionContext context)
                 : rows(owner.rows.Read(context)), maps(owner.maps.Read(context)) {}
-            ImmersedRowView View() const DNDS_LIFETIME_BOUND { return {rows.View(), maps.View()}; }
+            ImmersedRowView View() const DNDS_LIFETIME_BOUND { return {Geom::ReadGeometryRows<1>(rows), Geom::ReadIncidenceRows(maps)}; }
             void Complete(const Runtime::Completion &done)
             {
                 rows.Complete(done);

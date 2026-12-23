@@ -53,9 +53,9 @@ namespace DNDS::Cauchy
         const auto binding = EquationArrayOperands::AddInput(state, inputs);
         R::SubmitArrayBatch(engine, stream, [binding, equation, pool, species, geometry](auto context, auto input, auto, auto output, auto status)
                             {
-                                R::ArrayView<const uint8_t> active;
+                                Geom::GeometryRows<uint8_t, 1> active;
                                 if (geometry)
-                                    active = geometry->VisitCells([device = context.device](auto cells) -> R::ArrayView<const uint8_t>
+                                    active = geometry->VisitCells([device = context.device](auto cells) -> Geom::GeometryRows<uint8_t, 1>
                                                                   {
                                         if constexpr (std::is_same_v<decltype(cells), CFV::StoredFiniteVolumeCellView>)
                                         {

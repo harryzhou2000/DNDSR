@@ -261,7 +261,7 @@ namespace DNDS::CFV
         /// Borrow the existing Cartesian solid classification in this read's
         /// address space. Empty for unstructured geometry. These records are
         /// separate from numerical metric descriptors and owned by Geom.
-        Runtime::ArrayView<const Geom::Cartesian::SolidCellRecord> SolidRecords() const DNDS_LIFETIME_BOUND;
+        Geom::GeometryRows<Geom::Cartesian::SolidCellRecord, 1> SolidRecords() const DNDS_LIFETIME_BOUND;
         /// Select a concrete CPU/CUDA metric provider once before submitting
         /// the operator. The borrowed view and retained scope have one lifetime.
         template <class F>

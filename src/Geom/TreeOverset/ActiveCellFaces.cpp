@@ -254,7 +254,7 @@ namespace DNDS::Geom::TreeOverset
     ActiveCellFacesView ActiveCellFaces::Read::View() const
     {
         DNDS_check_throw_info(_state && !_completed, "active-face read was moved or sealed");
-        return {_active.View(), _owned.View(), _faces.View(), _receivers.View(),
+        return {ReadGeometryRows<1>(_active), ReadGeometryRows<1>(_owned), ReadIncidenceRows(_faces), ReadGeometryRows<1>(_receivers),
                 _state->cells.NumOwned(), _state->cells.NumLocal(), _state->identity.get()};
     }
     ActiveCellFacesView ActiveCellFaces::Read::HostView() const

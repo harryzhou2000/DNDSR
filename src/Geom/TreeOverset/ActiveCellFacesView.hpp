@@ -1,6 +1,6 @@
 #pragma once
 
-#include "DNDS/Runtime/Array/ArrayView.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -38,10 +38,10 @@ namespace DNDS::Geom::TreeOverset
     /// the compact active list and receivers. Retain the owner read scope.
     struct ActiveCellFacesView
     {
-        Runtime::ArrayView<const uint8_t> active;
-        Runtime::ArrayView<const index> owned;
-        Runtime::ArrayView<const ActiveFaceIncidence> faces;
-        Runtime::ArrayView<const ActiveFaceReceiver> receivers;
+        GeometryRows<uint8_t, 1> active;
+        GeometryRows<index, 1> owned;
+        IncidenceRows<ActiveFaceIncidence> faces;
+        GeometryRows<ActiveFaceReceiver, 1> receivers;
         index ownedCells = 0, localCells = 0;
         const void *publicationIdentity = nullptr;
         DNDS_HD_INLINE bool IsActive(index localCell) const { return localCell >= 0 && localCell < localCells && active(localCell, 0) != 0; }

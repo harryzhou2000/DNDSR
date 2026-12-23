@@ -22,8 +22,8 @@ namespace DNDS::Cauchy
     template <int dim>
     struct CartesianBoundaryNormalView
     {
-        Runtime::ArrayView<const uint32_t> faceKeys;
-        Runtime::ArrayView<const int8_t> normalSigns;
+        Geom::GeometryRows<uint32_t, dim + 2> faceKeys;
+        Geom::GeometryRows<int8_t, 1> normalSigns;
         Geom::Cartesian::CartesianRoot<dim> root;
         void ValidateDevice(Runtime::Device device) const
         {

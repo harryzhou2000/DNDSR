@@ -81,13 +81,14 @@ namespace DNDS::CFV
                             }
                         }
                         const auto palette = payload->radialBoundaryWeights.Read();
+                        const auto weights = Geom::ReadGeometryRows<4>(palette);
                         const bool needsOperator = capabilities.sweeps || capabilities.linearSystem ||
                             capabilities.localPreconditioner || capabilities.inverseDiagnostics;
                         for (index cell = 0; needsOperator && cell < mesh.ownedCells; ++cell)
                             if (topology.IsActive(cell))
                             {
                                 Detail::CartesianRadialReconstructionRow<dim> row;
-                                DNDS_check_throw_info(row.PrepareCell(metric, shared.View(), recipe, palette.View(), cell,
+                                DNDS_check_throw_info(row.PrepareCell(metric, shared.View(), recipe, weights, cell,
                                     capabilities.sweeps || capabilities.localPreconditioner || capabilities.inverseDiagnostics),
                                     "radial Cartesian reconstruction has an invalid/nonconvergent physical operator");
                             }
@@ -134,6 +135,8 @@ namespace DNDS::CFV
                         summary.cells = 0;
                         const auto radialRecipe = payload->radialParameters.Read();
                         const auto radialPalette = payload->radialBoundaryWeights.Read();
+                        const auto recipes = Geom::ReadGeometryRows<1>(radialRecipe);
+                        const auto weights = Geom::ReadGeometryRows<4>(radialPalette);
                         for (index cell = 0; cell < mesh.ownedCells; ++cell)
                         {
                             if (!topology.IsActive(cell)) continue;
@@ -142,7 +145,7 @@ namespace DNDS::CFV
                             if (metric.axisymmetric)
                             {
                                 Detail::CartesianRadialReconstructionRow<dim> row;
-                                DNDS_check_throw_info(row.PrepareCell(metric, view, radialRecipe.View()(0, 0), radialPalette.View(), cell, true),
+                                DNDS_check_throw_info(row.PrepareCell(metric, view, recipes(0, 0), weights, cell, true),
                                     "radial Cartesian inverse diagnostics did not converge");
                                 const auto &diagnostics = row.diagnostics;
                                 spectrum = {diagnostics.modes, diagnostics.rank, diagnostics.relativeCutoff,

@@ -75,13 +75,13 @@ namespace DNDS::Geom::Cartesian
                 auto view = _mesh.View();
                 if (_keys)
                 {
-                    view.cellKeys = _keys->View();
-                    view.cellOwners = _owners->View();
-                    view.cellFaces = _faces->View();
-                    view.faceCells = _faceCells->View();
-                    view.sideOffsets = _offsets->View();
+                    view.cellKeys = ReadGeometryRows<dim + 1>(*_keys);
+                    view.cellOwners = ReadGeometryRows<2>(*_owners);
+                    view.cellFaces = ReadIncidenceRows(*_faces);
+                    view.faceCells = ReadGeometryRows<2>(*_faceCells);
+                    view.sideOffsets = ReadGeometryRows<2 * dim + 1>(*_offsets);
                     if (_bits)
-                        view.cellFaceBits = _bits->View();
+                        view.cellFaceBits = ReadIncidenceRows(*_bits);
                     view.ownedCells = _state->numbering.Cells().NumOwned();
                     view.localCells = _state->numbering.Cells().NumLocal();
                     view.publicationIdentity = _state->numbering.Publication().get();

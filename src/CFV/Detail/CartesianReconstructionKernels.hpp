@@ -39,9 +39,9 @@ namespace DNDS::CFV::Detail
         const CartesianReconstructionBankView<dim> &bank;
         const CartesianSweepView &sweep;
         const ImmersedRowView &immersed;
-        const Runtime::ArrayView<const CartesianRadialReconstructionParameters> &radialParameters;
-        const Runtime::ArrayView<const real> &radialBoundaryWeights;
-        const Runtime::ArrayView<const LocalIndex> &boundaryFaces;
+        const Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> &radialParameters;
+        const Geom::GeometryRows<real, 4> &radialBoundaryWeights;
+        const Geom::GeometryRows<LocalIndex, 1> &boundaryFaces;
         const SpanView<const WorkerRowRanges> &workers;
         const SpanView<const LocalIndex> &coreFirstPosition;
         const Runtime::ArrayView<const index> &selected;
@@ -278,9 +278,9 @@ namespace DNDS::CFV::Detail
         ImmersedRowView immersed{};
         CartesianRegularSweep regular;
         Runtime::ArrayView<const CartesianReconstructionLaunchView<dim>> launchDescriptor;
-        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
-        Runtime::ArrayView<const real> radialBoundaryWeights;
-        Runtime::ArrayView<const LocalIndex> boundaryFaces;
+        Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> radialParameters;
+        Geom::GeometryRows<real, 4> radialBoundaryWeights;
+        Geom::GeometryRows<LocalIndex, 1> boundaryFaces;
         Runtime::ArrayView<const index> selected;
         Runtime::PairReadView<real> mean, coefficients;
         Runtime::ArrayView<const real> boundary, target, alpha;
@@ -348,7 +348,7 @@ namespace DNDS::CFV::Detail
 
     void LaunchCartesianSweep(Runtime::ExecutionContext, CartesianReconstructionKernelView<2>, Runtime::ArrayView<int>);
     void LaunchCartesianSweep(Runtime::ExecutionContext, CartesianReconstructionKernelView<3>, Runtime::ArrayView<int>);
-    void LaunchCartesianCommit(Runtime::ExecutionContext, Runtime::ArrayView<const uint8_t>, Runtime::ArrayView<const real>,
+    void LaunchCartesianCommit(Runtime::ExecutionContext, Geom::GeometryRows<uint8_t, 1>, Runtime::ArrayView<const real>,
                                Runtime::ArrayView<real>, Runtime::ArrayView<const int>);
     void LaunchCartesianSample(Runtime::ExecutionContext, CartesianReconstructionSampleView<2>, Runtime::ArrayView<const index>,
                                Runtime::ArrayView<const real>, int, bool, Runtime::ArrayView<int>);

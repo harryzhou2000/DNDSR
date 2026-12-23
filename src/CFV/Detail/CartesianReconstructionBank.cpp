@@ -348,7 +348,7 @@ namespace DNDS::CFV::Detail
         }
         const auto zoneRead = zoneTable.Read();
         View encoder;
-        encoder.boundaryZones = zoneRead.View();
+        encoder.boundaryZones = Geom::ReadGeometryRows<3>(zoneRead);
         encoder.activityIdentity = topology.implicitAllActive ? nullptr : topology.activeFaces.publicationIdentity;
 
         struct Requested
@@ -767,11 +767,11 @@ namespace DNDS::CFV::Detail
     {
         _view.lookup = _lookup.View();
         _view.levelInteractions = _levelInteractions.View();
-        _view.boundaryZones = _boundaryZones.View();
+        _view.boundaryZones = Geom::ReadGeometryRows<3>(_boundaryZones);
         _view.matrix = _matrix.View();
         _view.inverse = _inverse.View();
         _view.coupling = _coupling.View();
-        _view.rule = _rule.View();
+        _view.rule = Geom::ReadGeometryRows<4>(_rule);
         _view.secondary = _secondary.View();
         _view.levelFactors = _levelFactors.View();
         _view.basis = _state->basis;

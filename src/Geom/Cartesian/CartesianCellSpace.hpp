@@ -7,7 +7,7 @@ namespace DNDS::Geom::Cartesian
 {
     struct CellActivityView
     {
-        Runtime::ArrayView<const uint8_t> flags;
+        GeometryRows<uint8_t, 1> flags;
         const void *publicationIdentity = nullptr;
         DNDS_DEVICE_CALLABLE bool IsActive(index ownedCell) const { return flags(ownedCell, 0) != 0; }
         void ValidateDevice(Runtime::Device device) const
@@ -72,7 +72,7 @@ namespace DNDS::Geom::Cartesian
             CellActivityView View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_completed, "activity read was moved or sealed");
-                return {_values.View(), _state->identity.get()};
+                return {ReadGeometryRows<1>(_values), _state->identity.get()};
             }
             CellActivityView HostView() const DNDS_LIFETIME_BOUND
             {

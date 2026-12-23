@@ -252,8 +252,23 @@ TEST_CASE("Empty solids preserve all cells and uncertainty never removes cells o
     CHECK(allHole.Faces().NumActiveOwned() == 0);
     CHECK(allHole.Faces().NumReceivers() == 0);
     const auto holes = allHole.ReadRecords();
+    const auto meshRead = space.Mesh().AcquireRead();
+    const auto solidRead = allHole.AcquireRead();
+    const auto meshView = meshRead.View();
+    const auto solidView = solidRead.View();
+    CHECK_NOTHROW(meshView.ValidateDevice(R::Device::Host()));
+    CHECK_NOTHROW(solidView.ValidateDevice(R::Device::Host()));
+    CHECK(solidView.records.RowCount() == space.Cells().NumLocal());
+    CHECK(solidView.activity.flags.RowCount() == space.Cells().NumOwned());
+    CHECK(solidView.faces.faces.RowCount() == space.Cells().NumOwned());
+    CHECK(solidView.faces.owned.RowCount() == 0);
+    CHECK_FALSE(solidView.faces.IsActive(space.Cells().NumLocal()));
     for (I row = 0; row < space.Cells().NumOwned(); ++row)
+    {
         CHECK(holes.View()(row, 0).Chi() == 0);
+        CHECK_FALSE(solidView.faces.IsActive(row));
+        CHECK(solidView.faces.CellFaces(row).empty());
+    }
 }
 
 TEST_CASE("Solid certificate support and collective body definitions reject inconsistent setup")

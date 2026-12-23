@@ -10,7 +10,7 @@ namespace DNDS::CFV
     template <int dim>
     struct CartesianCellGeometryView
     {
-        Runtime::ArrayView<const uint32_t> keys;
+        Geom::GeometryRows<uint32_t, dim + 1> keys;
         Geom::Cartesian::CartesianRoot<dim> root;
         unsigned height = 0;
         index ownedCells = 0, localCells = 0;

@@ -39,10 +39,10 @@ namespace DNDS::CFV::Detail
                     immersed.emplace(*owner->immersed, context);
                     view.immersed = immersed->View();
                 }
-                view.signatures = signatures.View();
-                view.weights = weights.View();
-                view.boundaryFaces = boundaries.View();
-                view.boundaryPolicies = policies.View();
+                view.signatures = Geom::ReadGeometryRows<CartesianGradientView<dim>::KeyWidth>(signatures);
+                view.weights = Geom::ReadGeometryRows<3 * CartesianGradientView<dim>::Capacity>(weights);
+                view.boundaryFaces = Geom::ReadGeometryRows<3>(boundaries);
+                view.boundaryPolicies = Geom::ReadGeometryRows<2>(policies);
                 view.inverseAxes = owner->inverseAxes;
                 view.identityAxes = owner->identityAxes;
                 view.axisymmetric = owner->axisymmetric;

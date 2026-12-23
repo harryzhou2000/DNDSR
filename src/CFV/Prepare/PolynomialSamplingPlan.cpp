@@ -58,7 +58,7 @@ namespace DNDS::CFV
             // captured publication has host geometry even for resident input
             // plans, so reject solid donors before publishing any sampler.
             auto hostBasis = std::get<CartesianPublication>(_backend)->AcquireRead(R::ExecutionContext::Host());
-            R::ArrayView<const uint8_t> active;
+            Geom::GeometryRows<uint8_t, 1> active;
             hostBasis.VisitTyped([&](const auto &basis)
                                  { active = basis.active; });
             IndexBounds::Add<LocalIndex>(_cellSpace.NumOwned(), _cellSpace.NumGhost(), "CFV sampling cells");

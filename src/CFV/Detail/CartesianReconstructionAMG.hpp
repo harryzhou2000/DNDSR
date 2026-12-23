@@ -12,10 +12,10 @@ namespace DNDS::CFV::Detail
     {
         CartesianNumericalTopologyView<dim> topology;
         CartesianReconstructionBankView<dim> bank;
-        Runtime::ArrayView<const LocalIndex> boundaryFaces;
+        Geom::GeometryRows<LocalIndex, 1> boundaryFaces;
         CartesianFiniteVolumeView<dim> metric;
-        Runtime::ArrayView<const CartesianRadialReconstructionParameters> radialParameters;
-        Runtime::ArrayView<const real> radialBoundaryWeights;
+        Geom::GeometryRows<CartesianRadialReconstructionParameters, 1> radialParameters;
+        Geom::GeometryRows<real, 4> radialBoundaryWeights;
 
         void ValidateDevice(Runtime::Device device) const
         {

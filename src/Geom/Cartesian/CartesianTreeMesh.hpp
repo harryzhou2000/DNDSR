@@ -86,11 +86,12 @@ namespace DNDS::Geom::Cartesian
             CartesianMeshKernelView<dim> View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_completed, "Cartesian read was moved or sealed");
-                return {_cells.View(), _faces.View(), _cellFaces.View(), _faceCells.View(), _cellOwners.View(),
-                        _sideOffsets.View(), _parentMaps.View(), _faceOwners.View(), _normalSigns.View(), _faceInfo.View(),
+                return {ReadGeometryRows<dim + 1>(_cells), ReadGeometryRows<dim + 2>(_faces), ReadIncidenceRows(_cellFaces),
+                        ReadGeometryRows<2>(_faceCells), ReadGeometryRows<2>(_cellOwners), ReadGeometryRows<2 * dim + 1>(_sideOffsets),
+                        ReadGeometryRows<4>(_parentMaps), ReadGeometryRows<1>(_faceOwners), ReadGeometryRows<1>(_normalSigns), ReadGeometryRows<1>(_faceInfo),
                         _state->root, _state->tree.Topology().Height(), _state->tree.OwnedCount(),
                         _state->cells.RowCount(), _state->ownedFaces, _state->faces.RowCount(), _state->tree.Generation(), _state->identity.get(),
-                        _cellFaceBits ? _cellFaceBits->View() : Runtime::ArrayView<const NodePeriodicBits>{}, _state->periodic};
+                        _cellFaceBits ? ReadIncidenceRows(*_cellFaceBits) : IncidenceRows<NodePeriodicBits>{}, _state->periodic};
             }
             CartesianMeshView<dim> HostView() const DNDS_LIFETIME_BOUND
             {

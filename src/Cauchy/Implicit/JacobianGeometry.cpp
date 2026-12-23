@@ -42,12 +42,12 @@ namespace DNDS::Cauchy
             write.At(index(columns.size()), 0) = IndexBounds::Cast<CFV::LocalIndex>(offset, "Jacobian symbolic incidence offset");
         }
         const auto read = prefix.Read();
-        Build(columns, symbolicTopology, read.View<Runtime::FixedRows<1>>(), context);
+        Build(columns, symbolicTopology, Geom::ReadGeometryRows<1>(read), context);
     }
     template <class Topology>
     JacobianGeometryStorage::JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess stencil,
                                                      std::shared_ptr<const LinearPatternStorage> columns, const Topology &topology,
-                                                     Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> offsets,
+                                                     Geom::GeometryRows<CFV::LocalIndex, 1> offsets,
                                                      bool sameFrames, Runtime::ExecutionContext context)
         : _stencil(std::move(stencil)), _symbolic(std::move(columns)), sameComponentFrames(sameFrames)
     {
@@ -57,7 +57,7 @@ namespace DNDS::Cauchy
     template <class Topology>
     void JacobianGeometryStorage::Build(const std::vector<std::vector<index>> &columns,
                                         const Topology &topology,
-                                        Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> jacobianOffsets,
+                                        Geom::GeometryRows<CFV::LocalIndex, 1> jacobianOffsets,
                                         Runtime::ExecutionContext context)
     {
         topology.ValidateDevice(Runtime::Device::Host());
@@ -97,7 +97,7 @@ namespace DNDS::Cauchy
         {
             auto columnWrite = _columns.Write(), offsetWrite = _blockOffsets.Write();
             const auto c = columnWrite.View<Runtime::CSRRows>();
-            const auto offsets = offsetWrite.View<Runtime::FixedRows<1>>();
+            const auto offsets = offsetWrite.View<Runtime::FixedRows<1, 1>>();
             index first = 0;
             for (index iCell = 0; iCell < index(columns.size()); ++iCell)
             {
@@ -123,7 +123,7 @@ namespace DNDS::Cauchy
         _incidences = Runtime::Array<LocalIndex>(Runtime::RowLayout::Ragged(lengths));
         {
             const auto offsetsRead = _blockOffsets.Read();
-            const auto offsets = offsetsRead.View<Runtime::FixedRows<1>>();
+            const auto offsets = Geom::ReadGeometryRows<1>(offsetsRead);
             auto write = _incidences.Write();
             const auto incidences = write.View<Runtime::CSRRows>();
             std::vector<index> next(blocks, 0);
@@ -151,7 +151,7 @@ namespace DNDS::Cauchy
         _incidences.SetName("Cauchy/linear/jacobianGeometry/incidences", DNDS_ALLOCATION_SITE());
     }
 #define DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY(Topology) \
-    template JacobianGeometryStorage::JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess, std::shared_ptr<const LinearPatternStorage>, const Topology &, Runtime::ArrayView<const CFV::LocalIndex, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, bool, Runtime::ExecutionContext);
+    template JacobianGeometryStorage::JacobianGeometryStorage(FiniteVolumeStencilStorage::ReadAccess, std::shared_ptr<const LinearPatternStorage>, const Topology &, Geom::GeometryRows<CFV::LocalIndex, 1>, bool, Runtime::ExecutionContext);
     DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY(Geom::CellFaceIncidenceView)
     DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY(CartesianStencilTopologyView<2>)
     DNDS_INSTANTIATE_JACOBIAN_TOPOLOGY(CartesianStencilTopologyView<3>)

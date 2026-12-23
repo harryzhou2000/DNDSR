@@ -13,14 +13,19 @@ namespace DNDS::CFV::Detail
         template <int dim>
         struct Arguments
         {
-            R::ArrayView<const uint32_t> cells, faces, signatures;
-            R::ArrayView<const index> cellFaces, faceCells;
-            R::ArrayView<const uint8_t> maps;
-            R::ArrayView<const uint8_t> active;
-            R::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> incidences;
-            R::ArrayView<const int32_t> policies;
-            R::ArrayView<const real> weights;
-            R::ArrayView<const LocalIndex> boundaries;
+            using Mesh = Geom::Cartesian::CartesianMeshKernelView<dim>;
+            using Gradient = CartesianGradientView<dim>;
+            decltype(Mesh::cellKeys) cells;
+            decltype(Mesh::faceKeys) faces;
+            decltype(Gradient::signatures) signatures;
+            decltype(Mesh::cellFaces) cellFaces;
+            decltype(Mesh::faceCells) faceCells;
+            decltype(Mesh::parentMaps) maps;
+            decltype(Geom::TreeOverset::ActiveCellFacesView::active) active;
+            decltype(Geom::TreeOverset::ActiveCellFacesView::faces) incidences;
+            decltype(Gradient::boundaryPolicies) policies;
+            decltype(Gradient::weights) weights;
+            decltype(Gradient::boundaryFaces) boundaries;
             Geom::Cartesian::CartesianRoot<dim> root;
             Geom::Cartesian::PeriodicAxes<dim> periodic;
             std::array<std::array<real, 3>, 3> inverse;
@@ -189,7 +194,7 @@ namespace DNDS::CFV::Detail
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < output.RowCount(); row += index(gridDim.x) * blockDim.x)
                 CartesianGradientConversionRow(view, input, output, row, firstCell, modes, toCoefficients, first, count);
         }
-        __global__ void ValidateIndicator(GradientInput values, R::ArrayView<const uint8_t> active, R::ArrayView<int> status)
+        __global__ void ValidateIndicator(GradientInput values, Geom::GeometryRows<uint8_t, 1> active, R::ArrayView<int> status)
         {
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < values.RowCount(); row += index(gridDim.x) * blockDim.x)
                 if (active(row, 0) && !isfinite(values(row, 0)))

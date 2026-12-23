@@ -37,7 +37,7 @@ namespace DNDS::CFV
     struct CartesianFiniteVolumeCellView
     {
         CartesianCellGeometryView<dim> geometry;
-        Runtime::ArrayView<const uint8_t> active;
+        Geom::GeometryRows<uint8_t, 1> active;
 
         void ValidateDevice(Runtime::Device device) const
         {

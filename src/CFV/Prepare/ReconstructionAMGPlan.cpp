@@ -87,9 +87,9 @@ namespace DNDS::CFV
                     } });
                 DNDS_check_throw_info(assigned, "Cartesian AMG retained metric dimension differs");
                 geometry.bank = bankRead.View();
-                geometry.boundaryFaces = boundaryRead.View();
-                geometry.radialParameters = radialParameters.View();
-                geometry.radialBoundaryWeights = radialBoundaryWeights.View();
+                geometry.boundaryFaces = Geom::ReadGeometryRows<1>(boundaryRead);
+                geometry.radialParameters = Geom::ReadGeometryRows<1>(radialParameters);
+                geometry.radialBoundaryWeights = Geom::ReadGeometryRows<4>(radialBoundaryWeights);
                 std::get<Detail::CartesianReconstructionBank<dim>>(owner->Cartesian()->bank).ValidateFor(geometry.topology);
                 geometry.ValidateDevice(context.device);
                 if (context.device == R::Device::Host())
@@ -438,7 +438,7 @@ namespace DNDS::CFV
         template void BuildCartesianReconstructionAMGDefect(R::ExecutionContext, const CartesianReconstructionAMGGeometry<3> &,
                                                             R::ArrayView<const CartesianReconstructionAMGGeometry<3>>,
                                                             R::ArrayView<const real>, R::ArrayView<const real>, R::ArrayView<const real>, R::ArrayView<real>);
-        void ScatterCartesianReconstructionAMGComponent(R::ExecutionContext, R::ArrayView<const uint8_t>, R::ArrayView<const real>,
+        void ScatterCartesianReconstructionAMGComponent(R::ExecutionContext, Geom::GeometryRows<uint8_t, 1>, R::ArrayView<const real>,
                                                         R::ArrayView<const real>, R::ArrayView<real>, index, int)
         {
             DNDS_check_throw_info(false, "CUDA Cartesian VR AMG is unavailable");

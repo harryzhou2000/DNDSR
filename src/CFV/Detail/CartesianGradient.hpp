@@ -55,10 +55,10 @@ namespace DNDS::CFV::Detail
         Geom::Cartesian::CartesianMeshKernelView<dim> mesh;
         Geom::TreeOverset::ActiveCellFacesView activeFaces;
         ImmersedRowView immersed{};
-        Runtime::ArrayView<const uint32_t> signatures;
-        Runtime::ArrayView<const real> weights;
-        Runtime::ArrayView<const LocalIndex> boundaryFaces;
-        Runtime::ArrayView<const int32_t> boundaryPolicies;
+        Geom::GeometryRows<uint32_t, KeyWidth> signatures;
+        Geom::GeometryRows<real, 3 * Capacity> weights;
+        Geom::GeometryRows<LocalIndex, 3> boundaryFaces;
+        Geom::GeometryRows<int32_t, 2> boundaryPolicies;
         std::array<std::array<real, 3>, 3> inverseAxes{};
         bool identityAxes = true;
         bool axisymmetric = false;

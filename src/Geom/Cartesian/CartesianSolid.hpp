@@ -18,7 +18,7 @@ namespace DNDS::Geom::Cartesian
     /// No geometry, classifiers, callbacks or implicit host transfers occur here.
     struct CartesianSolidMaskView
     {
-        Runtime::ArrayView<const SolidCellRecord> records;
+        GeometryRows<SolidCellRecord, 1> records;
         CellActivityView activity;
         TreeOverset::ActiveCellFacesView faces;
         uint64_t generation = 0;
@@ -243,7 +243,7 @@ namespace DNDS::Geom::Cartesian
             CartesianSolidMaskView View() const DNDS_LIFETIME_BOUND
             {
                 DNDS_check_throw_info(_state && !_completed, "solid read was moved or sealed");
-                return {_records.View(), _activity.View(), _faces.View(), _state->masks->generation, _state->masks->identity.get()};
+                return {ReadGeometryRows<1>(_records), _activity.View(), _faces.View(), _state->masks->generation, _state->masks->identity.get()};
             }
             CartesianSolidMaskView HostView() const DNDS_LIFETIME_BOUND
             {

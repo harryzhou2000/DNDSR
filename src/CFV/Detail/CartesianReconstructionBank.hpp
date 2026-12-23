@@ -12,8 +12,8 @@ namespace DNDS::CFV::Detail
     /// validated activity publication; selection/receiver arrays are unused.
     struct CartesianActiveFaceArguments
     {
-        Runtime::ArrayView<const uint8_t> active;
-        Runtime::ArrayView<const Geom::TreeOverset::ActiveFaceIncidence> faces;
+        Geom::GeometryRows<uint8_t, 1> active;
+        Geom::IncidenceRows<Geom::TreeOverset::ActiveFaceIncidence> faces;
         const void *identity;
         explicit CartesianActiveFaceArguments(const Geom::TreeOverset::ActiveCellFacesView &view)
             : active(view.active), faces(view.faces), identity(view.publicationIdentity) {}
@@ -50,8 +50,9 @@ namespace DNDS::CFV::Detail
         static constexpr int MaxModes = dim == 2 ? 9 : 19;
         Runtime::ArrayView<const uint32_t> lookup, levelInteractions;
         /// Sorted zone, finite class, mirror flag. Zone labels are not classes.
-        Runtime::ArrayView<const int32_t> boundaryZones;
-        Runtime::ArrayView<const real> matrix, inverse, coupling, rule, secondary, levelFactors;
+        Geom::GeometryRows<int32_t, 3> boundaryZones;
+        Runtime::ArrayView<const real> matrix, inverse, coupling, secondary, levelFactors;
+        Geom::GeometryRows<real, 4> rule;
         /// All patches in original side order. Injection reads the mean-free
         /// values. Radial contractions also use normalized root derivatives.
         Runtime::ArrayView<const real> faceBasis;

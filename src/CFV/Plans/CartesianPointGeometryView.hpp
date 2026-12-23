@@ -12,9 +12,9 @@ namespace DNDS::CFV
     template <int dim>
     struct CartesianPointGeometryView
     {
-        Runtime::ArrayView<const uint32_t> cellKeys;
-        Runtime::ArrayView<const index> faceCells;
-        Runtime::ArrayView<const uint8_t> parentMaps;
+        Geom::GeometryRows<uint32_t, dim + 1> cellKeys;
+        Geom::GeometryRows<index, 2> faceCells;
+        Geom::GeometryRows<uint8_t, 4> parentMaps;
         Geom::Cartesian::CartesianRoot<dim> root;
         unsigned height = 0;
         index ownedCells = 0, localCells = 0, ownedFaces = 0, localFaces = 0;

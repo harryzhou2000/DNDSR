@@ -55,7 +55,7 @@ namespace DNDS::CFV::Detail
         View descriptor;
         descriptor.mesh = mesh;
         descriptor.activeFaces = topology.activeFaces;
-        descriptor.boundaryPolicies = policyRead.View();
+        descriptor.boundaryPolicies = Geom::ReadGeometryRows<2>(policyRead);
         descriptor.axisymmetric = radial;
         descriptor.method = method;
         descriptor.leastSquares = weighting;
@@ -180,8 +180,8 @@ namespace DNDS::CFV::Detail
         {
             const auto keyRead = data.signatures.Read();
             const auto weightRead = data.weights.Read();
-            descriptor.signatures = keyRead.View();
-            descriptor.weights = weightRead.View();
+            descriptor.signatures = Geom::ReadGeometryRows<View::KeyWidth>(keyRead);
+            descriptor.weights = Geom::ReadGeometryRows<3 * View::Capacity>(weightRead);
             for (index cell = 0; cell < mesh.ownedCells; ++cell)
             {
                 if (!topology.IsActive(cell))

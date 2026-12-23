@@ -31,7 +31,7 @@ namespace DNDS::CFV::Detail
         const CartesianFiniteVolumeView<dim> *geometry = nullptr;
         const CartesianReconstructionBankView<dim> *bank = nullptr;
         const CartesianRadialReconstructionParameters *parameters = nullptr;
-        Runtime::ArrayView<const real> boundaryWeights;
+        Geom::GeometryRows<real, 4> boundaryWeights;
         bool raw = false;
 
         DNDS_DEVICE_CALLABLE real MomentCorrection(index material, int mode) const
@@ -75,7 +75,7 @@ namespace DNDS::CFV::Detail
         template <bool ConsumeMatrix = false>
         DNDS_DEVICE_CALLABLE bool PrepareCell(const CartesianFiniteVolumeView<dim> &metric,
                                               const CartesianReconstructionBankView<dim> &shared,
-                                              const CartesianRadialReconstructionParameters &recipe, Runtime::ArrayView<const real> palette,
+                                              const CartesianRadialReconstructionParameters &recipe, Geom::GeometryRows<real, 4> palette,
                                               index material, bool wantInverse, CartesianRadialStorage storage = CartesianRadialStorage::AsPrepared)
         {
             if constexpr (dim != 2)

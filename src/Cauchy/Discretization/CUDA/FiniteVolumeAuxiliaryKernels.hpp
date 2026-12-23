@@ -38,7 +38,7 @@ namespace DNDS::Cauchy::CUDA
         }
         /// Optional immutable local/ghost activity, retained by the typed
         /// stencil read. Legacy unstructured requests have no activity mask.
-        Runtime::ArrayView<const uint8_t> activity;
+        Geom::GeometryRows<uint8_t, 1> activity;
         bool hasActivity = false;
         DNDS_DEVICE_CALLABLE bool IsActive(index cell) const { return !hasActivity || activity(cell, 0) != 0; }
         void Validate(Runtime::Device device) const;
