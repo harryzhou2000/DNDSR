@@ -23,6 +23,8 @@ The [stream resource ownership contract](architecture/StreamResourceOwnership.md
 describes shared CPU/CUDA contexts and safe lease retirement after engine close.
 
 The [profiling guide](guides/cuda_profiling.md) describes CPU and CUDA timeline ranges and how to interpret host and device timings.
+The [optional diagnostics](../scripts/diagnostics/README.md) cover Clang source checks,
+weak PTX data conflicts, Compute Sanitizer and allocation inspection.
 
 The [automatic A100 kernel defaults](dev/cauchy_a100_kernel_defaults.md) describe
 setup-time device/shape selection and explicit reproducibility overrides.
