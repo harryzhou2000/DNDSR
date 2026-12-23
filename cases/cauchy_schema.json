@@ -309,13 +309,20 @@
                 "default": 0.0,
                 "description": "Extra physical padding beyond the certified interval displacement"
               },
+              "averageMinPasses": {
+                "type": "integer",
+                "default": 0,
+                "description": "Synchronous conservative neighbor smoothing passes"
+              },
               "sizeField": {
                 "type": "string",
                 "default": "diameter",
-                "description": "P1 vertex diameter or a material scalar field of shortest vertex chords",
+                "description": "P1 material length used by background refinement",
                 "enum": [
                   "diameter",
-                  "minimumChord"
+                  "minimumChord",
+                  "volume",
+                  "maximumEdge"
                 ]
               }
             }
@@ -1157,6 +1164,108 @@
                 "additionalProperties": false,
                 "description": "Cartesian root, analytical sizing and closed solid ingress",
                 "properties": {
+                  "partitionTarget": {
+                    "type": "string",
+                    "default": "domain",
+                    "description": "Partition-only output target",
+                    "enum": [
+                      "domain",
+                      "wall",
+                      "sizedBackground"
+                    ]
+                  },
+                  "meshSizeSources": {
+                    "type": "array",
+                    "description": "Passive P1 volume sizing sources",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "file": {
+                          "type": "string",
+                          "default": "",
+                          "description": "P1 volume source file"
+                        },
+                        "metric": {
+                          "type": "string",
+                          "default": "volume",
+                          "description": "Material cell size metric",
+                          "enum": [
+                            "volume",
+                            "maximumEdge",
+                            "diameter",
+                            "minimumChord"
+                          ]
+                        },
+                        "motion": {
+                          "type": "string",
+                          "default": "",
+                          "description": "Named foreground or immersed-body motion binding; empty means stationary"
+                        },
+                        "averageMinPasses": {
+                          "type": "integer",
+                          "default": 0,
+                          "description": "Synchronous conservative neighbor smoothing passes"
+                        },
+                        "multiplier": {
+                          "type": "number",
+                          "default": 1.0,
+                          "description": "Positive material size multiplier"
+                        },
+                        "padding": {
+                          "type": "number",
+                          "default": 0.0,
+                          "description": "Nonnegative physical support padding"
+                        },
+                        "repartition": {
+                          "type": "boolean",
+                          "default": false,
+                          "description": "Recut a native archive even when the writer rank count matches"
+                        },
+                        "boundaryIds": {
+                          "type": "object",
+                          "default": {},
+                          "description": "CGNS boundary name to zone mapping"
+                        }
+                      }
+                    }
+                  },
+                  "sizingRoute": {
+                    "type": "string",
+                    "default": "backgroundOwner",
+                    "description": "Distributed sizing reduction route",
+                    "enum": [
+                      "backgroundOwner",
+                      "source"
+                    ]
+                  },
+                  "construction": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Construction redistribution controls",
+                    "properties": {
+                      "redistribution": {
+                        "type": "string",
+                        "default": "adaptive",
+                        "description": "Construction redistribution policy",
+                        "enum": [
+                          "adaptive",
+                          "always",
+                          "never"
+                        ]
+                      },
+                      "imbalanceTolerance": {
+                        "type": "number",
+                        "default": 0.4,
+                        "description": "Permitted fractional imbalance for adaptive recuts"
+                      },
+                      "maximumLocalLeaves": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Optional local leaf limit; zero disables the limit"
+                      }
+                    }
+                  },
                   "excludeSolidInteriorFromSizing": {
                     "type": "boolean",
                     "default": false,
@@ -1506,7 +1615,26 @@
                       "file": {
                         "type": "string",
                         "default": "",
-                        "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                        "description": "Closed 2D BAR2 lines or 3D TRI3/QUAD4 shell in CGNS or native wall HDF5"
+                      },
+                      "distribution": {
+                        "type": "string",
+                        "default": "metis",
+                        "description": "Fresh wall graph partition or equal source counts",
+                        "enum": [
+                          "metis",
+                          "even"
+                        ]
+                      },
+                      "repartition": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Repartition a distributed wall archive on import"
+                      },
+                      "checkSelfIntersections": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
                       },
                       "readerRank": {
                         "type": "integer",
@@ -1617,6 +1745,60 @@
                 "type": "string",
                 "default": "",
                 "description": "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming"
+              },
+              "wallSearch": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Material nodal wall search transport",
+                "properties": {
+                  "backend": {
+                    "type": "string",
+                    "default": "automatic",
+                    "description": "Wall search transport",
+                    "enum": [
+                      "automatic",
+                      "legacyReplicated",
+                      "pointQuery",
+                      "distributedBVH"
+                    ]
+                  },
+                  "prefixDepth": {
+                    "type": "integer",
+                    "default": 2,
+                    "description": "Published BVH child levels after the root"
+                  },
+                  "replyDepth": {
+                    "type": "integer",
+                    "default": 2,
+                    "description": "Additional child levels per subtree reply"
+                  },
+                  "requestBytes": {
+                    "type": "integer",
+                    "default": 65536,
+                    "description": "Maximum outgoing or incoming request payload per round"
+                  },
+                  "replyBytes": {
+                    "type": "integer",
+                    "default": 1048576,
+                    "description": "Maximum outgoing or incoming reply payload per round"
+                  },
+                  "prefixBytes": {
+                    "type": "integer",
+                    "default": 67108864,
+                    "description": "Maximum gathered BVH prefix payload per rank"
+                  }
+                }
+              },
+              "wallDistExecution": {
+                "type": "integer",
+                "default": 0,
+                "description": "Wall search batches, 0 concurrent, 1 serial, larger values interleaved",
+                "minimum": 0.0
+              },
+              "includeSlipWallDistance": {
+                "type": "boolean",
+                "default": false,
+                "description": "Include slip walls in numerical wall distance in addition to no-slip walls"
               },
               "partitionWallDistance": {
                 "type": "boolean",
@@ -4900,6 +5082,108 @@
               "additionalProperties": false,
               "description": "Cartesian root, analytical sizing and closed solid ingress",
               "properties": {
+                "partitionTarget": {
+                  "type": "string",
+                  "default": "domain",
+                  "description": "Partition-only output target",
+                  "enum": [
+                    "domain",
+                    "wall",
+                    "sizedBackground"
+                  ]
+                },
+                "meshSizeSources": {
+                  "type": "array",
+                  "description": "Passive P1 volume sizing sources",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "file": {
+                        "type": "string",
+                        "default": "",
+                        "description": "P1 volume source file"
+                      },
+                      "metric": {
+                        "type": "string",
+                        "default": "volume",
+                        "description": "Material cell size metric",
+                        "enum": [
+                          "volume",
+                          "maximumEdge",
+                          "diameter",
+                          "minimumChord"
+                        ]
+                      },
+                      "motion": {
+                        "type": "string",
+                        "default": "",
+                        "description": "Named foreground or immersed-body motion binding; empty means stationary"
+                      },
+                      "averageMinPasses": {
+                        "type": "integer",
+                        "default": 0,
+                        "description": "Synchronous conservative neighbor smoothing passes"
+                      },
+                      "multiplier": {
+                        "type": "number",
+                        "default": 1.0,
+                        "description": "Positive material size multiplier"
+                      },
+                      "padding": {
+                        "type": "number",
+                        "default": 0.0,
+                        "description": "Nonnegative physical support padding"
+                      },
+                      "repartition": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Recut a native archive even when the writer rank count matches"
+                      },
+                      "boundaryIds": {
+                        "type": "object",
+                        "default": {},
+                        "description": "CGNS boundary name to zone mapping"
+                      }
+                    }
+                  }
+                },
+                "sizingRoute": {
+                  "type": "string",
+                  "default": "backgroundOwner",
+                  "description": "Distributed sizing reduction route",
+                  "enum": [
+                    "backgroundOwner",
+                    "source"
+                  ]
+                },
+                "construction": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Construction redistribution controls",
+                  "properties": {
+                    "redistribution": {
+                      "type": "string",
+                      "default": "adaptive",
+                      "description": "Construction redistribution policy",
+                      "enum": [
+                        "adaptive",
+                        "always",
+                        "never"
+                      ]
+                    },
+                    "imbalanceTolerance": {
+                      "type": "number",
+                      "default": 0.4,
+                      "description": "Permitted fractional imbalance for adaptive recuts"
+                    },
+                    "maximumLocalLeaves": {
+                      "type": "integer",
+                      "default": 0,
+                      "description": "Optional local leaf limit; zero disables the limit"
+                    }
+                  }
+                },
                 "excludeSolidInteriorFromSizing": {
                   "type": "boolean",
                   "default": false,
@@ -5249,7 +5533,26 @@
                     "file": {
                       "type": "string",
                       "default": "",
-                      "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                      "description": "Closed 2D BAR2 lines or 3D TRI3/QUAD4 shell in CGNS or native wall HDF5"
+                    },
+                    "distribution": {
+                      "type": "string",
+                      "default": "metis",
+                      "description": "Fresh wall graph partition or equal source counts",
+                      "enum": [
+                        "metis",
+                        "even"
+                      ]
+                    },
+                    "repartition": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Repartition a distributed wall archive on import"
+                    },
+                    "checkSelfIntersections": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
                     },
                     "readerRank": {
                       "type": "integer",
@@ -5360,6 +5663,60 @@
               "type": "string",
               "default": "",
               "description": "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming"
+            },
+            "wallSearch": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Material nodal wall search transport",
+              "properties": {
+                "backend": {
+                  "type": "string",
+                  "default": "automatic",
+                  "description": "Wall search transport",
+                  "enum": [
+                    "automatic",
+                    "legacyReplicated",
+                    "pointQuery",
+                    "distributedBVH"
+                  ]
+                },
+                "prefixDepth": {
+                  "type": "integer",
+                  "default": 2,
+                  "description": "Published BVH child levels after the root"
+                },
+                "replyDepth": {
+                  "type": "integer",
+                  "default": 2,
+                  "description": "Additional child levels per subtree reply"
+                },
+                "requestBytes": {
+                  "type": "integer",
+                  "default": 65536,
+                  "description": "Maximum outgoing or incoming request payload per round"
+                },
+                "replyBytes": {
+                  "type": "integer",
+                  "default": 1048576,
+                  "description": "Maximum outgoing or incoming reply payload per round"
+                },
+                "prefixBytes": {
+                  "type": "integer",
+                  "default": 67108864,
+                  "description": "Maximum gathered BVH prefix payload per rank"
+                }
+              }
+            },
+            "wallDistExecution": {
+              "type": "integer",
+              "default": 0,
+              "description": "Wall search batches, 0 concurrent, 1 serial, larger values interleaved",
+              "minimum": 0.0
+            },
+            "includeSlipWallDistance": {
+              "type": "boolean",
+              "default": false,
+              "description": "Include slip walls in numerical wall distance in addition to no-slip walls"
             },
             "partitionWallDistance": {
               "type": "boolean",
@@ -8668,6 +9025,108 @@
                     "additionalProperties": false,
                     "description": "Cartesian root, analytical sizing and closed solid ingress",
                     "properties": {
+                      "partitionTarget": {
+                        "type": "string",
+                        "default": "domain",
+                        "description": "Partition-only output target",
+                        "enum": [
+                          "domain",
+                          "wall",
+                          "sizedBackground"
+                        ]
+                      },
+                      "meshSizeSources": {
+                        "type": "array",
+                        "description": "Passive P1 volume sizing sources",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "file": {
+                              "type": "string",
+                              "default": "",
+                              "description": "P1 volume source file"
+                            },
+                            "metric": {
+                              "type": "string",
+                              "default": "volume",
+                              "description": "Material cell size metric",
+                              "enum": [
+                                "volume",
+                                "maximumEdge",
+                                "diameter",
+                                "minimumChord"
+                              ]
+                            },
+                            "motion": {
+                              "type": "string",
+                              "default": "",
+                              "description": "Named foreground or immersed-body motion binding; empty means stationary"
+                            },
+                            "averageMinPasses": {
+                              "type": "integer",
+                              "default": 0,
+                              "description": "Synchronous conservative neighbor smoothing passes"
+                            },
+                            "multiplier": {
+                              "type": "number",
+                              "default": 1.0,
+                              "description": "Positive material size multiplier"
+                            },
+                            "padding": {
+                              "type": "number",
+                              "default": 0.0,
+                              "description": "Nonnegative physical support padding"
+                            },
+                            "repartition": {
+                              "type": "boolean",
+                              "default": false,
+                              "description": "Recut a native archive even when the writer rank count matches"
+                            },
+                            "boundaryIds": {
+                              "type": "object",
+                              "default": {},
+                              "description": "CGNS boundary name to zone mapping"
+                            }
+                          }
+                        }
+                      },
+                      "sizingRoute": {
+                        "type": "string",
+                        "default": "backgroundOwner",
+                        "description": "Distributed sizing reduction route",
+                        "enum": [
+                          "backgroundOwner",
+                          "source"
+                        ]
+                      },
+                      "construction": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Construction redistribution controls",
+                        "properties": {
+                          "redistribution": {
+                            "type": "string",
+                            "default": "adaptive",
+                            "description": "Construction redistribution policy",
+                            "enum": [
+                              "adaptive",
+                              "always",
+                              "never"
+                            ]
+                          },
+                          "imbalanceTolerance": {
+                            "type": "number",
+                            "default": 0.4,
+                            "description": "Permitted fractional imbalance for adaptive recuts"
+                          },
+                          "maximumLocalLeaves": {
+                            "type": "integer",
+                            "default": 0,
+                            "description": "Optional local leaf limit; zero disables the limit"
+                          }
+                        }
+                      },
                       "excludeSolidInteriorFromSizing": {
                         "type": "boolean",
                         "default": false,
@@ -9017,7 +9476,26 @@
                           "file": {
                             "type": "string",
                             "default": "",
-                            "description": "Bare-BC CGNS input: closed 2D BAR2 lines or 3D TRI3/QUAD4 shell"
+                            "description": "Closed 2D BAR2 lines or 3D TRI3/QUAD4 shell in CGNS or native wall HDF5"
+                          },
+                          "distribution": {
+                            "type": "string",
+                            "default": "metis",
+                            "description": "Fresh wall graph partition or equal source counts",
+                            "enum": [
+                              "metis",
+                              "even"
+                            ]
+                          },
+                          "repartition": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Repartition a distributed wall archive on import"
+                          },
+                          "checkSelfIntersections": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
                           },
                           "readerRank": {
                             "type": "integer",
@@ -9128,6 +9606,60 @@
                     "type": "string",
                     "default": "",
                     "description": "Output archive base or .dnds.h5 path for partition-only runs; empty uses Euler mesh naming"
+                  },
+                  "wallSearch": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Material nodal wall search transport",
+                    "properties": {
+                      "backend": {
+                        "type": "string",
+                        "default": "automatic",
+                        "description": "Wall search transport",
+                        "enum": [
+                          "automatic",
+                          "legacyReplicated",
+                          "pointQuery",
+                          "distributedBVH"
+                        ]
+                      },
+                      "prefixDepth": {
+                        "type": "integer",
+                        "default": 2,
+                        "description": "Published BVH child levels after the root"
+                      },
+                      "replyDepth": {
+                        "type": "integer",
+                        "default": 2,
+                        "description": "Additional child levels per subtree reply"
+                      },
+                      "requestBytes": {
+                        "type": "integer",
+                        "default": 65536,
+                        "description": "Maximum outgoing or incoming request payload per round"
+                      },
+                      "replyBytes": {
+                        "type": "integer",
+                        "default": 1048576,
+                        "description": "Maximum outgoing or incoming reply payload per round"
+                      },
+                      "prefixBytes": {
+                        "type": "integer",
+                        "default": 67108864,
+                        "description": "Maximum gathered BVH prefix payload per rank"
+                      }
+                    }
+                  },
+                  "wallDistExecution": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Wall search batches, 0 concurrent, 1 serial, larger values interleaved",
+                    "minimum": 0.0
+                  },
+                  "includeSlipWallDistance": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Include slip walls in numerical wall distance in addition to no-slip walls"
                   },
                   "partitionWallDistance": {
                     "type": "boolean",

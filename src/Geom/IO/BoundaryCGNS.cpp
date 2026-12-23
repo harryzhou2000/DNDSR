@@ -289,48 +289,65 @@ namespace DNDS::Geom
         /// No receiving rank needs the global surface or a supporting-plane scan.
         bool CheckEmbedding(const std::vector<const PrimitiveRow *> &faces,
                             const std::vector<std::array<index, 3>> &nodes,
-                            int dim, int orientation, size_t nVertices)
+                            int dim, int orientation, size_t nVertices, bool checkSelfIntersections)
         {
             using Hit = Q::BoundarySegmentContact;
-            std::vector<Q::PreparedBoundarySimplex> facets;
-            std::vector<SpatialBox> boxes;
+            std::vector<std::optional<Q::PreparedBoundarySimplex>> facets(faces.size());
             std::vector<std::vector<size_t>> stars(nVertices);
             std::vector<std::optional<Q::GeometryPoint>> points(nVertices);
-            for (size_t f = 0; f < faces.size(); ++f)
+            auto view = [&](size_t face)
             {
-                const Q::P1GeometryView view(dim == 2 ? Elem::Line2 : Elem::Tri3, faces[f]->coordinates.data(), dim);
-                const auto bounds = view.Bounds();
-                boxes.push_back({bounds.lower, bounds.upper});
-                facets.push_back(Q::PreparedBoundarySimplex::Prepare(view));
+                return Q::P1GeometryView(dim == 2 ? Elem::Line2 : Elem::Tri3, faces[face]->coordinates.data(), dim);
+            };
+            auto facet = [&](size_t face) -> const Q::PreparedBoundarySimplex &
+            {
+                auto &prepared = facets[face];
+                if (!prepared)
+                    prepared.emplace(Q::PreparedBoundarySimplex::Prepare(view(face)));
+                return *prepared;
+            };
+            auto point = [&](size_t face, int corner) -> const Q::GeometryPoint &
+            {
+                auto &prepared = points[nodes[face][corner]];
+                if (!prepared)
+                    prepared.emplace(Q::GeometryPoint::FromCoordinates(view(face).Coordinates().col(corner)));
+                return *prepared;
+            };
+            for (size_t f = 0; f < faces.size(); ++f)
                 for (int i = 0; i < dim; ++i)
+                    stars[nodes[f][i]].push_back(f);
+
+            if (checkSelfIntersections)
+            {
+                std::vector<SpatialBox> boxes;
+                boxes.reserve(faces.size());
+                for (size_t f = 0; f < faces.size(); ++f)
                 {
-                    const auto v = nodes[f][i];
-                    stars[v].push_back(f);
-                    if (!points[v])
-                        points[v] = Q::GeometryPoint::FromCoordinates(view.Coordinates().col(i));
+                    const auto bounds = view(f).Bounds();
+                    boxes.push_back({bounds.lower, bounds.upper});
+                }
+                const BoundingBoxTree candidates(boxes);
+                for (size_t f = 0; f < faces.size(); ++f)
+                {
+                    const auto contains = [&](index v)
+                    { return std::find(nodes[f].begin(), nodes[f].begin() + dim, v) != nodes[f].begin() + dim; };
+                    candidates.QueryBox(boxes[f], [&](index g)
+                                        {
+                        if (size_t(g) == f) return;
+                        // Both edge directions are visited, including T contacts.
+                        for (int e = 0; e < (dim == 2 ? 1 : 3); ++e)
+                        {
+                            const int next = (e + 1) % dim;
+                            const bool sharesA = contains(nodes[g][e]), sharesB = contains(nodes[g][next]);
+                            if (dim == 3 && sharesA && sharesB) continue;
+                            const auto hit = facet(f).Segment(point(g, e), point(g, next));
+                            DNDS_check_throw_info(hit == Hit::None || (sharesA && hit == Hit::Start) || (sharesB && hit == Hit::End),
+                                                  "selected boundary has intersecting or overlapping facets " +
+                                                  std::to_string(faces[f]->record[0]) + " and " + std::to_string(faces[g]->record[0]));
+                        } });
                 }
             }
-            const BoundingBoxTree candidates(boxes);
             bool convex = orientation != 0;
-            for (size_t f = 0; f < faces.size(); ++f)
-            {
-                const auto contains = [&](index v)
-                { return std::find(nodes[f].begin(), nodes[f].begin() + dim, v) != nodes[f].begin() + dim; };
-                candidates.QueryBox(boxes[f], [&](index g)
-                                    {
-                    if (size_t(g) == f) return;
-                    // Both edge directions are visited, including T contacts.
-                    for (int e = 0; e < (dim == 2 ? 1 : 3); ++e)
-                    {
-                        const auto a = nodes[g][e], b = nodes[g][(e+1)%dim];
-                        const bool sharesA = contains(a), sharesB = contains(b);
-                        if (dim == 3 && sharesA && sharesB) continue;
-                        const auto hit = facets[f].Segment(*points[a], *points[b]);
-                        DNDS_check_throw_info(hit == Hit::None || (sharesA && hit == Hit::Start) || (sharesB && hit == Hit::End),
-                                              "selected boundary has intersecting or overlapping facets " +
-                                              std::to_string(faces[f]->record[0]) + " and " + std::to_string(faces[g]->record[0]));
-                    } });
-            }
             for (size_t v = 0; v < stars.size(); ++v)
             {
                 // A manifold shell has exactly one directed cycle in each
@@ -345,7 +362,7 @@ namespace DNDS::Geom
                     if (convex)
                         for (const auto g : stars[v])
                             for (int j = 0; j < dim; ++j)
-                                if (orientation * facets[f].OrientedSide(*points[nodes[g][j]]) > 0)
+                                if (orientation * facet(f).OrientedSide(point(g, j)) > 0)
                                     convex = false;
                 }
                 if (dim == 3)
@@ -366,7 +383,7 @@ namespace DNDS::Geom
         }
 
         BoundaryBody CheckBody(const BoundaryWallSelection &selection, std::vector<index> selected,
-                               const std::vector<PrimitiveRow> &rows, int dimension)
+                               const std::vector<PrimitiveRow> &rows, int dimension, bool checkSelfIntersections)
         {
             BoundaryBody result;
             result.id = selection.bodyId;
@@ -464,14 +481,15 @@ namespace DNDS::Geom
             }
             result.components = index(measure.size());
             result.orientation = matchingSign ? firstSign : 0;
-            result.convex = CheckEmbedding(faces, faceVertices, dimension, result.orientation, vertices.size()) && result.components == 1;
+            result.convex = CheckEmbedding(faces, faceVertices, dimension, result.orientation, vertices.size(), checkSelfIntersections) && result.components == 1;
             result.componentMeasure = real(absoluteMeasure);
             DNDS_check_throw_info(std::isfinite(result.componentMeasure), "wall body measure overflow");
             return result;
         }
 
         std::vector<BoundaryBody> SelectBodies(const std::vector<BoundaryWallSelection> &selections,
-                                               const std::vector<BoundaryLabel> &labels, std::vector<PrimitiveRow> &rows, int dimension)
+                                               const std::vector<BoundaryLabel> &labels, std::vector<PrimitiveRow> &rows, int dimension,
+                                               bool checkSelfIntersections)
         {
             std::set<index> bodyIds;
             std::vector<BoundaryBody> bodies;
@@ -492,7 +510,7 @@ namespace DNDS::Geom
                                                   "one boundary primitive selected for multiple wall bodies");
                             row.record[4] = selection.bodyId;
                         }
-                bodies.push_back(CheckBody(selection, std::move(selected), rows, dimension));
+                bodies.push_back(CheckBody(selection, std::move(selected), rows, dimension, checkSelfIntersections));
             }
             std::sort(bodies.begin(), bodies.end(), [](const auto &a, const auto &b)
                       { return a.id < b.id; });
@@ -556,7 +574,7 @@ namespace DNDS::Geom
     }
 
     static Detail::NativeWallInput ReadSource(const std::string &path, int physicalDimension, const std::vector<BoundaryWallSelection> &walls,
-                                              const std::shared_ptr<Detail::BoundaryGeometryData> &data)
+                                              const std::shared_ptr<Detail::BoundaryGeometryData> &data, bool checkSelfIntersections)
     {
         DNDS_check_throw_info(physicalDimension == 2 || physicalDimension == 3, "bare-boundary PhysicalDimension must be 2 or 3");
         DNDS_check_throw_info(std::fegetround() == FE_TONEAREST, "boundary ingress requires round-to-nearest arithmetic");
@@ -583,7 +601,7 @@ namespace DNDS::Geom
                 ReadZone(file.value, base, zone, dimension, label, data->labels, rows, data->globalSourceElements);
         }
         Canonicalize(data->labels, rows);
-        data->bodies = SelectBodies(walls, data->labels, rows, physicalDimension);
+        data->bodies = SelectBodies(walls, data->labels, rows, physicalDimension, checkSelfIntersections);
         data->globalPrimitives = index(rows.size());
         Detail::NativeWallInput input;
         std::map<std::pair<index, Point>, index> bodyNodes;
@@ -613,10 +631,11 @@ namespace DNDS::Geom
         return input;
     }
 
-    BoundaryGeometry ReadBoundaryCGNSSerial(const std::string &path, int physicalDimension, const std::vector<BoundaryWallSelection> &walls)
+    BoundaryGeometry ReadBoundaryCGNSSerial(const std::string &path, int physicalDimension,
+                                            const std::vector<BoundaryWallSelection> &walls, bool checkSelfIntersections)
     {
         auto data = std::make_shared<Detail::BoundaryGeometryData>();
-        auto input = ReadSource(path, physicalDimension, walls, data);
+        auto input = ReadSource(path, physicalDimension, walls, data, checkSelfIntersections);
         return Detail::BoundaryGeometryBuilder::Build(std::move(data), std::move(input), MPIInfo(MPI_COMM_SELF), BoundaryDistribution::ReaderOwned);
     }
 
@@ -687,6 +706,7 @@ namespace DNDS::Geom
                                       (options.distribution == BoundaryDistribution::Metis || options.distribution == BoundaryDistribution::Even || options.distribution == BoundaryDistribution::ReaderOwned),
                                   "invalid boundary ingress options");
             Json value{{"path", path}, {"dimension", options.physicalDimension}, {"reader", options.readerRank},
+                       {"checkSelfIntersections", options.checkSelfIntersections},
                        {"repartition", options.repartition}, {"distribution", int(options.distribution)}, {"walls", Json::array()}};
             for (const auto &wall : options.walls)
             {
@@ -712,7 +732,7 @@ namespace DNDS::Geom
                             {
             if (mpi.rank == options.readerRank)
             {
-                input=ReadSource(path,options.physicalDimension,options.walls,data);
+                input=ReadSource(path,options.physicalDimension,options.walls,data,options.checkSelfIntersections);
                 metadata = EncodeMetadata(*data).dump();
             } });
         uint64_t length = metadata.size();

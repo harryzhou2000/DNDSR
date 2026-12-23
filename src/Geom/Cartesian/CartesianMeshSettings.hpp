@@ -85,6 +85,7 @@ namespace DNDS::Geom::CartesianInput
         std::string file;
         std::string distribution = "metis";
         bool repartition = false;
+        bool checkSelfIntersections = false;
         int readerRank = 0;
         index maximumRequestsPerRound = 256, maximumFacetsPerRound = 256;
         std::vector<CartesianWallBodySettings> bodies;
@@ -93,6 +94,7 @@ namespace DNDS::Geom::CartesianInput
             DNDS_FIELD(file, "Closed 2D BAR2 lines or 3D TRI3/QUAD4 shell in CGNS or native wall HDF5");
             DNDS_FIELD(distribution, "Fresh wall graph partition or equal source counts", Config::enum_values({"metis", "even"}));
             DNDS_FIELD(repartition, "Repartition a distributed wall archive on import");
+            DNDS_FIELD(checkSelfIntersections, "Run exact facet intersection checks when importing selected CGNS wall bodies");
             DNDS_FIELD(readerRank, "Domain rank that reads the CGNS file");
             DNDS_FIELD(maximumRequestsPerRound, "Receiver-credit bound for distributed point queries");
             DNDS_FIELD(maximumFacetsPerRound, "Receiver-credit bound for distributed wall contacts");

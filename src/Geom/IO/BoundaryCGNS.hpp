@@ -18,6 +18,8 @@ namespace DNDS::Geom
         /// Empty means import labeled geometry without selecting any solids.
         std::vector<BoundaryWallSelection> walls;
         bool repartition = false;
+        /// Opt in to exact intersection tests between selected CGNS facets.
+        bool checkSelfIntersections = false;
     };
 
     /// Process-local file ingress, with serial scratch. Supports unstructured
@@ -25,9 +27,11 @@ namespace DNDS::Geom
     /// BC PointList/PointRange must use CellCenter. P2, MIXED, vertex BCs and
     /// connectivity/periodic nodes are explicitly unsupported. Selected patches
     /// are assembled by body, with exact-coordinate seam and oriented incidence
-    /// sanity checks; non-self-intersection remains an input assumption.
+    /// sanity checks. The optional exact sweep verifies the non-self-intersection
+    /// assumption for selected bodies.
     BoundaryGeometry ReadBoundaryCGNSSerial(const std::string &path, int physicalDimension,
-                                            const std::vector<BoundaryWallSelection> &walls = {});
+                                            const std::vector<BoundaryWallSelection> &walls = {},
+                                            bool checkSelfIntersections = false);
 
     /// Collective ingress. Only the designated reader holds serial geometry.
     /// The default cuts source cells with the native METIS graph.

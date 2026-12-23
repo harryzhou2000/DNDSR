@@ -211,6 +211,7 @@ namespace DNDS::Geom::Cartesian
             DNDS_check_throw_info(settings.distribution == "metis" || settings.distribution == "even", "wall.distribution must be metis or even");
             options.distribution = settings.distribution == "metis" ? Geom::BoundaryDistribution::Metis : Geom::BoundaryDistribution::Even;
             options.repartition = settings.repartition;
+            options.checkSelfIntersections = settings.checkSelfIntersections;
             for (const auto &input : settings.bodies)
             {
                 Geom::BoundaryWallSelection selection{input.id, input.name, {}};

@@ -86,8 +86,13 @@ flux, including across 2:1 subfaces. A solid row needed at a fluid face
 has dependent ghost data. Other solid rows are unused. Neither kind
 of solid row supplies an independent residual, history or donor mean.
 
-The CGNS reader checks embedding, orientation, incident vertex links and
-local convexity while it has the input connectivity. Moving imports use
+The CGNS reader checks closure, orientation, incident vertex links and
+local convexity while it has the input connectivity. A non-self-intersecting
+shell is an input requirement. Enable `mesh.cartesian.wall.checkSelfIntersections`
+to test selected CGNS facets for intersections and overlaps with exact
+predicates. The sweep is off by default and runs on the CGNS reader rank.
+A native bare-wall archive reuses the imported geometry and body metadata.
+Moving imports use
 `ImmersedSurface` and its convex exterior-plane test. For stationary imports,
 `StationaryWallSupport` retains the static builder's whole-box certificates.
 Only band centers require a side decision. Exact closest-feature ties use

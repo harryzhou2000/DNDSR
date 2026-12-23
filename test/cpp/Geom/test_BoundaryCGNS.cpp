@@ -40,6 +40,7 @@ namespace
         Lines,
         ReversedLines,
         OpenLines,
+        CrossingLines,
         VertexBC,
         P2,
         InvalidNode,
@@ -118,6 +119,12 @@ namespace
         if (kind == Kind::P2)
         {
             zone("HigherOrder", {{0, 0, 0}, {1, 0, 0}, {0.5, 0, 0}}, BAR_3, {1, 2, 3}, 3, {});
+            return;
+        }
+        if (kind == Kind::CrossingLines)
+        {
+            zone("Crossing", {{0, 0, 0}, {2, 2, 0}, {0, 2, 0}, {3, 0, 0}}, BAR_2,
+                 {1, 2, 2, 3, 3, 4, 4, 1}, 2, {{"WallA", {1, 4}}});
             return;
         }
         const std::vector<Point> square{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
@@ -567,6 +574,20 @@ TEST_CASE("Bare CGNS explicit selection and collective failures recover without 
         CHECK_THROWS(G::ReadBoundaryCGNS(mpi, fixture.path, invalid));
     }
     CHECK(G::ReadBoundaryCGNS(mpi, fixture.path, options).GlobalPrimitiveCount() == 5);
+}
+
+TEST_CASE("Bare CGNS exact self-intersection sweep is opt-in")
+{
+    const DNDS::MPIInfo mpi(MPI_COMM_WORLD);
+    Fixture crossing(mpi, Kind::CrossingLines);
+    auto options = Options(mpi);
+    options.walls[0].patches = {{-1, "WallA"}};
+    CHECK(G::ReadBoundaryCGNS(mpi, crossing.path, options).Bodies().size() == 1);
+    options.checkSelfIntersections = true;
+    CHECK_THROWS(G::ReadBoundaryCGNS(mpi, crossing.path, options));
+    Fixture valid(mpi, Kind::Lines);
+    options.walls = Options(mpi).walls;
+    CHECK(G::ReadBoundaryCGNS(mpi, valid.path, options).Bodies().front().convex);
 }
 
 TEST_CASE("Bare CGNS rejects unsupported and malformed input while reversed orientation remains bounded")
