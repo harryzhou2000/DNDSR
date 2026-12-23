@@ -64,11 +64,21 @@ namespace DNDS::Direct::ScaledBlock
             return Success;
         }
         int truncated = 0;
-        if (!Direct::TrySmallLUInverse<N, false>(matrix, inverse))
+        // Only dense 19-mode replay benefits from carrying the LU workspace
+        // into the fallback. Smaller blocks retain their separate lifetimes.
+        constexpr bool reuse = N == 19 && Normalization == RowNormalization::MaximumMagnitude;
+        Direct::SmallPartialPivLU<N> lu;
+        const bool solved = reuse ? Direct::TrySmallLUInverse<N, false>(matrix, inverse, lu)
+                                  : Direct::TrySmallLUInverse<N, false>(matrix, inverse);
+        if (!solved)
         {
             if (details)
                 details->svd = true;
-            if (!Direct::SmallSVDInverse<N, false>(matrix, inverse, truncated))
+            // The original normalized matrix survived the failed LU. The
+            // non-refined Jacobi solve consumes it and resets all of V.
+            const bool converged = reuse ? Direct::SmallSVDInverse<N, false>(matrix, inverse, truncated, matrix, lu.factors)
+                                         : Direct::SmallSVDInverse<N, false>(matrix, inverse, truncated);
+            if (!converged)
                 return SVDNoConvergence;
             if (details)
                 details->truncatedModes = truncated;

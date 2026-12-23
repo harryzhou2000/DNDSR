@@ -175,9 +175,8 @@ namespace DNDS::Direct
     /// regularization, identity substitute, or change to the condition guard.
     template <int N, bool Refine>
     DNDS_DEVICE_CALLABLE bool TrySmallLUInverse(const SmallDenseMatrix<N> &a,
-                                                SmallDenseMatrix<N> &inverse, int steps = 0)
+                                                SmallDenseMatrix<N> &inverse, SmallPartialPivLU<N> &lu, int steps = 0)
     {
-        SmallPartialPivLU<N> lu;
         if (!lu.Factor(a))
             return false;
         const real rcond = lu.ConditionReciprocal();
@@ -204,11 +203,21 @@ namespace DNDS::Direct
         return true;
     }
 
+    template <int N, bool Refine>
+    DNDS_DEVICE_CALLABLE bool TrySmallLUInverse(const SmallDenseMatrix<N> &a,
+                                                SmallDenseMatrix<N> &inverse, int steps = 0)
+    {
+        SmallPartialPivLU<N> lu;
+        return TrySmallLUInverse<N, Refine>(a, inverse, lu, steps);
+    }
+
     /** @brief Filtered one-sided Jacobi SVD fallback for small normalized blocks.
      * @details Orthogonalize columns of B and accumulate right vectors V.
      * Singular values are column norms and U contains normalized columns.
      * Scaling by max(abs(B)) avoids overflow in dot products. Retain precisely
      * sigma > epsilon*sigma_max, including the same strict inequality as CPU.
+     * Without refinement B may alias A. The scale scan precedes the
+     * elementwise copy, and the Jacobi iteration needs only B and V.
      * No diagonal perturbation is allowed. Failure to converge in 100 sweeps
      * returns false; the wrapper publishes a numerical error, not an LU inverse.
      */

@@ -68,7 +68,7 @@ namespace DNDS::CFV::Detail
             return coreFirst ? index(coreFirstPosition[cell]) : cell;
         }
 
-        template <bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
+        template <bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false, bool AllowRadial = dim == 2>
         DNDS_DEVICE_CALLABLE bool SweepCell(index cell, WorkerRowRanges worker = {}) const
         {
             // A local snapshot is faster for the 2D sweep. The larger 3D
@@ -96,9 +96,9 @@ namespace DNDS::CFV::Detail
                 }
             if (const auto entry = immersed.Find(cell); entry >= 0)
                 return ImmersedSweep<Ordered, Limited>(*this, topology, entry, worker, scale, penalty);
-            // Cartesian preparation admits radial geometry in 2D only. Keep
-            // its dense local factorization out of every 3D thread's frame.
-            if constexpr (dim == 2)
+            // The CUDA launcher can exclude the radial factorization from
+            // the planar kernel's frame. CPU workers share the same body.
+            if constexpr (AllowRadial)
                 if (geometry.axisymmetric)
                     return CartesianRadialSweep<Ordered, Limited, Compute, FullAccumulation>(*this, cell, worker);
             const auto faces = topology.Faces(cell);
@@ -209,11 +209,11 @@ namespace DNDS::CFV::Detail
             return true;
         }
 
-        template <bool Ordered, bool Limited = false, class Compute = real, bool FullAccumulation = false>
+        template <bool Ordered, bool Limited = false, class Compute = real, bool FullAccumulation = false, bool AllowRadial = dim == 2>
         DNDS_DEVICE_CALLABLE bool Sweep(index row) const
         {
             if constexpr (!Ordered)
-                return SweepCell<false, Limited, Compute, FullAccumulation>(all ? row : selected(row, 0));
+                return SweepCell<false, Limited, Compute, FullAccumulation, AllowRadial>(all ? row : selected(row, 0));
             else
             {
                 const auto worker = workers[row];
@@ -232,7 +232,7 @@ namespace DNDS::CFV::Detail
                         const auto range = run == 0 ? worker.first : worker.second;
                         for (index cell = range.begin; cell < range.end; ++cell)
                             if ((!coreFirst || (coreFirstPosition[cell] < coreCount) == corePhase) &&
-                                !SweepCell<true, Limited, Compute, FullAccumulation>(cell, worker))
+                                !SweepCell<true, Limited, Compute, FullAccumulation, AllowRadial>(cell, worker))
                                 return false;
                     }
                 }

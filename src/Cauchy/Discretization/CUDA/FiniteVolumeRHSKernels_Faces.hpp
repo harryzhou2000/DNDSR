@@ -116,7 +116,7 @@ namespace DNDS::Cauchy::CUDA::Detail
      * leaf common prevents mapping experiments from changing flux/PP/BC policy.
      */
     template <int Components, class PolynomialScalar = real, class FluxScalar = real,
-              class DissipationScalar = real, class Fields, class Outputs, class Geometry>
+              class DissipationScalar = real, bool PlainRusanov = false, class Fields, class Outputs, class Geometry>
     DNDS_DEVICE_CALLABLE NumericalStatus EvaluateFacePoint(
         const Geometry &geometry, const RHSKernelParameters &parameters,
         const RHSKernelControls &controls, const Fields &fields,
@@ -255,6 +255,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         }
         const auto grid = controls.frame.GridVelocity(sample.ownPoint);
         auto settings = controls.fluxPolicy.settings;
+        if constexpr (PlainRusanov)
+            settings.rotation = {};
         real donorShield = -1;
         if (interfaceFace && controls.fluxPolicy.UsesDESDissipation())
         {
@@ -280,7 +282,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         const auto faceNormal = settings.rotation.Enabled() ? geometry.stencil.FluxFaceNormal(sample.face, sample.side) : sample.normal;
         if constexpr (std::is_same_v<FluxScalar, real>)
         {
-            convection = EvaluatePerfectGasRiemann<DissipationScalar>(gas, controls.solver, leftData.value, rightData.value,
+            constexpr auto rusanov = Riemann::Solver::Rusanov;
+            convection = EvaluatePerfectGasRiemann<DissipationScalar>(gas, PlainRusanov ? rusanov : controls.solver, leftData.value, rightData.value,
                                                                       meanLeftData, meanRightData, sample.normal, grid, faceNormal, settings);
         }
         else
@@ -461,7 +464,7 @@ namespace DNDS::Cauchy::CUDA::Detail
      * Residuals keep the CPU sign convention: -weight*normalFlux.
      */
     template <int Components, class PolynomialScalar = real, class FluxScalar = real, class DissipationScalar = real,
-              class Fields, class Outputs, class Geometry>
+              bool PlainRusanov = false, class Fields, class Outputs, class Geometry>
     DNDS_DEVICE_CALLABLE NumericalStatus EvaluateFace(const Geometry &geometry, const RHSKernelParameters &parameters,
                                                       const RHSKernelControls &controls, const Fields &fields,
                                                       const Outputs &output, index iFace, index &fallbacks) noexcept
@@ -474,7 +477,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         // this common point arithmetic; no warp-mapping variant is retained.
         for (index entry = first; entry < end; ++entry)
         {
-            const auto pointStatus = EvaluateFacePoint<Components, PolynomialScalar, FluxScalar, DissipationScalar>(
+            const auto pointStatus = EvaluateFacePoint<Components, PolynomialScalar, FluxScalar, DissipationScalar, PlainRusanov>(
                 geometry, parameters, controls, fields, output, iFace, entry, integrated, integratedLow, fallbacks);
             if (!pointStatus)
                 return pointStatus;

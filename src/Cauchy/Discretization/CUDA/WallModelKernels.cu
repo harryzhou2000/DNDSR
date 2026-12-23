@@ -11,6 +11,7 @@ namespace DNDS::Cauchy::CUDA
 
     namespace
     {
+        constexpr int WallThreads = 64;
         __device__ real Dot(const Vector3 &a, const Vector3 &b)
         {
             return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -109,9 +110,9 @@ namespace DNDS::Cauchy::CUDA
             const auto &task = tasks(i, 0);
             const auto &gas = physics(0, 0).physics.gas;
             if constexpr (EquilibriumOnly)
-                WallModel::WriteStation(output, i, 0, ReduceEquilibrium(gas, task.wall, task.begin, task.end, points, means));
+                WallModel::WriteStation(output, i, 0, WallModel::ReduceEquilibrium<WallThreads>(gas, task.wall, task.begin, task.end, points, means));
             else
-                WallModel::WriteMixed(output, i, ReduceMixed(controls, gas, task.wall, task.begin, task.end, points, means, gradient));
+                WallModel::WriteMixed(output, i, WallModel::ReduceMixed<WallThreads>(controls, gas, task.wall, task.begin, task.end, points, means, gradient));
         }
 
         template <bool EquilibriumOnly>
@@ -134,7 +135,7 @@ namespace DNDS::Cauchy::CUDA
                 real height = 0;
                 for (int d = 0; d < 3; ++d)
                     height += (g.cellBary(ray.parent, d) - point[d]) * wall.normal[d];
-                return WallModel::SelectWallFlux<EquilibriumOnly>(gas, controls, wall, ray, local, height,
+                return WallModel::SelectWallFlux<EquilibriumOnly, WallThreads>(gas, controls, wall, ray, local, height,
                                                                    rows.points, means, gradient, received); });
         }
     }
@@ -143,7 +144,7 @@ namespace DNDS::Cauchy::CUDA
                             Rows<WallModel::PointRow> points, Rows<RHSKernelParameters> physics, Means means,
                             Means gradient, WMWriteRows output)
     {
-        constexpr int block = 64;
+        constexpr int block = WallThreads;
         const auto grid = (tasks.RowCount() + block - 1) / block;
         if (controls.PureEquilibrium())
             WallDonors<true><<<grid, block, 0, R::CUDAStream(context)>>>(controls, tasks, points, physics, means, {}, output);
@@ -156,7 +157,7 @@ namespace DNDS::Cauchy::CUDA
                         Rows<RHSKernelParameters> physics, WallModel::WallRows rows, Means means, Means gradient, Means received,
                         RHSFaceOutputs output, bool produceLow)
     {
-        constexpr int block = 64;
+        constexpr int block = WallThreads;
         const auto count = rows.local.RowCount() + rows.exchanged.RowCount();
         if (!count)
             return;

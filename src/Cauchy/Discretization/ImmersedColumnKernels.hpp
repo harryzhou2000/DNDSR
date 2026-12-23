@@ -6,22 +6,22 @@ namespace DNDS::Cauchy
 {
     /// Equilibrium, molecular or resolved (0) is selected from current means
     /// independently of the Cartesian subface distance.
-    template <class Stations, class Means, class Output>
+    template <int SharedThreads = 0, class Stations, class Means, class Output>
     DNDS_DEVICE_CALLABLE void SelectImmersedStation(const PerfectGas &gas, ImmersedColumn column,
                                                     Stations stations, Means means, Output output)
     {
         const auto model = WallModel::ColumnGas(gas);
-        const auto best = WallModel::EvaluateEquilibriumSegment(int(column.end - column.first), model, column.wall, [&](int j)
-                                                                { return stations(column.first + j, 0); }, [&](index slot)
-                                                                { return WallModel::ReadState(means, slot); }, [&](const auto &state)
-                                                                { return WallModel::CellPressure(gas, state); });
+        const auto best = WallModel::EvaluateEquilibriumSegment<SharedThreads>(int(column.end - column.first), model, column.wall, [&](int j)
+                                                                               { return stations(column.first + j, 0); }, [&](index slot)
+                                                                               { return WallModel::ReadState(means, slot); }, [&](const auto &state)
+                                                                               { return WallModel::CellPressure(gas, state); });
         auto flux = best.equilibrium;
         int choice = flux.height > 0 ? 1 : 0;
         if (!choice && column.molecular >= 0 && column.height > 0)
         {
             const auto state = WallModel::ReadState(means, column.molecular);
-            flux = WallModel::MatchStation<false>(model, column.wall, state, WallModel::CellPressure(gas, state),
-                                                  column.height, {WallModel::Damping::Molecular});
+            flux = WallModel::MatchStation<false, SharedThreads>(model, column.wall, state, WallModel::CellPressure(gas, state),
+                                                                 column.height, {WallModel::Damping::Molecular});
             choice = flux.height > 0 ? 2 : 0;
         }
         for (int d = 0; d < 3; ++d)

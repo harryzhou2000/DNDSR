@@ -14,11 +14,10 @@ namespace DNDS::Cauchy::CUDA::Detail
     using RHSParametersView = Runtime::ArrayView<const RHSKernelParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
     /** @brief One CTA-packed face set with runtime launch width.
-     * @details Exactly one kernel is instantiated for each C/M/D tuple. The
-     * 512-thread bound is the maximum supported runtime width, not another
-     * template axis. Shared staging/reduction preserves complete face order.
+     * @details The 512-thread bound is the maximum supported runtime width.
+     * Shared staging/reduction preserves complete face order.
      */
-    template <int Components, int Modes, int Dimension, class GeometryView>
+    template <int Components, int Modes, int Dimension, bool PlainRusanov, class GeometryView>
     __global__ __launch_bounds__(512) void PerfectGasFluxCTASegments(
         const __grid_constant__ GeometryView publication, const __grid_constant__ RHSParametersView parameters,
         const __grid_constant__ RHSKernelControls controls, const __grid_constant__ RHSShapeFields<Components, Modes, Dimension> fields,
@@ -147,8 +146,8 @@ namespace DNDS::Cauchy::CUDA::Detail
                 if (ownSlot >= 0 && q < segment.points)
                     failure = physics.physics.rans.Supported() && physics.physics.rans.ComponentNumber() + 5 == Components && physics.physics.dimension == Dimension &&
                                       (!controls.viscous || physics.physics.viscous)
-                                  ? EvaluateFacePoint<Components>(geometry, physics, controls, staged, output,
-                                                                  segment.auxiliaryFace, firstPoint + q, value, valueLow, localFallback)
+                                  ? EvaluateFacePoint<Components, real, real, real, PlainRusanov>(geometry, physics, controls, staged, output,
+                                                                                                  segment.auxiliaryFace, firstPoint + q, value, valueLow, localFallback)
                                   : NumericalStatus{NumericalError::InvalidInput, 1};
                 if (!warpTree)
                     for (int j = 0; j < Components; ++j)
@@ -325,17 +324,17 @@ namespace DNDS::Cauchy::CUDA::Detail
         return fields;
     }
 
-    template <bool Bind, int C, int M, int D, class Output, class Geometry>
+    template <bool Bind, bool PlainRusanov, int C, int M, int D, class Output, class Geometry>
     __device__ __forceinline__ NumericalStatus EvaluateThreadFace(const Geometry &geometry, const RHSKernelParameters &physics,
                                                                   const RHSKernelControls &controls, const RHSShapeFields<C, M, D> &input,
                                                                   const Output &output, index face, index &fallbacks)
     {
         const auto anchor = geometry.FaceAnchor(face);
         const auto point = ThreadOperands<C, M, D, Bind>(input, controls, anchor);
-        return EvaluateFace<C>(geometry, physics, controls, point, output, face, fallbacks);
+        return EvaluateFace<C, real, real, real, PlainRusanov>(geometry, physics, controls, point, output, face, fallbacks);
     }
 
-    template <int Components, int Modes, int Dimension, class GeometryView>
+    template <int Components, int Modes, int Dimension, bool PlainRusanov, class GeometryView>
     __global__ void PerfectGasFluxFaceThreads(
         const __grid_constant__ GeometryView publication, const __grid_constant__ RHSParametersView parameters,
         const __grid_constant__ RHSKernelControls controls, const __grid_constant__ RHSShapeFields<Components, Modes, Dimension> fields,
@@ -357,25 +356,17 @@ namespace DNDS::Cauchy::CUDA::Detail
                 physics.physics.dimension == Dimension && (!controls.viscous || physics.physics.viscous))
             {
                 status = controls.hoistFaceRows
-                             ? EvaluateThreadFace<true>(geometry, physics, controls, fields, output, face, fallbacks)
-                             : EvaluateThreadFace<false>(geometry, physics, controls, fields, output, face, fallbacks);
+                             ? EvaluateThreadFace<true, PlainRusanov>(geometry, physics, controls, fields, output, face, fallbacks)
+                             : EvaluateThreadFace<false, PlainRusanov>(geometry, physics, controls, fields, output, face, fallbacks);
             }
             output.status(face, 0) = status;
             output.fallbackCounts(face, 0) = fallbacks;
         }
     }
 
-    /// Resolve typed operand roles once; numerical work contains no host access,
-    /// allocation, lease acquisition or synchronization.
-    template <int Components, int Modes, int Dimension>
-    void LaunchRHSShape(const RHSFaceLaunch &a)
+    template <int Components, int Modes, int Dimension, bool PlainRusanov>
+    void LaunchGasFlux(const RHSFaceLaunch &a)
     {
-        static_assert(Components >= 5 && Components <= 7 && (Dimension == 2 || Dimension == 3));
-        DNDS_check_throw_info(a.controls.components == Components && a.controls.dimension == Dimension &&
-                                  ((Modes == 0 && (a.controls.direct || a.controls.firstOrder)) ||
-                                   (Modes > 0 && !a.controls.direct && !a.controls.firstOrder && a.controls.modes == Modes)) &&
-                                  (a.controls.mapping == RHSFaceMapping::CTASegments || a.controls.mapping == RHSFaceMapping::Thread),
-                              "CUDA RHS static C/M/D launch does not match the validated profile");
         const auto fields = ProjectRHSShapeFields<Components, Modes, Dimension>(a.controls, a.fields);
         const auto output = ProjectRHSOutputs<Components>(a.output);
         a.geometry.VisitDimensionView<Dimension>([&](auto publication)
@@ -390,15 +381,34 @@ namespace DNDS::Cauchy::CUDA::Detail
                                         : (!a.controls.firstOrder && a.controls.linear
                                                ? ReconstructionForm::DirectGradient
                                                : ReconstructionForm::MeanOnly);
-            PerfectGasFluxFaceThreads<Components, Modes, Dimension>
+            PerfectGasFluxFaceThreads<Components, Modes, Dimension, PlainRusanov>
                 <<<unsigned(blocks), a.controls.blockSize, 0, Runtime::CUDAStream(a.context)>>>(
                     publication, a.parameters, a.ThreadControls(form), fields, output, a.selected);
             return;
         }
         Runtime::CheckKernelArgumentBudget<RHSGeometryView, RHSParametersView, RHSKernelControls,
                                            decltype(fields), decltype(output), RHSFacePackageView>();
-        PerfectGasFluxCTASegments<Components, Modes, Dimension><<<a.segmentBlocks, a.controls.blockSize, a.packages.sharedBytes,
+        PerfectGasFluxCTASegments<Components, Modes, Dimension, PlainRusanov><<<a.segmentBlocks, a.controls.blockSize, a.packages.sharedBytes,
                                                                   ::DNDS::Runtime::CUDAStream(a.context)>>>(
             publication, a.parameters, a.controls, fields, output, a.packages); });
+    }
+
+    /// Resolve typed operand roles once; numerical work contains no host access,
+    /// allocation, lease acquisition or synchronization.
+    template <int Components, int Modes, int Dimension>
+    void LaunchRHSShape(const RHSFaceLaunch &a)
+    {
+        static_assert(Components >= 5 && Components <= 7 && (Dimension == 2 || Dimension == 3));
+        DNDS_check_throw_info(a.controls.components == Components && a.controls.dimension == Dimension &&
+                                  ((Modes == 0 && (a.controls.direct || a.controls.firstOrder)) ||
+                                   (Modes > 0 && !a.controls.direct && !a.controls.firstOrder && a.controls.modes == Modes)) &&
+                                  (a.controls.mapping == RHSFaceMapping::CTASegments || a.controls.mapping == RHSFaceMapping::Thread),
+                              "CUDA RHS static C/M/D launch does not match the validated profile");
+        // Bound the extra instantiations to the profiled five-equation 3D
+        // direct and quadratic paths. All face-local policies stay dynamic.
+        if constexpr (Components == 5 && Dimension == 3 && (Modes == 0 || Modes == 9))
+            if (a.controls.solver == Riemann::Solver::Rusanov && !a.controls.fluxPolicy.settings.rotation.Enabled())
+                return LaunchGasFlux<Components, Modes, Dimension, true>(a);
+        LaunchGasFlux<Components, Modes, Dimension, false>(a);
     }
 }

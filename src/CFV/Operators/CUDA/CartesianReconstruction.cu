@@ -58,7 +58,7 @@ namespace DNDS::CFV::Detail
                     output(i / width, i % width) = input(i / width, i % width);
             }
         }
-        template <int dim, bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false>
+        template <int dim, bool Ordered, bool Limited, class Compute, bool FullAccumulation, bool AllowRadial>
         __global__ void Sweep(const __grid_constant__ SweepArguments<dim> arguments, R::ArrayView<int> status)
         {
             const auto view = arguments.Borrow();
@@ -70,7 +70,7 @@ namespace DNDS::CFV::Detail
             // For SOR one thread processes one immutable logical worker at a
             // time. CUDA block dimensions do not change the mathematical order.
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.count; row += index(gridDim.x) * blockDim.x)
-                if (!view.template Sweep<Ordered, Limited, Compute, FullAccumulation>(row))
+                if (!view.template Sweep<Ordered, Limited, Compute, FullAccumulation, AllowRadial>(row))
                     atomicExch(&status(0, 0), 1);
         }
         template <int dim, bool IdentityFrame>
@@ -177,15 +177,15 @@ namespace DNDS::CFV::Detail
             if (view.count && !cooperative)
             {
                 const unsigned blocks = unsigned(std::min<index>(256, (view.count + 127) / 128));
-                const auto launch = [&](auto ordered)
+                const auto launch = [&](auto ordered, auto radial)
                 {
                     const auto arithmetic = [&](auto tag, auto full)
                     {
                         using Compute = decltype(tag);
                         if (view.limited)
-                            Sweep<dim, decltype(ordered)::value, true, Compute, decltype(full)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                            Sweep<dim, decltype(ordered)::value, true, Compute, decltype(full)::value, decltype(radial)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
                         else
-                            Sweep<dim, decltype(ordered)::value, false, Compute, decltype(full)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                            Sweep<dim, decltype(ordered)::value, false, Compute, decltype(full)::value, decltype(radial)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
                     };
                     switch (view.kernel)
                     {
@@ -208,10 +208,17 @@ namespace DNDS::CFV::Detail
                         DNDS_check_throw_info(false, "Cartesian sweep selector has no matching launch implementation");
                     }
                 };
+                const auto dispatch = [&](auto ordered)
+                {
+                    if constexpr (dim == 2)
+                        if (view.geometry.axisymmetric)
+                            return launch(ordered, std::true_type{});
+                    launch(ordered, std::false_type{});
+                };
                 if (view.sor)
-                    launch(std::true_type{});
+                    dispatch(std::true_type{});
                 else
-                    launch(std::false_type{});
+                    dispatch(std::false_type{});
             }
             DNDS_check_throw_info(cudaGetLastError() == cudaSuccess, "Cartesian reconstruction CUDA launch failed");
         }

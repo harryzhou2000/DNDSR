@@ -101,7 +101,7 @@ namespace DNDS::CFV::Detail
             {
                 const auto &recipe = radialParameters(0, 0);
                 CartesianRadialReconstructionRow<dim> row;
-                bool valid = row.PrepareCell(metric, bank, recipe, radialBoundaryWeights, cell, true, CartesianRadialStorage::PhysicalFP64);
+                bool valid = row.template PrepareCell<true>(metric, bank, recipe, radialBoundaryWeights, cell, true, CartesianRadialStorage::PhysicalFP64);
                 DNDS_HD_assert(valid);
                 if (!valid)
                     return;

@@ -13,7 +13,7 @@ namespace DNDS::Cauchy::CUDA
                               ColumnTable<const real> means, ColumnTable<real> matches)
         {
             for (index i = index(blockIdx.x) * blockDim.x + threadIdx.x; i < columns.RowCount(); i += index(blockDim.x) * gridDim.x)
-                SelectImmersedStation(gas, columns(i, 0), points, means, matches);
+                SelectImmersedStation<Threads>(gas, columns(i, 0), points, means, matches);
         }
         __global__ void SumColumns(ColumnInput<ImmersedFaceColumns> faces, ColumnInput<ImmersedColumn> columns,
                                    ColumnTable<real> matches, ColumnTable<real> traces)

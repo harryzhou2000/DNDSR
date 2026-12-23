@@ -26,10 +26,10 @@ namespace DNDS::Cauchy::WallModel
     template <int N>
     struct ForcedColumnWorkspace
     {
-        std::array<double, N> y, dy, temperature, momentum, thermal, shape;
+        std::array<double, N> y, dy, momentum, thermal, shape;
     };
 
-    template <int N>
+    template <int N, int SharedThreads = 0>
     DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumnPicard(ForcedColumnWorkspace<N> &workspace, const GasProperties &gas, const double *options, const double *input, int power, double relaxation, int limit)
     {
         const double h = input[0], p = input[1], tw = input[2], th = input[3];
@@ -40,7 +40,8 @@ namespace DNDS::Cauchy::WallModel
             if (!std::isfinite(input[k]))
                 return {};
 
-        auto &[y, dy, temperature, momentum, thermal, shape] = workspace;
+        auto &[y, dy, momentum, thermal, shape] = workspace;
+        ColumnTemperature<N, SharedThreads> temperature;
         double previous = 0;
         for (int i = 0; i < N; ++i)
         {
@@ -128,15 +129,15 @@ namespace DNDS::Cauchy::WallModel
         return {{}, 0, -2};
     }
 
-    template <int N>
+    template <int N, int SharedThreads = 0>
     DNDS_WM_FORCED_CALLABLE ForcedColumnFlux SolveForcedColumn(ForcedColumnWorkspace<N> &workspace, const GasProperties &gas, const double *options, const double *input, int power)
     {
         // Start from the molecular estimate each time. A failed full Picard
         // update retries with the original underrelaxation and iteration cap.
-        const auto fast = SolveForcedColumnPicard<N>(workspace, gas, options, input, power, 1., 80);
+        const auto fast = SolveForcedColumnPicard<N, SharedThreads>(workspace, gas, options, input, power, 1., 80);
         if (fast.status > 0)
             return fast;
-        return SolveForcedColumnPicard<N>(workspace, gas, options, input, power, .65, 160);
+        return SolveForcedColumnPicard<N, SharedThreads>(workspace, gas, options, input, power, .65, 160);
     }
 
     template <int N>

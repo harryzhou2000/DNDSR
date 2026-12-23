@@ -217,6 +217,9 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
     constexpr int rotatedReducedFlux = rotatedCTA + 2;
     constexpr int sharedViscous = rotatedReducedFlux + 1;
     constexpr int splitCoreThread = sharedViscous + 1;
+    constexpr int rusanovThread = splitCoreThread + 1;
+    constexpr int rusanovCTA = rusanovThread + 1;
+    constexpr int rusanovRotated = rusanovCTA + 1;
     const auto experiments = [&](int dimension, const std::string &model, int reconstruction)
     {
         std::vector<int> cases{0};
@@ -248,6 +251,12 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
             cases.push_back(sharedViscous);
         if (dimension == 3 && model == "none" && reconstruction < 2)
             cases.push_back(splitCoreThread);
+        if (dimension == 3 && model == "none" && (reconstruction < 2 || reconstruction == 5))
+        {
+            cases.push_back(rusanovThread);
+            cases.push_back(rusanovCTA);
+            cases.push_back(rusanovRotated);
+        }
         return cases;
     };
     for (const int dimension : {2, 3})
@@ -341,15 +350,21 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                     }
                     // Two points per face exercise idle lanes and both fixed CTA
                     // reductions against the same independent CPU physics oracle.
-                    controls.fluxPolicy.required = C::Riemann::RequiredInputs(controls.solver);
-                    const bool rotated = experiment >= rotatedThread && experiment != splitCoreThread;
+                    const bool rusanov = experiment >= rusanovThread && experiment <= rusanovRotated;
+                    if (rusanov)
+                    {
+                        controls.solver = C::Riemann::Solver::Rusanov;
+                        controls.mapping = experiment == rusanovCTA ? K::RHSFaceMapping::CTASegments : K::RHSFaceMapping::Thread;
+                    }
+                    const bool rotated = (experiment >= rotatedThread && experiment <= sharedViscous) || experiment == rusanovRotated;
                     if (rotated)
                     {
-                        controls.solver = C::Riemann::Solver::Roe_M9;
-                        controls.fluxPolicy.required = C::Riemann::RequiredInputs(controls.solver);
+                        if (!rusanov)
+                            controls.solver = C::Riemann::Solver::Roe_M9;
                         controls.fluxPolicy.settings.rotation = {C::Riemann::RotationMode::VelocityJump, C::Riemann::Solver::Roe_M2};
                         controls.mapping = experiment == rotatedCTA ? K::RHSFaceMapping::CTASegments : K::RHSFaceMapping::Thread;
                     }
+                    controls.fluxPolicy.required = C::Riemann::RequiredInputs(controls.solver);
                     controls.fluxPolicy.noRsOnWall = reconstruction % 2;
                     if (experiment == sharedViscous)
                         controls.mapping = reconstruction == 1 ? K::RHSFaceMapping::Thread : K::RHSFaceMapping::CTASegments;

@@ -72,6 +72,7 @@ namespace DNDS::CFV::Detail
             value = stored;
             return true;
         }
+        template <bool ConsumeMatrix = false>
         DNDS_DEVICE_CALLABLE bool PrepareCell(const CartesianFiniteVolumeView<dim> &metric,
                                               const CartesianReconstructionBankView<dim> &shared,
                                               const CartesianRadialReconstructionParameters &recipe, Runtime::ArrayView<const real> palette,
@@ -103,8 +104,18 @@ namespace DNDS::CFV::Detail
                     return false;
             if (!wantInverse)
                 return true;
-            if (!Math::SmallFilteredInverse<MaxModes>(matrix.data(), modes, modes, inverse.data(),
-                                                      recipe.relativeCutoff, recipe.absoluteCutoff, diagnostics))
+            // Sweep and defect consume only the inverse. The next PrepareFace
+            // resets coupling, so both dense buffers can serve the Jacobi SVD.
+            // Other callers can still request the original physical matrix.
+            if constexpr (ConsumeMatrix)
+            {
+                if (!Math::SmallFilteredInverseWithWorkspace<MaxModes>(matrix.data(), modes, modes, inverse.data(),
+                                                                       recipe.relativeCutoff, recipe.absoluteCutoff, diagnostics,
+                                                                       matrix.data(), coupling.data()))
+                    return false;
+            }
+            else if (!Math::SmallFilteredInverse<MaxModes>(matrix.data(), modes, modes, inverse.data(),
+                                                           recipe.relativeCutoff, recipe.absoluteCutoff, diagnostics))
                 return false;
             if (raw)
             {
@@ -307,7 +318,7 @@ namespace DNDS::CFV::Detail
             return false;
         const auto &recipe = plan.radialParameters(0, 0);
         CartesianRadialReconstructionRow<dim> row;
-        if (!row.PrepareCell(plan.geometry, plan.bank, recipe, plan.radialBoundaryWeights, cell, true))
+        if (!row.template PrepareCell<true>(plan.geometry, plan.bank, recipe, plan.radialBoundaryWeights, cell, true))
             return false;
         const auto topology = plan.geometry.BorrowTopology();
         const auto faces = topology.Faces(cell);
