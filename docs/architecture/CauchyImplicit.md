@@ -7,11 +7,13 @@ Historical case results and earlier capability limits are retained in the [imple
 The public FV preparation, sparse matrix, evaluated action and linear-solver
 entry points share one schedule. Their leaf requests use typed numerical
 stencils for stored unstructured geometry and arithmetic Cartesian geometry.
-Legacy unstructured aliases remain available. Cartesian field numbering still
-includes solid cells, while the numerical stencil has empty hole incidence
-rows and no active-to-hole neighbor columns.
+Legacy unstructured aliases remain available. The
+[Cartesian field space](CartesianDomain.md#numerical-rows-and-material-leaves)
+omits stationary solid holes. The numerical stencil excludes active-to-hole
+columns. A retained interval row that is inactive at a given stage has no
+numerical incidence at that stage.
 
-Every prepared hole diagonal is identity, independently of component selection,
+Every retained inactive diagonal is identity, independently of component selection,
 physical mass or pseudo-time. Preparation checks activity before reading those
 physical inputs. Frozen state/EOS/signal buffers initialize inactive owned and
 ghost entries neutrally without evaluating them. Thus a matrix action returns

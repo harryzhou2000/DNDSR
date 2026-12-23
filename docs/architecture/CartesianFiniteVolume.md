@@ -16,8 +16,9 @@ exports an explicit sparse operator from the same shared Cartesian bank.
 This matrix belongs to AMG; it does not add per-cell metric, basis or
 template-ID storage to the ordinary FV/VR publication. Arithmetic defect
 evaluation shares the placed bank and its activity read, including sorted
-physical-boundary packet addressing and periodic self-image folding. Hole
-rows have identity matrix blocks, zero defects and held output bytes.
+physical-boundary packet addressing and periodic self-image folding.
+Only inactive rows retained in a numerical space need identity matrix
+blocks, zero defects and held output bytes.
 The existing single-rank CUDA provider restrictions, fixed component
 correction schedule and explicit synchronization remain unchanged.
 
@@ -72,14 +73,14 @@ solid activity flags. Both expose `NumCell`, `NumCellProc`, `IsActive` and
 for a kernel only while the enclosing read remains alive and unsealed. No
 additional owner, transfer, face descriptor or per-cell metric array is created.
 
-`FiniteVolumeRead::SolidRecords()` separately borrows Geom's existing Cartesian
-solid records in the read's address space. It is empty for unstructured data.
-The enclosing read retains their publication and leases. Numerical consumers
-such as body forcing can access body/zone/classification without adding a second
-mask or widening every general cell-metric kernel descriptor.
+`FiniteVolumeRead::SolidRecords()` borrows the Cartesian solid records
+projected into numerical order at preparation. It is empty for unstructured
+data. The enclosing read retains the projection and leases. Body forcing
+can read body, zone and classification without repeating classification.
 
-Cell numerical kernels must test activity before reading physical input. Hole
-volume remains its positive geometric volume. Reductions exclude holes; defect,
+Cell numerical kernels must test activity before reading physical input.
+The following rules apply to retained inactive rows. Geometric volume
+remains positive. Reductions exclude those rows. Defect,
 rate and inverse-pseudo-time outputs are zero, and limiter alpha is one. A new
 stage/correction result copies the reference/mean hole state without physical
 arithmetic; an in-place pressure shift leaves hole bytes unchanged. These are
@@ -115,16 +116,16 @@ active side.
 consumers must use the active projection rather than treat its raw hole
 neighbors as fluid dependencies.
 
-Field numbering and geometric volumes retain all tree cells. Hole rows have
-no numerical dependencies and remain empty-dependency core rows in the common
-work partition; actual operators filter activity and preserve inactive outputs.
-They do not read unused hole means, coefficients, targets or indicators.
+The [numerical space](CartesianDomain.md#numerical-rows-and-material-leaves)
+omits stationary holes. Moving IBM can retain an inactive row for another
+sample of the same interval. Such rows have no numerical dependencies.
+Operators preserve their held outputs and skip unused means, coefficients,
+targets and indicators.
 `SameNumericalDomain` checks the field identity and retained activity, including
 across placement. Borrowed reads pin geometry and activity until completion.
 Geom mask/incidence storage is distinct from the zero per-cell CFV metric and
 matrix payload. Cauchy cell reductions, diagnostics, initialization and time
-operators use the borrowed cell projection. This does not admit Domain evolution:
-identity implicit rows and the remaining solver consumers need separate coverage.
+operators use the borrowed cell projection.
 
 Root boundary label zero is allowed at the standalone CFV layer, where the
 caller supplies explicit boundary packets; it can also name a weight override
@@ -196,8 +197,8 @@ Acquire `AcquireVolumeQuadratureRead(order, context)` from the FV plan and
 dispatch with `VisitTyped` before a loop or launch. The stored and arithmetic
 views expose `ParentCount`, `Begin/End`, `GetPoint`, `GetWeight` and
 `IsActive`. Inspect request flags before using optional point/weight access.
-Geometric quadrature remains defined inside hole cells; numerical consumers
-use `IsActive` rather than a zero-volume convention. Stored prefix values must
+Geometric quadrature remains defined on retained inactive rows. Numerical
+consumers test `IsActive` before sampling. Stored prefix values must
 be read on their execution device; host code can inspect layout metadata but
 cannot dereference a device prefix to obtain sample offsets.
 
@@ -444,7 +445,7 @@ incidence directly, including its coarse/fine multiplicity, and allocates no
 extra offsets, packed neighbors or boundary mask. Core execution reads owned
 fields only; full/dependent execution requires the caller-completed halos.
 Queued topology leases retire against the actual launch completion. Inactive
-outputs are preserved; Cauchy integration remains a separate acceptance gate.
+outputs in the interval support are preserved.
 
 Boundary values use one row per owned physical boundary face and reference
 quadrature point, addressed by the sorted local face ID and quadrature

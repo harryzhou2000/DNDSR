@@ -229,6 +229,13 @@ on the same candidate tree. ESDIRK coefficients are consumed in tableau
 order, even when stage times go backwards. A wall can uncover and cover
 a center within one step. Only sampled roles enter the discrete equations.
 
+Geom builds one [numerical space](CartesianDomain.md#numerical-rows-and-material-leaves)
+from the union of the required samples. A leaf outside this union needs no
+solution slot. A center exposed only at an intermediate sample keeps the
+same slot through the interval. Its stage activity and incident faces decide
+whether that slot supplies an equation. A dependent ghost trace does not
+allocate an additional independent mean.
+
 1. For a method with an initial rate, evaluate the spatial residual at
    the accepted pose on the accepted tree. Check its algebraic RMS there.
    When the tree changes, map old means onto the trial tree at the old

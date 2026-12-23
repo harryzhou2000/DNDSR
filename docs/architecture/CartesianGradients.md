@@ -10,8 +10,9 @@ entrypoints. They do not introduce a separate solver schedule.
 The Cartesian profile uses Euclidean, nonperiodic two- or three-dimensional
 cells with complete face-neighbor closure and face 2:1 balance. The FV owner
 retains an explicit all-active or physical-solid activity publication. Active
-cells see solid interfaces as physical boundaries; hole rows remain in field
-numbering but are not numerical inputs or outputs. Periodic, axisymmetric and
+cells see solid interfaces as physical boundaries. Stationary holes have no
+[numerical row](CartesianDomain.md#numerical-rows-and-material-leaves).
+Stage-inactive interval rows are skipped. Periodic, axisymmetric and
 Cauchy solver integration remain separate profiles.
 
 ## Shared operators and arithmetic geometry
