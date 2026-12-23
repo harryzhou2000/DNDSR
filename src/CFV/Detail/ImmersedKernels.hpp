@@ -124,10 +124,10 @@ namespace DNDS::CFV::Detail
     /// Fixed-order constrained candidate. All components use the same input
     /// iterate for physical pressure. Only components with a wall term are
     /// constrained. The caller blends and publishes inside the ordinary sweep.
-    template <class Field>
+    template <int Lanes = 1, class Field>
     DNDS_DEVICE_CALLABLE bool ImmersedCandidate(const ImmersedRow &row, const real *map, int n,
                                                 const Field &mean, const Field &coefficients,
-                                                const real (&rhs)[5][19], real (&z)[5][19])
+                                                const real (&rhs)[5][19], real (&z)[5][19], int lane = 0)
     {
         const bool gas = row.gamma > 0, slip = row.law == ImmersedLaw::Slip;
         const int count = gas ? 5 : 4, first = int(gas);
@@ -138,7 +138,7 @@ namespace DNDS::CFV::Detail
             const int width = momentum && slip ? 3 : 1;
             const int base = width == 3 ? first : c;
             const real *inverse = map + (constraint ? row.constrained : 0);
-            for (int i = 0; i < n; ++i)
+            for (int i = lane; i < n; i += Lanes)
             {
                 const int a = (c - base) * n + i;
                 real sum = 0;
@@ -171,7 +171,7 @@ namespace DNDS::CFV::Detail
                 if (!(pressure > 0) || !std::isfinite(pressure))
                     return false;
             }
-            for (int i = 0; i < n; ++i)
+            for (int i = lane; i < n; i += Lanes)
             {
                 z[0][i] += basis[n + i] * (pressure / row.rt - mean(row.cell, 0));
                 z[4][i] += basis[n + i] * (pressure / (row.gamma - 1) - mean(row.cell, 4));
@@ -186,17 +186,28 @@ namespace DNDS::CFV::Detail
     // Only affected rows read the shared raw couplings. A precontracted
     // inverse of A0 would lose information when a penalty restores rank.
     // The target-only shortcut runs before entering this function.
-    template <bool Ordered, bool Limited, class Kernel, class Topology>
-    DNDS_HD_INLINE bool ImmersedSweep(
-        const Kernel &k, const Topology &topology, index entry, WorkerRowRanges worker, real scale, real penalty)
+    struct ImmersedSweepWork
     {
+        real rhs[5][19], z[5][19];
+    };
+
+    template <bool Ordered, bool Limited, int Lanes, class Kernel, class Topology>
+    DNDS_HD_INLINE bool ImmersedSweepTeam(
+        const Kernel &k, const Topology &topology, index entry, WorkerRowRanges worker, real scale, real penalty,
+        int lane, ImmersedSweepWork &work)
+    {
+        static_assert(Lanes == 1 || Lanes == 32);
         const auto &row = k.immersed.rows(entry, 0);
         const auto cell = row.cell;
         const auto stencil = k.bank.Select(topology, cell);
         const int n = k.bank.modes;
         if (k.components != (row.gamma > 0 ? 5 : 4))
             return false;
-        real rhs[5][19]{}, z[5][19]{};
+        auto &rhs = work.rhs;
+        auto &z = work.z;
+        for (int c = 0; c < k.components; ++c)
+            for (int i = lane; i < n; i += Lanes)
+                rhs[c][i] = 0;
         const auto faces = topology.Faces(cell);
         for (int slot = 0; slot < int(faces.size()); ++slot)
         {
@@ -206,20 +217,21 @@ namespace DNDS::CFV::Detail
             const auto neighbor = topology.Other(cell, face, slot);
             if (neighbor == cell)
                 continue;
-            const auto ordinal = k.bank.RawFaceOrdinal(stencil, topology, cell, face, slot);
+            const auto ordinal = k.Ordinal(stencil, topology, cell, face, slot);
             if (neighbor != UnInitIndex)
             {
+                const auto measure = k.bank.FaceMeasure(stencil, ordinal);
                 bool completed = false;
                 if constexpr (Ordered)
                     completed = worker.Contains(neighbor) && k.Position(neighbor) < k.Position(cell);
-                for (int i = 0; i < n; ++i)
+                for (int i = lane; i < n; i += Lanes)
                 {
-                    const auto mean = k.bank.Mean(stencil, ordinal, i);
+                    const auto mean = k.bank.Mean(stencil, ordinal, i, measure);
                     for (int c = 0; c < k.components; ++c)
                         rhs[c][i] += mean * (k.mean(neighbor, c) - k.mean(cell, c));
                     for (int j = 0; j < n; ++j)
                     {
-                        const auto value = k.bank.Coupling(stencil, ordinal, i, j);
+                        const auto value = k.bank.Coupling(stencil, ordinal, i, j, measure);
                         for (int c = 0; c < k.components; ++c)
                             rhs[c][i] += value * (completed ? k.output(neighbor, c * n + j) : k.coefficients(neighbor, c * n + j));
                     }
@@ -239,7 +251,7 @@ namespace DNDS::CFV::Detail
                 if (lo == k.boundaryFaces.RowCount() || k.boundaryFaces(lo, 0) != face)
                     return false;
                 for (int q = 0; q < k.bank.rule.RowCount(); ++q)
-                    for (int i = 0; i < n; ++i)
+                    for (int i = lane; i < n; i += Lanes)
                     {
                         const auto value = k.bank.Injection(stencil, ordinal, q, i);
                         for (int c = 0; c < k.components; ++c)
@@ -247,10 +259,14 @@ namespace DNDS::CFV::Detail
                     }
             }
         }
-        if (!ImmersedCandidate(row, k.immersed.maps.Row(entry), n, k.mean, k.coefficients, rhs, z))
+#ifdef __CUDA_ARCH__
+        if constexpr (Lanes > 1)
+            __syncwarp();
+#endif
+        if (!ImmersedCandidate<Lanes>(row, k.immersed.maps.Row(entry), n, k.mean, k.coefficients, rhs, z, lane))
             return false;
         for (int c = 0; c < k.components; ++c)
-            for (int i = 0; i < n; ++i)
+            for (int i = lane; i < n; i += Lanes)
             {
                 const int j = n * c + i;
                 real value = scale * z[c][i] + (1 - k.relaxation) * k.coefficients(cell, j);
@@ -262,5 +278,13 @@ namespace DNDS::CFV::Detail
                 k.output(cell, j) = value;
             }
         return true;
+    }
+
+    template <bool Ordered, bool Limited, class Kernel, class Topology>
+    DNDS_HD_INLINE bool ImmersedSweep(
+        const Kernel &k, const Topology &topology, index entry, WorkerRowRanges worker, real scale, real penalty)
+    {
+        ImmersedSweepWork work;
+        return ImmersedSweepTeam<Ordered, Limited, 1>(k, topology, entry, worker, scale, penalty, 0, work);
     }
 }

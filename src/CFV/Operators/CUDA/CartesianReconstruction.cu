@@ -60,6 +60,35 @@ namespace DNDS::CFV::Detail
                     output(i / width, i % width) = input(i / width, i % width);
             }
         }
+        // Each lane accumulates one output mode in the original summation
+        // order. Only the constrained inverse needs the other modes' RHS.
+        template <bool Limited>
+        __global__ void SweepImmersed(const __grid_constant__ SweepArguments<3> arguments, int *status)
+        {
+            const auto k = arguments.Borrow();
+            const int lane = threadIdx.x % 32;
+            if (__shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(status, 0) : 0, 0))
+                return;
+            __shared__ ImmersedSweepWork work[4];
+            const auto count = k.all ? k.immersed.rows.RowCount() : k.count;
+            for (index at = (index(blockIdx.x) * blockDim.x + threadIdx.x) / 32; at < count;
+                 at += index(gridDim.x) * blockDim.x / 32)
+            {
+                const auto cell = k.all ? k.immersed.rows(at, 0).cell : k.selected(at, 0);
+                const auto entry = k.all ? at : -2 - index(k.sweep.routes.rows[cell]);
+                if (entry < 0)
+                    continue;
+                const real penalty = Limited ? k.alpha(cell, 0) : 0;
+                const real scale = k.relaxation * (1 - penalty);
+                // The generic exceptions worker already performs the target-only copy.
+                if (Limited && scale == 0)
+                    continue;
+                const CartesianNumericalTopologyView<3, true> topology{k.geometry.mesh, k.geometry.activeFaces};
+                if (!ImmersedSweepTeam<false, Limited, 32>(k, topology, entry, {}, scale, penalty, lane, work[threadIdx.x / 32]))
+                    atomicExch(status, 1);
+                __syncwarp();
+            }
+        }
         template <int dim, bool Ordered, bool Limited, class Compute, bool FullAccumulation, bool AllowRadial>
         __global__ void Sweep(const __grid_constant__ SweepArguments<dim> arguments, R::ArrayView<int> status)
         {
@@ -74,8 +103,14 @@ namespace DNDS::CFV::Detail
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.count; row += index(gridDim.x) * blockDim.x)
             {
                 if constexpr (dim == 3 && !Ordered)
-                    if (arguments.exceptionsOnly && view.sweep.routes.Interior(view.all ? row : view.selected(row, 0)))
-                        continue;
+                    if (arguments.exceptionsOnly)
+                    {
+                        const auto cell = view.all ? row : view.selected(row, 0);
+                        if (view.sweep.routes.Interior(cell))
+                            continue;
+                        if (view.sweep.routes.rows[cell] <= -2 && (!Limited || view.relaxation * (1 - view.alpha(cell, 0)) != 0))
+                            continue;
+                    }
                 if (!view.template Sweep<Ordered, Limited, Compute, FullAccumulation, AllowRadial>(row))
                     atomicExch(&status(0, 0), 1);
             }
@@ -185,6 +220,16 @@ namespace DNDS::CFV::Detail
             bool split = false;
             if constexpr (dim == 3)
                 split = CartesianFixed::Launch(context, view, status);
+            if constexpr (dim == 3)
+                if (split && view.immersed.rows.RowCount())
+                {
+                    const auto count = view.all ? view.immersed.rows.RowCount() : view.count;
+                    const auto blocks = unsigned(std::min<index>(1024, (count + 3) / 4));
+                    if (view.limited)
+                        SweepImmersed<true><<<blocks, 128, 0, stream>>>(SweepArguments<3>(view), status.data);
+                    else
+                        SweepImmersed<false><<<blocks, 128, 0, stream>>>(SweepArguments<3>(view), status.data);
+                }
             const bool complete = split && (view.regular.enabled || view.sweep.routes.interiorCount == view.mean.owned.rows);
             const bool cooperative = !complete && !view.immersed.rows.data && LaunchCooperative(context, view, status, split);
             if (view.count && !complete && !cooperative)

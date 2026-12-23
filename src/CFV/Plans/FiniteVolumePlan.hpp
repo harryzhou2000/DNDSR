@@ -359,7 +359,7 @@ namespace DNDS::CFV
         /// Named options avoid confusing face quadrature with validation policy.
         static FiniteVolumePlan ConstructMetrics(ssp<Geom::UnstructuredMesh> mesh, FiniteVolumeMetricOptions options);
         static FiniteVolumePlan ConstructMetrics(const Geom::MeshFacade &mesh, FiniteVolumeMetricOptions options = {});
-        /// Retain physical-solid activity over unchanged Cartesian field rows.
+        /// Project solid activity onto compact cell rows or the supplied interval support.
         /// The MeshFacade overload prepares an explicit all-active tree mask.
         template <int dim>
         static FiniteVolumePlan ConstructMetrics(const Geom::Cartesian::CartesianCellSpace<dim> &space,

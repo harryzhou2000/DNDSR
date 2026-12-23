@@ -53,13 +53,17 @@ modal fields, wall data and limiter weights remain execution operands.
 
 On CUDA, the five-component FP64 Jacobi worker assigns a warp to an
 eligible interior row with nine or nineteen modes. A neighbor can be on a
-different level. Physical and interface boundaries, self images and wall
-constraints use the existing worker. Both read the same input iterate in
-each core or halo submission and use one failure status before commit.
+different level. A separate warp handles each immersed row, sharing its
+raw right-hand side across modes before applying the constrained inverse.
+The full-region launch traverses the sparse immersed table. Core and halo
+launches filter their own selection. Physical and interface boundaries,
+self images and target-only wall copies use the generic worker. All read
+the same input iterate and use one failure status before commit.
 The zero-weight penalty bypass precedes every neighbor and matrix read.
 Ordered sweeps, noncompact fields and raw or quantized operators keep their
-existing arithmetic and dispatch. Host sweeps compute geometric addresses
-independently.
+existing arithmetic and dispatch. Ordinary host rows use geometric
+selection. An immersed row uses its raw stencil and can reuse cached
+face ordinals on either backend.
 
 ## Arithmetic profiles
 

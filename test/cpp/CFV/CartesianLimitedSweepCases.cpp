@@ -1,5 +1,8 @@
 #include "doctest.h"
 #include "CartesianPolynomialFixture.hpp"
+#include "CartesianSolidNumericsFixture.hpp"
+#include "CFV/Plans/ImmersedConstraints.hpp"
+#include <optional>
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include <limits>
 
@@ -15,19 +18,35 @@ namespace
     namespace R = P::R;
     using I = DNDS::index;
 
-    void CheckDenseFiveComponentJacobi(int degree, bool adaptive)
+    void CheckDenseFiveComponentJacobi(int degree, bool adaptive, std::optional<F::ImmersedLaw> law = {})
     {
         INFO("five-component dense 3D Jacobi, degree=", degree, ", adaptive=", adaptive);
         constexpr int components = 5;
         const auto device = CartesianLimitedSweepTest::TestDevice();
         const auto context = device == R::Device::Host() ? R::ExecutionContext::Host() : R::ExecutionContext::CUDA(device.ordinal);
-        const auto space = P::T::Space<3>(P::T::D::SfcOrdering::Morton, adaptive, true, 2);
+        const auto space = P::T::Space<3>(P::T::D::SfcOrdering::Morton, adaptive, true, law ? 3 : 2);
         auto settings = P::Settings(degree);
         settings.SORInstead = false;
         settings.coreFirst = true;
         F::FiniteVolumeMetricOptions options;
         options.integrationOrder = settings.intOrder;
-        const auto metrics = F::FiniteVolumePlan::ConstructMetrics(P::G::MeshFacade(space), options);
+        namespace S = CartesianSolidNumericsTest;
+        if (law)
+        {
+            auto wall = std::make_shared<F::ImmersedConstraints>();
+            wall->gamma = 1.4;
+            wall->zones[S::WallZone] = {*law, *law == F::ImmersedLaw::Isothermal ? .85 : 0.};
+            const double x = S::Fixture<3>::Bounds(space, S::SolidCase::High).first.x();
+            wall->project = [x](int, const S::Point &face, const S::Point &, double)
+            {
+                auto point = face;
+                point.x() = x;
+                return F::ImmersedSample{point, -S::Point::UnitX()};
+            };
+            options.immersed = std::move(wall);
+        }
+        const auto metrics = law ? F::FiniteVolumePlan::ConstructMetrics(space, S::Fixture<3>::BuildMask(space, S::SolidCase::High), options)
+                                 : F::FiniteVolumePlan::ConstructMetrics(P::G::MeshFacade(space), options);
         const auto host = F::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings, P::V::Capabilities());
         const auto placedMetrics = device == R::Device::Host() ? metrics : metrics.Placed(device, context);
         const auto plan = device == R::Device::Host() ? host : host.Place(device, context, {}, &placedMetrics);
@@ -43,12 +62,14 @@ namespace
             const auto mesh = read.View();
             auto mean = means.Owned().Write(), rec = coefficients.Owned().Write();
             auto goal = target.Owned().Write();
-            for (I cell = 0; cell < mesh.ownedCells; ++cell)
+            for (I cell = 0; cell < metrics.NumCell(); ++cell)
             {
-                const auto center = P::V::Center(mesh, cell);
+                const auto center = P::V::Center(mesh, metrics.CartesianNumbering().CellToLeaf(cell));
                 for (int component = 0; component < components; ++component)
                 {
                     mean.View()(cell, component) = 1. + .2 * component + .1 * center[0] - .07 * center[1] + .04 * center[2];
+                    if (law && component == 4)
+                        mean.View()(cell, component) += 10.;
                     for (I mode = 0; mode < host.NRecDOF(); ++mode)
                     {
                         const I column = component * host.NRecDOF() + mode;
@@ -526,6 +547,17 @@ TEST_CASE("Cartesian dense five-component 3D Jacobi agrees with host")
     for (int degree : {2, 3})
         for (bool adaptive : {false, true})
             CheckDenseFiveComponentJacobi(degree, adaptive);
+}
+
+TEST_CASE("Three-dimensional immersed Jacobi preserves every constrained mode across core and halo")
+{
+    for (int degree : {2, 3})
+        for (const auto law : {F::ImmersedLaw::Slip, F::ImmersedLaw::NoSlip, F::ImmersedLaw::Isothermal})
+        {
+            CAPTURE(degree);
+            CAPTURE(int(law));
+            CheckDenseFiveComponentJacobi(degree, true, law);
+        }
 }
 
 TEST_CASE("Cartesian limited Jacobi and SOR match independent penalty-weighted face systems")
