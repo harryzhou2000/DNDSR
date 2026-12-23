@@ -288,22 +288,7 @@ namespace DNDS::CFV::Detail
         }
         DNDS_DEVICE_CALLABLE Geom::tPoint Displacement(index cell, index face, rowsize slot) const
         {
-            // Integer-local reference coordinates avoid subtracting translated
-            // world positions near a small leaf.
-            const auto reference = mesh.FaceReferenceInParent(face, Topology().Back(cell, face, slot) ? 0 : 1, {});
-            Geom::tPoint result = Geom::tPoint::Zero();
-            const real half = .5 * mesh.CellSide(cell);
-            for (int i = 0; i < dim; ++i)
-                for (int j = 0; j < dim; ++j)
-                    result[i] += mesh.root.axes[i][j] * half * reference[j];
-            if (axisymmetric)
-            {
-                const auto center = mesh.CellCenter(cell);
-                const auto bary = CartesianCellBarycenter<dim>(mesh, cell, true);
-                for (int d = 0; d < dim; ++d)
-                    result[d] -= bary[d] - center[d];
-            }
-            return result;
+            return CartesianFaceDisplacement<dim>(mesh, cell, face, Topology().Back(cell, face, slot) ? 0u : 1u, axisymmetric);
         }
     };
 

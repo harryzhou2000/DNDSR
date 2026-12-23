@@ -58,21 +58,22 @@ namespace DNDS::CFV::Detail
             Math::EvaluateGradientCell(plan, vectors, mean, boundary, raw, cell, mean.owned.Width());
         if (!barth)
             return;
-        const auto faces = plan.Faces(cell);
+        const auto faces = plan.activeFaces.CellFaces(cell);
         for (index component = 0; component < mean.owned.Width(); ++component)
         {
             const real center = mean(cell, component);
             real lower = center, upper = center, positive = 0, negative = 0;
             for (rowsize slot = 0; slot < rowsize(faces.size()); ++slot)
             {
-                const index face = faces[slot], other = plan.Other(cell, face, slot);
+                const auto &link = faces[slot];
+                const index other = link.neighbor;
                 if (other != UnInitIndex)
                 {
                     const real value = mean(other, component);
                     lower = std::min(lower, value);
                     upper = std::max(upper, value);
                 }
-                const auto displacement = plan.Displacement(cell, face, slot);
+                const auto displacement = CartesianFaceDisplacement<dim>(plan.mesh, cell, link.face, link.back ? 0u : 1u, plan.axisymmetric);
                 real delta = 0;
                 for (int direction = 0; direction < dim; ++direction)
                     delta += raw(cell, component * dim + direction) * displacement[direction];

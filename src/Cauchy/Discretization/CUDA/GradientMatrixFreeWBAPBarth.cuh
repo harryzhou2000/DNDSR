@@ -101,9 +101,7 @@ __global__ __launch_bounds__(128) void CompactGroupGradient(GradientLimiterGeome
                 for (int d = 0; d < 3; ++d)
                     for (int k = 0; k < 3; ++k)
                         data.rotation[d * 3 + k] = rotation(d, k);
-            const auto displacement = Geom::tPoint(stencil.metric.periodic.FacePoint(data.face, data.side,
-                                                                                     stencil.metric.GetFaceCent(data.face)) -
-                                                   stencil.metric.GetCellBary(cell));
+            const auto displacement = stencil.GradientDisplacement(cell, data.face, data.side);
             for (int d = 0; d < 3; ++d)
                 data.displacement[d] = displacement[d];
             for (int j = 0; j < Components; ++j)

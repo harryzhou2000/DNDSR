@@ -71,10 +71,11 @@ namespace DNDS::Geom::TreeOverset
             validateSource();
             result = std::make_shared<State>(cells, std::move(sourceGeometry), std::move(masks), std::move(validateSource));
             const auto ghosts = binding.GhostValues().Read();
+            const auto ghostFlags = ReadGeometryRows<1>(ghosts);
             std::vector<uint8_t> active(size_t(cells.NumLocal()));
             std::copy(ownedActive.begin(), ownedActive.end(), active.begin());
             for (index row = 0; row < cells.NumGhost(); ++row)
-                active[size_t(cells.NumOwned()+row)] = ghosts.View()(row,0);
+                active[size_t(cells.NumOwned()+row)] = ghostFlags(row,0);
             std::vector<index> owned;
             result->allLocalActive = std::all_of(active.begin(), active.end(), [](uint8_t flag) { return flag == 1; });
             std::vector<size_t> offsets{0};

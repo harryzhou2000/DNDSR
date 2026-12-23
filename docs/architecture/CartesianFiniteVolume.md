@@ -112,9 +112,21 @@ available for split-face measures and template signatures. Historical
 have its active cell in parent one; boundary normals and packets use that
 active side.
 
-`AcquireTopologyRead()` continues to expose material topology. Numerical
-consumers must use the active projection rather than treat its raw hole
-neighbors as fluid dependencies.
+Use `AcquireTopologyRead()` for material topology. Use `ActiveIncidences(cell)`
+for the numerical CSR row of an owned cell. Each live row preserves the
+material slots, including repeated occurrences of a self-periodic face.
+`ValidateHostIncidences()` checks the projected order, canonical parent side,
+numerical neighbor, boundary role and zone before publication and when
+replacing a solid stage. A masked row has no incidences.
+
+A face traversal reads the two parents directly. `FaceCells(face)` masks
+holes and geometry-only parents while retaining the two canonical slots.
+The fast path requires the all-active certificate over **both** owned and
+ghost cells and equal numerical and geometric extents. Identity numbering
+alone says nothing about activity. The caller can reuse the pair for the
+evaluation side and penalty distance. Cauchy's routed interface side takes
+precedence over the first active parent. Raw geometric parents remain
+available to evaluate the patch location.
 
 The [numerical space](CartesianDomain.md#numerical-rows-and-material-leaves)
 omits stationary holes. Moving IBM can retain an inactive row for another

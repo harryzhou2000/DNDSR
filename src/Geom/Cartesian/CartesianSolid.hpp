@@ -148,14 +148,15 @@ namespace DNDS::Geom::Cartesian
                 context->LocalStage([&]
                                     {
                     const auto ghosts = binding.GhostValues().Read();
+                    const auto ghostRecords = ReadGeometryRows<1>(ghosts);
                     allRecords = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t) { return size_t(1); },
-                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghosts.View()(index(row-records.size()),0); }, 1); });
+                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghostRecords(index(row-records.size()),0); }, 1); });
             }
             std::shared_ptr<const Masks> masks;
             context->LocalStage([&]
                                 { masks = std::make_shared<const Masks>(space, active, std::move(allRecords), std::move(bodies), summary, generation); });
             const auto recordRead = masks->records.Read();
-            const auto recordView = recordRead.View();
+            const auto recordView = ReadGeometryRows<1>(recordRead);
             const auto meshRead = mesh.AcquireRead();
             const auto meshView = meshRead.HostView();
             const RootQueryGeometry<dim> geometry(mesh.Root(), tree.Topology().Height());

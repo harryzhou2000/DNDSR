@@ -44,7 +44,7 @@ namespace DNDS::Cauchy
                 stencil.incidenceOffsets.SetName("Cauchy/stencil/incidenceOffsets", DNDS_ALLOCATION_SITE());
             }
             const auto incidenceRead = stencil.incidenceOffsets.Read();
-            const auto incidence = incidenceRead.View<R::FixedRows<1>>();
+            const auto incidence = incidenceRead.View<R::FixedRows<1, 1>>();
             const auto *offsets = incidence.data;
             std::vector<index> cellAuxiliary;
             std::vector<BoundaryFaceRange> boundaryRanges;
@@ -91,8 +91,8 @@ namespace DNDS::Cauchy
             stencil.columns.SetName("Cauchy/stencil/jacobianColumns", DNDS_ALLOCATION_SITE());
             auto routingWrite = stencil.routing.Write();
             auto columnWrite = stencil.columns.Write();
-            const auto routing = routingWrite.View<R::FixedRows<1>>();
-            const auto slots = columnWrite.View<R::FixedRows<2>>();
+            const auto routing = routingWrite.View<R::FixedRows<1, 1>>();
+            const auto slots = columnWrite.View<R::FixedRows<2, 2>>();
             OMP::ForRows(0, faces, [&](index iFace)
             {
                 routing(iFace, 0) = FaceRouting{};
@@ -218,7 +218,7 @@ namespace DNDS::Cauchy
             boundaryLayout->faces = R::Array<BoundaryFaceRange>(R::RowLayout::Dense(index(boundaryRanges.size()), 1));
             {
                 auto write = boundaryLayout->faces.Write();
-                const auto values = write.View<R::FixedRows<1>>();
+                const auto values = write.View<R::FixedRows<1, 1>>();
                 OMP::ForRows(0, index(boundaryRanges.size()), [&](index iBoundary)
                 { values(iBoundary, 0) = boundaryRanges[iBoundary]; });
             }
@@ -272,7 +272,7 @@ namespace DNDS::Cauchy
             {
                 array = R::Array<LocalIndex>(R::RowLayout::Dense(index(values.size()), 1));
                 auto write = array.Write();
-                const auto output = write.View();
+                const auto output = write.template View<R::FixedRows<1, 1>>();
                 OMP::ForRows(0, index(values.size()), [&](index iRow)
                 { output(iRow, 0) = values[iRow]; });
                 array.SetName(std::string("Cauchy/stencil/") + name, DNDS_ALLOCATION_SITE());

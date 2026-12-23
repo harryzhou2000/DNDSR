@@ -25,6 +25,16 @@ metric array or template ID. Raw signatures preserve the represented root
 frame; preparation does not assume that its binary rotation matrix is exactly
 orthogonal. Cell/face coordinates and normals remain arithmetic geometry.
 
+CFV and the Cauchy limiter share `CartesianFaceDisplacement`. For the
+selected parent side, map the reference patch center through the root axes
+and scale by half the parent side length. The normal component in root
+coordinates is ±h/2. Tangential components are zero on a whole side and
+±h/4 on a split coarse side. This calculation avoids subtracting large world
+coordinates to obtain a small difference. The explicit side distinguishes
+the two periodic images when a cell neighbors itself. With radial weighting
+the displacement is relative to the volume barycenter, including the
+radius-weighted shift from the box center.
+
 The normalized weights scale as `1/h`, where `h` is the cell side. Relative
 SVD filtering is performed on the normalized system. LS requires full retained
 rank equal to spatial dimension; GGMP permits its truncated pseudoinverse.

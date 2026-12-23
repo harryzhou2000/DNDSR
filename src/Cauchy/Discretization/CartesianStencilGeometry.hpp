@@ -41,6 +41,10 @@ namespace DNDS::Cauchy
         DNDS_HD_INLINE Geom::tPoint GetCellBary(index cell) const { return geometry.GetCellBary(cell); }
         DNDS_HD_INLINE real GetCellScale(index cell) const { return geometry.GetCellScale(cell); }
         DNDS_HD_INLINE real GetCellMaxLenScale(index cell) const { return worldExtentFactor * geometry.GetCellMaxLenScale(cell); }
+        DNDS_HD_INLINE Geom::tPoint FaceDisplacement(index cell, index face, int side) const
+        {
+            return CFV::CartesianFaceDisplacement<dim>(geometry.mesh, cell, face, unsigned(side), geometry.Axisymmetric());
+        }
         DNDS_HD_INLINE index FaceQuadratureBegin(index face) const { return geometry.FaceQuadratureBegin(face); }
         DNDS_HD_INLINE index FaceQuadratureEnd(index face) const { return geometry.FaceQuadratureEnd(face); }
         DNDS_HD_INLINE Geom::tPoint GetFacePoint(index face, index point) const { return geometry.GetFacePoint(face, point); }

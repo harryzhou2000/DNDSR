@@ -24,7 +24,7 @@ namespace DNDS::Cauchy
     void Detail::BoundaryPointLayout::PlaceInterfaceRows(R::ExecutionContext context)
     {
         const auto read = faces.Read();
-        const auto ranges = read.View<R::FixedRows<1>>();
+        const auto ranges = read.View<R::FixedRows<1, 1>>();
         bool any = false;
         for (index i = 0; i < ranges.RowCount(); ++i)
             any = any || ranges(i, 0).interface;
@@ -63,7 +63,7 @@ namespace DNDS::Cauchy
             const auto meshRead = mesh.AcquireRead(Geom::MeshReadRequirements::CellFlux());
             const auto topology = meshRead.HostView();
             const auto faceRead = layout.faces.Read();
-            const auto faces = faceRead.View<R::FixedRows<1>>();
+            const auto faces = faceRead.View<R::FixedRows<1, 1>>();
             R::Array<BoundaryPoint> result(R::RowLayout::Dense(centers ? faces.RowCount() : layout.quadratureRows, 1));
             auto write = result.Write();
             const auto output = write.template View<R::FixedRows<1>>();
@@ -120,7 +120,7 @@ namespace DNDS::Cauchy
             const auto geometry = source.space.Mesh().AcquireRead();
             const auto mesh = geometry.View();
             const auto faceRead = layout.faces.Read();
-            const auto faces = faceRead.View<R::FixedRows<1>>();
+            const auto faces = faceRead.View<R::FixedRows<1, 1>>();
             const Geom::Elem::Quadrature rule(Geom::Elem::Element{dim == 2 ? Geom::Elem::Line2 : Geom::Elem::Quad4}, layout.integrationOrder);
             R::Array<BoundaryPoint> result(R::RowLayout::Dense(centers ? faces.RowCount() : layout.quadratureRows, 1));
             auto write = result.Write();
@@ -437,7 +437,7 @@ namespace DNDS::Cauchy
             const auto read = values.ReadOwned();
             const auto layout = read.ComponentLayout();
             const auto ranges = input._layout->faces.Read();
-            RequireNumericalSuccess(CPU::ValidateInterfacePacketRanges(layout.View(), ranges.View<R::FixedRows<1>>(),
+            RequireNumericalSuccess(CPU::ValidateInterfacePacketRanges(layout.View(), ranges.View<R::FixedRows<1, 1>>(),
                                                                        centers, input._admissibility->View()),
                                     "ValidateInterfacePacketRows");
         };
@@ -471,7 +471,7 @@ namespace DNDS::Cauchy
             {
                 auto &shields = *input._shields;
                 DNDS_check_throw_info(shields.invalid && input._layout->deviceFaces, "missing resident interface shield validation storage");
-                R::SubmitArrays(engine, lane, CUDA::CheckShield, R::ReadAs<R::FixedRows<1>>(*input._layout->deviceFaces),
+                R::SubmitArrays(engine, lane, CUDA::CheckShield, R::ReadAs<R::FixedRows<1, 1>>(*input._layout->deviceFaces),
                                 R::ReadAs<R::FixedRows<1>>(shields.quadrature), R::ReadAs<R::FixedRows<1>>(shields.centers),
                                 R::WriteAs<R::FixedRows<1>>(*shields.invalid));
                 lane.Record().WaitHost();
@@ -565,7 +565,7 @@ namespace DNDS::Cauchy
         if (input._layout != _data->boundaryLayout)
         {
             const auto source = input._layout->faces.Read(), target = _data->boundaryLayout->faces.Read();
-            const auto a = source.View<R::FixedRows<1>>(), b = target.View<R::FixedRows<1>>();
+            const auto a = source.View<R::FixedRows<1, 1>>(), b = target.View<R::FixedRows<1, 1>>();
             DNDS_check_throw_info(a.RowCount() == b.RowCount(), "boundary alias face counts differ");
             const bool needsQuadrature = _data->boundaryLayout->quadratureRows != 0;
             if (needsQuadrature)

@@ -19,7 +19,7 @@ namespace DNDS::Cauchy::CUDA
     void SampleShield(Runtime::ExecutionContext, PacketScalar<real>, PacketScalar<const index> = {}, PacketTable<const real> = {});
     void ScatterShield(Runtime::ExecutionContext, PacketScalar<const InterfacePacketRow>, PacketScalar<const real>,
                        PacketScalar<real>, PacketScalar<real>);
-    void CheckShield(Runtime::ExecutionContext, PacketScalar<const BoundaryFaceRange>, PacketScalar<const real>,
+    void CheckShield(Runtime::ExecutionContext, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>>, PacketScalar<const real>,
                      PacketScalar<const real>, PacketScalar<int>);
     void ClearShield(Runtime::ExecutionContext, PacketScalar<real>);
 }

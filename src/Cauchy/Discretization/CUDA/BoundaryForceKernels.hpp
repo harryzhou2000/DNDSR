@@ -8,7 +8,7 @@ namespace DNDS::Cauchy::CUDA
     struct ForceGeometryT
     {
         Geom::GeometryRows<Stencil, 1> stencil;
-        Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
+        Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> faces;
         void ValidateDevice(Runtime::Device device) const
         {
             Runtime::ValidateViewDevices(device, stencil, faces);

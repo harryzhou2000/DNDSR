@@ -34,7 +34,7 @@ namespace DNDS::Cauchy::CUDA
         Runtime::ArrayView<const BoundaryKernelParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> parameters;
         Runtime::ArrayView<const PerfectGasBoundaryParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> conditions;
         Geom::GeometryRows<Stencil, 1> stencil;
-        Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> faces;
+        Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> faces;
         BoundaryInput means, coefficients, incoming;
         Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> wallMean;
         typename StencilBasisTraits<Stencil>::PointBasis basis;

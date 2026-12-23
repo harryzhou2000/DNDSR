@@ -81,7 +81,11 @@ opposite centroid unless primitive diffusion needs them. Boundaries, internal
 interfaces and moving frames retain physical coordinates. The compact
 WBAP/Barth gradient kernel reads a Cartesian face incidence once and rebuilds
 the reflection on mirrored walls. Cartesian periodic images are translations,
-including for a rotated root.
+including for a rotated root. Eligibility for the compact CUDA gradient
+requires at most eight samples on any row of that rank. The general gradient
+handles larger stencils, including 3D split sides. All paths read the same
+[active topology](CartesianFiniteVolume.md) and fixed-width
+[geometry tables](CartesianTreeMesh.md#storage-of-geometry-and-topology).
 
 Each limited Cartesian Jacobi transaction checks all active weights and
 target coefficients before commit, even for zero weights. Fully active,

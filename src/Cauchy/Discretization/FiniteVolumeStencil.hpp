@@ -321,9 +321,23 @@ namespace DNDS::Cauchy
         /// barycenter. Preserve that origin on curved cells and periodic images.
         DNDS_HD_INLINE Geom::tPoint GradientDisplacement(index iCell, rowsize slot) const
         {
-            const auto iFace = topology.CellFaces(iCell)[slot];
-            const int side = topology.CellIsFaceBack(iCell, iFace, slot) ? 0 : 1;
-            return metric.periodic.FacePoint(iFace, side, metric.GetFaceCent(iFace)) - metric.GetCellBary(iCell);
+            if constexpr (std::is_same_v<Topology, Geom::CellFaceIncidenceView>)
+            {
+                const auto face = topology.CellFaces(iCell)[slot];
+                return GradientDisplacement(iCell, face, topology.CellIsFaceBack(iCell, face, slot) ? 0 : 1);
+            }
+            else
+            {
+                const auto link = topology.Incidence(iCell, slot);
+                return GradientDisplacement(iCell, link.face, link.back ? 0 : 1);
+            }
+        }
+        DNDS_HD_INLINE Geom::tPoint GradientDisplacement(index cell, index face, int side) const
+        {
+            if constexpr (std::is_same_v<Topology, Geom::CellFaceIncidenceView>)
+                return metric.periodic.FacePoint(face, side, metric.GetFaceCent(face)) - metric.GetCellBary(cell);
+            else
+                return metric.FaceDisplacement(cell, face, side);
         }
     };
 

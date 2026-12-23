@@ -134,7 +134,7 @@ namespace DNDS::Cauchy
                     request.wallMean = {wall.data, wall.offsets, wall.rows, wall.width, wall.stride, wall.sizes, wall.kind, wall.device};
                 }
                 if (primitive) CUDA::FillPrimitiveBoundary(context, request);
-                else CUDA::FillBoundaryTraces(context, request); }); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty));
+                else CUDA::FillBoundaryTraces(context, request); }); }, R::ReadAs<R::TableRows>(mean), R::ReadAs<R::TableRows>(rec), R::ReadAs<R::TableRows>(packet), R::WriteAs<R::TableRows>(output), R::WriteAs<R::FixedRows<1>>(status), R::ReadAs<R::FixedRows<1, 1>>(_data->BoundaryFaces()), R::ReadAs<R::TableRows>(pin->hasWall ? _data->metrics.WallDistance()->CellMeans() : _data->deviceEmpty));
 #else
         DNDS_check_throw_info(false, "CUDA boundary execution is not built");
 #endif

@@ -55,6 +55,7 @@ namespace
                 {
                     auto polynomial = mode;
                     polynomial.degree = degree;
+                    polynomial.compareFaces = true;
                     auto profile = M::Settings(cells, false, polynomial);
                     profile.numerics.viscousGradient = "polynomial";
                     profile.execution.kernels.rhsMapping = "ctaSegments";

@@ -709,7 +709,7 @@ TEST_CASE("Physical and interface gradient targets evaluate nonconstant fields a
     const auto stencilRead = geometry.stencil.Read();
     const auto stencil = stencilRead.View();
     const auto rangesRead = geometry.boundaryFaces.Read();
-    const auto ranges = rangesRead.View<R::FixedRows<1>>();
+    const auto ranges = rangesRead.View<R::FixedRows<1, 1>>();
     {
         auto mean = means.Write(), coefficient = coefficients.Write(), packet = incoming.Write();
         for (I iCell = 0; iCell < cells; ++iCell)

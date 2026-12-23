@@ -39,6 +39,29 @@ completion, or records and waits for the acquisition stream when none was
 attached. CPU worker tasks must retain their read until their work returns.
 Archive and visualization APIs continue to require a host mesh publication.
 
+### Storage of geometry and topology
+
+Every fixed-width material or projected Cartesian geometry table uses
+`Runtime::FixedRows<N,N>` on both host and device. Here `N` counts elements
+of the stored record type, so a row containing one structure has width and
+pitch one. [GeometryRows](../../src/Geom/Access/GeometryRows.hpp) checks the
+owning layout when the lease is bound, even when a rank has no rows. The
+borrowed view points at the original allocation.
+
+| Table | Physical width |
+|---|---:|
+| Cell and integration-face keys | `d+1` and `d+2` |
+| Canonical face parents, cell ownership | 2 |
+| Parent patch maps, cell side offsets | 4 and `2*d+1` |
+| Face owner, sign, element data, activity or solid record | 1 |
+| Cell faces, periodic incidence bits, active face incidences | CSR |
+
+CSR retains the stored row offsets, empty rows and slot ordering even when
+every local row happens to have the same length. Changing the solution
+layout leaves this contract unchanged. Generic solution fields, user query
+buffers and shared matrices whose width depends on the reconstruction order
+retain their own physical storage contracts.
+
 `MeshFacade::AcquireRead` always requests face data, even for a primary-only
 request. Direct `MeshFacadeView` construction requires a face-enabled host
 read with complete owned incidence. Generic access checks cell, face and slot

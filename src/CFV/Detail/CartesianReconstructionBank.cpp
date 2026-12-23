@@ -80,7 +80,7 @@ namespace DNDS::CFV::Detail
 
         template <int dim>
         void FillFaceTable(R::Array<real> &table, const Math::CartesianTaylorBasisParameters &parameters,
-                           R::ArrayView<const real> rule)
+                           Geom::GeometryRows<real, 4> rule)
         {
             using View = CartesianReconstructionBankView<dim>;
             auto write = table.Write();
@@ -330,6 +330,7 @@ namespace DNDS::CFV::Detail
         else
         {
             auto write = zoneTable.Write();
+            const auto entries = write.View<R::FixedRows<3, 3>>();
             index row = 0;
             for (const auto zone : zones)
             {
@@ -340,9 +341,9 @@ namespace DNDS::CFV::Detail
                 if (inserted.second)
                     boundaryWeights.push_back(weights);
                 DNDS_check_throw_info(boundaryWeights.size() <= Signature::MaxBoundaryClasses, "Cartesian reconstruction exceeds the finite BC palette");
-                write.View()(row, 0) = zone;
-                write.View()(row, 1) = int32_t(inserted.first->second);
-                write.View()(row, 2) = mirror;
+                entries(row, 0) = zone;
+                entries(row, 1) = int32_t(inserted.first->second);
+                entries(row, 2) = mirror;
                 ++row;
             }
         }
@@ -457,7 +458,7 @@ namespace DNDS::CFV::Detail
         state->rootBasis = R::Array<Math::CartesianTaylorBasisParameters>(R::RowLayout::Dense(1, 1));
         {
             auto write = state->rootBasis.Write();
-            write.View()(0, 0) = parameters;
+            write.template View<R::FixedRows<1, 1>>()(0, 0) = parameters;
         }
         state->rootBasis.SetName("CFV/Cartesian/rootBasis", DNDS_ALLOCATION_SITE());
         const auto tableLayout = R::RowLayout::Dense(View::FaceTemplates * faceRule.RowCount(), modes * (modes + 1));
@@ -479,7 +480,7 @@ namespace DNDS::CFV::Detail
         state->levelInteractions = R::Array<uint32_t>(R::RowLayout::Dense(0, mesh.height + 1));
         {
             auto write = state->rule.Write();
-            const auto values = write.View();
+            const auto values = write.template View<R::FixedRows<4, 4>>();
             for (index q = 0; q < values.RowCount(); ++q)
                 for (int column = 0; column < 4; ++column)
                     values(q, column) = inputRule(q, column);

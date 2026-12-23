@@ -64,7 +64,7 @@ namespace DNDS::Cauchy::CUDA
                 }
             }
         }
-        __global__ void ValidateShields(PacketScalar<const BoundaryFaceRange> ranges, PacketScalar<const real> q,
+        __global__ void ValidateShields(Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> ranges, PacketScalar<const real> q,
                                         PacketScalar<const real> f, PacketScalar<int> invalid)
         {
             for (index i = index(blockIdx.x) * blockDim.x + threadIdx.x; i < ranges.RowCount(); i += index(gridDim.x) * blockDim.x)
@@ -83,7 +83,7 @@ namespace DNDS::Cauchy::CUDA
             }
         }
     }
-    void CheckShield(Runtime::ExecutionContext context, PacketScalar<const BoundaryFaceRange> ranges, PacketScalar<const real> q,
+    void CheckShield(Runtime::ExecutionContext context, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> ranges, PacketScalar<const real> q,
                      PacketScalar<const real> f, PacketScalar<int> invalid)
     {
         Runtime::ValidateViewDevices(context.device, ranges, q, f, invalid);

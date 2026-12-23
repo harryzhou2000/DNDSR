@@ -213,7 +213,7 @@ namespace DNDS::Cauchy::CPU
     }
 
     NumericalStatus ValidateInterfacePacketRanges(Algebra::DofComponentView<const real> rows,
-                                                  Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
+                                                  Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> ranges,
                                                   bool centers, AdmissibilityView admissibility) noexcept
     {
         return OMP::ForRowsStatus(0, ranges.RowCount(), [&](index iFace) -> NumericalStatus
@@ -232,7 +232,7 @@ namespace DNDS::Cauchy::CPU
     }
     template <class Stencil>
     Vector3 AccumulateBoundaryForce(Stencil stencil,
-                                    Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>> ranges,
+                                    Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>> ranges,
                                     Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>> values,
                                     SpanView<const int> zones, SpanView<Vector3> workerSums)
     {
@@ -278,8 +278,8 @@ namespace DNDS::Cauchy::CPU
     template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<3>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, PointEvaluator &) noexcept;
     template NumericalStatus FillBoundaryTraces(const BoundaryTraceRequestT<CartesianFiniteVolumeStencilView<3>> &, SpanView<const BoundaryCondition>, const BoundaryPointOperator &, SpanView<BoundaryTraceWorkerScratch>) noexcept;
 
-    template Vector3 AccumulateBoundaryForce(FiniteVolumeStencilView, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
-    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<2>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
-    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<3>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+    template Vector3 AccumulateBoundaryForce(FiniteVolumeStencilView, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<2>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
+    template Vector3 AccumulateBoundaryForce(CartesianFiniteVolumeStencilView<3>, Runtime::ArrayView<const BoundaryFaceRange, Runtime::AccessBoundsChecks, Runtime::FixedRows<1, 1>>, Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::FixedRows<3>>, SpanView<const int>, SpanView<Vector3>);
 
 }

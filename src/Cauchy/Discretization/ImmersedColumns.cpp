@@ -45,7 +45,7 @@ namespace DNDS::Cauchy
                 });
                 OMP::ForRows(0,faces.RowCount(),[&](index i){
                     SumImmersedFlux(faces(i,0),columns,matches,traces);
-                }); }, R::ReadAs<R::FixedRows<1>>(_plan->columns), R::ReadAs<R::FixedRows<1>>(_plan->stations), R::ReadAs<R::FixedRows<1>>(_plan->faces), R::ReadAs<R::UniformTableRows>(_means), R::WriteAs<R::UniformTableRows>(values), R::ReadWriteAs<R::UniformTableRows>(_traces));
+                }); }, R::ReadAs<R::FixedRows<1, 1>>(_plan->columns), R::ReadAs<R::FixedRows<1, 1>>(_plan->stations), R::ReadAs<R::FixedRows<1, 1>>(_plan->faces), R::ReadAs<R::UniformTableRows>(_means), R::WriteAs<R::UniformTableRows>(values), R::ReadWriteAs<R::UniformTableRows>(_traces));
         return _traces;
     }
 }

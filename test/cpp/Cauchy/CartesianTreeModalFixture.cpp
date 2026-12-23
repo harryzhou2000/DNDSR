@@ -1,4 +1,5 @@
 #include "CartesianTreeModalFixture.hpp"
+#include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Config/CUDAKernelDefaults.hpp"
 #include "CFV/Plans/CartesianPointBasisView.hpp"
 #include <tuple>
@@ -268,6 +269,22 @@ namespace CartesianTreeModalTest
             result.residual = Read(output.CoupledField().Owned());
         }
         engine.Synchronize();
+        if (mode.compareFaces)
+        {
+            // Match each canonical integral before advancing. The CUDA
+            // reduction consumes the complete resident face table. The CPU
+            // oracle requests it explicitly from the prepared flux operator.
+            REQUIRE_FALSE(immediatePP);
+            if (device)
+                result.integratedFlux = Read(workspace->faceFlux);
+            else
+            {
+                auto integrals = plan.BuildFaceFluxBuffer(width);
+                plan.EvaluateFlux(state, output, *reconstruction, *workspace, DNDS::CFV::ReconstructionRegion::All, 0, std::ref(integrals));
+                result.integratedFlux = Read(integrals);
+            }
+            REQUIRE(result.integratedFlux.allFinite());
+        }
         CheckHeldRows(Read(state.CoupledField().Owned()), meanValues, g, false);
         result.warm = Read(plan.ReconstructionGuess(*reconstruction).CoupledField().Owned());
         const auto publication = plan.AcquireFinalizedReconstruction(*reconstruction);
@@ -319,6 +336,8 @@ namespace CartesianTreeModalTest
     void Compare(const Record &a, const Record &b, bool coefficients, double tolerance)
     {
         Check(a.residual, b.residual, tolerance);
+        if (a.integratedFlux.size() || b.integratedFlux.size())
+            Check(a.integratedFlux, b.integratedFlux, tolerance);
         Check(a.physicalSamples, b.physicalSamples, tolerance);
         if (coefficients)
         {
