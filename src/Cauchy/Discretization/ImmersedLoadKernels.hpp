@@ -40,7 +40,7 @@ namespace DNDS::Cauchy::WallLoad
         SpanView<const Site> sites;
         SpanView<const Entry> neighbors;
         Read means, owned, ghost, stations;
-        bool direct, selectBody;
+        bool direct, constant, selectBody;
         index body;
     };
     struct Partial
@@ -88,7 +88,11 @@ namespace DNDS::Cauchy::WallLoad
         const auto &basis = params.basis;
         const auto &gas = params.gas;
         auto &loads = result.loads;
-        const int dim = basis.basis.dimension, modes = input.direct ? dim : basis.basis.size - 1;
+        // At cold start or after invalidation no spatial field has been
+        // published. Integrate the accepted means and count the missing slopes.
+        const int dim = basis.basis.dimension, modes = input.constant ? 0 : (input.direct ? dim : basis.basis.size - 1);
+        if (input.constant)
+            ++loads.stateFallbacks;
         const index count = input.owned.RowCount();
         const auto coefficient = [&](index cell, int c, int m)
         {
@@ -131,7 +135,7 @@ namespace DNDS::Cauchy::WallLoad
         if (params.acm)
         {
             Vector3 lap{};
-            if (basis.basis.degree == 1)
+            if (basis.basis.degree == 1 && !input.constant)
             {
                 for (index j = q.first; j < q.end; ++j)
                 {
@@ -145,7 +149,7 @@ namespace DNDS::Cauchy::WallLoad
                     }
                 }
             }
-            else
+            else if (!input.constant)
             {
                 for (int d = dim + 1; d < basis.basis.size; ++d)
                 {
@@ -157,7 +161,7 @@ namespace DNDS::Cauchy::WallLoad
                             lap[c] += basis.ReconstructionDerivative<false>(d, m, point) * coefficient(q.cell, c, m);
                 }
             }
-            if (q.complete)
+            if (q.complete && !input.constant)
             {
                 real error = 0;
                 for (int d = 0; d < 3; ++d)

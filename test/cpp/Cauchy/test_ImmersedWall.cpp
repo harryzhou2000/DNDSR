@@ -229,6 +229,14 @@ TEST_CASE("Immersed load observation preserves accepted LVR fields, diagnostics 
     s.implicit.rejectUnconvergedStages = false;
     const auto config = Config(s);
     C::Simulation observed(config, mpi.comm), control(config, mpi.comm);
+    const auto cold = observed.MeasureImmersedLoads(0);
+    REQUIRE(cold.sites > 0);
+    CHECK(cold.stateFallbacks == cold.sites);
+    // If the solver prepares the initial field, its result takes precedence
+    // over the cold record. The observer itself must never run a sweep.
+    (void)observed.GetDomain(0).Residual();
+    (void)control.GetDomain(0).Residual();
+    CHECK(observed.MeasureImmersedLoads(0).stateFallbacks == 0);
     REQUIRE(observed.Advance(.001).accepted);
     REQUIRE(control.Advance(.001).accepted);
     auto &domain = observed.GetDomain(0);
@@ -242,6 +250,7 @@ TEST_CASE("Immersed load observation preserves accepted LVR fields, diagnostics 
         REQUIRE(snapshot.LimitedVRHistory());
         const auto load = observed.MeasureImmersedLoads(0);
         REQUIRE(load.sites > 0);
+        CHECK(load.stateFallbacks == 0);
         const auto again = observed.MeasureImmersedLoads(0);
         CHECK(load.pressureForce == again.pressureForce);
         CHECK(load.viscousForce == again.viscousForce);
@@ -430,7 +439,9 @@ TEST_CASE("Immersed normal stations select from the current solution on a fixed 
         {
             CHECK_THROWS(simulation.MeasureImmersedLoads());
         }
-        CHECK(simulation.MeasureImmersedLoads().pressureForce == idle.pressureForce);
+        const auto stale = simulation.MeasureImmersedLoads();
+        CHECK(stale.stateFallbacks == stale.sites);
+        CHECK(stale.pressureForce == idle.pressureForce);
         {
             auto &owned = domain.Dofs().CoupledField().Owned();
             auto w = owned.Write();
@@ -441,6 +452,7 @@ TEST_CASE("Immersed normal stations select from the current solution on a fixed 
             }
         }
         const auto driven = simulation.MeasureImmersedLoads();
+        CHECK(driven.stateFallbacks == driven.sites);
         CHECK(driven.equilibriumSites > 0);
         CHECK(driven.equilibriumSites + driven.molecularSites + driven.resolvedSites == driven.sites);
         CHECK(driven.maximumStationHeight >= .12);

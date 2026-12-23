@@ -19,36 +19,11 @@ namespace DNDS::Cauchy
         // the ordinary FV publication. The selected gradient operator and its
         // mutable execution workspace belong to the common FV path as well.
     }
-    namespace
-    {
-        R::Array<real> NewPenalty(const CFV::FiniteVolumePlan &metrics)
-        {
-            R::Array<real> alpha(R::RowLayout::Dense(metrics.NumCell(), 1), metrics.Device());
-            if (metrics.Device() == R::Device::Host())
-            {
-                auto penalty = alpha.Write();
-                for (index iCell = 0; iCell < metrics.NumCell(); ++iCell)
-                    penalty.View()(iCell, 0) = 0;
-            }
-            return alpha;
-        }
-    }
-
-    std::unique_ptr<FiniteVolume::LimitedVRWorkspace> FiniteVolume::LimitedVRWorkspace::BorrowForObservation(const Data &data) const
-    {
-        // The target, gate scratch and their halo bindings have no readers
-        // outside the leased sweep. Alpha is published for output and restart.
-        auto work = std::make_unique<LimitedVRWorkspace>(*this);
-        work->alpha = NewPenalty(data.metrics);
-        work->alpha.SetName("Cauchy/observation/LVR/alpha", DNDS_ALLOCATION_SITE());
-        return work;
-    }
-
     FiniteVolume::LimitedVRWorkspace::LimitedVRWorkspace(const Data &data, const EquationDofs &state)
         : scalars(data.metrics.BuildField(2)),
           branches(data.metrics.BuildField(data.settings.numerics.limitedVR.GateWidth())), seeds(data.metrics.BuildField(data.settings.numerics.limitedVR.GateWidth())), temporary(data.metrics.BuildField(data.settings.numerics.limitedVR.GateWidth())),
           base(R::RowLayout::Dense(data.metrics.NumCell(), 2), data.metrics.Device()),
-          alpha(NewPenalty(data.metrics)),
+          alpha(R::RowLayout::Dense(data.metrics.NumCell(), 1), data.metrics.Device()),
           branchHalo(data.BindHalo(branches)), seedHalo(data.BindHalo(seeds)), temporaryHalo(data.BindHalo(temporary))
     {
         const auto modes = data.reconstruction->NRecDOF();
@@ -66,6 +41,13 @@ namespace DNDS::Cauchy
                                                               mean.Width() * modes)));
             FiniteVolumeDetail::NameField(targetCoefficients.back(), "Cauchy/LVR/targetCoefficients/" + state.Fields().Name(field), DNDS_ALLOCATION_SITE());
         }
-        // Private status and sensor scratch is allocated lazily at the first queued Build.
+        if (data.metrics.Device() == R::Device::Host())
+        {
+            auto penalty = alpha.Write();
+            for (index iCell = 0; iCell < data.metrics.NumCell(); ++iCell)
+                penalty.View()(iCell, 0) = 0;
+        }
+        // Device allocation is already zero-initialized. Private status and
+        // sensor scratch is allocated lazily at the first queued Build.
     }
 }

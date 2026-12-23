@@ -870,11 +870,13 @@ namespace DNDS::Cauchy
             }
             Visit([&](index iDomain, Domain &domain)
                   {
-                      const auto values = domain.Diagnostics(
-                          config.Domains()[iDomain].settings, output.forceZones);
                       const bool writeStepHistory =
                           forceHistory ||
                           (output.historyInterval > 0 && domain.Epoch().acceptedStep % uint64_t(output.historyInterval) == 0);
+                      // Only the accepted history row consumes integrated forces.
+                      const std::vector<int> noForces;
+                      const auto values = domain.Diagnostics(
+                          config.Domains()[iDomain].settings, writeStepHistory ? output.forceZones : noForces);
                       std::vector<real> stateBounds;
                       if (output.historyStateBounds && writeStepHistory)
                           stateBounds = domain.MeasureStateBounds(false);

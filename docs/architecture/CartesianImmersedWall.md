@@ -315,22 +315,29 @@ Pass a body ID to select a single wall. Without an ID the result sums
 individual forces and moments, each taken about its own pivot.
 
 When `output.forceZones` includes an immersed wall, the initial and
-accepted outer-step diagnostics integrate its physical force in both
-steady and transient runs. Increasing the history interval alone still
-leaves these diagnostics enabled. The separate boundary CSV and
+selected accepted history rows integrate its physical force in both
+steady and transient runs. The separate boundary CSV and
 `output.boundaryFacialFluxes` in `_bnd.vtkhdf` consume the last available
 numerical flux on full Cartesian faces. These outputs do not trigger
 physical load observation or write per-facet flux on the supplied wall.
 
-For stationary reconstructed walls, one reconstruction on the accepted
-means and current modal guess serves all selected bodies. This omits RHS
-evaluation. The last implicit flux can belong to an earlier iterate.
-The observer borrows solver scratch under an exclusive lease, keeping
-its means, reconstruction, limiter history and boundary results private.
-Only integrated loads are cached in the current solver workspace.
-Reuse requires matching ordered body IDs, time, accepted fields and
-modal guess on every rank. A pending input write precludes observation.
-Replacing the workspace discards the cache.
+The stationary observer reads the direct P1 gradient or finalized
+polynomial used in the matching spatial evaluation, including limiting
+and positivity adjustments. It launches no reconstruction sweeps or RHS.
+The solver must publish any startup reconstruction before observation.
+Output alone leaves the initialized modes unchanged. All requested
+bodies share those inputs. Only integrated results and weak input
+identities are cached. The next spatial evaluation, a replacement
+workspace or an accepted state edit invalidates reuse on all ranks.
+
+If the current state lacks a matching spatial publication, measurement
+uses the accepted cell means and zero slopes. This applies at cold
+start, after a means-only restart, or after a state change without a
+new spatial evaluation. In this case `stateFallbacks == sites`.
+Resolved shear and conductive heat based on those slopes are zero.
+Do not interpret those initial values as resolved wall stresses.
+Enabled wall-model stations still use the current means. An input
+write must finish before measurement.
 
 Each physical site belongs to one visible same-patch Cartesian receiver.
 The diagnostics include integrated heat

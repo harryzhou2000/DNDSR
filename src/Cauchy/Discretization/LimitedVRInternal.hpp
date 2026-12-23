@@ -33,7 +33,6 @@ namespace DNDS::Cauchy
         /// conversion/neighborhood operations for this immutable publication.
         bool inactiveInitialized = false;
         explicit LimitedVRWorkspace(const Data &data, const EquationDofs &state);
-        std::unique_ptr<LimitedVRWorkspace> BorrowForObservation(const Data &data) const;
         /// Means have a current halo. Gradients and BC values are queued before
         /// this call on compute; target,alpha are frozen until the next Build. History
         /// mutation is explicit here and must be backed up by the domain driver.

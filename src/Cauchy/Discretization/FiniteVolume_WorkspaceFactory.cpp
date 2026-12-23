@@ -160,8 +160,14 @@ namespace DNDS::Cauchy
                                               { result = std::make_shared<Workspace>(_data, state, std::move(workers), meanOnly, options.captureBoundaryFlux); });
         if (state.Device() == R::Device::Host() && !meanOnly && _data->wallTables)
             result->PrepareHostWallColumns();
+        if (!meanOnly && _data->immersedColumns)
+            result->immersedColumns = std::make_shared<ImmersedColumnWorkspace>(
+                _data->immersedColumns, _data->equation.Gas(), state.PhysicalField(0).Owned(),
+                *_data->shiftedWallSites, _data->HaloTransferOptions("immersed-stations"));
         result->observeSpatialResidual = options.observeSpatialResidual;
-        result->BindReconstructionInputs(state);
+        if (!meanOnly && _data->reconstruction && n.reconstructionTolerance > 0)
+            result->PrepareReconstructionNorm();
+        result->BindHalos(state);
         result->genericFluxOracle = options.rhsKernel == RHSKernelPolicy::Generic;
         const bool needsFixedFlow5 = (n.positivity && n.positivityReconstruction == "Segment") ||
                                      (_data->equation.Viscous() && n.viscousGradient != "polynomial");
@@ -175,35 +181,9 @@ namespace DNDS::Cauchy
         request.meanThermodynamics = request.meanThermodynamics || request.cellWaveJump || request.cellPressureMinimum;
         if (request.meanThermodynamics || request.cellTurbulentViscosity)
             result->rhsAuxiliary.emplace(BuildAuxiliaryValues(request));
-        return result;
-    }
-
-    void FiniteVolume::Workspace::BindReconstructionInputs(EquationDofs &state)
-    {
-        // Fu stations bind the actual mean buffer, even for an observer
-        // created from the same mesh, pose and active numbering.
-        if (!meanOnly && owner->immersedColumns)
-            immersedColumns = std::make_shared<ImmersedColumnWorkspace>(
-                owner->immersedColumns, owner->equation.Gas(), state.PhysicalField(0).Owned(),
-                *owner->shiftedWallSites, owner->HaloTransferOptions("immersed-stations"));
-        if (!meanOnly && owner->reconstruction && owner->settings.numerics.reconstructionTolerance > 0)
-            PrepareReconstructionNorm();
-        BindHalos(state);
-        if (std::any_of(fields.begin(), fields.end(), [](const auto &field)
+        if (std::any_of(result->fields.begin(), result->fields.end(), [](const auto &field)
                         { return bool(field.gradient); }))
-            FiniteVolume(owner).EnsureMeanGradientWorkspace(state, *this);
-    }
-
-    std::unique_ptr<FiniteVolume::Workspace> FiniteVolume::Workspace::ForImmersedObservation(EquationDofs &state) const
-    {
-        std::unique_ptr<Workspace> result;
-        owner->metrics.Communication()->LocalStage([&]
-                                                   {
-            DNDS_check_throw_info(!meanOnly && !borrowedScratch && owner->shiftedWallSites,
-                                  "immersed loads require the domain's full reconstructed wall operator");
-            FiniteVolume(owner).ValidateWorkspace(state, *this);
-            result = std::make_unique<Workspace>(owner, state, workers, false, false, this); });
-        result->BindReconstructionInputs(state);
+            EnsureMeanGradientWorkspace(state, *result);
         return result;
     }
 }

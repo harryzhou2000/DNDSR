@@ -28,6 +28,7 @@ namespace DNDS::Cauchy
     {
         work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false;
         work.lastSpatialResidual.reset();
+        work.physicalLoads.reset();
         work.lastSpatialRows.clear();
     }
     Vector3 FiniteVolume::LastBoundaryForce(const Workspace &work, const std::vector<int> &zones,

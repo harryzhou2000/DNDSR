@@ -28,7 +28,22 @@ namespace DNDS::Cauchy
 
     const R::Array<real> &ImmersedColumnWorkspace::Submit(R::EagerEngine &engine, const R::ExecutionStream &stream)
     {
-        auto transfer = stream.Context().device == R::Device::Host() ? _binding->SubmitAfter(engine, stream, stream.Record()) : _binding->SubmitReady(engine, stream);
+        return Evaluate(engine, stream, *_binding);
+    }
+
+    void ImmersedColumnWorkspace::Refresh(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                          const R::Array<real> &accepted, R::TransferOptions options)
+    {
+        R::PayloadPlan transfer(_plan->route, accepted.Layout(), R::ElementSchema::Arithmetic<real>());
+        const auto transport = accepted.GetDevice() == R::Device::Host() ? R::TransferTransport::Direct : R::TransferTransport::DevicePacked;
+        const auto binding = transfer.Bind(accepted, _means, transport, std::move(options));
+        Evaluate(engine, stream, binding);
+    }
+
+    const R::Array<real> &ImmersedColumnWorkspace::Evaluate(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                            const R::TransferBinding &binding)
+    {
+        auto transfer = stream.Context().device == R::Device::Host() ? binding.SubmitAfter(engine, stream, stream.Record()) : binding.SubmitReady(engine, stream);
         transfer.EnqueueWait(stream);
         R::SubmitArrays(engine, stream, [gas = _gas](R::ExecutionContext context, auto columns, auto points, auto faces, auto means, auto matches, auto traces)
                         {

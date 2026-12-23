@@ -69,22 +69,31 @@ namespace DNDS::Cauchy
         Geom::Setup::AgreeControl(context, std::array<uint64_t, 2>{bool(body), uint64_t(body.value_or(0))});
         ImmersedLoads loads;
         const bool direct = fields.kind == CFV::DonorReconstruction::Gradient;
+        const bool constant = fields.kind == CFV::DonorReconstruction::Constant;
         const int width = fv.Equation().IsACM() ? 4 : 5;
         const int modes = direct ? _basis.basis.dimension : _basis.basis.size - 1;
         context->LocalStage([&]
                             {
-            DNDS_check_throw_info(fields.reconstructed && fields.mean.Owned().Layout().Width()==width &&
-                                    fields.reconstructed->Owned().Layout().Width()==width*modes,
+            DNDS_check_throw_info(fields.mean.Owned().Layout().Width() == width &&
+                                      (constant || (fields.reconstructed &&
+                                                    fields.reconstructed->Owned().Layout().Width() == width * modes)),
                                   "invalid immersed load publication");
-            using Rows=Runtime::UniformTableRows;
-            const auto means=fields.mean.Owned().Read(where);
-            const auto owned=fields.reconstructed->Owned().Read(where);
-            const auto ghost=fields.reconstructed->Ghost().Read(where);
-            std::optional<Runtime::Array<real>::ReadLease> matches;
-            if (columns) matches.emplace(columns->values.Read(where));
-            const WallLoad::Input input{_plan->parameters.View(where.device),_plan->sites.View(where.device),
-                                        _plan->neighbors.View(where.device),means.View<Rows>(),owned.View<Rows>(),ghost.View<Rows>(),
-                                        matches?matches->View<Rows>():WallLoad::Read{},direct,bool(body),body.value_or(0)};
+            using Rows = Runtime::UniformTableRows;
+            const auto means = fields.mean.Owned().Read(where);
+            std::optional<Runtime::Array<real>::ReadLease> owned, ghost, matches;
+            if (!constant)
+            {
+                owned.emplace(fields.reconstructed->Owned().Read(where));
+                ghost.emplace(fields.reconstructed->Ghost().Read(where));
+            }
+            if (columns)
+                matches.emplace(columns->values.Read(where));
+            const WallLoad::Input input{_plan->parameters.View(where.device), _plan->sites.View(where.device),
+                                        _plan->neighbors.View(where.device), means.View<Rows>(),
+                                        owned ? owned->View<Rows>() : WallLoad::Read{},
+                                        ghost ? ghost->View<Rows>() : WallLoad::Read{},
+                                        matches ? matches->View<Rows>() : WallLoad::Read{},
+                                        direct, constant, bool(body), body.value_or(0)};
             WallLoad::Partial total;
 #ifdef DNDS_USE_CUDA
             if(where.device.space==Runtime::MemorySpace::CUDA) total=WallLoad::EvaluateDevice(where,input);

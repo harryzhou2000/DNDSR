@@ -39,6 +39,8 @@ namespace DNDS::Cauchy
         Runtime::Array<real> _means, _traces;
         std::optional<Runtime::TransferBinding> _binding;
         PerfectGas _gas;
+        const Runtime::Array<real> &Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                             const Runtime::TransferBinding &);
 
     public:
         /// Packed physical traction, heating, selection kind and height per site.
@@ -47,6 +49,10 @@ namespace DNDS::Cauchy
                                 const Runtime::Array<real> &state, const Runtime::Array<real> &traces,
                                 Runtime::TransferOptions options = {});
         const Runtime::Array<real> &Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
+        /// Refresh the same station buffers from accepted means only when
+        /// no corresponding spatial evaluation is available.
+        void Refresh(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const Runtime::Array<real> &,
+                     Runtime::TransferOptions);
         const Runtime::Array<real> &Traces() const { return _traces; }
     };
 }

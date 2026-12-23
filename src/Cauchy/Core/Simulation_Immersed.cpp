@@ -4,6 +4,7 @@
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "Cauchy/Discretization/ImmersedObservations.hpp"
+#include "Cauchy/Discretization/ImmersedColumns.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 
 namespace DNDS::Cauchy
@@ -172,22 +173,19 @@ namespace DNDS::Cauchy
         return domain.ObserveImmersed({body}).front();
     }
 
-    // The solver workspace fixes the wall pose, geometry and row numbering.
-    // Keep only integrated results and weak input identities across observations.
+    // No numerical storage is retained. A new FV evaluation invalidates this
+    // summary, even if its observation clock and accepted means are identical.
     struct FiniteVolume::Workspace::LoadObservation
     {
         std::vector<std::optional<index>> bodies;
         std::vector<ImmersedLoads> loads;
+        ArrayPublication means;
         real time;
-        DofPublication means;
-        std::optional<DofPublication> guess;
+        bool reconstructed;
 
-        LoadObservation(const std::vector<std::optional<index>> &requested, real t, const EquationDofs &state,
-                        const EquationDofs *warm)
-            : bodies(requested), time(t), means(state)
+        LoadObservation(const std::vector<std::optional<index>> &requested, const R::Array<real> &state, real t, bool spatial)
+            : bodies(requested), means(state), time(t), reconstructed(spatial)
         {
-            if (warm)
-                guess.emplace(*warm);
             loads.reserve(bodies.size());
         }
     };
@@ -204,47 +202,52 @@ namespace DNDS::Cauchy
             return loads;
         }
 
-        const auto *warm = fv.PolynomialReconstruction() ? &fv.ReconstructionGuess(*_state.reconstruction) : nullptr;
-        auto &cache = _execution.workspace->physicalLoads;
-        const bool current = cache && cache->bodies == bodies && cache->time == _state.time &&
-                             cache->means.Current(Dofs()) && bool(cache->guess) == bool(warm) &&
-                             (!warm || cache->guess->Current(*warm));
-        // One rank can edit its accepted means without touching the clock.
-        // All ranks must follow the same halo and wall-integration schedule.
-        // Array versions advance on completion. A live writer must also
-        // invalidate a hit before any rank reads or starts a halo exchange.
-        const auto readable = [](const EquationDofs &values)
-        {
-            for (index f = 0; f < values.PhysicalFieldNumber(); ++f)
-                if (!values.PhysicalField(f).Owned().Storage().IsReadyForRead())
-                    return false;
-            return true;
-        };
-        const int local = readable(Dofs()) && (!warm || readable(*warm)) ? int(current) : -1;
-        const int decision = fv.Reductions().Value<Runtime::Reduction::Min>(local);
-        DNDS_check_throw_info(decision >= 0, "immersed loads require completed accepted state and reconstruction writes");
-        if (decision)
+        auto &work = *_execution.workspace;
+        const auto &mean = Dofs().CoupledField();
+        const auto &owned = mean.Owned();
+        auto &reconstruction = *_state.reconstruction;
+        // The terminal implicit observation uses the trial rows subsequently
+        // copied into the accepted state. Check both ends of that publication.
+        // Explicit updates, a restart or external writes can invalidate it.
+        const bool prepared = !_stepClaim && work.boundaryMomentumCurrent &&
+                              _fluxMeanEpochs.front() == owned.MutationEpoch() && work.rhsState &&
+                              work.rhsState->Current(_state.trial, work.incoming, _state.time) &&
+                              (!fv.PolynomialReconstruction() ||
+                               (reconstruction.FinalizedCurrent() && work.rhsCoefficients &&
+                                work.rhsCoefficients->Current(reconstruction.FinalizedValues())));
+        // Versions advance on completion. Never answer through a live writer.
+        // A single stale rank must switch every rank to the same station route.
+        const bool readable = owned.Storage().IsReadyForRead() &&
+                              (!fv.PolynomialReconstruction() ||
+                               (reconstruction.WarmValues().PhysicalField(0).Owned().Storage().IsReadyForRead() &&
+                                reconstruction.FinalizedValues().PhysicalField(0).Owned().Storage().IsReadyForRead()));
+        const int spatial = fv.Reductions().Value<Runtime::Reduction::Min>(readable ? int(prepared) : -1);
+        DNDS_check_throw_info(spatial >= 0, "immersed loads require completed accepted state and reconstruction writes");
+        auto &cache = work.physicalLoads;
+        const bool hit = cache && cache->time == _state.time && cache->bodies == bodies &&
+                         cache->reconstructed == bool(spatial) && cache->means.Current(owned);
+        if (fv.Reductions().Value<Runtime::Reduction::Min>(int(hit)))
             return cache->loads;
 
         std::shared_ptr<FiniteVolume::Workspace::LoadObservation> next;
+        CFV::DonorInputs inputs(mean);
         fv.Metrics().Communication()->LocalStage([&]
-                                                 { next = std::make_shared<FiniteVolume::Workspace::LoadObservation>(bodies, _state.time, Dofs(), warm); });
+                                                 {
+            next = std::make_shared<FiniteVolume::Workspace::LoadObservation>(bodies, owned, _state.time, bool(spatial));
+            if (spatial)
+                inputs = fv.PublishInterfaceDonor(_state.trial, reconstruction, work, true).SamplingInputs(0); });
 
-        // Reconstruct the accepted state in isolation. Only solver scratch
-        // is reusable here, never a previous stage's physical wall samples.
-        auto state = EquationDofOperations::NewVector(Dofs());
-        EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), state, Dofs());
-        _execution.Synchronize();
-        auto reconstruction = fv.BuildReconstructionState(state);
-        if (warm)
-            fv.RestoreReconstructionGuess(*reconstruction, *warm, {}, _execution.ComputeStream());
-        auto workspace = _execution.workspace->ForImmersedObservation(state);
-        fv.Execute(state, *reconstruction, *workspace, _execution.Context(), FiniteVolumeEvaluation::Reconstruction(_state.time));
-        _execution.Synchronize();
-        const auto publication = fv.PublishInterfaceDonor(state, *reconstruction, *workspace, true);
-        const auto inputs = publication.SamplingInputs(0);
+        // Without a spatial publication the only known solution is the mean.
+        // Fu still needs station values at those means, on the same wall plan.
+        if (!spatial && work.immersedColumns)
+        {
+            auto lease = work.session.Acquire();
+            work.immersedColumns->Refresh(_execution.Engine(), _execution.ComputeStream(), owned,
+                                          work.owner->HaloTransferOptions("immersed-stations"));
+            _execution.Synchronize();
+        }
         for (auto body : bodies)
-            next->loads.push_back(ImmersedObservations::Of(fv).Measure(fv, inputs, body, workspace->immersedColumns.get(),
+            next->loads.push_back(ImmersedObservations::Of(fv).Measure(fv, inputs, body, work.immersedColumns.get(),
                                                                        _execution.ComputeStream().Context()));
         cache = std::move(next);
         return cache->loads;

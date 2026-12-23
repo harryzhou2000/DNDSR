@@ -11,7 +11,7 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
 
-    std::vector<FiniteVolume::Workspace::Field> FiniteVolume::Workspace::BuildFields(const Data &data, const EquationDofs &state, bool meanOnly, const Workspace *scratch)
+    std::vector<FiniteVolume::Workspace::Field> FiniteVolume::Workspace::BuildFields(const Data &data, const EquationDofs &state, bool meanOnly)
     {
         std::vector<Field> result;
         result.reserve(size_t(state.PhysicalFieldNumber()));
@@ -29,52 +29,36 @@ namespace DNDS::Cauchy
             std::sort(vectors.begin(), vectors.end());
             Field field;
             field.vectorStarts = vectors;
-            const auto *source = scratch ? &scratch->fields[iField] : nullptr;
+            field.boundaryValues = R::Array<real>(R::RowLayout::Dense(
+                                                      data.BoundaryValueRows(), index(physical.Width())),
+                                                  data.metrics.Device());
             if (data.reconstruction)
             {
+                field.reconstruction.emplace(data.reconstruction->BuildWorkspace(
+                    index(physical.Width()),
+                    FiniteVolumeDetail::FieldLayout(
+                        physical.Owned().Layout(), data.metrics.NumCell(),
+                        index(physical.Width()) * data.reconstruction->NRecDOF()),
+                    vectors));
                 const auto name = "Cauchy/reconstruction/workspace/" + state.Fields().Name(iField);
-                if (source)
-                {
-                    // These handles contain sweep destinations and local scratch.
-                    // The observation's coefficients and boundary rows stay private.
-                    field.reconstruction = source->reconstruction;
-                    field.reconstructionAMG = source->reconstructionAMG;
-                }
-                else
-                {
-                    field.reconstruction.emplace(data.reconstruction->BuildWorkspace(
-                        index(physical.Width()),
-                        FiniteVolumeDetail::FieldLayout(
-                            physical.Owned().Layout(), data.metrics.NumCell(),
-                            index(physical.Width()) * data.reconstruction->NRecDOF()),
-                        vectors));
-                    field.reconstruction->temporary.Owned().SetName(name + "/temporary/owned", DNDS_ALLOCATION_SITE());
-                    field.reconstruction->temporary.Ghost().SetName(name + "/temporary/ghost", DNDS_ALLOCATION_SITE());
-                    field.reconstruction->scratch.SetName(name + "/scratch", DNDS_ALLOCATION_SITE());
-                    Algebra::Fill(field.reconstruction->temporary, 0.);
-                    if (data.reconstructionAMG && !meanOnly)
-                        field.reconstructionAMG = data.reconstructionAMG->BuildWorkspace(index(physical.Width()));
-                }
+                field.reconstruction->temporary.Owned().SetName(name + "/temporary/owned", DNDS_ALLOCATION_SITE());
+                field.reconstruction->temporary.Ghost().SetName(name + "/temporary/ghost", DNDS_ALLOCATION_SITE());
+                field.reconstruction->scratch.SetName(name + "/scratch", DNDS_ALLOCATION_SITE());
                 field.reconstructionBoundary.emplace(
                     data.reconstruction->BuildBoundaryValues(index(physical.Width())));
                 field.boundaryValues = field.reconstructionBoundary->values;
                 field.boundaryValues.SetName(name + "/boundaryValues", DNDS_ALLOCATION_SITE());
+                Algebra::Fill(field.reconstruction->temporary, 0.);
+                if (data.reconstructionAMG && !meanOnly)
+                    field.reconstructionAMG = data.reconstructionAMG->BuildWorkspace(index(physical.Width()));
             }
-            else
-                field.boundaryValues = R::Array<real>(R::RowLayout::Dense(
-                                                          data.BoundaryValueRows(), index(physical.Width())),
-                                                      data.metrics.Device());
             // A mean-only forecast suppresses face reconstruction, not the
             // physical derivatives in the RANS source. Keep those gradients
             // and their frozen boundary values in the P0 workspace as well.
             const auto &numerics = data.settings.numerics;
             const bool meanSource = data.equation.HasRANS() &&
                                     (meanOnly || numerics.reconstruction == "constant");
-            // LVR only consumes these gradients to form its target. Direct P1
-            // publishes the gradient itself and must keep a separate destination.
-            if (source && data.limitedVRGeometry)
-                field.gradient = source->gradient;
-            else if (meanSource || (!meanOnly && (numerics.reconstruction == "gradient" || numerics.ransP1Overlay || data.limitedVRGeometry)))
+            if (meanSource || (!meanOnly && (numerics.reconstruction == "gradient" || numerics.ransP1Overlay || data.limitedVRGeometry)))
             {
                 field.gradient.emplace(data.metrics.BuildField(
                     FiniteVolumeDetail::FieldLayout(physical.Owned().Layout(), data.metrics.NumCell(),
@@ -84,9 +68,7 @@ namespace DNDS::Cauchy
                 field.gradient->Owned().SetName(name + "/owned", DNDS_ALLOCATION_SITE());
                 field.gradient->Ghost().SetName(name + "/ghost", DNDS_ALLOCATION_SITE());
             }
-            if (source)
-                field.gradientExecution = source->gradientExecution;
-            else if (field.gradient)
+            if (field.gradient)
                 field.gradientExecution.emplace(data.gradient.BuildWorkspace(index(physical.Width()), vectors,
                                                                              !meanOnly && numerics.P1UsesWBAP() &&
                                                                                  (numerics.reconstruction == "gradient" || numerics.ransP1Overlay || data.limitedVRGeometry)));
@@ -111,18 +93,17 @@ namespace DNDS::Cauchy
         return FiniteVolumeDetail::BindFieldSchema(state, std::move(bundle), 1);
     }
     FiniteVolume::Workspace::Workspace(std::shared_ptr<const Data> data, EquationDofs &state,
-                                       std::optional<Physics::Chemistry::ChemicalWorkerPool> pool, bool meanTrial, bool capture, const Workspace *scratch)
-        : borrowedScratch(scratch ? scratch->session.Acquire() : nullptr),
-          owner(std::move(data)), meanOnly(meanTrial), captureBoundaryFlux(capture), componentNumber(state.ComponentNumber()), physicalFieldNumber(state.PhysicalFieldNumber()),
-          fields(BuildFields(*owner, state, meanOnly, scratch)),
+                                       std::optional<Physics::Chemistry::ChemicalWorkerPool> pool, bool meanTrial, bool capture)
+        : owner(std::move(data)), meanOnly(meanTrial), captureBoundaryFlux(capture), componentNumber(state.ComponentNumber()), physicalFieldNumber(state.PhysicalFieldNumber()),
+          fields(BuildFields(*owner, state, meanOnly)),
           boundary(BindBoundary(state, fields, owner->BoundaryValueRows())),
           thermal(owner->equation, owner->settings.numerics.densityFloor, owner->settings.numerics.temperatureFloor,
                   owner->settings.numerics.sensibleEnergyFloor, owner->settings.numerics.pressureFloor,
                   pool ? pool->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{}),
           diagnostics(owner->zoneIds),
           workers(std::move(pool)),
-          boundaryMomentumFlux(R::RowLayout::Dense(scratch ? 0 : owner->BoundaryValueRows(), 3), owner->metrics.Device()),
-          faceFlux(R::RowLayout::Dense(scratch ? 0 : owner->stencil.stencilFaces.RowCount(), state.ComponentNumber()), owner->metrics.Device()),
+          boundaryMomentumFlux(R::RowLayout::Dense(owner->BoundaryValueRows(), 3), owner->metrics.Device()),
+          faceFlux(R::RowLayout::Dense(owner->stencil.stencilFaces.RowCount(), state.ComponentNumber()), owner->metrics.Device()),
           chemical(owner->settings.equation.source == "chemical")
     {
         index first = 0;
@@ -165,7 +146,7 @@ namespace DNDS::Cauchy
             // established pure-flow policy. Extended RANS/species stages
             // reject and retry their raw update instead of constructing a
             // false independently blended scalar system.
-            if (!scratch && !owner->equation.HasMixture() && !owner->equation.HasRANS() &&
+            if (!owner->equation.HasMixture() && !owner->equation.HasRANS() &&
                 state.ComponentNumber() == 5 && state.PhysicalFieldNumber() == 1)
             {
                 lowOrderResidual.emplace(EquationDofOperations::NewVector(state));
@@ -177,8 +158,7 @@ namespace DNDS::Cauchy
             const auto flow = state.LocateBlock("flow");
             DNDS_check_throw_info(!owner->equation.HasMixture() && flow.componentNumber == 5,
                                   "LVR requires a five-component perfect-gas flow block");
-            limitedVR = scratch ? scratch->limitedVR->BorrowForObservation(*owner)
-                                : std::make_unique<LimitedVRWorkspace>(*owner, state);
+            limitedVR = std::make_unique<LimitedVRWorkspace>(*owner, state);
         }
         const auto &numerics = owner->settings.numerics;
         const auto &p1Limiter = numerics.P1Limiter();
@@ -226,13 +206,7 @@ namespace DNDS::Cauchy
             else if (!compact)
                 gradientFlowCharacteristic.emplace(owner->gradient.BuildQueuedFaceTransform(flow.firstComponent, 5));
         }
-        if (scratch && limitedVR)
-        {
-            directGradients = scratch->directGradients;
-            directGradientInputHalo = scratch->directGradientInputHalo;
-            directGradientHalo = scratch->directGradientHalo;
-        }
-        else if (numerics.reconstruction != "variational" || (meanOnly && owner->equation.HasRANS()) || prepareP1)
+        if (numerics.reconstruction != "variational" || (meanOnly && owner->equation.HasRANS()) || prepareP1)
         {
             const index lvrFlowField = limitedVR ? state.LocateBlock("flow").physicalField : -1;
             for (index iField = 0; iField < state.PhysicalFieldNumber(); ++iField)
@@ -294,7 +268,7 @@ namespace DNDS::Cauchy
                 }
             }
         }
-        if (!scratch && !meanOnly && owner->equation.Viscous() && owner->settings.numerics.viscousGradient == "primitive")
+        if (!meanOnly && owner->equation.Viscous() && owner->settings.numerics.viscousGradient == "primitive")
         {
             DNDS_check_throw_info(!owner->equation.HasMixture() && !owner->equation.HasRANS() &&
                                       state.ComponentNumber() == 5 && state.PhysicalFieldNumber() == 1,
@@ -308,13 +282,10 @@ namespace DNDS::Cauchy
             primitiveGradientExecution.emplace(owner->gradient.BuildWorkspace(5, {1}));
             primitiveGradientHalo.emplace(owner->BindHalo(*primitiveGradient, "cauchy-primitive-gradient"));
         }
+        BuildSourceSampling();
         BuildPreparationStatus();
         BuildCharacteristicStorage();
-        if (!scratch)
-        {
-            BuildSourceSampling();
-            BuildDeviceFlux();
-        }
+        BuildDeviceFlux();
         boundaryMomentumFlux.SetName("Cauchy/workspace/boundaryMomentumFlux", DNDS_ALLOCATION_SITE());
         faceFlux.SetName("Cauchy/workspace/faceFlux", DNDS_ALLOCATION_SITE());
         if (lowOrderFaceFlux)

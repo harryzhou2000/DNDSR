@@ -805,7 +805,9 @@ namespace DNDS::Cauchy
             _acceptedFlux = VisualizationFluxOrigin(true);
         else if (auto time = _problem.finiteVolume.LastBoundaryFluxTime(*_execution.workspace))
             _acceptedFlux = BoundaryFluxOrigin{_state.epoch, -1, *time};
-        if (!_acceptedFlux)
+        // Stationary wall quadrature uses the published reconstruction even
+        // when the run does not save a numerical boundary-flux array.
+        if (!_acceptedFlux && !_problem.finiteVolume.Settings().immersedWall.Reconstructed())
             return;
         for (index f = 0; f < _state.accepted.PhysicalFieldNumber(); ++f)
             _fluxMeanEpochs[f] = _state.accepted.PhysicalField(f).Owned().MutationEpoch();
