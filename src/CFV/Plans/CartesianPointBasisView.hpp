@@ -88,8 +88,15 @@ namespace DNDS::CFV
         /// periodic face; the material cell ID alone cannot identify its side.
         DNDS_HD_INLINE Math::CartesianBasisRow<dim> PrepareFaceRow(index cell, index globalPoint, int side, int derivatives) const noexcept
         {
-            DNDS_HD_assert(IsActive(cell) && globalPoint >= 0 && facePoints > 0 && derivatives > 0 && derivatives <= cachedDerivatives);
-            const index row = CachedFaceRow(cell, globalPoint, side);
+            DNDS_HD_assert(globalPoint >= 0 && facePoints > 0);
+            return PrepareLocalFaceRow(cell, globalPoint / facePoints, globalPoint % facePoints, side, derivatives);
+        }
+        /// When the face is known, use its local ordinal without decoding
+        /// the global quadrature index again for each incident parent.
+        DNDS_HD_INLINE Math::CartesianBasisRow<dim> PrepareLocalFaceRow(index cell, index face, index ordinal, int side, int derivatives) const noexcept
+        {
+            DNDS_HD_assert(IsActive(cell) && derivatives > 0 && derivatives <= cachedDerivatives);
+            const index row = CachedFaceRow(cell, face, ordinal, side);
             return {referenceFaceBasis[row].data(), modes, derivatives > 1 ? 2 / mesh.CellSide(cell) : 1};
         }
         DNDS_HD_INLINE real EvaluateFaceRow(index cell, const Math::CartesianBasisRow<dim> &row, int derivative, int mode) const noexcept
@@ -103,13 +110,17 @@ namespace DNDS::CFV
         }
         DNDS_HD_INLINE index CachedFaceRow(index cell, index globalPoint, int side) const noexcept
         {
-            const index face = globalPoint / facePoints;
-            DNDS_HD_assert(face < mesh.localFaces);
+            DNDS_HD_assert(globalPoint >= 0 && facePoints > 0);
+            return CachedFaceRow(cell, globalPoint / facePoints, globalPoint % facePoints, side);
+        }
+        DNDS_HD_INLINE index CachedFaceRow(index cell, index face, index ordinal, int side) const noexcept
+        {
+            DNDS_HD_assert(face >= 0 && face < mesh.localFaces && ordinal >= 0 && ordinal < facePoints);
             DNDS_HD_assert((side == 0 || side == 1) && mesh.FaceCells(face)[side] == cell);
             const auto map = mesh.FaceInParent(face, unsigned(side));
             constexpr int patches = 1 + (1 << (dim - 1));
             DNDS_HD_assert(map.boxSide < 2 * dim && map.subface < patches);
-            return (index(map.boxSide) * patches + map.subface) * facePoints + globalPoint % facePoints;
+            return (index(map.boxSide) * patches + map.subface) * facePoints + ordinal;
         }
         /// Compatibility for unambiguous material incidences.
         DNDS_HD_INLINE real CachedFaceDerivative(index cell, index globalPoint, int derivative, int mode) const noexcept

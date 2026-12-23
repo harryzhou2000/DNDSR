@@ -2,7 +2,7 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
 // Private CUDA implementation: included only by generated one-shape TUs.
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Shapes.hpp"
-#include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Staging.hpp"
+#include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_CartesianModal.cuh"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Faces.hpp"
 #include "DNDS/Runtime/Execution/KernelArguments.hpp"
 #include <cuda_runtime.h>
@@ -133,7 +133,9 @@ namespace DNDS::Cauchy::CUDA::Detail
                 }
             }
             const int localLane = ownSlot >= 0 ? int(threadIdx.x) - segment.firstLane : 0;
-            using Operands = std::conditional_t<MaxThreads == 128, ModalCTAOperands<Modes>, StagedFaceFields<Components, Modes, Dimension>>;
+            constexpr bool cartesianModal = MaxThreads == 128 && std::is_same_v<std::decay_t<decltype(geometry)>, CartesianRHSGeometry<3>>;
+            using Modal = std::conditional_t<cartesianModal, CartesianModalCTAOperands<Modes>, ModalCTAOperands<Modes>>;
+            using Operands = std::conditional_t<MaxThreads == 128, Modal, StagedFaceFields<Components, Modes, Dimension>>;
             Operands staged{fields, {}};
             index firstPoint = 0;
             if (ownSlot >= 0)
@@ -142,6 +144,8 @@ namespace DNDS::Cauchy::CUDA::Detail
                 const auto parents = geometry.stencil.topology.FaceCells(face);
                 BindFaceStage(staged, bank, prepared.shape, ownSlot, parents[0], controls);
                 firstPoint = geometry.FaceBegin(face);
+                if constexpr (cartesianModal)
+                    staged.BindGeometry(geometry, controls, segment, package.tiles, face, parents, firstPoint);
             }
             std::array<real, Components> total{}, totalLow{};
             index totalFallback = 0;

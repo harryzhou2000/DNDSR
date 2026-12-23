@@ -1,5 +1,6 @@
 #include "CartesianSweepStorage.hpp"
 #include "ImmersedRows.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 #include <map>
 #include <set>
 
@@ -145,13 +146,14 @@ namespace DNDS::CFV::Detail
             data->rows = R::Array<int32_t>(R::RowLayout::Dense(owned, 1));
             data->ordinals = R::Array<uint8_t>(R::RowLayout::Dense(slots.size(), 1));
             auto write = data->ordinals.Write();
-            std::copy(slots.begin(), slots.end(), write.View().data);
+            std::copy(slots.begin(), slots.end(), write.View<R::FixedRows<1, 1>>().data);
             if (immersed)
             {
                 const auto read = immersed->rows.Read();
-                for (index k = 0; k < read.View().RowCount(); ++k)
+                const auto band = Geom::ReadGeometryRows<1>(read);
+                for (index k = 0; k < band.RowCount(); ++k)
                 {
-                    const auto cell = read.View()(k, 0).cell;
+                    const auto cell = band(k, 0).cell;
                     DNDS_check_throw_info(cell >= 0 && cell < owned && ids[cell] >= 0,
                                           "invalid or repeated Cartesian immersed sweep owner");
                     ids[cell] = -2 - int32_t(k);
@@ -172,7 +174,8 @@ namespace DNDS::CFV::Detail
                 for (index col = 0; col < index(data->groups.Layout().Width()); ++col)
                     groups.View()(row, col) = 0;
             index first = 0, group = 0;
-            auto entries = data->entries.Write();
+            auto entryWrite = data->entries.Write();
+            const auto entries = entryWrite.View<R::FixedRows<1, 1>>();
             for (const auto &[key, rep] : representatives)
             {
                 const auto cell = rep.cell;
@@ -188,7 +191,7 @@ namespace DNDS::CFV::Detail
                         const index other = topology.Other(cell, faces[slot], slot);
                         interior = interior && other != UnInitIndex && other != cell;
                     }
-                    entries.View()(rep.id, 0) = {entry, first, interior};
+                    entries(rep.id, 0) = {entry, first, interior};
                 }
                 if (storage.Raw())
                     for (int j = 0; j < n; ++j)
@@ -253,11 +256,12 @@ namespace DNDS::CFV::Detail
             }
             if (mixed)
             {
-                auto rows = data->rows.Write();
+                auto rowWrite = data->rows.Write();
+                const auto rows = rowWrite.View<R::FixedRows<1, 1>>();
                 for (index cell = 0; cell < owned; ++cell)
                 {
-                    rows.View()(cell, 0) = ids[cell];
-                    if (ids[cell] >= 0 && entries.View()(ids[cell], 0).interior)
+                    rows(cell, 0) = ids[cell];
+                    if (ids[cell] >= 0 && entries(ids[cell], 0).interior)
                         ++data->interiorCount;
                 }
             }
@@ -326,9 +330,15 @@ namespace DNDS::CFV::Detail
           _matrices32(_data->matrices32.Read(context)), _sources32(_data->sources32.Read(context)),
           _inverse32(_data->inverse32.Read(context)),
           _rows(_data->rows.Read(context)), _ordinals(_data->ordinals.Read(context)), _entries(_data->entries.Read(context)),
-          _view{_groups.View(), _matrices.View(), _sources.View(), _inverse.View(), _matrices32.View(), _sources32.View(), _inverse32.View(), _data->modes, _data->quadratures, _data->settings.Raw(), _data->settings.inverseTriangle, _data->quantized, {_rows.View().RowCount() ? _rows.View().data : nullptr, _ordinals.View().data, _entries.View().data, _data->interiorCount}}
+          _view{_groups.View(), _matrices.View(), _sources.View(), _inverse.View(), _matrices32.View(), _sources32.View(), _inverse32.View(), _data->modes, _data->quadratures, _data->settings.Raw(), _data->settings.inverseTriangle, _data->quantized, {}}
     {
-        R::ValidateViewDevices(context.device, _rows.View(), _ordinals.View(), _entries.View());
+        // The mixed sweep advances these pointers by one record. Check
+        // the physical pitch before erasing the view, even on an empty rank.
+        const auto rows = Geom::ReadGeometryRows<1>(_rows);
+        const auto ordinals = Geom::ReadGeometryRows<1>(_ordinals);
+        const auto entries = Geom::ReadGeometryRows<1>(_entries);
+        R::ValidateViewDevices(context.device, rows, ordinals, entries);
+        _view.routes = {rows.RowCount() ? rows.data : nullptr, ordinals.data, entries.data, _data->interiorCount};
         _view.ValidateDevice(context.device);
     }
     void CartesianSweepStorage::Read::Complete(const R::Completion &done)

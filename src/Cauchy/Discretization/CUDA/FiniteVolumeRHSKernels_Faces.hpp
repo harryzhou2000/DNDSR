@@ -129,7 +129,13 @@ namespace DNDS::Cauchy::CUDA::Detail
         // and primitive diffusion still consume physical coordinates. Wall
         // and interface faces always obtain them through the stencil.
         constexpr bool cachedModal = Fields::static_modes > 0 && std::is_same_v<Geometry, CartesianRHSGeometry<3>>;
-        const auto &sample = geometry.FaceSample(iFace, iPoint, !cachedModal || controls.frame.moving || controls.primitiveGradient);
+        const auto sample = [&]()
+        {
+            if constexpr (CartesianModal<Fields>)
+                if (fields.face != UnInitIndex)
+                    return fields.InteriorSample(iFace, iPoint);
+            return geometry.FaceSample(iFace, iPoint, !cachedModal || controls.frame.moving || controls.primitiveGradient);
+        }();
         const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         const bool internal = sample.other != UnInitIndex;
         const bool wall = !internal && condition.kind == BoundaryKind::NoSlipWall;
@@ -442,7 +448,13 @@ namespace DNDS::Cauchy::CUDA::Detail
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(flux[j]) || (controls.produceLow && !std::isfinite(low[j])))
                     return NumericalStatus{NumericalError::InvalidState, 15}.At(sample.cell, sample.point);
-        const real weight = geometry.FaceWeight(sample.face, sample.point);
+        const real weight = [&]()
+        {
+            if constexpr (CartesianModal<Fields>)
+                if (fields.face != UnInitIndex)
+                    return fields.InteriorWeight(geometry, sample.point);
+            return geometry.FaceWeight(sample.face, sample.point);
+        }();
         if constexpr (!std::is_same_v<PolynomialScalar, real> || !std::is_same_v<FluxScalar, real> || !std::is_same_v<DissipationScalar, real>)
             for (int j = 0; j < Components; ++j)
                 if (!std::isfinite(weight * flux[j]) || (controls.produceLow && !std::isfinite(weight * low[j])))

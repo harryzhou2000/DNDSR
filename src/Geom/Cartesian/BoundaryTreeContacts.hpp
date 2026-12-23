@@ -154,13 +154,16 @@ namespace DNDS::Geom::Cartesian::WallDetail
                 const auto rec = records.Read();
                 const auto xyz = coordinates.Read();
                 const auto err = errors.Read();
+                const auto recordRows = ReadGeometryRows<7>(rec);
+                const auto coordinateRows = ReadGeometryRows<3 * dim>(xyz);
+                const auto errorRows = ReadGeometryRows<1>(err);
                 for (index row = 0; row < records.RowCount(); ++row)
                 {
-                    const index body = rec.View()(row, 4);
-                    const auto gap = padding(body, err.View()(row, 0));
+                    const index body = recordRows(row, 4);
+                    const auto gap = padding(body, errorRows(row, 0));
                     DNDS_check_throw_info(gap, "wall facet receiver has no matching body padding");
                     const auto facet = ElementsGeometry::PreparedSimplex::Prepare(ElementsGeometry::P1GeometryView(
-                        dim == 2 ? Elem::Line2 : Elem::Tri3, xyz.View()[row].data(), dim));
+                        dim == 2 ? Elem::Line2 : Elem::Tri3, coordinateRows[row].data(), dim));
                     const auto bounds = facet.Bounds();
                     bool retained = false;
                     tree.VisitOwnedLeaves(latticeRoot, [&](const auto &node)
@@ -189,7 +192,7 @@ namespace DNDS::Geom::Cartesian::WallDetail
                             emit(leaf, key, body, nominal, *gap);
                         else
                         {
-                            emit(rec.BorrowRow(row), xyz.BorrowRow(row), err.View()(row, 0));
+                            emit(rec.BorrowRow(row), xyz.BorrowRow(row), errorRows(row, 0));
                             retained = true;
                         }
                     }, &measured.tree);

@@ -6,6 +6,12 @@
 
 namespace DNDS::Cauchy::CUDA::Detail
 {
+    template <int Modes>
+    struct CartesianModalCTAOperands;
+
+    template <class Fields>
+    inline constexpr bool CartesianModal = std::is_same_v<Fields, CartesianModalCTAOperands<Fields::static_modes>>;
+
     template <class Fields>
     DNDS_HD_INLINE bool IsShifted(const Fields &fields, const FiniteVolumeDetail::SampleRecord &sample)
     {
@@ -35,8 +41,15 @@ namespace DNDS::Cauchy::CUDA::Detail
                                                     const FiniteVolumeDetail::SampleRecord &sample,
                                                     std::array<real, C> &values, bool exterior, index *fallbacks = nullptr)
     {
+        // Keep status data local in the shapes shared by multiple CUDA
+        // units. Literal aggregate returns can alias at device link.
+        NumericalStatus status;
         if constexpr (C != 4 && C != 5)
-            return {NumericalError::UnsupportedRequest, 6260};
+        {
+            status.code = NumericalError::UnsupportedRequest;
+            status.detail = 6260;
+            return status;
+        }
         else
         {
             const auto site = fields.boundaryData[sample.boundaryPoint];
@@ -58,14 +71,16 @@ namespace DNDS::Cauchy::CUDA::Detail
                 {
                     for (int c = 0; c < int(C); ++c)
                         values[c] = face[c];
-                    return {};
+                    return status;
                 }
                 if (attempt || !(controls.positivity || controls.faceFallback))
                     break;
                 if (fallbacks)
                     ++*fallbacks;
             }
-            return {NumericalError::InvalidState, 6262};
+            status.code = NumericalError::InvalidState;
+            status.detail = 6262;
+            return status;
         }
     }
     template <int Components, class Fields>
@@ -167,6 +182,8 @@ namespace DNDS::Cauchy::CUDA::Detail
                 const int derivatives = controls.viscous && !controls.primitiveGradient ? dimension + 1 : 1;
                 const int side = other ? 1 - sample.side : sample.side;
                 constexpr bool stored = std::is_same_v<std::decay_t<decltype(geometry.basis)>, CFV::ReconstructionPointBasisView>;
+                // Pipeline the 128-lane Cartesian P2/P3 gas specialization.
+                constexpr bool pipeline = CartesianModal<Fields> && std::is_same_v<S, real>;
                 const auto prepared = [&]()
                 {
                     if constexpr (stored)
@@ -175,20 +192,38 @@ namespace DNDS::Cauchy::CUDA::Detail
                             return geometry.basis.template PreparePoint<S>(iCell, ParentPoint(geometry, sample, other));
                         return CFV::Math::TaylorPointEvaluationT<S>{};
                     }
+                    else if constexpr (pipeline)
+                    {
+                        if (fields.face != UnInitIndex)
+                            return fields.InteriorBasis(geometry, sample.point, side);
+                        const index ordinal = sample.point - sample.face * geometry.basis.facePoints;
+                        return geometry.basis.PrepareLocalFaceRow(iCell, sample.face, ordinal, side, derivatives);
+                    }
                     else
                         return geometry.basis.PrepareFaceRow(iCell, sample.point, side, derivatives);
                 }();
                 // Consume one modal basis across all equations before advancing.
                 // This keeps the original per-equation summation order while
                 // avoiding a 4x19 thread-local table in the hot face kernel.
+                S upcoming[4]{};
+                if constexpr (pipeline)
+                    prepared.template LoadMode<Fields::static_modes>(0, derivatives > 1, upcoming);
                 for (int mode = 0; mode < modes; ++mode)
                 {
                     S basis[4];
-                    for (int d = 0; d < derivatives; ++d)
-                        if constexpr (stored)
-                            basis[d] = geometry.basis.Evaluate(iCell, sample.point, side, prepared, d, mode);
-                        else
-                            basis[d] = DNDS::Math::ScalarCast<S>(geometry.basis.EvaluateFaceRow(iCell, prepared, d, mode));
+                    if constexpr (pipeline)
+                    {
+                        for (int d = 0; d < 4; ++d)
+                            basis[d] = upcoming[d];
+                        if (mode + 1 < modes)
+                            prepared.template LoadMode<Fields::static_modes>(mode + 1, derivatives > 1, upcoming);
+                    }
+                    else
+                        for (int d = 0; d < derivatives; ++d)
+                            if constexpr (stored)
+                                basis[d] = geometry.basis.Evaluate(iCell, sample.point, side, prepared, d, mode);
+                            else
+                                basis[d] = DNDS::Math::ScalarCast<S>(geometry.basis.EvaluateFaceRow(iCell, prepared, d, mode));
                     for (int j = 0; j < Components; ++j)
                     {
                         const S value = DNDS::Math::ScalarCast<S>(coefficient(j * modes + mode));
@@ -233,12 +268,14 @@ namespace DNDS::Cauchy::CUDA::Detail
             if constexpr (Components > 5)
                 prepareRans(std::integral_constant<int, 5>{}, parameters.physics.rans.kind);
             if (controls.primitiveGradient)
+            {
                 for (int j = 0; j < 5; ++j)
                     for (int d = 0; d < dimension; ++d)
                         if constexpr (Fields::separate_roles)
                             point.gradients[j][d] = fields.primitiveGradients(iCell, j * dimension + d);
                         else
                             point.gradients[j][d] = fields.viscousData(iCell, j * dimension + d);
+            }
             // PP POLICY: temporary point fallback only. Raw coefficient/gradient
             // arrays are unchanged. Perfect gas has no composition to project.
             if ((controls.positivity || controls.faceFallback) &&
@@ -320,11 +357,16 @@ namespace DNDS::Cauchy::CUDA::Detail
             return ShiftTrace(controls, fields, sample, values, exterior, fallbacks);
         if (condition.kind == BoundaryKind::Interface)
         {
+            NumericalStatus status;
             if (!fields.hasIncoming || sample.boundaryPoint < 0 || sample.boundaryPoint >= fields.incoming.RowCount())
-                return {NumericalError::InvalidInput, 2};
+            {
+                status.code = NumericalError::InvalidInput;
+                status.detail = 2;
+                return status;
+            }
             for (int j = 0; j < Components; ++j)
                 values[j] = exterior ? fields.incoming(sample.boundaryPoint, j) : .5 * (values[j] + fields.incoming(sample.boundaryPoint, j));
-            return {};
+            return status;
         }
         std::array<real, Components> mean;
         for (int j = 0; j < Components; ++j)

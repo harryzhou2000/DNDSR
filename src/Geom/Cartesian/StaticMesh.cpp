@@ -5,6 +5,7 @@
 #include "Geom/Cartesian/PreparedWallSizing.hpp"
 #include "Geom/IO/BoundaryCGNS.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 #include <chrono>
 #include <cstdio>
 
@@ -149,7 +150,8 @@ namespace DNDS::Geom::Cartesian
                 context->LocalStage([&]
                                     {
                     if (!caps) prepared = base;
-                    auto rows = received.rows.Read();
+                    auto read = received.rows.Read();
+                    const auto rows = ReadGeometryRows<2>(read);
                     const RootQueryGeometry<dim> geometry(root, tree.Topology().Height());
                     std::set<std::array<uint64_t, 6>> interior;
                     // Both source rank order and the full-scan keys are in SFC order.
@@ -157,8 +159,8 @@ namespace DNDS::Geom::Cartesian
                     for (const auto &key : keys)
                     {
                         const auto cell = tree.Codec().Interval(key);
-                        while (i < received.rows.RowCount() && rows.View()(i, 1) <= cell.begin) ++i;
-                        if (i < received.rows.RowCount() && rows.View()(i, 0) <= cell.begin && cell.end <= rows.View()(i, 1))
+                        while (i < received.rows.RowCount() && rows(i, 1) <= cell.begin) ++i;
+                        if (i < received.rows.RowCount() && rows(i, 0) <= cell.begin && cell.end <= rows(i, 1))
                             interior.insert(SolidDetail::BoxControl(geometry.CellBounds(key)));
                     }
                     result = [interior = std::move(interior), prepared = std::move(prepared), background, version](const Box<dim> &box) {

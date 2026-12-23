@@ -1,4 +1,5 @@
 #include "CartesianCellNumbering.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 #include "Geom/TreeOverset/ActiveCellFaces.hpp"
 #include <algorithm>
 
@@ -53,7 +54,7 @@ namespace DNDS::Geom::Cartesian
             state->cellToLeaf.reserve(size_t(owned + leaves.NumGhost()));
             ids = Runtime::Array<index>(Runtime::RowLayout::Dense(leaves.NumOwned(), 1));
             auto write = ids.Write();
-            const auto rows = write.View();
+            const auto rows = write.View<Runtime::FixedRows<1, 1>>();
             const auto order = compact.ReadNumbering();
             for (index leaf = 0; leaf < leaves.NumOwned(); ++leaf)
             {
@@ -73,7 +74,7 @@ namespace DNDS::Geom::Cartesian
         leaves.LocalStage([&]
                           {
             const auto ghosts = binding.GhostValues().Read();
-            const auto rows = ghosts.View();
+            const auto rows = ReadGeometryRows<1>(ghosts);
             for (index i = 0; i < leaves.NumGhost(); ++i)
             {
                 const auto global = rows(i, 0);

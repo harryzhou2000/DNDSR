@@ -41,7 +41,9 @@ namespace CartesianTreeModalTest
             return 0;
         const I modes = I(PolynomialMath::Orders(g.physical.dim, degree).size()) - 1;
         const I derivatives = modes + 1;
-        const I points = g.physical.dim == 2 ? 4 : 16;
+        const bool lowOrder = plan.Settings().numerics.cfv.intOrder == 3;
+        const I linePoints = lowOrder ? 2 : 4;
+        const I points = g.physical.dim == 2 ? linePoints : linePoints * linePoints;
         const I classes = g.physical.dim == 2 ? 12 : 30;
         const uint64_t expected = uint64_t(classes * points * modes * derivatives) * sizeof(double);
         uint64_t reported = 0;
@@ -61,7 +63,22 @@ namespace CartesianTreeModalTest
             if constexpr (std::is_same_v<View, DNDS::CFV::CartesianPointBasisView<2>> ||
                           std::is_same_v<View, DNDS::CFV::CartesianPointBasisView<3>>)
             {
+                CHECK(basis.facePoints == points);
                 CHECK(basis.cachedDerivatives == derivatives);
+                for (I face = 0; face < basis.mesh.localFaces; ++face)
+                    for (int side = 0; side < 2; ++side)
+                    {
+                        const I cell = basis.mesh.FaceCells(face)[side];
+                        if (cell < 0 || cell >= basis.mesh.ownedCells || !basis.IsActive(cell))
+                            continue;
+                        for (I q : {I(0), points - 1})
+                        {
+                            const auto global = basis.PrepareFaceRow(cell, face * points + q, side, derivatives);
+                            const auto local = basis.PrepareLocalFaceRow(cell, face, q, side, derivatives);
+                            CHECK(global.values == local.values);
+                            CHECK(global.inverseScale == local.inverseScale);
+                        }
+                    }
                 CHECK(uint64_t(basis.referenceFaceBasis.RowCount() * basis.referenceFaceBasis.Width()) * sizeof(double) == expected);
             } });
         const Analytic polynomial(g, degree, false);

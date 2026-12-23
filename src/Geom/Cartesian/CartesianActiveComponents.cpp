@@ -1,4 +1,5 @@
 #include "CartesianActiveComponents.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 #include <numeric>
 
 namespace DNDS::Geom::Cartesian::ComponentDetail
@@ -111,7 +112,7 @@ namespace DNDS::Geom::Cartesian::ComponentDetail
         context->LocalStage([&]
                             {
             const auto ghostRead = cellBinding.GhostValues().Read();
-            const auto ghost = ghostRead.View();
+            const auto ghost = ReadGeometryRows<1>(ghostRead);
             for (index cell = 0; cell < owned; ++cell)
                 for (const auto &incidence : faces.CellFaces(cell))
                     if (incidence.kind == TreeOverset::ActiveFaceKind::Neighbor && incidence.neighbor >= owned)
@@ -152,9 +153,9 @@ namespace DNDS::Geom::Cartesian::ComponentDetail
             context->LocalStage([&]
                                 {
                 const auto ghostRead = binding.GhostValues().Read();
-                const auto ghost = ghostRead.View();
+                const auto ghost = ReadGeometryRows<1>(ghostRead);
                 auto write = labels.Write();
-                auto values = write.View();
+                auto values = write.View<Runtime::FixedRows<1, 1>>();
                 for (const auto &edge : edges)
                 {
                     auto &value = values(edge.first, 0);
@@ -174,12 +175,13 @@ namespace DNDS::Geom::Cartesian::ComponentDetail
         std::array<uint64_t, 2> totals{};
         context->LocalStage([&]
                             {
-            const auto values = labels.Read();
+            const auto readValues = labels.Read();
+            const auto values = ReadGeometryRows<1>(readValues);
             for (index row = 0; row < components.NumOwned(); ++row)
-                if (values.View()(row, 0).component == components.LocalToGlobal(row))
+                if (values(row, 0).component == components.LocalToGlobal(row))
                 {
                     ++totals[0];
-                    totals[1] += values.View()(row, 0).anchored != 0;
+                    totals[1] += values(row, 0).anchored != 0;
                 } });
         MPI::AllreduceInPlace<MPI::Reduction::Sum>(totals, context->Communicator());
         summary.components = totals[0];

@@ -261,10 +261,11 @@ namespace DNDS::Geom::DyadicTree
                 counters.peakReceived = std::max(counters.peakReceived, uint64_t(incoming.rows.RowCount()));
                 destinations.resize(size_t(Size()));
                 auto read = incoming.rows.Read();
+                const auto rows = ReadGeometryRows<dim + 3>(read);
                 for (size_t peer = 0; peer < destinations.size(); ++peer)
                     for (index i = incoming.sourceOffsets[peer]; i < incoming.sourceOffsets[peer + 1]; ++i)
                     {
-                        const auto record = read.BorrowRow(i);
+                        const auto record = rows[i];
                         DNDS_check_throw_info(record[0] < _state->rankExtents[peer][2] && record[1] < directions.size(),
                                               "invalid contact source");
                         const auto source = unpack(record);
@@ -288,10 +289,11 @@ namespace DNDS::Geom::DyadicTree
             context->LocalStage([&]
                                 {
                 auto read = returned.rows.Read();
+                const auto rows = ReadGeometryRows<dim + 4>(read);
                 for (size_t peer = 0; peer < destinations.size(); ++peer)
                     for (index i = returned.sourceOffsets[peer]; i < returned.sourceOffsets[peer + 1]; ++i)
                     {
-                        const auto reply = read.BorrowRow(i);
+                        const auto reply = rows[i];
                         DNDS_check_throw_info(reply[0] < uint64_t(OwnedCount()) && reply[1] < 2 * dim &&
                                               reply[dim + 3] < _state->rankExtents[peer][2], "invalid reversed contact");
                         append(index(reply[0]), unsigned(reply[1]), {unpack(reply), int(peer), index(reply[dim + 3])});

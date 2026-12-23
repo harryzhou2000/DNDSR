@@ -48,6 +48,28 @@ static void CheckUniformQueries(unsigned level, D::SfcOrdering ordering)
     CHECK(tree.Directory().Cuts().size() == size_t(mpi.size + 1));
     auto alias = tree.OwnedKeys();
     CHECK_THROWS(alias.Write());
+    CHECK(alias.Layout().Stride() == dim + 1);
+
+    // Exercise the host-only external table contract, including empty ranks.
+    // Nonlogical padding must never become a key or change the stored order.
+    R::Array<uint32_t> pitched(R::RowLayout::Dense(tree.OwnedCount(), dim + 1, dim + 3));
+    {
+        auto write = pitched.Write();
+        auto out = write.template View<R::FixedRows<dim + 1, dim + 3>>();
+        for (DNDS::index i = 0; i < tree.OwnedCount(); ++i)
+        {
+            const auto key = tree.OwnedNode(i);
+            for (int d = 0; d < dim; ++d)
+                out(i, d) = key.anchor[d];
+            out(i, dim) = key.level;
+        }
+    }
+    const auto imported = D::DistributedDyadicTree<dim>::FromOwnedArray(context, height, ordering, pitched);
+    CHECK(imported.OwnedKeys().Identity() == pitched.Identity());
+    CHECK_THROWS(pitched.Write());
+    REQUIRE(imported.OwnedCount() == tree.OwnedCount());
+    for (DNDS::index i = 0; i < tree.OwnedCount(); ++i)
+        CHECK(imported.OwnedNode(i) == tree.OwnedNode(i));
 
     std::vector<std::array<uint32_t, dim>> points;
     // Include ranks serving geometry without issuing any local query.

@@ -1,5 +1,6 @@
 #pragma once
 #include "Geom/Setup/QueryRound.hpp"
+#include "Geom/Access/GeometryRows.hpp"
 
 #include "Sfc.hpp"
 #include "ConstructionPolicy.hpp"
@@ -150,7 +151,11 @@ namespace DNDS::Geom::DyadicTree
             Runtime::Array<uint32_t>::ReadLease pin;
             // Pin the immutable table for this publication. Rebuilding the
             // view per node would serialize workers on the buffer lock.
-            Runtime::ArrayView<const uint32_t> keys;
+            GeometryRows<uint32_t, dim + 1> keys;
+            // The host tree importer also accepts caller-owned pitched tables.
+            // They keep the caller's pin and never become a numerical mesh view.
+            Runtime::ArrayView<const uint32_t, Runtime::AccessBoundsChecks, Runtime::FixedRows<dim + 1>> imported;
+            index Count() const { return keys.RowCount() + imported.RowCount(); }
             std::vector<uint64_t> starts;
             std::vector<std::array<uint64_t, 3>> rankExtents;
             std::optional<SfcPartition> directory;
@@ -158,14 +163,20 @@ namespace DNDS::Geom::DyadicTree
             State(std::shared_ptr<Runtime::CommunicationContext> ctx, SfcCodec<dim> curve,
                   uint64_t epoch, Runtime::Array<uint32_t> owned)
                 : context(std::move(ctx)), mpi(context->Communicator()), codec(curve),
-                  generation(epoch), leaves(std::move(owned)), pin(leaves.Read()), keys(pin.View()) {}
+                  generation(epoch), leaves(std::move(owned)), pin(leaves.Read())
+            {
+                if (pin.Layout().Stride() == dim + 1)
+                    keys = ReadGeometryRows<dim + 1>(pin);
+                else
+                    imported = pin.View<Runtime::FixedRows<dim + 1>>();
+            }
         };
         std::shared_ptr<const State> _state;
         explicit DistributedDyadicTree(std::shared_ptr<const State> state) : _state(std::move(state)) {}
 
         static Key KeyAt(const State &state, index row)
         {
-            const auto values = state.keys[row];
+            const auto *values = state.keys.data ? state.keys.Row(row) : state.imported.Row(row);
             Key key;
             for (int axis = 0; axis < dim; ++axis)
                 key.anchor[axis] = values[axis];
@@ -485,16 +496,16 @@ namespace DNDS::Geom::DyadicTree
                     owned.Layout().Kind() == Runtime::RowLayoutKind::Table && owned.Layout().Width() == dim + 1,
                     "tree keys require a host table with anchor/level columns");
                 state = std::make_shared<State>(context, codec, generation, std::move(owned));
-                state->starts.reserve(size_t(state->keys.RowCount()));
+                state->starts.reserve(size_t(state->Count()));
                 uint64_t previousEnd = 0;
-                for (index row = 0; row < state->keys.RowCount(); ++row)
+                for (index row = 0; row < state->Count(); ++row)
                 {
                     const auto interval = codec.Interval(KeyAt(*state, row));
                     DNDS_check_throw_info(!row || interval.begin == previousEnd, "owned leaves must be sorted and tile a contiguous curve interval");
                     state->starts.push_back(interval.begin); previousEnd = interval.end;
                 } });
             Setup::AgreeControl(context, std::array<uint64_t, 4>{dim, height, uint64_t(ordering), generation});
-            const auto count = state->keys.RowCount();
+            const auto count = state->Count();
             const uint64_t first = count ? state->starts.front() : 0;
             const uint64_t end = count ? state->codec.Interval(KeyAt(*state, count - 1)).end : 0;
             state->rankExtents = Setup::GatherRankMetadata(context, std::array<uint64_t, 3>{first, end, uint64_t(count)});
@@ -660,10 +671,11 @@ namespace DNDS::Geom::DyadicTree
             Context()->LocalStage([&]
                                   {
                 const auto read = received.rows.Read();
+                const auto rows = ReadGeometryRows<dim + 4>(read);
                 for (int origin = 0; origin < Size(); ++origin)
                     for (index row = received.sourceOffsets[size_t(origin)]; row < received.sourceOffsets[size_t(origin) + 1]; ++row)
                     {
-                        const auto record = read.BorrowRow(row);
+                        const auto record = rows[row];
                         DNDS_check_throw_info(record[0] == Generation() && record[1] < _state->rankExtents[size_t(origin)][2] &&
                             record[2] < Topology().Height() && record[3 + dim] < Topology().ChildCount, "invalid coarsening request");
                         Key parent;
@@ -702,9 +714,10 @@ namespace DNDS::Geom::DyadicTree
                                   {
                 action.assign(size_t(OwnedCount()), 0);
                 const auto read = decisions.rows.Read();
+                const auto rows = ReadGeometryRows<3>(read);
                 for (index row = 0; row < decisions.rows.RowCount(); ++row)
                 {
-                    const auto decision = read.BorrowRow(row);
+                    const auto decision = rows[row];
                     DNDS_check_throw_info(decision[0] == Generation() && decision[1] < uint64_t(OwnedCount()) &&
                         eligible[size_t(decision[1])] && !action[size_t(decision[1])] && decision[2] >= 1 && decision[2] <= 3,
                         "unexpected coarsening decision");
@@ -894,6 +907,7 @@ namespace DNDS::Geom::DyadicTree
             Context()->LocalStage([&]
                                   {
                 const auto read = candidates.leaves.Read();
+                const auto candidateRows = ReadIncidenceRows(read);
                 std::vector<size_t> counts(queries.size(), 0);
                 auto accepted = [&](size_t row, const LeafLocation<dim> &neighbor)
                 {
@@ -905,13 +919,13 @@ namespace DNDS::Geom::DyadicTree
                     return true;
                 };
                 for (size_t row = 0; row < queries.size(); ++row)
-                    for (const auto &neighbor : read.BorrowRow(index(row))) counts[row] += accepted(row, neighbor);
+                    for (const auto &neighbor : candidateRows[index(row)]) counts[row] += accepted(row, neighbor);
                 result.leaves = Runtime::BuildArrayRows<LeafLocation<dim>>(queries.size(),
                     [&](size_t row) { return counts[row]; },
                     [&](size_t row, auto output)
                     {
                         size_t slot = 0;
-                        for (const auto &neighbor : read.BorrowRow(index(row)))
+                        for (const auto &neighbor : candidateRows[index(row)])
                             if (accepted(row, neighbor)) output[slot++] = neighbor;
                     }); });
             return result;
@@ -944,12 +958,13 @@ namespace DNDS::Geom::DyadicTree
             Context()->LocalStage([&]
                                   {
                 const auto read = candidates.leaves.Read();
+                const auto candidateRows = ReadIncidenceRows(read);
                 std::vector<std::map<Key, LeafLocation<dim>>> rows(nodes.size());
                 for (size_t row = 0; row < nodes.size(); ++row)
                 {
                     const auto source = Bounds(nodes[row]);
                     for (unsigned face = 0; face < 2u * dim; ++face)
-                        for (const auto &neighbor : read.BorrowRow(index(row * (2 * dim) + face)))
+                        for (const auto &neighbor : candidateRows[index(row * (2 * dim) + face)])
                         {
                             const auto target = Bounds(neighbor.key);
                             unsigned codimension = 0;
@@ -1035,7 +1050,7 @@ namespace DNDS::Geom::DyadicTree
         const DyadicTopology<dim> &Topology() const { return Codec().Topology(); }
         const SfcPartition &Directory() const { return *_state->directory; }
         const Runtime::Array<uint32_t> &OwnedKeys() const { return _state->leaves; }
-        index OwnedCount() const { return _state->keys.RowCount(); }
+        index OwnedCount() const { return _state->Count(); }
         int Rank() const { return _state->mpi.rank; }
         int Size() const { return _state->mpi.size; }
         uint64_t Generation() const { return _state->generation; }
