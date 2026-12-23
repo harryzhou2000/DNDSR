@@ -56,21 +56,35 @@ namespace DNDS::Cauchy::WallModel
         bool converged = false;
     };
 
-    /// Use a transposed shared tile only when the kernel supplies its fixed
-    /// one-dimensional launch width. Each thread owns its column through
-    /// every Picard iteration and retry. No cross-thread barrier is needed.
+#ifdef __CUDACC__
     template <int Intervals, int SharedThreads>
-    struct ColumnTemperature
+    __device__ inline double &SharedColumnValue(int slot, int interval)
     {
+        constexpr int count = 5 * Intervals * SharedThreads * sizeof(double) <= 48 * 1024 ? 5 : 1;
+        // A single allocation also avoids holes between static symbols
+        // when the device linker sees other shared-memory kernels.
+        __shared__ double tile[count][Intervals][SharedThreads];
+        return tile[slot][interval][threadIdx.x];
+    }
+#endif
+
+    /// Slot 0 is temperature. A narrow launch also fits four work arrays
+    /// in the static shared-memory budget. Equilibrium and forced solves
+    /// are sequential, so the same slots serve both, including retries.
+    /// A thread owns its column throughout. No block barrier is needed.
+    template <int Intervals, int SharedThreads, int Slot = 0>
+    struct ColumnScratch
+    {
+        static_assert(Slot >= 0 && Slot < 5);
         std::array<double, Intervals> local;
         DNDS_WALL_COLUMN_CALLABLE double &operator[](int i)
         {
 #ifdef __CUDA_ARCH__
-            if constexpr (SharedThreads > 0)
+            constexpr int tileBytes = Intervals * SharedThreads * sizeof(double);
+            if constexpr (SharedThreads > 0 && (Slot == 0 || 5 * tileBytes <= 48 * 1024))
             {
-                static_assert(Intervals * SharedThreads * sizeof(double) <= 48 * 1024);
-                __shared__ double slots[Intervals][SharedThreads];
-                return slots[i][threadIdx.x];
+                static_assert(tileBytes <= 48 * 1024);
+                return SharedColumnValue<Intervals, SharedThreads>(Slot, i);
             }
 #endif
             return local[i];
@@ -98,8 +112,11 @@ namespace DNDS::Cauchy::WallModel
               std::isfinite(options.vonKarman) && options.vonKarman >= 0))
             return {};
 
-        std::array<double, Intervals> y, dy, momentumMid, thermalResistance;
-        ColumnTemperature<Intervals, SharedThreads> temperature;
+        ColumnScratch<Intervals, SharedThreads> temperature;
+        ColumnScratch<Intervals, SharedThreads, 1> y;
+        ColumnScratch<Intervals, SharedThreads, 2> dy;
+        ColumnScratch<Intervals, SharedThreads, 3> momentumMid;
+        ColumnScratch<Intervals, SharedThreads, 4> thermalResistance;
         const double stretch = 6, logExtent = std::expm1(stretch);
         double previous = 0;
         for (int i = 0; i < Intervals; ++i)

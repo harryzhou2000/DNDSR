@@ -238,7 +238,7 @@ namespace DNDS::Cauchy::WallModel
                              gp[0], gp[1], gp[2], acceleration[0], acceleration[1], acceleration[2], energy};
         const double settings[]{.9, molecular ? 0. : .41, 17};
         // The two forcing profiles run sequentially, including Picard retries.
-        ForcedColumnWorkspace<48> workspace;
+        ForcedColumnWorkspace<48, SharedThreads> workspace;
         const auto linear = SolveForcedColumn<48, SharedThreads>(workspace, gas, settings, input, 1);
         const auto square = SolveForcedColumn<48, SharedThreads>(workspace, gas, settings, input, 2);
         if (linear.status <= 0 || square.status <= 0)

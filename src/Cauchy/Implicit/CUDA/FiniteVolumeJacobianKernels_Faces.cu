@@ -221,7 +221,7 @@ namespace DNDS::Cauchy::CUDA
             return {};
         }
         template <int N, bool FullBlock, bool Roe, class Stencil>
-        __global__ void AssemblePerfectGasFluxJacobianRows(JacobianFaceInputT<Stencil> input, LocalRowSelection selected, MatrixWriteRows diagonal,
+        __global__ void AssemblePerfectGasFluxJacobianRows(const __grid_constant__ JacobianFaceInputT<Stencil> input, LocalRowSelection selected, MatrixWriteRows diagonal,
                                                            LinearWriteRows magnitudes, JacobianStatus status)
         {
             for (index iRow = index(blockIdx.x) * blockDim.x + threadIdx.x;
