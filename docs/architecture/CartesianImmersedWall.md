@@ -312,13 +312,28 @@ the motion center. ACM values are per unit density. Two-dimensional
 values are per unit depth. The rule uses
 facet centroids or fixed angular samples for analytical shapes.
 Pass a body ID to select a single wall. Without an ID the result sums
-individual forces and moments, each taken about its own pivot. Zones
-in `output.forceZones` use the corresponding physical wall forces. Numerical boundary
-flux records still refer to full Cartesian faces.
+individual forces and moments, each taken about its own pivot.
 
-For stationary reconstruction a separate evaluation on accepted means
-uses the current modal guess. Each physical site belongs to one visible
-same-patch Cartesian receiver. The diagnostics include integrated heat
+When `output.forceZones` includes an immersed wall, the initial and
+accepted outer-step diagnostics integrate its physical force in both
+steady and transient runs. Increasing the history interval alone still
+leaves these diagnostics enabled. The separate boundary CSV and
+`output.boundaryFacialFluxes` in `_bnd.vtkhdf` consume the last available
+numerical flux on full Cartesian faces. These outputs do not trigger
+physical load observation or write per-facet flux on the supplied wall.
+
+For stationary reconstructed walls, one reconstruction on the accepted
+means and current modal guess serves all selected bodies. This omits RHS
+evaluation. The last implicit flux can belong to an earlier iterate.
+The observer borrows solver scratch under an exclusive lease, keeping
+its means, reconstruction, limiter history and boundary results private.
+Only integrated loads are cached in the current solver workspace.
+Reuse requires matching ordered body IDs, time, accepted fields and
+modal guess on every rank. A pending input write precludes observation.
+Replacing the workspace discards the cache.
+
+Each physical site belongs to one visible same-patch Cartesian receiver.
+The diagnostics include integrated heat
 into the wall, unsigned normal velocity before shifting, pressure extrema
 and inadmissible site fallbacks. The ACM normal momentum defect uses a
 local gradient-difference fit for P1 or the polynomial Laplacian at the

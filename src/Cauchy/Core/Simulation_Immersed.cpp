@@ -211,7 +211,19 @@ namespace DNDS::Cauchy
                              (!warm || cache->guess->Current(*warm));
         // One rank can edit its accepted means without touching the clock.
         // All ranks must follow the same halo and wall-integration schedule.
-        if (fv.Reductions().Value<Runtime::Reduction::Min>(int(current)))
+        // Array versions advance on completion. A live writer must also
+        // invalidate a hit before any rank reads or starts a halo exchange.
+        const auto readable = [](const EquationDofs &values)
+        {
+            for (index f = 0; f < values.PhysicalFieldNumber(); ++f)
+                if (!values.PhysicalField(f).Owned().Storage().IsReadyForRead())
+                    return false;
+            return true;
+        };
+        const int local = readable(Dofs()) && (!warm || readable(*warm)) ? int(current) : -1;
+        const int decision = fv.Reductions().Value<Runtime::Reduction::Min>(local);
+        DNDS_check_throw_info(decision >= 0, "immersed loads require completed accepted state and reconstruction writes");
+        if (decision)
             return cache->loads;
 
         std::shared_ptr<FiniteVolume::Workspace::LoadObservation> next;

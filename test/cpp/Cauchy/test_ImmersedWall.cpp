@@ -423,7 +423,12 @@ TEST_CASE("Immersed normal stations select from the current solution on a fixed 
         if (mpi.rank == 0)
         {
             auto write = domain.Dofs().CoupledField().Owned().Write();
-            (void)write;
+            // The version changes only when this writer releases the rows.
+            CHECK_THROWS(simulation.MeasureImmersedLoads());
+        }
+        else
+        {
+            CHECK_THROWS(simulation.MeasureImmersedLoads());
         }
         CHECK(simulation.MeasureImmersedLoads().pressureForce == idle.pressureForce);
         {
