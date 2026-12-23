@@ -220,9 +220,14 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
     constexpr int rusanovThread = splitCoreThread + 1;
     constexpr int rusanovCTA = rusanovThread + 1;
     constexpr int rusanovRotated = rusanovCTA + 1;
+    constexpr int invalidDistance = rusanovRotated + 1;
     const auto experiments = [&](int dimension, const std::string &model, int reconstruction)
     {
         std::vector<int> cases{0};
+        // Exercise valid and failed RANS status returns in separately compiled
+        // six- and seven-component kernels, including direct and modal shapes.
+        if ((model == "SA" || model == "KOmegaSST") && (reconstruction == 1 || reconstruction == 5))
+            cases.push_back(invalidDistance);
         if (model == "none" && reconstruction == 3)
             for (int i = 1; i < experimentalVariants; ++i)
                 cases.push_back(i);
@@ -548,6 +553,13 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                             for (I j = 0; j < width; ++j)
                                 CHECK(rhs.View()(iCell, j) == serialRHS[size_t(iCell * width + j)]);
                     }
+                    if (experiment == invalidDistance)
+                    {
+                        // Poison only the first point of the shared interior face
+                        // after the reference calculation has consumed valid data.
+                        auto wall = fixture.wallFaces.Write();
+                        wall.View()(1, 0) = 0;
+                    }
                     auto du = u.To(device), dug = ug.To(device), dr = rec.To(device), drg = recg.To(device), dv = vis.To(device), dvg = visg.To(device);
                     auto di = incoming.To(device), da = meanAux.To(device), dw = wave.To(device), dwg = waveg.To(device), dp = pressure.To(device), dpg = pressureg.To(device);
                     auto db = fixture.boundary.To(device);
@@ -641,6 +653,19 @@ TEST_CASE("CUDA integrated RHS matches generic CPU with periodic halo wall and i
                         // Borrowed-view launchers do not own these read/write scopes.
                         // Keep them through completion; production uses queued access.
                         REQUIRE(cudaStreamSynchronize(::DNDS::Runtime::CUDAStream(context)) == cudaSuccess);
+                    }
+                    if (experiment == invalidDistance)
+                    {
+                        const auto downloaded = faceStatus.To(host);
+                        const auto read = downloaded.Read();
+                        const auto status = read.View()(1, 0);
+                        CHECK(status.code == DNDS::NumericalError::InvalidState);
+                        CHECK(status.detail == 1);
+                        CHECK(status.row == 0);
+                        CHECK(status.point == 2);
+                        for (const I face : {0, 2, 3})
+                            CHECK(bool(read.View()(face, 0)));
+                        continue; // Failed flux outputs are unspecified.
                     }
                     const auto check = [tolerance](const R::Array<real> &actual, const R::Array<real> &expected)
                     {
