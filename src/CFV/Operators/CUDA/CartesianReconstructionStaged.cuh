@@ -39,7 +39,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
         {
             if (other == UnInitIndex)
                 return;
-            const auto ordinal = view.bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+            const auto ordinal = view.Ordinal(entry, topology, cell, face, rowsize(slot));
             const auto row = view.sweep.FaceRow(entry, ordinal);
             for (int i = rank; i < modes * modes; i += teamSize)
                 if (view.sweep.matrices32.data)
@@ -109,6 +109,9 @@ namespace DNDS::CFV::Detail::CartesianStaged
             const index cell = view.all ? work : view.selected(work, 0);
             if (!topology.IsActive(cell))
                 continue;
+            if constexpr (dim == 3)
+                if (arguments.exceptionsOnly && view.sweep.routes.Interior(cell))
+                    continue;
             if (rank == 0)
                 *failure = 0;
             Staged::Join<Warp>();
@@ -162,7 +165,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
                 }
             }
             else
-                entry = view.bank.Select(topology, cell);
+                entry = view.Select(topology, cell);
             const auto faces = topology.Faces(cell);
             for (int i = rank; i < width; i += teamSize)
                 right[i].value = Scalar(0);
@@ -195,7 +198,7 @@ namespace DNDS::CFV::Detail::CartesianStaged
                     Staged::Join<Warp>();
                     continue;
                 }
-                const auto ordinal = radial ? index(0) : view.bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+                const auto ordinal = radial ? index(0) : view.Ordinal(entry, topology, cell, face, rowsize(slot));
                 if (other != UnInitIndex)
                 {
                     Convert<Scalar, Warp>(current, modes, width, !radial && bool(view.sweep.matrices32.data), rank, teamSize);

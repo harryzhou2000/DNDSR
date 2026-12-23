@@ -99,7 +99,8 @@ namespace DNDS::CFV
                         const auto bankRead = std::get<Detail::CartesianReconstructionBank<dim>>(payload->bank).AcquireRead();
                         if (const auto &wall = metrics._data->options.immersed)
                             payload->immersed.emplace(Detail::PrepareImmersedModal(topology,*wall,bankRead.View(),settings.svdTolerance,settings.svdAbsoluteTolerance));
-                        payload->sweeps.emplace(Detail::CartesianSweepStorage::Build(bankRead.View(), topology, settings.storage, packRaw));
+                        payload->sweeps.emplace(Detail::CartesianSweepStorage::Build(bankRead.View(), topology, settings.storage, packRaw,
+                                                                                     payload->immersed ? &*payload->immersed : nullptr));
                     }
                     std::vector<LocalIndex> boundaries;
                     for (index cell = 0; cell < mesh.ownedCells; ++cell)

@@ -3,6 +3,7 @@
 #include "CFV/Detail/CartesianReconstructionKernels.hpp"
 #include "CFV/Operators/CUDA/CartesianReconstructionStaged.cuh"
 #include "CFV/Operators/CUDA/CartesianRegularJacobi.cuh"
+#include "CFV/Operators/CUDA/CartesianFixedJacobi.cuh"
 #include <cuda_runtime.h>
 
 namespace DNDS::CFV::Detail
@@ -23,13 +24,14 @@ namespace DNDS::CFV::Detail
             index components, count;
             real relaxation;
             bool all, resetStatus, coreFirst, core, limited, quantizedSweepMaps;
+            bool exceptionsOnly;
 
-            explicit SweepArguments(const CartesianReconstructionKernelView<dim> &v)
+            explicit SweepArguments(const CartesianReconstructionKernelView<dim> &v, bool exceptions = false)
                 : descriptor(v.launchDescriptor), selected(v.selected), mean(v.mean), coefficients(v.coefficients),
                   boundary(v.boundary), target(v.target), alpha(v.alpha), output(v.output),
                   components(v.components), count(v.count), relaxation(v.relaxation), all(v.all),
                   resetStatus(v.resetStatus), coreFirst(v.coreFirst), core(v.core), limited(v.limited),
-                  quantizedSweepMaps(v.quantizedSweepMaps) {}
+                  quantizedSweepMaps(v.quantizedSweepMaps), exceptionsOnly(exceptions) {}
 
             __device__ __forceinline__ CartesianSweepOperands<dim> Borrow() const
             {
@@ -70,8 +72,13 @@ namespace DNDS::CFV::Detail
             // For SOR one thread processes one immutable logical worker at a
             // time. CUDA block dimensions do not change the mathematical order.
             for (index row = index(blockIdx.x) * blockDim.x + threadIdx.x; row < view.count; row += index(gridDim.x) * blockDim.x)
+            {
+                if constexpr (dim == 3 && !Ordered)
+                    if (arguments.exceptionsOnly && view.sweep.routes.Interior(view.all ? row : view.selected(row, 0)))
+                        continue;
                 if (!view.template Sweep<Ordered, Limited, Compute, FullAccumulation, AllowRadial>(row))
                     atomicExch(&status(0, 0), 1);
+            }
         }
         template <int dim, bool IdentityFrame>
         __global__ void Sample(const __grid_constant__ CartesianReconstructionSampleView<dim> view, R::ArrayView<const index> cells,
@@ -83,7 +90,7 @@ namespace DNDS::CFV::Detail
         }
         template <int dim>
         bool LaunchCooperative(R::ExecutionContext context, const CartesianReconstructionKernelView<dim> &view,
-                               R::ArrayView<int> status)
+                               R::ArrayView<int> status, bool exceptionsOnly)
         {
             using K = ReconstructionDeviceKernel;
             if (view.sor)
@@ -93,7 +100,7 @@ namespace DNDS::CFV::Detail
             }
             if (view.kernel == K::FP64)
                 return CartesianRegular::Launch(context, view, status, false);
-            const auto arguments = SweepArguments<dim>(view);
+            const auto arguments = SweepArguments<dim>(view, exceptionsOnly);
             const auto launch = [&](auto scalar, auto warp, auto tensor, auto tf32, auto pipeline, auto full)
             {
                 CartesianStaged::Launch<dim, decltype(scalar), decltype(warp)::value, decltype(tensor)::value,
@@ -173,8 +180,14 @@ namespace DNDS::CFV::Detail
                 R::CheckKernelArgumentBudget<decltype(view.geometry.activeFaces.active), decltype(view.target), decltype(view.alpha), decltype(status)>();
                 ValidatePenalty<<<unsigned(std::min<index>(256, (view.target.RowCount() + 127) / 128)), 128, 0, stream>>>(view.geometry.activeFaces.active, view.target, view.alpha, status);
             }
-            const bool cooperative = !view.immersed.rows.data && LaunchCooperative(context, view, status);
-            if (view.count && !cooperative)
+            // Jacobi launches read the same frozen iterate. The core/halo
+            // selections and transaction status are shared by both launches.
+            bool split = false;
+            if constexpr (dim == 3)
+                split = CartesianFixed::Launch(context, view, status);
+            const bool complete = split && (view.regular.enabled || view.sweep.routes.interiorCount == view.mean.owned.rows);
+            const bool cooperative = !complete && !view.immersed.rows.data && LaunchCooperative(context, view, status, split);
+            if (view.count && !complete && !cooperative)
             {
                 const unsigned blocks = unsigned(std::min<index>(256, (view.count + 127) / 128));
                 const auto launch = [&](auto ordered, auto radial)
@@ -183,9 +196,9 @@ namespace DNDS::CFV::Detail
                     {
                         using Compute = decltype(tag);
                         if (view.limited)
-                            Sweep<dim, decltype(ordered)::value, true, Compute, decltype(full)::value, decltype(radial)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                            Sweep<dim, decltype(ordered)::value, true, Compute, decltype(full)::value, decltype(radial)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view, split), status);
                         else
-                            Sweep<dim, decltype(ordered)::value, false, Compute, decltype(full)::value, decltype(radial)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view), status);
+                            Sweep<dim, decltype(ordered)::value, false, Compute, decltype(full)::value, decltype(radial)::value><<<blocks, 128, 0, stream>>>(SweepArguments<dim>(view, split), status);
                     };
                     switch (view.kernel)
                     {

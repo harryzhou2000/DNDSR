@@ -10,8 +10,8 @@
 namespace DNDS::CFV::Detail
 {
     enum class CartesianLinearOperation;
-    /// Shared numerical tables and addressing only. Cell metrics, matrices and
-    /// template IDs are deliberately absent; keys are derived at point of use.
+    /// Cell metrics and numerical matrices are never stored per cell. A
+    /// placed 3D sweep can retain a compact address into the shared tables.
     struct CartesianReconstructionData
     {
         std::variant<CartesianReconstructionBank<2>, CartesianReconstructionBank<3>> bank;

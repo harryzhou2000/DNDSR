@@ -265,9 +265,9 @@ qualification of each selector is separate from its presence in this API.
 
 The internal owner is a checked backend variant. Cartesian storage consists
 of a shared signature bank, one root-frame Taylor adapter, boundary face IDs,
-and core/dependent row selections. There are no per-cell metrics, matrices,
-moments, or template IDs. Each owned row derives its bounded face signature
-from integer topology and selects a shared canonical operator; inverse
+core/dependent row selections and optional 3D sweep addresses. There are no
+per-cell metrics, matrices or moments. Each owned row derives its bounded
+face signature from integer topology and selects a shared canonical operator. Inverse
 variants retain their logical level because an absolute SVD threshold depends
 on the physical face measure. The storage report separates bank tables from
 boundary/work addressing. Repeating an existing geometric class does not
@@ -405,8 +405,8 @@ both phases before commit. There is no separate logical phase-completion tracker
 
 The ordinary plan/workspace facade retains scheduling arrays and their leases
 through execution. These integer work-address arrays are reported separately
-from the shared numerical bank; no cell metric, basis, matrix or template-ID
-cache is added. CPU workers and CUDA threads execute independent logical blocks.
+from the shared numerical bank. The SOR schedule adds no cell metrics, basis
+or matrices. CPU workers and CUDA threads execute independent logical blocks.
 The initial CUDA path is serial within each block, so the longest block bounds
 its sequential work; tree height does not bound that dependency chain. Explicit
 block size is a numerical ordering choice as well as a performance control.

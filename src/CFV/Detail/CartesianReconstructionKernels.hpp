@@ -68,6 +68,27 @@ namespace DNDS::CFV::Detail
             return coreFirst ? index(coreFirstPosition[cell]) : cell;
         }
 
+        // The host sweep deliberately retains independent geometric selection.
+        template <bool Borrowed>
+        DNDS_HD_INLINE CartesianReconstructionCellTemplate Select(const CartesianNumericalTopologyView<dim, Borrowed> &topology, index cell) const
+        {
+            if constexpr (dim == 3)
+                if (sweep.routes.rows)
+                    return sweep.routes.groups[sweep.routes.rows[cell]].entry;
+            return bank.Select(topology, cell);
+        }
+
+        template <bool Borrowed>
+        DNDS_HD_INLINE index Ordinal(const CartesianReconstructionCellTemplate &entry,
+                                     const CartesianNumericalTopologyView<dim, Borrowed> &topology,
+                                     index cell, index face, rowsize slot) const
+        {
+            if constexpr (dim == 3)
+                if (sweep.routes.rows)
+                    return sweep.routes.ordinals[geometry.activeFaces.faces.offsets[cell] + slot];
+            return bank.RawFaceOrdinal(entry, topology, cell, face, slot);
+        }
+
         template <bool Ordered, bool Limited, class Compute = real, bool FullAccumulation = false, bool AllowRadial = dim == 2>
         DNDS_DEVICE_CALLABLE bool SweepCell(index cell, WorkerRowRanges worker = {}) const
         {
@@ -94,7 +115,14 @@ namespace DNDS::CFV::Detail
                     }
                     return true;
                 }
-            if (const auto entry = immersed.Find(cell); entry >= 0)
+            index wall = -1;
+#ifdef __CUDA_ARCH__
+            if (dim == 3 && sweep.routes.rows)
+                wall = -2 - index(sweep.routes.rows[cell]);
+            else
+#endif
+                wall = immersed.Find(cell);
+            if (const auto entry = wall; entry >= 0)
                 return ImmersedSweep<Ordered, Limited>(*this, topology, entry, worker, scale, penalty);
             // The CUDA launcher can exclude the radial factorization from
             // the planar kernel's frame. CPU workers share the same body.
@@ -103,7 +131,7 @@ namespace DNDS::CFV::Detail
                     return CartesianRadialSweep<Ordered, Limited, Compute, FullAccumulation>(*this, cell, worker);
             const auto faces = topology.Faces(cell);
 #ifdef __CUDA_ARCH__
-            const auto entry = bank.Select(topology, cell);
+            const auto entry = Select(topology, cell);
 #else
             uint8_t ordinals[CartesianReconstructionBankView<dim>::Capacity];
             const auto entry = bank.Select(topology, cell, ordinals);
@@ -120,7 +148,7 @@ namespace DNDS::CFV::Detail
                     const index face = faces[slot];
 #ifdef __CUDA_ARCH__
                     const index neighbor = topology.Other(cell, face, rowsize(slot));
-                    const index ordinal = bank.RawFaceOrdinal(entry, topology, cell, face, rowsize(slot));
+                    const index ordinal = Ordinal(entry, topology, cell, face, rowsize(slot));
                     const index matrixRow = sweep.FaceRow(entry, ordinal);
 #else
                     const index matrixRow = firstRow + ordinals[slot], neighbor = neighbors[slot];

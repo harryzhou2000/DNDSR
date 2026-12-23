@@ -12,8 +12,32 @@ namespace DNDS::CFV::Detail
         bool enabled = false;
     };
 
-    /// Sweep maps are interned by requested (raw signature, logical level),
-    /// never by cell. Mixed cells derive their signature from compact geometry.
+    struct ImmersedRows;
+    struct CartesianSweepGroup
+    {
+        CartesianReconstructionCellTemplate entry;
+        index first = 0;
+        bool interior = false;
+    };
+
+    /// Mixed 3D meshes reuse the numerical incidence offsets. A nonnegative
+    /// code indexes a shared group. -1 marks an inactive stage slot, and
+    /// -2-k denotes immersed row k. Certified uniform grids omit both maps.
+    struct CartesianSweepRoutes
+    {
+        const int32_t *rows = nullptr;
+        const uint8_t *ordinals = nullptr;
+        const CartesianSweepGroup *groups = nullptr;
+        index interiorCount = 0;
+
+        DNDS_HD_INLINE bool Interior(index cell) const
+        {
+            const auto code = rows[cell];
+            return code >= 0 && groups[code].interior;
+        }
+    };
+
+    /// Sweep maps are interned by requested (raw signature, logical level).
     /// The same maps serve arbitrary solution row layouts and component counts.
     struct CartesianSweepView
     {
@@ -23,6 +47,7 @@ namespace DNDS::CFV::Detail
         int modes = 0;
         index quadratures = 0;
         bool raw = false, triangle = false, quantized = false;
+        CartesianSweepRoutes routes;
 
         DNDS_HD_INLINE index FaceRow(const CartesianReconstructionCellTemplate &cell, index ordinal) const
         {
@@ -73,6 +98,9 @@ namespace DNDS::CFV::Detail
             Runtime::Array<index>::ReadLease _groups;
             Runtime::Array<real>::ReadLease _matrices, _sources, _inverse;
             Runtime::Array<float>::ReadLease _matrices32, _sources32, _inverse32;
+            Runtime::Array<int32_t>::ReadLease _rows;
+            Runtime::Array<uint8_t>::ReadLease _ordinals;
+            Runtime::Array<CartesianSweepGroup>::ReadLease _entries;
             CartesianSweepView _view;
             Read(std::shared_ptr<const Data> data, Runtime::ExecutionContext context);
 
@@ -85,7 +113,8 @@ namespace DNDS::CFV::Detail
         template <int dim>
         static CartesianSweepStorage Build(const CartesianReconstructionBankView<dim> &bank,
                                            const CartesianNumericalTopologyView<dim> &topology,
-                                           const ReconstructionStorageSettings &storage, bool packRaw);
+                                           const ReconstructionStorageSettings &storage, bool packRaw,
+                                           const ImmersedRows *immersed = nullptr);
         CartesianSweepStorage Placed(Runtime::Device device, Runtime::ExecutionContext context,
                                      ReconstructionMatrixPrecision precision) const;
         Read AcquireRead(Runtime::ExecutionContext context = {}) const;
