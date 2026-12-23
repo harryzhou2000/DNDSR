@@ -52,6 +52,9 @@ namespace DNDS::Cauchy
     }
     struct FiniteVolume::Workspace
     {
+        // An observation owns its publications but leases mutable sweep scratch
+        // from a quiescent solver. Keep the lease until all aliases are gone.
+        R::SessionAccess::Lease borrowedScratch;
         R::SessionAccess session;
         struct Field
         {
@@ -287,6 +290,8 @@ namespace DNDS::Cauchy
         /// numeric rows through its final dependent consumer.
         std::optional<BoundaryInputs> incoming;
         std::shared_ptr<ImmersedTrace> immersed;
+        struct LoadObservation;
+        std::shared_ptr<const LoadObservation> physicalLoads;
         std::shared_ptr<class ImmersedColumnWorkspace> immersedColumns;
         /// Operator-owned packed auxiliary channels needed by flux profiles
         /// whose RHS cannot be evaluated from one face pair alone. Ordinary
@@ -393,11 +398,14 @@ namespace DNDS::Cauchy
             return *activeFluxCoefficients;
         }
 
-        static std::vector<Field> BuildFields(const Data &data, const EquationDofs &state, bool meanOnly);
+        static std::vector<Field> BuildFields(const Data &data, const EquationDofs &state, bool meanOnly, const Workspace *scratch);
         void BuildSourceSampling();
         static EquationDofs BindBoundary(const EquationDofs &state, const std::vector<Field> &fields, index rows);
         Workspace(std::shared_ptr<const Data> data, EquationDofs &state,
-                  std::optional<Physics::Chemistry::ChemicalWorkerPool> pool, bool meanTrial, bool capture);
+                  std::optional<Physics::Chemistry::ChemicalWorkerPool> pool, bool meanTrial, bool capture,
+                  const Workspace *scratch = nullptr);
+        std::unique_ptr<Workspace> ForImmersedObservation(EquationDofs &state) const;
+        void BindReconstructionInputs(EquationDofs &state);
         void BindHalos(EquationDofs &state);
         void RefreshDirectGradients(const EquationDofs &state, bool ghost, real time);
         /// Queue physical-gradient copies/projections without acquiring

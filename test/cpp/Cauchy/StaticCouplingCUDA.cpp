@@ -98,6 +98,7 @@ namespace
             if (resolved.Domains().size() == 1 && sim.GetDomain(0).Discretization().Settings().immersedWall.enabled)
             {
                 const auto load = sim.MeasureImmersedLoads();
+                CHECK(sim.MeasureImmersedLoads().pressureForce == load.pressureForce);
                 CHECK(load.sites > 0);
                 CHECK(load.stateFallbacks == 0);
                 for (const auto &v : {load.pressureForce, load.viscousForce, load.moment})
@@ -437,7 +438,7 @@ TEST_CASE("Resident AmgX keeps directed combined rows and remote correction halo
 
 TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
 {
-    bool gas = false, model = false;
+    bool gas = false, model = false, lvr = false;
     int order = 0, notch = 0;
     SUBCASE("ACM direct") {}
     SUBCASE("ACM P1") { order = 1; }
@@ -452,6 +453,11 @@ TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
     SUBCASE("gas adiabatic")
     {
         gas = true;
+        order = 2;
+    }
+    SUBCASE("gas LVR v3")
+    {
+        gas = lvr = true;
         order = 2;
     }
     SUBCASE("gas P3 isothermal")
@@ -499,6 +505,12 @@ TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
     s.numerics.positivity = s.numerics.faceFallback = false;
     s.numerics.viscousGradient = "polynomial";
     s.numerics.reconstructionIterations = 4;
+    if (lvr)
+    {
+        s.numerics.limiter = "LVR";
+        s.numerics.p1Limiter = "Barth";
+        s.numerics.limitedVR = DNDS::CFV::LimitedVRSettings::ForVariant("v3");
+    }
     s.execution.overlap = !model;
     if (order)
     {

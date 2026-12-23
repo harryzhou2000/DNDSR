@@ -761,15 +761,18 @@ namespace DNDS::Cauchy
         if (available && !other.empty())
             force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, other, _execution.ComputeStream());
         if (wall)
+        {
+            // One accepted-state reconstruction serves all requested bodies.
+            // Keep the physical quadrature separate from Cartesian face fluxes.
+            std::vector<std::optional<index>> selected;
             for (const auto &body : wall->bodies)
                 if (std::find(forceZones.begin(), forceZones.end(), body.surface.Zone()) != forceZones.end())
-                {
-                    // Integrate only the requested physical zones. Cartesian
-                    // boundary fluxes live on the surrogate full faces.
-                    const auto loads = ObserveImmersed(body.surface.Body());
+                    selected.emplace_back(body.surface.Body());
+            if (!selected.empty())
+                for (const auto &loads : ObserveImmersed(selected))
                     for (int d = 0; d < 3; ++d)
                         force[d] += loads.pressureForce[d] + loads.viscousForce[d];
-                }
+        }
         for (int d = 0; d < 3; ++d)
             result[5 + d] = force[d];
         result[8] = _problem.finiteVolume.LastReconstructionIterations(*_execution.workspace);

@@ -357,6 +357,7 @@ namespace DNDS::Cauchy
                                   "foreign equation workspace/state, invalid time or stream placement");
             ValidateWorkspace(state, work);
             reconstruction.binding.Check(state);
+            DNDS_check_throw_info(!work.borrowedScratch || !residual, "immersed observation has no spatial RHS storage");
             if (residual)
             {
                 DNDS_check_throw_info((!_data->fluxPolicy.UsesDESDissipation() && (work.meanOnly || !_data->settings.numerics.ransCellCenterViscosity)) ||

@@ -69,7 +69,7 @@ namespace DNDS::Cauchy
         StepResult ValidateAlgebraicRate(const EquationDofs &rate, const char *point, int stage = -1) const;
         std::shared_ptr<ImmersedExecution> _immersed;
         void PrepareImmersedStage();
-        ImmersedLoads ObserveImmersed(std::optional<index> body);
+        std::vector<ImmersedLoads> ObserveImmersed(const std::vector<std::optional<index>> &bodies);
         NonlinearSolver &StageSolver(int stage) const;
         std::optional<DomainCoupledStageOperator> _coupledMiddle;
         PhysicalTimePositivitySettings _timePP;

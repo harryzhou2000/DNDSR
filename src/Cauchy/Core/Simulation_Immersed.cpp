@@ -169,29 +169,72 @@ namespace DNDS::Cauchy
             domain.RequireAcceptedClock(_time, _step);
             DNDS_check_throw_info(!domain._stepClaim && !_activeSessions, "immersed loads require a quiescent accepted state");
             domain._execution.Synchronize(); });
-        return domain.ObserveImmersed(body);
+        return domain.ObserveImmersed({body}).front();
     }
 
-    ImmersedLoads Domain::ObserveImmersed(std::optional<index> body)
+    // The solver workspace fixes the wall pose, geometry and row numbering.
+    // Keep only integrated results and weak input identities across observations.
+    struct FiniteVolume::Workspace::LoadObservation
+    {
+        std::vector<std::optional<index>> bodies;
+        std::vector<ImmersedLoads> loads;
+        real time;
+        DofPublication means;
+        std::optional<DofPublication> guess;
+
+        LoadObservation(const std::vector<std::optional<index>> &requested, real t, const EquationDofs &state,
+                        const EquationDofs *warm)
+            : bodies(requested), time(t), means(state)
+        {
+            if (warm)
+                guess.emplace(*warm);
+            loads.reserve(bodies.size());
+        }
+    };
+
+    std::vector<ImmersedLoads> Domain::ObserveImmersed(const std::vector<std::optional<index>> &bodies)
     {
         const auto &fv = Discretization();
         const auto &geometry = fv.PreparedGeometry();
         if (!fv.Settings().immersedWall.Reconstructed())
-            return geometry.Immersed()->Measure(geometry, Dofs().CoupledField().Owned(), _state.time, body);
+        {
+            std::vector<ImmersedLoads> loads;
+            for (auto body : bodies)
+                loads.push_back(geometry.Immersed()->Measure(geometry, Dofs().CoupledField().Owned(), _state.time, body));
+            return loads;
+        }
 
-        // Keep the last residual, reconstruction iterate and its halo intact.
+        const auto *warm = fv.PolynomialReconstruction() ? &fv.ReconstructionGuess(*_state.reconstruction) : nullptr;
+        auto &cache = _execution.workspace->physicalLoads;
+        const bool current = cache && cache->bodies == bodies && cache->time == _state.time &&
+                             cache->means.Current(Dofs()) && bool(cache->guess) == bool(warm) &&
+                             (!warm || cache->guess->Current(*warm));
+        // One rank can edit its accepted means without touching the clock.
+        // All ranks must follow the same halo and wall-integration schedule.
+        if (fv.Reductions().Value<Runtime::Reduction::Min>(int(current)))
+            return cache->loads;
+
+        std::shared_ptr<FiniteVolume::Workspace::LoadObservation> next;
+        fv.Metrics().Communication()->LocalStage([&]
+                                                 { next = std::make_shared<FiniteVolume::Workspace::LoadObservation>(bodies, _state.time, Dofs(), warm); });
+
+        // Reconstruct the accepted state in isolation. Only solver scratch
+        // is reusable here, never a previous stage's physical wall samples.
         auto state = EquationDofOperations::NewVector(Dofs());
         EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(), state, Dofs());
         _execution.Synchronize();
         auto reconstruction = fv.BuildReconstructionState(state);
-        if (fv.Settings().numerics.reconstruction == "variational")
-            fv.RestoreReconstructionGuess(*reconstruction, fv.ReconstructionGuess(*_state.reconstruction),
-                                          {}, _execution.ComputeStream());
-        auto workspace = fv.BuildWorkspace(state, ChemicalWorkers());
+        if (warm)
+            fv.RestoreReconstructionGuess(*reconstruction, *warm, {}, _execution.ComputeStream());
+        auto workspace = _execution.workspace->ForImmersedObservation(state);
         fv.Execute(state, *reconstruction, *workspace, _execution.Context(), FiniteVolumeEvaluation::Reconstruction(_state.time));
         _execution.Synchronize();
         const auto publication = fv.PublishInterfaceDonor(state, *reconstruction, *workspace, true);
-        return ImmersedObservations::Of(fv).Measure(fv, publication.SamplingInputs(0), body, workspace->immersedColumns.get(),
-                                                    _execution.ComputeStream().Context());
+        const auto inputs = publication.SamplingInputs(0);
+        for (auto body : bodies)
+            next->loads.push_back(ImmersedObservations::Of(fv).Measure(fv, inputs, body, workspace->immersedColumns.get(),
+                                                                       _execution.ComputeStream().Context()));
+        cache = std::move(next);
+        return cache->loads;
     }
 }

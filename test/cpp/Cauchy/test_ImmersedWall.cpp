@@ -203,6 +203,59 @@ TEST_CASE("Stationary reconstructed curvature recovers rotated quadratic gradien
     CHECK((recovered - hessian).norm() < 1e-12);
 }
 
+TEST_CASE("Immersed load observation preserves accepted LVR fields, diagnostics and the next step")
+{
+    auto s = Settings();
+    s.immersedWall.motion = {};
+    s.mesh.cartesian.sizeRegions.front().size = .125;
+    s.equation = C::EquationSettings{};
+    s.equation.transport = "NewtonianFourier";
+    s.equation.viscosity = .001;
+    s.initialState = nullptr;
+    s.initialPrimitive = {1., .05, 0., 0., 1.};
+    for (auto zone : {"3", "4"})
+    {
+        s.boundaries[zone] = C::BoundarySettings{};
+        s.boundaries[zone].kind = "farfield";
+        s.boundaries[zone].primitive = s.initialPrimitive;
+    }
+    s.numerics.reconstruction = "variational";
+    s.numerics.cfv.maxOrder = 2;
+    s.numerics.cfv.intOrder = 3;
+    s.numerics.cfv.SORInstead = false;
+    s.numerics.limiter = "LVR";
+    s.numerics.p1Limiter = "Barth";
+    s.numerics.limitedVR = DNDS::CFV::LimitedVRSettings::ForVariant("v3");
+    s.implicit.rejectUnconvergedStages = false;
+    const auto config = Config(s);
+    C::Simulation observed(config, mpi.comm), control(config, mpi.comm);
+    REQUIRE(observed.Advance(.001).accepted);
+    REQUIRE(control.Advance(.001).accepted);
+    auto &domain = observed.GetDomain(0);
+    const auto &settings = observed.Config().Domains().front().settings;
+    const auto before = domain.Diagnostics(settings, {});
+    REQUIRE(std::isfinite(before[4]));
+    {
+        // Keep read leases live throughout the observation and its cache hit.
+        const auto snapshot = domain.CaptureStateSnapshot(true);
+        REQUIRE(snapshot.Reconstruction());
+        REQUIRE(snapshot.LimitedVRHistory());
+        const auto load = observed.MeasureImmersedLoads(0);
+        REQUIRE(load.sites > 0);
+        const auto again = observed.MeasureImmersedLoads(0);
+        CHECK(load.pressureForce == again.pressureForce);
+        CHECK(load.viscousForce == again.viscousForce);
+        const auto measured = domain.Diagnostics(settings, {2});
+        for (int d = 0; d < 3; ++d)
+            CHECK(measured[5 + d] == doctest::Approx(load.pressureForce[d] + load.viscousForce[d]));
+        CHECK_THROWS(observed.MeasureImmersedLoads(93));
+        CHECK(domain.Diagnostics(settings, {}) == before);
+    }
+    REQUIRE(observed.Advance(.001).accepted);
+    REQUIRE(control.Advance(.001).accepted);
+    CHECK(Active(observed) == Active(control));
+}
+
 TEST_CASE("Stationary reconstructed IBM preserves equilibrium across direct P1 and modal sweeps")
 {
     for (bool gas : {false, true})
@@ -364,6 +417,15 @@ TEST_CASE("Immersed normal stations select from the current solution on a fixed 
         CHECK(std::abs(rest.heatIntoWall) < 1e-11);
         REQUIRE(simulation.Advance(.001).accepted);
         auto &domain = simulation.GetDomain(0);
+        const auto idle = simulation.MeasureImmersedLoads();
+        // A version change on one rank must send every rank through the
+        // collective refresh, even with unchanged numerical values and time.
+        if (mpi.rank == 0)
+        {
+            auto write = domain.Dofs().CoupledField().Owned().Write();
+            (void)write;
+        }
+        CHECK(simulation.MeasureImmersedLoads().pressureForce == idle.pressureForce);
         {
             auto &owned = domain.Dofs().CoupledField().Owned();
             auto w = owned.Write();
