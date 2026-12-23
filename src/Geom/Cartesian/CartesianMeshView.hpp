@@ -152,6 +152,7 @@ namespace DNDS::Geom::Cartesian
 
         DNDS_HD_INLINE auto CellFaces(index cell) const { return cellFaces[cell]; }
         DNDS_HD_INLINE auto FaceCells(index face) const { return faceCells[face]; }
+        DNDS_HD_INLINE int GetFaceZone(index face) const { return faceInfo(face, 0).zone; }
         DNDS_HD_INLINE Runtime::RowSpan<const index> FacesOnBoxSide(index cell, unsigned side) const
         {
             DNDS_HD_assert(side < 2u * dim);
@@ -171,7 +172,7 @@ namespace DNDS::Geom::Cartesian
         {
             DNDS_HD_assert(cell >= 0 && cell < ownedCells && rawSlot >= 0 && rawSlot < index(CellFaces(cell).size()));
             const auto face = CellFaces(cell)[rawSlot];
-            return Incidence().CellIsFaceBack(cell, face, rowsize(rawSlot)) ? 0u : 1u;
+            return IncidenceParentSlot(FaceCells(face), cell, rowsize(rawSlot), periodic.Mask() != 0, cellFaceBits);
         }
         DNDS_HD_INLINE FaceParentMap FaceInParent(index face, unsigned parentSlot) const
         {

@@ -87,13 +87,17 @@ handles larger stencils, including 3D split sides. All paths read the same
 [active topology](CartesianFiniteVolume.md) and fixed-width
 [geometry tables](CartesianTreeMesh.md#storage-of-geometry-and-topology).
 
-The FP64 128-thread gas CTA evaluates Cartesian P2 and P3 modes in their
-original order, loading at most one additional mode and its first derivatives
-ahead. It uses the known face and local quadrature ordinal to find the
+On either mesh the FP64 128-thread 3D gas CTA retains the face and ordered
+numerical parents from coefficient staging. The same stencil selects the
+evaluation side and applies interface, boundary and periodic rules at each
+point. Cartesian P2 and P3 consume modes in their original order with at
+most one additional mode and its first derivatives loaded ahead. The
+Cartesian kernel uses the known face and local quadrature ordinal to find the
 parent patch, including on split sides and both occurrences of a periodic
 self-neighbor. A single tile of four aligned lanes on a stationary interior
 face shares the normal, penalty distance, Jacobian and parent basis origins.
-The leader uses the regular stencil. Every lane keeps its own quadrature
+The leader reads the stencil's routing, normal and penalty distance
+directly. Every lane keeps its own quadrature
 weight and point values. The four-lane shuffle finishes before any numerical
 failure can exit a lane. Boundary and routed interface faces, primitive
 diffusion, moving frames and other segment shapes evaluate their own records.

@@ -131,10 +131,16 @@ namespace DNDS::Cauchy::CUDA::Detail
         constexpr bool cachedModal = Fields::static_modes > 0 && std::is_same_v<Geometry, CartesianRHSGeometry<3>>;
         const auto sample = [&]()
         {
-            if constexpr (CartesianModal<Fields>)
-                if (fields.face != UnInitIndex)
-                    return fields.InteriorSample(iFace, iPoint);
-            return geometry.FaceSample(iFace, iPoint, !cachedModal || controls.frame.moving || controls.primitiveGradient);
+            const bool coordinates = !cachedModal || controls.frame.moving || controls.primitiveGradient;
+            if constexpr (CartesianModal<Fields> || std::is_same_v<Fields, ModalCTAOperands<Fields::static_modes>>)
+            {
+                if constexpr (CartesianModal<Fields>)
+                    if (fields.HasSharedGeometry())
+                        return fields.InteriorSample(iFace, iPoint);
+                return geometry.ResolvedFaceSample(fields.face, fields.parents, iPoint, coordinates);
+            }
+            else
+                return geometry.FaceSample(iFace, iPoint, coordinates);
         }();
         const auto &condition = geometry.conditions(sample.zoneSlot, 0);
         const bool internal = sample.other != UnInitIndex;
@@ -451,7 +457,7 @@ namespace DNDS::Cauchy::CUDA::Detail
         const real weight = [&]()
         {
             if constexpr (CartesianModal<Fields>)
-                if (fields.face != UnInitIndex)
+                if (fields.HasSharedGeometry())
                     return fields.InteriorWeight(geometry, sample.point);
             return geometry.FaceWeight(sample.face, sample.point);
         }();

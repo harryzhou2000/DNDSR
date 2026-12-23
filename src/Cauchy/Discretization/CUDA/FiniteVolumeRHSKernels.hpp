@@ -57,15 +57,23 @@ namespace DNDS::Cauchy::CUDA
             if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
                 return stencil.RHSFaceSample(face, stencil.EvaluationSide(face), iPoint, stencil.PenaltyDistance(face, iPoint), internalCoordinates);
             else
-            {
-                const auto parents = stencil.topology.FaceCells(face);
-                const int side = stencil.EvaluationSide(face, parents);
-                DNDS_HD_assert(side >= 0);
-                const auto location = stencil.quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center;
-                auto sample = stencil.FaceSampleWithParents(face, side, iPoint, parents, location, false, internalCoordinates);
+                return ResolvedFaceSample(face, stencil.topology.FaceCells(face), iPoint, internalCoordinates);
+        }
+        /// Keep the stencil's routing and quadrature rules when the face and
+        /// both parents have already been resolved by the caller.
+        template <class Parents>
+        DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord ResolvedFaceSample(index face, const Parents &parents, index iPoint,
+                                                                           bool internalCoordinates) const
+        {
+            const int side = stencil.EvaluationSide(face, parents);
+            DNDS_HD_assert(side >= 0);
+            const auto location = stencil.quadratureBoundaryValues ? FaceEvaluationLocation::Quadrature : FaceEvaluationLocation::Center;
+            auto sample = stencil.FaceSampleWithParents(face, side, iPoint, parents, location, false, internalCoordinates);
+            if constexpr (std::is_same_v<Stencil, FiniteVolumeStencilView>)
+                sample.viscousDistance = stencil.PenaltyDistance(face, iPoint);
+            else
                 sample.viscousDistance = stencil.metric.geometry.GetFacePenaltyDistance(face, iPoint, parents);
-                return sample;
-            }
+            return sample;
         }
         DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord FaceAnchor(index iAux) const
         {

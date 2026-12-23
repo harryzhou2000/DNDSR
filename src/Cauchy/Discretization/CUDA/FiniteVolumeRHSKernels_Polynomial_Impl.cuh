@@ -13,15 +13,6 @@ namespace DNDS::Cauchy::CUDA::Detail
     using RHSGeometryView = Runtime::ArrayView<const RHSGeometry, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
     using RHSParametersView = Runtime::ArrayView<const RHSKernelParameters, Runtime::AccessBoundsChecks, Runtime::FixedRows<1>>;
 
-    // The separate 128-thread instantiation can use a larger register
-    // budget in both the kernel and its point evaluator. A distinct operand
-    // type prevents device-link coalescing with the 512-thread catalog.
-    template <int Modes>
-    struct ModalCTAOperands : StagedFaceFields<5, Modes, 3>
-    {
-        using StagedFaceFields<5, Modes, 3>::StagedFaceFields;
-    };
-
     template <int Modes>
     void LaunchModalCTA128(const RHSFaceLaunch &launch);
 
@@ -144,8 +135,13 @@ namespace DNDS::Cauchy::CUDA::Detail
                 const auto parents = geometry.stencil.topology.FaceCells(face);
                 BindFaceStage(staged, bank, prepared.shape, ownSlot, parents[0], controls);
                 firstPoint = geometry.FaceBegin(face);
-                if constexpr (cartesianModal)
-                    staged.BindGeometry(geometry, controls, segment, package.tiles, face, parents, firstPoint);
+                if constexpr (MaxThreads == 128)
+                {
+                    staged.face = face;
+                    staged.parents = {parents[0], parents[1]};
+                    if constexpr (cartesianModal)
+                        staged.BindGeometry(geometry, controls, segment, package.tiles, firstPoint);
+                }
             }
             std::array<real, Components> total{}, totalLow{};
             index totalFallback = 0;

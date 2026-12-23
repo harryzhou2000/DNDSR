@@ -58,6 +58,21 @@ namespace DNDS::Geom
         Periodicity periodicInfo{};
     };
 
+    /// Resolve a canonical side directly from either mesh's native parent
+    /// row. Only repeated periodic parents need the original incidence bit.
+    template <class Parents, class SlotBits>
+    DNDS_HD_INLINE unsigned IncidenceParentSlot(const Parents &parents, index cell, rowsize slot,
+                                                bool periodic, const SlotBits &bits)
+    {
+        DNDS_HD_assert(parents[0] == cell || parents[1] == cell);
+        if (parents[0] == cell && parents[1] == cell)
+        {
+            DNDS_HD_assert(periodic && slot >= 0);
+            return bool(bits(cell, slot)) ? 1u : 0u;
+        }
+        return parents[0] == cell ? 0u : 1u;
+    }
+
     /** @brief Minimal borrowed cell/face incidence data for numerical kernels.
      * @details MeshReadAccess retains every allocation. This projection neither
      * copies topology nor adds a solver-private mapping. Preserve the actual
@@ -94,14 +109,7 @@ namespace DNDS::Geom
         DNDS_HD_INLINE int GetFaceZone(index iFace) const { return faceInfo(iFace, 0).zone; }
         DNDS_HD_INLINE bool CellIsFaceBack(index iCell, index iFace, rowsize slot) const
         {
-            const auto cells = FaceCells(iFace);
-            DNDS_HD_assert(cells[0] == iCell || cells[1] == iCell);
-            if (cells[0] == iCell && cells[1] == iCell)
-            {
-                DNDS_HD_assert(periodic && slot >= 0);
-                return !bool(cellFaceBits(iCell, slot));
-            }
-            return cells[0] == iCell;
+            return IncidenceParentSlot(FaceCells(iFace), iCell, slot, periodic, cellFaceBits) == 0;
         }
         DNDS_HD_INLINE index CellFaceOther(index iCell, index iFace, rowsize slot) const
         {

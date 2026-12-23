@@ -122,7 +122,10 @@ identify half-scale tangential patches in geometric axis-bit order.
 The raw queries include `CellFaces`, `FacesOnBoxSide`, `FaceCells`, `OtherCell`,
 `FaceInCell`, `CellKey`, `IntegrationFaceKey`, `CellCenter`, `CellVolume`,
 `FaceGeometry` and `BoxSideGeometry`. These perform local bounded work, with
-no tree traversal, dynamic allocation or MPI. `Incidence()` projects the same
+no tree traversal, dynamic allocation or MPI. `GetFaceZone` and
+`FaceParentSlot` read the compact tables directly. Both mesh kinds use
+the same side-selection rule, including the original slot bit when a
+periodic face has identical parents. `Incidence()` projects the same
 buffers into the existing `Geom::CellFaceIncidenceView`, with configured root
 BC zones, internal-face zones and optional periodic incidence bits. Those bits
 occupy one byte per owned incidence only when a periodic policy is enabled;

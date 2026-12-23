@@ -22,7 +22,6 @@ namespace DNDS::CFV
             all = all && flag != 0;
         }
         DNDS_check_throw_info(all == activeFaces.allLocalActive, "Cartesian activity summary is stale");
-        const auto material = mesh.Incidence();
         for (index cell = 0; cell < mesh.ownedCells; ++cell)
         {
             const auto raw = mesh.CellFaces(cell);
@@ -36,7 +35,7 @@ namespace DNDS::CFV
                                       "Cartesian active face or slot mismatch");
                 const auto parents = mesh.FaceCells(face);
                 DNDS_check_throw_info(parents[item.back ? 0 : 1] == cell &&
-                                          item.back == material.CellIsFaceBack(cell, face, rowsize(slot)),
+                                          item.back == (mesh.FaceParentSlot(cell, slot) == 0),
                                       "Cartesian active face changed parent side");
                 const auto other = parents[item.back ? 1 : 0];
                 DNDS_check_throw_info(other == UnInitIndex || (other >= 0 && other < index(mesh.cellKeys.RowCount())),
@@ -45,11 +44,11 @@ namespace DNDS::CFV
                 DNDS_check_throw_info(item.neighbor == (live ? other : UnInitIndex),
                                       "Cartesian active neighbor mismatch");
                 if (live)
-                    DNDS_check_throw_info(item.kind == Kind::Neighbor && item.zone == material.GetFaceZone(face),
+                    DNDS_check_throw_info(item.kind == Kind::Neighbor && item.zone == mesh.GetFaceZone(face),
                                           "Cartesian active interior has a boundary role");
                 else if (other == UnInitIndex)
                     DNDS_check_throw_info(item.kind == Kind::PhysicalBoundary &&
-                                              item.zone == material.GetFaceZone(face),
+                                              item.zone == mesh.GetFaceZone(face),
                                           "Cartesian exterior boundary role or zone mismatch");
                 else
                     DNDS_check_throw_info((item.kind == Kind::PhysicalSolid || (allowOversetHoles && item.kind == Kind::OversetHole)) && item.zone > 0,
@@ -186,7 +185,7 @@ namespace DNDS::CFV
                     // Geom INTERNAL_ZONE (-1) is not a periodic-BC declaration.
                     // Only a one-parent boundary face carries a BC code here.
                     DNDS_check_throw_info(mesh.FaceCells(face)[1] != UnInitIndex ||
-                                              !Geom::FaceIDIsPeriodic(mesh.Incidence().GetFaceZone(face)),
+                                              !Geom::FaceIDIsPeriodic(mesh.GetFaceZone(face)),
                                           "Cartesian FV requires canonical periodic topology before periodic faces can be admitted");
                     DNDS_check_throw_info(RepresentableWeights(mesh.FaceJacobian(face), faceWeights),
                                           "Cartesian FV face has unrepresentable mapped quadrature weights");

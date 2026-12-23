@@ -9,58 +9,60 @@ namespace DNDS::Cauchy::CUDA::Detail
     /// segment can also share the constant part of its quadrature records.
     /// All shuffles finish before a numerical failure can retire a lane.
     template <int Modes>
-    struct CartesianModalCTAOperands : StagedFaceFields<5, Modes, 3>
+    struct CartesianModalCTAOperands : ModalCTAOperands<Modes>
     {
-        using StagedFaceFields<5, Modes, 3>::StagedFaceFields;
+        using ModalCTAOperands<Modes>::ModalCTAOperands;
+        using ModalCTAOperands<Modes>::face;
+        using ModalCTAOperands<Modes>::parents;
         using Geometry = CartesianRHSGeometry<3>;
 
         struct Header
         {
-            index column, row[2];
+            index column;
+            // Six sides, five patch choices per side and four points.
+            // These are small basis-table offsets, independent of mesh IDs.
+            int row[2];
             int zoneSlot, zoneId;
             real normal[3], distance, jacobian, inverseScale[2];
         };
 
-        // A disabled header falls back before reading any other member.
-        index face = UnInitIndex, first;
-        std::array<index, 2> cells;
+        index first = UnInitIndex;
         Header shared;
+        DNDS_HD_INLINE bool HasSharedGeometry() const { return first != UnInitIndex; }
 
         __device__ __forceinline__ void BindGeometry(const Geometry &g, const RHSKernelControls &controls,
-                                                     const RHSFaceSegment &segment, int tiles, index faceId,
-                                                     const std::array<index, 2> &parents, index begin)
+                                                     const RHSFaceSegment &segment, int tiles, index begin)
         {
             // Alignment by four implies containment in one warp. These tests
             // depend only on the segment, so every lane in the mask joins.
             if (tiles != 1 || segment.points != 4 || segment.lanes != 4 || (segment.firstLane & 3) ||
                 segment.firstLane + 4 > int(blockDim.x) || controls.frame.moving || controls.primitiveGradient ||
                 parents[0] == UnInitIndex || parents[1] == UnInitIndex ||
-                g.stencil.routing(faceId, 0).internalInterfaceSide >= 0 || !g.hasBasis)
+                g.stencil.routing(face, 0).internalInterfaceSide >= 0 || !g.hasBasis)
                 return;
 
-            face = faceId;
             first = begin;
-            cells = parents;
             Header source{};
             if (int(threadIdx.x) == segment.firstLane)
             {
-                // The regular stencil owns orientation, routing and the
-                // penalty rule. Cartesian periodic images only translate.
-                const auto sample = g.FaceSample(segment.auxiliaryFace, first, false);
-                DNDS_HD_assert(sample.side == 0 && !sample.changesFrame && sample.other == parents[1]);
-                source.column = sample.jacobianColumn;
-                source.zoneSlot = sample.zoneSlot;
-                source.zoneId = sample.zoneId;
+                // Staging resolved both active parents. Reuse the canonical
+                // side and the stencil's normal and penalty operations.
+                const auto &route = g.stencil.routing(face, 0);
+                DNDS_HD_assert(g.stencil.EvaluationSide(face, parents) == 0 && !g.stencil.metric.periodic.Rotates(face));
+                source.column = g.stencil.columns(face, 0);
+                source.zoneSlot = route.zoneSlot;
+                source.zoneId = route.zone;
+                const auto normal = g.stencil.FluxFaceNormal(face, 0);
                 for (int d = 0; d < 3; ++d)
-                    source.normal[d] = sample.normal[d];
-                source.distance = sample.viscousDistance;
+                    source.normal[d] = normal[d];
+                source.distance = g.stencil.metric.geometry.GetFacePenaltyDistance(face, first, parents);
                 source.jacobian = g.stencil.metric.geometry.mesh.FaceJacobian(face);
                 DNDS_HD_assert(g.basis.facePoints == 4 && g.basis.modes == Modes &&
                                g.basis.cachedDerivatives >= (controls.viscous ? 4 : 1));
                 for (int side = 0; side < 2; ++side)
                 {
                     DNDS_HD_assert(g.basis.IsActive(parents[side]));
-                    source.row[side] = g.basis.CachedFaceRow(parents[side], face, 0, side);
+                    source.row[side] = int(g.basis.CachedFaceRow(parents[side], face, 0, side));
                     source.inverseScale[side] = 2 / g.basis.mesh.CellSide(parents[side]);
                 }
             }
@@ -84,8 +86,8 @@ namespace DNDS::Cauchy::CUDA::Detail
         DNDS_HD_INLINE FiniteVolumeDetail::SampleRecord InteriorSample(index auxiliary, index point) const
         {
             FiniteVolumeDetail::SampleRecord sample{};
-            sample.cell = cells[0];
-            sample.other = cells[1];
+            sample.cell = parents[0];
+            sample.other = parents[1];
             sample.face = face;
             sample.point = point;
             sample.side = 0;

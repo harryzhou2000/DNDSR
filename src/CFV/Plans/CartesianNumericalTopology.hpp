@@ -69,12 +69,12 @@ namespace DNDS::CFV
                 return row[slot];
             }
             DNDS_HD_assert(slot >= 0 && slot < FaceCount(cell));
-            const auto raw = mesh.Incidence();
             const auto face = mesh.CellFaces(cell)[slot];
-            const auto other = raw.CellFaceOther(cell, face, rowsize(slot));
-            return {face, other, rowsize(slot), raw.GetFaceZone(face),
+            const auto parent = mesh.FaceParentSlot(cell, slot);
+            const auto other = mesh.FaceCells(face)[1 - parent];
+            return {face, other, rowsize(slot), mesh.GetFaceZone(face),
                     other == UnInitIndex ? Geom::TreeOverset::ActiveFaceKind::PhysicalBoundary : Geom::TreeOverset::ActiveFaceKind::Neighbor,
-                    raw.CellIsFaceBack(cell, face, rowsize(slot))};
+                    parent == 0};
         }
         DNDS_HD_INLINE Geom::TreeOverset::ActiveFaceIncidence Incidence(index cell, index face, index slot) const
         {

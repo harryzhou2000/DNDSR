@@ -21,7 +21,7 @@ namespace DNDS::Cauchy
         DNDS_HD_INLINE auto Incidence(index cell, rowsize slot) const { return numerical.FaceInfo(cell, slot); }
         DNDS_HD_INLINE index CellFaceOther(index cell, index face, rowsize slot) const { return numerical.Other(cell, face, slot); }
         DNDS_HD_INLINE bool CellIsFaceBack(index cell, index face, rowsize slot) const { return numerical.Back(cell, face, slot); }
-        DNDS_HD_INLINE int GetFaceZone(index face) const { return numerical.mesh.Incidence().GetFaceZone(face); }
+        DNDS_HD_INLINE int GetFaceZone(index face) const { return numerical.mesh.GetFaceZone(face); }
         DNDS_HD_INLINE bool IsPeriodic() const { return numerical.mesh.periodic.Mask() != 0; }
     };
 

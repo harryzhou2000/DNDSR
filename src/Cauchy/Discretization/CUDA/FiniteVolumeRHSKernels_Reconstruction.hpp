@@ -7,6 +7,8 @@
 namespace DNDS::Cauchy::CUDA::Detail
 {
     template <int Modes>
+    struct ModalCTAOperands;
+    template <int Modes>
     struct CartesianModalCTAOperands;
 
     template <class Fields>
@@ -194,7 +196,7 @@ namespace DNDS::Cauchy::CUDA::Detail
                     }
                     else if constexpr (pipeline)
                     {
-                        if (fields.face != UnInitIndex)
+                        if (fields.HasSharedGeometry())
                             return fields.InteriorBasis(geometry, sample.point, side);
                         const index ordinal = sample.point - sample.face * geometry.basis.facePoints;
                         return geometry.basis.PrepareLocalFaceRow(iCell, sample.face, ordinal, side, derivatives);

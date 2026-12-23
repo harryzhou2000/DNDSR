@@ -2,6 +2,7 @@
 
 #include "Cauchy/Discretization/CUDA/FiniteVolumeRHSKernels_Inputs.hpp"
 #include "DNDS/Core/Span.hpp"
+#include <array>
 
 namespace DNDS::Cauchy::CUDA::Detail
 {
@@ -59,6 +60,20 @@ namespace DNDS::Cauchy::CUDA::Detail
 
     template <int C, int M, int D>
     using StagedFaceFields = StaticFaceOperands<C, M, D, StagedFaceField>;
+
+    // The separate 128-thread instantiation can use a larger register
+    // budget in both the kernel and its point evaluator. A distinct operand
+    // type prevents device-link coalescing with the 512-thread catalog.
+    template <int Modes>
+    struct ModalCTAOperands : StagedFaceFields<5, Modes, 3>
+    {
+        using StagedFaceFields<5, Modes, 3>::StagedFaceFields;
+
+        // Both meshes resolve the canonical parent pair during staging.
+        // Keep it for each quadrature point, including routed interfaces.
+        index face = UnInitIndex;
+        std::array<index, 2> parents{UnInitIndex, UnInitIndex};
+    };
 
     template <int C, int M, int D>
     __device__ const real *FaceStageSource(const RHSShapeFields<C, M, D> &fields, const RHSKernelControls &controls,

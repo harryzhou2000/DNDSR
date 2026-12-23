@@ -48,6 +48,7 @@ namespace
         const auto owner = DisplacementMesh<dim>(periodic, largeTranslation);
         const auto read = owner.AcquireRead();
         const auto mesh = read.View();
+        const auto generic = mesh.Incidence();
         I whole = 0, split = 0, positive = 0, negative = 0, self = 0;
         for (I cell = 0; cell < mesh.ownedCells; ++cell)
         {
@@ -57,6 +58,9 @@ namespace
             {
                 const auto face = mesh.CellFaces(cell)[slot];
                 const unsigned parent = mesh.FaceParentSlot(cell, slot);
+                CHECK(mesh.GetFaceZone(face) == generic.GetFaceZone(face));
+                CHECK((parent == 0) == generic.CellIsFaceBack(cell, face, DNDS::rowsize(slot)));
+                CHECK(mesh.FaceCells(face)[1 - parent] == generic.CellFaceOther(cell, face, DNDS::rowsize(slot)));
                 const auto patch = mesh.IntegrationFaceKey(face);
                 // Derive patch and cell centers separately from lattice keys,
                 // in normalized root coordinates. The periodic lower-plane
