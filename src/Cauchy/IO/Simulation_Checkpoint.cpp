@@ -239,8 +239,10 @@ namespace DNDS::Cauchy
         serializer.CloseFile();
         MPI::LocalStage(control, [&]
                         {
-            if (_config.Domains().front().settings.immersedWall.enabled)
-                DNDS_check_throw_info(_awaitingImmersedRestart && resume && _time == time, "prepare the immersed checkpoint geometry at the accepted time before resuming");
+            const auto &immersed = _config.Domains().front().settings.immersedWall;
+            if (immersed.enabled)
+                DNDS_check_throw_info(_awaitingImmersedRestart && (resume || immersed.Stationary()) && _time == time,
+                                      "prepare the immersed checkpoint geometry at the accepted time before resuming");
             DNDS_check_throw_info(!_awaitingOversetRestart || !history.empty(),"missing overset restart history");
             if (!history.empty())
             {

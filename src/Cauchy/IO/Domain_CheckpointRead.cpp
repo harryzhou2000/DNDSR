@@ -205,7 +205,7 @@ namespace DNDS::Cauchy
                                           (exactInternal || !resolved.contains("domains") ? CompatibleEquationMetadata(metadata.value("flow", Json())) == CompatibleEquationMetadata(EquationMetadata(_problem.equation))
                                                                                           : EquationStateIdentity(metadata.value("flow", Json())) == EquationStateIdentity(EquationMetadata(_problem.equation))) &&
                                           (freshMeans || !metadata.contains("update_policy") || metadata.at("update_policy") == UpdatePolicyMetadata())));
-        valid = valid && CompatibleFrame(metadata, _problem.finiteVolume, std::isfinite(time) ? time : 0);
+        valid = valid && CompatibleFrame(metadata, _problem.finiteVolume, std::isfinite(time) ? time : 0, meansOnly);
         valid = valid && (!limitedVRHistory || ((reconstruction || reconstructionArchive) && limitedVRHistory->RowCount() == ids.RowCount() &&
                                                 !limitedVRHistory->Layout().IsVariable() && (limitedVRHistory->Layout().Width() == 2 || limitedVRHistory->Layout().Width() == 3)));
         valid = valid && (meansOnly || version < 4 || (metadata.is_object() && metadata.value("limited_vr_history", false) == bool(limitedVRHistory) && (!limitedVRHistory || metadata.value("limited_vr_history_schema", 0) == 1)));

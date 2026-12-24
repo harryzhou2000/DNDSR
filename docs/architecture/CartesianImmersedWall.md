@@ -393,6 +393,10 @@ restart restores the writer’s tree cuts unless `mesh.repartition` is
 selected. Other rank counts read an even SFC partition. Revisions,
 surface fingerprints and sampled kinematics guard against using a
 different body or law. Callback functions are never serialized.
+For a stationary wall, `--restart-mode meansOnly` can start a new
+numerical configuration from the saved cell averages on that same mesh
+and at the accepted clock. The solver rebuilds the immersed reconstruction
+constraints for the requested degree.
 
 `Simulation::MeasureImmersedLoads()` integrates pressure and symmetric
 viscous stress on the physical surface and reports the moment about

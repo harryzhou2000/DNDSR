@@ -23,6 +23,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         {
             cart["wall"].erase("distribution");
             cart["wall"].erase("repartition");
+            cart["wall"].erase("requireInteriorFaceVisibility");
         }
     }
 
@@ -370,7 +371,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         }
         return result;
     }
-    bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time)
+    bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time, bool meansOnly)
     {
         if (!metadata.is_object() || !metadata.contains("frame"))
             return !fv.Motion().At(0).moving && !fv.PreparedGeometry().Immersed();
@@ -383,11 +384,14 @@ namespace DNDS::Cauchy::CheckpointMetadata
             for (auto *frame : {&expected, &stored})
                 if (frame->contains("immersedSizing"))
                     NormalizeCartesianInput(frame->at("immersedSizing").at("cartesian"));
+            // Stationary means-only loads build new reconstruction operators.
+            // The wall geometry, kinematics and immersed method still match.
+            const bool rebuildConstraints = meansOnly && fv.Settings().immersedWall.Stationary();
             // Legacy immersed checkpoints always used the projected fit.
             if (expected.contains("immersed") &&
                 (stored.value("immersedMethod", std::string("projected")) != expected["immersedMethod"] ||
                  stored.contains("immersedConstraints") != expected.contains("immersedConstraints") ||
-                 (stored.contains("immersedConstraints") &&
+                 (!rebuildConstraints && stored.contains("immersedConstraints") &&
                   nlohmann::json(stored.at("immersedConstraints")) != nlohmann::json(expected.at("immersedConstraints")))))
                 return false;
             if (stored.contains("immersedSizing") != expected.contains("immersedSizing") ||

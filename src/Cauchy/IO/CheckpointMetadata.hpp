@@ -47,7 +47,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
     nlohmann::json CompatibleConfig(Json config, CheckpointLoadMode mode = CheckpointLoadMode::Resume);
     Json EquationMetadata(const EquationSystem &equation);
     Json FrameMetadata(const FiniteVolume &fv, real time);
-    bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time);
+    bool CompatibleFrame(const Json &metadata, const FiniteVolume &fv, real time, bool meansOnly);
     index StoredRows(const Serializer::SerializerBaseSSP &serializer, const std::string &name);
     std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv, bool fullLeaves = false);
     Runtime::Array<index> CellIds(const Domain &domain, bool fullLeaves = false);

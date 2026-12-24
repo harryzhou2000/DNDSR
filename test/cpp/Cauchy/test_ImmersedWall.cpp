@@ -214,6 +214,8 @@ TEST_CASE("A fixed imported reentrant wall uses the final tree certificates and 
     mesh.wall.maximumFacetsPerRound = 3;
     // The two fluid centers above the concave opening are connected,
     // yet one path to an off-center face site crosses the corner twice.
+    CHECK_NOTHROW(C::Simulation(Config(s), mpi.comm));
+    mesh.wall.requireInteriorFaceVisibility = true;
     CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
     mesh.wall.bodies.front().size *= .5;
     C::Simulation fixed(Config(s), mpi.comm);
@@ -1617,6 +1619,9 @@ TEST_CASE("Stationary steady IBM applies steering and writes fields at a correct
         const auto outcome = simulation.Advance(1);
         output.FlushPending();
         REQUIRE(outcome.accepted);
+        const auto token = C::OutputPlan::InternalToken(1, 0, 1) + "-live2";
+        const C::OutputPlan plan(config.Output(), 1);
+        const auto checkpoint = plan.InternalCheckpointPath(0, token);
         if (mpi.rank == 0)
         {
             const auto updates = control.RecentUpdates();
@@ -1627,10 +1632,22 @@ TEST_CASE("Stationary steady IBM applies steering and writes fields at a correct
                 CHECK(entry.at("appliedIteration") == 1);
             }
             CHECK(control.CurrentConfiguration().at("domains").at(0).at("settings").at("implicit").at("iterations") == 2);
-            const auto token = C::OutputPlan::InternalToken(1, 0, 1) + "-live2";
-            const C::OutputPlan plan(config.Output(), 1);
-            CHECK(std::filesystem::is_regular_file(plan.InternalCheckpointPath(0, token)));
+            CHECK(std::filesystem::is_regular_file(checkpoint));
             CHECK(std::filesystem::is_regular_file(plan.VisualizationPrefix(0, token) + ".vtkhdf"));
+        }
+        if (!exact)
+        {
+            auto continued = settings;
+            continued.numerics.reconstruction = "variational";
+            continued.numerics.cfv.maxOrder = 2;
+            continued.numerics.cfv.intOrder = 3;
+            const auto selected = C::Simulation::ResolveRestartConfiguration(Config(continued, "esdirk3"), checkpoint, mpi.comm);
+            C::Simulation replay(selected, mpi.comm, C::Simulation::RestartGeometryFactory(selected, checkpoint, mpi.comm));
+            CHECK_THROWS(replay.ReadCheckpoint(checkpoint));
+            REQUIRE_NOTHROW(replay.ReadCheckpoint(checkpoint, C::CheckpointLoadMode::MeansOnly));
+            CHECK(replay.Time() == 0);
+            CHECK(replay.Step() == 0);
+            REQUIRE(replay.Advance(.001).accepted);
         }
     }
     MPI_Barrier(mpi.comm);
