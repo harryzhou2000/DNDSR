@@ -265,11 +265,11 @@ namespace DNDS::Cauchy
         }
         static CFV::FiniteVolumePlan PrepareMetrics(const PreparedDomainGeometry &geometry,
                                                     const DomainSettings &settings, const EquationSystem &equation,
-                                                    Diagnostics::SetupProgress progress)
+                                                    Diagnostics::SetupProgress progress,
+                                                    std::shared_ptr<const CFV::ImmersedConstraints> immersed)
         {
             auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
-            if (settings.immersedWall.Reconstructed())
-                options.immersed = ImmersedWall::Constraints(geometry, settings);
+            options.immersed = std::move(immersed);
             if (options.wallDistance)
             {
                 options.wallDistance->externalSampling = geometry.ExternalWallSampling();
@@ -361,11 +361,12 @@ namespace DNDS::Cauchy
             return *fixedFlowThermalBounds;
         }
         Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics,
-             Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics = {},
-             std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction = {})
+             Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics,
+             std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
+             std::shared_ptr<const CFV::ImmersedConstraints> immersed)
             : geometry(std::move(source)), settings(std::move(controls)), equation(std::move(physics)), boundaryPoint(equation), motion(settings.motion, settings.mesh.dimension), flux(Riemann::RiemannFlux::Resolve(settings.numerics.flux)),
               fluxPolicy(FiniteVolumeDetail::ResolveFluxKernelPolicy(settings, flux)),
-              boundary(settings.boundaries, equation), metrics(preparedMetrics ? std::move(*preparedMetrics) : PrepareMetrics(geometry, settings, equation, progress)),
+              boundary(settings.boundaries, equation), metrics(preparedMetrics ? std::move(*preparedMetrics) : PrepareMetrics(geometry, settings, equation, progress, std::move(immersed))),
               // Only the variational family owns Taylor bases, reconstruction
               // matrices and modal coefficient storage. Direct P0/P1 consume
               // means or physical gradients without a compatibility plan.

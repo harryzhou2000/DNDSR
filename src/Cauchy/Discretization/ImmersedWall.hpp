@@ -51,9 +51,16 @@ namespace DNDS::Cauchy
         std::optional<Geom::Cartesian::StationaryWallSupport> stationary;
         real finest, viscosity, maximumTravel;
         bool HasZone(int zone) const;
-        static std::shared_ptr<const CFV::ImmersedConstraints> Constraints(const PreparedDomainGeometry &geometry,
-                                                                           const DomainSettings &settings);
-        static Array PrepareFaceSites(const FiniteVolume &volume, bool centers = false);
+        struct ProjectionCache;
+        struct ProjectionPreparation
+        {
+            std::shared_ptr<const CFV::ImmersedConstraints> constraints;
+            std::shared_ptr<ProjectionCache> cache;
+            /// Local counts of evaluated and reused imported-wall projections.
+            std::pair<size_t, size_t> Counts() const;
+        };
+        static ProjectionPreparation PrepareConstraints(const PreparedDomainGeometry &geometry, const DomainSettings &settings);
+        static Array PrepareFaceSites(const FiniteVolume &volume, const CFV::ImmersedConstraints &constraints, bool centers = false);
         std::vector<Stage> At(real time, const Context &context) const;
         void CheckSupport(const std::vector<Stage> &poses, size_t body, const CFV::ImmersedSite &site) const;
         static Geom::Cartesian::SourceMotion PassiveMotion(const DomainSettings &settings, real begin, real end);

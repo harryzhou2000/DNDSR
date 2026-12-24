@@ -3,11 +3,66 @@
 #include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include <mutex>
+#include <unordered_map>
 
 namespace DNDS::Cauchy
 {
-    std::shared_ptr<const CFV::ImmersedConstraints> ImmersedWall::Constraints(const PreparedDomainGeometry &geometry,
-                                                                              const DomainSettings &settings)
+    struct ImmersedWall::ProjectionCache
+    {
+        // Visibility depends on the fluid owner, including the owner-foot
+        // fallback. Key exact operands so that distinct quadrature rules
+        // and face center evaluations cannot alias by face ID or tolerance.
+        using Key = std::pair<int, std::array<real, 7>>;
+        struct Hash
+        {
+            size_t operator()(const Key &key) const
+            {
+                size_t hash = std::hash<int>{}(key.first);
+                for (const real x : key.second)
+                    hash ^= std::hash<real>{}(x) + size_t(0x9e3779b9u) + (hash << 6) + (hash >> 2);
+                return hash;
+            }
+        };
+        struct Shard
+        {
+            std::mutex mutex;
+            std::unordered_map<Key, CFV::ImmersedSample, Hash> sites;
+            size_t reused = 0;
+        };
+        std::array<Shard, 64> shards;
+
+        CFV::ImmersedSample Project(const Geom::Cartesian::StationaryWallSupport &wall, int zone,
+                                    const Geom::tPoint &point, const Geom::tPoint &owner, real h)
+        {
+            const Key key{zone, {point[0], point[1], point[2], owner[0], owner[1], owner[2], h}};
+            auto &shard = shards[Hash{}(key) % shards.size()];
+            std::lock_guard<std::mutex> guard(shard.mutex);
+            if (auto it = shard.sites.find(key); it != shard.sites.end())
+            {
+                ++shard.reused;
+                return it->second;
+            }
+            const auto site = wall.Project(point, 2 * h, owner);
+            return shard.sites.emplace(key, CFV::ImmersedSample{site.point, site.normal}).first->second;
+        }
+    };
+
+    std::pair<size_t, size_t> ImmersedWall::ProjectionPreparation::Counts() const
+    {
+        std::pair<size_t, size_t> result{};
+        if (cache)
+            for (auto &shard : cache->shards)
+            {
+                std::lock_guard<std::mutex> guard(shard.mutex);
+                result.first += shard.sites.size();
+                result.second += shard.reused;
+            }
+        return result;
+    }
+
+    ImmersedWall::ProjectionPreparation ImmersedWall::PrepareConstraints(const PreparedDomainGeometry &geometry,
+                                                                         const DomainSettings &settings)
     {
         const auto wall = geometry.Immersed();
         DNDS_check_throw_info(wall && settings.immersedWall.Reconstructed() && settings.immersedWall.Stationary(),
@@ -34,11 +89,16 @@ namespace DNDS::Cauchy
             if (!wall->stationary)
                 balls.emplace(zone, body.surface.BoundingBall({}));
         }
-        result->project = [wall, balls = std::move(balls)](int zone, const Geom::tPoint &x,
-                                                           const Geom::tPoint &owner, real h) -> CFV::ImmersedSample
+        auto cache = wall->stationary ? std::make_shared<ProjectionCache>() : nullptr;
+        // Metrics can outlive this setup call. Keep only the projection
+        // policy there. Setup owns the temporary cache until all consumers finish.
+        result->project = [wall, cache = std::weak_ptr<ProjectionCache>(cache), balls = std::move(balls)](int zone, const Geom::tPoint &x,
+                                                                                                          const Geom::tPoint &owner, real h) -> CFV::ImmersedSample
         {
             if (wall->stationary)
             {
+                if (const auto prepared = cache.lock())
+                    return prepared->Project(*wall->stationary, zone, x, owner, h);
                 const auto b = wall->stationary->Project(x, 2 * h, owner);
                 return {b.point, b.normal};
             }
@@ -56,15 +116,14 @@ namespace DNDS::Cauchy
                                   "unresolved analytical wall projection, refine the wall band");
             return {point, normal};
         };
-        return result;
+        return {std::move(result), std::move(cache)};
     }
 
-    ImmersedWall::Array ImmersedWall::PrepareFaceSites(const FiniteVolume &volume, bool centers)
+    ImmersedWall::Array ImmersedWall::PrepareFaceSites(const FiniteVolume &volume, const CFV::ImmersedConstraints &constraints, bool centers)
     {
         const auto &geometry = volume.PreparedGeometry();
         const auto &settings = volume.Settings();
         const bool modal = settings.numerics.reconstruction == "variational";
-        const auto constraints = Constraints(geometry, settings);
         Array result;
         volume.Metrics().Communication()->LocalStage([&]
                                                      {
@@ -89,17 +148,17 @@ namespace DNDS::Cauchy
                         auto out = view.Row(i);
                         std::fill_n(out,ShiftedWall::Width,0.);
                         out[ShiftedWall::Law] = -1;
-                        const auto found = constraints->zones.find(row.zone);
-                        if (found==constraints->zones.end()) return;
+                        const auto found = constraints.zones.find(row.zone);
+                        if (found==constraints.zones.end()) return;
                         const auto &bc = found->second;
                         const auto leaf = source.numbering->CellToLeaf(row.cell);
                         const auto x = mesh.CellCenter(leaf);
                         const real h = mesh.CellSide(leaf);
                         Geom::tPoint center = Geom::tPoint::Zero();
                         std::copy_n(x.begin(),dim,center.data());
-                        const auto sample = constraints->project(row.zone,Geom::tPointConstMap(row.point.data()),center,h);
+                        const auto sample = constraints.project(row.zone,Geom::tPointConstMap(row.point.data()),center,h);
                         out[ShiftedWall::Law] = int(bc.law);
-                        out[ShiftedWall::Gamma] = constraints->gamma;
+                        out[ShiftedWall::Gamma] = constraints.gamma;
                         out[ShiftedWall::RT] = bc.gasConstantTimesTemperature;
                         std::copy_n(sample.normal.data(),3,out+ShiftedWall::Normal);
                         const auto &b = sample.point;

@@ -160,8 +160,12 @@ namespace DNDS::Cauchy
         if (geometry.IsCartesian())
             geometry = preparedMetrics ? geometry.WithCartesianNumbering(preparedMetrics->CartesianNumbering())
                                        : geometry.PrepareNumericalSpace();
+        ImmersedWall::ProjectionPreparation immersed;
+        if (settings.immersedWall.Reconstructed())
+            R::CommunicationDetail::LocalStage(geometry.Communicator(), settings.implicit.collectiveChecks, [&]
+                                               { immersed = ImmersedWall::PrepareConstraints(geometry, settings); }, "invalid stationary immersed projection setup");
         auto data = std::make_shared<Data>(std::move(geometry), ResolveSweepOrdering(settings), equation, progress,
-                                           std::move(preparedMetrics), std::move(preparedReconstruction));
+                                           std::move(preparedMetrics), std::move(preparedReconstruction), immersed.constraints);
         if (equation.HasRANS())
         {
             auto setupStage = progress.Stage("FV/RANS-geometry");
@@ -200,11 +204,17 @@ namespace DNDS::Cauchy
         if (settings.immersedWall.Reconstructed())
         {
             auto stage = progress.Stage("FV/immersed-reconstruction");
-            data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data)));
+            data->shiftedWallSites.emplace(ImmersedWall::PrepareFaceSites(FiniteVolume(data), *immersed.constraints));
             if (equation.HasRANS())
                 data->shiftedWallCenters.emplace(settings.numerics.reconstruction == "variational"
-                                                     ? ImmersedWall::PrepareFaceSites(FiniteVolume(data), true)
+                                                     ? ImmersedWall::PrepareFaceSites(FiniteVolume(data), *immersed.constraints, true)
                                                      : *data->shiftedWallSites);
+            if (immersed.cache)
+            {
+                const auto [evaluated, reused] = immersed.Counts();
+                auto projections = progress.Stage("FV/IBM-projection-reuse", fmt::format("local evaluated {}, reused {}", evaluated, reused));
+                immersed.cache.reset();
+            }
             data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
             if (settings.numerics.wallModel.search.enabled)
                 data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));

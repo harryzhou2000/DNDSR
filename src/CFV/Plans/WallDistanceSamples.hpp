@@ -70,7 +70,8 @@ namespace DNDS::CFV
     };
 
     /// Frozen physical IBM source and rank-local side predicate. The predicate
-    /// is called only for points in an owned material leaf and does no MPI.
+    /// is called concurrently for points in owned material leaves. It must
+    /// be read-only and use no MPI.
     struct ImmersedWallDistanceSource
     {
         struct Sphere

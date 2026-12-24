@@ -240,8 +240,8 @@ namespace DNDS::Geom
             Tree QuerySupport(const Directory &prefix, const Tree &witnesses, const std::vector<tPoint> &points)
             {
                 std::vector<Node> boxes(points.size());
-                for (size_t i = 0; i < points.size(); ++i)
-                {
+                OMP::ForSetupRows(0, index(points.size()), [&](index i)
+                                  {
                     const auto &point = points[i];
                     real bound = infinity;
                     auto visit = [&](index id, real &b)
@@ -255,8 +255,7 @@ namespace DNDS::Geom
                     {
                         box.box.lower[axis] = std::nextafter(point[axis] - radius, -infinity);
                         box.box.upper[axis] = Up(point[axis] + radius);
-                    }
-                }
+                    } });
                 return Tree(boxes);
             }
 

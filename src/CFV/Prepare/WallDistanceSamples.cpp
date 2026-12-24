@@ -6,10 +6,12 @@
 #include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include <map>
 #include "DNDS/Core/IndexBounds.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include <limits>
+#include <unordered_map>
 
 namespace DNDS::CFV
 {
@@ -165,9 +167,94 @@ namespace DNDS::CFV
                 options.externalSampling->report(counts);
         }
 
-        // Physical IBM sampling is collective and runs once at setup. The
-        // local side predicate only sees prepared support on owned material
-        // leaves. Solid-side sites use their active parent's positive scale.
+        // Bounded scratch for the Cartesian sample census. Workers classify
+        // disjoint rows and then deduplicate disjoint coordinate shards.
+        // Commit IDs in first-occurrence order, independent of the team.
+        class ImmersedSampleCensus
+        {
+            using Key = std::array<real, 3>;
+            struct Hash
+            {
+                size_t operator()(const Key &point) const
+                {
+                    size_t seed = 0;
+                    for (const real x : point)
+                        seed ^= std::hash<real>{}(x) + size_t(0x9e3779b9u) + (seed << 6) + (seed >> 2);
+                    return seed;
+                }
+            };
+            struct Sample
+            {
+                Key point;
+                size_t hash;
+                index *destination = nullptr;
+                index *id = nullptr;
+            };
+            struct Shard
+            {
+                std::unordered_map<Key, index, Hash> ids;
+                std::vector<size_t> pending;
+            };
+            std::array<Shard, 64> _shards;
+            std::vector<Sample> _samples;
+            std::vector<Geom::tPoint> &_points;
+
+        public:
+            explicit ImmersedSampleCensus(std::vector<Geom::tPoint> &points) : _points(points) {}
+
+            void Add(size_t slot, const Geom::tPoint &point, index &destination)
+            {
+                const Key key{point.x(), point.y(), point.z()};
+                _samples[slot] = {key, Hash{}(key), &destination, nullptr};
+            }
+
+            template <class Enumerate>
+            void Scan(index rows, index stride, const Enumerate &enumerate)
+            {
+                const index blockRows = std::max<index>(1, 65536 / stride);
+                const bool parallel = OMP::DistributedThreads() > 1;
+                for (index first = 0; first < rows; first += std::min(blockRows, rows - first))
+                {
+                    const index count = std::min(blockRows, rows - first);
+                    _samples.clear();
+                    _samples.resize(size_t(count * stride));
+                    OMP::ForSetupRows(0, count, [&](index row)
+                                      { enumerate(first + row, size_t(row * stride)); });
+                    if (parallel)
+                    {
+                        for (auto &shard : _shards)
+                            shard.pending.clear();
+                        for (size_t i = 0; i < _samples.size(); ++i)
+                            if (_samples[i].destination)
+                                _shards[_samples[i].hash % _shards.size()].pending.push_back(i);
+                        OMP::ForSetupRows(0, index(_shards.size()), [&](index i)
+                                          {
+                            auto &shard = _shards[size_t(i)];
+                            for (const size_t sampleIndex : shard.pending)
+                            {
+                                auto &sample = _samples[sampleIndex];
+                                sample.id = &shard.ids.try_emplace(sample.point, -1).first->second;
+                            } });
+                    }
+                    for (auto &sample : _samples)
+                        if (sample.destination)
+                        {
+                            if (!parallel)
+                                sample.id = &_shards[sample.hash % _shards.size()].ids.try_emplace(sample.point, -1).first->second;
+                            // Node references survive unordered-map rehashing.
+                            if (*sample.id < 0)
+                            {
+                                _points.emplace_back(sample.point[0], sample.point[1], sample.point[2]);
+                                *sample.id = index(_points.size() - 1);
+                            }
+                            *sample.destination = *sample.id;
+                        }
+                }
+            }
+        };
+
+        // The rank-local census and packing call no MPI. Search and halo
+        // publication are collective. Solid sites use an active parent scale.
         template <int dim>
         void SampleImmersed(const FiniteVolumePlan &plan, const CartesianFiniteVolumeView<dim> &metric,
                             const WallDistanceOptions &options, const std::vector<uint8_t> &firstLayer,
@@ -193,22 +280,8 @@ namespace DNDS::CFV
                 controls = value.dump(); });
             Geom::Setup::AgreeControl(context, controls);
             Geom::WallSelection roots{"selected Cartesian root walls", dim, {}};
-            std::map<std::array<real, 3>, index> ids;
             std::vector<Geom::tPoint> points;
             std::vector<index> centers, cells, corners, faces;
-            const auto add = [&](index leaf, real h, const auto &point) -> index
-            {
-                Geom::tPoint x = Geom::tPoint::Zero();
-                for (int d = 0; d < dim; ++d)
-                    x[d] = point[d];
-                if (!source.fluid(leaf, x, h))
-                    return -1;
-                const std::array<real, 3> key{x[0], x[1], x[2]};
-                const auto [entry, inserted] = ids.emplace(key, index(points.size()));
-                if (inserted)
-                    points.push_back(x);
-                return entry->second;
-            };
             context->LocalStage([&]
                                 {
                 DNDS_check_throw_info(source.fluid && options.minimumDistance > 0,
@@ -222,7 +295,8 @@ namespace DNDS::CFV
                                       "invalid physical wall representation error");
                 centers.assign(size_t(mesh.ownedCells), -1);
                 cells.assign(size_t(mesh.ownedCells * nc), -1);
-                corners.assign(size_t(mesh.ownedCells * (1 << dim)), -1);
+                if (options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
+                    corners.assign(size_t(mesh.ownedCells * (1 << dim)), -1);
                 faces.assign(size_t(mesh.localFaces * nf), -1);
                 for (size_t i = 0; i < rootPatches.size(); ++i)
                 {
@@ -231,32 +305,44 @@ namespace DNDS::CFV
                     patch.piece = index(i);
                     for (int j = 0; j < 3 * dim; ++j) patch.xyz.data()[j] = rootPatches[i][j];
                 }
-                for (index cell = 0; cell < mesh.ownedCells; ++cell)
+                ImmersedSampleCensus census(points);
+                const auto add = [&](size_t slot, index leaf, real h, const auto &point, index &destination)
                 {
-                    if (!topology.IsActive(cell)) continue;
+                    Geom::tPoint x = Geom::tPoint::Zero();
+                    for (int d = 0; d < dim; ++d)
+                        x[d] = point[d];
+                    if (!source.fluid(leaf, x, h))
+                        return false;
+                    census.Add(slot, x, destination);
+                    return true;
+                };
+                std::vector<Geom::Cartesian::Point<dim>> cellPoints(static_cast<size_t>(nc));
+                std::vector<Geom::Cartesian::Point<dim - 1>> facePoints(static_cast<size_t>(nf));
+                for (index q = 0; q < nc; ++q)
+                    std::copy_n(std::get<0>(cellRule.GetQuadraturePointInfo(int(q))).data(), dim, cellPoints[q].begin());
+                for (index q = 0; q < nf; ++q)
+                    std::copy_n(std::get<0>(faceRule.GetQuadraturePointInfo(int(q))).data(), dim - 1, facePoints[q].begin());
+                const bool useCorners = options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal;
+                census.Scan(mesh.ownedCells, 1 + nc + (useCorners ? (1 << dim) : 0), [&](index cell, size_t site)
+                            {
+                    if (!topology.IsActive(cell)) return;
                     const index leaf = numbering.CellToLeaf(cell);
                     const real h = mesh.CellSide(cell);
-                    centers[cell] = add(leaf, h, mesh.CellCenter(cell));
-                    DNDS_check_throw_info(centers[cell] >= 0, "active IBM center is not on the fluid side");
+                    const bool activeCenter = add(site, leaf, h, mesh.CellCenter(cell), centers[cell]);
+                    DNDS_check_throw_info(activeCenter, "active IBM center is not on the fluid side");
                     for (index q = 0; q < nc; ++q)
-                    {
-                        Geom::Cartesian::Point<dim> xi;
-                        const auto r = std::get<0>(cellRule.GetQuadraturePointInfo(int(q)));
-                        std::copy_n(r.data(), dim, xi.begin());
-                        cells[cell * nc + q] = add(leaf, h, mesh.CellPoint(cell, xi));
-                    }
-                    if (firstLayer[cell] && options.firstLayerMethod == FirstLayerWallDistance::HalfMaxNodal)
+                        add(site + 1 + q, leaf, h, mesh.CellPoint(cell, cellPoints[q]), cells[cell * nc + q]);
+                    if (useCorners && firstLayer[cell])
                         for (unsigned corner = 0; corner < (1u << dim); ++corner)
                         {
                             Geom::Cartesian::Point<dim> xi;
                             for (int d = 0; d < dim; ++d) xi[d] = (corner >> d) & 1u ? 1 : -1;
-                            corners[cell * (1 << dim) + corner] = add(leaf, h, mesh.CellPoint(cell, xi));
-                        }
-                }
-                for (index face = 0; face < mesh.localFaces; ++face)
-                {
+                            add(site + 1 + nc + corner, leaf, h, mesh.CellPoint(cell, xi), corners[cell * (1 << dim) + corner]);
+                        } });
+                census.Scan(mesh.localFaces, nf, [&](index face, size_t site)
+                            {
                     const int slot = topology.ActiveParentSlot(face);
-                    if (slot < 0) continue;
+                    if (slot < 0) return;
                     const auto parents = material.FaceCells(face);
                     const auto owned = [&](index leaf) { return leaf >= 0 && leaf < numbering.Leaves().NumOwned(); };
                     const int materialSlot = owned(parents[0]) ? 0 : 1;
@@ -264,13 +350,8 @@ namespace DNDS::CFV
                     DNDS_check_throw_info(owned(leaf), "IBM face has no owned material support");
                     const real h = 2 * material.CellMap(leaf, Geom::tPoint::Zero()).derivative.col(0).norm();
                     for (index q = 0; q < nf; ++q)
-                    {
-                        Geom::Cartesian::Point<dim - 1> xi;
-                        const auto r = std::get<0>(faceRule.GetQuadraturePointInfo(int(q)));
-                        std::copy_n(r.data(), dim - 1, xi.begin());
-                        faces[face * nf + q] = add(leaf, h, mesh.FacePointInParent(face, materialSlot, xi));
-                    }
-                } });
+                        add(site + q, leaf, h, mesh.FacePointInParent(face, materialSlot, facePoints[q]), faces[face * nf + q]);
+                }); });
 
             const index globalImported = MPI::AllreduceValue<MPI::Reduction::Sum>(index(source.imported.patches.size()), context->Communicator());
             const index globalRoots = MPI::AllreduceValue<MPI::Reduction::Sum>(index(roots.patches.size()), context->Communicator());
@@ -298,9 +379,12 @@ namespace DNDS::CFV
             std::vector<Geom::tPoint> queries;
             context->LocalStage([&]
                                 {
-                queries.reserve(points.size() * images.size());
-                for (const auto &point : points)
-                    for (const auto &image : images) queries.push_back(point + image); });
+                const auto rows = IndexBounds::Multiply<size_t>(points.size(), images.size(), "immersed wall sampling images");
+                queries.resize(rows);
+                OMP::ForSetupRows(0, index(points.size()), [&](index i)
+                                  {
+                    for (size_t image = 0; image < images.size(); ++image)
+                        queries[size_t(i) * images.size() + image] = points[size_t(i)] + images[image]; }); });
             const real start = MPI_Wtime();
             const auto found = Geom::SearchWallDistance(context, {source.imported, roots}, queries, source.search, 0, 2048);
             data.maximumSearchSeconds = MPI::AllreduceValue<MPI::Reduction::Max>(MPI_Wtime() - start, context->Communicator());
@@ -311,7 +395,16 @@ namespace DNDS::CFV
             context->LocalStage([&]
                                 {
                 distance.assign(points.size(), veryLargeReal);
-                for (size_t i = 0; i < points.size(); ++i)
+                const index partitions = std::min<index>(OMP::DistributedThreads(), std::max<index>(1, index(points.size())));
+                const size_t stride = points.size() / size_t(partitions), remainder = points.size() % size_t(partitions);
+                std::vector<real> maxima(static_cast<size_t>(partitions), 0.);
+                OMP::ForSetupRows(0, partitions, [&](index part)
+                                  {
+                const size_t p = size_t(part);
+                const size_t begin = p * stride + std::min(p, remainder);
+                const size_t end = begin + stride + (p < remainder);
+                auto &error = maxima[p];
+                for (size_t i = begin; i < end; ++i)
                     for (size_t image = 0; image < images.size(); ++image)
                     {
                         const auto row = i * images.size() + image;
@@ -321,13 +414,14 @@ namespace DNDS::CFV
                             if (hit.Available())
                             {
                                 DNDS_check_throw_info(hit.Certified(), "uncertified represented wall distance");
-                                localSearchError = std::max(localSearchError, hit.absoluteError);
+                                error = std::max(error, hit.absoluteError);
                                 distance[i] = std::min(distance[i], hit.distance);
                             }
                         }
                         for (const auto &sphere : source.spheres)
                             distance[i] = std::min(distance[i], std::abs((queries[row] - sphere.center).norm() - sphere.radius));
                     } });
+                localSearchError = *std::max_element(maxima.begin(), maxima.end()); });
             data.maximumSearchError = MPI::AllreduceValue<MPI::Reduction::Max>(localSearchError, context->Communicator());
             auto field = plan.BuildField(nc + 2);
             std::vector<WallCellDistance> marked;
@@ -378,16 +472,18 @@ namespace DNDS::CFV
             context->LocalStage([&]
                                 {
                 const auto owned = field.Owned().Read(), ghost = field.Ghost().Read();
-                const auto row = [&](index cell) { return cell < mesh.ownedCells ? owned.View()[cell] : ghost.View()[cell - mesh.ownedCells]; };
+                const auto ownedRows = owned.View(), ghostRows = ghost.View();
+                const auto row = [&](index cell) { return cell < mesh.ownedCells ? ownedRows[cell] : ghostRows[cell - mesh.ownedCells]; };
                 auto cellOut = data.cells.Write(), faceOut = data.faces.Write(), meanOut = data.mean.Write();
-                for (index cell = 0; cell < mesh.localCells; ++cell)
-                {
+                const auto cellRows = cellOut.View(), faceRows = faceOut.View(), meanRows = meanOut.View();
+                OMP::ForSetupRows(0, mesh.localCells, [&](index cell)
+                                  {
                     const auto values = row(cell);
-                    meanOut.View()(cell, 0) = values[0];
-                    for (index q = 0; q < nc; ++q) cellOut.View()(cell * nc + q, 0) = values[q + 2];
-                }
-                for (index face = 0; face < mesh.localFaces; ++face)
-                {
+                    meanRows(cell, 0) = values[0];
+                    for (index q = 0; q < nc; ++q) cellRows(cell * nc + q, 0) = values[q + 2];
+                });
+                OMP::ForSetupRows(0, mesh.localFaces, [&](index face)
+                                  {
                     const auto parents = topology.FaceCells(face);
                     const int slot = topology.ActiveParentSlot(face);
                     real scale = 0;
@@ -399,10 +495,10 @@ namespace DNDS::CFV
                     for (index q = 0; q < nf; ++q)
                     {
                         const auto id = faces[face * nf + q];
-                        faceOut.View()(face * nf + q, 0) = slot < 0 ? 0 : options.centerQuadratureSamples || id < 0 ? scale :
+                        faceRows(face * nf + q, 0) = slot < 0 ? 0 : options.centerQuadratureSamples || id < 0 ? scale :
                             std::max(options.minimumDistance, distance[size_t(id)]);
                     }
-                }
+                });
                 if (options.retainFirstLayer)
                 {
                     data.firstLayerCells.emplace(R::RowLayout::Dense(marked.size(), 1));
