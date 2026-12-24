@@ -421,6 +421,7 @@ namespace DNDS::Geom::Cartesian
     template <int dim, class OnFailure>
     void StationaryWallSupport::CheckFaces(const CartesianCellSpace<dim> &space,
                                            const CartesianSolidMask<dim> &numerical, int fluxOrder, int reconstructionOrder,
+                                           bool requireInteriorFaceVisibility,
                                            OnFailure onFailure) const
     {
         const auto &tree = space.Mesh().Topology();
@@ -437,19 +438,23 @@ namespace DNDS::Geom::Cartesian
             const auto mask = numerical.AcquireRead();
             const auto active = mask.HostView();
             const RootQueryGeometry<dim> root(space.Mesh().Root(), tree.Topology().Height());
-            std::vector<Point<dim-1>> samples(1);
-            for (int order : {fluxOrder, reconstructionOrder})
+            std::vector<Point<dim-1>> samples;
+            if (requireInteriorFaceVisibility)
             {
-                const Elem::Quadrature rule(Elem::Element{dim == 2 ? Elem::Line2 : Elem::Quad4},order);
-                for (int q = 0; q < rule.GetNumPoints(); ++q)
+                samples.emplace_back();
+                for (int order : {fluxOrder, reconstructionOrder})
                 {
-                    const auto reference = std::get<0>(rule.GetQuadraturePointInfo(q));
-                    Point<dim-1> x;
-                    std::copy_n(reference.data(),dim-1,x.begin());
-                    samples.push_back(x);
+                    const Elem::Quadrature rule(Elem::Element{dim == 2 ? Elem::Line2 : Elem::Quad4},order);
+                    for (int q = 0; q < rule.GetNumPoints(); ++q)
+                    {
+                        const auto reference = std::get<0>(rule.GetQuadraturePointInfo(q));
+                        Point<dim-1> x;
+                        std::copy_n(reference.data(),dim-1,x.begin());
+                        samples.push_back(x);
+                    }
                 }
+                SortUnique(samples);
             }
-            SortUnique(samples);
             OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
             {
                 if (!active.IsActive(row)) return;
@@ -505,16 +510,18 @@ namespace DNDS::Geom::Cartesian
 
     template <int dim>
     void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<dim> &space,
-                                              const CartesianSolidMask<dim> &numerical, int fluxOrder, int reconstructionOrder) const
+                                              const CartesianSolidMask<dim> &numerical, int fluxOrder, int reconstructionOrder,
+                                              bool requireInteriorFaceVisibility) const
     {
-        CheckFaces(space, numerical, fluxOrder, reconstructionOrder, [](index, index, unsigned, const std::string &failure)
+        CheckFaces(space, numerical, fluxOrder, reconstructionOrder, requireInteriorFaceVisibility, [](index, index, unsigned, const std::string &failure)
                    { DNDS_check_throw_info(false, failure + ", refine wall support"); });
     }
 
     template <int dim>
     StationaryWallRefinement StationaryWallSupport::MarkFacesForRefinement(const CartesianCellSpace<dim> &space,
                                                                            const CartesianSolidMask<dim> &numerical,
-                                                                           unsigned maximumLevel, int fluxOrder, int reconstructionOrder) const
+                                                                           unsigned maximumLevel, int fluxOrder, int reconstructionOrder,
+                                                                           bool requireInteriorFaceVisibility) const
     {
         const auto &tree = space.Mesh().Topology();
         StationaryWallRefinement result;
@@ -524,7 +531,7 @@ namespace DNDS::Geom::Cartesian
                                    {
             DNDS_check_throw_info(maximumLevel <= tree.Topology().Height(), "wall refinement exceeds tree depth");
             result.owned.resize(size_t(tree.OwnedCount())); });
-        CheckFaces(space, numerical, fluxOrder, reconstructionOrder, [&](index row, index other, unsigned otherLevel, const std::string &failure)
+        CheckFaces(space, numerical, fluxOrder, reconstructionOrder, requireInteriorFaceVisibility, [&](index row, index other, unsigned otherLevel, const std::string &failure)
                    {
             const auto level = tree.OwnedNode(row).level;
             std::lock_guard<std::mutex> lock(failureMutex);
@@ -652,8 +659,8 @@ namespace DNDS::Geom::Cartesian
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<3> &, CartesianSolidMask<3>, const PreparedBoundaryQueries &, index, int, size_t);
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<2> &, CartesianSolidMask<2>, const PreparedBoundaryQueries &, index, int, size_t, Purpose);
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<3> &, CartesianSolidMask<3>, const PreparedBoundaryQueries &, index, int, size_t, Purpose);
-    template void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<2> &, const CartesianSolidMask<2> &, int, int) const;
-    template void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<3> &, const CartesianSolidMask<3> &, int, int) const;
-    template StationaryWallRefinement StationaryWallSupport::MarkFacesForRefinement(const CartesianCellSpace<2> &, const CartesianSolidMask<2> &, unsigned, int, int) const;
-    template StationaryWallRefinement StationaryWallSupport::MarkFacesForRefinement(const CartesianCellSpace<3> &, const CartesianSolidMask<3> &, unsigned, int, int) const;
+    template void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<2> &, const CartesianSolidMask<2> &, int, int, bool) const;
+    template void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<3> &, const CartesianSolidMask<3> &, int, int, bool) const;
+    template StationaryWallRefinement StationaryWallSupport::MarkFacesForRefinement(const CartesianCellSpace<2> &, const CartesianSolidMask<2> &, unsigned, int, int, bool) const;
+    template StationaryWallRefinement StationaryWallSupport::MarkFacesForRefinement(const CartesianCellSpace<3> &, const CartesianSolidMask<3> &, unsigned, int, int, bool) const;
 }

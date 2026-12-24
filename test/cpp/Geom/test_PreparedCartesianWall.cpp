@@ -420,6 +420,34 @@ TEST_CASE("Stationary nonconvex IBM reuses certified rows and rejects hidden don
     }
 }
 
+template <int dim>
+static void CheckFluidFaceSamples()
+{
+    // The body sits inside one leaf, away from all face samples and
+    // center-to-center lines. It crosses a line to a Q3 face sample.
+    const W::Fixture fixture(mpi, dim, {{{.4375, .40625, .40625}, {.453125, .421875, .421875}}});
+    const auto source = fixture.Read();
+    const auto space = Space<dim>(D::SfcOrdering::Morton, 2);
+    const auto context = space.Mesh().Topology().Context();
+    const auto queries = G::PreparedBoundaryQueries::Prepare(source, context);
+    const auto wall = C::PreparedCartesianWall<dim>::Prepare(space, queries, Zones(source));
+    const auto certified = C::CartesianSolidMask<dim>::Prepare(space, wall.Certificates());
+    const auto support = C::StationaryWallSupport::Prepare(space, certified, queries, 23, 24, 3);
+    const auto numerical = C::CartesianSolidMask<dim>::PrepareImmersed(space, support.Centers());
+    CHECK_NOTHROW(support.ValidateFaces(space, numerical, 3, 3));
+    CHECK_THROWS(support.ValidateFaces(space, numerical, 3, 3, true));
+    const auto relaxed = support.MarkFacesForRefinement(space, numerical, 3, 3, 3);
+    const auto strict = support.MarkFacesForRefinement(space, numerical, 3, 3, 3, true);
+    CHECK(relaxed.failedFaces == 0);
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(strict.failedFaces, mpi.comm) > 0);
+}
+
+TEST_CASE("Stationary IBM makes interior face sample visibility optional")
+{
+    CheckFluidFaceSamples<2>();
+    CheckFluidFaceSamples<3>();
+}
+
 int main(int argc, char **argv)
 {
     if (DNDS::MPI::Init_thread(&argc, &argv) != MPI_SUCCESS)

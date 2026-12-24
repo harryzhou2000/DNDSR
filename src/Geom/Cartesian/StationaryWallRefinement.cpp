@@ -97,7 +97,8 @@ namespace DNDS::Geom::Cartesian
                                                                 size_t(settings.wall.maximumFacetsPerRound), StationaryWallSupport::Purpose::FaceRefinement);
             const auto numerical = CartesianSolidMask<dim>::PrepareImmersed(mesh.space, support.Centers(), guards);
             const auto scan = support.MarkFacesForRefinement(mesh.space, numerical, unsigned(refine.maximumLevel),
-                                                             refine.fluxOrder, refine.reconstructionOrder);
+                                                             refine.fluxOrder, refine.reconstructionOrder,
+                                                             settings.wall.requireInteriorFaceVisibility);
             const auto &tree = mesh.space.Mesh().Topology();
             std::array<index, 4> counts{tree.OwnedCount(), scan.failedFaces, scan.atMaximumLevel,
                                         index(std::count(scan.owned.begin(), scan.owned.end(), uint8_t(1)))};

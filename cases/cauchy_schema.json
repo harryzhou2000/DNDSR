@@ -1646,6 +1646,11 @@
                         "default": false,
                         "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
                       },
+                      "requireInteriorFaceVisibility": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Check paths from both active cell centers to interior face quadrature points for the stationary IBM wall"
+                      },
                       "symmetrySide": {
                         "type": "integer",
                         "default": -1,
@@ -5610,6 +5615,11 @@
                       "type": "boolean",
                       "default": false,
                       "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
+                    },
+                    "requireInteriorFaceVisibility": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Check paths from both active cell centers to interior face quadrature points for the stationary IBM wall"
                     },
                     "symmetrySide": {
                       "type": "integer",
@@ -9600,6 +9610,11 @@
                             "type": "boolean",
                             "default": false,
                             "description": "Run exact facet intersection checks when importing selected CGNS wall bodies"
+                          },
+                          "requireInteriorFaceVisibility": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Check paths from both active cell centers to interior face quadrature points for the stationary IBM wall"
                           },
                           "symmetrySide": {
                             "type": "integer",

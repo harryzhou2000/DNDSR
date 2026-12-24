@@ -350,7 +350,8 @@ namespace DNDS::Cauchy
                             wall->stationary.emplace(C::StationaryWallSupport::Prepare(space, solid, *input.ImportedWall(),
                                 surface.Body(), surface.Zone(), size_t(cart.wall.maximumFacetsPerRound)));
                         }
-                    wall->stationary->ValidateFaces(space, mask, settings.numerics.RHSIntegrationOrder(), settings.numerics.cfv.intOrder);
+                    wall->stationary->ValidateFaces(space, mask, settings.numerics.RHSIntegrationOrder(), settings.numerics.cfv.intOrder,
+                                                    cart.wall.requireInteriorFaceVisibility);
                     wall->stationary->ReleaseSetup(settings.equation.rans.model != "none");
                     update.finestSide = wall->finest;
                     Count(mask, update);

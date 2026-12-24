@@ -86,6 +86,7 @@ namespace DNDS::Geom::CartesianInput
         std::string distribution = "metis";
         bool repartition = false;
         bool checkSelfIntersections = false;
+        bool requireInteriorFaceVisibility = false;
         int readerRank = 0;
         int symmetrySide = -1;
         real symmetryTolerance = 0;
@@ -97,6 +98,7 @@ namespace DNDS::Geom::CartesianInput
             DNDS_FIELD(distribution, "Fresh wall graph partition or equal source counts", Config::enum_values({"metis", "even"}));
             DNDS_FIELD(repartition, "Repartition a distributed wall archive on import");
             DNDS_FIELD(checkSelfIntersections, "Run exact facet intersection checks when importing selected CGNS wall bodies");
+            DNDS_FIELD(requireInteriorFaceVisibility, "Check paths from both active cell centers to interior face quadrature points for the stationary IBM wall");
             DNDS_FIELD(symmetrySide, "Logical root symmetry side: -1 disables, otherwise lower/upper sides in axis order");
             DNDS_FIELD(symmetryTolerance, "Explicit nonnegative seam tolerance in physical length units; zero uses roundoff allowance");
             DNDS_FIELD(readerRank, "Domain rank that reads the CGNS file");

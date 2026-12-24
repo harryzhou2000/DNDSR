@@ -156,11 +156,16 @@ The ACM pressure-component calculation still operates on this final mask.
 
 The tree routes wall primitives within seven local cell widths to each
 owner during setup. A local spatial index checks visibility of the projected
-intercept from its fluid owner and each fitted donor. The two paths to
-interior face samples must be clear or enter the same wall patch once.
-A separating sheet between active centers, ambiguous feature or missing
-support fails setup. Refine the wall band in that case. The rank containing
-the facet centroid assigns its physical quadrature weight once.
+intercept from its fluid owner and each fitted donor. Interior fluxes use the
+whole Cartesian surrogate face. The default interior check requires a clear
+segment between the two active cell centers. Set
+`mesh.cartesian.wall.requireInteriorFaceVisibility` to `true` for the
+additional check that both paths to a face sample are clear or enter the same
+wall patch once. Solver setup and targeted wall refinement use the same
+setting. A separating sheet between active centers,
+ambiguous feature or missing support fails setup. Refine the wall band in that
+case. The rank containing the facet centroid assigns its physical quadrature
+weight once.
 
 For stationary mesh preparation, `MarkFacesForRefinement` runs the same
 interior-face checks and marks the owned incident leaves below a specified

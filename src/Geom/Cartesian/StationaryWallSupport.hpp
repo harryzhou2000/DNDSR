@@ -35,7 +35,7 @@ namespace DNDS::Geom::Cartesian
 
         template <int dim, class OnFailure>
         void CheckFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
-                        int fluxOrder, int reconstructionOrder, OnFailure onFailure) const;
+                        int fluxOrder, int reconstructionOrder, bool requireInteriorFaceVisibility, OnFailure onFailure) const;
 
     public:
         enum class Purpose
@@ -70,7 +70,7 @@ namespace DNDS::Geom::Cartesian
         }
         template <int dim>
         void ValidateFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
-                           int fluxOrder = 1, int reconstructionOrder = 1) const;
+                           int fluxOrder = 1, int reconstructionOrder = 1, bool requireInteriorFaceVisibility = false) const;
         /// Apply the same interior-face checks as ValidateFaces. Each rank
         /// marks its own incident leaves, including its side of shared faces.
         /// Counts include a cross-rank face once per incident rank.
@@ -78,7 +78,8 @@ namespace DNDS::Geom::Cartesian
         StationaryWallRefinement MarkFacesForRefinement(const CartesianCellSpace<dim> &space,
                                                         const CartesianSolidMask<dim> &numerical,
                                                         unsigned maximumLevel, int fluxOrder = 1,
-                                                        int reconstructionOrder = 1) const;
+                                                        int reconstructionOrder = 1,
+                                                        bool requireInteriorFaceVisibility = false) const;
         /// Certify a child of an owned wall-band leaf before ownership changes.
         /// The axis-aligned child box and exact child center are in the old
         /// support's physical frame. parentSide is the old band's cell width.
