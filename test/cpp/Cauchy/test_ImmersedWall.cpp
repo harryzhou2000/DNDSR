@@ -148,6 +148,38 @@ TEST_CASE("A fixed imported reentrant wall uses the final tree certificates and 
     REQUIRE(fixed.Advance(.001).accepted);
     CHECK(fixed.LastImmersedUpdate().solid == before);
     CHECK(fixed.MeasureImmersedLoads().area == doctest::Approx(28));
+
+    // Exercise the imported-wall visibility exchange with a wall-local
+    // column on each physical facet. Analytical bodies take a separate path.
+    auto gas = s;
+    gas.equation = C::EquationSettings{};
+    gas.equation.transport = "NewtonianFourier";
+    gas.equation.viscosity = .0001;
+    gas.initialState = nullptr;
+    gas.initialPrimitive = {1, 0, 0, 0, 1};
+    gas.execution.overlap = false;
+    for (auto zone : {"3", "4"})
+    {
+        gas.boundaries[zone] = C::BoundarySettings{};
+        gas.boundaries[zone].kind = "farfield";
+        gas.boundaries[zone].primitive = gas.initialPrimitive;
+    }
+    gas.boundaries["2"].thermal = "isothermal";
+    gas.boundaries["2"].temperature = 1;
+    auto &model = gas.numerics.wallModel;
+    model.eta = model.lambda = 0;
+    model.search.enabled = true;
+    model.search.minHeight = .12;
+    model.search.maxHeight = .4;
+    model.search.maxCenterOffset = .2;
+    model.search.stations = 5;
+    model.search.zones = {2};
+    C::Simulation columns(Config(gas), mpi.comm);
+    const auto loads = columns.MeasureImmersedLoads();
+    CHECK(loads.area == doctest::Approx(28));
+    CHECK(loads.equilibriumSites > 0);
+    CHECK(std::abs(loads.heatIntoWall) < 1e-11);
+
     s.immersedWall.motion.translationVelocity[0] = .01;
     CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
 }

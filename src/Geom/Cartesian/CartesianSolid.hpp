@@ -150,7 +150,8 @@ namespace DNDS::Geom::Cartesian
                     const auto ghosts = binding.GhostValues().Read();
                     const auto ghostRecords = ReadGeometryRows<1>(ghosts);
                     allRecords = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t) { return size_t(1); },
-                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghostRecords(index(row-records.size()),0); }, 1); });
+                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghostRecords(index(row-records.size()),0); }, 1);
+                    allRecords.SetName("Geom/Cartesian/SolidMask/localCellRecords", DNDS_ALLOCATION_SITE()); });
             }
             std::shared_ptr<const Masks> masks;
             context->LocalStage([&]

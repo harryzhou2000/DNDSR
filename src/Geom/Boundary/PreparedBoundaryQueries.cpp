@@ -149,22 +149,27 @@ namespace DNDS::Geom
             data->rankBounds.resize(bodies.size() * size_t(data->mpi.size));
             for (size_t body = 0; body < bodies.size(); ++body)
                 DNDS_check_throw_info(data->bodySlots.emplace(bodies[body].id, body).second, "duplicate boundary body identity");
-            std::vector<SpatialBox> boxes;
             for (index row = 0; row < data->source.Size(); ++row)
-            {
-                const auto primitive = data->source.Primitive(row);
-                if (primitive.bodyId < 0)
-                    continue;
-                const auto geometry = data->source.Geometry(row);
-                auto exact = Q::PreparedBoundarySimplex::Prepare(Q::P1GeometryView(geometry.Type(), geometry.Coordinates().data(), geometry.Coordinates().cols()));
+                if (data->source.Primitive(row).bodyId >= 0) data->ownedRows.push_back(row);
+            const size_t count = data->ownedRows.size();
+            std::vector<SpatialBox> boxes(count);
+            std::vector<std::optional<Q::PreparedBoundarySimplex>> prepared(count);
+            OMP::ForSetupRows(0, index(count), [&](index item)
+                              {
+                const auto geometry = data->source.Geometry(data->ownedRows[size_t(item)]);
+                auto &exact = prepared[size_t(item)].emplace(Q::PreparedBoundarySimplex::Prepare(
+                    Q::P1GeometryView(geometry.Type(), geometry.Coordinates().data(), geometry.Coordinates().cols())));
                 const auto bounds = exact.Bounds();
-                const SpatialBox box{bounds.lower, bounds.upper};
+                boxes[size_t(item)] = {bounds.lower, bounds.upper};
+            });
+            data->simplices.reserve(count);
+            for (size_t item = 0; item < count; ++item)
+            {
+                const auto primitive = data->source.Primitive(data->ownedRows[item]);
                 auto &body = localBounds[data->BodySlot(primitive.bodyId)];
                 body.present = true;
-                body.bounds.Add(box);
-                data->ownedRows.push_back(row);
-                data->simplices.push_back(std::move(exact));
-                boxes.push_back(box);
+                body.bounds.Add(boxes[item]);
+                data->simplices.push_back(std::move(*prepared[item]));
             }
             data->localIndex = std::make_unique<const BoundingBoxTree>(boxes, settings.localIndex); });
         const auto counts = Setup::GatherRankMetadata(protocol, std::array<uint64_t, 1>{uint64_t(data->source.Size())});

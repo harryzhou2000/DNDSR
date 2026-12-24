@@ -1,5 +1,6 @@
 #include "CFV/Detail/PrepareImmersedRows.hpp"
 #include "CFV/Detail/CartesianReconstructionBank.hpp"
+#include "DNDS/Core/OMP.hpp"
 
 namespace DNDS::CFV::Detail
 {
@@ -15,37 +16,51 @@ namespace DNDS::CFV::Detail
 
         template <int dim, class Visitor>
         ImmersedRows Owners(const CartesianNumericalTopologyView<dim> &topology,
-                            const ImmersedConstraints &wall, Visitor &&visit)
+                            const ImmersedConstraints &wall, const char *path, Visitor &&visit)
         {
             static_assert(2 * dim * (1 << (dim - 1)) <= 32);
-            ImmersedRowBuilder builder;
-            for (index cell = 0; cell < topology.mesh.ownedCells; ++cell)
-            {
-                ImmersedRow row;
-                row.cell = cell;
-                row.gamma = wall.gamma;
-                const auto count = topology.FaceCount(cell);
-                for (int slot = 0; slot < count; ++slot)
+            const index cells = topology.mesh.ownedCells;
+            const index parts = std::min(index(OMP::DistributedThreads()), std::max(cells, index(1)));
+            const index stride = cells / parts, remainder = cells % parts;
+            std::vector<ImmersedRowBuilder> blocks(static_cast<size_t>(parts));
+            OMP::ForSetupRows(0, parts, [&](index part)
+                              {
+                const index first = part * stride + std::min(part, remainder);
+                const index last = first + stride + (part < remainder);
+                auto &builder = blocks[size_t(part)];
+                for (index cell = first; cell < last; ++cell)
                 {
-                    const auto link = topology.FaceInfo(cell, slot);
-                    if (link.neighbor != UnInitIndex)
-                        continue;
-                    const auto it = wall.zones.find(link.zone);
-                    if (it == wall.zones.end())
-                        continue;
-                    DNDS_check_throw_info(topology.RawOther(cell, link.face, slot) != UnInitIndex,
-                                          "immersed reconstruction zone on an exterior side");
-                    const auto &bc = it->second;
-                    DNDS_check_throw_info(!row.wallSlots || (row.law == bc.law && row.rt == bc.gasConstantTimesTemperature),
-                                          "refine the gap between distinct immersed boundary laws");
-                    row.law = bc.law;
-                    row.rt = bc.gasConstantTimesTemperature;
-                    row.wallSlots |= 1u << slot;
-                }
-                if (row.wallSlots)
-                    visit(builder, row, World(topology.mesh.CellCenter(cell)), topology.mesh.CellSide(cell), count);
-            }
-            return builder.Finish();
+                    ImmersedRow row;
+                    row.cell = cell;
+                    row.gamma = wall.gamma;
+                    const auto count = topology.FaceCount(cell);
+                    for (int slot = 0; slot < count; ++slot)
+                    {
+                        const auto link = topology.FaceInfo(cell, slot);
+                        if (link.neighbor != UnInitIndex)
+                            continue;
+                        const auto it = wall.zones.find(link.zone);
+                        if (it == wall.zones.end())
+                            continue;
+                        DNDS_check_throw_info(topology.RawOther(cell, link.face, slot) != UnInitIndex,
+                                              "immersed reconstruction zone on an exterior side");
+                        const auto &bc = it->second;
+                        DNDS_check_throw_info(!row.wallSlots || (row.law == bc.law && row.rt == bc.gasConstantTimesTemperature),
+                                              "refine the gap between distinct immersed boundary laws");
+                        row.law = bc.law;
+                        row.rt = bc.gasConstantTimesTemperature;
+                        row.wallSlots |= 1u << slot;
+                    }
+                    if (row.wallSlots)
+                        visit(builder, row, World(topology.mesh.CellCenter(cell)), topology.mesh.CellSide(cell), count);
+                } });
+            auto &builder = blocks.front();
+            for (index part = 1; part < parts; ++part)
+                builder.AppendBlock(std::move(blocks[size_t(part)]));
+            auto result = builder.Finish();
+            result.rows.SetName(std::string(path) + "/rows", DNDS_ALLOCATION_SITE());
+            result.maps.SetName(std::string(path) + "/maps", DNDS_ALLOCATION_SITE());
+            return result;
         }
     }
 
@@ -55,7 +70,7 @@ namespace DNDS::CFV::Detail
                                          real distancePower, const std::vector<int> &excluded)
     {
         const auto &mesh = topology.mesh;
-        return Owners(topology, wall, [&](ImmersedRowBuilder &builder, ImmersedRow row, const Geom::tPoint &center, real h, index count)
+        return Owners(topology, wall, "CFV/gradient/Cartesian/immersed", [&](ImmersedRowBuilder &builder, ImmersedRow row, const Geom::tPoint &center, real h, index count)
                       {
             std::vector<ImmersedObservation> sites(count);
             for (int i=0;i<count;++i)
@@ -95,7 +110,7 @@ namespace DNDS::CFV::Detail
             for (int j = 0; j < dim; ++j)
                 axes(i, j) = mesh.root.axes[i][j];
         const auto basis = Math::MakeCartesianTaylorBasis(dim, bank.degree, axes);
-        return Owners(topology, wall, [&](ImmersedRowBuilder &builder, ImmersedRow row, const Geom::tPoint &center, real h, index count)
+        return Owners(topology, wall, "CFV/reconstruction/Cartesian/immersed", [&](ImmersedRowBuilder &builder, ImmersedRow row, const Geom::tPoint &center, real h, index count)
                       {
             const auto entry = bank.Select(topology,row.cell);
             Eigen::MatrixXd diagonal(bank.modes,bank.modes);

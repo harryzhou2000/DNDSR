@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RootQueryGeometry.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "Geom/Boundary/BoundaryGeometry.hpp"
 #include "Geom/Setup/ReceiverCredits.hpp"
 
@@ -77,8 +78,31 @@ namespace DNDS::Geom::Cartesian::WallDetail
             index row;
             int peer;
         };
-        size_t nextFacet = 0, nextPeer = 0;
-        std::vector<int> peers;
+        struct SearchCounters
+        {
+            uint64_t exactTests = 0;
+            DyadicTree::TreePredicateQueryCounters tree;
+        };
+        const auto mergeSearch = [&](const SearchCounters &local)
+        {
+            measured.exactTests += local.exactTests;
+            measured.tree.tree.routeNodeVisits += local.tree.tree.routeNodeVisits;
+            measured.tree.tree.localNodeVisits += local.tree.tree.localNodeVisits;
+            measured.tree.tree.servedQueries += local.tree.tree.servedQueries;
+            measured.tree.rankPredicateTests += local.tree.rankPredicateTests;
+            measured.tree.localPredicateTests += local.tree.localPredicateTests;
+            measured.tree.emittedRanks += local.tree.emittedRanks;
+            measured.tree.emittedLeaves += local.tree.emittedLeaves;
+        };
+        struct FacetRoute
+        {
+            std::optional<real> gap;
+            std::vector<int> peers;
+            SearchCounters counters;
+        };
+        const size_t routeCapacity = std::min(budget, size_t(64) * size_t(OMP::DistributedThreads()));
+        std::vector<FacetRoute> routes;
+        size_t firstFacet = 0, routeCount = 0, nextRoute = 0, nextPeer = 0;
         std::vector<Packet> pending;
         for (;;)
         {
@@ -86,46 +110,60 @@ namespace DNDS::Geom::Cartesian::WallDetail
                                 {
                 while (pending.size() < budget)
                 {
-                    if (nextPeer == peers.size())
+                    if (nextRoute == routeCount)
                     {
-                        std::optional<real> gap;
-                        while (nextFacet < facets.size())
+                        firstFacet += routeCount;
+                        routeCount = nextRoute = nextPeer = 0;
+                        if (firstFacet == facets.size()) break;
+                        routeCount = std::min(routeCapacity, facets.size() - firstFacet);
+                        routes.resize(routeCount);
+                        for (size_t i = 0; i < routeCount; ++i)
                         {
-                            if (facets[nextFacet])
-                                gap = padding(source.Primitive(index(nextFacet)).bodyId, source.RepresentationError(index(nextFacet)));
-                            if (gap) break;
-                            ++nextFacet;
+                            const index row = index(firstFacet + i);
+                            auto &route = routes[i];
+                            route.gap = facets[size_t(row)] ? padding(source.Primitive(row).bodyId, source.RepresentationError(row)) : std::nullopt;
+                            route.peers.clear();
+                            if (!route.peers.capacity()) route.peers.reserve(size_t(std::min(mpi.size, 8)));
+                            route.counters = {};
                         }
-                        if (nextFacet == facets.size()) break;
-                        peers.clear();
-                        nextPeer = 0;
-                        const auto &facet = *facets[nextFacet];
-                        const auto bounds = facet.Bounds();
-                        if (supportEnvelopes)
-                        {
-                            for (int rank = 0; rank < mpi.size; ++rank)
+                        OMP::ForSetupRows(0, index(routeCount), [&](index i)
+                                          {
+                            auto &route = routes[size_t(i)];
+                            if (!route.gap) return;
+                            const auto &facet = *facets[firstFacet + size_t(i)];
+                            const auto bounds = facet.Bounds();
+                            if (supportEnvelopes)
                             {
-                                const auto &box = (*supportEnvelopes)[size_t(rank)];
-                                if (box && geometry.Intersects(bounds, *box)) peers.push_back(rank);
+                                for (int rank = 0; rank < mpi.size; ++rank)
+                                {
+                                    const auto &box = (*supportEnvelopes)[size_t(rank)];
+                                    if (box && geometry.Intersects(bounds, *box)) route.peers.push_back(rank);
+                                }
                             }
-                        }
-                        else
-                            tree.VisitIntersectingRanks(latticeRoot, [&](const auto &node)
-                            {
-                                const auto box = supportBox(node, *gap);
-                                if (!geometry.Intersects(bounds, box)) return false;
-                                ++measured.exactTests;
-                                return facet.HasBoxContact(box);
-                            }, [&](int rank)
-                            {
-                                if (requests[size_t(rank)][0]) peers.push_back(rank);
-                            }, &measured.tree);
-                        ++nextFacet;
+                            else
+                                tree.VisitIntersectingRanks(latticeRoot, [&](const auto &node)
+                                {
+                                    const auto box = supportBox(node, *route.gap);
+                                    if (!geometry.Intersects(bounds, box)) return false;
+                                    ++route.counters.exactTests;
+                                    return facet.HasBoxContact(box);
+                                }, [&](int rank)
+                                {
+                                    if (requests[size_t(rank)][0]) route.peers.push_back(rank);
+                                }, &route.counters.tree);
+                        });
+                        for (const auto &route : routes) mergeSearch(route.counters);
                     }
+                    const auto &peers = routes[nextRoute].peers;
                     if (nextPeer < peers.size())
                     {
-                        pending.push_back({index(nextFacet - 1), peers[nextPeer++]});
+                        pending.push_back({index(firstFacet + nextRoute), peers[nextPeer++]});
                         ++measured.routedFacets;
+                    }
+                    else
+                    {
+                        ++nextRoute;
+                        nextPeer = 0;
                     }
                 }
                 measured.peakPending = std::max(measured.peakPending, uint64_t(pending.size())); });
@@ -173,17 +211,8 @@ namespace DNDS::Geom::Cartesian::WallDetail
                 const auto recordRows = ReadGeometryRows<7>(rec);
                 const auto coordinateRows = ReadGeometryRows<3 * dim>(xyz);
                 const auto errorRows = ReadGeometryRows<1>(err);
-                for (index row = 0; row < records.RowCount(); ++row)
+                const auto search = [&](index row, real gap, auto &counts, auto &&onHit)
                 {
-                    if constexpr (!std::is_invocable_v<Emit, index, DyadicTree::DyadicNodeKey<dim>, index, bool, real>)
-                        if (supportEnvelopes)
-                        {
-                            emit(rec.BorrowRow(row), xyz.BorrowRow(row), errorRows(row, 0));
-                            continue;
-                        }
-                    const index body = recordRows(row, 4);
-                    const auto gap = padding(body, errorRows(row, 0));
-                    DNDS_check_throw_info(gap, "wall facet receiver has no matching body padding");
                     const auto facet = ElementsGeometry::PreparedSimplex::Prepare(ElementsGeometry::P1GeometryView(
                         dim == 2 ? Elem::Line2 : Elem::Tri3, coordinateRows[row].data(), dim));
                     const auto bounds = facet.Bounds();
@@ -191,33 +220,78 @@ namespace DNDS::Geom::Cartesian::WallDetail
                     tree.VisitOwnedLeaves(latticeRoot, [&](const auto &node)
                     {
                         if (retained) return false;
-                        const auto box = supportBox(node, *gap);
+                        const auto box = supportBox(node, gap);
                         if (!geometry.Intersects(bounds, box)) return false;
                         // Prune long oblique facets on coarse nodes. Small
                         // facets need exact clipping only on actual leaves.
                         if (supportSides || (bounds.upper - bounds.lower).maxCoeff() <=
                                             2 * std::ldexp(root.side, -int(node.level))) return true;
-                        ++measured.exactTests;
+                        ++counts.exactTests;
                         return facet.HasBoxContact(box);
                     }, [&](index leaf)
                     {
-                        const auto key = queryKey(tree.OwnedNode(leaf));
-                        ++measured.exactTests;
-                        if (!facet.HasBoxContact(supportBox(tree.OwnedNode(leaf), *gap))) return;
+                        const auto node = tree.OwnedNode(leaf);
+                        ++counts.exactTests;
+                        if (!facet.HasBoxContact(supportBox(node, gap))) return;
+                        const auto key = queryKey(node);
                         bool nominal = computeNominal;
-                        if (computeNominal && (*gap || supportSides))
+                        if (computeNominal && (gap || supportSides))
                         {
-                            ++measured.exactTests;
+                            ++counts.exactTests;
                             nominal = facet.HasBoxContact(geometry.CellBounds(key));
                         }
-                        if constexpr (std::is_invocable_v<Emit, index, decltype(key), index, bool, real>)
-                            emit(leaf, key, body, nominal, *gap);
-                        else
-                        {
-                            emit(rec.BorrowRow(row), xyz.BorrowRow(row), errorRows(row, 0));
-                            retained = true;
-                        }
-                    }, &measured.tree);
+                        retained = onHit(leaf, key, nominal);
+                    }, &counts.tree);
+                    return retained;
+                };
+                const auto gapFor = [&](index row)
+                {
+                    const auto gap = padding(recordRows(row, 4), errorRows(row, 0));
+                    DNDS_check_throw_info(gap, "wall facet receiver has no matching body padding");
+                    return *gap;
+                };
+                if constexpr (std::is_invocable_v<Emit, index, DyadicTree::DyadicNodeKey<dim>, index, bool, real>)
+                {
+                    for (index row = 0; row < records.RowCount(); ++row)
+                    {
+                        const real gap = gapFor(row);
+                        search(row, gap, measured, [&](index leaf, const auto &key, bool nominal)
+                               {
+                            emit(leaf, key, recordRows(row, 4), nominal, gap);
+                            return false;
+                        });
+                    }
+                }
+                else
+                {
+                    const index rows = records.RowCount();
+                    const auto publish = [&](index row)
+                    { emit(rec.BorrowRow(row), xyz.BorrowRow(row), errorRows(row, 0)); };
+                    if (supportEnvelopes)
+                    {
+                        for (index row = 0; row < rows; ++row) publish(row);
+                        return;
+                    }
+                    // Search workers keep their own counters and a one-byte
+                    // result per facet. Publish through the original ordered
+                    // receiver callback after the team and before any MPI.
+                    const index parts = std::min(index(OMP::DistributedThreads()), std::max(rows, index(1)));
+                    const index stride = rows / parts, remainder = rows % parts;
+                    std::vector<SearchCounters> work(static_cast<size_t>(parts));
+                    std::vector<uint8_t> keep(size_t(rows), 0);
+                    std::vector<real> gaps(static_cast<size_t>(rows));
+                    for (index row = 0; row < rows; ++row) gaps[size_t(row)] = gapFor(row);
+                    OMP::ForSetupRows(0, parts, [&](index part)
+                                      {
+                        const index first = part * stride + std::min(part, remainder);
+                        const index last = first + stride + (part < remainder);
+                        auto &local = work[size_t(part)];
+                        for (index row = first; row < last; ++row)
+                            keep[size_t(row)] = search(row, gaps[size_t(row)], local, [](index, const auto &, bool) { return true; });
+                    });
+                    for (const auto &local : work) mergeSearch(local);
+                    for (index row = 0; row < rows; ++row)
+                        if (keep[size_t(row)]) publish(row);
                 } });
         }
         const uint64_t rowBytes = 7 * sizeof(index) + uint64_t(3 * dim + 1) * sizeof(real);

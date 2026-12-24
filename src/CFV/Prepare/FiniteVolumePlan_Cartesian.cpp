@@ -2,6 +2,7 @@
 #include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include <limits>
 
 namespace DNDS::CFV
@@ -22,8 +23,8 @@ namespace DNDS::CFV
             all = all && flag != 0;
         }
         DNDS_check_throw_info(all == activeFaces.allLocalActive, "Cartesian activity summary is stale");
-        for (index cell = 0; cell < mesh.ownedCells; ++cell)
-        {
+        OMP::ForSetupRows(0, mesh.ownedCells, [&](index cell)
+                          {
             const auto raw = mesh.CellFaces(cell);
             const auto row = activeFaces.CellFaces(cell);
             DNDS_check_throw_info(row.size() == (IsActive(cell) ? raw.size() : 0), "Cartesian active row lost a material slot");
@@ -53,8 +54,7 @@ namespace DNDS::CFV
                 else
                     DNDS_check_throw_info((item.kind == Kind::PhysicalSolid || (allowOversetHoles && item.kind == Kind::OversetHole)) && item.zone > 0,
                                           "Cartesian inactive parent needs a solid or overset boundary");
-            }
-        }
+            } });
     }
     template void CartesianNumericalTopologyView<2>::ValidateHostIncidences(bool) const;
     template void CartesianNumericalTopologyView<3>::ValidateHostIncidences(bool) const;
@@ -180,8 +180,8 @@ namespace DNDS::CFV
                     }
                 const auto faceRuleRead = faceRule.Read();
                 const auto referenceRule = Geom::ReadGeometryRows<4>(faceRuleRead);
-                for (index face = 0; face < mesh.localFaces; ++face)
-                {
+                OMP::ForSetupRows(0, mesh.localFaces, [&](index face)
+                                  {
                     // Geom INTERNAL_ZONE (-1) is not a periodic-BC declaration.
                     // Only a one-parent boundary face carries a BC code here.
                     DNDS_check_throw_info(mesh.FaceCells(face)[1] != UnInitIndex ||
@@ -199,7 +199,7 @@ namespace DNDS::CFV
                             DNDS_check_throw_info(std::isfinite(weight) && weight >= 0, "invalid Cartesian radial face weight");
                         }
                     }
-                }
+                });
                 std::array<real, 2> cellJacobianRange{std::numeric_limits<real>::infinity(), 0};
                 for (index cell = 0; cell < mesh.localCells; ++cell)
                 {

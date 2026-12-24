@@ -4,7 +4,9 @@
 #include "ImmersedWall.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include "Geom/Cartesian/RootQueryGeometry.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "DNDS/Math/HardEigen.hpp"
+#include <utility>
 
 namespace DNDS::Cauchy
 {
@@ -68,24 +70,33 @@ namespace DNDS::Cauchy
                 std::map<index, std::vector<std::pair<index, index>>> rows;
                 context->LocalStage([&]
                                     {
+                    std::vector<index> patches(faces.size(), -1);
+                    if (wall.stationary)
+                        OMP::ForSetupRows(0, index(faces.size()), [&](index j)
+                                          {
+                            const auto &face = faces[size_t(j)];
+                            if (face.zone != surface.Zone()) return;
+                            const auto leaf = source.numbering->CellToLeaf(face.cell);
+                            patches[size_t(j)] = wall.stationary->Project(Geom::tPointConstMap(face.point.data()),
+                                2 * grid.CellSide(leaf), World(grid.CellCenter(leaf))).patch;
+                        });
                     for (size_t j=0;j<faces.size();++j)
                     {
                         const auto &f=faces[j];
                         if (f.zone!=surface.Zone()) continue;
                         const auto leaf=source.numbering->CellToLeaf(f.cell);
-                        const auto x=World(grid.CellCenter(leaf));
-                        const auto patch=wall.stationary ? wall.stationary->Project(Geom::tPointConstMap(f.point.data()),2*grid.CellSide(leaf),x).patch : index(-1);
-                        rows[leaf].emplace_back(patch,index(j));
+                        rows[leaf].emplace_back(patches[j],index(j));
                     }
-                    for (size_t j=0;j<rule.size();++j)
-                    {
-                        const auto &p=rule[j].point;
-                        tPoint r=tPoint::Constant(3*h[j]);
+                    boxes.resize(rule.size());
+                    OMP::ForSetupRows(0, index(rule.size()), [&](index j)
+                                      {
+                        const auto &p=rule[size_t(j)].point;
+                        tPoint r=tPoint::Constant(3*h[size_t(j)]);
                         if constexpr (dim==2) r.z()=0;
                         const auto box=root.LatticeEnclosure({p-r,p+r});
                         DNDS_check_throw_info(box,"immersed quadrature outside tree");
-                        boxes.push_back(*box);
-                    } });
+                        boxes[size_t(j)] = *box;
+                    }); });
                 const auto hits = tree.IntersectBoxes(boxes);
                 std::map<std::pair<int, index>, index> slots;
                 std::vector<R::RowRequest> requests;
@@ -119,15 +130,19 @@ namespace DNDS::Cauchy
                                     {
                     const auto read=hits.leaves.Read();
                     const auto reply=received.Read();
-                    for (size_t j=0;j<rule.size();++j)
-                    {
-                        const auto &q=rule[j];
+                    const auto hitRows = read.View();
+                    const auto patchRows = reply.View();
+                    const auto &lookup = std::as_const(slots);
+                    std::vector<index> winners(rule.size());
+                    OMP::ForSetupRows(0, index(rule.size()), [&](index j)
+                                      {
+                        const auto &q=rule[size_t(j)];
                         std::optional<std::array<real,4>> best;
                         index winner=-1;
-                        for (const auto &hit : read.View()[j])
+                        for (const auto &hit : hitRows[j])
                         {
-                            const auto slot=slots.at({hit.owner,hit.local});
-                            const auto labels=reply.View()[slot];
+                            const auto slot=lookup.at({hit.owner,hit.local});
+                            const auto labels=patchRows[slot];
                             if (std::find(labels.begin(),labels.end(),q.patch)==labels.end()) continue;
                             const tPoint x=root.Sample(hit.key,1u<<dim);
                             const tPoint dx=x-q.point;
@@ -146,7 +161,12 @@ namespace DNDS::Cauchy
                             winner=slot;
                         }
                         DNDS_check_throw_info(winner>=0,"missing visible same-patch Cartesian receiver at physical quadrature site "+std::to_string(q.primitive));
-                        const auto &row=requests[winner];
+                        winners[size_t(j)] = winner;
+                    });
+                    for (size_t j=0;j<rule.size();++j)
+                    {
+                        const auto &q = rule[j];
+                        const auto &row=requests[size_t(winners[j])];
                         send[row.sourceRank].push_back(index(ids.size()));
                         ids.push_back({row.sourceRow,q.patch,q.primitive});
                         values.push_back({q.point.x(),q.point.y(),q.point.z(),q.normal.x(),q.normal.y(),q.normal.z(),q.weight});
@@ -159,27 +179,32 @@ namespace DNDS::Cauchy
                     const auto data=records.rows.Read();
                     const tPoint origin=Geom::tPointConstMap(poses[b].sample.center.data());
                     DNDS_check_throw_info(keys.sourceOffsets==records.sourceOffsets,"inconsistent surface site routes");
-                    for (int rank=0;rank<int(keys.sourceOffsets.size())-1;++rank)
-                        for (index i=keys.sourceOffsets[rank];i<keys.sourceOffsets[rank+1];++i)
+                    const auto siteKeys = keysRead.View();
+                    const auto siteData = data.View();
+                    const auto &faceRows = std::as_const(rows);
+                    const size_t first = sites.size();
+                    sites.resize(first + size_t(keys.rows.RowCount()));
+                    OMP::ForSetupRows(0, keys.rows.RowCount(), [&](index i)
+                                      {
+                        const int rank = int(std::upper_bound(keys.sourceOffsets.begin(), keys.sourceOffsets.end(), i) - keys.sourceOffsets.begin() - 1);
+                        const index cell = siteKeys(i, 0), patch = siteKeys(i, 1);
+                        const auto *v = siteData.Row(i);
+                        const tPoint point = Geom::tPointConstMap(v);
+                        index receiver = -1;
+                        std::array<real, 4> best{};
+                        for (const auto &[label, j] : faceRows.at(cell))
                         {
-                            const index cell=keysRead.View()(i,0), patch=keysRead.View()(i,1);
-                            const auto *v=data.View().Row(i);
-                            const tPoint point=Geom::tPointConstMap(v);
-                            index receiver=-1;
-                            std::array<real,4> best{};
-                            for (const auto &[label,j]:rows.at(cell))
-                            {
-                                if (label!=patch) continue;
-                                const tPoint x=Geom::tPointConstMap(faces[j].point.data());
-                                const std::array<real,4> key{(point-x).squaredNorm(),x.x(),x.y(),x.z()};
-                                if (receiver<0 || key<best) {receiver=j;best=key;}
-                            }
-                            DNDS_check_throw_info(receiver>=0,"missing routed immersed receiver");
-                            const auto numeric=source.numbering->LeafToCell(cell);
-                            DNDS_check_throw_info(numeric != UnInitIndex,"immersed receiver has no numerical cell");
-                            sites.push_back({surface.Body(),numeric,receiver,point,Geom::tPointConstMap(v+3),point-origin,
-                                             World(grid.CellCenter(cell)),v[6],grid.CellSide(cell),surface.Zone(),rank!=tree.Rank(),keysRead.View()(i,2)});
-                        } });
+                            if (label != patch) continue;
+                            const tPoint x = Geom::tPointConstMap(faces[j].point.data());
+                            const std::array<real, 4> key{(point - x).squaredNorm(), x.x(), x.y(), x.z()};
+                            if (receiver < 0 || key < best) { receiver = j; best = key; }
+                        }
+                        DNDS_check_throw_info(receiver >= 0, "missing routed immersed receiver");
+                        const auto numeric = source.numbering->LeafToCell(cell);
+                        DNDS_check_throw_info(numeric != UnInitIndex, "immersed receiver has no numerical cell");
+                        sites[first + size_t(i)] = {surface.Body(), numeric, receiver, point, Geom::tPointConstMap(v + 3), point - origin,
+                                                   World(grid.CellCenter(cell)), v[6], grid.CellSide(cell), surface.Zone(), rank != tree.Rank(), siteKeys(i, 2)};
+                    }); });
             }
         }
     }

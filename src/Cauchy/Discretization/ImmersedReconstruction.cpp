@@ -70,6 +70,7 @@ namespace DNDS::Cauchy
                                                      {
             const auto rows = modal ? volume.BoundaryPoints() : volume.BoundaryFaces();
             result = Array(Runtime::RowLayout::Dense(rows.size(),ShiftedWall::Width));
+            result.SetName("Cauchy/IBM/shiftedFaceSites", DNDS_ALLOCATION_SITE());
             const int dim = geometry.Dimension();
             auto output = result.Write();
             geometry.VisitSource([&](const auto &source){

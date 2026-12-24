@@ -221,6 +221,8 @@ namespace DNDS::CFV::Detail
                 for (int column = 0; column < 3; ++column)
                     write.View()(row, column) = boundaries[size_t(row)][column];
         }
+        data.signatures.SetName("CFV/gradient/Cartesian/templateSignatures", DNDS_ALLOCATION_SITE());
+        data.weights.SetName("CFV/gradient/Cartesian/templateWeights", DNDS_ALLOCATION_SITE());
         data.boundaryFaces.SetName("CFV/gradient/Cartesian/boundaryFaces", DNDS_ALLOCATION_SITE());
         return data;
     }

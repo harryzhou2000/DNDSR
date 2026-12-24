@@ -169,6 +169,13 @@ namespace DNDS::Geom::Cartesian
             state->faceCells = Runtime::BuildArrayRows<index>(size_t(view.localFaces), [](size_t)
                                                               { return 2; }, [&](size_t row, auto out)
                                                               { for (int j = 0; j < 2; ++j) { const auto leaf = view.faceCells(index(row), j); out[j] = leaf == UnInitIndex ? leaf : geometry.at(size_t(leaf)); } }, 2);
+            state->keys.SetName("Geom/Cartesian/ActiveSpace/cellKeys", DNDS_ALLOCATION_SITE());
+            state->owners.SetName("Geom/Cartesian/ActiveSpace/cellOwners", DNDS_ALLOCATION_SITE());
+            state->faces.SetName("Geom/Cartesian/ActiveSpace/cellFaces", DNDS_ALLOCATION_SITE());
+            state->faceCells.SetName("Geom/Cartesian/ActiveSpace/faceCells", DNDS_ALLOCATION_SITE());
+            state->offsets.SetName("Geom/Cartesian/ActiveSpace/sideOffsets", DNDS_ALLOCATION_SITE());
+            if (leaves.Mesh().Periodic().Mask())
+                state->bits.SetName("Geom/Cartesian/ActiveSpace/cellFacePeriodicBits", DNDS_ALLOCATION_SITE());
             return CartesianActiveSpace(std::move(state));
         }
         const CartesianCellNumbering &Numbering() const { return _state->numbering; }

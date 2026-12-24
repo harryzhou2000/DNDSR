@@ -23,6 +23,9 @@ namespace DNDS::Cauchy
     {
         R::PayloadPlan transfer(_plan->route, state.Layout(), R::ElementSchema::Arithmetic<real>());
         _means = R::Array<real>(transfer.DestinationLayout(), state.GetDevice());
+        _means.SetName("Cauchy/WallModel/IBM/donorMeans", DNDS_ALLOCATION_SITE());
+        _traces.SetName("Cauchy/WallModel/IBM/faceTraces", DNDS_ALLOCATION_SITE());
+        values.SetName("Cauchy/WallModel/IBM/wallFluxSamples", DNDS_ALLOCATION_SITE());
         _binding.emplace(transfer.Bind(state, _means, state.GetDevice() == R::Device::Host() ? R::TransferTransport::Direct : R::TransferTransport::DevicePacked, std::move(options)));
     }
 

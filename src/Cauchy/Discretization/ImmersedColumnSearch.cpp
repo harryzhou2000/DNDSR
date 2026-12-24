@@ -5,7 +5,9 @@
 #include "Cauchy/Boundary/WallStationSelection.hpp"
 #include "Geom/Cartesian/SegmentQueries.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
+#include <utility>
 
 namespace DNDS::Cauchy
 {
@@ -37,36 +39,63 @@ namespace DNDS::Cauchy
             index body, primitive;
         };
 
+        // Workers collect variable-size records into reusable buffers for
+        // contiguous ranges. Merge in input order before the rank exchange.
+        template <class Record, class Produce, class Merge>
+        void CollectSetupRecords(index count, index expectedPerRow, Produce produce, Merge merge)
+        {
+            const index workers = OMP::DistributedThreads();
+            const index rowsPerBlock = std::clamp(count / workers + (count % workers != 0), index(1), index(2048));
+            const auto blocksFor = [=](index rows)
+            { return rows / rowsPerBlock + (rows % rowsPerBlock != 0); };
+            const index capacity = std::min(workers, blocksFor(count));
+            std::vector<std::vector<Record>> buffers(static_cast<size_t>(capacity));
+            for (auto &buffer : buffers)
+                buffer.reserve(size_t(rowsPerBlock * expectedPerRow));
+            for (index first = 0; first < count;)
+            {
+                const index blocks = std::min(capacity, blocksFor(count - first));
+                OMP::ForSetupRows(0, blocks, [&](index block)
+                                  {
+                    auto &records = buffers[size_t(block)];
+                    records.clear();
+                    const index begin = first + block * rowsPerBlock;
+                    produce(begin, begin + std::min(rowsPerBlock, count - begin), records); });
+                for (index block = 0; block < blocks; ++block)
+                    for (const auto &record : buffers[size_t(block)])
+                        merge(record);
+                first += std::min(blocks * rowsPerBlock, count - first);
+            }
+        }
+
         // Both the normal prefix and the oblique path to a candidate's
         // center must be clear. The wall support retained by a single
         // receiver cannot certify a segment longer than its halo.
         template <int dim>
-        std::vector<bool> Visible(const CartesianDomainSource<dim> &source, const ImmersedWall &wall,
-                                  const std::vector<Segment> &segments)
+        std::vector<uint8_t> Visible(const CartesianDomainSource<dim> &source, const ImmersedWall &wall,
+                                     const std::vector<Segment> &segments)
         {
             const auto &tree = source.space.Mesh().Topology();
             const auto context = tree.Context();
             const MPIInfo mpi(context->Communicator());
             const C::RootQueryGeometry<dim> root(source.space.Mesh().Root(), tree.Topology().Height());
-            std::vector<bool> clear(segments.size(), true);
+            std::vector<uint8_t> clear(segments.size(), true);
             if (!wall.stationary)
             {
                 const auto poses = wall.At(0, context);
-                for (size_t i = 0; i < segments.size(); ++i)
-                {
-                    const auto &s = segments[i];
-                    const tPoint delta = s.to - s.from;
-                    for (size_t j = 0; j < wall.bodies.size(); ++j)
-                    {
-                        const auto &surface = wall.bodies[j].surface;
-                        if (surface.Body() == s.body)
-                            continue;
-                        const auto [x, r] = surface.BoundingBall(poses[j].pose);
-                        const real t = std::clamp((x - s.from).dot(delta) / delta.squaredNorm(), real(0), real(1));
-                        if ((s.from + t * delta - x).squaredNorm() <= r * r)
-                            clear[i] = false;
-                    }
-                }
+                context->LocalStage([&]
+                                    { OMP::ForSetupRows(0, index(segments.size()), [&](index i)
+                                                        {
+                        const auto &s = segments[size_t(i)];
+                        const tPoint delta = s.to - s.from;
+                        for (size_t j = 0; j < wall.bodies.size(); ++j)
+                        {
+                            const auto &surface = wall.bodies[j].surface;
+                            if (surface.Body() == s.body) continue;
+                            const auto [x, r] = surface.BoundingBall(poses[j].pose);
+                            const real t = std::clamp((x - s.from).dot(delta) / delta.squaredNorm(), real(0), real(1));
+                            if ((s.from + t * delta - x).squaredNorm() <= r * r) clear[size_t(i)] = false;
+                        } }); });
                 return clear;
             }
             std::vector<std::vector<index>> send(mpi.size), back(mpi.size);
@@ -74,18 +103,21 @@ namespace DNDS::Cauchy
             std::vector<std::array<index, 2>> ids;
             context->LocalStage([&]
                                 {
-                for (size_t i=0;i<segments.size();++i)
-                {
-                    const auto &s=segments[i];
-                    const C::SegmentQuery<dim> ray(root,s.from,s.to);
-                    bool issued=false;
-                    tree.VisitIntersectingRanks(ray.Box(),ray,[&](int rank){
-                        send[rank].push_back(index(i));issued=true;
-                    });
-                    DNDS_check_throw_info(issued,"unroutable immersed visibility segment");
-                    lines.push_back({s.from.x(),s.from.y(),s.from.z(),s.to.x(),s.to.y(),s.to.z()});
-                    ids.push_back({index(i),s.primitive});
-                } });
+                lines.resize(segments.size());
+                ids.resize(segments.size());
+                CollectSetupRecords<std::pair<int, index>>(index(segments.size()), std::min(mpi.size, 4), [&](index first, index last, auto &routes)
+                                                            {
+                    for (index i = first; i < last; ++i)
+                    {
+                        const auto &s = segments[size_t(i)];
+                        const C::SegmentQuery<dim> ray(root, s.from, s.to);
+                        const auto before = routes.size();
+                        tree.VisitIntersectingRanks(ray.Box(), ray, [&](int peer) { routes.emplace_back(peer, i); });
+                        DNDS_check_throw_info(routes.size() != before, "unroutable immersed visibility segment");
+                        lines[size_t(i)] = {s.from.x(),s.from.y(),s.from.z(),s.to.x(),s.to.y(),s.to.z()};
+                        ids[size_t(i)] = {i, s.primitive};
+                    }
+                }, [&](const auto &route) { send[route.first].push_back(route.second); }); });
             const auto keys = ExchangeRecords(context, ids, send);
             const auto received = ExchangeRecords(context, lines, send);
             std::vector<std::array<index, 1>> blocked;
@@ -94,16 +126,21 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(received.sourceOffsets==keys.sourceOffsets,"mismatched visibility query IDs");
                 const auto points=received.rows.Read();
                 const auto key=keys.rows.Read();
+                const auto pointRows = points.View();
+                const auto keyRows = key.View();
+                std::vector<uint8_t> hit(size_t(received.rows.RowCount()), 0);
+                OMP::ForSetupRows(0, received.rows.RowCount(), [&](index i)
+                                  {
+                    const auto *v = pointRows.Row(i);
+                    hit[size_t(i)] = !wall.stationary->ClearLocalSegment(tPointConstMap(v), tPointConstMap(v+3), keyRows(i,1));
+                });
                 for (int peer=0;peer<mpi.size;++peer)
                     for (index i=keys.sourceOffsets[peer];i<keys.sourceOffsets[peer+1];++i)
-                    {
-                        const auto *v=points.View().Row(i);
-                        if (!wall.stationary->ClearLocalSegment(tPointConstMap(v),tPointConstMap(v+3),key.View()(i,1)))
+                        if (hit[size_t(i)])
                         {
                             back[peer].push_back(index(blocked.size()));
-                            blocked.push_back({key.View()(i,0)});
-                        }
-                    } });
+                            blocked.push_back({keyRows(i,0)});
+                        } });
             const auto veto = ExchangeRecords(context, blocked, back);
             context->LocalStage([&]
                                 {
@@ -114,15 +151,15 @@ namespace DNDS::Cauchy
 
         struct Ray
         {
-            index site;
+            index site = -1;
             real low, high;
-            std::vector<Station> stations;
+            index first = 0, end = 0;
         };
 
         template <int dim>
-        void Trace(const CartesianDomainSource<dim> &source, const ImmersedWall &wall,
-                   const std::vector<ImmersedReceiver> &sites, const WallRaySearchSettings &search,
-                   real length, std::vector<Ray> &rays)
+        std::vector<Station> Trace(const CartesianDomainSource<dim> &source, const ImmersedWall &wall,
+                                   const std::vector<ImmersedReceiver> &sites, const WallRaySearchSettings &search,
+                                   real length, std::vector<Ray> &rays)
         {
             const auto &tree = source.space.Mesh().Topology();
             const auto &context = tree.Context();
@@ -132,61 +169,106 @@ namespace DNDS::Cauchy
             std::vector<std::vector<index>> send(mpi.size), back(mpi.size);
             context->LocalStage([&]
                                 {
-                for (size_t i=0;i<rays.size();++i)
-                {
-                    auto &ray=rays[i];
-                    const auto &q=sites[ray.site];
-                    const auto &a=q.point;
-                    const tPoint b=a+ray.high*q.normal;
-                    const C::SegmentQuery<dim> query(root,a,b);
-                    lines.push_back({real(Slot(i)),a.x(),a.y(),a.z(),b.x(),b.y(),b.z(),ray.high});
-                    tree.VisitIntersectingRanks(query.Box(),query,[&](int rank){send[rank].push_back(i);});
-                } });
+                lines.resize(rays.size());
+                CollectSetupRecords<std::pair<int, index>>(index(rays.size()), std::min(mpi.size, 4), [&](index first, index last, auto &routes)
+                                                            {
+                    for (index i = first; i < last; ++i)
+                    {
+                        const auto &ray = rays[size_t(i)];
+                        const auto &q = sites[ray.site];
+                        const auto &a = q.point;
+                        const tPoint b = a + ray.high * q.normal;
+                        const C::SegmentQuery<dim> query(root, a, b);
+                        lines[size_t(i)] = {real(Slot(i)),a.x(),a.y(),a.z(),b.x(),b.y(),b.z(),ray.high};
+                        tree.VisitIntersectingRanks(query.Box(), query, [&](int peer) { routes.emplace_back(peer, i); });
+                    }
+                }, [&](const auto &route) { send[route.first].push_back(route.second); }); });
             const auto remote = ExchangeRecords(context, lines, send);
             std::vector<std::array<real, 8>> crossings;
             context->LocalStage([&]
                                 {
-                const auto &active=source.solid.Activity().Flags();
-                const auto read=remote.rows.Read();
-                for (int peer=0;peer<mpi.size;++peer)
-                    for (index i=remote.sourceOffsets[peer];i<remote.sourceOffsets[peer+1];++i)
+                const auto &active = source.solid.Activity().Flags();
+                const auto read = remote.rows.Read();
+                const auto records = read.View();
+                const auto &offsets = remote.sourceOffsets;
+                struct Crossing
+                {
+                    size_t peer;
+                    std::array<real, 8> row;
+                };
+                CollectSetupRecords<Crossing>(remote.rows.RowCount(), 12, [&](index first, index last, auto &results)
+                                               {
+                    size_t peer = size_t(std::upper_bound(offsets.begin(), offsets.end(), first) - offsets.begin() - 1);
+                    for (index i = first; i < last; ++i)
                     {
-                        const auto *v=read.View().Row(i);
-                        const C::SegmentQuery<dim> query(root,tPointConstMap(v+1),tPointConstMap(v+4));
-                        tree.VisitOwnedLeaves(query.Box(),query,[&](index cell){
-                            const auto key=tree.OwnedNode(cell);
-                            const auto hit=query.Intersection(key);
-                            DNDS_check_throw_info(hit,"lost immersed ray interval");
-                            const tPoint center=root.Sample(key,1u<<dim);
-                            const auto numeric=source.numbering->LeafToCell(cell);
-                            DNDS_check_throw_info(!active[cell] || numeric != UnInitIndex,"active wall station has no numerical cell");
-                            back[peer].push_back(index(crossings.size()));
-                            crossings.push_back({v[0],real(active[cell] ? Slot(numeric) : 0),hit->begin*v[7],hit->end*v[7],
-                                                 center.x(),center.y(),center.z(),real(active[cell])});
+                        while (i == offsets[peer + 1]) ++peer;
+                        const auto *v = records.Row(i);
+                        const C::SegmentQuery<dim> query(root, tPointConstMap(v + 1), tPointConstMap(v + 4));
+                        tree.VisitOwnedLeaves(query.Box(), query, [&](index cell)
+                                              {
+                            const auto key = tree.OwnedNode(cell);
+                            const auto hit = query.Intersection(key);
+                            DNDS_check_throw_info(hit, "lost immersed ray interval");
+                            const tPoint center = root.Sample(key, 1u << dim);
+                            const auto numeric = source.numbering->LeafToCell(cell);
+                            const bool fluid = active[cell];
+                            DNDS_check_throw_info(!fluid || numeric != UnInitIndex, "active wall station has no numerical cell");
+                            results.push_back({peer, {v[0], real(fluid ? Slot(numeric) : 0), hit->begin * v[7], hit->end * v[7],
+                                                       center.x(), center.y(), center.z(), real(fluid)}});
                         });
-                    } });
+                    }
+                }, [&](const auto &crossing)
+                   {
+                    back[crossing.peer].push_back(index(crossings.size()));
+                    crossings.push_back(crossing.row);
+                }); });
             const auto leaves = ExchangeRecords(context, crossings, back);
             std::vector<Segment> segments;
+            std::vector<Station> stations;
+            std::vector<index> segmentOffsets(rays.size() + 1);
             context->LocalStage([&]
                                 {
                 const auto read=leaves.rows.Read();
+                const auto rows = read.View();
+                std::vector<index> cursor(rays.size(), 0);
+                for (index i = 0; i < leaves.rows.RowCount(); ++i)
+                    ++cursor.at(size_t(rows(i, 0)));
+                const index total = OMP::ExclusivePrefixRows(index(rays.size()), [&](index row) { return cursor[size_t(row)]; },
+                    [&](index row, index offset)
+                    {
+                        if (row < index(rays.size()))
+                        {
+                            auto &ray = rays[size_t(row)];
+                            ray.first = offset;
+                            ray.end = offset + cursor[size_t(row)];
+                        }
+                    }, "immersed ray interval offsets");
+                stations.resize(size_t(total));
+                OMP::ForRows(0, index(rays.size()), [&](index i)
+                             { cursor[size_t(i)] = rays[size_t(i)].first; });
+                // Received rows can share a ray. Keep their peer and input
+                // ordering during this inexpensive scatter into fixed slots.
                 for (int peer=0;peer<mpi.size;++peer)
                     for (index i=leaves.sourceOffsets[peer];i<leaves.sourceOffsets[peer+1];++i)
                     {
-                        const auto *v=read.View().Row(i);
-                        rays.at(size_t(v[0])).stations.push_back({peer,int(v[1]),0,0,v[2],v[3],tPointConstMap(v+4),v[7]>0});
+                        const auto *v = rows.Row(i);
+                        stations[size_t(cursor[size_t(v[0])]++)] = {peer,int(v[1]),0,0,v[2],v[3],tPointConstMap(v+4),v[7]>0};
                     }
-                for (auto &r:rays)
-                {
+                std::vector<index> segmentCounts(rays.size(), 0);
+                OMP::ForSetupRows(0, index(rays.size()), [&](index i)
+                                  {
+                    const auto &r = rays[size_t(i)];
                     const auto &q=sites[r.site];
-                    auto &s=r.stations;
-                    std::sort(s.begin(),s.end(),[](const auto &a,const auto &b){return a.begin<b.begin;});
-                    DNDS_check_throw_info(!s.empty(),"missing immersed ray support");
+                    DNDS_check_throw_info(r.first < r.end, "missing immersed ray support");
+                    std::sort(stations.begin() + r.first, stations.begin() + r.end,
+                              [](const auto &a,const auto &b) { return a.begin < b.begin; });
                     real previous=0;
                     int depth=0;
                     const real tol=128*std::numeric_limits<real>::epsilon()*r.high;
-                    for (auto &x:s)
+                    auto &count = segmentCounts[size_t(i)];
+                    for (index j = r.first; j < r.end; ++j)
                     {
+                        auto &x = stations[size_t(j)];
                         DNDS_check_throw_info(std::abs(x.begin-previous)<=tol && x.end>x.begin,
                                               "gap or duplicate in immersed ray ownership");
                         previous=x.end;
@@ -195,22 +277,41 @@ namespace DNDS::Cauchy
                         x.height=offset.dot(q.normal);
                         x.active=x.active && x.height>0 && x.height>=x.begin && x.height<=x.end &&
                             (offset-x.height*q.normal).norm()<=search.maxCenterOffset*length;
-                        if (!x.active) continue;
-                        segments.push_back({q.point,q.point+x.height*q.normal,q.body,q.primitive});
-                        segments.push_back({q.point,x.center,q.body,q.primitive});
+                        count += 2 * int(x.active);
                     }
-                } });
+                });
+                const index nSegments = OMP::ExclusivePrefixRows(index(rays.size()), [&](index i) { return segmentCounts[size_t(i)]; },
+                    [&](index i, index offset) { segmentOffsets[size_t(i)] = offset; }, "immersed ray visibility offsets");
+                segments.resize(size_t(nSegments));
+                OMP::ForSetupRows(0, index(rays.size()), [&](index i)
+                                  {
+                    const auto &r = rays[size_t(i)];
+                    const auto &q = sites[r.site];
+                    auto target = segmentOffsets[size_t(i)];
+                    for (index j = r.first; j < r.end; ++j)
+                    {
+                        const auto &x = stations[size_t(j)];
+                        if (!x.active) continue;
+                        segments[size_t(target++)] = {q.point, q.point + x.height * q.normal, q.body, q.primitive};
+                        segments[size_t(target++)] = {q.point, x.center, q.body, q.primitive};
+                    }
+                }); });
             const auto visible = Visible(source, wall, segments);
             context->LocalStage([&]
-                                {
-                size_t j=0;
-                for (auto &ray:rays)
-                    for (auto &x:ray.stations)
+                                { OMP::ForSetupRows(0, index(rays.size()), [&](index i)
+                                                    {
+                    const auto &ray = rays[size_t(i)];
+                    index j = segmentOffsets[size_t(i)];
+                    for (index row = ray.first; row < ray.end; ++row)
+                    {
+                        auto &x = stations[size_t(row)];
                         if (x.active)
                         {
-                            x.active=visible.at(j)&&visible.at(j+1);
-                            j+=2;
-                        } });
+                            x.active = visible.at(size_t(j)) && visible.at(size_t(j + 1));
+                            j += 2;
+                        }
+                    } }); });
+            return stations;
         }
 
         template <class T>
@@ -236,14 +337,15 @@ namespace DNDS::Cauchy
                                 {
                 for (auto zone:search.zones)
                     DNDS_check_throw_info(wall.HasZone(zone),"wall search must target immersed zones");
-                for (size_t i=0;i<sites.size();++i)
-                {
+                rays.resize(sites.size());
+                OMP::ForSetupRows(0, index(sites.size()), [&](index i)
+                                  {
                     const auto &q=sites[i];
                     const auto &bc=settings.boundaries.at(std::to_string(q.zone));
                     const bool selected=std::find(search.zones.begin(),search.zones.end(),q.zone)!=search.zones.end();
                     const bool eligible=bc.kind=="noSlipWall" && bc.thermal=="isothermal" && bc.temperature>0;
                     DNDS_check_throw_info(!selected || eligible,"immersed wall model needs a stationary isothermal wall");
-                    if (!eligible || (!search.zones.empty() && !selected)) continue;
+                    if (!eligible || (!search.zones.empty() && !selected)) return;
                     real lo=search.minHeight,hi=search.maxHeight;
                     for (const auto &region:search.regions)
                     {
@@ -253,14 +355,15 @@ namespace DNDS::Cauchy
                             (x.array()>tPointConstMap(region.upper.data()).array()).any()) continue;
                         lo=region.minHeight;hi=region.maxHeight;break;
                     }
-                    rays.push_back({index(i),lo*model.referenceLength,hi*model.referenceLength,{}});
-                }
+                    rays[size_t(i)] = {i,lo*model.referenceLength,hi*model.referenceLength};
+                });
+                rays.erase(std::remove_if(rays.begin(), rays.end(), [](const Ray &ray) { return ray.site < 0; }), rays.end());
                 std::stable_sort(rays.begin(),rays.end(),[&](const auto &a,const auto &b){
                     return sites[a.site].faceRow<sites[b.site].faceRow;
                 }); });
             DNDS_check_throw_info(MPI::AllreduceValue<MPI::Reduction::Sum>(index(rays.size()), mpi.comm) > 0,
                                   "empty immersed wall-model selection");
-            Trace(source, wall, sites, search, model.referenceLength, rays);
+            auto traced = Trace(source, wall, sites, search, model.referenceLength, rays);
             R::Array<ImmersedColumn> columnRows;
             R::Array<WallModel::PointRow> stationRows;
             R::Array<ImmersedFaceColumns> faceRows;
@@ -268,19 +371,80 @@ namespace DNDS::Cauchy
             std::vector<R::RowRequest> requests;
             context->LocalStage([&]
                                 {
+                struct MolecularDonor
+                {
+                    int rank = -1, cell = -1;
+                    real height = 0;
+                };
+                std::vector<MolecularDonor> molecule(rays.size());
+                std::vector<ImmersedColumn> columns(rays.size());
+                const index count = index(rays.size());
+                const index parts = std::min(index(OMP::DistributedThreads()), std::max(count, index(1)));
+                const index stride = count / parts, remainder = count % parts;
+                OMP::ForSetupRows(0, parts, [&](index part)
+                                  {
+                    const index first = part * stride + std::min(part, remainder);
+                    const index end = first + stride + (part < remainder);
+                    index maximum = 0;
+                    for (index i = first; i < end; ++i)
+                        maximum = std::max(maximum, rays[size_t(i)].end - rays[size_t(i)].first);
+                    std::vector<Station> eligible;
+                    eligible.reserve(size_t(maximum));
+                    WallModel::StationSelectionScratch scratch;
+                    scratch.logHeight.reserve(size_t(maximum));
+                    scratch.chosen.reserve(size_t(std::min(index(search.stations), maximum)));
+                    for (index i = first; i < end; ++i)
+                    {
+                        auto &ray = rays[size_t(i)];
+                        auto &column = columns[size_t(i)];
+                        const auto &q = sites[ray.site];
+                        column.site = ray.site;
+                        column.area = q.weight;
+                        column.wall = {{q.normal.x(), q.normal.y(), q.normal.z()}, settings.boundaries.at(std::to_string(q.zone)).temperature};
+                        auto &fallback = molecule[size_t(i)];
+                        eligible.clear();
+                        for (index j = ray.first; j < ray.end; ++j)
+                        {
+                            const auto &station = traced[size_t(j)];
+                            if (!station.active) continue;
+                            if (fallback.rank < 0) fallback = {station.donor, station.cell, station.height};
+                            if (station.depth >= search.skipLayers && station.height >= ray.low && station.height <= ray.high)
+                                eligible.push_back(station);
+                        }
+                        WallModel::SelectStations(eligible, search.stations, scratch);
+                        std::copy(eligible.begin(), eligible.end(), traced.begin() + ray.first);
+                        ray.end = ray.first + index(eligible.size());
+                    }
+                });
+                std::vector<index> stationOffsets(rays.size() + 1);
+                const auto stationCount = OMP::ExclusivePrefixRows(count, [&](index i)
+                    { const auto &ray = rays[size_t(i)]; return ray.end - ray.first; },
+                    [&](index i, index offset) { stationOffsets[size_t(i)] = offset; }, "selected immersed station offsets");
+                std::vector<WallModel::PointRow> stations(static_cast<size_t>(stationCount));
+                const auto faceStart = [&](index i)
+                { return i == 0 || sites[rays[size_t(i - 1)].site].faceRow != sites[rays[size_t(i)].site].faceRow; };
+                std::vector<index> faceOffsets(rays.size() + 1);
+                const auto faceCount = OMP::ExclusivePrefixRows(count, faceStart,
+                    [&](index i, index offset) { faceOffsets[size_t(i)] = offset; }, "immersed column face offsets");
+                std::vector<index> faceStarts(size_t(faceCount) + 1, count);
+                OMP::ForRows(0, count, [&](index i)
+                             { if (faceStart(i)) faceStarts[size_t(faceOffsets[size_t(i)])] = i; });
+                std::vector<ImmersedFaceColumns> faces(static_cast<size_t>(faceCount));
+
                 std::map<std::pair<int,int>,int> slots;
-                const auto insert=[&](const Station &s){
-                    auto [it,added]=slots.try_emplace({s.donor,s.cell},Slot(requests.size()));
+                const auto insert=[&](int rank, int cell){
+                    auto [it,added]=slots.try_emplace({rank,cell},Slot(requests.size()));
                     if (added)
                     {
-                        requests.push_back({s.donor,s.cell,it->second});
-                        remote+=s.donor!=mpi.rank;
+                        requests.push_back({rank,cell,it->second});
+                        remote+=rank!=mpi.rank;
                     }
                     return it->second;
                 };
                 const auto read=source.space.Mesh().AcquireRead();
                 const auto grid=read.HostView();
                 const auto records=fv.ReadBoundaryFaces();
+                const auto recordView = records.View();
                 const bool modal=settings.numerics.reconstruction=="variational";
                 std::map<index,std::pair<index,index>> ranges;
                 if (modal)
@@ -294,48 +458,43 @@ namespace DNDS::Cauchy
                         ++range.second;
                     }
                 }
-                std::vector<ImmersedColumn> columns;
-                std::vector<WallModel::PointRow> stations;
-                std::vector<ImmersedFaceColumns> faces;
-                index last=-1;
-                for (auto &r:rays)
+                const auto &faceRanges = std::as_const(ranges);
+                OMP::ForSetupRows(0, faceCount, [&](index i)
+                                  {
+                    const auto firstColumn = faceStarts[size_t(i)];
+                    const auto &site = sites[rays[size_t(firstColumn)].site];
+                    const auto &row = recordView(site.faceRow, 0);
+                    const auto n = modal ? faceRanges.at(row.face).second : 1;
+                    const auto first = modal ? faceRanges.at(row.face).first : site.faceRow;
+                    DNDS_check_throw_info(first >= 0 && n > 0, "invalid immersed face quadrature");
+                    faces[size_t(i)] = {firstColumn, faceStarts[size_t(i + 1)], first, n, std::pow(grid.FaceSide(row.face), dim - 1)};
+                });
+                for (index i = 0; i < count; ++i)
                 {
-                    const auto &q=sites[r.site];
-                    if (last!=q.faceRow)
+                    const auto &r = rays[size_t(i)];
+                    const auto &fallback = molecule[size_t(i)];
+                    auto &c = columns[size_t(i)];
+                    if (fallback.rank >= 0)
                     {
-                        const auto &row=records.View()(q.faceRow,0);
-                        const auto n=modal?ranges.at(row.face).second:1;
-                        const auto first=modal?ranges.at(row.face).first:q.faceRow;
-                        DNDS_check_throw_info(first>=0 && n>0,"invalid immersed face quadrature");
-                        faces.push_back({index(columns.size()),index(columns.size()),first,n,std::pow(grid.FaceSide(row.face),dim-1)});
-                        last=q.faceRow;
+                        c.molecular = insert(fallback.rank, fallback.cell);
+                        c.height = fallback.height;
                     }
-                    ++faces.back().end;
-                    ImmersedColumn c;
-                    c.site=r.site;
-                    c.area=q.weight;
-                    c.wall={{q.normal.x(),q.normal.y(),q.normal.z()},settings.boundaries.at(std::to_string(q.zone)).temperature};
-                    std::vector<Station> eligible;
-                    for (const auto &s:r.stations)
-                    {
-                        if (!s.active) continue;
-                        if (c.molecular<0) {c.molecular=insert(s);c.height=s.height;}
-                        if (s.depth>=search.skipLayers && s.height>=r.low && s.height<=r.high) eligible.push_back(s);
-                    }
-                    WallModel::SelectStations(eligible,search.stations);
-                    c.first=stations.size();
+                    c.first = stationOffsets[size_t(i)];
+                    c.end = stationOffsets[size_t(i + 1)];
                     int previous=-2;
-                    for (const auto &s:eligible)
+                    for (index j = r.first; j < r.end; ++j)
                     {
-                        stations.push_back({insert(s),s.depth==previous+1,s.height});
+                        const auto &s = traced[size_t(j)];
+                        stations[size_t(c.first + j - r.first)] = {insert(s.donor,s.cell),s.depth==previous+1,s.height};
                         previous=s.depth;
                     }
-                    c.end=stations.size();
-                    columns.push_back(c);
                 }
                 columnRows=ArrayOf(columns);
                 stationRows=ArrayOf(stations);
-                faceRows=ArrayOf(faces); });
+                faceRows=ArrayOf(faces);
+                columnRows.SetName("Cauchy/WallModel/IBM/columns", DNDS_ALLOCATION_SITE());
+                stationRows.SetName("Cauchy/WallModel/IBM/stations", DNDS_ALLOCATION_SITE());
+                faceRows.SetName("Cauchy/WallModel/IBM/faceColumns", DNDS_ALLOCATION_SITE()); });
             R::RowTransferPlan route(context, source.numbering->Cells().NumOwned(), index(requests.size()), requests);
             return {std::move(columnRows), std::move(stationRows), std::move(faceRows), std::move(route), index(sites.size()), remote};
         }

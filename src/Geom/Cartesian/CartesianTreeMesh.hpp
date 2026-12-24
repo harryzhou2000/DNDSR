@@ -325,7 +325,19 @@ namespace DNDS::Geom::Cartesian
                         info.setElemType(dim == 2 ? Elem::Line2 : Elem::Quad4);
                         info.zone = patch.cells[1] == UnInitIndex ? boundaryZones[patch.maps[0]] : INTERNAL_ZONE;
                         out[0] = info;
-                    }, 1); });
+                    }, 1);
+                state->cells.SetName("Geom/Cartesian/TreeMesh/cellKeys", DNDS_ALLOCATION_SITE());
+                state->faces.SetName("Geom/Cartesian/TreeMesh/faceKeys", DNDS_ALLOCATION_SITE());
+                state->cellFaces.SetName("Geom/Cartesian/TreeMesh/cellFaces", DNDS_ALLOCATION_SITE());
+                state->faceCells.SetName("Geom/Cartesian/TreeMesh/faceCells", DNDS_ALLOCATION_SITE());
+                state->cellOwners.SetName("Geom/Cartesian/TreeMesh/cellOwners", DNDS_ALLOCATION_SITE());
+                state->sideOffsets.SetName("Geom/Cartesian/TreeMesh/sideOffsets", DNDS_ALLOCATION_SITE());
+                state->parentMaps.SetName("Geom/Cartesian/TreeMesh/parentMaps", DNDS_ALLOCATION_SITE());
+                state->faceOwners.SetName("Geom/Cartesian/TreeMesh/faceOwners", DNDS_ALLOCATION_SITE());
+                state->normalSigns.SetName("Geom/Cartesian/TreeMesh/faceNormalSigns", DNDS_ALLOCATION_SITE());
+                state->faceInfo.SetName("Geom/Cartesian/TreeMesh/faceInfo", DNDS_ALLOCATION_SITE());
+                if (periodic.Mask())
+                    state->cellFaceBits.SetName("Geom/Cartesian/TreeMesh/cellFacePeriodicBits", DNDS_ALLOCATION_SITE()); });
             if (queries)
                 *queries = measured.queries;
             return CartesianTreeMesh(std::move(state));

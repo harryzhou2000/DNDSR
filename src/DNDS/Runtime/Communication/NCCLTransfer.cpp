@@ -123,7 +123,7 @@ namespace DNDS::Runtime
         Binding(std::shared_ptr<State> state, const TransferPayload &description, Buffer src, Buffer dst, bool packing)
             : owner(std::move(state)), payload(description), source(std::move(src)), destination(std::move(dst)), packed(packing) {}
 
-        void Prepare()
+        void Prepare(const std::string &channel)
         {
             const auto extent = payload.schema.Extent();
             peers.resize(payload.route.SendRows().size());
@@ -183,6 +183,12 @@ namespace DNDS::Runtime
             DNDS_check_throw_info(sendBytes <= size_t(INT64_MAX) && receiveBytes <= size_t(INT64_MAX), "NCCL packed byte extent exceeds signed indexing");
             send = Buffer::Allocate(sendBytes, owner->device);
             receive = Buffer::Allocate(receiveBytes, owner->device);
+            const auto name = "Runtime/NCCL/" + channel;
+            packRows.SetDiagnosticName(name + "/packRows", DNDS_ALLOCATION_SITE());
+            unpackRows.SetDiagnosticName(name + "/unpackRows", DNDS_ALLOCATION_SITE());
+            fields.SetDiagnosticName(name + "/packedFields", DNDS_ALLOCATION_SITE());
+            send.SetDiagnosticName(name + "/send", DNDS_ALLOCATION_SITE());
+            receive.SetDiagnosticName(name + "/receive", DNDS_ALLOCATION_SITE());
         }
         void Launch(ExecutionContext context, const void *input, void *output) const
         {
@@ -634,7 +640,7 @@ namespace DNDS::Runtime
         try
         {
             binding = std::make_shared<State::Binding>(_state, payload, std::move(source), std::move(destination), transport == TransferTransport::DevicePacked);
-            binding->Prepare();
+            binding->Prepare(options.channel);
         }
         catch (...)
         {

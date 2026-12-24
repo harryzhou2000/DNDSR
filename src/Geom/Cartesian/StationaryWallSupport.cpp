@@ -515,25 +515,30 @@ namespace DNDS::Geom::Cartesian
 
     bool StationaryWallSupport::ClearLocalSegment(const tPoint &start, const tPoint &end, index emittingPrimitive) const
     {
-        const auto a = Q::GeometryPoint::FromCoordinates(start), b = Q::GeometryPoint::FromCoordinates(end);
+        DNDS_check_throw_info(start.allFinite() && end.allFinite(), "nonfinite immersed visibility segment");
+        std::optional<std::pair<Q::GeometryPoint, Q::GeometryPoint>> exact;
         bool clear = true;
-        _data->boxes->QueryBox(SegmentBox(a, b), [&](index i)
+        _data->boxes->QueryBox({start.cwiseMin(end), start.cwiseMax(end)}, [&](index i)
                                {
             const auto &facet=_data->facets[i];
             if (clear && facet.id.id!=emittingPrimitive)
-                clear=facet.geometry.Segment(a,b)==Hit::None; });
+            {
+                if (!exact)
+                    exact.emplace(Q::GeometryPoint::FromCoordinates(start), Q::GeometryPoint::FromCoordinates(end));
+                clear = facet.geometry.Segment(exact->first, exact->second) == Hit::None;
+            } });
         return clear;
     }
 
     std::vector<WallIntercept> StationaryWallSupport::Quadrature() const
     {
-        std::vector<WallIntercept> rule;
-        for (auto i : _data->quadrature)
-        {
+        std::vector<WallIntercept> rule(_data->quadrature.size());
+        OMP::ForSetupRows(0, index(rule.size()), [&](index row)
+                          {
+            const auto i = _data->quadrature[size_t(row)];
             const auto &f = _data->facets[i];
             const auto center = Q::P1GeometryView(f.geometry.Type(), f.nodes.data(), f.nodes.cols()).NodeAverage();
-            rule.push_back(Data::Intercept(_data, i, center, f.normal, f.area));
-        }
+            rule[size_t(row)] = Data::Intercept(_data, i, center, f.normal, f.area); });
         return rule;
     }
     const StationaryWallCounters &StationaryWallSupport::Counters() const { return _data->counters; }

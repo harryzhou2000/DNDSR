@@ -150,6 +150,7 @@ namespace DNDS::Cauchy
                 state.ComponentNumber() == 5 && state.PhysicalFieldNumber() == 1)
             {
                 lowOrderResidual.emplace(EquationDofOperations::NewVector(state));
+                FiniteVolumeDetail::NameField(lowOrderResidual->PhysicalField(0), "Cauchy/workspace/lowOrderResidual/flow", DNDS_ALLOCATION_SITE());
                 lowOrderFaceFlux.emplace(R::RowLayout::Dense(owner->stencil.stencilFaces.RowCount(), state.ComponentNumber()), owner->metrics.Device());
             }
         }

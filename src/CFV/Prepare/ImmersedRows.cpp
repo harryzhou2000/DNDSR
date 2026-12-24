@@ -1,6 +1,7 @@
 #include "CFV/Detail/ImmersedRows.hpp"
 #include "DNDS/Math/HardEigen.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
+#include <iterator>
 
 namespace DNDS::CFV::Detail
 {
@@ -106,6 +107,12 @@ namespace DNDS::CFV::Detail
                 ++row.count;
             }
         _rows.push_back(row);
+    }
+
+    void ImmersedRowBuilder::AppendBlock(ImmersedRowBuilder &&block)
+    {
+        _rows.insert(_rows.end(), block._rows.begin(), block._rows.end());
+        _maps.insert(_maps.end(), std::make_move_iterator(block._maps.begin()), std::make_move_iterator(block._maps.end()));
     }
 
     ImmersedRows ImmersedRowBuilder::Finish() const

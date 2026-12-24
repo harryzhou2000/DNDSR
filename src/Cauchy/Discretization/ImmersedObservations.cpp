@@ -2,6 +2,7 @@
 #include "ImmersedColumns.hpp"
 #include "ImmersedLoadKernels.hpp"
 #include "CFV/Plans/DistributedInterfaceSamplingPlan.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 
 namespace DNDS::Cauchy
@@ -46,6 +47,7 @@ namespace DNDS::Cauchy
                         !slip && bc.thermal=="isothermal"}; });
         plan->parameters = Runtime::MetadataBuffer<Descriptor>({physics});
         plan->neighbors = Runtime::MetadataBuffer<Entry>(neighbors);
+        plan->NameAllocations();
         _plan = std::move(plan);
     }
 
@@ -55,6 +57,7 @@ namespace DNDS::Cauchy
         plan->parameters = _plan->parameters.CopyTo(context.device, context);
         plan->sites = _plan->sites.CopyTo(context.device, context);
         plan->neighbors = _plan->neighbors.CopyTo(context.device, context);
+        plan->NameAllocations();
         auto placed = *this;
         placed._plan = std::move(plan);
         return placed;
@@ -101,7 +104,23 @@ namespace DNDS::Cauchy
 #endif
             {
                 DNDS_check_throw_info(where.device==Runtime::Device::Host(),"unsupported physical observation placement");
-                for(index i=0;i<input.sites.size();++i) total.Add(WallLoad::Evaluate(input,i));
+                const index sites = input.sites.size();
+                if (OMP::DistributedThreads() == 1 || sites <= 1)
+                    for (index i = 0; i < sites; ++i) total.Add(WallLoad::Evaluate(input, i));
+                else
+                {
+                    // Keep the original floating-point sum in site order.
+                    constexpr index blockSize = 8192;
+                    std::vector<WallLoad::Partial> contributions(static_cast<size_t>(std::min(sites, blockSize)));
+                    for (index first = 0; first < sites;)
+                    {
+                        const index count = std::min(blockSize, sites - first);
+                        OMP::ForRows(0, count, [&](index i)
+                                    { contributions[size_t(i)] = WallLoad::Evaluate(input, first + i); });
+                        for (index i = 0; i < count; ++i) total.Add(contributions[size_t(i)]);
+                        first += count;
+                    }
+                }
             }
             DNDS_check_throw_info(!total.invalid,"invalid projected physical wall state or load");
             loads=total.loads;
