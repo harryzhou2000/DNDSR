@@ -15,8 +15,10 @@ namespace DNDS::CFV
                 const auto *source = std::get_if<Detail::CartesianFiniteVolumeData<dim>>(&_data->payload);
                 transfer.Cells().Context()->LocalStage([&]
                 {
-                    DNDS_check_throw_info(source && source->space.Cells().SameOrder(geometry.sourceSpace.Cells()) &&
-                        source->space.Mesh().Publication() == geometry.sourceSpace.Mesh().Publication() &&
+                    DNDS_check_throw_info(source, "Cartesian FV redistribution source dimension differs");
+                    const auto &leaves = source->projected.LeafSpace();
+                    DNDS_check_throw_info(leaves.Cells().SameOrder(geometry.sourceSpace.Cells()) &&
+                        leaves.Mesh().Publication() == geometry.sourceSpace.Mesh().Publication() &&
                         source->solid.Publication() == geometry.sourceSolid.Publication() &&
                         geometry.sourceNumbering && Cells().NumOwned() == geometry.sourceNumbering->Cells().NumOwned(),
                         "Cartesian FV redistribution source geometry or activity differs");

@@ -888,9 +888,11 @@ namespace DNDS::Cauchy
                                       (s.execution.device == "cpu" || s.immersedWall.Reconstructed()) && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
                                       s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{},
                                   "immersed wall requires one Cartesian tree without overset, FAS or body forcing. Moving and projected walls require CPU");
-            DNDS_check_throw_info((s.immersedWall.Reconstructed() || SupportsMovingStep(data->time)) &&
-                                      !internalCheckpointEnabled && !internalVisualizationEnabled && !s.statistics.enabled,
-                                  "immersed wall requires single-step implicit evolution and accepted-step output without fixed-mask statistics");
+            DNDS_check_throw_info((s.immersedWall.Reconstructed() || SupportsMovingStep(data->time)) && !s.statistics.enabled,
+                                  "immersed wall requires single-step implicit evolution without fixed-mask statistics");
+            DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled) ||
+                                      s.immersedWall.SupportsIterationBoundary(data->time.steady),
+                                  "immersed iteration output requires stationary walls in a steady solve");
             ValidateImmersedWall(s);
         }
         DNDS_check_throw_info(!internalCheckpointEnabled || data->domains.size() == 1,

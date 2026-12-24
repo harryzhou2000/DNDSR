@@ -66,6 +66,14 @@ rows. The hub still collects history through the paged HTTP endpoint.
 The hub's history and boundaries APIs accept `sampling=uniform` (default)
 or `sampling=tail` with `maxPoints=N`.
 
+## Live update boundaries
+
+Choose **Iteration** to apply steering or write a snapshot after a nonlinear
+correction. This includes steady Cartesian IBM with stationary walls. A
+**Step** request waits for the accepted step, which can span the entire steady
+solve. For other IBM solves, the server queues these requests at the accepted
+step and reports the effective boundary in the request record.
+
 ## Python companion for existing or completed runs
 
 The companion uses Python's standard library only; it does not load DNDSR

@@ -21,12 +21,15 @@ namespace DNDS::Geom::Cartesian
 
     /// Immutable support on the final stationary tree. Local geometry covers
     /// owner boxes plus seven cell sides, including 2h projection and 4h donors.
-    /// The original whole-box certificates survive numerical classification.
+    /// Setup retains the whole-box certificates through face validation.
     class StationaryWallSupport
     {
         struct Data;
+        struct SetupData;
         std::shared_ptr<const Data> _data;
-        explicit StationaryWallSupport(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
+        std::shared_ptr<const SetupData> _setup;
+        StationaryWallSupport(std::shared_ptr<const Data> data, std::shared_ptr<const SetupData> setup)
+            : _data(std::move(data)), _setup(std::move(setup)) {}
 
         template <int dim, class OnFailure>
         void CheckFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
@@ -51,6 +54,9 @@ namespace DNDS::Geom::Cartesian
                                              index body, int zone, size_t budget, Purpose purpose);
         const StationaryWallCounters &Counters() const;
         const std::vector<SolidCellRecord> &Centers() const;
+        /// Release setup-only certificates and classified centers after the
+        /// final numerical mask and its face validation have been published.
+        void ReleaseSetup() noexcept { _setup.reset(); }
         template <int dim>
         void ValidateFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
                            int fluxOrder = 1, int reconstructionOrder = 1) const;

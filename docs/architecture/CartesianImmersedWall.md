@@ -323,9 +323,10 @@ guarantee across discrete changes of support.
 
 ## Output and restart
 
-Use accepted-step output, with `visualizationIncludeHoles` as desired.
-Control requests are processed at step boundaries. Fixed-mask statistics
-and internal snapshots are unavailable. For a restart use a full-mesh
+For steady stationary IBM, steering and field snapshots can run at a
+completed nonlinear correction. Other IBM solves process control and
+output at accepted steps. Use `visualizationIncludeHoles` as desired.
+Fixed-mask statistics are unavailable. For a restart use a full-mesh
 checkpoint, the same wall file when applicable, the same motion law
 and the same callbacks if prescribed. `RestartGeometryFactory` rebuilds
 the posed mask at the accepted clock before `ReadCheckpoint`. A same-rank

@@ -44,6 +44,10 @@ namespace DNDS::Cauchy
             return enabled && (method == "reconstruction" || (method == "auto" && Stationary()));
         }
 
+        /// A stationary steady solve holds the same Cartesian wall publication
+        /// throughout its nonlinear corrections.
+        bool SupportsIterationBoundary(bool steady) const { return !enabled || (steady && Stationary()); }
+
         const RigidMotionSettings &Motion(index body) const
         {
             if (bodies.empty())

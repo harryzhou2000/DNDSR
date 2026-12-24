@@ -79,8 +79,10 @@ addresses refer to the owning rank's numerical rows. Reuse of the material
 numbering requires distributed agreement on identity, including ghosts.
 An empty numerical owner still participates in setup and transfers.
 
-`CartesianActiveSpace` retains the material publication. Its projected
-view puts the numerical cells first and may retain additional geometric
+`CartesianActiveSpace` retains the material publication on the host.
+Its numerical publication shares the unchanged face tables and selects
+its cell tables before device placement. Its projected view puts the
+numerical cells first and may retain additional geometric
 parents for measures and boundary orientation. A geometric neighbor alone
 does not authorize reading a field. Use the active face incidence for
 numerical neighbors. Cell means, modal coefficients, histories, algebra

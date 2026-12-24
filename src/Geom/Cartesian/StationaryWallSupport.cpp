@@ -60,10 +60,14 @@ namespace DNDS::Geom::Cartesian
         }
     }
 
-    struct StationaryWallSupport::Data
+    struct StationaryWallSupport::SetupData
     {
         std::variant<std::monostate, CartesianSolidMask<2>, CartesianSolidMask<3>> certificate;
         std::vector<SolidCellRecord> centers;
+    };
+
+    struct StationaryWallSupport::Data
+    {
         std::vector<Facet> facets;
         std::vector<size_t> quadrature;
         std::optional<BoundingBoxTree> boxes;
@@ -218,6 +222,7 @@ namespace DNDS::Geom::Cartesian
         const auto &source = boundary.Source();
         const RootQueryGeometry<dim> root(mesh.Root(), tree.Topology().Height());
         auto data = std::make_shared<Data>();
+        auto setup = std::make_shared<SetupData>();
         std::vector<std::optional<Q::PreparedSimplex>> owned;
         context->LocalStage([&]
                             {
@@ -331,7 +336,7 @@ namespace DNDS::Geom::Cartesian
             data->boxes.emplace(boxes, BoundingBoxBackend::Native);
             const auto lease = certified.AcquireRead();
             const auto rows = lease.HostView();
-            data->centers.resize(tree.OwnedCount());
+            setup->centers.resize(tree.OwnedCount());
             for (index i = 0; i < tree.OwnedCount(); ++i)
                 data->counters.bandCenters += rows.Record(i).kind == SolidCellKind::ForcingBand;
             OMP::ForSetupRows(0, tree.OwnedCount(), [&](index i)
@@ -345,10 +350,10 @@ namespace DNDS::Geom::Cartesian
                     const auto side = data->Closest(root.ExactSample(key, 1u << dim), radius, Data::Query::CenterSign);
                     record = side.fluid ? SolidCellRecord{} : SolidCellRecord{body, zone, SolidCellKind::Hole};
                 }
-                data->centers[i] = record;
+                setup->centers[i] = record;
             });
-            data->certificate = std::move(certified); });
-        return StationaryWallSupport(std::move(data));
+            setup->certificate = std::move(certified); });
+        return StationaryWallSupport(std::move(data), std::move(setup));
     }
 
     template <int dim, class OnFailure>
@@ -359,7 +364,8 @@ namespace DNDS::Geom::Cartesian
         const auto &tree = space.Mesh().Topology();
         tree.Context()->LocalStage([&]
                                    {
-            const auto &certificate = std::get<CartesianSolidMask<dim>>(_data->certificate);
+            DNDS_check_throw_info(_setup, "stationary face validation requires the setup certificates");
+            const auto &certificate = std::get<CartesianSolidMask<dim>>(_setup->certificate);
             certificate.ValidateFor(space);
             const auto certificateRead = certificate.AcquireRead();
             const auto certified = certificateRead.HostView();
@@ -542,7 +548,11 @@ namespace DNDS::Geom::Cartesian
         return rule;
     }
     const StationaryWallCounters &StationaryWallSupport::Counters() const { return _data->counters; }
-    const std::vector<SolidCellRecord> &StationaryWallSupport::Centers() const { return _data->centers; }
+    const std::vector<SolidCellRecord> &StationaryWallSupport::Centers() const
+    {
+        DNDS_check_throw_info(_setup, "stationary center records are available during setup only");
+        return _setup->centers;
+    }
 
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<2> &, CartesianSolidMask<2>, const PreparedBoundaryQueries &, index, int, size_t);
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<3> &, CartesianSolidMask<3>, const PreparedBoundaryQueries &, index, int, size_t);

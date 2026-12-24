@@ -301,6 +301,7 @@ namespace DNDS::Cauchy
                     });
                     auto mask = surface.Mask(space, fluid, 1);
                     wall->stationary->ValidateFaces(space, mask, settings.numerics.RHSIntegrationOrder(), settings.numerics.cfv.intOrder);
+                    wall->stationary->ReleaseSetup();
                     update.finestSide = wall->finest;
                     Count(mask, update);
                     return PreparedDomainGeometry(space, std::move(mask), std::move(wall),nullptr,input.ImportedWall(),passive);
