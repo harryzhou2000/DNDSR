@@ -164,13 +164,11 @@ namespace DNDS::Geom::Cartesian
                 state->boundaryZones = boundaryZones;
                 state->periodic = periodic;
                 std::map<Key, index> cellIndex;
-                std::vector<DyadicTree::LeafLocation<dim>> cells;
-                cells.reserve(size_t(tree.OwnedCount()));
-                for (index row = 0; row < tree.OwnedCount(); ++row)
-                {
+                std::vector<DyadicTree::LeafLocation<dim>> cells(size_t(tree.OwnedCount()));
+                OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
+                                  {
                     const auto key = tree.OwnedNode(row);
-                    cells.push_back({key, tree.Rank(), row});
-                }
+                    cells[size_t(row)] = {key, tree.Rank(), row}; });
                 const auto insertNeighbor = [&](const auto &neighbor)
                 {
                     const auto inserted = cellIndex.emplace(neighbor.key, index(cells.size()));
@@ -289,11 +287,10 @@ namespace DNDS::Geom::Cartesian
                         const bool ownA = patches[size_t(a)].owner == tree.Rank(), ownB = patches[size_t(b)].owner == tree.Rank();
                         return ownA != ownB ? ownA : patches[size_t(a)].key < patches[size_t(b)].key;
                     });
-                for (size_t row = 0; row < permutation.size(); ++row)
-                {
-                    inverse[size_t(permutation[row])] = index(row);
-                    state->ownedFaces += patches[size_t(permutation[row])].owner == tree.Rank();
-                }
+                state->ownedFaces = index(std::partition_point(permutation.begin(), permutation.end(), [&](index row)
+                    { return patches[size_t(row)].owner == tree.Rank(); }) - permutation.begin());
+                OMP::ForRows(0, index(permutation.size()), [&](index row)
+                             { inverse[size_t(permutation[size_t(row)])] = row; });
                 state->cells = Runtime::BuildArrayRows<uint32_t>(cells.size(), [](size_t) { return dim + 1; },
                     [&](size_t row, auto out) { std::copy(cells[row].key.anchor.begin(), cells[row].key.anchor.end(), out.begin()); out[dim] = cells[row].key.level; }, dim + 1);
                 state->cellOwners = Runtime::BuildArrayRows<index>(cells.size(), [](size_t) { return 2; },

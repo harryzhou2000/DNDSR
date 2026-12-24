@@ -109,6 +109,8 @@ namespace DNDS::Cauchy
                                       "immersed wall requires laminar Newtonian ACM and unlimited direct Green-Gauss P1");
             const auto &cart = s.mesh.cartesian;
             const bool analytic = cart.wall.file.empty();
+            DNDS_check_throw_info(cart.archive.empty() || (reconstruction && !analytic && wall.Stationary()),
+                                  "prebuilt Cartesian immersed input requires stationary reconstructed IBM with an imported wall");
             DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
                                   "immersed wall requires analytical disks/spheres or one closed CGNS body");
             DNDS_check_throw_info(std::isfinite(wall.followBand) && wall.followBand >= 0 &&
@@ -129,9 +131,10 @@ namespace DNDS::Cauchy
                                           found->second.velocity == Vector3{} &&
                                           found->second.wallFunction == "resolved",
                                       "each immersed body needs a unique compatible stationary wall zone without another velocity");
-                for (int a = 0; a < 2 * s.mesh.dimension; ++a)
-                    DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
-                                          "immersed wall zone cannot be shared with a Cartesian root side");
+                if (cart.archive.empty())
+                    for (int a = 0; a < 2 * s.mesh.dimension; ++a)
+                        DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
+                                              "immersed wall zone cannot be shared with a Cartesian root side");
             };
             if (!analytic)
                 requireZone(cart.wall.bodies.front().zone);

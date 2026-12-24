@@ -52,20 +52,7 @@ namespace DNDS::Cauchy
         PreparedDomainGeometry ReadTree(const std::shared_ptr<Runtime::CommunicationContext> &context,
                                         const Serializer::SerializerBaseSSP &serializer, Serializer::ArrayGlobalOffset partition)
         {
-            namespace C = Geom::Cartesian;
-            Runtime::Array<uint8_t> holes;
-            auto mesh = C::CartesianTreeMesh<dim>::ReadArchive(context, serializer, "cartesian_tree", holes, partition);
-            auto snapshot = C::CartesianSolidSnapshot<dim>::ReadArchive(context, serializer, "cartesian_solid", partition);
-            context->LocalStage([&]
-                                {
-                DNDS_check_throw_info(holes.RowCount() == snapshot.NumOwned(), "tree and solid archive row counts differ");
-                const auto h = holes.Read();
-                const auto records = snapshot.Records().Read();
-                for (index row = 0; row < holes.RowCount(); ++row)
-                    DNDS_check_throw_info(h.View()(row, 0) == !records.View()(row, 0).IsActive(),
-                                          "tree archive hole flag disagrees with the complete solid record"); });
-            auto space = C::CartesianCellSpace<dim>::Build(std::move(mesh));
-            auto solid = snapshot.Replay(space);
+            auto [space, solid] = Geom::Cartesian::CartesianSolidSnapshot<dim>::ReadMesh(context, serializer, partition);
             return PreparedDomainGeometry(std::move(space), std::move(solid));
         }
     }

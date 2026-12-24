@@ -60,7 +60,7 @@ Geometry/DistributedWallSearch.cpp
 Geometry/WallSearch.cpp
 DyadicTree/LeafContacts.cpp
 Cartesian/ImmersedSurface.cpp
-Cartesian/StationaryWallSupport.cpp
+Cartesian/StationaryWallSupport.cpp Cartesian/StationaryWallRefinement.cpp
 Cartesian/PreparedCartesianWall.cpp
 Cartesian/PreparedWallSizing.cpp Cartesian/CartesianMeshSettings.cpp Cartesian/StaticMesh.cpp
 Cartesian/CartesianSolidSnapshot.cpp

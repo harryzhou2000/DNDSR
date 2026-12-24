@@ -24,6 +24,8 @@ namespace DNDS::Geom::Cartesian::WallDetail
     /// an owned leaf row and its tested leaf/parent key; callers immediately
     /// reduce to their requested rows. A support visitor receives geometry
     /// once per facet and rank as soon as one owned leaf needs the facet.
+    /// A support caller can supply conservative per-rank envelopes instead.
+    /// A facet inside an envelope is retained directly, without leaf queries.
     ///
     /// Parent(node) boxes conservatively contain every descendant's queried
     /// parent box. Root uses itself. Starting at the full logical root preserves
@@ -33,14 +35,19 @@ namespace DNDS::Geom::Cartesian::WallDetail
         const DyadicTree::DistributedDyadicTree<dim> &tree, const CartesianRoot<dim> &root,
         const BoundaryGeometry &source, const std::vector<std::optional<ElementsGeometry::PreparedSimplex>> &facets,
         bool parents, size_t budget, size_t requestedKeys, bool computeNominal, Padding &&padding, Emit &&emit,
-        unsigned supportSides = 0)
+        unsigned supportSides = 0,
+        const std::vector<std::optional<ElementsGeometry::QueryBox>> *supportEnvelopes = nullptr)
     {
         const auto context = tree.Context();
         const MPIInfo mpi(context->Communicator());
         context->LocalStage([&]
-                            { DNDS_check_throw_info(budget > 0 && budget <= size_t(INT64_MAX) && facets.size() == size_t(source.Size()),
-                                                    "invalid bounded wall contact source or budget"); });
-        Setup::AgreeControl(context, std::array<uint64_t, 5>{tree.Generation(), parents, budget, computeNominal, supportSides});
+                            {
+            DNDS_check_throw_info(budget > 0 && budget <= size_t(INT64_MAX) && facets.size() == size_t(source.Size()),
+                                  "invalid bounded wall contact source or budget");
+            DNDS_check_throw_info(!supportEnvelopes || (supportSides && supportEnvelopes->size() == size_t(mpi.size) &&
+                                      !std::is_invocable_v<Emit, index, DyadicTree::DyadicNodeKey<dim>, index, bool, real>),
+                                  "wall envelopes require a facet support visitor and one box per rank"); });
+        Setup::AgreeControl(context, std::array<uint64_t, 6>{tree.Generation(), parents, budget, computeNominal, supportSides, bool(supportEnvelopes)});
         const auto requests = Setup::GatherRankMetadata(context, std::array<uint64_t, 1>{requestedKeys});
         ContactCounters measured;
         measured.rankRequestMetadataBytes = uint64_t(requests.size()) * sizeof(uint64_t);
@@ -94,16 +101,25 @@ namespace DNDS::Geom::Cartesian::WallDetail
                         nextPeer = 0;
                         const auto &facet = *facets[nextFacet];
                         const auto bounds = facet.Bounds();
-                        tree.VisitIntersectingRanks(latticeRoot, [&](const auto &node)
+                        if (supportEnvelopes)
                         {
-                            const auto box = supportBox(node, *gap);
-                            if (!geometry.Intersects(bounds, box)) return false;
-                            ++measured.exactTests;
-                            return facet.HasBoxContact(box);
-                        }, [&](int rank)
-                        {
-                            if (requests[size_t(rank)][0]) peers.push_back(rank);
-                        }, &measured.tree);
+                            for (int rank = 0; rank < mpi.size; ++rank)
+                            {
+                                const auto &box = (*supportEnvelopes)[size_t(rank)];
+                                if (box && geometry.Intersects(bounds, *box)) peers.push_back(rank);
+                            }
+                        }
+                        else
+                            tree.VisitIntersectingRanks(latticeRoot, [&](const auto &node)
+                            {
+                                const auto box = supportBox(node, *gap);
+                                if (!geometry.Intersects(bounds, box)) return false;
+                                ++measured.exactTests;
+                                return facet.HasBoxContact(box);
+                            }, [&](int rank)
+                            {
+                                if (requests[size_t(rank)][0]) peers.push_back(rank);
+                            }, &measured.tree);
                         ++nextFacet;
                     }
                     if (nextPeer < peers.size())
@@ -159,6 +175,12 @@ namespace DNDS::Geom::Cartesian::WallDetail
                 const auto errorRows = ReadGeometryRows<1>(err);
                 for (index row = 0; row < records.RowCount(); ++row)
                 {
+                    if constexpr (!std::is_invocable_v<Emit, index, DyadicTree::DyadicNodeKey<dim>, index, bool, real>)
+                        if (supportEnvelopes)
+                        {
+                            emit(rec.BorrowRow(row), xyz.BorrowRow(row), errorRows(row, 0));
+                            continue;
+                        }
                     const index body = recordRows(row, 4);
                     const auto gap = padding(body, errorRows(row, 0));
                     DNDS_check_throw_info(gap, "wall facet receiver has no matching body padding");

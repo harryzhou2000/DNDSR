@@ -1174,6 +1174,11 @@
                       "sizedBackground"
                     ]
                   },
+                  "archive": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Prebuilt native Cartesian tree and solid archive. The archive provides the frame, leaf topology and outer zones"
+                  },
                   "meshSizeSources": {
                     "type": "array",
                     "description": "Passive P1 volume sizing sources",
@@ -1705,6 +1710,33 @@
                             }
                           }
                         }
+                      }
+                    }
+                  },
+                  "wallRefinement": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Optional stationary immersed-wall face refinement for one imported body",
+                    "properties": {
+                      "maximumLevel": {
+                        "type": "integer",
+                        "default": -1,
+                        "description": "Maximum level for stationary IBM face refinement. Negative one disables it"
+                      },
+                      "maximumPasses": {
+                        "type": "integer",
+                        "default": 16,
+                        "description": "Maximum number of refine and balance passes before rechecking the final mesh"
+                      },
+                      "fluxOrder": {
+                        "type": "integer",
+                        "default": 1,
+                        "description": "Face flux quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                      },
+                      "reconstructionOrder": {
+                        "type": "integer",
+                        "default": 1,
+                        "description": "Face reconstruction quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
                       }
                     }
                   },
@@ -5092,6 +5124,11 @@
                     "sizedBackground"
                   ]
                 },
+                "archive": {
+                  "type": "string",
+                  "default": "",
+                  "description": "Prebuilt native Cartesian tree and solid archive. The archive provides the frame, leaf topology and outer zones"
+                },
                 "meshSizeSources": {
                   "type": "array",
                   "description": "Passive P1 volume sizing sources",
@@ -5623,6 +5660,33 @@
                           }
                         }
                       }
+                    }
+                  }
+                },
+                "wallRefinement": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Optional stationary immersed-wall face refinement for one imported body",
+                  "properties": {
+                    "maximumLevel": {
+                      "type": "integer",
+                      "default": -1,
+                      "description": "Maximum level for stationary IBM face refinement. Negative one disables it"
+                    },
+                    "maximumPasses": {
+                      "type": "integer",
+                      "default": 16,
+                      "description": "Maximum number of refine and balance passes before rechecking the final mesh"
+                    },
+                    "fluxOrder": {
+                      "type": "integer",
+                      "default": 1,
+                      "description": "Face flux quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                    },
+                    "reconstructionOrder": {
+                      "type": "integer",
+                      "default": 1,
+                      "description": "Face reconstruction quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
                     }
                   }
                 },
@@ -9035,6 +9099,11 @@
                           "sizedBackground"
                         ]
                       },
+                      "archive": {
+                        "type": "string",
+                        "default": "",
+                        "description": "Prebuilt native Cartesian tree and solid archive. The archive provides the frame, leaf topology and outer zones"
+                      },
                       "meshSizeSources": {
                         "type": "array",
                         "description": "Passive P1 volume sizing sources",
@@ -9566,6 +9635,33 @@
                                 }
                               }
                             }
+                          }
+                        }
+                      },
+                      "wallRefinement": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Optional stationary immersed-wall face refinement for one imported body",
+                        "properties": {
+                          "maximumLevel": {
+                            "type": "integer",
+                            "default": -1,
+                            "description": "Maximum level for stationary IBM face refinement. Negative one disables it"
+                          },
+                          "maximumPasses": {
+                            "type": "integer",
+                            "default": 16,
+                            "description": "Maximum number of refine and balance passes before rechecking the final mesh"
+                          },
+                          "fluxOrder": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Face flux quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
+                          },
+                          "reconstructionOrder": {
+                            "type": "integer",
+                            "default": 1,
+                            "description": "Face reconstruction quadrature order for standalone mesh preparation; Cauchy uses its configured rule"
                           }
                         }
                       },

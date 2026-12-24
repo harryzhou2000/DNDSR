@@ -110,7 +110,8 @@ namespace
                         DNDS_check_throw_info(!std::filesystem::exists(source.file) || !std::filesystem::equivalent(path,source.file),
                                               "mesh output aliases a passive source");
                     DNDS_check_throw_info(!std::filesystem::equivalent(path, argv[1]) &&
-                        (settings.wall.file.empty() || !std::filesystem::equivalent(path, settings.wall.file)),
+                        (settings.wall.file.empty() || !std::filesystem::equivalent(path, settings.wall.file)) &&
+                        (settings.archive.empty() || !std::filesystem::equivalent(path, settings.archive)),
                         "mesh output aliases an input file");
                 }
             if (!MPIInfo(MPI_COMM_WORLD).rank && base.has_parent_path())

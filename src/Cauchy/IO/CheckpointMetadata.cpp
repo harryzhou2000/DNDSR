@@ -15,7 +15,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
         if (!cart.is_object())
             return;
         // These setup choices do not change a restored physical tree.
-        for (const auto *key : {"partitionTarget", "sizingRoute", "construction"})
+        for (const auto *key : {"partitionTarget", "sizingRoute", "construction", "archive", "wallRefinement"})
             cart.erase(key);
         if (cart.contains("meshSizeSources") && cart["meshSizeSources"].empty())
             cart.erase("meshSizeSources");

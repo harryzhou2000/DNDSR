@@ -145,9 +145,23 @@ namespace DNDS::Cauchy
         if (settings.immersedWall.enabled && settings.immersedWall.followBand > 0)
             communication->LocalStage([&]
                                       { posed.emplace(ImmersedWall::Sizing(settings, 0)); });
+        if (settings.mesh.cartesian.wallRefinement.maximumLevel >= 0)
+            communication->LocalStage([&]
+                                      {
+                if (!posed) posed.emplace(settings.mesh.cartesian);
+                posed->wallRefinement.fluxOrder = settings.numerics.RHSIntegrationOrder();
+                posed->wallRefinement.reconstructionOrder = settings.numerics.cfv.intOrder; });
         auto result = PrepareCartesianDomainGeometry(settings.mesh.dimension, posed ? *posed : settings.mesh.cartesian,
                                                      communication->WithPreflight(domain.settings.implicit.collectiveChecks), progress,
                                                      ImmersedWall::PassiveMotion(settings, 0, 0), ImmersedWall::MinimumPassiveCap(settings));
+        if (!settings.mesh.cartesian.archive.empty() && settings.immersedWall.enabled)
+            communication->LocalStage([&]
+                                      { result.VisitSource([&](const auto &source)
+                                                           {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
+                        for (const int zone : source.space.Mesh().BoundaryZones())
+                            for (const auto &body : settings.mesh.cartesian.wall.bodies)
+                                DNDS_check_throw_info(zone != body.zone, "immersed wall zone cannot be shared with an archived Cartesian root side"); }); });
         timings.meshPreparation = MPI_Wtime() - started;
         return result;
     }
@@ -196,6 +210,7 @@ namespace DNDS::Cauchy
             const auto &mesh = domain.settings.mesh;
             inputs.push_back(mesh.file);
             inputs.push_back(mesh.cartesian.wall.file);
+            inputs.push_back(mesh.cartesian.archive);
             for (const auto &s : mesh.cartesian.meshSizeSources)
                 inputs.push_back(s.file);
             if (mesh.kind == "cartesian" && mesh.cartesian.partitionTarget == "sizedBackground")

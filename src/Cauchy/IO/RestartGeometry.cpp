@@ -132,6 +132,14 @@ namespace DNDS::Cauchy
             }
             if (domain.settings.mesh.kind == "cartesian")
             {
+                if (!domain.settings.mesh.cartesian.archive.empty() && domain.settings.immersedWall.enabled)
+                {
+                    // The stationary input contains whole-box certificates.
+                    // A checkpoint's active-center mask alone cannot supply
+                    // these certificates for the wall visibility checks.
+                    DomainSetupTimings timings;
+                    return ReadDomainGeometry(domain, mpi, context, timings, {});
+                }
                 context->LocalStage([&]
                                     { DNDS_check_throw_info(id >= 0 && size_t(id) < paths.size() &&
                                                                 std::filesystem::is_regular_file(paths[size_t(id)]),
