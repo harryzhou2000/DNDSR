@@ -2,6 +2,7 @@
 #include "Geom/Access/MeshFacade.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include <limits>
 
 namespace DNDS::CFV
@@ -22,8 +23,8 @@ namespace DNDS::CFV
             all = all && flag != 0;
         }
         DNDS_check_throw_info(all == activeFaces.allLocalActive, "Cartesian activity summary is stale");
-        for (index cell = 0; cell < mesh.ownedCells; ++cell)
-        {
+        OMP::ForSetupRows(0, mesh.ownedCells, [&](index cell)
+                          {
             const auto raw = mesh.CellFaces(cell);
             const auto row = activeFaces.CellFaces(cell);
             DNDS_check_throw_info(row.size() == (IsActive(cell) ? raw.size() : 0), "Cartesian active row lost a material slot");
@@ -53,8 +54,7 @@ namespace DNDS::CFV
                 else
                     DNDS_check_throw_info((item.kind == Kind::PhysicalSolid || (allowOversetHoles && item.kind == Kind::OversetHole)) && item.zone > 0,
                                           "Cartesian inactive parent needs a solid or overset boundary");
-            }
-        }
+            } });
     }
     template void CartesianNumericalTopologyView<2>::ValidateHostIncidences(bool) const;
     template void CartesianNumericalTopologyView<3>::ValidateHostIncidences(bool) const;
@@ -180,8 +180,8 @@ namespace DNDS::CFV
                     }
                 const auto faceRuleRead = faceRule.Read();
                 const auto referenceRule = Geom::ReadGeometryRows<4>(faceRuleRead);
-                for (index face = 0; face < mesh.localFaces; ++face)
-                {
+                OMP::ForSetupRows(0, mesh.localFaces, [&](index face)
+                                  {
                     // Geom INTERNAL_ZONE (-1) is not a periodic-BC declaration.
                     // Only a one-parent boundary face carries a BC code here.
                     DNDS_check_throw_info(mesh.FaceCells(face)[1] != UnInitIndex ||
@@ -199,7 +199,7 @@ namespace DNDS::CFV
                             DNDS_check_throw_info(std::isfinite(weight) && weight >= 0, "invalid Cartesian radial face weight");
                         }
                     }
-                }
+                });
                 std::array<real, 2> cellJacobianRange{std::numeric_limits<real>::infinity(), 0};
                 for (index cell = 0; cell < mesh.localCells; ++cell)
                 {
@@ -242,8 +242,7 @@ namespace DNDS::CFV
         {
             // Placement prepares and shares this host partition. Never copy
             // topology back from the GPU as an implicit query side effect.
-            const auto space = data.space;
-            DNDS_check_throw_info(space.Mesh().GetDevice() == R::Device::Host(),
+            DNDS_check_throw_info(data.projected.GetDevice() == R::Device::Host(),
                                   "prepare Cartesian face dependencies before device placement");
             const auto read = data.projected.AcquireRead();
             const auto view = read.View();
@@ -264,7 +263,7 @@ namespace DNDS::CFV
                 }
             // Only moving support can include temporary non-equation rows.
             return Geom::EntityWorkPartition::Build(data.projected.Numbering().Cells(), {dependencies}, solid.Publication(),
-                                                    [space, solid]
+                                                    [space = data.projected.LeafSpace(), solid]
                                                     { space.ValidateFor(space.Mesh()); solid.ValidateFor(space); });
         }
     }
@@ -314,7 +313,7 @@ namespace DNDS::CFV
                                   "solid replacement requires bare host Cartesian metrics");
             // Both material publication and cell ordering must agree.
             // Equal extents alone cannot justify reusing a time-method field.
-            solid.ValidateFor(source->space);
+            solid.ValidateFor(source->projected.LeafSpace());
             updated = std::make_shared<Detail::FiniteVolumeData>(*_data);
             auto faces = solid.Faces().Project(source->projected.Numbering());
             const auto meshRead = source->projected.AcquireRead();
@@ -335,7 +334,7 @@ namespace DNDS::CFV
             if constexpr (std::is_same_v<std::decay_t<decltype(payload)>, Detail::UnstructuredFiniteVolumeData>)
                 return Geom::MeshFacade(payload.mesh);
             else
-                return Geom::MeshFacade(payload.space); }, _data->payload);
+                return Geom::MeshFacade(payload.projected.LeafSpace()); }, _data->payload);
     }
     bool FiniteVolumePlan::IsCartesian() const { return !_data->IsUnstructured(); }
     const Geom::Cartesian::CartesianCellNumbering &FiniteVolumePlan::CartesianNumbering() const

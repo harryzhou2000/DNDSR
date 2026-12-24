@@ -39,7 +39,7 @@ namespace DNDS::Geom::Cartesian
             _box = *bounds;
             const auto local = [&](const tPoint &x) -> tPoint
             {
-                return root.NormalizedPoint(ElementsGeometry::GeometryPoint::FromCoordinates(x)).Approximate().value;
+                return root.NormalizedPoint(ElementsGeometry::GeometryPoint::FromCoordinates(x)).Rounded();
             };
             _a = local(start);
             _delta = local(end) - _a;

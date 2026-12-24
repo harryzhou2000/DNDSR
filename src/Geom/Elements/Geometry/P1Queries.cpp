@@ -1030,6 +1030,59 @@ namespace DNDS::Geom::ElementsGeometry
         explicit Data(ExactPoint point) : coordinates(std::move(point)) {}
     };
 
+    struct AffinePreimageMap::Data
+    {
+        const ExactMatrix inverse;
+        const ExactPoint offset;
+        const tPoint originalOffset;
+        const bool identity, diagonal;
+        ExactPoint translated{};
+
+        Data(const tGPoint &matrix, const tPoint &translation)
+            : inverse(InverseMatrix(matrix)), offset(Exact(translation)), originalOffset(translation),
+              identity((matrix.array() == tGPoint::Identity().array()).all()),
+              diagonal((matrix.array() == matrix.diagonal().asDiagonal().toDenseMatrix().array()).all())
+        {
+            for (int row = 0; row < 3; ++row)
+                translated[row] = -Dot(inverse[row], offset);
+        }
+    };
+
+    AffinePreimageMap::AffinePreimageMap(const tGPoint &matrix, const tPoint &offset)
+    {
+        DNDS_check_throw_info(offset.allFinite(), "nonfinite affine offset");
+        _data = std::make_shared<const Data>(matrix, offset);
+    }
+
+    GeometryPoint AffinePreimageMap::Point(const GeometryPoint &world) const
+    {
+        DNDS_check_throw_info(_data && world._data, "affine map or point was moved");
+        if (_data->identity && (_data->originalOffset.array() == 0).all())
+            return world;
+        auto point = Subtract(world._data->coordinates, _data->offset);
+        if (!_data->identity)
+        {
+            if (_data->diagonal)
+                for (int row = 0; row < 3; ++row)
+                    point[row] *= _data->inverse[row][row];
+            else
+            {
+                const auto delta = point;
+                for (int row = 0; row < 3; ++row)
+                    point[row] = Dot(_data->inverse[row], delta);
+            }
+        }
+        return GeometryPoint(std::make_shared<const GeometryPoint::Data>(std::move(point)));
+    }
+
+    QueryBox AffinePreimageMap::Bounds(const QueryBox &world) const
+    {
+        DNDS_check_throw_info(_data, "affine map was moved");
+        if (_data->identity)
+            return AffineImageBounds(world, tGPoint::Identity(), -_data->originalOffset);
+        return AffineBounds(world, _data->inverse, _data->translated);
+    }
+
     BoundaryQueryCapabilities BoundaryCapabilities(Elem::ElemType type)
     {
         DNDS_check_throw_info(type > Elem::UnknownElem && type < Elem::ElemType_NUM, "unknown Elements type in boundary query");
@@ -1093,6 +1146,20 @@ namespace DNDS::Geom::ElementsGeometry
             const auto second = Dot(Cross(edge0, delta), normal);
             return first >= 0 && second >= 0 && first + second <= determinant;
         }
+
+        bool ContainsScaledInPlane(const ExactPoint &delta, const Rational &scale) const
+        {
+            // delta is the displacement from the first vertex multiplied
+            // by scale > 0. The caller already certified its plane contact.
+            if (count == 2)
+            {
+                const auto projection = Dot(delta, edge0);
+                return projection >= 0 && projection <= scale * squared0;
+            }
+            const auto first = Dot(Cross(delta, edge1), normal);
+            const auto second = Dot(Cross(edge0, delta), normal);
+            return first >= 0 && second >= 0 && first + second <= scale * determinant;
+        }
     };
     struct BoundaryClosestWitness::Data
     {
@@ -1143,11 +1210,14 @@ namespace DNDS::Geom::ElementsGeometry
                 return _data->Contains(b) ? Hit::End : Hit::None;
             if ((sa < 0) == (sb < 0))
                 return Hit::None;
-            const Rational t = sa / (sa - sb);
-            ExactPoint point;
+            // Test the same exact intersection in homogeneous form. The
+            // positive denominator cancels in the edge and barycentric tests.
+            const Rational wa = sb < 0 ? -sb : sb;
+            const Rational wb = sa < 0 ? -sa : sa;
+            ExactPoint delta;
             for (int i = 0; i < 3; ++i)
-                point[i] = a[i] + t * (b[i] - a[i]);
-            return _data->Contains(point) ? Hit::Interior : Hit::None;
+                delta[i] = wa * (a[i] - _data->nodes[0][i]) + wb * (b[i] - _data->nodes[0][i]);
+            return _data->ContainsScaledInPlane(delta, wa + wb) ? Hit::Interior : Hit::None;
         }
         // Coplanar. Clip the closed parameter interval by each simplex
         // half-space. This includes a segment along a shared triangle edge.
@@ -1437,12 +1507,18 @@ namespace DNDS::Geom::ElementsGeometry
         return GeometryPoint(std::make_shared<const Data>(std::move(point)));
     }
     QueryBox GeometryPoint::Bounds() const { return EnclosePoint(_data->coordinates); }
+    tPoint GeometryPoint::Rounded() const
+    {
+        tPoint value;
+        for (int axis = 0; axis < 3; ++axis)
+            value[axis] = _data->coordinates[axis].convert_to<real>();
+        DNDS_check_throw_info(value.allFinite(), "geometry point conversion overflow");
+        return value;
+    }
     PointApproximation GeometryPoint::Approximate() const
     {
         PointApproximation result;
-        for (int axis = 0; axis < 3; ++axis)
-            result.value[axis] = _data->coordinates[axis].convert_to<real>();
-        DNDS_check_throw_info(result.value.allFinite(), "geometry point conversion overflow");
+        result.value = Rounded();
         const auto delta = Subtract(_data->coordinates, Exact(result.value));
         result.errorUpper = SquareRoot(Dot(delta, delta)).upper;
         DNDS_check_throw_info(std::isfinite(result.errorUpper), "geometry point error conversion overflow");

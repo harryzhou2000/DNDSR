@@ -1,6 +1,9 @@
 #include "StaticMesh.hpp"
 #include "MaterialSizing.hpp"
+#include "StationaryWallRefinement.hpp"
 #include <set>
+#include "DNDS/Serializer/SerializerH5.hpp"
+#include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Geom/Cartesian/PreparedCartesianWall.hpp"
 #include "Geom/Cartesian/PreparedWallSizing.hpp"
 #include "Geom/IO/BoundaryCGNS.hpp"
@@ -263,6 +266,43 @@ namespace DNDS::Geom::Cartesian
             controls = nlohmann::ordered_json(settings).dump(); });
         Setup::AgreeControl(context, std::array<uint64_t, 2>{dim, profile});
         Setup::AgreeControl(context, controls);
+        if (!settings.archive.empty())
+        {
+            auto stage = progress.Stage("mesh/read-cartesian-archive");
+            auto input = std::make_shared<Serializer::SerializerH5>(MPIInfo(context->Communicator()));
+            input->OpenFile(settings.archive, true);
+            DyadicTree::BalanceMode storedBalance;
+            auto [space, solid] = CartesianSolidSnapshot<dim>::ReadMesh(context, input,
+                                                                        Serializer::ArrayGlobalOffset_EvenSplit, &storedBalance);
+            input->CloseFile();
+            const auto requestedBalance = StaticBalance(settings);
+            if (requestedBalance > storedBalance)
+                DNDS_check_throw_info(space.Mesh().Periodic().IsBalanced(space.Mesh().Topology(), requestedBalance),
+                                      "Cartesian archive fails requested 2:1 balance");
+            std::shared_ptr<const PreparedBoundaryQueries> wall;
+            if (!settings.wall.file.empty())
+            {
+                std::optional<BoundarySymmetry> symmetry;
+                if (settings.wall.symmetrySide >= 0)
+                    context->LocalStage([&]
+                                        {
+                        auto frame = settings;
+                        const auto &root = space.Mesh().Root();
+                        frame.side = root.side;
+                        for (int axis = 0; axis < dim; ++axis)
+                        {
+                            frame.origin[axis] = root.origin[axis];
+                            frame.periodicAxes[axis] = space.Mesh().Periodic().enabled[axis];
+                            for (int column = 0; column < dim; ++column)
+                                frame.axes[axis][column] = root.axes[axis][column];
+                        }
+                        symmetry = LogicalSymmetryPlane::FromSettings(frame, dim).AsBoundarySymmetry(); });
+                wall = std::make_shared<const PreparedBoundaryQueries>(ReadCartesianWall(dim, settings.wall, context, symmetry));
+            }
+            StaticMesh<dim> result{std::move(space), std::move(solid), std::move(wall), nullptr};
+            RefineStationaryWall(result, settings, progress);
+            return result;
+        }
         CartesianRoot<dim> root;
         SizeField<dim> field;
         SizeUpdateSettings adaptation;
@@ -459,8 +499,10 @@ namespace DNDS::Geom::Cartesian
                         std::chrono::duration<double>(assembled - initialized).count(),
                         std::chrono::duration<double>(numbered - assembled).count(),
                         std::chrono::duration<double>(Clock::now() - maskStart).count());
-        return {std::move(space), std::move(solid),
-                boundary ? std::make_shared<const PreparedBoundaryQueries>(std::move(*boundary)) : nullptr, std::move(passive)};
+        StaticMesh<dim> result{std::move(space), std::move(solid),
+                               boundary ? std::make_shared<const PreparedBoundaryQueries>(std::move(*boundary)) : nullptr, std::move(passive)};
+        RefineStationaryWall(result, settings, progress);
+        return result;
     }
 
     template <int dim>

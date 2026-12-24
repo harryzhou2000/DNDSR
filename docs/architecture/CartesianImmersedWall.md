@@ -162,6 +162,21 @@ A separating sheet between active centers, ambiguous feature or missing
 support fails setup. Refine the wall band in that case. The rank containing
 the facet centroid assigns its physical quadrature weight once.
 
+For stationary mesh preparation, `MarkFacesForRefinement` runs the same
+interior-face checks and marks the owned incident leaves below a specified
+level cap. Each rank checks its own side of a shared face. After refinement
+and 2:1 balance, a whole-box certificate still covers any descendants. For
+subdivided wall-band leaves, `CertifyRefinedBox` tests the child box against
+the retained wall primitives on the original owner. Rebuild the wall support
+and check the resulting faces before saving the mesh for solver ingress.
+On an exact nonperiodic lattice, the refinement preparation can route
+facets to conservative envelopes of owned and face-ghost wall-band leaves.
+The solver prepares its usual support when it reads the completed archive.
+These sweeps reuse the per-rank OpenMP team for independent facet preparation,
+point classification and face checks. Cauchy also prepares the shifted face
+traces in parallel. Marked rows, canonical face order and MPI collectives
+remain deterministic.
+
 ### Stationary reconstruction
 
 Write $B$ for the visible wall projection and $F$ for the Cartesian
@@ -169,6 +184,14 @@ flux point. On an analytical sphere a grazing cell may be outside the
 body and behind the tangent at the nearest point to $F$. In that case
 the radial foot of the owner center supplies a visible projection.
 The projection must still lie within two cell widths.
+
+An imported stationary wall also tries the owner center’s nearest wall point
+when the face’s nearest point is occluded or points away from the owner.
+The alternative requires an unobstructed path to the owner, a positive
+outward-normal displacement and a distance of at most two cell widths from
+the face sample. A projection query needs a wall point and normal even for
+a nearly tangent face sample. Cell classification separately requires a
+resolved material side.
 
 Direct P1 switches only affected owners to a scaled least-squares fit
 using adjacent means and observations at $B$. Pressure has no wall
@@ -354,9 +377,10 @@ guarantee across discrete changes of support.
 
 ## Output and restart
 
-Use accepted-step output, with `visualizationIncludeHoles` as desired.
-Control requests are processed at step boundaries. Fixed-mask statistics
-and internal volume snapshots are unavailable. For a restart use a full-mesh
+For steady stationary IBM, steering and field snapshots can run at a
+completed nonlinear correction. Other IBM solves process control and
+ordinary field output at accepted steps. Use `visualizationIncludeHoles` as desired.
+Fixed-mask statistics are unavailable. For a restart use a full-mesh
 checkpoint, the same wall file when applicable, the same motion law
 and the same callbacks if prescribed. `RestartGeometryFactory` rebuilds
 the posed mask at the accepted clock before `ReadCheckpoint`. A same-rank

@@ -1,9 +1,11 @@
 #include "StationaryWallSupport.hpp"
 #include "BoundaryTreeContacts.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "Geom/Boundary/NearestCandidates.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "Geom/Spatial/BoundingBoxTree.hpp"
 #include <map>
+#include <mutex>
 #include <variant>
 
 namespace DNDS::Geom::Cartesian
@@ -66,17 +68,21 @@ namespace DNDS::Geom::Cartesian
         }
     }
 
-    struct StationaryWallSupport::Data
+    struct StationaryWallSupport::SetupData
     {
         std::variant<std::monostate, CartesianSolidMask<2>, CartesianSolidMask<3>> certificate;
         std::vector<SolidCellRecord> centers;
-        std::vector<SolidCellKind> certificateKind;
+    };
+
+    struct StationaryWallSupport::Data
+    {
         std::vector<Facet> facets;
         std::optional<BoundarySymmetry> symmetry;
         std::vector<size_t> quadrature;
         int owner = -1, zone = -1;
         std::optional<BoundingBoxTree> boxes;
         StationaryWallCounters counters;
+        real maximumRepresentationError = 0;
 
         struct Projection
         {
@@ -86,7 +92,13 @@ namespace DNDS::Geom::Cartesian
             bool fluid;
         };
 
-        Projection Closest(const Q::GeometryPoint &x, real range) const
+        enum class Query
+        {
+            CenterSign,
+            Projection
+        };
+
+        Projection Closest(const Q::GeometryPoint &x, real range, Query query) const
         {
             const auto box = x.Bounds().Expanded(range);
             NearestCandidates candidates(x, range);
@@ -107,6 +119,8 @@ namespace DNDS::Geom::Cartesian
             for (const auto &[key, group] : groups)
             {
                 const auto &[first, hit] = ties[group.front()];
+                if (query == Query::Projection && first != ties.front().first)
+                    continue;
                 const auto feature = hit.FeatureDimension();
                 const int dim = hit.Nodes();
                 const bool seam = symmetry && feature < dim - 1 &&
@@ -150,6 +164,10 @@ namespace DNDS::Geom::Cartesian
                 DNDS_check_throw_info(length > 128 * std::numeric_limits<real>::epsilon(), "vanishing wall pseudonormal");
                 n /= length;
                 const auto point = hit.Point();
+                // An immersed face sample may lie on either side of the
+                // wall. Project it without asking for a material sign.
+                if (query == Query::Projection)
+                    return Projection{point, n, first, false};
                 const tPoint delta = x.Approximate().value - point.Approximate().value;
                 const real side = n.dot(delta);
                 const bool contact = hit.WithinDistance(0);
@@ -181,22 +199,28 @@ namespace DNDS::Geom::Cartesian
 
         // A single transverse entry into the solid allows a terminal
         // extension. An exit, tangency or second sheet does not.
-        std::optional<index> TerminalPatch(const Q::GeometryPoint &center, const Q::GeometryPoint &site) const
+        struct TerminalContact
         {
-            std::optional<index> patch;
+            std::optional<index> patch, unresolvedFacet;
+        };
+
+        TerminalContact TerminalPatch(const Q::GeometryPoint &center, const Q::GeometryPoint &site) const
+        {
+            TerminalContact result;
             boxes->QueryBox(SegmentBox(center, site), [&](index i)
                             {
+                if (result.unresolvedFacet) return;
                 const auto &facet = facets[i];
                 const auto contact = facet.geometry.Segment(center,site);
                 if (contact == Hit::None) return;
                 const index label = facet.id.boundaryLabel >= 0 ? facet.id.boundaryLabel : facet.id.sectionLabel;
                 const bool end = contact == Hit::End;
-                DNDS_check_throw_info((end || contact == Hit::Interior) && (!patch || (end && *patch == label)) &&
-                    facet.normal.dot(center.Approximate().value - site.Approximate().value) > 0,
-                    "unresolved interior face path at wall facet " + std::to_string(facet.id.id) +
-                        " from " + Format(center) + " to " + Format(site) + ", refine wall support");
-                patch = label; });
-            return patch;
+                if ((end || contact == Hit::Interior) && (!result.patch || (end && *result.patch == label)) &&
+                    facet.normal.dot(center.Approximate().value - site.Approximate().value) > 0)
+                    result.patch = label;
+                else
+                    result.unresolvedFacet = facet.id.id; });
+            return result;
         }
 
         static std::string Format(const Q::GeometryPoint &point)
@@ -224,6 +248,15 @@ namespace DNDS::Geom::Cartesian
                                                          const PreparedBoundaryQueries &boundary,
                                                          index body, int zone, size_t budget)
     {
+        return Prepare(space, std::move(certified), boundary, body, zone, budget, Purpose::Solver);
+    }
+
+    template <int dim>
+    StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<dim> &space,
+                                                         CartesianSolidMask<dim> certified,
+                                                         const PreparedBoundaryQueries &boundary,
+                                                         index body, int zone, size_t budget, Purpose purpose)
+    {
         const auto &mesh = space.Mesh();
         const auto &tree = mesh.Topology();
         const auto &context = tree.Context();
@@ -233,6 +266,8 @@ namespace DNDS::Geom::Cartesian
         data->owner = tree.Rank();
         data->zone = zone;
         data->symmetry = source.Symmetry();
+        auto setup = std::make_shared<SetupData>();
+        auto certificateKinds = std::make_shared<std::vector<SolidCellKind>>();
         std::vector<std::optional<Q::PreparedSimplex>> owned;
         context->LocalStage([&]
                             {
@@ -242,7 +277,8 @@ namespace DNDS::Geom::Cartesian
                                   source.Bodies().front().id == body && source.Bodies().front().components == 1 &&
                                   source.Bodies().front().orientation != 0 && zone > 0, "expected one closed stationary wall");
             owned.resize(source.Size());
-            for (index i = 0; i < source.Size(); ++i)
+            OMP::ForSetupRows(0, source.Size(), [&](index i)
+                              {
                 if (source.Primitive(i).bodyId == body)
                 {
                     const auto face = source.PredicateGeometry(i);
@@ -263,10 +299,55 @@ namespace DNDS::Geom::Cartesian
                         }
                     }
                     owned[i] = Q::PreparedSimplex::Prepare(Q::P1GeometryView(face.Type(), face.Coordinates().data(), dim));
-                    ++data->counters.ownedFacets;
                 } });
+            data->counters.ownedFacets = std::count_if(owned.begin(), owned.end(), [](const auto &facet) { return facet.has_value(); }); });
         const auto &description = source.Bodies().front();
         const auto error = description.maximumRepresentationError;
+        data->maximumRepresentationError = error;
+        Setup::AgreeControl(context, std::array<uint64_t, 1>{uint64_t(purpose)});
+        constexpr unsigned supportSides = 7;
+        std::vector<std::optional<Q::QueryBox>> envelopes;
+        if (purpose == Purpose::FaceRefinement)
+        {
+            const MPIInfo mpi(context->Communicator());
+            std::array<real, 7> localBounds{};
+            std::vector<std::array<real, 7>> rankBounds(size_t(mpi.size));
+            context->LocalStage([&]
+                                {
+                DNDS_check_throw_info(root.HasExactLattice() && !mesh.Periodic().Mask(),
+                                      "stationary refinement envelopes require an exact nonperiodic tree");
+                const auto read = mesh.AcquireRead();
+                const auto grid = read.HostView();
+                const auto maskRead = certified.AcquireRead();
+                const auto masks = maskRead.HostView();
+                std::optional<Q::QueryBox> merged;
+                for (index row = 0; row < grid.localCells; ++row)
+                {
+                    if (masks.Record(row).kind != SolidCellKind::ForcingBand) continue;
+                    const auto key = grid.CellKey(row);
+                    const real width = std::ldexp(mesh.Root().side, -int(key.level));
+                    const auto padded = root.CellBounds(key).Expanded(Q::NonnegativeSumUpper(supportSides * width, error));
+                    if (merged)
+                    {
+                        merged->lower = merged->lower.cwiseMin(padded.lower);
+                        merged->upper = merged->upper.cwiseMax(padded.upper);
+                    }
+                    else
+                        merged = padded;
+                }
+                if (merged)
+                    localBounds = {1, merged->lower[0], merged->lower[1], merged->lower[2],
+                                      merged->upper[0], merged->upper[1], merged->upper[2]}; });
+            DNDS_check_throw_info(MPI::Allgather(localBounds.data(), 7, MPI_DOUBLE, rankBounds.data(), 7, MPI_DOUBLE,
+                                                 context->Communicator()) == MPI_SUCCESS,
+                                  "stationary wall refinement envelope exchange failed");
+            context->LocalStage([&]
+                                {
+                envelopes.resize(rankBounds.size());
+                for (size_t r = 0; r < rankBounds.size(); ++r)
+                    if (rankBounds[r][0])
+                        envelopes[r] = Q::QueryBox{tPointConstMap(rankBounds[r].data()+1), tPointConstMap(rankBounds[r].data()+4)}; });
+        }
         std::map<index, size_t> local;
         std::vector<SpatialBox> boxes;
         const auto stats = WallDetail::VisitBoundaryTreeContacts(tree, mesh.Root(), source, owned, false, budget, size_t(tree.OwnedCount()), false, [=](index, real)
@@ -305,7 +386,7 @@ namespace DNDS::Geom::Cartesian
                     location[axis] = uint32_t(q[axis] * tree.Topology().LatticeSize());
                 }
                 if (tree.Directory().Owner(tree.Codec().Encode(location)) == tree.Rank())
-                    data->quadrature.push_back(slot); }, 7);
+                    data->quadrature.push_back(slot); }, supportSides, envelopes.empty() ? nullptr : &envelopes);
         context->Preflight(MPI::AllreduceValue<MPI::Reduction::Sum>(index(data->quadrature.size()), context->Communicator()) == description.primitives, "missing or duplicate physical wall quadrature ownership");
         context->LocalStage([&]
                             {
@@ -316,35 +397,37 @@ namespace DNDS::Geom::Cartesian
             data->boxes.emplace(boxes, BoundingBoxBackend::Native);
             const auto lease = certified.AcquireRead();
             const auto rows = lease.HostView();
-            data->centers.resize(tree.OwnedCount());
-            data->certificateKind.resize(tree.OwnedCount());
-            for (index i = 0; i < tree.OwnedCount(); ++i)
+            setup->centers.resize(tree.OwnedCount());
+            certificateKinds->resize(tree.OwnedCount());
+            OMP::ForSetupRows(0, tree.OwnedCount(), [&](index i)
             {
                 auto record = rows.Record(i);
-                data->certificateKind[size_t(i)] = record.kind;
+                (*certificateKinds)[size_t(i)] = record.kind;
                 if (record.kind == SolidCellKind::ForcingBand)
                 {
-                    ++data->counters.bandCenters;
                     const auto key = tree.OwnedNode(i);
                     const real h = std::ldexp(mesh.Root().side, -int(key.level));
                     const real radius = Q::NonnegativeSumUpper(2*h, error);
-                    const auto side = data->Closest(root.ExactSample(key, 1u << dim), radius);
+                    const auto side = data->Closest(root.ExactSample(key, 1u << dim), radius, Data::Query::CenterSign);
                     record = side.fluid ? SolidCellRecord{} : SolidCellRecord{body, zone, SolidCellKind::Hole};
                 }
-                data->centers[i] = record;
-            }
-            data->certificate = std::move(certified); });
-        return StationaryWallSupport(std::move(data));
+                setup->centers[i] = record;
+            });
+            data->counters.bandCenters = std::count(certificateKinds->begin(), certificateKinds->end(), SolidCellKind::ForcingBand);
+            setup->certificate = std::move(certified); });
+        return StationaryWallSupport(std::move(data), std::move(setup), std::move(certificateKinds));
     }
 
-    template <int dim>
-    void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<dim> &space,
-                                              const CartesianSolidMask<dim> &numerical, int fluxOrder, int reconstructionOrder) const
+    template <int dim, class OnFailure>
+    void StationaryWallSupport::CheckFaces(const CartesianCellSpace<dim> &space,
+                                           const CartesianSolidMask<dim> &numerical, int fluxOrder, int reconstructionOrder,
+                                           OnFailure onFailure) const
     {
         const auto &tree = space.Mesh().Topology();
         tree.Context()->LocalStage([&]
                                    {
-            const auto &certificate = std::get<CartesianSolidMask<dim>>(_data->certificate);
+            DNDS_check_throw_info(_setup, "stationary face validation requires the setup certificates");
+            const auto &certificate = std::get<CartesianSolidMask<dim>>(_setup->certificate);
             certificate.ValidateFor(space);
             const auto certificateRead = certificate.AcquireRead();
             const auto certified = certificateRead.HostView();
@@ -367,9 +450,9 @@ namespace DNDS::Geom::Cartesian
                 }
             }
             SortUnique(samples);
-            for (index row = 0; row < tree.OwnedCount(); ++row)
+            OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
             {
-                if (!active.IsActive(row)) continue;
+                if (!active.IsActive(row)) return;
                 std::optional<Q::GeometryPoint> center;
                 for (const auto face : grid.CellFaces(row))
                 {
@@ -383,62 +466,157 @@ namespace DNDS::Geom::Cartesian
                     if (root.HasExactLattice() && certified.Record(row).kind == SolidCellKind::Fluid &&
                         certified.Record(other).kind == SolidCellKind::Fluid) continue;
                     if (!center) center.emplace(root.ExactSample(tree.OwnedNode(row), 1u << dim));
-                    const auto neighbor = root.ExactSample(grid.CellKey(other), 1u << dim);
-                    DNDS_check_throw_info(_data->Clear(*center,neighbor),
-                                          "immersed wall separates active centers at owned leaf " + std::to_string(row) + ", refine wall support");
+                    const auto neighborKey = grid.CellKey(other);
+                    const auto neighbor = root.ExactSample(neighborKey, 1u << dim);
+                    if (!_data->Clear(*center, neighbor))
+                    {
+                        onFailure(row, other, neighborKey.level, "immersed wall separates active centers at owned leaf " +
+                                  std::to_string(row) + " from " + Data::Format(*center) + " to " + Data::Format(neighbor));
+                        continue;
+                    }
                     for (const auto &reference : samples)
                     {
                         const auto x = grid.FacePoint(face,reference);
                         tPoint point = tPoint::Zero();
                         std::copy_n(x.begin(), dim, point.data());
                         const auto site = Q::GeometryPoint::FromCoordinates(point);
-                        DNDS_check_throw_info(_data->TerminalPatch(*center,site) == _data->TerminalPatch(neighbor,site),
-                            "conflicting wall patches on an interior flux path at leaf " + std::to_string(row));
+                        const auto checkPath = [&](const Q::GeometryPoint &from)
+                        {
+                            const auto hit = _data->TerminalPatch(from, site);
+                            if (hit.unresolvedFacet)
+                                onFailure(row, other, neighborKey.level, "unresolved interior face path at wall facet " +
+                                          std::to_string(*hit.unresolvedFacet) + " from " + Data::Format(from) + " to " + Data::Format(site));
+                            return hit;
+                        };
+                        const auto left = checkPath(*center);
+                        if (left.unresolvedFacet) break;
+                        const auto right = checkPath(neighbor);
+                        if (right.unresolvedFacet) break;
+                        if (left.patch != right.patch)
+                        {
+                            onFailure(row, other, neighborKey.level, "conflicting wall patches on an interior flux path at leaf " +
+                                      std::to_string(row) + " at " + Data::Format(site));
+                            break;
+                        }
                     }
                 }
+            }); });
+    }
+
+    template <int dim>
+    void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<dim> &space,
+                                              const CartesianSolidMask<dim> &numerical, int fluxOrder, int reconstructionOrder) const
+    {
+        CheckFaces(space, numerical, fluxOrder, reconstructionOrder, [](index, index, unsigned, const std::string &failure)
+                   { DNDS_check_throw_info(false, failure + ", refine wall support"); });
+    }
+
+    template <int dim>
+    StationaryWallRefinement StationaryWallSupport::MarkFacesForRefinement(const CartesianCellSpace<dim> &space,
+                                                                           const CartesianSolidMask<dim> &numerical,
+                                                                           unsigned maximumLevel, int fluxOrder, int reconstructionOrder) const
+    {
+        const auto &tree = space.Mesh().Topology();
+        StationaryWallRefinement result;
+        std::mutex failureMutex;
+        index firstFailure = tree.OwnedCount();
+        tree.Context()->LocalStage([&]
+                                   {
+            DNDS_check_throw_info(maximumLevel <= tree.Topology().Height(), "wall refinement exceeds tree depth");
+            result.owned.resize(size_t(tree.OwnedCount())); });
+        CheckFaces(space, numerical, fluxOrder, reconstructionOrder, [&](index row, index other, unsigned otherLevel, const std::string &failure)
+                   {
+            const auto level = tree.OwnedNode(row).level;
+            std::lock_guard<std::mutex> lock(failureMutex);
+            if (level < maximumLevel) result.owned[size_t(row)] = 1;
+            if (other < tree.OwnedCount() && otherLevel < maximumLevel) result.owned[size_t(other)] = 1;
+            ++result.failedFaces;
+            if (level >= maximumLevel && otherLevel >= maximumLevel) ++result.atMaximumLevel;
+            if (row < firstFailure)
+            {
+                firstFailure = row;
+                result.firstFailure = failure;
             } });
+        return result;
+    }
+
+    RegionBoxRelation StationaryWallSupport::CertifyRefinedBox(const Q::QueryBox &box, const Q::GeometryPoint &center,
+                                                               real parentSide) const
+    {
+        const auto error = _data->maximumRepresentationError;
+        const auto expanded = box.Expanded(error);
+        bool touches = false;
+        _data->boxes->QueryBox({expanded.lower, expanded.upper}, [&](index i)
+                               {
+            if (touches) return;
+            const auto &facet = _data->facets[i];
+            const int dim = facet.nodes.cols();
+            const auto geometry = Q::PreparedSimplex::Prepare(Q::P1GeometryView(
+                dim == 2 ? Elem::Line2 : Elem::Tri3, facet.nodes.data(), dim));
+            touches = geometry.HasBoxContact(expanded); });
+        if (touches)
+            return RegionBoxRelation::Uncertain;
+        // A clear child can be farther from the wall than twice its own
+        // width. The parent's contact certificate bounds the required range.
+        const auto nearest = _data->Closest(center, Q::NonnegativeSumUpper(2 * parentSide, error), Data::Query::CenterSign);
+        return nearest.fluid ? RegionBoxRelation::Outside : RegionBoxRelation::Inside;
     }
 
     WallIntercept StationaryWallSupport::Project(const tPoint &x, real range, const tPoint &owner) const
     {
-        const auto hit = _data->Closest(Q::GeometryPoint::FromCoordinates(x), range);
-        auto result = Data::Intercept(_data, hit.facet, hit.point, hit.normal, 0);
-        DNDS_check_throw_info(result.visible(owner) && result.normal.dot(owner - result.point) > 0,
-                              "occluded projection from fluid owner to wall primitive " + std::to_string(result.primitive));
-        return result;
+        const auto hit = _data->Closest(Q::GeometryPoint::FromCoordinates(x), range, Data::Query::Projection);
+        const auto visibleFromOwner = [&](const WallIntercept &sample)
+        { return sample.normal.dot(owner - sample.point) > 0 && sample.visible(owner); };
+        const auto face = Data::Intercept(_data, hit.facet, hit.point, hit.normal, 0);
+        if (visibleFromOwner(face))
+            return face;
+
+        // A grazing face can be closer to the wall across a ridge from its
+        // owner. Try the owner's foot, retaining the bound from the face.
+        const auto ownerHit = _data->Closest(Q::GeometryPoint::FromCoordinates(owner), range, Data::Query::Projection);
+        auto fallback = Data::Intercept(_data, ownerHit.facet, ownerHit.point, ownerHit.normal, 0);
+        DNDS_check_throw_info((fallback.point - x).norm() <= range && visibleFromOwner(fallback),
+                              "occluded projection from fluid owner to wall primitive " + std::to_string(face.primitive) +
+                                  "; owner-center projection is occluded or outside the wall sample range");
+        return fallback;
     }
 
     bool StationaryWallSupport::IsFluid(const tPoint &point, real range) const
     {
         DNDS_check_throw_info(std::isfinite(range) && range > 0, "stationary wall side query needs a positive finite range");
-        return _data->Closest(Q::GeometryPoint::FromCoordinates(point), range).fluid;
+        return _data->Closest(Q::GeometryPoint::FromCoordinates(point), range, Data::Query::CenterSign).fluid;
     }
 
     bool StationaryWallSupport::ClearLocalSegment(const tPoint &start, const tPoint &end, index emittingPrimitive) const
     {
-        const auto a = Q::GeometryPoint::FromCoordinates(start), b = Q::GeometryPoint::FromCoordinates(end);
+        DNDS_check_throw_info(start.allFinite() && end.allFinite(), "nonfinite immersed visibility segment");
+        std::optional<std::pair<Q::GeometryPoint, Q::GeometryPoint>> exact;
         bool clear = true;
-        _data->boxes->QueryBox(SegmentBox(a, b), [&](index i)
+        _data->boxes->QueryBox({start.cwiseMin(end), start.cwiseMax(end)}, [&](index i)
                                {
             const auto &facet=_data->facets[i];
             if (clear && facet.id.id!=emittingPrimitive)
-                clear=facet.geometry.Segment(a,b)==Hit::None; });
+            {
+                if (!exact)
+                    exact.emplace(Q::GeometryPoint::FromCoordinates(start), Q::GeometryPoint::FromCoordinates(end));
+                clear = facet.geometry.Segment(exact->first, exact->second) == Hit::None;
+            } });
         return clear;
     }
 
     std::vector<WallIntercept> StationaryWallSupport::Quadrature() const
     {
-        std::vector<WallIntercept> rule;
-        for (auto i : _data->quadrature)
-        {
+        std::vector<WallIntercept> rule(_data->quadrature.size());
+        OMP::ForSetupRows(0, index(rule.size()), [&](index row)
+                          {
+            const auto i = _data->quadrature[size_t(row)];
             const auto &f = _data->facets[i];
             const auto center = Q::P1GeometryView(f.geometry.Type(), f.nodes.data(), f.nodes.cols()).NodeAverage();
             auto site = Data::Intercept(_data, i, center, f.physicalNormal, f.area);
             site.site = f.id.id;
-            site.ownerRow = index(rule.size());
+            site.ownerRow = row;
             site.ownerRank = _data->owner;
-            rule.push_back(std::move(site));
-        }
+            rule[size_t(row)] = std::move(site); });
         return rule;
     }
     std::vector<PhysicalWallCell> StationaryWallSupport::OutputCells() const
@@ -453,19 +631,29 @@ namespace DNDS::Geom::Cartesian
         return result;
     }
     const StationaryWallCounters &StationaryWallSupport::Counters() const { return _data->counters; }
-    const std::vector<SolidCellRecord> &StationaryWallSupport::Centers() const { return _data->centers; }
     bool StationaryWallSupport::IsAmbiguousLeaf(index ownedLeaf) const
     {
         return CertificateKind(ownedLeaf) == SolidCellKind::ForcingBand;
     }
     SolidCellKind StationaryWallSupport::CertificateKind(index ownedLeaf) const
     {
-        DNDS_check_throw_info(ownedLeaf >= 0 && size_t(ownedLeaf) < _data->certificateKind.size(), "stationary wall leaf outside owned range");
-        return _data->certificateKind[size_t(ownedLeaf)];
+        DNDS_check_throw_info(_certificateKinds && ownedLeaf >= 0 && size_t(ownedLeaf) < _certificateKinds->size(),
+                              "stationary wall certificate kind not available for leaf");
+        return (*_certificateKinds)[size_t(ownedLeaf)];
+    }
+
+    const std::vector<SolidCellRecord> &StationaryWallSupport::Centers() const
+    {
+        DNDS_check_throw_info(_setup, "stationary center records are available during setup only");
+        return _setup->centers;
     }
 
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<2> &, CartesianSolidMask<2>, const PreparedBoundaryQueries &, index, int, size_t);
     template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<3> &, CartesianSolidMask<3>, const PreparedBoundaryQueries &, index, int, size_t);
+    template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<2> &, CartesianSolidMask<2>, const PreparedBoundaryQueries &, index, int, size_t, Purpose);
+    template StationaryWallSupport StationaryWallSupport::Prepare(const CartesianCellSpace<3> &, CartesianSolidMask<3>, const PreparedBoundaryQueries &, index, int, size_t, Purpose);
     template void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<2> &, const CartesianSolidMask<2> &, int, int) const;
     template void StationaryWallSupport::ValidateFaces(const CartesianCellSpace<3> &, const CartesianSolidMask<3> &, int, int) const;
+    template StationaryWallRefinement StationaryWallSupport::MarkFacesForRefinement(const CartesianCellSpace<2> &, const CartesianSolidMask<2> &, unsigned, int, int) const;
+    template StationaryWallRefinement StationaryWallSupport::MarkFacesForRefinement(const CartesianCellSpace<3> &, const CartesianSolidMask<3> &, unsigned, int, int) const;
 }

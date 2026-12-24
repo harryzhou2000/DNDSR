@@ -372,6 +372,8 @@ namespace DNDS::CFV
         FiniteVolumePlan WithCartesianSolid(const Geom::Cartesian::CartesianSolidMask<dim> &solid) const;
         FiniteVolumePlan Redistribute(DerivedDataTransfer &, DerivedDataPolicy) const;
         const ssp<Geom::UnstructuredMesh> &MeshOwner() const;
+        /// Cartesian material geometry remains on the host. Use the FV
+        /// read for the numerical topology on the execution device.
         Geom::MeshFacade MeshOwnerFacade() const;
         bool IsCartesian() const;
         /// Same field order and numerical activity publication. Placement does

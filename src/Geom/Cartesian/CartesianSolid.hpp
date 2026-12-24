@@ -150,7 +150,8 @@ namespace DNDS::Geom::Cartesian
                     const auto ghosts = binding.GhostValues().Read();
                     const auto ghostRecords = ReadGeometryRows<1>(ghosts);
                     allRecords = Runtime::BuildArrayRows<SolidCellRecord>(size_t(cells.NumLocal()), [](size_t) { return size_t(1); },
-                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghostRecords(index(row-records.size()),0); }, 1); });
+                        [&](size_t row, auto out) { out[0] = row < records.size() ? records[row] : ghostRecords(index(row-records.size()),0); }, 1);
+                    allRecords.SetName("Geom/Cartesian/SolidMask/localCellRecords", DNDS_ALLOCATION_SITE()); });
             }
             std::shared_ptr<const Masks> masks;
             context->LocalStage([&]
@@ -306,9 +307,19 @@ namespace DNDS::Geom::Cartesian
             return PrepareImpl(std::move(space), {}, std::move(settings), &centers);
         }
 
+        /// Publish existing whole-box certificates, including uncertain wall
+        /// bands. Inactive records supply the boundary zone on their faces.
+        static CartesianSolidMask PrepareCertified(CartesianCellSpace<dim> space,
+                                                   const std::vector<SolidCellRecord> &records,
+                                                   SolidGuardSettings settings = {})
+        {
+            return PrepareImpl(std::move(space), {}, std::move(settings), &records, true);
+        }
+
     private:
         static CartesianSolidMask PrepareImpl(CartesianCellSpace<dim> space, std::vector<SolidBodyCertificate> bodies,
-                                              SolidGuardSettings settings, const std::vector<SolidCellRecord> *centers)
+                                              SolidGuardSettings settings, const std::vector<SolidCellRecord> *centers,
+                                              bool certifiedRows = false)
         {
             const auto &mesh = space.Mesh();
             const auto &tree = mesh.Topology();
@@ -356,7 +367,7 @@ namespace DNDS::Geom::Cartesian
                     DNDS_check_throw_info(probes.back().InBox(rootBox), "required fluid probe is outside the tree root");
                 } });
             (void)AgreeRoot(context, mesh.Root());
-            Setup::AgreeControl(context, std::array<uint64_t, 8>{dim, tree.Generation(), settings.generation, bodies.size(), bool(centers),
+            Setup::AgreeControl(context, std::array<uint64_t, 9>{dim, tree.Generation(), settings.generation, bodies.size(), bool(centers), certifiedRows,
                                                                  settings.requiredFluidProbes.size(), SolidDetail::Bits(settings.maximumHoleVolumeFraction), SolidDetail::Bits(settings.minimumActiveVolumeFraction)});
             for (const auto &body : bodies)
             {
@@ -397,9 +408,11 @@ namespace DNDS::Geom::Cartesian
                     if (centers)
                     {
                         record = (*centers)[size_t(row)];
+                        const bool assigned = record.kind == SolidCellKind::Hole ||
+                                              (certifiedRows && record.kind == SolidCellKind::ForcingBand);
                         DNDS_check_throw_info((record.kind == SolidCellKind::Fluid && record.zone == 0 && record.body == UnInitIndex) ||
-                                                  (record.kind == SolidCellKind::Hole && record.body >= 0 && record.zone > 0),
-                                              "invalid immersed center record");
+                                                  (assigned && record.body >= 0 && record.zone > 0),
+                                              "invalid prescribed solid record");
                     }
                     else if (!bodies.empty())
                     {

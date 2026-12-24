@@ -1,26 +1,44 @@
 #pragma once
 
 #include "DNDS/Core/Defines.hpp"
-#include <set>
+#include <algorithm>
+#include <vector>
 
 namespace DNDS::Cauchy::WallModel
 {
+    struct StationSelectionScratch
+    {
+        std::vector<real> logHeight;
+        std::vector<int> chosen;
+    };
+
     // Match the historical sparse mixed closure: keep the near-wall
     // stations, then prefer real adjacent pairs in uncovered log-height
     // intervals. A singleton remains usable by the equilibrium closure.
     template <class Station>
-    inline void SelectStations(std::vector<Station> &stations, int budget)
+    inline void SelectStations(std::vector<Station> &stations, int budget, StationSelectionScratch &scratch)
     {
-        DNDS_check_throw_info(stations.size() <= size_t(INT32_MAX), "station range exceeds int32");
+        DNDS_check_throw_info(budget >= 0 && stations.size() <= size_t(INT32_MAX), "invalid wall-station budget or range");
         const int n = int(stations.size());
         if (budget == 0 || n <= budget)
             return;
-        std::vector<real> logHeight(n);
+        auto &logHeight = scratch.logHeight;
+        logHeight.resize(n);
         for (int i = 0; i < n; ++i)
             logHeight[i] = std::log(stations[i].height);
-        std::set<int> chosen;
+        auto &chosen = scratch.chosen;
+        chosen.clear();
+        chosen.reserve(size_t(budget));
+        const auto has = [&](int i)
+        { return std::binary_search(chosen.begin(), chosen.end(), i); };
+        const auto insert = [&](int i)
+        {
+            const auto where = std::lower_bound(chosen.begin(), chosen.end(), i);
+            if (where == chosen.end() || *where != i)
+                chosen.insert(where, i);
+        };
         for (int i = 0; i < std::min(3, budget); ++i)
-            chosen.insert(i);
+            chosen.push_back(i);
         const auto distance = [&](real h)
         {
             real gap = std::numeric_limits<real>::infinity();
@@ -36,7 +54,7 @@ namespace DNDS::Cauchy::WallModel
             real gap = -1;
             for (int i = 0; i + 1 < n; ++i)
             {
-                const int needed = 2 - int(chosen.count(i) + chosen.count(i + 1));
+                const int needed = 2 - int(has(i)) - int(has(i + 1));
                 if (!pair(i) || !needed || int(chosen.size()) + needed > budget)
                     continue;
                 const real d = distance(.5 * (logHeight[i] + logHeight[i + 1]));
@@ -48,35 +66,43 @@ namespace DNDS::Cauchy::WallModel
             }
             if (best >= 0)
             {
-                chosen.insert(best);
-                chosen.insert(best + 1);
+                insert(best);
+                insert(best + 1);
                 continue;
             }
             for (int i = 0; i < n; ++i)
-                if (!chosen.count(i) && distance(logHeight[i]) > gap)
+                if (!has(i) && distance(logHeight[i]) > gap)
                 {
                     gap = distance(logHeight[i]);
                     best = i;
                 }
-            chosen.insert(best);
+            insert(best);
         }
         if (budget >= 2 && std::none_of(chosen.begin(), chosen.end(), [&](int i)
-                                        { return pair(i) && chosen.count(i + 1); }))
+                                        { return pair(i) && has(i + 1); }))
             for (int i = 0; i + 1 < n; ++i)
                 if (pair(i))
                 {
-                    chosen.erase(i);
-                    chosen.erase(i + 1);
+                    chosen.erase(std::remove_if(chosen.begin(), chosen.end(), [&](int j)
+                                                { return j == i || j == i + 1; }),
+                                 chosen.end());
                     while (int(chosen.size()) > budget - 2)
-                        chosen.erase(std::prev(chosen.end()));
-                    chosen.insert(i);
-                    chosen.insert(i + 1);
+                        chosen.pop_back();
+                    insert(i);
+                    insert(i + 1);
                     break;
                 }
         int write = 0;
         for (int i : chosen)
             stations[write++] = stations[i];
         stations.resize(write);
+    }
+
+    template <class Station>
+    inline void SelectStations(std::vector<Station> &stations, int budget)
+    {
+        StationSelectionScratch scratch;
+        SelectStations(stations, budget, scratch);
     }
 
 }

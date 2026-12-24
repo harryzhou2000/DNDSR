@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/IO/OutputCoordinator.hpp"
 #include "Cauchy/IO/RunControl.hpp"
 #include "Cauchy/IO/PreparedImmersedWall.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
@@ -220,12 +221,45 @@ TEST_CASE("A fixed imported reentrant wall uses the final tree certificates and 
     REQUIRE(geometry.Immersed()->stationary);
     const auto &support = *geometry.Immersed()->stationary;
     CHECK(support.Counters().peakReceived <= 3);
+    CHECK_THROWS(support.Centers());
     const auto band = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(support.Counters().bandCenters, mpi.comm);
     CHECK(band > 0);
     const auto before = fixed.LastImmersedUpdate().solid;
     REQUIRE(fixed.Advance(.001).accepted);
     CHECK(fixed.LastImmersedUpdate().solid == before);
     CHECK(fixed.MeasureImmersedLoads().area == doctest::Approx(28));
+
+    // Exercise the imported-wall visibility exchange with a wall-local
+    // column on each physical facet. Analytical bodies take a separate path.
+    auto gas = s;
+    gas.equation = C::EquationSettings{};
+    gas.equation.transport = "NewtonianFourier";
+    gas.equation.viscosity = .0001;
+    gas.initialState = nullptr;
+    gas.initialPrimitive = {1, 0, 0, 0, 1};
+    gas.execution.overlap = false;
+    for (auto zone : {"3", "4"})
+    {
+        gas.boundaries[zone] = C::BoundarySettings{};
+        gas.boundaries[zone].kind = "farfield";
+        gas.boundaries[zone].primitive = gas.initialPrimitive;
+    }
+    gas.boundaries["2"].thermal = "isothermal";
+    gas.boundaries["2"].temperature = 1;
+    auto &model = gas.numerics.wallModel;
+    model.eta = model.lambda = 0;
+    model.search.enabled = true;
+    model.search.minHeight = .12;
+    model.search.maxHeight = .4;
+    model.search.maxCenterOffset = .2;
+    model.search.stations = 5;
+    model.search.zones = {2};
+    C::Simulation columns(Config(gas), mpi.comm);
+    const auto loads = columns.MeasureImmersedLoads();
+    CHECK(loads.area == doctest::Approx(28));
+    CHECK(loads.equilibriumSites > 0);
+    CHECK(std::abs(loads.heatIntoWall) < 1e-11);
+
     s.immersedWall.motion.translationVelocity[0] = .01;
     CHECK_THROWS(C::Simulation(Config(s), mpi.comm));
 }
@@ -1115,6 +1149,8 @@ TEST_CASE("immersed settings fail closed and trajectory guard is collective")
         CHECK_FALSE(control.EnqueueConfigPatch({{path, 1}}, C::ControlBoundary::Step).first);
     }
     CHECK(control.EnqueueConfigPatch({{"/output/visualizationInterval", 1}}, C::ControlBoundary::Step).first);
+    CHECK(control.EnqueueConfigPatch({{"/implicit/iterations", 6}}, C::ControlBoundary::Iteration).second.applyAt == "step");
+    CHECK(control.EnqueueSnapshot(true, true, C::ControlBoundary::Iteration).applyAt == "step");
     s.bodyForcing.enabled = true;
     CHECK_THROWS(Config(s));
     s = Settings();
@@ -1531,6 +1567,76 @@ TEST_CASE("Stationary immersed SST residual agrees on CPU and CUDA")
         }
 }
 #endif
+
+TEST_CASE("Stationary steady IBM applies steering and writes fields at a correction boundary")
+{
+    auto settings = Settings();
+    settings.immersedWall.motion = {};
+    settings.equation = C::EquationSettings{};
+    settings.equation.transport = "NewtonianFourier";
+    settings.equation.viscosity = 1e-4;
+    settings.initialState = nullptr;
+    settings.initialPrimitive = {1, .1, 0, 0, 1};
+    for (const auto *zone : {"3", "4"})
+    {
+        settings.boundaries[zone] = C::BoundarySettings{};
+        settings.boundaries[zone].kind = "farfield";
+        settings.boundaries[zone].primitive = settings.initialPrimitive;
+    }
+    settings.implicit.iterations = 6;
+    settings.implicit.minIterations = 6;
+    settings.implicit.rejectUnconvergedStages = false;
+    settings.execution.overlap = false;
+    int pid = mpi.rank == 0 ? int(getpid()) : 0;
+    MPI_Bcast(&pid, 1, MPI_INT, 0, mpi.comm);
+    const auto dir = std::filesystem::temp_directory_path() / ("steady-ibm-live-" + std::to_string(pid));
+    const auto prefix = (dir / "run").string();
+    bool exact = false;
+    SUBCASE("Write the latest iterate") {}
+    SUBCASE("Write an exact internal checkpoint") { exact = true; }
+    const auto config = C::SimulationConfig::ResolveCollective(
+        {{"defaults", settings},
+         {"time", {{"method", "bdf1"}, {"steady", true}, {"dt", 1}, {"steps", 1}}},
+         {"output", {{"prefix", prefix}, {"visualizationInterval", 0}, {"checkpointInterval", 0}, {"finalSnapshot", false}, {"implicit", {{"exactCheckpoint", exact}}}}}},
+        mpi.comm);
+    C::Simulation simulation(config, mpi.comm);
+    C::RunControl control(config, mpi.rank);
+    if (mpi.rank == 0)
+    {
+        const auto queued = control.EnqueueConfigPatch({{"/implicit/iterations", 2}, {"/implicit/minIterations", 2}},
+                                                       C::ControlBoundary::Iteration);
+        REQUIRE(queued.first);
+        REQUIRE(queued.second.applyAt == "iteration");
+        REQUIRE(control.EnqueueSnapshot(true, true, C::ControlBoundary::Iteration).applyAt == "iteration");
+    }
+    {
+        C::OutputCoordinator output(simulation, config, mpi, MPI_Wtime(), &control);
+        // Leave the step-boundary poll out so the requests can only be applied
+        // by the in-solve callback.
+        output.BeginAttempt(1, 0, 0);
+        const auto outcome = simulation.Advance(1);
+        output.FlushPending();
+        REQUIRE(outcome.accepted);
+        if (mpi.rank == 0)
+        {
+            const auto updates = control.RecentUpdates();
+            REQUIRE(updates.size() == 2);
+            for (const auto &entry : updates)
+            {
+                CHECK(entry.at("state") == "applied");
+                CHECK(entry.at("appliedIteration") == 1);
+            }
+            CHECK(control.CurrentConfiguration().at("domains").at(0).at("settings").at("implicit").at("iterations") == 2);
+            const auto token = C::OutputPlan::InternalToken(1, 0, 1) + "-live2";
+            const C::OutputPlan plan(config.Output(), 1);
+            CHECK(std::filesystem::is_regular_file(plan.InternalCheckpointPath(0, token)));
+            CHECK(std::filesystem::is_regular_file(plan.VisualizationPrefix(0, token) + ".vtkhdf"));
+        }
+    }
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+        std::filesystem::remove_all(dir);
+}
 
 int main(int argc, char **argv)
 {

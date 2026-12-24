@@ -19,6 +19,14 @@ namespace DNDS::Geom::TreeOverset
         State(EntitySpace space, std::shared_ptr<const void> source, std::shared_ptr<const void> mask,
               std::function<void()> guard)
             : cells(std::move(space)), geometry(std::move(source)), masks(std::move(mask)), validate(std::move(guard)) {}
+
+        void NameAllocations(const std::string &path) const
+        {
+            active.SetName(path + "/activeFlags", DNDS_ALLOCATION_SITE());
+            owned.SetName(path + "/activeOwnedRows", DNDS_ALLOCATION_SITE());
+            faces.SetName(path + "/incidences", DNDS_ALLOCATION_SITE());
+            receivers.SetName(path + "/oversetReceivers", DNDS_ALLOCATION_SITE());
+        }
     };
 
     ActiveCellFaces ActiveCellFaces::Prepare(
@@ -133,7 +141,8 @@ namespace DNDS::Geom::TreeOverset
                 [&](size_t row) { return offsets[row+1]-offsets[row]; },
                 [&](size_t row, auto out) { std::copy(faces.begin()+offsets[row], faces.begin()+offsets[row+1], out.begin()); });
             result->receivers = Runtime::BuildArrayRows<ActiveFaceReceiver>(receivers.size(), [](size_t) { return size_t(1); },
-                [&](size_t row, auto out) { out[0] = receivers[row]; }, 1); });
+                [&](size_t row, auto out) { out[0] = receivers[row]; }, 1);
+            result->NameAllocations("Geom/ActiveCellFaces"); });
         return ActiveCellFaces(std::move(result));
     }
 
@@ -199,6 +208,7 @@ namespace DNDS::Geom::TreeOverset
         result->receivers = Runtime::BuildArrayRows<ActiveFaceReceiver>(receivers.size(), [](size_t)
                                                                         { return size_t(1); }, [&](size_t row, auto out)
                                                                         { out[0] = receivers[row]; }, 1);
+        result->NameAllocations("Geom/Cartesian/ActiveSpace/ActiveCellFaces");
         return ActiveCellFaces(std::move(result));
     }
 

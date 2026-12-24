@@ -1,5 +1,6 @@
 #include "PreparedCartesianWall.hpp"
 #include "BoundaryTreeContacts.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -156,20 +157,21 @@ namespace DNDS::Geom::Cartesian
             DNDS_check_throw_info(fluidProbes.size() <= size_t(INT64_MAX) - owned, "Cartesian wall query extent overflow");
             contacts.resize(owned + fluidProbes.size());
             inside.resize(contacts.size());
-            boxes.reserve(contacts.size());
-            for (index row = 0; row < tree.OwnedCount(); ++row)
-                boxes.push_back(geometry.CellBounds(tree.OwnedNode(row)));
-            for (const auto &probe : fluidProbes)
-                boxes.push_back({probe, probe});
+            boxes.resize(contacts.size());
+            OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
+                              { boxes[size_t(row)] = geometry.CellBounds(tree.OwnedNode(row)); });
+            for (size_t i = 0; i < fluidProbes.size(); ++i)
+                boxes[owned + i] = {fluidProbes[i], fluidProbes[i]};
             facets.resize(size_t(source.Size()));
-            for (index row = 0; row < source.Size(); ++row)
+            OMP::ForSetupRows(0, source.Size(), [&](index row)
+                              {
                 if (source.Primitive(row).bodyId >= 0)
                 {
                     const auto face = source.PredicateGeometry(row);
                     facets[size_t(row)].emplace(Q::PreparedSimplex::Prepare(Q::P1GeometryView(face.Type(), face.Coordinates().data(), face.Coordinates().cols())));
                     DNDS_check_throw_info(facets[size_t(row)]->ValidateGeometry() == Q::QueryStatus::Inside,
                                           "invalid represented wall simplex");
-                } });
+                } }); });
         auto mark = [&](size_t row, index body, bool nominal, real padding)
         {
             auto &values = contacts[row];
@@ -208,12 +210,13 @@ namespace DNDS::Geom::Cartesian
             context->LocalStage([&]
                                 {
                 std::vector<uint8_t> visited(owned, 0);
-                for (size_t row = 0; row < owned; ++row)
-                {
-                    ++data->counters.bodyLeafScans;
-                    visited[row] = std::any_of(contacts[row].begin(), contacts[row].end(), [&](const auto &contact) { return contact.body == body.id; });
-                    totals[1] += visited[row];
-                }
+                OMP::ForSetupRows(0, index(owned), [&](index row)
+                                  {
+                    const auto &hits = contacts[size_t(row)];
+                    visited[size_t(row)] = std::any_of(hits.begin(), hits.end(), [&](const auto &contact) { return contact.body == body.id; });
+                });
+                data->counters.bodyLeafScans += owned;
+                totals[1] = std::count(visited.begin(), visited.end(), uint8_t(1));
                 for (size_t seed = 0; seed < owned; ++seed)
                     if (!visited[seed])
                     {
@@ -363,10 +366,13 @@ namespace DNDS::Geom::Cartesian
                 const int32_t zone = mapped != labels->patches.end() && mapped->first == patch ? mapped->second : labels->defaultZone;
                 data->faces.emplace(faceKeys[row], zone);
             }
-            for (size_t row = 0; row < boxes.size(); ++row)
-            {
+            OMP::ForSetupRows(0, index(boxes.size()), [&](index row)
+                              {
                 std::sort(inside[row].begin(), inside[row].end());
                 std::sort(contacts[row].begin(), contacts[row].end(), [](const auto &a, const auto &b) { return a.body < b.body; });
+            });
+            for (size_t row = 0; row < boxes.size(); ++row)
+            {
                 if (row < owned)
                 {
                     data->counters.contactIncidences += contacts[row].size();

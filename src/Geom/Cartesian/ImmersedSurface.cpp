@@ -1,6 +1,7 @@
 #include "ImmersedSurface.hpp"
 #include "StaticMesh.hpp"
 #include "LogicalSymmetryPlane.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Communication/IdRowTransfer.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "DNDS/IO/ContentHash.hpp"
@@ -236,13 +237,21 @@ namespace DNDS::Geom::Cartesian
         _data->context->LocalStage([&]
                                    {
             pose.Validate();
+            if (!_data->boundary)
+            {
+                OMP::ForSetupRows(0, index(points.size()), [&](index i)
+                                  {
+                    _data->Check(pose, points[size_t(i)]);
+                    const tPoint x = pose.Inverse(points[size_t(i)]);
+                    flags[size_t(i)] = (x - _data->center).squaredNorm() > _data->radius * _data->radius;
+                });
+                return;
+            }
             for (size_t i = 0; i < points.size(); ++i)
             {
                 _data->Check(pose, points[i]);
                 const tPoint x = pose.Inverse(points[i]);
-                if (!_data->boundary)
-                    flags[i] = (x - _data->center).squaredNorm() > _data->radius * _data->radius;
-                else if ((x.array() >= _data->lower.array()).all() && (x.array() <= _data->upper.array()).all())
+                if ((x.array() >= _data->lower.array()).all() && (x.array() <= _data->upper.array()).all())
                 {
                     slots.push_back(i);
                     queries.push_back({Body(), PointQuery::FromCoordinates(x), 0});
@@ -251,8 +260,8 @@ namespace DNDS::Geom::Cartesian
         if (_data->boundary)
         {
             const auto result = _data->boundary->ClassifyPoints(queries);
-            for (size_t j = 0; j < result.size(); ++j)
-                flags[slots[j]] = result[j] == BoundaryPointRelation::Outside;
+            OMP::ForRows(0, index(result.size()), [&](index j)
+                         { flags[slots[size_t(j)]] = result[size_t(j)] == BoundaryPointRelation::Outside; });
         }
         return flags;
     }
@@ -267,13 +276,15 @@ namespace DNDS::Geom::Cartesian
                             {
             pose.Validate();
             DNDS_check_throw_info(points.size() == ranges.size(), "missing immersed query range");
-            for (size_t i = 0; i < points.size(); ++i)
-            {
+            std::vector<std::optional<BoundaryNearestQuery>> prepared(_data->boundary ? points.size() : 0);
+            OMP::ForSetupRows(0, index(points.size()), [&](index row)
+                              {
+                const size_t i = size_t(row);
                 _data->Check(pose, points[i]);
                 DNDS_check_throw_info(std::isfinite(ranges[i]) && ranges[i] > 0, "invalid immersed query range");
                 const tPoint x = pose.Inverse(points[i]);
                 if (_data->boundary)
-                    queries.push_back({Body(), PointQuery::FromCoordinates(x), ranges[i]});
+                    prepared[i] = BoundaryNearestQuery{Body(), PointQuery::FromCoordinates(x), ranges[i]};
                 else
                 {
                     const tPoint dx = x - _data->center;
@@ -283,7 +294,9 @@ namespace DNDS::Geom::Cartesian
                     const tPoint n = dx / distance;
                     result[i] = {pose.Apply(_data->center + _data->radius * n), pose.rotation * n};
                 }
-            } });
+            });
+            queries.reserve(prepared.size());
+            for (auto &query : prepared) queries.push_back(std::move(*query)); });
         if (!_data->boundary)
             return result;
 
@@ -293,14 +306,19 @@ namespace DNDS::Geom::Cartesian
         context->LocalStage([&]
                             {
             std::map<std::pair<int, index>, index> unique;
+            OMP::ForSetupRows(0, index(hits.size()), [&](index row)
+                              {
+                const size_t i = size_t(row);
+                DNDS_check_throw_info(hits[i], "immersed surface outside projection range");
+                result[i].point = pose.Apply(hits[i]->closest.Point().Rounded());
+            });
+            slots.resize(hits.size());
             for (size_t i = 0; i < hits.size(); ++i)
             {
-                DNDS_check_throw_info(hits[i], "immersed surface outside projection range");
                 const auto &hit = *hits[i];
-                result[i].point = pose.Apply(hit.closest.Point().Approximate().value);
                 const auto [it, inserted] = unique.try_emplace({hit.sourceRank, hit.sourceRow}, index(requests.size()));
                 if (inserted) requests.push_back({hit.sourceRank, hit.sourceRow, it->second});
-                slots.push_back(it->second);
+                slots[i] = it->second;
             } });
         const R::RowTransferPlan route(context, _data->normals.RowCount(), index(requests.size()), requests);
         const R::PayloadPlan plan(route, _data->normals.Layout(), R::ElementSchema::Arithmetic<real>());
@@ -308,13 +326,14 @@ namespace DNDS::Geom::Cartesian
         auto binding = plan.Bind(_data->normals, normals);
         binding.Begin().Wait();
         const auto read = normals.Read();
-        for (size_t i = 0; i < points.size(); ++i)
-        {
+        const auto values = read.View();
+        OMP::ForRows(0, index(points.size()), [&](index row)
+                     {
+            const size_t i = size_t(row);
             tPoint n;
             for (int d = 0; d < 3; ++d)
-                n[d] = read.View()(slots[i], d);
-            result[i].normal = pose.rotation * n;
-        }
+                n[d] = values(slots[i], d);
+            result[i].normal = pose.rotation * n; });
         return result;
     }
 
@@ -322,11 +341,11 @@ namespace DNDS::Geom::Cartesian
     {
         pose.Validate();
         auto points = _data->rule;
-        for (auto &p : points)
-        {
+        OMP::ForRows(0, index(points.size()), [&](index i)
+                     {
+            auto &p = points[size_t(i)];
             p.point = pose.Apply(p.point);
-            p.normal = pose.rotation * p.normal;
-        }
+            p.normal = pose.rotation * p.normal; });
         return points;
     }
 
@@ -387,9 +406,10 @@ namespace DNDS::Geom::Cartesian
         _data->context->LocalStage([&]
                                    {
             DNDS_check_throw_info(_data->dim == dim && tree.Context() == _data->context, "immersed geometry belongs to another tree context");
-            for (index row = 0; row < tree.OwnedCount(); ++row)
-                centers.push_back(root.Sample(tree.OwnedNode(row), 1u << dim));
-            centers.insert(centers.end(), _data->guards.requiredFluidProbes.begin(), _data->guards.requiredFluidProbes.end()); });
+            centers.resize(size_t(tree.OwnedCount()) + _data->guards.requiredFluidProbes.size());
+            OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
+                              { centers[size_t(row)] = root.Sample(tree.OwnedNode(row), 1u << dim); });
+            std::copy(_data->guards.requiredFluidProbes.begin(), _data->guards.requiredFluidProbes.end(), centers.begin() + tree.OwnedCount()); });
         auto flags = Fluid(pose, centers);
         _data->context->LocalStage([&]
                                    {

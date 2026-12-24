@@ -1,4 +1,5 @@
 #include "ImmersedExtension.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include <Eigen/SVD>
@@ -152,8 +153,10 @@ namespace DNDS::CFV
                             {
             active.ValidateFor(space.Cells());
             DNDS_check_throw_info(active.GetDevice() == R::Device::Host(), "immersed extension requires host activity");
-            for (const auto &site : sites)
-            {
+            boxes.resize(sites.size());
+            OMP::ForSetupRows(0, index(sites.size()), [&](index row)
+                              {
+                const auto &site = sites[size_t(row)];
                 const auto &b = site.wall.point;
                 const auto &n = site.wall.normal;
                 const real h = site.scale;
@@ -165,8 +168,8 @@ namespace DNDS::CFV
                 if (dim == 2) range.z() = 0;
                 const auto box = root.LatticeEnclosure({b - range, b + range});
                 DNDS_check_throw_info(box, "immersed support outside Cartesian root");
-                boxes.push_back(*box);
-            } });
+                boxes[size_t(row)] = *box;
+            }); });
         const auto hits = tree.IntersectBoxes(boxes);
         std::vector<R::RowRequest> requests;
         std::vector<std::vector<Candidate>> candidates(sites.size());
@@ -197,24 +200,37 @@ namespace DNDS::CFV
                             {
             if (numbering)
                 DNDS_check_throw_info(numbering->Leaves().SameOrder(space.Cells()), "immersed numbering does not match leaf space");
-            for (index leaf = 0; leaf < index(donorRows.size()); ++leaf)
+            OMP::ForSetupRows(0, index(donorRows.size()), [&](index leaf)
+                              {
                 if (active.Flags()[size_t(leaf)])
                 {
                     const index row = numbering ? numbering->LeafToCell(leaf) : leaf;
                     DNDS_check_throw_info(row >= 0, "active immersed donor missing numerical row");
                     donorRows[size_t(leaf)] = row;
-                } });
+                } }); });
         const auto flags = FetchRows(lookup, donorRows);
         std::vector<R::RowRequest> selected;
         context->LocalStage([&]
                             {
             const auto read = flags.Read();
+            const auto view = read.View();
             std::vector<index> slots(requests.size(), -1);
+            data->fits.resize(sites.size());
+            std::vector<std::array<real, 2>> fitRanges(sites.size());
+            OMP::ForSetupRows(0, index(sites.size()), [&](index q)
+                              {
+                auto &donors = candidates[size_t(q)];
+                donors.erase(std::remove_if(donors.begin(), donors.end(), [&](const auto &d) { return view(d.slot, 0) < 0; }), donors.end());
+                ImmersedFitCounters local;
+                data->fits[size_t(q)] = FitSite(dim, sites[size_t(q)], donors, local);
+                fitRanges[size_t(q)] = {local.worstCondition, local.maximumAmplification};
+            });
+            selected.reserve(requests.size());
             for (size_t q = 0; q < sites.size(); ++q)
             {
-                auto &donors = candidates[q];
-                donors.erase(std::remove_if(donors.begin(), donors.end(), [&](const auto &d) { return read.View()(d.slot, 0) < 0; }), donors.end());
-                auto fit = FitSite(dim, sites[q], donors, data->stats);
+                auto &fit = data->fits[q];
+                data->stats.worstCondition = std::max(data->stats.worstCondition, fitRanges[q][0]);
+                data->stats.maximumAmplification = std::max(data->stats.maximumAmplification, fitRanges[q][1]);
                 for (auto &w : fit.support)
                 {
                     auto &slot = slots[w.slot];
@@ -222,14 +238,13 @@ namespace DNDS::CFV
                     {
                         slot = index(selected.size());
                         auto request = requests[w.slot];
-                        request.sourceRow = read.View()(w.slot, 0);
+                        request.sourceRow = view(w.slot, 0);
                         request.destinationRow = slot;
                         selected.push_back(request);
                         data->stats.remoteDonors += request.sourceRank != tree.Rank();
                     }
                     w.slot = slot;
                 }
-                data->fits.push_back(std::move(fit));
             }
             data->stats.uniqueDonors = index(selected.size()); });
         const index ownedRows = numbering ? numbering->Cells().NumOwned() : tree.OwnedCount();
@@ -252,8 +267,8 @@ namespace DNDS::CFV
             DNDS_check_throw_info(std::isfinite(viscosity) && viscosity >= 0, "invalid immersed kinematic viscosity");
             const auto read = values.Read();
             const auto q = read.View();
-            for (size_t i = 0; i < output.size(); ++i)
-            {
+            OMP::ForSetupRows(0, index(output.size()), [&](index i)
+                              {
                 const auto &fit = _data->fits[i];
                 const auto &site = fit.site;
                 auto &v = output[i];
@@ -279,7 +294,7 @@ namespace DNDS::CFV
                 }
                 DNDS_check_throw_info(v.velocity.allFinite() && v.wallGradient.allFinite() && v.laplacian.allFinite() &&
                                       std::isfinite(v.pressure) && std::isfinite(v.wallPressure), "invalid immersed donor state");
-            } });
+            }); });
         return output;
     }
 
@@ -296,8 +311,8 @@ namespace DNDS::CFV
             DNDS_check_throw_info(output.size() == state.size(), "immersed rate and state site counts differ");
             const auto read = values.Read();
             const auto q = read.View();
-            for (size_t i = 0; i < output.size(); ++i)
-            {
+            OMP::ForSetupRows(0, index(output.size()), [&](index i)
+                              {
                 const auto &fit = _data->fits[i];
                 // Differentiate no-slip along the material trajectory,
                 // then subtract convection to get the fixed-box rate.
@@ -306,7 +321,7 @@ namespace DNDS::CFV
                 for (const auto &w : fit.support)
                     output[i] += w.value * (tPoint(q(w.slot, 0), q(w.slot, 1), q(w.slot, 2)) - datum);
                 DNDS_check_throw_info(output[i].allFinite(), "invalid immersed donor rate");
-            } });
+            }); });
         return output;
     }
 

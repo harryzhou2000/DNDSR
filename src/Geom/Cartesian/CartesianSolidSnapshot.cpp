@@ -1,9 +1,33 @@
 #include "CartesianSolidSnapshot.hpp"
 #include "CartesianTreeArchiveData.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include <set>
 
 namespace DNDS::Geom::Cartesian
 {
+    template <int dim>
+    std::pair<CartesianCellSpace<dim>, CartesianSolidMask<dim>> CartesianSolidSnapshot<dim>::ReadMesh(
+        const std::shared_ptr<Runtime::CommunicationContext> &context, const Serializer::SerializerBaseSSP &serializer,
+        Serializer::ArrayGlobalOffset partition, DyadicTree::BalanceMode *balance)
+    {
+        Runtime::Array<uint8_t> holes;
+        auto mesh = CartesianTreeMesh<dim>::ReadArchive(context, serializer, "cartesian_tree", holes, partition, balance);
+        const auto snapshot = ReadArchive(context, serializer, "cartesian_solid", partition);
+        context->LocalStage([&]
+                            {
+            DNDS_check_throw_info(holes.RowCount() == snapshot.NumOwned(), "tree and solid archive row counts differ");
+            const auto holeRead = holes.Read();
+            const auto records = snapshot.Records().Read();
+            const auto holeView = holeRead.View();
+            const auto recordView = records.View();
+            OMP::ForSetupRows(0, holes.RowCount(), [&](index row)
+                              { DNDS_check_throw_info(holeView(row, 0) == !recordView(row, 0).IsActive(),
+                                                      "tree archive hole flag disagrees with the complete solid record"); }); });
+        auto space = CartesianCellSpace<dim>::Build(std::move(mesh));
+        auto solid = snapshot.Replay(space);
+        return {std::move(space), std::move(solid)};
+    }
+
     template <int dim>
     void CartesianSolidSnapshot<dim>::Data::ValidateRows() const
     {
@@ -63,13 +87,13 @@ namespace DNDS::Geom::Cartesian
                                   tree.OwnedCount() == keys.RowCount(),
                               "solid snapshot physical geometry or owned row count differs");
         const auto read = keys.Read();
-        for (index row = 0; row < tree.OwnedCount(); ++row)
-        {
+        const auto view = read.View();
+        OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
+                          {
             const auto key = tree.OwnedNode(row);
             for (int axis = 0; axis < dim; ++axis)
-                DNDS_check_throw_info(read.View()(row, axis) == key.anchor[axis], "solid snapshot cell anchor differs");
-            DNDS_check_throw_info(read.View()(row, dim) == key.level, "solid snapshot cell level differs");
-        }
+                DNDS_check_throw_info(view(row, axis) == key.anchor[axis], "solid snapshot cell anchor differs");
+            DNDS_check_throw_info(view(row, dim) == key.level, "solid snapshot cell level differs"); });
     }
 
     template <int dim>

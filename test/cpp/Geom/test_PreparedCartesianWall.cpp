@@ -304,7 +304,7 @@ TEST_CASE("Prepared Cartesian wall keeps warped representation uncertainty separ
 }
 
 template <int dim>
-static void CheckNotchedWall(D::SfcOrdering order, bool thin)
+static void CheckNotchedWall(D::SfcOrdering order, bool thin, bool refinementEnvelope = true)
 {
     const double outer = thin ? 4.2 : 5;
     const W::Fixture fixture(mpi, dim, {{{0, 0, 0}, {outer, 5, 2}}}, false, 0, outer);
@@ -316,7 +316,7 @@ static void CheckNotchedWall(D::SfcOrdering order, bool thin)
     root.side = 8;
     root.origin.fill(-1);
     if (thin)
-        root.origin[0] = -1.9;
+        root.origin[0] = refinementEnvelope ? -1.875 : -1.9;
     const auto space = Space<dim>(order, 3, root);
     const auto context = space.Mesh().Topology().Context();
     const auto boundary = G::PreparedBoundaryQueries::Prepare(source, context);
@@ -355,13 +355,52 @@ static void CheckNotchedWall(D::SfcOrdering order, bool thin)
             CHECK(hit.visible({3.4, 3, z}));
             CHECK_FALSE(hit.visible({5.4, 3, z}));
             CHECK(hit.primitive >= 0);
+            const auto parent = tree.OwnedNode(row);
+            const auto touching = tree.Topology().Child(parent, 0);
+            const auto clear = tree.Topology().Child(parent, 1);
+            CHECK(local.CertifyRefinedBox(world.CellBounds(touching), world.ExactSample(touching, 1u << dim), 1) ==
+                  G::RegionBoxRelation::Uncertain);
+            CHECK(local.CertifyRefinedBox(world.CellBounds(clear), world.ExactSample(clear, 1u << dim), 1) ==
+                  G::RegionBoxRelation::Outside);
+        }
+        if (thin && x[0] > 4.5 && x[0] < 5 && x[1] == 3.5)
+        {
+            const auto owner = G::tPoint(x[0], x[1], 0);
+            const auto fallback = local.Project({4.05, x[1], 0}, 1, owner);
+            CHECK(fallback.point.x() == doctest::Approx(outer));
+            CHECK(fallback.normal.x() > 0);
+            CHECK(fallback.visible(owner));
+            CHECK_THROWS(local.Project({4.05, x[1], 0}, .1, {4.25, x[1], 0}));
+            const auto grazing = local.Project({std::nextafter(outer, 0.), x[1], 0}, 1, owner);
+            CHECK(grazing.point.x() == doctest::Approx(outer));
+            CHECK(grazing.visible(owner));
         }
     }
     CHECK(band == local.Counters().bandCenters);
+    const auto refine = local.MarkFacesForRefinement(space, mask, 4);
+    if (refinementEnvelope)
+    {
+        const auto refinementSupport = C::StationaryWallSupport::Prepare(space, certified, boundary, 23, 24, 3,
+                                                                         C::StationaryWallSupport::Purpose::FaceRefinement);
+        const auto compact = refinementSupport.MarkFacesForRefinement(space, mask, 4);
+        CHECK(compact.owned == refine.owned);
+        CHECK(compact.failedFaces == refine.failedFaces);
+    }
+    const auto marked = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(
+        I(std::count(refine.owned.begin(), refine.owned.end(), uint8_t(1))), mpi.comm);
     if (thin)
+    {
+        CHECK(marked > 0);
+        const auto capped = local.MarkFacesForRefinement(space, mask, 3);
+        CHECK_FALSE(std::any_of(capped.owned.begin(), capped.owned.end(), [](uint8_t flag)
+                                { return flag; }));
+        CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(capped.atMaximumLevel, mpi.comm) > 0);
         CHECK_THROWS(local.ValidateFaces(space, mask));
+    }
     else
     {
+        CHECK(marked == 0);
+        CHECK(refine.failedFaces == 0);
         CHECK_NOTHROW(local.ValidateFaces(space, mask));
         double area = 0;
         for (const auto &site : local.Quadrature())
@@ -376,6 +415,7 @@ TEST_CASE("Stationary nonconvex IBM reuses certified rows and rejects hidden don
     {
         CheckNotchedWall<2>(order, false);
         CheckNotchedWall<2>(order, true);
+        CheckNotchedWall<2>(order, true, false);
         CheckNotchedWall<3>(order, false);
     }
 }

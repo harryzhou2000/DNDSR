@@ -207,10 +207,9 @@ namespace DNDS::Cauchy
             // Publish callbacks only after fallible output/resource setup.
             // A failed constructor has no Data destructor to withdraw them.
             InstallObservers();
-            // A provisional immersed mask cannot be checkpointed mid-stage.
-            // PollControl(Step) consumes all pending requests, including
-            // iteration requests, after the field and mask commit together.
-            if (control && !config.Domains().front().settings.immersedWall.enabled)
+            // Only a stationary steady IBM keeps its wall publication fixed
+            // while the iteration control hook is active.
+            if (control && config.Domains().front().settings.immersedWall.SupportsIterationBoundary(time.steady))
                 simulation._stopAfterCorrection = [this](index stage, index completedIteration)
                 {
                     iterationStop = PollControl(ControlBoundary::Iteration, false, stage, completedIteration) == RunStop::Requested;
@@ -274,13 +273,11 @@ namespace DNDS::Cauchy
         }
 
         void ApplyLiveConfigRequests(const std::vector<LiveConfigRequest> &requests,
-                                     ControlBoundary boundary)
+                                     ControlBoundary boundary, index stage, index completedIteration)
         {
             const uint64_t curStep = boundary == ControlBoundary::Iteration
                                          ? simulation.Step() + 1
                                          : simulation.Step();
-            const index curStage = boundary == ControlBoundary::Iteration ? lastObservedStage : -1;
-            const index curIter = boundary == ControlBoundary::Iteration ? lastObservedIteration : -1;
 
             for (const auto &req : requests)
             {
@@ -291,7 +288,7 @@ namespace DNDS::Cauchy
                 {
                     if (control && mpi.rank == 0)
                     {
-                        control->RecordRejectedConfig(req.revision, error, curStep, curStage, curIter);
+                        control->RecordRejectedConfig(req.revision, error, curStep, stage, completedIteration);
                         logger->Warn(fmt::format("Rejected live config revision {}: {}", req.revision, error));
                     }
                     continue;
@@ -360,7 +357,7 @@ namespace DNDS::Cauchy
 
                 if (control && mpi.rank == 0)
                 {
-                    control->RecordAppliedConfig(req.revision, currentConfigJson, curStep, curStage, curIter);
+                    control->RecordAppliedConfig(req.revision, currentConfigJson, curStep, stage, completedIteration);
                     logger->Info(fmt::format("Applied live {} config revision {} at {} boundary: {}",
                                              ToString(category), req.revision, ToString(boundary), normalized.dump()));
                 }
@@ -427,7 +424,7 @@ namespace DNDS::Cauchy
                     req.patch = item.at("patch");
                     agreed.push_back(std::move(req));
                 }
-                ApplyLiveConfigRequests(agreed, boundary);
+                ApplyLiveConfigRequests(agreed, boundary, stage, completedIteration);
             }
 
             if (flags[2] != 0)
@@ -476,8 +473,7 @@ namespace DNDS::Cauchy
             if (stop == RunStop::Requested && control && mpi.rank == 0)
                 control->RecordStopApplied(
                     boundary == ControlBoundary::Iteration ? simulation.Step() + 1 : simulation.Step(),
-                    boundary == ControlBoundary::Iteration ? lastObservedStage : -1,
-                    boundary == ControlBoundary::Iteration ? lastObservedIteration : -1,
+                    stage, completedIteration,
                     ToString(boundary));
             return stop;
         }

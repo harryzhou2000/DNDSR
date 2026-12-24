@@ -351,6 +351,7 @@ namespace DNDS::Cauchy
                                 surface.Body(), surface.Zone(), size_t(cart.wall.maximumFacetsPerRound)));
                         }
                     wall->stationary->ValidateFaces(space, mask, settings.numerics.RHSIntegrationOrder(), settings.numerics.cfv.intOrder);
+                    wall->stationary->ReleaseSetup(settings.equation.rans.model != "none");
                     update.finestSide = wall->finest;
                     Count(mask, update);
                     return PreparedDomainGeometry(space, std::move(mask), std::move(wall),nullptr,input.ImportedWall(),passive);

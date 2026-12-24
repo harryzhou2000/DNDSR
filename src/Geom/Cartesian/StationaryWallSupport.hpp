@@ -11,29 +11,79 @@ namespace DNDS::Geom::Cartesian
         uint64_t rounds = 0, peakReceived = 0, sentBytes = 0;
     };
 
+    struct StationaryWallRefinement
+    {
+        std::vector<uint8_t> owned;
+        index failedFaces = 0;
+        index atMaximumLevel = 0;
+        std::string firstFailure;
+    };
+
     /// Immutable support on the final stationary tree. Local geometry covers
     /// owner boxes plus seven cell sides, including 2h projection and 4h donors.
-    /// The original whole-box certificates survive numerical classification.
+    /// Setup retains the whole-box certificates through face validation.
     class StationaryWallSupport
     {
         struct Data;
+        struct SetupData;
         std::shared_ptr<const Data> _data;
-        explicit StationaryWallSupport(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
+        std::shared_ptr<const SetupData> _setup;
+        std::shared_ptr<const std::vector<SolidCellKind>> _certificateKinds;
+        StationaryWallSupport(std::shared_ptr<const Data> data, std::shared_ptr<const SetupData> setup,
+                              std::shared_ptr<const std::vector<SolidCellKind>> certificateKinds)
+            : _data(std::move(data)), _setup(std::move(setup)), _certificateKinds(std::move(certificateKinds)) {}
+
+        template <int dim, class OnFailure>
+        void CheckFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
+                        int fluxOrder, int reconstructionOrder, OnFailure onFailure) const;
 
     public:
+        enum class Purpose
+        {
+            Solver,
+            FaceRefinement
+        };
+
         template <int dim>
         static StationaryWallSupport Prepare(const CartesianCellSpace<dim> &space,
                                              CartesianSolidMask<dim> certified,
                                              const PreparedBoundaryQueries &boundary,
                                              index body, int zone, size_t budget);
+        template <int dim>
+        static StationaryWallSupport Prepare(const CartesianCellSpace<dim> &space,
+                                             CartesianSolidMask<dim> certified,
+                                             const PreparedBoundaryQueries &boundary,
+                                             index body, int zone, size_t budget, Purpose purpose);
         const StationaryWallCounters &Counters() const;
         const std::vector<SolidCellRecord> &Centers() const;
         /// Whether the original whole-box certificate requires local side tests.
         bool IsAmbiguousLeaf(index ownedLeaf) const;
         SolidCellKind CertificateKind(index ownedLeaf) const;
+        /// Release setup-only certificates and classified centers after the
+        /// final mask is published. Wall-distance sampling still needs the
+        /// one-byte certificate kind per owned leaf when requested.
+        void ReleaseSetup(bool retainCertificateKinds = false) noexcept
+        {
+            _setup.reset();
+            if (!retainCertificateKinds)
+                _certificateKinds.reset();
+        }
         template <int dim>
         void ValidateFaces(const CartesianCellSpace<dim> &space, const CartesianSolidMask<dim> &numerical,
                            int fluxOrder = 1, int reconstructionOrder = 1) const;
+        /// Apply the same interior-face checks as ValidateFaces. Each rank
+        /// marks its own incident leaves, including its side of shared faces.
+        /// Counts include a cross-rank face once per incident rank.
+        template <int dim>
+        StationaryWallRefinement MarkFacesForRefinement(const CartesianCellSpace<dim> &space,
+                                                        const CartesianSolidMask<dim> &numerical,
+                                                        unsigned maximumLevel, int fluxOrder = 1,
+                                                        int reconstructionOrder = 1) const;
+        /// Certify a child of an owned wall-band leaf before ownership changes.
+        /// The axis-aligned child box and exact child center are in the old
+        /// support's physical frame. parentSide is the old band's cell width.
+        RegionBoxRelation CertifyRefinedBox(const ElementsGeometry::QueryBox &box,
+                                            const ElementsGeometry::GeometryPoint &center, real parentSide) const;
         /// Only call for sites on an owned leaf, with range at most 2h.
         WallIntercept Project(const tPoint &point, real range, const tPoint &owner) const;
         /// Classify an ambiguous site on an owned leaf, using retained local

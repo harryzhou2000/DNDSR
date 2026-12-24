@@ -78,6 +78,15 @@ namespace DNDS::Geom::CartesianInput
                                   "Cartesian solids require unique nonnegative IDs and positive zones");
         }
         DNDS_check_throw_info(wall.file.empty() == wall.bodies.empty(), "bare-BC wall file and nonempty body selection must be supplied together");
+        DNDS_check_throw_info(archive.empty() || (partitionTarget != "sizedBackground" && solids.empty() && meshSizeSources.empty() &&
+                                                  sizeRegions.empty() && sizingExclusions.empty()),
+                              "a prebuilt Cartesian archive owns the leaf geometry and cannot use sizing sources or analytic solids");
+        DNDS_check_throw_info(wallRefinement.maximumLevel >= -1 && wallRefinement.maximumPasses > 0 &&
+                                  wallRefinement.fluxOrder > 0 && wallRefinement.reconstructionOrder > 0,
+                              "invalid stationary IBM wall refinement bounds");
+        DNDS_check_throw_info(wallRefinement.maximumLevel < 0 || (solids.empty() && wall.bodies.size() == 1 &&
+                                                                  (!archive.empty() || wallRefinement.maximumLevel <= height)),
+                              "stationary IBM wall refinement needs one imported body and a level within the tree lattice");
         DNDS_check_throw_info(wall.readerRank >= 0 && wall.maximumRequestsPerRound > 0 && wall.maximumFacetsPerRound > 0,
                               "invalid Cartesian wall reader or communication credits");
         for (const auto &input : wall.bodies)

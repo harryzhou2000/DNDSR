@@ -855,6 +855,9 @@ TEST_CASE("Affine enclosures use the actual inverse and outward rounding")
     CHECK(mapped.lower == G::tPoint(.25, -.75, 2));
     CHECK(mapped.upper == G::tPoint(3.25, 1.5, 5));
     const auto inverse = Q::AffinePreimageBounds(mapped, matrix, offset);
+    const auto cached = Q::AffinePreimageMap(matrix, offset).Bounds(mapped);
+    CHECK(cached.lower == inverse.lower);
+    CHECK(cached.upper == inverse.upper);
     for (int axis = 0; axis < 3; ++axis)
     {
         CHECK(inverse.lower[axis] <= box.lower[axis]);
@@ -955,6 +958,9 @@ TEST_CASE("Facial points retain exact geometry through poses, affine routing and
     matrix(1, 2) = .375;
     const G::tPoint offset{.375, .5, .625};
     CHECK(moved.AffineImage(matrix, offset).AffinePreimage(matrix, offset).CanonicalEncoding() == moved.CanonicalEncoding());
+    CHECK(Q::AffinePreimageMap(matrix, offset).Point(moved.AffineImage(matrix, offset)).CanonicalEncoding() == moved.CanonicalEncoding());
+    matrix = 64 * G::tGPoint::Identity();
+    CHECK(Q::AffinePreimageMap(matrix, offset).Point(moved.AffineImage(matrix, offset)).CanonicalEncoding() == moved.CanonicalEncoding());
     CHECK_THROWS(moved.AffinePreimage(G::tGPoint::Zero(), offset));
     CHECK_THROWS(triangle.FacePoint({.75, .75, 0}));
     const auto quad = Coordinates({{-1, -1, 0}, {1, -1, .25}, {1, 1, .5}, {-1, 1, -.25}});

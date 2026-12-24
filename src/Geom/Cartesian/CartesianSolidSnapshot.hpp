@@ -62,6 +62,11 @@ namespace DNDS::Geom::Cartesian
         static CartesianSolidSnapshot ReadArchive(std::shared_ptr<Runtime::CommunicationContext> context,
                                                   Serializer::SerializerBaseSSP serializer, const std::string &name,
                                                   Serializer::ArrayGlobalOffset partition = Serializer::ArrayGlobalOffset_Unknown);
+        /// Read the standard pair of Cartesian tree and solid archive groups.
+        static std::pair<CartesianCellSpace<dim>, CartesianSolidMask<dim>> ReadMesh(
+            const std::shared_ptr<Runtime::CommunicationContext> &context, const Serializer::SerializerBaseSSP &serializer,
+            Serializer::ArrayGlobalOffset partition = Serializer::ArrayGlobalOffset_EvenSplit,
+            DyadicTree::BalanceMode *balance = nullptr);
         index NumOwned() const;
         uint64_t Generation() const;
         const Runtime::Array<uint32_t> &Keys() const;

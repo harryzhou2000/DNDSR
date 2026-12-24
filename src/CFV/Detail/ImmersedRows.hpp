@@ -84,6 +84,7 @@ namespace DNDS::CFV::Detail
                     real h, real relative, real absolute);
         void Modal(ImmersedRow row, const std::vector<ImmersedObservation> &observations,
                    const Eigen::MatrixXd &diagonal, real penalty, real relative, real absolute);
+        void AppendBlock(ImmersedRowBuilder &&block);
         ImmersedRows Finish() const;
     };
 }

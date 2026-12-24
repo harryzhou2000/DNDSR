@@ -165,6 +165,8 @@ namespace DNDS::Geom::DyadicTree
                 : context(std::move(ctx)), mpi(context->Communicator()), codec(curve),
                   generation(epoch), leaves(std::move(owned)), pin(leaves.Read())
             {
+                if (leaves.Name().empty())
+                    leaves.SetName("Geom/DyadicTree/ownedLeafKeys", DNDS_ALLOCATION_SITE());
                 if (pin.Layout().Stride() == dim + 1)
                     keys = ReadGeometryRows<dim + 1>(pin);
                 else

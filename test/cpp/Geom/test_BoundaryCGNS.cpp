@@ -3,7 +3,9 @@
 #include "Geom/IO/BoundaryCGNS.hpp"
 #include "Geom/Boundary/PreparedBoundaryQueries.hpp"
 #include "Geom/Cartesian/StaticMesh.hpp"
+#include "Geom/Cartesian/CartesianSolidSnapshot.hpp"
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include "DNDS/Serializer/SerializerH5.hpp"
 #include <cgnslib.h>
 #include <hdf5.h>
 #include <nlohmann/json.hpp>
@@ -766,9 +768,32 @@ TEST_CASE("Cartesian static preparation reuses an archived half wall")
     I globalHoles = 0;
     MPI_Allreduce(&localHoles, &globalHoles, 1, DNDS::DNDS_MPI_INDEX, MPI_SUM, mpi.comm);
     CHECK(globalHoles > 0);
+    const auto treeArchive = fixture.path + ".tree.dnds.h5";
+    {
+        const auto snapshot = G::Cartesian::CartesianSolidSnapshot<2>::Capture(first.space, first.solid);
+        const auto writer = std::make_shared<DNDS::Serializer::SerializerH5>(mpi);
+        writer->OpenFile(treeArchive, false);
+        snapshot.WriteTreeArchive(context, writer, "cartesian_tree");
+        snapshot.WriteArchive(context, writer, "cartesian_solid");
+        writer->CloseFile();
+    }
+    settings.archive = treeArchive;
+    settings.origin = {1, -1, 0}; // The archive provides the physical frame.
+    const auto fromTree = G::Cartesian::BuildStaticMesh<2>(settings, context);
+    REQUIRE(fromTree.wall);
+    REQUIRE(fromTree.wall->Source().Symmetry());
+    CHECK(fromTree.wall->Source().Symmetry()->point == first.wall->Source().Symmetry()->point);
+    auto reread = fromTree.solid.AcquireRead();
+    I replayHoles = 0;
+    for (I row = 0; row < fromTree.space.Cells().NumOwned(); ++row)
+        replayHoles += reread.HostView().Record(row).kind == G::Cartesian::SolidCellKind::Hole;
+    CHECK(DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(replayHoles, mpi.comm) == globalHoles);
     MPI_Barrier(mpi.comm);
     if (mpi.rank == 0)
+    {
         std::filesystem::remove(archive);
+        std::filesystem::remove(treeArchive);
+    }
     MPI_Barrier(mpi.comm);
 }
 

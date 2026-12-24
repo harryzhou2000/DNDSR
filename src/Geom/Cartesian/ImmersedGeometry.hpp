@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DNDS/Core/OMP.hpp"
+
 #include "Geom/Cartesian/ImmersedSurface.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
 #include "Geom/Cartesian/CartesianCellNumbering.hpp"
@@ -50,13 +52,25 @@ namespace DNDS::Geom::Cartesian
             const auto fluid = surface.Classify(space, bodies[i].pose);
             context->LocalStage([&]
                                 {
-                for (size_t k = 0; k < fluid.size(); ++k)
-                    if (!fluid[k])
+                const index rows = index(fluid.size());
+                const index parts = std::min(index(OMP::DistributedThreads()), std::max(rows, index(1)));
+                const index stride = rows / parts, remainder = rows % parts;
+                std::vector<index> partial(size_t(parts), 0);
+                OMP::ForSetupRows(0, parts, [&](index part)
+                                  {
+                    const index first = part * stride + std::min(part, remainder);
+                    const index last = first + stride + (part < remainder);
+                    index owned = 0;
+                    for (index k = first; k < last; ++k)
                     {
-                        DNDS_check_throw_info(phase.owner[k] == -1, "overlapping immersed center masks");
-                        phase.owner[k] = int(i);
-                        ++counts[i];
-                    } });
+                        if (fluid[size_t(k)]) continue;
+                        DNDS_check_throw_info(phase.owner[size_t(k)] == -1, "overlapping immersed center masks");
+                        phase.owner[size_t(k)] = int(i);
+                        ++owned;
+                    }
+                    partial[size_t(part)] = owned;
+                });
+                for (const auto owned : partial) counts[i] += owned; });
         }
         MPI::AllreduceInPlace<MPI::Reduction::Sum, index>({counts.data(), counts.size()}, context->Communicator());
         for (index count : counts)
@@ -71,12 +85,13 @@ namespace DNDS::Geom::Cartesian
                                                         SolidGuardSettings guards)
     {
         std::vector<SolidCellRecord> records(phase.owner.size());
-        for (size_t i = 0; i < records.size(); ++i)
+        OMP::ForSetupRows(0, index(records.size()), [&](index i)
+                          {
             if (phase.owner[i] >= 0)
             {
                 const auto &body = *bodies.at(size_t(phase.owner[i])).surface;
                 records[i] = {body.Body(), body.Zone(), SolidCellKind::Hole};
-            }
+            } });
         return CartesianSolidMask<dim>::PrepareImmersed(space, records, std::move(guards));
     }
 
@@ -106,11 +121,10 @@ namespace DNDS::Geom::Cartesian
             {
                 _phases.push_back(ClassifyImmersedGeometry(_space, _bodies[sample], travel[sample], supportRadius));
                 _activity.emplace_back(_support.size(), 0);
-                for (size_t leaf = 0; leaf < _support.size(); ++leaf)
-                {
+                OMP::ForRows(0, index(_support.size()), [&](index leaf)
+                             {
                     _activity.back()[leaf] = _phases.back().owner[leaf] < 0;
-                    _support[leaf] |= _activity.back()[leaf];
-                }
+                    _support[leaf] |= _activity.back()[leaf]; });
             }
         }
 

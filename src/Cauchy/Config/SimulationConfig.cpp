@@ -135,6 +135,8 @@ namespace DNDS::Cauchy
                                           "logical wall symmetry needs a distinct root boundary zone");
             }
             const bool analytic = cart.wall.file.empty();
+            DNDS_check_throw_info(cart.archive.empty() || (reconstruction && !analytic && wall.Stationary()),
+                                  "prebuilt Cartesian immersed input requires stationary reconstructed IBM with an imported wall");
             DNDS_check_throw_info(analytic ? !cart.solids.empty() : cart.solids.empty() && cart.wall.bodies.size() == 1,
                                   "immersed wall requires analytical disks/spheres or one closed CGNS body");
             DNDS_check_throw_info(std::isfinite(wall.followBand) && wall.followBand >= 0 &&
@@ -155,9 +157,10 @@ namespace DNDS::Cauchy
                                           found->second.velocity == Vector3{} &&
                                           found->second.wallFunction == "resolved",
                                       "each immersed body needs a unique compatible stationary wall zone without another velocity");
-                for (int a = 0; a < 2 * s.mesh.dimension; ++a)
-                    DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
-                                          "immersed wall zone cannot be shared with a Cartesian root side");
+                if (cart.archive.empty())
+                    for (int a = 0; a < 2 * s.mesh.dimension; ++a)
+                        DNDS_check_throw_info(cart.periodicAxes[a / 2] || cart.boundaryZones[a] != zone,
+                                              "immersed wall zone cannot be shared with a Cartesian root side");
             };
             if (!analytic)
                 requireZone(cart.wall.bodies.front().zone);
@@ -918,9 +921,11 @@ namespace DNDS::Cauchy
                                       (s.execution.device == "cpu" || s.immersedWall.Reconstructed()) && !s.bodyForcing.enabled && !s.implicit.multigrid.levels &&
                                       s.motion.angularVelocity == Vector3{} && s.motion.translationVelocity == Vector3{},
                                   "immersed wall requires one Cartesian tree without overset, FAS or body forcing. Moving and projected walls require CPU");
-            DNDS_check_throw_info((s.immersedWall.Reconstructed() || SupportsMovingStep(data->time)) &&
-                                      !internalCheckpointEnabled && !internalVisualizationEnabled && !s.statistics.enabled,
-                                  "immersed wall requires single-step implicit evolution and accepted-step output without fixed-mask statistics");
+            DNDS_check_throw_info((s.immersedWall.Reconstructed() || SupportsMovingStep(data->time)) && !s.statistics.enabled,
+                                  "immersed wall requires single-step implicit evolution without fixed-mask statistics");
+            DNDS_check_throw_info((!internalCheckpointEnabled && !internalVisualizationEnabled) ||
+                                      s.immersedWall.SupportsIterationBoundary(data->time.steady),
+                                  "immersed iteration output requires stationary walls in a steady solve");
             ValidateImmersedWall(s);
         }
         DNDS_check_throw_info(!internalCheckpointEnabled || data->domains.size() == 1,

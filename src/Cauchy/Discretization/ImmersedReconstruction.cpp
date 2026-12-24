@@ -2,6 +2,7 @@
 #include "FiniteVolume.hpp"
 #include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "CFV/Math/CartesianTaylorBasis.hpp"
+#include "DNDS/Core/OMP.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -69,6 +70,7 @@ namespace DNDS::Cauchy
                                                      {
             const auto rows = modal && !centers ? volume.BoundaryPoints() : volume.BoundaryFaces();
             result = Array(Runtime::RowLayout::Dense(rows.size(),ShiftedWall::Width));
+            result.SetName("Cauchy/IBM/shiftedFaceSites", DNDS_ALLOCATION_SITE());
             const int dim = geometry.Dimension();
             auto output = result.Write();
             geometry.VisitSource([&](const auto &source){
@@ -80,14 +82,15 @@ namespace DNDS::Cauchy
                     for (int i=0;i<dim;++i)
                         for (int j=0;j<dim;++j) axes(i,j)=mesh.root.axes[i][j];
                     const auto basis = CFV::Math::MakeCartesianTaylorBasis(dim,modal ? settings.numerics.cfv.maxOrder : 1,axes);
-                    for (size_t i=0;i<rows.size();++i)
-                    {
-                        const auto &row = rows[i];
-                        auto out = output.View().Row(i);
+                    const auto view = output.View();
+                    OMP::ForSetupRows(0, index(rows.size()), [&](index i)
+                                      {
+                        const auto &row = rows[size_t(i)];
+                        auto out = view.Row(i);
                         std::fill_n(out,ShiftedWall::Width,0.);
                         out[ShiftedWall::Law] = -1;
                         const auto found = constraints->zones.find(row.zone);
-                        if (found==constraints->zones.end()) continue;
+                        if (found==constraints->zones.end()) return;
                         const auto &bc = found->second;
                         const auto leaf = source.numbering->CellToLeaf(row.cell);
                         const auto x = mesh.CellCenter(leaf);
@@ -108,7 +111,7 @@ namespace DNDS::Cauchy
                         }
                         else
                             for (int a=0;a<dim;++a) out[ShiftedWall::Basis+a] = b[a]-center[a];
-                    }
+                    });
                 }
             }); });
         return result;

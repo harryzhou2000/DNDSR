@@ -157,26 +157,42 @@ namespace DNDS::Geom
             data->rankBounds.resize(bodies.size() * size_t(data->mpi.size));
             for (size_t body = 0; body < bodies.size(); ++body)
                 DNDS_check_throw_info(data->bodySlots.emplace(bodies[body].id, body).second, "duplicate boundary body identity");
-            std::vector<SpatialBox> boxes;
             for (index row = 0; row < data->source.Size(); ++row)
-            {
-                const auto primitive = data->source.Primitive(row);
-                if (primitive.bodyId < 0)
-                    continue;
-                const auto geometry = data->source.Geometry(row);
-                auto exact = Q::PreparedBoundarySimplex::Prepare(Q::P1GeometryView(geometry.Type(), geometry.Coordinates().data(), geometry.Coordinates().cols()));
+                if (data->source.Primitive(row).bodyId >= 0) data->ownedRows.push_back(row);
+            const size_t count = data->ownedRows.size();
+            std::vector<SpatialBox> boxes(count);
+            std::vector<std::optional<Q::PreparedBoundarySimplex>> prepared(count);
+            const bool hasSymmetry = bool(data->source.Symmetry());
+            std::vector<std::optional<Q::PreparedBoundarySimplex>> parityPrepared(hasSymmetry ? count : 0);
+            OMP::ForSetupRows(0, index(count), [&](index item)
+                              {
+                const auto geometry = data->source.Geometry(data->ownedRows[size_t(item)]);
+                auto &exact = prepared[size_t(item)].emplace(Q::PreparedBoundarySimplex::Prepare(
+                    Q::P1GeometryView(geometry.Type(), geometry.Coordinates().data(), geometry.Coordinates().cols())));
                 const auto bounds = exact.Bounds();
-                auto logical = data->source.PredicateGeometry(row);
-                auto parity = Q::PreparedBoundarySimplex::Prepare(Q::P1GeometryView(logical.Type(), logical.Coordinates().data(), logical.Coordinates().cols()));
-                const auto logicalBounds = parity.Bounds();
-                const SpatialBox box{bounds.lower.cwiseMin(logicalBounds.lower), bounds.upper.cwiseMax(logicalBounds.upper)};
+                auto &box = boxes[size_t(item)];
+                box = {bounds.lower, bounds.upper};
+                if (hasSymmetry)
+                {
+                    const auto logical = data->source.PredicateGeometry(data->ownedRows[size_t(item)]);
+                    const auto &parity = parityPrepared[size_t(item)].emplace(Q::PreparedBoundarySimplex::Prepare(
+                        Q::P1GeometryView(logical.Type(), logical.Coordinates().data(), logical.Coordinates().cols())));
+                    const auto logicalBounds = parity.Bounds();
+                    box.Add(SpatialBox{logicalBounds.lower, logicalBounds.upper});
+                }
+            });
+            data->simplices.reserve(count);
+            if (hasSymmetry)
+                data->paritySimplices.reserve(count);
+            for (size_t item = 0; item < count; ++item)
+            {
+                const auto primitive = data->source.Primitive(data->ownedRows[item]);
                 auto &body = localBounds[data->BodySlot(primitive.bodyId)];
                 body.present = true;
-                body.bounds.Add(box);
-                data->ownedRows.push_back(row);
-                data->simplices.push_back(std::move(exact));
-                data->paritySimplices.push_back(std::move(parity));
-                boxes.push_back(box);
+                body.bounds.Add(boxes[item]);
+                data->simplices.push_back(std::move(*prepared[item]));
+                if (hasSymmetry)
+                    data->paritySimplices.push_back(std::move(*parityPrepared[item]));
             }
             data->localIndex = std::make_unique<const BoundingBoxTree>(boxes, settings.localIndex); });
         const auto counts = Setup::GatherRankMetadata(protocol, std::array<uint64_t, 1>{uint64_t(data->source.Size())});
@@ -374,7 +390,8 @@ namespace DNDS::Geom
                             {
                                 ++stats.tests;
                                 const auto dimension = unsigned(source.PhysicalDimension());
-                                const auto ray = paritySimplices[size_t(item)].RayParity(point, int(dimension), query.axis % dimension,
+                                const auto &parity = paritySimplices.empty() ? simplices : paritySimplices;
+                                const auto ray = parity[size_t(item)].RayParity(point, int(dimension), query.axis % dimension,
                                                                                    query.axis < dimension ? 1 : -1);
                                 out[2] ^= index(ray.crosses);
                                 out[3] |= index(ray.originOnSurface);

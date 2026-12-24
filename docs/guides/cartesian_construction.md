@@ -47,6 +47,39 @@ with `mesh.partitionOutput` and the appropriate Cartesian target.
 | `wall` | Native bare wall with frozen selection |
 | `sizedBackground` | The fitted group's BG after sizing and balance, before overset holes and joint SFC cuts |
 
+## Prebuilt trees and stationary-wall refinement
+
+Set `mesh.cartesian.archive` to a native `.dnds.h5` file containing the
+`cartesian_tree` and `cartesian_solid` groups. Both frontends read the tree and
+whole-box certificates together and evenly distribute the stored SFC rows.
+The archive supplies the physical frame, outer zone IDs and leaf topology.
+When using a logical half wall, the symmetry plane uses the archived
+frame. Configure the same symmetry-side zone ID as the archive and
+assign it a stationary `slipWall` condition.
+Supply the same imported surface in `wall.file` and `wall.bodies` when using
+the archive for stationary IBM. An imported stationary IBM restart with an
+explicit archive uses its box certificates and reads the saved flow state
+from the checkpoint.
+
+For a single imported wall on an exact, nonperiodic Cartesian lattice, both
+frontends can refine the tree using the stationary IBM face checks:
+
+```json
+{
+  "archive": "initial-tree.dnds.h5",
+  "wallRefinement": {"maximumLevel": 15, "maximumPasses": 16}
+}
+```
+
+This optional pass starts from the input leaf sizes. It marks the incident
+leaves of failing interior faces, splits them one level, restores the
+requested 2:1 balance and checks again. Descendants of clear or solid boxes
+inherit their certificates. New wall-band descendants are tested against
+the physical surface. A remaining failure at the level or pass limit
+rejects the mesh before it is written or used. Standalone mesh preparation
+accepts `fluxOrder` and `reconstructionOrder` in `wallRefinement`. Cauchy
+uses the active numerics’ face quadrature orders for both setup and dump.
+
 ## Sizing without adding a solver domain
 
 An example fragment for the Cartesian object follows.

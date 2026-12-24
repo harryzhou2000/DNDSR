@@ -464,11 +464,11 @@ Other local or remote domains can be at a different iteration when a domain
 callback runs. For [fitted overset restart](../guides/cauchy_multidomain.md#solution-restart-shape)
 keep the simulation manifest and its geometry and solution parts together.
 
-[Immersed walls](CartesianImmersedWall.md#output-and-restart) require
-an accepted step for checkpoints and ordinary visualization. Trial masks
-and the candidate tree are provisional. Internal history, console diagnostics
-and the independent physical wall dump are available. DITR exports the
-endpoint iterate for the latter.
+Steady stationary [immersed walls](CartesianImmersedWall.md#output-and-restart)
+allow snapshots and steering at a completed nonlinear correction. Transient
+IBM saves ordinary checkpoints and visualization at accepted steps. The
+independent physical wall dump can sample a nonlinear iterate, including
+the endpoint of a DITR group.
 
 An internal observer is a domain-quiescent callback, not a simulation-wide
 barrier. It flushes and broadcasts only that domain's CSV cursor on the domain

@@ -136,6 +136,19 @@ namespace DNDS::Geom::CartesianInput
             DNDS_FIELD(maximumLocalLeaves, "Optional local leaf limit; zero disables the limit");
         }
     };
+    struct CartesianWallRefinementSettings
+    {
+        int maximumLevel = -1, maximumPasses = 16;
+        int fluxOrder = 1, reconstructionOrder = 1;
+        DNDS_DECLARE_CONFIG(CartesianWallRefinementSettings)
+        {
+            DNDS_FIELD(maximumLevel, "Maximum level for stationary IBM face refinement. Negative one disables it");
+            DNDS_FIELD(maximumPasses, "Maximum number of refine and balance passes before rechecking the final mesh");
+            DNDS_FIELD(fluxOrder, "Face flux quadrature order for standalone mesh preparation; Cauchy uses its configured rule");
+            DNDS_FIELD(reconstructionOrder, "Face reconstruction quadrature order for standalone mesh preparation; Cauchy uses its configured rule");
+        }
+    };
+
     struct CartesianMeshSettings
     {
         std::array<real, 3> origin{0, 0, 0};
@@ -144,6 +157,7 @@ namespace DNDS::Geom::CartesianInput
         int height = 16, maximumLevel = 12;
         std::string ordering = "hilbert", balance = "face";
         std::string partitionTarget = "domain";
+        std::string archive;
         std::vector<CartesianMeshSourceSettings> meshSizeSources;
         std::string sizingRoute = "backgroundOwner";
         CartesianConstructionSettings construction;
@@ -153,6 +167,7 @@ namespace DNDS::Geom::CartesianInput
         std::vector<CartesianRegionSettings> sizingExclusions;
         std::vector<CartesianSolidRegionSettings> solids;
         CartesianWallSettings wall;
+        CartesianWallRefinementSettings wallRefinement;
         real maximumHoleVolumeFraction = .95, minimumActiveVolumeFraction = .05;
         std::vector<std::array<real, 3>> requiredFluidProbes;
         bool excludeSolidInteriorFromSizing = false;
@@ -161,6 +176,7 @@ namespace DNDS::Geom::CartesianInput
         DNDS_DECLARE_CONFIG(CartesianMeshSettings)
         {
             DNDS_FIELD(partitionTarget, "Partition-only output target", Config::enum_values({"domain", "wall", "sizedBackground"}));
+            DNDS_FIELD(archive, "Prebuilt native Cartesian tree and solid archive. The archive provides the frame, leaf topology and outer zones");
             config.field_array_of<CartesianMeshSourceSettings>(&T::meshSizeSources, "meshSizeSources", "Passive P1 volume sizing sources");
             DNDS_FIELD(sizingRoute, "Distributed sizing reduction route", Config::enum_values({"backgroundOwner", "source"}));
             config.field_section(&T::construction, "construction", "Construction redistribution controls");
@@ -181,6 +197,7 @@ namespace DNDS::Geom::CartesianInput
             config.field_array_of<CartesianRegionSettings>(&T::sizingExclusions, "sizingExclusions", "Suppress regional refinement on fully contained boxes without changing solid or wall flags");
             config.field_array_of<CartesianSolidRegionSettings>(&T::solids, "solids", "Analytical closed solids");
             config.field_section(&T::wall, "wall", "Distributed bare-boundary CGNS ingress and optional wall sizing");
+            config.field_section(&T::wallRefinement, "wallRefinement", "Optional stationary immersed-wall face refinement for one imported body");
             DNDS_FIELD(maximumHoleVolumeFraction, "Reject broader certified holes than this root-volume fraction");
             DNDS_FIELD(minimumActiveVolumeFraction, "Reject smaller retained fluid/boundary volume than this fraction");
             DNDS_FIELD(requiredFluidProbes, "Solver-frame points that must remain outside every solid");

@@ -14,14 +14,25 @@
 namespace DNDS::Geom::Cartesian
 {
     template <int dim>
+    class CartesianActiveSpace;
+
+    template <int dim>
     class CartesianTreeMesh
     {
+        friend class CartesianActiveSpace<dim>;
         using Tree = DyadicTree::DistributedDyadicTree<dim>;
         using Key = DyadicTree::DyadicNodeKey<dim>;
+        struct ProjectedCellRows
+        {
+            Runtime::Array<uint32_t> keys;
+            Runtime::Array<index> owners, faces, faceCells;
+            Runtime::Array<uint8_t> offsets;
+            Runtime::Array<NodePeriodicBits> bits;
+        };
         struct State
         {
             // Logical geometry identity is unchanged by immutable placement.
-            std::shared_ptr<const uint8_t> identity = std::make_shared<const uint8_t>(0);
+            std::shared_ptr<const void> identity = std::make_shared<const uint8_t>(0);
             Tree tree;
             CartesianRoot<dim> root;
             PeriodicAxes<dim> periodic;
@@ -34,10 +45,28 @@ namespace DNDS::Geom::Cartesian
             Runtime::Array<int8_t> normalSigns;
             Runtime::Array<ElemInfo> faceInfo;
             Runtime::Array<NodePeriodicBits> cellFaceBits;
+            bool projectedCells = false;
             explicit State(Tree input, CartesianRoot<dim> placement) : tree(std::move(input)), root(placement) {}
         };
         std::shared_ptr<const State> _state;
         explicit CartesianTreeMesh(std::shared_ptr<const State> state) : _state(std::move(state)) {}
+
+        // An active publication uses the same face order and metrics, with
+        // cell references in its own numbering. Replace the shadowed arrays
+        // before placement so only the selected topology reaches the device.
+        CartesianTreeMesh WithProjectedCells(ProjectedCellRows rows, std::shared_ptr<const void> identity) const
+        {
+            auto state = std::make_shared<State>(*_state);
+            state->identity = std::move(identity);
+            state->cells = std::move(rows.keys);
+            state->cellOwners = std::move(rows.owners);
+            state->cellFaces = std::move(rows.faces);
+            state->faceCells = std::move(rows.faceCells);
+            state->sideOffsets = std::move(rows.offsets);
+            state->cellFaceBits = std::move(rows.bits);
+            state->projectedCells = true;
+            return CartesianTreeMesh(std::move(state));
+        }
 
     public:
         class Read
@@ -89,9 +118,9 @@ namespace DNDS::Geom::Cartesian
                 return {ReadGeometryRows<dim + 1>(_cells), ReadGeometryRows<dim + 2>(_faces), ReadIncidenceRows(_cellFaces),
                         ReadGeometryRows<2>(_faceCells), ReadGeometryRows<2>(_cellOwners), ReadGeometryRows<2 * dim + 1>(_sideOffsets),
                         ReadGeometryRows<4>(_parentMaps), ReadGeometryRows<1>(_faceOwners), ReadGeometryRows<1>(_normalSigns), ReadGeometryRows<1>(_faceInfo),
-                        _state->root, _state->tree.Topology().Height(), _state->tree.OwnedCount(),
-                        _state->cells.RowCount(), _state->ownedFaces, _state->faces.RowCount(), _state->tree.Generation(), _state->identity.get(),
-                        _cellFaceBits ? ReadIncidenceRows(*_cellFaceBits) : IncidenceRows<NodePeriodicBits>{}, _state->periodic};
+                        _state->root, _state->tree.Topology().Height(), _state->cellFaces.RowCount(),
+                        _state->cellOwners.RowCount(), _state->ownedFaces, _state->faces.RowCount(), _state->tree.Generation(), _state->identity.get(),
+                        _cellFaceBits ? ReadIncidenceRows(*_cellFaceBits) : IncidenceRows<NodePeriodicBits>{}, _state->periodic, _state->projectedCells};
             }
             CartesianMeshView<dim> HostView() const DNDS_LIFETIME_BOUND
             {
@@ -164,13 +193,11 @@ namespace DNDS::Geom::Cartesian
                 state->boundaryZones = boundaryZones;
                 state->periodic = periodic;
                 std::map<Key, index> cellIndex;
-                std::vector<DyadicTree::LeafLocation<dim>> cells;
-                cells.reserve(size_t(tree.OwnedCount()));
-                for (index row = 0; row < tree.OwnedCount(); ++row)
-                {
+                std::vector<DyadicTree::LeafLocation<dim>> cells(size_t(tree.OwnedCount()));
+                OMP::ForSetupRows(0, tree.OwnedCount(), [&](index row)
+                                  {
                     const auto key = tree.OwnedNode(row);
-                    cells.push_back({key, tree.Rank(), row});
-                }
+                    cells[size_t(row)] = {key, tree.Rank(), row}; });
                 const auto insertNeighbor = [&](const auto &neighbor)
                 {
                     const auto inserted = cellIndex.emplace(neighbor.key, index(cells.size()));
@@ -289,11 +316,10 @@ namespace DNDS::Geom::Cartesian
                         const bool ownA = patches[size_t(a)].owner == tree.Rank(), ownB = patches[size_t(b)].owner == tree.Rank();
                         return ownA != ownB ? ownA : patches[size_t(a)].key < patches[size_t(b)].key;
                     });
-                for (size_t row = 0; row < permutation.size(); ++row)
-                {
-                    inverse[size_t(permutation[row])] = index(row);
-                    state->ownedFaces += patches[size_t(permutation[row])].owner == tree.Rank();
-                }
+                state->ownedFaces = index(std::partition_point(permutation.begin(), permutation.end(), [&](index row)
+                    { return patches[size_t(row)].owner == tree.Rank(); }) - permutation.begin());
+                OMP::ForRows(0, index(permutation.size()), [&](index row)
+                             { inverse[size_t(permutation[size_t(row)])] = row; });
                 state->cells = Runtime::BuildArrayRows<uint32_t>(cells.size(), [](size_t) { return dim + 1; },
                     [&](size_t row, auto out) { std::copy(cells[row].key.anchor.begin(), cells[row].key.anchor.end(), out.begin()); out[dim] = cells[row].key.level; }, dim + 1);
                 state->cellOwners = Runtime::BuildArrayRows<index>(cells.size(), [](size_t) { return 2; },
@@ -328,7 +354,19 @@ namespace DNDS::Geom::Cartesian
                         info.setElemType(dim == 2 ? Elem::Line2 : Elem::Quad4);
                         info.zone = patch.cells[1] == UnInitIndex ? boundaryZones[patch.maps[0]] : INTERNAL_ZONE;
                         out[0] = info;
-                    }, 1); });
+                    }, 1);
+                state->cells.SetName("Geom/Cartesian/TreeMesh/cellKeys", DNDS_ALLOCATION_SITE());
+                state->faces.SetName("Geom/Cartesian/TreeMesh/faceKeys", DNDS_ALLOCATION_SITE());
+                state->cellFaces.SetName("Geom/Cartesian/TreeMesh/cellFaces", DNDS_ALLOCATION_SITE());
+                state->faceCells.SetName("Geom/Cartesian/TreeMesh/faceCells", DNDS_ALLOCATION_SITE());
+                state->cellOwners.SetName("Geom/Cartesian/TreeMesh/cellOwners", DNDS_ALLOCATION_SITE());
+                state->sideOffsets.SetName("Geom/Cartesian/TreeMesh/sideOffsets", DNDS_ALLOCATION_SITE());
+                state->parentMaps.SetName("Geom/Cartesian/TreeMesh/parentMaps", DNDS_ALLOCATION_SITE());
+                state->faceOwners.SetName("Geom/Cartesian/TreeMesh/faceOwners", DNDS_ALLOCATION_SITE());
+                state->normalSigns.SetName("Geom/Cartesian/TreeMesh/faceNormalSigns", DNDS_ALLOCATION_SITE());
+                state->faceInfo.SetName("Geom/Cartesian/TreeMesh/faceInfo", DNDS_ALLOCATION_SITE());
+                if (periodic.Mask())
+                    state->cellFaceBits.SetName("Geom/Cartesian/TreeMesh/cellFacePeriodicBits", DNDS_ALLOCATION_SITE()); });
             if (queries)
                 *queries = measured.queries;
             return CartesianTreeMesh(std::move(state));

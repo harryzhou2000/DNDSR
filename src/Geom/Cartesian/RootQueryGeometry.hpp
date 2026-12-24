@@ -18,6 +18,7 @@ namespace DNDS::Geom::Cartesian
         DyadicTree::DyadicTopology<dim> _topology;
         tGPoint _axes = tGPoint::Identity(), _scale = tGPoint::Identity();
         tPoint _origin = tPoint::Zero();
+        std::optional<ElementsGeometry::AffinePreimageMap> _axisPreimage, _scalePreimage;
         bool _unitFrame = false;
         bool _exactLattice = false;
 
@@ -34,6 +35,11 @@ namespace DNDS::Geom::Cartesian
             }
             _unitFrame = root.side == 1 && (_origin.array() == 0).all() &&
                          (_axes.array() == tGPoint::Identity().array()).all();
+            if (!_unitFrame)
+            {
+                _axisPreimage.emplace(_axes, _origin);
+                _scalePreimage.emplace(_scale, tPoint::Zero());
+            }
             // With a binary half-lattice unit and aligned origin the integer
             // coordinates of all vertices and centers fit exactly in FP64.
             // General affine queries still require the rational fallback.
@@ -71,11 +77,11 @@ namespace DNDS::Geom::Cartesian
         {
             if (_unitFrame)
                 return world;
-            return world.AffinePreimage(_axes, _origin).AffinePreimage(_scale, tPoint::Zero());
+            return _scalePreimage->Point(_axisPreimage->Point(world));
         }
         ElementsGeometry::QueryBox NormalizedBounds(const ElementsGeometry::QueryBox &world) const
         {
-            return _unitFrame ? world : ElementsGeometry::AffinePreimageBounds(ElementsGeometry::AffinePreimageBounds(world, _axes, _origin), _scale, tPoint::Zero());
+            return _unitFrame ? world : _scalePreimage->Bounds(_axisPreimage->Bounds(world));
         }
         ElementsGeometry::QueryBox NormalizedCellBounds(const DyadicTree::DyadicNodeKey<dim> &key) const
         {

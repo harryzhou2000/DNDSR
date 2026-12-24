@@ -32,6 +32,13 @@ namespace DNDS::Cauchy::WallLoad
         Runtime::MetadataBuffer<Descriptor> parameters;
         Runtime::MetadataBuffer<Site> sites;
         Runtime::MetadataBuffer<Entry> neighbors;
+
+        void NameAllocations() const
+        {
+            parameters.SetDiagnosticName("Cauchy/IBM/wallLoads/parameters", DNDS_ALLOCATION_SITE());
+            sites.SetDiagnosticName("Cauchy/IBM/wallLoads/sites", DNDS_ALLOCATION_SITE());
+            neighbors.SetDiagnosticName("Cauchy/IBM/wallLoads/curvatureNeighbors", DNDS_ALLOCATION_SITE());
+        }
     };
     using Read = Runtime::ArrayView<const real, Runtime::AccessBoundsChecks, Runtime::UniformTableRows>;
     struct Input
