@@ -74,6 +74,7 @@ Elements/Geometry/P1Queries.cpp
 Elements/Geometry/SimplexBoxContact.cpp
 Geometry/AnalyticRegion.cpp
 SizeField/SizeField.cpp
+Setup/EntityHaloBatch.cpp
 TreeOverset/ForegroundSnapshot.cpp
 TreeOverset/MaterialWallDistance.cpp
 TreeOverset/Handoff.cpp

@@ -1,0 +1,91 @@
+#include "EntityHaloBatch.hpp"
+#include <numeric>
+
+namespace DNDS::Geom::Setup
+{
+    Runtime::RowTransferPlan EntityHaloBatch::Route(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, std::vector<Input> &inputs)
+    {
+        const MPIInfo mpi(control->Communicator());
+        AgreeControl(control, std::array<uint64_t, 1>{inputs.size()});
+        // Domain rank plus one, membership size, packed source offset,
+        // owned count, logical field width. Never gather an entity list.
+        using Metadata = std::array<index, 5>;
+        static_assert(sizeof(Metadata) == 5 * sizeof(index));
+        std::vector<Metadata> local, all;
+        index total = 0;
+        control->LocalStage([&]
+                            {
+            DNDS_check_throw_info(!inputs.empty() && inputs.size() <= size_t(INT_MAX / 5), "invalid halo group count");
+            local.resize(inputs.size());
+            all.resize(inputs.size() * size_t(mpi.size));
+            for(size_t i = 0; i < inputs.size(); ++i)
+                if (const auto &s = inputs[i]; s.space)
+                {
+                    const MPIInfo domain(s.domain);
+                    if (const auto &owner = s.space->Communication())
+                    {
+                        int relation = MPI_UNEQUAL;
+                        DNDS_check_throw_info(MPI_Comm_compare(owner->Communicator(), s.domain, &relation) == MPI_SUCCESS &&
+                                                  (relation == MPI_IDENT || relation == MPI_CONGRUENT),
+                                              "entity halo communicator differs from the attached numbering");
+                    }
+                    const auto count = s.space->NumOwned();
+                    DNDS_check_throw_info(count >= 0 && count <= INT64_MAX - total, "entity halo extent overflow");
+                    local[i] = {domain.rank+1, domain.size, total, count, index(s.columns)};
+                    total += count;
+                } });
+        const int n = int(5 * inputs.size());
+        DNDS_check_throw_info(MPI_Allgather(local.data(), n, DNDS_MPI_INDEX, all.data(), n, DNDS_MPI_INDEX,
+                                            mpi.comm) == MPI_SUCCESS,
+                              "entity halo membership exchange failed");
+        std::vector<Runtime::RowRequest> requests;
+        control->LocalStage([&]
+                            {
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                const auto member = [&](int peer) -> const Metadata & { return all[size_t(peer)*inputs.size()+i]; };
+                int count = 0;
+                for(int peer = 0; peer < mpi.size; ++peer)
+                    count += member(peer)[0] != 0;
+                DNDS_check_throw_info(count > 0, "entity halo slot has no owner group");
+                std::vector<int> expected(count, -1);
+                size_t columns = 0;
+                for (int peer = 0; peer < mpi.size; ++peer)
+                {
+                    const auto &m = member(peer);
+                    if (!m[0]) continue;
+                    DNDS_check_throw_info(m[1] == count && m[0] > 0 && m[0] <= count && expected[m[0]-1] == -1,
+                                          "inconsistent halo group membership");
+                    expected[m[0]-1] = peer;
+                    if (m[4])
+                    {
+                        DNDS_check_throw_info(!columns || columns == size_t(m[4]), "inconsistent entity field width");
+                        columns = size_t(m[4]);
+                    }
+                }
+                auto &slot = inputs[i];
+                if (!slot.space) continue;
+                slot.columns = columns;
+                std::vector<int> from(count), actual(count);
+                std::iota(from.begin(),from.end(),0);
+                MPI_Group a = MPI_GROUP_NULL, b = MPI_GROUP_NULL;
+                const int first = MPI_Comm_group(slot.domain, &a), second = MPI_Comm_group(mpi.comm, &b);
+                const int status = first == MPI_SUCCESS && second == MPI_SUCCESS ?
+                    MPI_Group_translate_ranks(a, count, from.data(), b, actual.data()) : MPI_ERR_GROUP;
+                if (a != MPI_GROUP_NULL) MPI_Group_free(&a);
+                if (b != MPI_GROUP_NULL) MPI_Group_free(&b);
+                DNDS_check_throw_info(status == MPI_SUCCESS && actual == expected, "entity halo domain rank translation differs");
+                const auto numbering = slot.space->ReadNumbering();
+                for (index j = slot.space->NumOwned(); j < slot.space->NumLocal(); ++j)
+                {
+                    const auto [rank, owner] = numbering.OwnerRow(numbering.LocalToGlobal(j));
+                    const int peer = actual.at(rank);
+                    const auto &metadata = member(peer);
+                    DNDS_check_throw_info(owner >= 0 && owner < metadata[3], "invalid ghost owner row");
+                    requests.push_back({peer, metadata[2]+owner, index(requests.size())});
+                }
+            } });
+        return Runtime::RowTransferPlan(control, total, index(requests.size()), requests);
+    }
+}

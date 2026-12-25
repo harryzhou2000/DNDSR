@@ -31,9 +31,9 @@ namespace DNDS::Geom::TreeOverset
     };
 
     /// Immutable topology/mask projection, with a native EntitySpace and one
-    /// ordinary owned-to-ghost mask exchange. Construction is collective on
-    /// the DOMAIN context; a coupling coordinator must separately arrange absent
-    /// domains and error propagation. No global entity list is constructed.
+    /// owned-to-ghost mask exchange. PrepareBatch uses a joint coupling
+    /// route. Prepare is the standalone, one-slot adapter. Face classification
+    /// itself requires only local incidence and completed ghost flags.
     class ActiveCellFaces
     {
         struct State;
@@ -65,6 +65,27 @@ namespace DNDS::Geom::TreeOverset
             void Wait();
         };
 
+        struct Input
+        {
+            MPI_Comm domain;
+            EntitySpace cells;
+            CellFaceIncidenceView incidence;
+            std::vector<uint8_t> ownedActive;
+            std::shared_ptr<const void> sourceGeometry, masks;
+            std::function<void()> validateSource;
+        };
+        /// Keep incidence leases alive until return. Supply nullopt on
+        /// nonmembers. All ranks agree the domain list and far-zone sets.
+        static std::vector<std::optional<ActiveCellFaces>> PrepareBatch(
+            const std::shared_ptr<Runtime::CommunicationContext> &context,
+            std::vector<std::optional<Input>> inputs, std::vector<std::vector<int32_t>> farZones,
+            InactiveBoundaryPolicy inactiveBoundary = {});
+
+    private:
+        static ActiveCellFaces Classify(Input &, const std::vector<int32_t> &,
+                                        const std::vector<uint8_t> &, const InactiveBoundaryPolicy &);
+
+    public:
         /// incidence is borrowed only during this call. sourceGeometry and
         /// masks identify retained immutable publications. validateSource must
         /// be local and read-only. farZones names explicit absent-parent faces;

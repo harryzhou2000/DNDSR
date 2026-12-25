@@ -5,6 +5,7 @@
 #include "Geom/TreeOverset/TreeOversetManager.hpp"
 #include "Geom/TreeOverset/ActiveAssembly.hpp"
 #include "Geom/TreeOverset/ActiveMeshRead.hpp"
+#include "Geom/Setup/EntityHaloBatch.hpp"
 #include "Geom/TreeOverset/OversetTransition.hpp"
 #include "Geom/TreeOverset/OversetFaceGeometryPlan.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
@@ -19,6 +20,58 @@
 #include "TreeOversetFixture.hpp"
 
 static DNDS::MPIInfo world;
+
+TEST_CASE("A joint geometry halo preserves distinct mesh numbering with reversed and absent owners")
+{
+    using Rows = G::Setup::EntityHaloRows<double, 4>;
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    std::array<MPI_Comm, 3> communicators{};
+    std::array<std::optional<G::EntitySpace>, 3> spaces;
+    std::vector<std::optional<Rows>> fields(3);
+    for (int i = 0; i < 3; ++i)
+    {
+        const bool member = i != 1 || world.rank % 2 == 0;
+        MPI_Comm_split(world.comm, member ? 0 : MPI_UNDEFINED, i == 0 ? world.size - world.rank : world.rank, &communicators[i]);
+        if (!member)
+            continue;
+        const DNDS::MPIInfo domain(communicators[i]);
+        const auto owned = G::EntitySpace::CreateOwned(G::EntityKind::Node, domain,
+                                                       domain.size > 1 && domain.rank == i % domain.size ? 0 : domain.rank + 2);
+        // Tiny independent oracle. Pull every remote row and check it by
+        // global ID rather than reconstructing the coordinator's offsets.
+        std::vector<DNDS::index> remote;
+        for (DNDS::index row = 0; row < owned.NumGlobal(); ++row)
+            if (owned.Owner(row) != domain.rank)
+                remote.push_back(row);
+        spaces[i].emplace(owned.WithGhosts(std::move(remote)));
+        auto &slot = fields[i].emplace(Rows{*spaces[i], communicators[i], owned.NumOwned() ? (i == 2 ? 4u : 2u) : 0u, {}});
+        for (DNDS::index row = 0; row < owned.NumOwned(); ++row)
+        {
+            const double id = 10000 * i + owned.LocalToGlobal(row);
+            slot.values.push_back({id, -id, id + 1, id + 2});
+        }
+    }
+    G::Setup::EntityHaloBatch::Exchange(control, fields);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!spaces[i])
+            continue;
+        const auto &slot = *fields[i];
+        CHECK(slot.columns == (i == 2 ? 4 : 2));
+        REQUIRE(slot.values.size() == size_t(spaces[i]->NumLocal()));
+        for (DNDS::index row = 0; row < spaces[i]->NumLocal(); ++row)
+        {
+            const double id = 10000 * i + spaces[i]->LocalToGlobal(row);
+            CHECK(slot.values[row] == std::array<double, 4>{id, -id, id + 1, id + 2});
+        }
+    }
+    fields.clear();
+    for (auto &space : spaces)
+        space.reset();
+    for (auto &comm : communicators)
+        if (comm != MPI_COMM_NULL)
+            MPI_Comm_free(&comm);
+}
 
 static NativeFixture MappedFixture(const DNDS::MPIInfo &mpi)
 {

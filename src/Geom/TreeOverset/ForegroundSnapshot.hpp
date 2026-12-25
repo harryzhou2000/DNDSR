@@ -12,10 +12,9 @@ namespace DNDS::Geom::TreeOverset
     /// wall set. Cell interpolation errors use one column. Node ghosts
     /// are fetched through that exact EntitySpace. No distance is reconstructed.
     ///
-    /// Capture is collective on the FG domain communicator, not the coupling
-    /// communicator. Domain nonmembers do not call it. A subsequent overlay
-    /// identifies the submitting coupling rank as the authoritative owner, so
-    /// source rows never silently reuse a domain-rank number on another comm.
+    /// The controller supplies all FG slots, including absent ones. Owner
+    /// ranks are translated into the coupling group for the joint node pull.
+    /// Capture is the one-slot standalone adapter.
     struct ForegroundSnapshot
     {
         std::shared_ptr<const UnstructuredMeshState> source;
@@ -25,6 +24,19 @@ namespace DNDS::Geom::TreeOverset
         std::vector<MaterialCell> cells;
         std::vector<std::array<real, 16>> numericalDistance;
 
+        /// Mesh and field pointers are borrowed through CaptureBatch.
+        /// A missing mesh still names its body, generation and field pair.
+        struct Input
+        {
+            UnstructuredMesh *mesh;
+            uint32_t body;
+            const EntityField<real> *distance;
+            const EntityField<real> *error;
+            uint64_t version;
+            std::string distanceName, errorName;
+        };
+        static std::vector<std::optional<ForegroundSnapshot>> CaptureBatch(
+            const std::shared_ptr<Runtime::CommunicationContext> &, const std::vector<Input> &);
         static ForegroundSnapshot Capture(UnstructuredMesh &mesh, uint32_t body,
                                           EntityField<real> &nodalDistanceAndError,
                                           const EntityField<real> &cellInterpolationError,

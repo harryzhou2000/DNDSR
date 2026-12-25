@@ -1,0 +1,91 @@
+#pragma once
+
+#include "Geom/Access/EntitySpace.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
+
+namespace DNDS::Geom::Setup
+{
+    /// A present slot supplies one mesh's owned rows. A zero-row member
+    /// still supplies its space and communicator. A nonmember uses nullopt.
+    /// The caller retains the space and domain communicator through Exchange.
+    /// Columns is the logical width, which may be unknown on empty owners.
+    template <class T, size_t width>
+    struct EntityHaloRows
+    {
+        const EntitySpace &space;
+        MPI_Comm domain;
+        size_t columns = 0;
+        std::vector<std::array<T, width>> values;
+    };
+
+    /// Controller for one setup or motion round on a set of independent
+    /// numbering spaces. The only replicated data are counts, widths and
+    /// group memberships. Each ghost requests exactly one coupling-rank row.
+    /// All ranks use the same ordered slot list, including absent slots.
+    class EntityHaloBatch
+    {
+        struct Input
+        {
+            const EntitySpace *space;
+            MPI_Comm domain;
+            size_t columns;
+        };
+        static Runtime::RowTransferPlan Route(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                              std::vector<Input> &inputs);
+
+    public:
+        /// Append ghosts in each original local numbering. The source group
+        /// order may differ from coupling order. Return the agreed logical
+        /// width to members whose local owned extent was zero.
+        template <class T, size_t width>
+        static void Exchange(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                             std::vector<std::optional<EntityHaloRows<T, width>>> &sets)
+        {
+            static_assert(width > 0 && std::is_arithmetic_v<T>);
+            DNDS_check_throw_info(control, "missing halo batch communicator");
+            std::vector<Input> inputs;
+            control->LocalStage([&]
+                                {
+                inputs.reserve(sets.size());
+                for (const auto &slot : sets)
+                {
+                    if (!slot)
+                    {
+                        inputs.push_back({nullptr, MPI_COMM_NULL, 0});
+                        continue;
+                    }
+                    slot->space.Validate();
+                    DNDS_check_throw_info(slot->domain != MPI_COMM_NULL &&
+                                          slot->values.size() == size_t(slot->space.NumOwned()) &&
+                                          slot->columns <= width && (slot->columns || slot->values.empty()),
+                                          "entity halo slot shape mismatch");
+                    inputs.push_back({&slot->space, slot->domain, slot->columns});
+                } });
+            auto route = Route(control, inputs);
+            Runtime::Array<T> source;
+            control->LocalStage([&]
+                                {
+                source = Runtime::Array<T>(Runtime::RowLayout::Dense(route.SourceRows(),width));
+                auto write = source.Write();
+                index row = 0;
+                for (const auto &slot : sets)
+                    if (slot)
+                        for (const auto &record : slot->values)
+                            std::copy_n(record.data(), width, write.BorrowData(row++)); });
+            const auto ghosts = Transfer(route, source);
+            control->LocalStage([&]
+                                {
+                const auto read = ghosts.Read();
+                index row = 0;
+                for (size_t id = 0; id < sets.size(); ++id)
+                    if (auto &slot = sets[id])
+                    {
+                        slot->columns = inputs[id].columns;
+                        slot->values.resize(slot->space.NumLocal());
+                        for(index j = slot->space.NumOwned(); j < slot->space.NumLocal(); ++j)
+                            std::copy_n(read.BorrowData(row++), width, slot->values[j].data());
+                    }
+                DNDS_check_throw_info(row == ghosts.RowCount(), "entity halo reply count mismatch"); });
+        }
+    };
+}

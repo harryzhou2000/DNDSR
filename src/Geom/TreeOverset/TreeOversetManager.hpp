@@ -460,27 +460,25 @@ namespace DNDS::Geom::TreeOverset
             };
             auto capture = [&]
             {
-                std::vector<std::optional<ForegroundSnapshot>> result(foreground.size());
-                for (size_t body = 0; body < foreground.size(); ++body)
-                {
-                    auto &fg = foreground[body];
-                    (void)NativeDomainRanks(context, body, fg.mesh);
-                    Setup::AgreeControl(context, std::array<uint64_t, 1>{fg.fieldVersion});
-                    Setup::AgreeControl(context, fg.distanceField);
-                    Setup::AgreeControl(context, fg.interpolationErrorField);
-                    std::shared_ptr<EntityField<real>> distance, error;
-                    context->LocalStage([&]
-                                        {
-                        if (fg.mesh)
+                std::vector<ForegroundSnapshot::Input> slots;
+                context->LocalStage([&]
+                                    {
+                    slots.reserve(foreground.size());
+                    for(size_t body=0;body<foreground.size();++body)
+                    {
+                        const auto &fg = foreground[body];
+                        ForegroundSnapshot::Input slot{fg.mesh.get(), uint32_t(body), nullptr, nullptr, fg.fieldVersion,
+                                                        fg.distanceField, fg.interpolationErrorField};
+                        if(fg.mesh)
                         {
-                            distance = fg.fields.Get<real>(*fg.mesh, fg.distanceField);
-                            error = fg.fields.Get<real>(*fg.mesh, fg.interpolationErrorField);
+                            // The registered bundle retains both fields through the batch.
+                            slot.distance = fg.fields.Get<real>(*fg.mesh,fg.distanceField).get();
+                            slot.error = fg.fields.Get<real>(*fg.mesh,fg.interpolationErrorField).get();
                         }
-                        else DNDS_check_throw_info(fg.fields.Size() == 0, "absent FG domain supplied fields"); });
-                    RunForegroundDomain(context, bool(fg.mesh), [&]
-                                        { result[body] = ForegroundSnapshot::Capture(*fg.mesh, uint32_t(body), *distance, *error, fg.fieldVersion); }, "another FG domain failed capture");
-                }
-                return result;
+                        else DNDS_check_throw_info(fg.fields.Size() == 0, "absent FG domain supplied fields");
+                        slots.push_back(std::move(slot));
+                    } });
+                return ForegroundSnapshot::CaptureBatch(context, slots);
             };
             auto snapshots = capture();
             check("captured");
