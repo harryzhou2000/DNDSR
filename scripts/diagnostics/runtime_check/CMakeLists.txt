@@ -16,3 +16,13 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify.py"
             "$<TARGET_FILE:dnds-runtime-check>")
 endif()
+
+add_executable(dnds-communication-check CommunicationCheck.cpp)
+target_compile_features(dnds-communication-check PRIVATE cxx_std_17)
+target_include_directories(dnds-communication-check SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
+target_link_libraries(dnds-communication-check PRIVATE clang-cpp clangIndex LLVM)
+if(BUILD_TESTING)
+    add_test(NAME communication_check_contracts
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/communication_tests/verify.py"
+            "$<TARGET_FILE:dnds-communication-check>" "${CMAKE_CURRENT_SOURCE_DIR}/communication_tests")
+endif()

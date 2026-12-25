@@ -1,0 +1,348 @@
+// Offline, conservative call/effect inventory. This is not a proof of locality.
+#include <clang/AST/ASTConsumer.h>
+#include <clang/AST/RecursiveASTVisitor.h>
+#include <clang/Frontend/FrontendActions.h>
+#include <clang/Index/USRGeneration.h>
+#include <clang/Tooling/CommonOptionsParser.h>
+#include <clang/Tooling/Tooling.h>
+#include <llvm/Support/CommandLine.h>
+#include <algorithm>
+#include <map>
+#include <queue>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using namespace clang;
+using namespace clang::tooling;
+static llvm::cl::OptionCategory category("communication inventory");
+static llvm::cl::opt<bool> fail("fail-on-findings", llvm::cl::desc("Return 1 for reachable effects or unknown calls"), llvm::cl::cat(category));
+static llvm::cl::opt<bool> annotatedOnly("annotated-only", llvm::cl::desc("Seed only explicitly annotated local operators"), llvm::cl::cat(category));
+static llvm::cl::opt<std::string> filter("root-filter", llvm::cl::desc("Only seed functions whose qualified name contains this string"), llvm::cl::init(""), llvm::cl::cat(category));
+struct Edge
+{
+    std::string target, site, detail;
+    bool operator<(const Edge &other) const
+    {
+        return std::tie(site, target, detail) < std::tie(other.site, other.target, other.detail);
+    }
+};
+struct Node
+{
+    std::string name, location;
+    bool root = false;
+    std::vector<Edge> calls, effects, unknown;
+};
+static std::map<std::string, Node> graph;
+static std::string identity(const FunctionDecl *f)
+{
+    llvm::SmallString<256> s;
+    if (!index::generateUSRForDecl(f->getCanonicalDecl(), s))
+        return s.str().str();
+    return f->getQualifiedNameAsString() + "@" + std::to_string(f->getLocation().getRawEncoding());
+}
+static std::string location(SourceLocation loc, const SourceManager &sm)
+{
+    auto p = sm.getPresumedLoc(sm.getExpansionLoc(loc));
+    if (!p.isValid())
+        return "<unknown>";
+    return std::string(p.getFilename()) + ":" + std::to_string(p.getLine()) + ":" + std::to_string(p.getColumn());
+}
+static std::string effect(llvm::StringRef name)
+{
+    auto n = name.lower();
+    // These MPI queries do not wait for or communicate with another rank.
+    for (auto local : {"mpi_comm_rank", "mpi_comm_size", "mpi_query_thread", "mpi_initialized", "mpi_finalized"})
+        if (n == local)
+            return "";
+    if (n.find("mpi_") != std::string::npos || n.find("nccl") != std::string::npos)
+        return "MPI/NCCL";
+    if (n.find("mpi::") != std::string::npos)
+        for (auto operation : {"::allgather", "::allreduce", "::alltoall", "::barrier", "::bcast", "::broadcast", "::gather", "::scatter", "::send", "::isend", "::recv", "::irecv", "::wait"})
+            if (n.find(operation) != std::string::npos)
+                return "MPI wrapper";
+    if ((n.find("executionstream::") != std::string::npos || n.find("eagerengine::") != std::string::npos) &&
+        (n.find("registerprogress") != std::string::npos || n.find("lockengine") != std::string::npos || n.find("progress") != std::string::npos))
+        return "runtime progress/capability";
+    if ((n.find("transferbinding::") != std::string::npos || n.find("transferoperation::") != std::string::npos || n.find("transferbatch::") != std::string::npos || n.find("globalreductionbinding::") != std::string::npos) &&
+        (n.find("submit") != std::string::npos || n.find("wait") != std::string::npos || n.find("progress") != std::string::npos || n.find("enqueue") != std::string::npos || n.find("begin") != std::string::npos))
+        return "distributed submission/progress/wait";
+    if (n.find("eagerengine::") != std::string::npos &&
+        (n.find("synchronize") != std::string::npos || n.find("close") != std::string::npos || n.find("drain") != std::string::npos))
+        return "engine-wide drain";
+    for (auto s : {"localstage", "preflight", "reductions", "submitafter", "enqueuewait", "waitremote", "communicator", "bindtransfer", "distributedtransfer", "providerprogress", "allreduce", "iallreduce"})
+        if (n.find(s) != std::string::npos)
+            return "distributed capability/effect";
+    return "";
+}
+// Preserve typedef spelling as well as canonical structure: some MPI libraries
+// represent MPI_Comm as int, which cannot safely classify every int as a handle.
+static std::string capability(QualType type, ASTContext &ctx)
+{
+    auto spelled = type.getAsString();
+    auto canonical = type.getCanonicalType().getAsString();
+    std::string names = spelled + " " + canonical;
+    QualType q = type.getNonReferenceType();
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        names += " " + q.getAsString();
+        QualType next = q.getSingleStepDesugaredType(ctx);
+        if (next == q)
+            break;
+        q = next;
+    }
+    auto n = llvm::StringRef(names).lower();
+    for (auto s : {"mpi_comm", "mpi_request", "ncclcomm", "ompi_communicator", "ompi_request", "transferoperation", "transferbinding", "transferbatch", "globalreductionbinding", "transferprovider", "communicationcontext", "distributedfuture", "transferfuture", "eagerengine"})
+        if (n.find(s) != std::string::npos)
+            return "distributed capability: " + spelled + " (canonical: " + canonical + ")";
+    if (n.find("std::function<") != std::string::npos)
+        return "callback type: " + spelled;
+    return "";
+}
+class Visitor : public RecursiveASTVisitor<Visitor>
+{
+    ASTContext &ctx;
+    const FunctionDecl *current = nullptr;
+
+public:
+    explicit Visitor(ASTContext &c) : ctx(c) {}
+    bool shouldVisitTemplateInstantiations() const { return true; }
+    template <class F>
+    bool withFunction(FunctionDecl *f, F traverse)
+    {
+        if (!f || !f->doesThisDeclarationHaveABody() || ctx.getSourceManager().isInSystemHeader(f->getLocation()))
+            return true;
+        auto prev = current;
+        current = f;
+        auto &node = graph[identity(f)];
+        node.name = f->getQualifiedNameAsString();
+        node.location = location(f->getLocation(), ctx.getSourceManager());
+        bool annotated = false;
+        for (auto *a : f->specific_attrs<AnnotateAttr>())
+            if (a->getAnnotation() == "dnds_local_operator")
+                annotated = true;
+        std::string file = node.location;
+        bool defaultRoot = file.find("/Cauchy/") != std::string::npos && (file.find("Operators") != std::string::npos || file.find("Discretization/") != std::string::npos);
+        bool root = (annotated || (!annotatedOnly && defaultRoot)) && (filter.empty() || node.name.find(filter) != std::string::npos);
+        node.root |= root;
+        if (root)
+        {
+            auto inspect = [&](QualType t, SourceLocation loc, llvm::StringRef role)
+            {
+                auto add = [&](QualType q, SourceLocation where, const std::string &what)
+                {
+                    auto kind = capability(q, ctx);
+                    if (!kind.empty())
+                        node.effects.push_back({"", location(where, ctx.getSourceManager()), what + ": " + kind});
+                };
+                add(t, loc, role.str());
+                QualType object = t.getNonReferenceType();
+                if (object->isPointerType())
+                    object = object->getPointeeType();
+                auto *rec = object->getAsCXXRecordDecl();
+                if (rec)
+                    rec = rec->getDefinition();
+                if (rec)
+                    for (auto *field : rec->fields())
+                        add(field->getType(), field->getLocation(), role.str() + " member " + field->getNameAsString());
+            };
+            inspect(f->getReturnType(), f->getLocation(), "result");
+            for (auto *p : f->parameters())
+                inspect(p->getType(), p->getLocation(), "parameter");
+            if (auto *m = dyn_cast<CXXMethodDecl>(f))
+            {
+                auto *rec = m->getParent()->getDefinition();
+                if (rec)
+                    for (auto *field : rec->fields())
+                    {
+                        auto kind = capability(field->getType(), ctx);
+                        if (!kind.empty())
+                            node.effects.push_back({"", location(field->getLocation(), ctx.getSourceManager()), "operator member " + field->getNameAsString() + ": " + kind});
+                    }
+            }
+        }
+        bool result = traverse();
+        current = prev;
+        return result;
+    }
+    bool TraverseFunctionDecl(FunctionDecl *f)
+    {
+        return withFunction(f, [&]
+                            { return RecursiveASTVisitor<Visitor>::TraverseFunctionDecl(f); });
+    }
+    bool TraverseCXXMethodDecl(CXXMethodDecl *f)
+    {
+        return withFunction(f, [&]
+                            { return RecursiveASTVisitor<Visitor>::TraverseCXXMethodDecl(f); });
+    }
+    bool TraverseCXXConstructorDecl(CXXConstructorDecl *f)
+    {
+        return withFunction(f, [&]
+                            { return RecursiveASTVisitor<Visitor>::TraverseCXXConstructorDecl(f); });
+    }
+    bool TraverseCXXDestructorDecl(CXXDestructorDecl *f)
+    {
+        return withFunction(f, [&]
+                            { return RecursiveASTVisitor<Visitor>::TraverseCXXDestructorDecl(f); });
+    }
+    bool TraverseCXXConversionDecl(CXXConversionDecl *f)
+    {
+        return withFunction(f, [&]
+                            { return RecursiveASTVisitor<Visitor>::TraverseCXXConversionDecl(f); });
+    }
+    bool VisitCallExpr(CallExpr *call)
+    {
+        if (!current)
+            return true;
+        auto &node = graph[identity(current)];
+        auto site = location(call->getExprLoc(), ctx.getSourceManager());
+        auto *callee = call->getDirectCallee();
+        if (!callee)
+        {
+            node.unknown.push_back({"", site, "indirect/callback dispatch"});
+            return true;
+        }
+        auto name = callee->getQualifiedNameAsString();
+        auto kind = effect(name);
+        for (auto *a : callee->specific_attrs<AnnotateAttr>())
+            if (a->getAnnotation() == "dnds_communication_effect")
+                kind = "annotated communication effect";
+        if (!kind.empty())
+            node.effects.push_back({"", site, kind + ": " + name});
+        node.calls.push_back({identity(callee), site, name});
+        if (auto *method = dyn_cast<CXXMethodDecl>(callee); method && method->isVirtual())
+            node.unknown.push_back({"", site, "virtual dispatch: " + name});
+        return true;
+    }
+    bool VisitCXXConstructExpr(CXXConstructExpr *e)
+    {
+        if (current && e->getConstructor())
+            graph[identity(current)].calls.push_back({identity(e->getConstructor()), location(e->getExprLoc(), ctx.getSourceManager()), e->getConstructor()->getQualifiedNameAsString()});
+        return true;
+    }
+    bool VisitVarDecl(VarDecl *v)
+    {
+        if (!current || !v->hasLocalStorage())
+            return true;
+        auto *record = v->getType().getNonReferenceType()->getAsCXXRecordDecl();
+        if (record && record->getDestructor() && !record->getDestructor()->isTrivial())
+            graph[identity(current)].calls.push_back({identity(record->getDestructor()), location(v->getLocation(), ctx.getSourceManager()), "implicit destructor: " + record->getQualifiedNameAsString()});
+        return true;
+    }
+    bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr *e)
+    {
+        if (current && e->getTemporary() && e->getTemporary()->getDestructor())
+        {
+            auto *d = e->getTemporary()->getDestructor();
+            graph[identity(current)].calls.push_back({identity(d), location(e->getExprLoc(), ctx.getSourceManager()), "temporary destructor: " + d->getQualifiedNameAsString()});
+        }
+        return true;
+    }
+    bool VisitLambdaExpr(LambdaExpr *e)
+    {
+        if (current)
+            graph[identity(current)].unknown.push_back({"", location(e->getBeginLoc(), ctx.getSourceManager()), "lambda callback/execution requires review"});
+        return true;
+    }
+};
+// Headers contribute the same definitions in many TUs. Collapse identical
+// edges before walking the graph while retaining distinct call locations.
+static void deduplicate(std::vector<Edge> &edges)
+{
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end(), [](const Edge &a, const Edge &b)
+                            { return !(a < b) && !(b < a); }),
+                edges.end());
+}
+class Consumer : public ASTConsumer
+{
+public:
+    void HandleTranslationUnit(ASTContext &c) override { Visitor(c).TraverseDecl(c.getTranslationUnitDecl()); }
+};
+class Action : public ASTFrontendAction
+{
+public:
+    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override { return std::make_unique<Consumer>(); }
+};
+int main(int argc, const char **argv)
+{
+    auto parsed = CommonOptionsParser::create(argc, argv, category, llvm::cl::OneOrMore);
+    if (!parsed)
+    {
+        llvm::errs() << llvm::toString(parsed.takeError()) << '\n';
+        return 2;
+    }
+    ClangTool tool(parsed->getCompilations(), parsed->getSourcePathList());
+    int status = tool.run(newFrontendActionFactory<Action>().get());
+    if (status)
+    {
+        llvm::errs() << "Parse/driver failure: inventory incomplete\n";
+        return 2;
+    }
+    std::queue<std::string> q;
+    std::map<std::string, std::pair<std::string, Edge>> parent;
+    for (auto &[id, n] : graph)
+    {
+        deduplicate(n.calls);
+        deduplicate(n.effects);
+        deduplicate(n.unknown);
+    }
+    for (const auto &[id, n] : graph)
+        for (const auto &e : n.effects)
+            llvm::outs() << "EFFECT-OWNER " << e.site << " " << n.name << " -> " << e.detail << '\n';
+    for (const auto &[id, n] : graph)
+        if (n.root)
+        {
+            q.push(id);
+            parent[id] = {"", {}};
+            llvm::outs() << "ROOT " << n.location << " " << n.name << '\n';
+        }
+    if (fail && q.empty())
+    {
+        llvm::errs() << "No local roots matched; inventory incomplete\n";
+        return 2;
+    }
+    unsigned findings = 0;
+    while (!q.empty())
+    {
+        auto id = q.front();
+        q.pop();
+        auto &n = graph[id];
+        auto report = [&](llvm::StringRef category, const Edge &e)
+        {
+            ++findings;
+            std::vector<Edge> path;
+            auto at = id;
+            while (!parent[at].first.empty())
+            {
+                path.push_back(parent[at].second);
+                at = parent[at].first;
+            }
+            std::reverse(path.begin(), path.end());
+            llvm::outs() << category << " " << e.site << " " << e.detail << " [root " << graph[at].name << "]\n";
+            for (auto &p : path)
+                llvm::outs() << "  via " << p.site << " " << p.detail << '\n';
+        };
+        for (auto &e : n.effects)
+            report("EFFECT", e);
+        for (auto &e : n.unknown)
+            report("UNKNOWN", e);
+        for (auto &e : n.calls)
+        {
+            auto found = graph.find(e.target);
+            if (found == graph.end() || found->second.location.empty())
+            {
+                report("UNKNOWN", {"", e.site, "opaque/unparsed: " + e.detail});
+                continue;
+            }
+            if (!parent.count(e.target))
+            {
+                parent[e.target] = {id, e};
+                q.push(e.target);
+            }
+        }
+    }
+    llvm::outs() << "SUMMARY functions=" << graph.size() << " reachable=" << parent.size() << " findings=" << findings << " (manual review required)\n";
+    return fail && findings ? 1 : 0;
+}

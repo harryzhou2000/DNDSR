@@ -101,3 +101,41 @@ of storage obtained from an arbitrary factory.
 3. An empty report covers only the recognized patterns. Continue to retain
    owners, order releases, test failure paths and use dynamic access checks
    where required. No code is injected into the solver or its kernels.
+
+## Communication inventory (experimental)
+
+`dnds-communication-check` is a separate, offline advisory call-graph
+inventory for Plan 44. It merges Clang canonical declaration USRs across
+all translation units passed in one invocation; pass all defining TUs from
+one build configuration together. Use `-p <compile-database-directory>` and
+source paths, or compiler arguments after `--`. `--root-filter=<substring>`
+limits roots by qualified name. Definitions in Cauchy Discretization and
+Operators files seed roots by default; additionally mark specific entry points
+with `[[clang::annotate("dnds_local_operator")]]`. The default exits zero for
+findings; `--fail-on-findings` exits 1, and exits 2 if no roots match or a
+parse/driver failure occurs. `--annotated-only` disables the path-based roots.
+The [portable annotations](../../../src/DNDS/Core/CommunicationAnnotations.hpp)
+are empty in builds without Clang host annotations. They have no runtime effect.
+Declarations annotated `[[clang::annotate("dnds_communication_effect")]]`
+are also effects. `EFFECT-OWNER` lists recognized direct effects regardless
+of root reachability for ownership review.
+
+Direct calls, constructors and local-object destructors are traversed, including template instances and
+reachable non-system header definitions. It reports shortest discovered paths
+to recognized distributed operations, indirect and virtual calls, and calls
+whose definitions were not parsed. Local reductions are not classified as
+network operations by name. This is an initial discovery aid, not a coverage
+or ownership proof: review roots, overloads, queued callbacks, other destructor and
+implicit call edges, specializations, annotations, unmatched effects and every
+unknown manually. Local root parameter and result types, their immediate
+record fields, and root method fields are checked for known distributed
+capabilities and callback types. Canonical types and typedef spelling chains
+are inspected: an MPI handle represented as `int` is identified by its typedef,
+not by treating every `int` as a handle. The known type-name list is not a
+complete type system, and may produce false positives. Direct rank and size
+queries are not reported as communication effects. Lambda execution and
+virtual dispatch are unknown until reviewed. Local-object and bound temporary
+destructors are linked where Clang exposes them. It does not yet infer callback
+registration, all destructor execution, privileged ownership or an inverse inventory of
+unrecognized effects. Analyze each CPU/CUDA host configuration separately and reconcile
+commands, parse failures and missing TUs before accepting results.
