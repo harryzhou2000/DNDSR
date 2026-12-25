@@ -33,17 +33,41 @@ namespace DNDS::Cauchy
         /// conversion/neighborhood operations for this immutable publication.
         bool inactiveInitialized = false;
         explicit LimitedVRWorkspace(const Data &data, const EquationDofs &state);
-        /// Means have a current halo. Gradients and BC values are queued before
-        /// this call on compute; target,alpha are frozen until the next Build. History
-        /// mutation is explicit here and must be backed up by the domain driver.
-        /// One schedule serves CPU inline/workers and CUDA; backend dispatch
-        /// occurs at individual retained-operand wrappers. Return is completed.
-        void Build(const Data &data, const EquationDofs &state, const std::vector<CFV::FVField> &gradients,
-                   const CFV::FVField &rawFlowGradient, bool newStage,
-                   Runtime::Array<real> &previous,
-                   std::vector<Runtime::TransferBinding> &gradientHalo,
-                   Runtime::EagerEngine &engine,
-                   const Runtime::ExecutionStream &compute,
-                   const Runtime::ExecutionStream &communication);
+        /// Operand leases for one local limiter evaluation. Only the outer
+        /// controller orders exchanges, swaps gate generations and retires
+        /// the shared status boundary. All methods here queue local work.
+        struct Pass
+        {
+            const Data &data;
+            const EquationDofs &state;
+            const std::vector<CFV::FVField> &gradients;
+            const CFV::FVField &rawFlowGradient;
+            Runtime::Array<real> &previous;
+            Runtime::EagerEngine &engine;
+            Runtime::ExecutionStream stream;
+            bool newStage;
+            std::shared_ptr<FiniteVolumeStencilStorage::ReadAccess> stencil;
+            std::shared_ptr<CFV::FiniteVolumeRead> metrics;
+            bool refreshWeak = false;
+            CFV::LimitedVRSettings seedSettings;
+            int pressureLayers = 0, contactLayers = 0, weakLayers = 0;
+            int CorrectionLayers() const { return std::max({pressureLayers, contactLayers, weakLayers}); }
+            int Layers() const { return CorrectionLayers() + seedSettings.neighborLayers; }
+            bool NeedsBranches() const { return pressureLayers || contactLayers; }
+            CFV::LimitedVRTemporalUpdate Temporal() const
+            {
+                return {seedSettings.alphaUpdateRelaxation, seedSettings.weakAlphaUpdateRelaxation,
+                        seedSettings.weakAlphaDecayRetention, newStage, refreshWeak};
+            }
+        };
+        void Prepare(Pass &);
+        void PrepareScalars(const Pass &);
+        void Sample(const Pass &, CFV::ReconstructionRegion);
+        void Gather(const Pass &);
+        void Seed(const Pass &, CFV::ReconstructionRegion);
+        void Merge(const Pass &);
+        void Propagate(const Pass &, int layer, CFV::ReconstructionRegion);
+        void Publish(const Pass &);
+        void Accumulate(const Pass &, const Runtime::Array<NumericalStatus> &);
     };
 }

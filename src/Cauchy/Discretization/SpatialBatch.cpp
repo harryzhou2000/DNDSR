@@ -6,6 +6,14 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
 
+    int SpatialBatch::LimiterLayers(const NumericsSettings &numerics)
+    {
+        if (numerics.limiter != "LVR")
+            return -1;
+        const auto &s = numerics.limitedVR;
+        return s.neighborLayers + std::max({1, s.contactLayers, s.weakAlphaMax > 0 ? s.weakHaloLayers : 0});
+    }
+
     SpatialBatch::SpatialBatch(std::shared_ptr<R::CommunicationContext> control, RankExecution &rank,
                                const DomainPlacement &placement, const SimulationConfig &config,
                                std::vector<index> components)
@@ -33,6 +41,7 @@ namespace DNDS::Cauchy
             sweeps.push_back({2, members});
             if (n.reconstruction != "variational")
                 continue;
+            _limiterLayers = std::max(_limiterLayers, LimiterLayers(n));
             _sweeps = std::max(_sweeps, int(n.reconstructionIterations));
             if (n.limiter == "WBAP")
                 _orders = std::max(_orders, int(n.cfv.maxOrder));
@@ -58,6 +67,7 @@ namespace DNDS::Cauchy
         : _control(plan.Metrics().Communication()), _transfers(_control->WithPreflight(plan.Settings().CheckTransferBatch())), _rank(rank), _domains{0}, _ditr(true)
     {
         const auto &n = plan.Settings().numerics;
+        _limiterLayers = LimiterLayers(n);
         _sweeps = n.reconstruction == "variational" ? n.reconstructionIterations : 0;
         _orders = _sweeps && n.limiter == "WBAP" ? n.cfv.maxOrder : 0;
         _measureSweeps.resize(_sweeps);

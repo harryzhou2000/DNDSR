@@ -716,15 +716,18 @@ namespace DNDS::Cauchy
                     work.EndQueuedPhase(engine, stream, timing);
                 }
             }
-            if (work.limitedVR && !observation)
-            {
-                DNDS_check_throw_info(reconstruction.limitedVRHistory, "LVR reconstruction state has no history");
-                const auto flow = state.LocateBlock("flow");
-                work.limitedVR->Build(*_data, state, work.directGradients, *work.fields[flow.physicalField].gradient,
-                                      reconstruction.newLimitedVRStage, *reconstruction.limitedVRHistory,
-                                      work.directGradientHalo, engine, stream, communication);
-                reconstruction.newLimitedVRStage = false;
-            }
+        }
+
+        std::optional<LimitedVRWorkspace::Pass> limiter;
+        void PrepareLimitedVR()
+        {
+            if (!work.limitedVR || observation)
+                return;
+            DNDS_check_throw_info(reconstruction.limitedVRHistory, "LVR reconstruction state has no history");
+            const auto flow = state.LocateBlock("flow");
+            limiter.emplace(LimitedVRWorkspace::Pass{*_data, state, work.directGradients, *work.fields[flow.physicalField].gradient,
+                                                     *reconstruction.limitedVRHistory, engine, stream, reconstruction.newLimitedVRStage});
+            work.limitedVR->Prepare(*limiter);
         }
 
         bool Sweeping(int iteration) const { return variational && !converged && iteration < sweeps; }
@@ -1075,6 +1078,86 @@ namespace DNDS::Cauchy
         halos.Consume(schedule, compute);
         for (auto &f : frames)
             f->FinishGradient();
+
+        // Different gate widths, correction counts and stage-local weak
+        // refresh choices may coexist. Only the shared controller interprets
+        // the transfer roles. Inactive passes skip local kernels and bindings.
+        const int layers = batch ? batch->_limiterLayers : frames.front()->work.limitedVR && !frames.front()->observation ? LimiterLayers(frames.front()->numerics)
+                                                                                                                          : -1;
+        if (layers >= 0)
+        {
+            using Region = CFV::ReconstructionRegion;
+            control.LocalStage([&]
+                               {
+                for (auto &f : frames)
+                {
+                    f->PrepareLimitedVR();
+                    if (f->limiter)
+                    {
+                        DNDS_check_throw_info(f->limiter->Layers() <= layers, "inconsistent LVR layer schedule");
+                        halos.Add(f->work.directGradientHalo);
+                    }
+                } });
+            halos.Post(admission, engine, compute, communication);
+            for (auto &f : frames)
+                if (const auto &pass = f->limiter)
+                {
+                    auto &limiter = *f->work.limitedVR;
+                    limiter.PrepareScalars(*pass);
+                    if (f->overlap)
+                        limiter.Sample(*pass, Region::Core);
+                }
+            halos.Consume(schedule, compute);
+            for (auto &f : frames)
+                if (const auto &pass = f->limiter)
+                {
+                    auto &limiter = *f->work.limitedVR;
+                    limiter.Sample(*pass, f->rest);
+                    limiter.Gather(*pass);
+                    if (pass->NeedsBranches())
+                        halos.Add(limiter.branchHalo);
+                }
+            halos.Post(admission, engine, compute, communication);
+            for (auto &f : frames)
+                if (const auto &pass = f->limiter; pass && (!pass->NeedsBranches() || f->overlap))
+                    f->work.limitedVR->Seed(*pass, pass->NeedsBranches() ? Region::Core : Region::All);
+            halos.Consume(schedule, compute);
+            for (auto &f : frames)
+                if (const auto &pass = f->limiter)
+                {
+                    if (pass->NeedsBranches())
+                        f->work.limitedVR->Seed(*pass, f->rest);
+                    f->work.limitedVR->Merge(*pass);
+                }
+            for (int layer = 0; layer < layers; ++layer)
+            {
+                for (auto &f : frames)
+                    if (f->limiter && layer < f->limiter->Layers())
+                    {
+                        auto &limiter = *f->work.limitedVR;
+                        halos.Add(layer % 2 ? limiter.temporaryHalo : limiter.seedHalo);
+                    }
+                halos.Post(admission, engine, compute, communication);
+                for (auto &f : frames)
+                    if (f->limiter && layer < f->limiter->Layers() && f->overlap)
+                        f->work.limitedVR->Propagate(*f->limiter, layer, Region::Core);
+                halos.Consume(schedule, compute);
+                for (auto &f : frames)
+                    if (f->limiter && layer < f->limiter->Layers())
+                        f->work.limitedVR->Propagate(*f->limiter, layer, f->rest);
+            }
+            control.LocalStage([&]
+                               {
+                if (std::any_of(frames.begin(), frames.end(), [](const auto &f){return bool(f->limiter);}))
+                    schedule.Join();
+                for(auto &f: frames)
+                    if(f->limiter)
+                    {
+                        f->work.limitedVR->Publish(*f->limiter);
+                        f->reconstruction.newLimitedVRStage = false;
+                        f->limiter.reset();
+                    } });
+        }
 
         // A converged domain stays available to later phases but stops
         // issuing sweeps. Nonmembers still enter checked batch agreements.

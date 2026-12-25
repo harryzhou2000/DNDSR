@@ -51,6 +51,8 @@ namespace DNDS::Cauchy
         RankExecution &_rank;
         std::vector<index> _domains;
         int _sweeps = 0, _orders = 0;
+        int _limiterLayers = -1;
+        static int LimiterLayers(const NumericsSettings &);
         std::vector<bool> _measureSweeps;
         std::unique_ptr<PackedSums> _sweepSums, _residualSums;
         bool _ditr;

@@ -1,6 +1,5 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
-#include "Cauchy/Core/OperatorSchedule.hpp"
 #include "Cauchy/Discretization/LimitedVRInternal.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumeLimitedVRKernels.hpp"
 #include "Cauchy/Discretization/CUDA/FiniteVolumeLimitedVRKernels.hpp"
@@ -27,19 +26,17 @@ namespace DNDS::Cauchy
         }
     }
 
-    void FiniteVolume::LimitedVRWorkspace::Build(const Data &data, const EquationDofs &state, const std::vector<CFV::FVField> &gradients,
-                                                 const CFV::FVField &rawFlowGradient, bool newStage,
-                                                 R::Array<real> &previous,
-                                                 std::vector<R::TransferBinding> &gradientHalo,
-                                                 R::EagerEngine &engine,
-                                                 const R::ExecutionStream &stream,
-                                                 const R::ExecutionStream &communication)
+    void FiniteVolume::LimitedVRWorkspace::Prepare(Pass &p)
     {
-        const auto &geometry = *data.limitedVRGeometry;
+        auto &engine = p.engine;
+        const auto &stream = p.stream;
+        const auto &data = p.data;
+        const auto &state = p.state;
+        auto &previous = p.previous;
+        const bool newStage = p.newStage;
         const auto &settings = data.settings.numerics.limitedVR;
         const auto flow = state.LocateBlock("flow");
         const auto &mean = state.PhysicalField(flow.physicalField);
-        const auto &gradient = gradients[flow.physicalField];
         const bool refreshWeak = settings.weakAlphaMax > 0 && (!settings.weakFreezeWithinImplicitStage || newStage);
         auto seedSettings = settings;
         if (!refreshWeak)
@@ -48,37 +45,24 @@ namespace DNDS::Cauchy
         if (!refreshWeak)
             parameters.weakAlphaMax = 0;
         const auto gateWidth = settings.GateWidth();
-        const auto &gas = data.equation.Gas();
-        const auto bounds = data.FixedFlowThermalBounds();
-        const auto placement = data.metrics.Device();
+        const auto placement = p.data.metrics.Device();
         const bool cuda = placement != R::Device::Host();
-        const bool overlap = data.settings.execution.overlap;
-        const int dimension = data.metrics.Dimension();
         // The immutable shared publication pins topology, metric fields and
         // compact periodic maps through all CPU worker/device submissions.
-        const auto stencil = std::make_shared<FiniteVolumeStencilStorage::ReadAccess>(data.stencil.Read({placement, nullptr}));
-        const auto metrics = std::make_shared<CFV::FiniteVolumeRead>(data.metrics.AcquireRead(stream.Context()));
-        // Admission belongs before queued kernels and matched transfers. A
-        // retained external history reader is a local access error, not a
-        // numerical worker failure that should poison an otherwise reusable
-        // checked-test stream or let peers enter another transfer generation.
-        // Production LocalStage still aborts on failure; only coordinated UTs
-        // may catch this rejection. The domain session and caller's exclusive
-        // mutation contract exclude new external accesses after admission,
-        // just as for the other FV output buffers.
-        data.metrics.Communication()->LocalStage([&]
-                                                 {
-            DNDS_check_throw_info(engine.Owns(stream) && engine.Owns(communication) &&
-                                      stream.Context().device == placement && communication.Context().device == placement &&
-                                      mean.Device() == placement && previous.GetDevice() == placement,
-                                  "LVR stream or field placement differs");
-            if (cuda)
-                DNDS_check_throw_info(mean.Owned().Layout().Kind() == R::RowLayoutKind::Table &&
-                                          mean.Ghost().Layout().Kind() == R::RowLayoutKind::Table,
-                                      "CUDA LVR requires combined AoS");
-            auto probe = previous.Write({placement, nullptr});
-            probe.CancelUnmodified(); });
-        OperatorSchedule schedule(engine, stream, communication, overlap);
+        p.stencil = std::make_shared<FiniteVolumeStencilStorage::ReadAccess>(data.stencil.Read({placement, nullptr}));
+        const auto &metrics = p.metrics = std::make_shared<CFV::FiniteVolumeRead>(data.metrics.AcquireRead(stream.Context()));
+
+        // Admit the entire history set before any new halo can be posted.
+        DNDS_check_throw_info(engine.Owns(stream) &&
+                                  stream.Context().device == placement &&
+                                  mean.Device() == placement && previous.GetDevice() == placement,
+                              "LVR stream or field placement differs");
+        if (cuda)
+            DNDS_check_throw_info(mean.Owned().Layout().Kind() == R::RowLayoutKind::Table &&
+                                      mean.Ghost().Layout().Kind() == R::RowLayoutKind::Table,
+                                  "CUDA LVR requires combined AoS");
+        auto probe = previous.Write({placement, nullptr});
+        probe.CancelUnmodified();
         // CFV holds inactive destinations. These private buffers belong to one
         // immutable workspace publication, so initialize their inactive rows
         // once; no repeated zero pass is needed on subsequent Build calls.
@@ -135,15 +119,40 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(false, "CUDA LVR is not built");
 #endif
         }
-        const auto accumulateStatus = [&](const R::Array<NumericalStatus> &rows)
-        {
+        const bool correctPressure = parameters.pressureCorrection && settings.alphaMax > 0;
+        const bool correctContact = parameters.contactCorrection && settings.contactAlphaMax > 0;
+        p.refreshWeak = refreshWeak;
+        p.seedSettings = seedSettings;
+        p.pressureLayers = correctPressure ? 1 : 0;
+        p.contactLayers = correctContact ? settings.contactLayers : 0;
+        p.weakLayers = refreshWeak ? settings.weakHaloLayers - int(parameters.weakFirstMaximum) : 0;
+    }
+
+    void FiniteVolume::LimitedVRWorkspace::Accumulate(const Pass &p, const R::Array<NumericalStatus> &rows)
+    {
 #ifdef DNDS_USE_CUDA
-            if (cuda)
-                R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto rows, auto partial, auto result)
-                                { CUDA::ReduceNumericalStatus(context, rows, result.ConstView(), partial, result); }, R::ReadAs<R::FixedRows<1>>(rows), R::WriteAs<R::FixedRows<1>>(device->partialStatus), R::ReadWriteAs<R::FixedRows<1>>(device->resultStatus));
+        auto &engine = p.engine;
+        const auto &stream = p.stream;
+        if (p.data.metrics.Device() != R::Device::Host())
+            R::SubmitArrays(engine, stream, [](R::ExecutionContext context, auto rows, auto partial, auto result)
+                            { CUDA::ReduceNumericalStatus(context, rows, result.ConstView(), partial, result); }, R::ReadAs<R::FixedRows<1>>(rows), R::WriteAs<R::FixedRows<1>>(device->partialStatus), R::ReadWriteAs<R::FixedRows<1>>(device->resultStatus));
 #endif
-        };
-        auto gradientOperations = schedule.BeginAfterCompute(gradientHalo);
+    }
+
+    void FiniteVolume::LimitedVRWorkspace::PrepareScalars(const Pass &p)
+    {
+        auto &engine = p.engine;
+        const auto &stream = p.stream;
+        const auto &data = p.data;
+        const auto &state = p.state;
+        const auto placement = p.data.metrics.Device();
+        const bool cuda = placement != R::Device::Host();
+        const auto &metrics = p.metrics;
+        const auto &gradients = p.gradients;
+        const auto gateWidth = p.seedSettings.GateWidth();
+        const auto flow = state.LocateBlock("flow");
+        const auto &mean = state.PhysicalField(flow.physicalField);
+        const auto &gas = data.equation.Gas();
         auto &ownedStatus = cuda ? device->ownedStatus : emptyStatus;
         auto &ghostStatus = cuda ? device->ghostStatus : emptyStatus;
         const auto fill = [&](bool ghost)
@@ -161,7 +170,7 @@ namespace DNDS::Cauchy
                                                           CUDA::PrepareLVRScalars(context, cells, AoS(means), AoS(output), gas, first, offset, status);
 #endif
                                                   }); }, R::ReadAs<R::UniformTableRows>(values), R::WriteAs<R::UniformTableRows>(out), R::WriteAs<R::FixedRows<1>>(status));
-            accumulateStatus(status);
+            Accumulate(p, status);
         };
         fill(false);
         fill(true);
@@ -174,38 +183,67 @@ namespace DNDS::Cauchy
             cpuSensors.emplace(R::RowLayout::Dense(faceCount, gateWidth));
             cpuSensors->SetName("Cauchy/LVR/faceSensors", DNDS_ALLOCATION_SITE());
         }
+    }
+
+    void FiniteVolume::LimitedVRWorkspace::Sample(const Pass &p, CFV::ReconstructionRegion region)
+    {
+        auto &engine = p.engine;
+        const auto &stream = p.stream;
+        const auto &data = p.data;
+        const auto &state = p.state;
+        const auto placement = p.data.metrics.Device();
+        const bool cuda = placement != R::Device::Host();
+        const auto &stencil = p.stencil;
+        const auto &gradients = p.gradients;
+        const auto &rawFlowGradient = p.rawFlowGradient;
+        const bool refreshWeak = p.refreshWeak;
+        auto parameters = CFV::LimitedVRKernelParameters::FromSettings(p.seedSettings);
+        if (!refreshWeak)
+            parameters.weakAlphaMax = 0;
+        const auto flow = state.LocateBlock("flow");
+        const auto &mean = state.PhysicalField(flow.physicalField);
+        const auto &gradient = gradients[flow.physicalField];
+        const auto &gas = data.equation.Gas();
+        const auto bounds = data.FixedFlowThermalBounds();
+        const int dimension = data.metrics.Dimension();
+        const index faceCount = data.stencil.stencilFaces.RowCount();
         auto &sensors = cuda ? device->sensors : *cpuSensors;
         auto &faceStatus = cuda ? device->faceStatus : emptyStatus;
         const R::Array<real> empty(R::RowLayout::Dense(0, 1), placement);
-        const auto sample = [&](CFV::ReconstructionRegion region)
-        {
-            const bool core = region == CFV::ReconstructionRegion::Core;
-            const bool all = region == CFV::ReconstructionRegion::All;
-            const auto selection = all ? R::RowSelectionShape::AllRows(faceCount)
-                                       : data.stencil.auxiliaryRegions[size_t(core ? AuxiliaryRegion::Core : AuxiliaryRegion::Dependent)].faces;
-            R::SubmitArrays(engine, stream, [stencil, dimension, first = flow.firstComponent, gas, bounds, parameters, selection, all, core](R::ExecutionContext context, auto own, auto ghost, auto gradOwn, auto gradGhost, auto rawOwn, auto rawGhost, auto output, auto status)
-                            {
-                                const auto rows = stencil->VisitTyped([&](const auto &view)
-                                                                      { return LocalRowSelection{selection, all ? decltype(view.auxiliaryCoreFaces){} : (core ? view.auxiliaryCoreFaces : view.auxiliaryDependentFaces)}; });
-                                if (context.device == R::Device::Host())
-                                    stencil->VisitTyped([&](const auto &view)
-                                                        { RequireNumericalSuccess(CPU::BuildLVRFaceSensors(view, {own, ghost}, {gradOwn, gradGhost}, {rawOwn, rawGhost},
-                                                                                                           dimension, first, gas, bounds, parameters, output, rows),
-                                                                                  "BuildLVRFaceSensors"); });
+        const bool core = region == CFV::ReconstructionRegion::Core;
+        const bool all = region == CFV::ReconstructionRegion::All;
+        const auto selection = all ? R::RowSelectionShape::AllRows(faceCount)
+                                   : data.stencil.auxiliaryRegions[size_t(core ? AuxiliaryRegion::Core : AuxiliaryRegion::Dependent)].faces;
+        R::SubmitArrays(engine, stream, [stencil, dimension, first = flow.firstComponent, gas, bounds, parameters, selection, all, core](R::ExecutionContext context, auto own, auto ghost, auto gradOwn, auto gradGhost, auto rawOwn, auto rawGhost, auto output, auto status)
+                        {
+                            const auto rows = stencil->VisitTyped([&](const auto &view)
+                                                                  { return LocalRowSelection{selection, all ? decltype(view.auxiliaryCoreFaces){} : (core ? view.auxiliaryCoreFaces : view.auxiliaryDependentFaces)}; });
+                            if (context.device == R::Device::Host())
+                                stencil->VisitTyped([&](const auto &view)
+                                                    { RequireNumericalSuccess(CPU::BuildLVRFaceSensors(view, {own, ghost}, {gradOwn, gradGhost}, {rawOwn, rawGhost},
+                                                                                                       dimension, first, gas, bounds, parameters, output, rows),
+                                                                              "BuildLVRFaceSensors"); });
 #ifdef DNDS_USE_CUDA
-                                else
-                                    stencil->VisitKernelDescriptor([&](const auto &descriptor)
-                                                                   { CUDA::BuildLVRFaceSensors(context, descriptor, {AoS(own), AoS(ghost)},
-                                                                                               {AoS(gradOwn), AoS(gradGhost)}, {AoS(rawOwn), AoS(rawGhost)}, dimension, first, gas, bounds, parameters, AoS(output), status, rows); });
+                            else
+                                stencil->VisitKernelDescriptor([&](const auto &descriptor)
+                                                               { CUDA::BuildLVRFaceSensors(context, descriptor, {AoS(own), AoS(ghost)},
+                                                                                           {AoS(gradOwn), AoS(gradGhost)}, {AoS(rawOwn), AoS(rawGhost)}, dimension, first, gas, bounds, parameters, AoS(output), status, rows); });
 #endif
-                            },
-                            R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(core ? empty : mean.Ghost()), R::ReadAs<R::UniformTableRows>(gradient.Owned()), R::ReadAs<R::UniformTableRows>(core ? empty : gradient.Ghost()), R::ReadAs<R::UniformTableRows>(refreshWeak ? rawFlowGradient.Owned() : empty), R::ReadAs<R::UniformTableRows>(refreshWeak && !core ? rawFlowGradient.Ghost() : empty), R::ReadWriteAs<R::UniformTableRows>(sensors), R::ReadWriteAs<R::FixedRows<1>>(faceStatus));
-        };
-        if (overlap)
-            sample(CFV::ReconstructionRegion::Core);
-        schedule.Await(gradientOperations);
-        sample(schedule.DependentRegion());
-        accumulateStatus(faceStatus);
+                        },
+                        R::ReadAs<R::UniformTableRows>(mean.Owned()), R::ReadAs<R::UniformTableRows>(core ? empty : mean.Ghost()), R::ReadAs<R::UniformTableRows>(gradient.Owned()), R::ReadAs<R::UniformTableRows>(core ? empty : gradient.Ghost()), R::ReadAs<R::UniformTableRows>(refreshWeak ? rawFlowGradient.Owned() : empty), R::ReadAs<R::UniformTableRows>(refreshWeak && !core ? rawFlowGradient.Ghost() : empty), R::ReadWriteAs<R::UniformTableRows>(sensors), R::ReadWriteAs<R::FixedRows<1>>(faceStatus));
+    }
+
+    void FiniteVolume::LimitedVRWorkspace::Gather(const Pass &p)
+    {
+        auto &engine = p.engine;
+        const auto &stream = p.stream;
+        const auto placement = p.data.metrics.Device();
+        const bool cuda = placement != R::Device::Host();
+        const auto &stencil = p.stencil;
+        auto &ownedStatus = cuda ? device->ownedStatus : emptyStatus;
+        auto &sensors = cuda ? device->sensors : *cpuSensors;
+        auto &faceStatus = cuda ? device->faceStatus : emptyStatus;
+        Accumulate(p, faceStatus);
         R::SubmitArrays(engine, stream, [stencil](R::ExecutionContext context, auto sensors, auto faceStatus, auto branches, auto base, auto status)
                         {
                             if (context.device == R::Device::Host())
@@ -219,54 +257,22 @@ namespace DNDS::Cauchy
 #endif
                         },
                         R::ReadAs<R::UniformTableRows>(sensors), R::ReadAs<R::FixedRows<1>>(faceStatus), R::WriteAs<R::UniformTableRows>(branches.Owned()), R::WriteAs<R::FixedRows<2>>(base), R::WriteAs<R::FixedRows<1>>(ownedStatus));
-        accumulateStatus(ownedStatus);
-        const bool correctPressure = parameters.pressureCorrection && settings.alphaMax > 0;
-        const bool correctContact = parameters.contactCorrection && settings.contactAlphaMax > 0;
-        const auto buildSeeds = [&](CFV::ReconstructionRegion region)
-        {
-            geometry.gates.BuildExtremumSeeds(engine, stream, scalars, branches, previous, seeds, seedSettings, region);
-        };
-        if (correctPressure || correctContact)
-        {
-            auto transfer = schedule.BeginAfterCompute(branchHalo);
-            if (overlap)
-                buildSeeds(CFV::ReconstructionRegion::Core);
-            schedule.Await(transfer);
-            buildSeeds(schedule.DependentRegion());
-        }
-        else
-            buildSeeds(CFV::ReconstructionRegion::All);
-        CFV::FVField *gates = &seeds;
-        CFV::FVField *scratch = &temporary;
-        auto *gateHalo = &seedHalo;
-        auto *scratchHalo = &temporaryHalo;
-        const std::array<real, 4> caps{settings.alphaMax, settings.contactAlphaMax, 1, settings.weakAlphaMax};
-        const CFV::LimitedVRTemporalUpdate temporal{settings.alphaUpdateRelaxation, settings.weakAlphaUpdateRelaxation,
-                                                    settings.weakAlphaDecayRetention, newStage, refreshWeak};
-        const auto maximum = [&](std::array<bool, 4> active, bool excludeBoundary, bool saturated,
-                                 unsigned mergeMask, bool publish = false)
-        {
-            auto transfer = schedule.BeginAfterCompute(*gateHalo);
-            const auto update = [&](CFV::ReconstructionRegion region)
-            {
-                if (publish)
-                    geometry.gates.PublishNeighborMaximum(engine, stream, *gates, active,
-                                                          excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask,
-                                                          previous, alpha, temporal);
-                else
-                    geometry.gates.NeighborMaximum(engine, stream, *gates, *scratch, active,
-                                                   excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask);
-            };
-            if (overlap)
-                update(CFV::ReconstructionRegion::Core);
-            schedule.Await(transfer);
-            update(schedule.DependentRegion());
-            if (!publish)
-            {
-                std::swap(gates, scratch);
-                std::swap(gateHalo, scratchHalo);
-            }
-        };
+        Accumulate(p, ownedStatus);
+    }
+
+    void FiniteVolume::LimitedVRWorkspace::Seed(const Pass &p, CFV::ReconstructionRegion region)
+    {
+        p.data.limitedVRGeometry->gates.BuildExtremumSeeds(p.engine, p.stream, scalars, branches, p.previous, seeds, p.seedSettings, region);
+    }
+
+    void FiniteVolume::LimitedVRWorkspace::Merge(const Pass &p)
+    {
+        auto &engine = p.engine;
+        const auto &stream = p.stream;
+        const auto &metrics = p.metrics;
+        auto *gates = &seeds;
+        const auto temporal = p.Temporal();
+        auto &previous = p.previous;
         const auto merge = [&](int column)
         {
             R::SubmitArrays(engine, stream, [column, metrics](R::ExecutionContext context, auto base, auto gates)
@@ -280,27 +286,11 @@ namespace DNDS::Cauchy
 #endif
                                                   }); }, R::ReadAs<R::FixedRows<2>>(base), R::ReadWriteAs<R::UniformTableRows>(gates->Owned()));
         };
-        const int pressureLayers = correctPressure ? 1 : 0;
-        const int contactLayers = correctContact ? settings.contactLayers : 0;
-        const int weakLayers = refreshWeak ? settings.weakHaloLayers - int(parameters.weakFirstMaximum) : 0;
-        if (!pressureLayers)
+        if (!p.pressureLayers)
             merge(0);
-        if (!contactLayers)
+        if (!p.contactLayers)
             merge(1);
-        const int correctionLayers = std::max({pressureLayers, contactLayers, weakLayers});
-        for (int layer = 0; layer < correctionLayers; ++layer)
-        {
-            const unsigned mergeMask = unsigned(layer + 1 == pressureLayers) |
-                                       (unsigned(layer + 1 == contactLayers) << 1);
-            // Weak propagation includes boundary-adjacent cells; pressure
-            // and contact corrections exclude them.
-            maximum({layer < pressureLayers, layer < contactLayers, false, layer < weakLayers}, true, false,
-                    mergeMask, settings.neighborLayers == 0 && layer + 1 == correctionLayers);
-        }
-        for (int layer = 0; layer < settings.neighborLayers; ++layer)
-            maximum({true, false, false, false}, false, settings.saturatedOnly, 0,
-                    layer + 1 == settings.neighborLayers);
-        if (settings.neighborLayers == 0 && correctionLayers == 0)
+        if (!p.Layers())
             R::SubmitArrays(engine, stream, [temporal, metrics](R::ExecutionContext context, auto gates, auto history, auto penalty)
                             { metrics->VisitCells([&](const auto &cells)
                                                   {
@@ -311,14 +301,42 @@ namespace DNDS::Cauchy
                                                           CUDA::PublishLVRPenalty(context, cells, AoS(gates), AoS(history), penalty, temporal);
 #endif
                                                   }); }, R::ReadAs<R::UniformTableRows>(gates->Owned()), R::ReadWriteAs<R::UniformTableRows>(previous), R::WriteAs<R::FixedRows<1>>(alpha));
-        // Synchronous compound-operator return. Fixed neighborhood layers use
-        // producer-prefix exchanges; no engine drain separates their kernels.
-        schedule.Join();
-        if (cuda)
+    }
+
+    void FiniteVolume::LimitedVRWorkspace::Propagate(const Pass &p, int layer, CFV::ReconstructionRegion region)
+    {
+        auto &engine = p.engine;
+        const auto &stream = p.stream;
+        const auto &geometry = *p.data.limitedVRGeometry;
+        const auto &settings = p.seedSettings;
+        auto &previous = p.previous;
+        auto *gates = layer % 2 ? &temporary : &seeds;
+        auto *scratch = layer % 2 ? &seeds : &temporary;
+        const bool correction = layer < p.CorrectionLayers();
+        const bool excludeBoundary = correction;
+        const bool saturated = !correction && settings.saturatedOnly;
+        const std::array<bool, 4> active{!correction || layer < p.pressureLayers, layer < p.contactLayers, false, layer < p.weakLayers};
+        const unsigned mergeMask = unsigned(layer + 1 == p.pressureLayers) | (unsigned(layer + 1 == p.contactLayers) << 1);
+        const bool publish = layer + 1 == p.Layers();
+        const auto temporal = p.Temporal();
+        const std::array<real, 4> caps{settings.alphaMax, settings.contactAlphaMax, 1, settings.weakAlphaMax};
+        if (publish)
+            geometry.gates.PublishNeighborMaximum(engine, stream, *gates, active,
+                                                  excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask,
+                                                  previous, alpha, temporal);
+        else
+            geometry.gates.NeighborMaximum(engine, stream, *gates, *scratch, active,
+                                           excludeBoundary, saturated, caps, region, mergeMask ? &base : nullptr, mergeMask);
+    }
+
+    void FiniteVolume::LimitedVRWorkspace::Publish(const Pass &p)
+    {
+        if (p.data.metrics.Device() != R::Device::Host())
         {
             const auto status = device->resultStatus.To(R::Device::Host());
             RequireNumericalSuccess(status.Read().View()(0, 0), "limited VR preparation");
         }
         inactiveInitialized = true;
     }
+
 }
