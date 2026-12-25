@@ -117,7 +117,7 @@ namespace DNDS::Cauchy
     }
     std::function<std::vector<real>()> NonlinearOperators::SubmitDefect(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                                         const EquationDofs &mean, const EquationDofs &residual, const EquationDofs &constant, EquationDofs &output,
-                                                                        real inverseDt, real rhsScale, SpanView<const uint8_t> active, int normOrder, bool measureNorm, std::shared_ptr<NonlinearNormSum> global, OptionalRef<IterationChecks> checks) const
+                                                                        real inverseDt, real rhsScale, SpanView<const uint8_t> active, int normOrder, bool measureNorm, std::shared_ptr<LocalNorm> partialNorm, OptionalRef<IterationChecks> checks) const
     {
         _data->Check(engine, stream, mean);
         _data->Check(engine, stream, residual);
@@ -157,7 +157,7 @@ namespace DNDS::Cauchy
         Unavailable device;
 #endif
         const bool continuity = measureNorm && accumulation == PhysicalAccumulationKind::ConstantDensityVelocityPressure;
-        auto observe = _data->SubmitReduction(engine, stream, mean.ComponentNumber() + continuity, std::move(inputs), std::move(outputs), std::move(host), std::move(device), std::move(global), checks);
+        auto observe = _data->SubmitReduction(engine, stream, mean.ComponentNumber() + continuity, std::move(inputs), std::move(outputs), std::move(host), std::move(device), std::move(partialNorm), checks);
         return [observe = std::move(observe)]
         { return observe().norms; };
     }
@@ -190,9 +190,11 @@ namespace DNDS::Cauchy
 #else
         Unavailable device;
 #endif
-        auto observe = _data->SubmitReduction(engine, stream, 1, std::move(reads), {}, std::move(host), std::move(device), std::move(global));
-        return [observe = std::move(observe)]
-        { return observe().norms; };
+        auto observe = _data->SubmitReduction(engine, stream, 1, std::move(reads), {}, std::move(host), std::move(device), global ? global->Partial() : nullptr);
+        if (global)
+            global->Submit(engine, stream);
+        return [observe = std::move(observe), global]
+        { if (global) global->Publish(); return observe().norms; };
     }
     real NonlinearOperators::PressureMean(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
     {
@@ -257,7 +259,13 @@ namespace DNDS::Cauchy
 #else
         Unavailable device;
 #endif
-        return _data->SubmitReduction(engine, stream, mean.ComponentNumber(), std::move(inputs), {}, std::move(host), std::move(device), std::move(global))().norms;
+        auto read = _data->SubmitReduction(engine, stream, mean.ComponentNumber(), std::move(inputs), {}, std::move(host), std::move(device), global ? global->Partial() : nullptr);
+        if (global)
+        {
+            global->Submit(engine, stream);
+            global->Publish();
+        }
+        return read().norms;
     }
     std::vector<real> NonlinearOperators::MeasureRateNorm(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                           const EquationDofs &rate, int normOrder, OptionalRef<const EquationDofs> reference,
@@ -267,7 +275,7 @@ namespace DNDS::Cauchy
     }
     std::function<std::vector<real>()> NonlinearOperators::SubmitRateNorm(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                                           const EquationDofs &rate, int normOrder, OptionalRef<const EquationDofs> reference,
-                                                                          OptionalRef<const EquationDofs> rawACMRate, std::shared_ptr<NonlinearNormSum> global) const
+                                                                          OptionalRef<const EquationDofs> rawACMRate, std::shared_ptr<LocalNorm> partialNorm) const
     {
         _data->Check(engine, stream, rate);
         if (reference)
@@ -311,7 +319,7 @@ namespace DNDS::Cauchy
 #else
         Unavailable device;
 #endif
-        auto observe = _data->SubmitReduction(engine, stream, rate.ComponentNumber() + bool(raw), std::move(inputs), {}, std::move(host), std::move(device), std::move(global));
+        auto observe = _data->SubmitReduction(engine, stream, rate.ComponentNumber() + bool(raw), std::move(inputs), {}, std::move(host), std::move(device), std::move(partialNorm));
         return [observe = std::move(observe)]
         { return observe().norms; };
     }

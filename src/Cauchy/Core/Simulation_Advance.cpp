@@ -247,6 +247,7 @@ namespace DNDS::Cauchy
                     _overset.stageGraphs += description.coupledStages;
                 }
                 NonlinearSolveGroup group;
+                group.spatial = _spatialBatch.get();
                 group.rankLinear = _rankLinear.get();
                 group.communication = _placement.ControlContext();
                 group.reductions = &_controlReductions;

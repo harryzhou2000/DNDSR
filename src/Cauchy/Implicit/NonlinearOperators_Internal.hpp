@@ -84,7 +84,7 @@ namespace DNDS::Cauchy
         template <class Host, class Device>
         std::function<NonlinearOperatorDetail::Result()> SubmitReduction(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
                                                                          index components, NonlinearOperatorDetail::Inputs inputs, NonlinearOperatorDetail::Outputs outputs,
-                                                                         Host host, Device device, std::shared_ptr<NonlinearNormSum> global = {}, OptionalRef<IterationChecks> checks = {}, IterationPhase phase = IterationPhase::Defect, bool reduceAlpha = false)
+                                                                         Host host, Device device, std::shared_ptr<LocalNorm> partialNorm = {}, OptionalRef<IterationChecks> checks = {}, IterationPhase phase = IterationPhase::Defect, bool reduceAlpha = false)
         {
             namespace R = Runtime;
             using namespace NonlinearOperatorDetail;
@@ -103,14 +103,14 @@ namespace DNDS::Cauchy
                     return []
                     { return Result{}; };
                 }
-                if (global)
+                if (partialNorm)
                 {
                     R::SubmitArrays(engine, stream, [retained](auto, auto dst)
-                                    { std::copy(retained->norms.begin(), retained->norms.end(), dst.Row(0)); }, R::Write(global->Local()));
-                    global->Submit(engine, stream);
-                    return [retained, global]
+                                    { std::copy(retained->norms.begin(), retained->norms.end(), dst.Row(0)); }, R::Write(partialNorm->Local()));
+
+                    return [retained, partialNorm]
                     {
-                        retained->norms = global->Observe();
+                        retained->norms = partialNorm->Read();
                         RequireNumericalSuccess(retained->status, "nonlinear norm");
                         return std::move(*retained);
                     };
@@ -138,21 +138,21 @@ namespace DNDS::Cauchy
                 return []
                 { return Result{}; };
             }
-            if (global)
+            if (partialNorm)
             {
                 R::SubmitArrayBatch(engine, stream, [device = std::move(device)](R::ExecutionContext where, auto input, auto output, auto scratch, auto value)
-                                    { device(where, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(global->deviceSummary)));
+                                    { device(where, input, output, scratch, value); }, std::move(inputs), std::move(outputs), std::make_tuple(R::WriteAs<R::FixedRows<1>>(partial), R::WriteAs<R::FixedRows<1>>(partialNorm->deviceSummary)));
                 static_assert(offsetof(CUDA::NonlinearSummary, norms) == 0);
-                auto destination = global->Local().Storage();
+                auto destination = partialNorm->Local().Storage();
                 DNDS_check_throw_info(destination.Bytes() <= sizeof(CUDA::NonlinearSummary::norms), "nonlinear norm exceeds summary capacity");
-                auto source = global->deviceSummary.Storage().Subspan(0, destination.Bytes());
+                auto source = partialNorm->deviceSummary.Storage().Subspan(0, destination.Bytes());
                 R::CopyAsync(engine, stream, source, destination);
-                global->Submit(engine, stream);
-                return [global]
+
+                return [partialNorm]
                 {
                     Result result;
-                    result.norms = global->Observe();
-                    auto host = global->deviceSummary.To(R::Device::Host());
+                    result.norms = partialNorm->Read();
+                    auto host = partialNorm->deviceSummary.To(R::Device::Host());
                     RequireNumericalSuccess(host.Read().View()(0, 0).status, "nonlinear norm");
                     return result;
                 };

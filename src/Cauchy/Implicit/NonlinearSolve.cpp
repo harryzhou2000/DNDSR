@@ -1,4 +1,5 @@
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
@@ -247,6 +248,7 @@ namespace DNDS::Cauchy
                               "nonlinear residual submission is out of order");
         auto &data = *_data;
         const NonlinearDetail::PhaseTimer timer(data.problem.control.profile, NonlinearProfile::Residual);
+        DNDS_check_throw_info(data.problem.evaluate, "this observation needs the simulation coordinator");
         data.problem.evaluate();
         if (data.problem.control.profile)
             ++data.problem.control.profile->residualEvaluations;
@@ -511,10 +513,39 @@ namespace DNDS::Cauchy
 
     void NonlinearSolveGroup::ObserveAll()
     {
-        // Each local domain owns its norm communicator. Submit in stable
-        // domain order so other domains can make progress during observation.
-        for (auto domain : domains)
-            domain.get().SubmitObservation();
+        if (spatial)
+        {
+            // The method defines the observation point even on a control
+            // rank with no local domain. DITR rates already exist at this
+            // point, whereas ordinary iterations first need a new RHS.
+            if (!spatial->DITR())
+            {
+                std::vector<SpatialResidual> inputs;
+                for (auto session : domains)
+                {
+                    auto &data = *session.get()._data;
+                    DNDS_check_throw_info(data.problem.spatialInput, "missing spatial residual input");
+                    inputs.push_back(data.problem.spatialInput());
+                }
+                spatial->EvaluateResiduals(inputs);
+            }
+            std::vector<LocalNormSlots> contributions(domains.size());
+            for (size_t i = 0; i < domains.size(); ++i)
+            {
+                auto &data = *domains[i].get()._data;
+                DNDS_check_throw_info(data.phase == NonlinearSession::Data::Phase::Observing && data.problem.produceNorms,
+                                      "missing or out-of-order norm producer");
+                const NonlinearDetail::PhaseTimer timer(data.problem.control.profile, NonlinearProfile::Residual);
+                data.problem.produceNorms(contributions[i]);
+                if (data.problem.control.profile)
+                    ++data.problem.control.profile->residualEvaluations;
+                data.phase = NonlinearSession::Data::Phase::AwaitObservation;
+            }
+            spatial->CombineResiduals(contributions);
+        }
+        else
+            for (auto domain : domains)
+                domain.get().SubmitObservation();
         for (auto domain : domains)
             domain.get().Observe();
     }
@@ -562,6 +593,19 @@ namespace DNDS::Cauchy
         } // Release workspace tickets before the new spatial rates are queued.
         for (NonlinearSession &session : domains)
             session.AdvanceStage(coupledStage);
+        if (spatial)
+        {
+            std::vector<SpatialResidual> inputs;
+            for (NonlinearSession &session : domains)
+            {
+                const auto &problem = session._data->problem;
+                DNDS_check_throw_info(problem.rateInput && problem.publishRate, "missing coupled rate binding");
+                inputs.push_back(problem.rateInput(coupledStage));
+            }
+            spatial->EvaluateResiduals(inputs);
+            for (NonlinearSession &session : domains)
+                session._data->problem.publishRate(coupledStage);
+        }
         FinishInterfaces();
     }
 
@@ -662,9 +706,10 @@ namespace DNDS::Cauchy
             policy.Solve(group);
     }
 
-    NonlinearIterationReport SolveNonlinear(NonlinearSession &session)
+    NonlinearIterationReport SolveNonlinear(NonlinearSession &session, SpatialBatch *observations)
     {
         NonlinearSolveGroup group;
+        group.spatial = observations;
         group.domains.emplace_back(session);
         SolveNonlinearGroup(group);
         return session.Report();

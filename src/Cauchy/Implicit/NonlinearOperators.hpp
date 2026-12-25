@@ -10,6 +10,7 @@ namespace DNDS::Cauchy
 {
     class FiniteVolume;
     class NonlinearNormSum;
+    class LocalNorm;
     class IterationChecks;
     struct NonlinearPseudoTimeControls
     {
@@ -90,7 +91,7 @@ namespace DNDS::Cauchy
         std::function<std::vector<real>()> SubmitDefect(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                                         const EquationDofs &mean, const EquationDofs &residual, const EquationDofs &constant,
                                                         EquationDofs &output, real inverseDt, real rhsScale, SpanView<const uint8_t> selection,
-                                                        int normOrder, bool measureNorm, std::shared_ptr<NonlinearNormSum> global = {}, OptionalRef<IterationChecks> checks = {}) const;
+                                                        int normOrder, bool measureNorm, std::shared_ptr<LocalNorm> partialNorm = {}, OptionalRef<IterationChecks> checks = {}) const;
         /// Raw sums of volume*abs(U_j), then volume. Component normalization
         /// and global agreement are deliberately separate from this operator.
         std::vector<real> MeasureMeanState(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, std::shared_ptr<NonlinearNormSum> global = {}) const;
@@ -104,7 +105,7 @@ namespace DNDS::Cauchy
                                           OptionalRef<const EquationDofs> rawACMRate = {}) const;
         std::function<std::vector<real>()> SubmitRateNorm(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                                           const EquationDofs &rate, int normOrder, OptionalRef<const EquationDofs> reference,
-                                                          OptionalRef<const EquationDofs> rawACMRate, std::shared_ptr<NonlinearNormSum> global) const;
+                                                          OptionalRef<const EquationDofs> rawACMRate, std::shared_ptr<LocalNorm> partialNorm) const;
         AlphaStatistics PreparePseudoTime(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                           const EquationDofs &mean, EquationDofs &defect, const Runtime::Array<real> &spectral,
                                           Runtime::Array<real> &inverse, OptionalRef<Runtime::Array<real>> alpha,

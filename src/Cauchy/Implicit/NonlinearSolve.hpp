@@ -6,6 +6,7 @@
 namespace DNDS::Cauchy
 {
     class RankLinearSystem;
+    class SpatialBatch;
     class NumericalReductions;
     /// Immutable setup values shared by prepared domain solve records. This is
     /// configuration, not a controller: no iteration or operator is executed.
@@ -85,6 +86,7 @@ namespace DNDS::Cauchy
     {
         std::vector<std::reference_wrapper<NonlinearSession>> domains;
         RankLinearSystem *rankLinear = nullptr;
+        SpatialBatch *spatial = nullptr;
         std::shared_ptr<Runtime::CommunicationContext> communication;
         /// Common prepared policy, also present on ranks with no local domain.
         /// Standalone callers may resolve it from their one local session.
@@ -138,7 +140,7 @@ namespace DNDS::Cauchy
     /// contains no shared nonlinear or coupled-stage iteration loop.
     void SolveNonlinearGroup(NonlinearSolveGroup &group);
     /// Standalone convenience using exactly the same policy with one domain.
-    NonlinearIterationReport SolveNonlinear(NonlinearSession &session);
+    NonlinearIterationReport SolveNonlinear(NonlinearSession &session, SpatialBatch *observations = nullptr);
     NonlinearIterationReport SolveNonlinear(const NonlinearSolveSetup &setup,
                                             int stage, NonlinearProblem problem);
 }

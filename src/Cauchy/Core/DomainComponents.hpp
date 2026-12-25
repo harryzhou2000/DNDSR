@@ -92,7 +92,6 @@ namespace DNDS::Cauchy
     /// by Domain/time-method storage; these callables are synchronous borrows.
     struct DomainCoupledStageOperator
     {
-        std::function<void(EquationDofs &, EquationDofs &, real, int stage, index iteration)> evaluate;
         std::function<NonlinearIterationReport(
             const ODE::CoupledStageEquation<EquationDofs> &,
             const EquationDofs &, real)>

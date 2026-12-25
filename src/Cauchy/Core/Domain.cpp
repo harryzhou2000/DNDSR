@@ -15,6 +15,7 @@
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -301,7 +302,10 @@ namespace DNDS::Cauchy
             PrepareGroup();
             if (auto session = PrepareGroupSolve())
             {
-                SolveNonlinear(*session);
+                std::optional<SpatialBatch> observations;
+                if (session->CoupledStageNumber() == 2)
+                    observations.emplace(*_execution.Context().Rank(), _problem.finiteVolume, _state.trial.ComponentNumber());
+                SolveNonlinear(*session, observations ? &*observations : nullptr);
                 if (auto result = FinishGroupSolve(*session); !result)
                     return result;
             }

@@ -3,6 +3,8 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/SpatialPublication.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Core/DomainPlacement.hpp"
+#include "Cauchy/Implicit/NonlinearNormSum.hpp"
 #include "Cauchy/Implicit/IterationChecks.hpp"
 #include "DNDS/Diagnostics/Timeline.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
@@ -737,11 +739,11 @@ namespace DNDS::Cauchy
             if (measure)
                 work.SubmitReconstructionNorm(engine, stream, reconstruction.WarmValues());
         }
-        void CommitSweep(int iteration)
+        void CommitSweep(int iteration, const SpanView<const real> sums)
         {
             if (measure)
             {
-                const auto norms = work.ReadReconstructionNorm();
+                const auto norms = sums.size() ? std::array<real, 2>{sums[0], sums[1]} : work.ReadReconstructionNorm();
                 work.relativeUpdate = std::sqrt(norms[0] / std::max(norms[1], real(1e-300)));
                 converged = work.relativeUpdate <= numerics.reconstructionTolerance;
             }
@@ -985,7 +987,7 @@ namespace DNDS::Cauchy
 
     void SpatialBatch::Run(const R::CommunicationContext &control, R::EagerEngine &engine,
                            const R::ExecutionStream &compute, const R::ExecutionStream &communication,
-                           const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly)
+                           const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly, SpatialBatch *batch, bool asynchronous)
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
         using Frame = FiniteVolume::SpatialFrame;
@@ -1091,11 +1093,24 @@ namespace DNDS::Cauchy
                     f->FinishSweep(iteration);
                     observe |= f->measure;
                 }
-            if (observe)
+            if (batch && batch->_sweepSums && batch->_measureSweeps[iteration])
+            {
+                std::vector<PackedSums::Contribution> parts;
+                for (size_t i = 0; i < frames.size(); ++i)
+                    if (frames[i]->Sweeping(iteration) && frames[i]->measure)
+                        parts.push_back({size_t(batch->_domains.at(i)), frames[i]->work.reconstructionNorm->result});
+                batch->_sweepSums->Combine(batch->_rank, parts);
+            }
+            else if (observe)
+            {
+                // Standalone FV has one local slot and a prepared one-domain binding.
+                DNDS_check_throw_info(!batch && frames.size() == 1, "unexpected sweep measure");
+                frames.front()->work.reconstructionNorm->global->Submit(engine, compute);
                 schedule.Join();
-            for (auto &f : frames)
-                if (f->Sweeping(iteration))
-                    f->CommitSweep(iteration);
+            }
+            for (size_t i = 0; i < frames.size(); ++i)
+                if (frames[i]->Sweeping(iteration))
+                    frames[i]->CommitSweep(iteration, batch && frames[i]->measure ? batch->_sweepSums->Read(batch->_domains.at(i)) : SpanView<const real>{});
         }
 
         for (auto &f : frames)
@@ -1149,7 +1164,7 @@ namespace DNDS::Cauchy
                                     { held->Publish(); });
             else
                 synchronous = true;
-        if (synchronous || requests.empty())
+        if (synchronous || (requests.empty() && !asynchronous))
             control.LocalStage([&]
                                {
                 // A synchronous public evaluation retires the full batch,
@@ -1160,25 +1175,29 @@ namespace DNDS::Cauchy
                         f->Publish(); });
     }
 
-    void SpatialBatch::PrepareDonors(const R::CommunicationContext &control, RankExecution &rank,
-                                     const std::vector<SpatialInput> &inputs, const SimulationConfig &config, bool reconstruct)
+    void SpatialBatch::PrepareDonors(const std::vector<SpatialInput> &inputs, bool reconstruct)
     {
-        int sweeps = 0, orders = 0;
-        for (const auto &domain : config.Domains())
-        {
-            const auto &numerics = domain.settings.numerics;
-            if (numerics.reconstruction == "variational")
-            {
-                sweeps = std::max(sweeps, int(numerics.reconstructionIterations));
-                if (numerics.limiter == "WBAP")
-                    orders = std::max(orders, int(numerics.cfv.maxOrder));
-            }
-        }
         std::vector<Request> requests;
         requests.reserve(inputs.size());
         for (const auto &input : inputs)
             requests.push_back({input});
-        Run(control, rank.Engine(), rank.Compute(), rank.Communication(), requests, sweeps, orders, !reconstruct);
+        DNDS_check_throw_info(inputs.size() == _domains.size(), "incomplete donor batch");
+        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, !reconstruct, this);
+    }
+
+    void SpatialBatch::EvaluateResiduals(const std::vector<SpatialResidual> &inputs)
+    {
+        DNDS_check_throw_info(inputs.size() == _domains.size(), "incomplete residual batch");
+        std::vector<std::optional<QueuedEvaluationDependency>> dependencies;
+        std::vector<Request> requests;
+        requests.reserve(inputs.size());
+        dependencies.reserve(inputs.size());
+        for (const auto &r : inputs)
+        {
+            auto &dependency = dependencies.emplace_back(r.context.AcquireEvaluationDependency());
+            requests.push_back({r.input, std::ref(r.residual), std::ref(r.auxiliary), dependency ? OptionalRef<const QueuedEvaluationDependency>(*dependency) : OptionalRef<const QueuedEvaluationDependency>{}, r.sourceDerivative, {}, std::ref(r.publication)});
+        }
+        Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, _sweeps, _orders, false, this, true);
     }
 
     void FiniteVolume::EvaluateImpl(EquationDofs &state,

@@ -10,6 +10,7 @@
 
 namespace DNDS::Cauchy
 {
+    class SpatialBatch;
     class InterfaceCoupling;
     class RankLinearSystem;
     class ConnectedPressureGauge;
@@ -97,7 +98,7 @@ namespace DNDS::Cauchy
         std::optional<PendingRedistribution> _pendingRedistribution;
         std::vector<std::vector<CFV::DerivedTransferRecord>> _redistributionRecords;
         void ApplyPendingRedistribution(std::vector<std::optional<NonlinearSession>> &sessions);
-        std::shared_ptr<Runtime::CommunicationContext> _spatialControl;
+        std::unique_ptr<SpatialBatch> _spatialBatch;
         /// Coordinate one donor phase over either the live domains or the
         /// unpublished replacement group. All simulation ranks participate.
         void PrepareDonors(std::vector<std::unique_ptr<Domain>> &domains, int slot, bool reconstruct, real time);

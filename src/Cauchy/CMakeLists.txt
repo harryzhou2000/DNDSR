@@ -18,6 +18,8 @@ set(CPPS
     Core/DomainExecutionContext.cpp
     Core/NumericalReductions.cpp
     Core/NumericalParticipants.cpp
+    Core/PackedSums.cpp
+    Discretization/SpatialBatch.cpp
     Core/DomainComponents.cpp
     Core/Domain_Migration.cpp
     Core/Simulation_Immersed.cpp

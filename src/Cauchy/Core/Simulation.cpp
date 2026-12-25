@@ -71,7 +71,7 @@ namespace DNDS::Cauchy
         const bool checked = std::any_of(_config.Domains().begin(), _config.Domains().end(),
                                          [](const auto &domain)
                                          { return domain.settings.implicit.collectiveChecks; });
-        _spatialControl = checked ? _placement.ControlContext() : _placement.ControlContext()->WithPreflight(false);
+        const auto spatialControl = checked ? _placement.ControlContext() : _placement.ControlContext()->WithPreflight(false);
         bool domainProgressWriter = false;
         for (auto local : _placement.LocalDomains())
             domainProgressWriter |= _placement.DomainRank(local) == 0;
@@ -176,6 +176,10 @@ namespace DNDS::Cauchy
         }
         if (_domains.size() == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
             _controlReductions = _domains[0]->Discretization().Reductions();
+        std::vector<index> components(_domains.size());
+        for (const auto i : _placement.LocalDomains())
+            components[i] = _domains[i]->Dofs().ComponentNumber();
+        _spatialBatch = std::make_unique<SpatialBatch>(spatialControl, *_rank, _placement, _config, std::move(components));
         BindCoupling(_domains, std::move(volume), _interfaces, _pressureGauge, _rankLinear, _overset);
     }
 
@@ -186,7 +190,7 @@ namespace DNDS::Cauchy
         for (auto &domain : domains)
             if (domain)
                 inputs.push_back(domain->InterfaceInput(slot, reconstruct, time));
-        SpatialBatch::PrepareDonors(*_spatialControl, *_rank, inputs, _config, reconstruct);
+        _spatialBatch->PrepareDonors(inputs, reconstruct);
     }
 
     int Simulation::InitialTraceSweeps() const

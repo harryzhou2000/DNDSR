@@ -60,7 +60,6 @@ namespace DNDS::Cauchy
                 DNDS_check_throw_info(false, "CUDA reconstruction norms are not built");
 #endif
             } }, std::move(reads), std::move(writes));
-        reconstructionNorm->global->Submit(engine, stream);
     }
     std::array<real, 2> FiniteVolume::Workspace::ReadReconstructionNorm() const
     {

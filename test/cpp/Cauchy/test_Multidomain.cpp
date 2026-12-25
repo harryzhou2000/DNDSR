@@ -2,6 +2,11 @@
 #include "doctest.h"
 #include "Cauchy/Core/DomainRankGroup.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Implicit/NonlinearNormSum.hpp"
+#include "Cauchy/Implicit/NonlinearSolve.hpp"
+#include <atomic>
+#include <chrono>
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -20,6 +25,127 @@ static DNDS::MPIInfo mpi;
 static_assert(!std::is_copy_constructible_v<C::RankExecution> && !std::is_copy_assignable_v<C::RankExecution>);
 static_assert(!std::is_move_constructible_v<C::RankExecution> && !std::is_move_assignable_v<C::RankExecution>);
 static_assert(!std::is_copy_constructible_v<R::EagerEngine> && !std::is_copy_assignable_v<R::EagerEngine>);
+
+namespace
+{
+    std::atomic<bool> countingNorms{false};
+    std::atomic<int> blockingNormVotes{0}, postedNormVotes{0};
+}
+
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (countingNorms)
+        ++blockingNormVotes;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+
+extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm, MPI_Request *request)
+{
+    if (countingNorms)
+        ++postedNormVotes;
+    return PMPI_Iallreduce(in, out, count, type, op, comm, request);
+}
+
+TEST_CASE("Complementary domain work precedes one packed nonlinear observation")
+{
+    if (mpi.size < 2)
+        return;
+    for (int count : {2, 3, 6})
+    {
+        CAPTURE(count);
+        // In the middle case FGs have disjoint membership and the BG is
+        // common. Ranks beyond 1 have no domain but still join the sum.
+        auto groups = C::Json::array();
+        for (int i = 0; i < count; ++i)
+        {
+            const auto ranks = count == 3 && i < 2 ? std::vector<int>{i} : std::vector<int>{0, 1};
+            groups.push_back({{"name", "domain" + std::to_string(i)}, {"ranks", ranks}});
+        }
+        const auto config = C::SimulationConfig::ResolveCollective(
+            {{"domains", groups}, {"time", {{"method", "ditr"}}}}, mpi.comm);
+        C::DomainPlacement placement(mpi.comm, config.RankGroups());
+        const auto local = placement.LocalDomains();
+        C::RankExecution rank(R::Device::Host(), count == 6 ? 2 : 0, true);
+        C::SpatialBatch batch(placement.ControlContext()->WithPreflight(false), rank, placement, config, std::vector<I>(count, 5));
+        const auto schema = C::EquationSystem::Resolve(C::EquationSettings{}).Schema();
+        C::NonlinearSolveSetup setup(C::ImplicitSettings{}, schema, mpi.rank, "ditrSequential2Stage",
+                                     {2, C::NonlinearDetail::ResidualObservation::AfterUpdate, true});
+        std::vector<C::NonlinearSession> sessions;
+        std::vector<C::LocalNormSlots> held(count);
+        C::NonlinearSolveGroup group;
+        group.spatial = &batch;
+        MPI_Request token = MPI_REQUEST_NULL;
+        int payload = -1;
+        if (mpi.rank == 0)
+            MPI_Irecv(&payload, 1, MPI_INT, 1, 206, mpi.comm, &token);
+        bool released = false;
+        for (const auto id : local)
+        {
+            C::NonlinearProblem problem;
+            problem.advanceStage = [](int, auto &, bool) {};
+            problem.reconstruction = []
+            { return std::make_pair(0, 0.); };
+            problem.produceNorms = [&, id](C::LocalNormSlots &slots)
+            {
+                // This test-only rendezvous is independent of the numerical
+                // communicator. A blocking sum of A before B times out.
+                if (id == 0 && mpi.rank == 0)
+                {
+                    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                    int ready = 0;
+                    while (!ready && std::chrono::steady_clock::now() < end)
+                        MPI_Test(&token, &ready, MPI_STATUS_IGNORE);
+                    released = ready && payload == count;
+                }
+                for (int stage = 0; stage < 4; ++stage)
+                {
+                    slots[stage] = std::make_shared<C::LocalNorm>(6, R::Device::Host());
+                    const auto rows = count == 3 && id < 2 ? 1 : mpi.rank == (id % 2) ? 8
+                                                             : count == 2             ? 0
+                                                                                      : 1;
+                    auto write = slots[stage]->Local().Write();
+                    for (int j = 0; j < 6; ++j)
+                        write.View()(0, j) = rows * (100 * id + 10 * stage + j + 1);
+                }
+                held[id] = slots;
+                if (id == 1 && mpi.rank == 1)
+                {
+                    payload = count;
+                    MPI_Isend(&payload, 1, MPI_INT, 0, 206, mpi.comm, &token);
+                }
+            };
+            problem.measure = [&, id](auto &result)
+            {
+                for (int stage = 0; stage < 4; ++stage)
+                {
+                    const auto sum = held[id][stage]->Read();
+                    const int rows = count == 3 && id < 2 ? 1 : count == 2 ? 8
+                                                                           : 9;
+                    for (int j = 0; j < 6; ++j)
+                        CHECK(sum.at(j) == rows * (100 * id + 10 * stage + j + 1));
+                    if (!stage)
+                        std::copy_n(sum.begin(), result.size(), result.begin());
+                }
+            };
+            sessions.push_back(C::NonlinearSession::Prepare(setup, 0, std::move(problem)));
+        }
+        for (auto &session : sessions)
+        {
+            session.BeginIteration();
+            session.AdvanceStage(0);
+            session.AdvanceStage(1);
+            group.domains.emplace_back(session);
+        }
+        blockingNormVotes = postedNormVotes = 0;
+        countingNorms = true;
+        group.ObserveAll();
+        countingNorms = false;
+        MPI_Wait(&token, MPI_STATUS_IGNORE);
+        CHECK((mpi.rank != 0 || released));
+        CHECK(blockingNormVotes.load() == 0);
+        CHECK(postedNormVotes.load() == 1);
+    }
+}
 
 TEST_CASE("Local domain validation preserves rank order and permits overlap between groups")
 {

@@ -11,6 +11,9 @@ namespace DNDS::Cauchy
     class DomainExecutionContext;
     struct NonlinearSolveSetup;
     class NonlinearSession;
+    class LocalNorm;
+    struct SpatialResidual;
+    struct SpatialLease;
     struct DomainLinearRows;
     /// Live nonlinear setup state. This object contains only small,
     /// JSON-serializable values; field payloads and runtime resources belong to
@@ -263,6 +266,19 @@ namespace DNDS::Cauchy
         /// backend operator; domain MPI reduction remains with the controller.
         std::vector<real> MeasureRateNorm(const EquationDofs &rate, int normOrder,
                                           OptionalRef<const EquationDofs> reference = {}, OptionalRef<const EquationDofs> rawACMRate = {}) const;
+        /// Borrow solver-owned spatial rows for a controller-driven stage.
+        /// Finish after shared halo and spatial submission. With a value
+        /// output, form a FAS equation and preserve the measured rate.
+        SpatialResidual SpatialRows(SpatialLease &, EquationDofs &, real time, OptionalRef<Runtime::Array<real>>,
+                                    int stage = -1, index iteration = 0);
+        void FinishSpatialRows(SpatialLease &, EquationDofs &, real time, EquationDofs &rate,
+                               OptionalRef<EquationDofs> value = {}, real mass = 0, real rhsScale = 1);
+        /// Fill local rate statistics. The returned reader only checks
+        /// kernel status and consumes the value published by the coordinator.
+        std::function<std::vector<real>()> ProduceRateNorm(const EquationDofs &, int normOrder,
+                                                           std::shared_ptr<LocalNorm> &output, int slot = 0,
+                                                           OptionalRef<const EquationDofs> reference = {},
+                                                           OptionalRef<const EquationDofs> rawACMRate = {}) const;
         /// Queue the domain sum along with its local producer. Distinct slots
         /// allow DITR to submit both stage constraints before host observation.
         std::function<std::vector<real>()> SubmitGlobalRateNorm(const EquationDofs &, int normOrder, int slot = 0,

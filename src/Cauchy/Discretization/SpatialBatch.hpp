@@ -1,6 +1,9 @@
 #pragma once
 
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Core/PackedSums.hpp"
+#include "Cauchy/Discretization/SpatialPublication.hpp"
+#include "DNDS/Runtime/Execution/SessionAccess.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -16,6 +19,26 @@ namespace DNDS::Cauchy
         real time;
     };
 
+    class LocalNorm;
+    using LocalNormSlots = std::array<std::shared_ptr<LocalNorm>, 4>;
+    /// Keep the solver session until all queued consumers have left the
+    /// workspace. Publication retires first if the step unwinds.
+    struct SpatialLease
+    {
+        Runtime::SessionAccess::Lease session;
+        SpatialPublication publication;
+    };
+    /// Local outputs and retained inputs for one nonlinear RHS. The controller
+    /// imports the interface dependency and retains it through submission.
+    struct SpatialResidual
+    {
+        SpatialInput input;
+        EquationDofs &residual;
+        AuxiliaryValues &auxiliary;
+        OptionalRef<Runtime::Array<real>> sourceDerivative;
+        SpatialPublication &publication;
+        DomainExecutionContext &context;
+    };
     /// Controller for one independent spatial phase. The maximum sweep count
     /// and limiter order come from the common configuration, including domains
     /// absent from this rank. Only a domain's own criteria advance its rows.
@@ -23,6 +46,14 @@ namespace DNDS::Cauchy
     class SpatialBatch
     {
         friend class FiniteVolume;
+        std::shared_ptr<Runtime::CommunicationContext> _control;
+        RankExecution &_rank;
+        std::vector<index> _domains;
+        int _sweeps = 0, _orders = 0;
+        std::vector<bool> _measureSweeps;
+        std::unique_ptr<PackedSums> _sweepSums, _residualSums;
+        bool _ditr;
+
         struct Request
         {
             SpatialInput input;
@@ -37,13 +68,21 @@ namespace DNDS::Cauchy
         };
         static void Run(const Runtime::CommunicationContext &control, Runtime::EagerEngine &engine,
                         const Runtime::ExecutionStream &compute, const Runtime::ExecutionStream &communication,
-                        const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly);
+                        const std::vector<Request> &requests, int sweepCount, int limiterOrder, bool samplingOnly,
+                        SpatialBatch *batch = nullptr, bool asynchronous = false);
 
     public:
         /// Sampling refreshes the means and finalized coefficients without
         /// changing the stored reconstruction. Reconstruction uses the previous
         /// packet and publishes new coefficients before interface sampling.
-        static void PrepareDonors(const Runtime::CommunicationContext &control, RankExecution &rank,
-                                  const std::vector<SpatialInput> &inputs, const SimulationConfig &config, bool reconstruct);
+        void PrepareDonors(const std::vector<SpatialInput> &, bool reconstruct);
+        /// Resolve table layout once, in simulation order including nonmembers.
+        SpatialBatch(std::shared_ptr<Runtime::CommunicationContext>, RankExecution &, const DomainPlacement &,
+                     const SimulationConfig &, std::vector<index> components);
+        /// One-domain DITR driver for the public standalone stepping API.
+        SpatialBatch(RankExecution &, const FiniteVolume &, index components);
+        bool DITR() const { return _ditr; }
+        void EvaluateResiduals(const std::vector<SpatialResidual> &);
+        void CombineResiduals(const std::vector<LocalNormSlots> &);
     };
 }

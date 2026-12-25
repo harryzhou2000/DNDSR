@@ -1,0 +1,100 @@
+#include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Core/DomainPlacement.hpp"
+#include "Cauchy/Implicit/NonlinearNormSum.hpp"
+
+namespace DNDS::Cauchy
+{
+    namespace R = Runtime;
+
+    SpatialBatch::SpatialBatch(std::shared_ptr<R::CommunicationContext> control, RankExecution &rank,
+                               const DomainPlacement &placement, const SimulationConfig &config,
+                               std::vector<index> components)
+        : _control(std::move(control)), _rank(rank), _domains(placement.LocalDomains()),
+          _ditr(!config.Time().steady && config.Time().method == "ditr")
+    {
+        const bool implicit = config.Time().steady || config.Time().method != "ssprk3";
+        DNDS_check_throw_info(components.size() == config.Domains().size(), "missing domain shapes");
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{components.data(), components.size()},
+                                                   _control->Communicator());
+        std::vector<PackedSums::Slot> residuals, sweeps;
+        bool measure = false;
+        for (size_t id = 0; id < components.size(); ++id)
+        {
+            const auto &settings = config.Domains()[id].settings;
+            const auto &n = settings.numerics;
+            const index members = index(placement.Group(id).ranks.size());
+            DNDS_check_throw_info(components[id] > 0, "absent numerical domain");
+            const index width = components[id] + 1;
+            const bool acm = settings.equation.system == "incompressibleACM";
+            residuals.push_back({width + int(acm && !_ditr), members});
+            if (_ditr)
+                for (int i = 1; i < 4; ++i)
+                    residuals.push_back({width, members});
+            sweeps.push_back({2, members});
+            if (n.reconstruction != "variational")
+                continue;
+            _sweeps = std::max(_sweeps, int(n.reconstructionIterations));
+            if (n.limiter == "WBAP")
+                _orders = std::max(_orders, int(n.cfv.maxOrder));
+            _measureSweeps.resize(_sweeps);
+            if (n.reconstructionTolerance > 0)
+                for (int k = 1; k <= n.reconstructionIterations; ++k)
+                    if (k == n.reconstructionIterations || k % n.reconstructionResidualCheckInterval == 0)
+                        measure = _measureSweeps[k - 1] = true;
+        }
+        if (!implicit && !measure)
+            return;
+        const bool nccl = config.Domains().front().settings.execution.nonlinearReduction == "nccl";
+        NumericalParticipants participants(_control, _domains.empty() ? std::nullopt : std::optional(rank.Device()), nccl);
+        if (!participants.Participates())
+            return;
+        if (measure)
+            _sweepSums = std::make_unique<PackedSums>(participants, rank.Device(), std::move(sweeps));
+        if (implicit)
+            _residualSums = std::make_unique<PackedSums>(participants, rank.Device(), std::move(residuals));
+    }
+
+    SpatialBatch::SpatialBatch(RankExecution &rank, const FiniteVolume &plan, index components)
+        : _control(plan.Metrics().Communication()), _rank(rank), _domains{0}, _ditr(true)
+    {
+        const auto &n = plan.Settings().numerics;
+        _sweeps = n.reconstruction == "variational" ? n.reconstructionIterations : 0;
+        _orders = _sweeps && n.limiter == "WBAP" ? n.cfv.maxOrder : 0;
+        _measureSweeps.resize(_sweeps);
+        const index members = MPIInfo(_control->Communicator()).size;
+        NumericalParticipants participants(_control, rank.Device(), plan.Settings().execution.nonlinearReduction == "nccl");
+        _residualSums = std::make_unique<PackedSums>(participants, rank.Device(),
+                                                     std::vector<PackedSums::Slot>(4, {components + 1, members}));
+        if (n.reconstructionTolerance > 0 && _sweeps)
+        {
+            _sweepSums = std::make_unique<PackedSums>(participants, rank.Device(),
+                                                      std::vector<PackedSums::Slot>{{2, members}});
+            for (int k = 1; k <= _sweeps; ++k)
+                _measureSweeps[k - 1] = k == _sweeps || k % n.reconstructionResidualCheckInterval == 0;
+        }
+    }
+
+    void SpatialBatch::CombineResiduals(const std::vector<LocalNormSlots> &norms)
+    {
+        DNDS_check_throw_info(norms.size() == _domains.size(), "incomplete norm batch");
+        if (!_residualSums)
+        {
+            DNDS_check_throw_info(norms.empty(), "missing reduction participant");
+            return;
+        }
+        std::vector<PackedSums::Contribution> parts;
+        const size_t width = _ditr ? 4 : 1;
+        for (size_t i = 0; i < norms.size(); ++i)
+        {
+            DNDS_check_throw_info(norms[i][0], "missing stopping residual");
+            for (size_t stage = 0; stage < width; ++stage)
+                if (const auto &norm = norms[i][stage])
+                    parts.push_back({size_t(_domains[i]) * width + stage, norm->Local()});
+        }
+        _residualSums->Combine(_rank, parts);
+        for (size_t i = 0; i < norms.size(); ++i)
+            for (size_t stage = 0; stage < width; ++stage)
+                if (const auto &norm = norms[i][stage])
+                    norm->Publish(_residualSums->Read(size_t(_domains[i]) * width + stage));
+    }
+}

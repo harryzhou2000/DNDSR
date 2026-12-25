@@ -4,6 +4,7 @@
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 
 #include "Cauchy/Core/DomainExecutionContext.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Implicit/NonlinearIteration.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
@@ -410,7 +411,6 @@ namespace DNDS::Cauchy
             auto Measure(const State &source)
             {
                 TimedOperator(fineSolver, state, value, mass, 0, fineRate.get());
-                auto norms = Profile::Norms(state);
                 std::vector<real> sum;
                 const bool acm = fine.Equation().IsACM();
                 const auto accumulate = [&]
@@ -425,6 +425,12 @@ namespace DNDS::Cauchy
                     MPI::LocalStage(mpi, accumulate);
                 else
                     accumulate();
+                return Normalize(sum);
+            }
+            std::vector<real> Normalize(const std::vector<real> &sum)
+            {
+                auto norms = Profile::Norms(state);
+                const bool acm = fine.Equation().IsACM();
                 const real volume = sum[norms.size()];
                 DNDS_check_throw_info(volume > 0 && std::isfinite(volume), "invalid FAS global volume");
                 if (acm)
@@ -540,20 +546,41 @@ namespace DNDS::Cauchy
                 fineSolver.BindControllerState(solveControl);
                 auto residual = std::make_shared<std::vector<real>>(
                     Profile::Norms(state));
+                auto lease = std::make_shared<SpatialLease>();
+                auto read = std::make_shared<std::function<std::vector<real>()>>();
+                // The finest equation is a member of the ordinary spatial
+                // batch. Preserve its exact rate and derivative for FAS.
+                auto input = [this, lease]() -> SpatialResidual
+                {
+                    OptionalRef<Runtime::Array<real>> derivative;
+                    if (fineRate->derivative)
+                        derivative.Emplace(*fineRate->derivative);
+                    return fineSolver.SpatialRows(*lease, state, this->time, derivative);
+                };
+                auto produce = [this, lease, read, source = source.NumericAlias()](LocalNormSlots &slots)
+                {
+                    fineSolver.FinishSpatialRows(*lease, state, this->time, fineRate->rate,
+                                                 std::ref(value), this->mass, this->rhsScale);
+                    fineRate->publishedDerivative = {};
+                    if (fineRate->derivative)
+                        fineRate->publishedDerivative.Emplace(*fineRate->derivative);
+                    fineRate->stateStamp.emplace(state);
+                    fineRate->time = this->time;
+                    fineRate->scale = this->rhsScale;
+                    *read = fineSolver.ProduceRateNorm(source, settings.normOrder, slots[0], 0, std::cref(value),
+                                                       fine.Equation().IsACM() ? OptionalRef<const State>(fineRate->rate) : OptionalRef<const State>{});
+                };
                 Report initial;
                 initial.residual = *residual;
                 return NonlinearSession::Prepare(
                     setup, stage,
-                    {std::move(solveControl), std::move(initial),
-                     fineSolver.ReconstructionTolerance(),
-                     [this, residual, source = source.NumericAlias()]
+                    {std::move(solveControl), std::move(initial), fineSolver.ReconstructionTolerance(), [this, residual, source = source.NumericAlias()]
                      { *residual = Measure(source); },
-                     [residual](auto &norms)
-                     { norms = *residual; },
+                     [this, residual, read](auto &norms)
+                     { norms = *read ? Normalize(std::exchange(*read, {})()) : *residual; },
                      [this]
                      { return fineSolver.ReconstructionStats(); },
-                     [this, source = source.NumericAlias(), mass, rhsScale, time,
-                      stage](int coupledStage, auto &total, bool applyCorrection)
+                     [this, source = source.NumericAlias(), mass, rhsScale, time, stage](int coupledStage, auto &total, bool applyCorrection)
                      {
                          if (!applyCorrection)
                              return;
@@ -567,8 +594,14 @@ namespace DNDS::Cauchy
                                         total.pseudoCFL,
                                         std::cref(fineRate->rate), fineRate->publishedDerivative));
                      },
-                     std::move(lifetime), [this]
-                     { return std::array<real, 2>{continuityRMS, 0}; }});
+                     std::move(lifetime),
+                     [this]
+                     { return std::array<real, 2>{continuityRMS, 0}; },
+                     {},
+                     {},
+                     {},
+                     input,
+                     produce});
             }
             void SetBoundaryInputs(const BoundaryInputs &input)
             {

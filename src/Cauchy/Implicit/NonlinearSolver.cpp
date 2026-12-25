@@ -1,4 +1,5 @@
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 
 #include "Cauchy/Core/DomainExecutionContext.hpp"
@@ -185,6 +186,15 @@ namespace DNDS::Cauchy
         {
             RunLocalStage(mpi, settings.collectiveChecks,
                           std::forward<F>(run), "equation nonlinear local phase failed");
+        }
+        std::map<std::pair<int, index>, std::shared_ptr<LocalNorm>> partials;
+        std::shared_ptr<LocalNorm> Partial(int slot, index count)
+        {
+            auto &part = partials[{slot, count}];
+            if (!part)
+                part = std::make_shared<LocalNorm>(count, stream.Context().device);
+            DNDS_check_throw_info(part.unique(), "previous norm producer still holds this slot");
+            return part;
         }
         std::map<std::pair<int, index>, std::shared_ptr<NonlinearNormSum>> normSlots;
         std::shared_ptr<NonlinearNormSum> NormSlot(int slot, index count)
@@ -389,8 +399,6 @@ namespace DNDS::Cauchy
             settings.implicit.linear.stopping == "fixedCount" && !settings.implicit.multigrid.levels && !_data->positivity)
             _data->checks = context.NonlinearChecks();
         _data->executionOwner.emplace(std::move(context));
-        if (settings.execution.nonlinearReduction == "nccl")
-            _data->NormSlot(0, state.ComponentNumber() + 1 + discrete.Equation().IsACM());
         if (!settings.rankLocalLinear)
             _data->PrepareLinear(state, settings.execution.overlap);
     }
@@ -493,7 +501,57 @@ namespace DNDS::Cauchy
     {
         auto engine = _data->stream.LockEngine();
         auto global = _data->NormSlot(slot, rate.ComponentNumber() + 1 + bool(rawACMRate));
-        return _data->operators.SubmitRateNorm(engine, _data->stream, rate, normOrder, reference, rawACMRate, std::move(global));
+        auto read = _data->operators.SubmitRateNorm(engine, _data->stream, rate, normOrder, reference, rawACMRate, global->Partial());
+        global->Submit(engine, _data->stream);
+        return [global, read = std::move(read)]
+        { global->Publish(); return read(); };
+    }
+
+    SpatialResidual NonlinearSolver::SpatialRows(SpatialLease &lease, EquationDofs &state, real time,
+                                                 OptionalRef<R::Array<real>> derivative, int stage, index iteration)
+    {
+        auto &data = *_data;
+        DNDS_check_throw_info(data.executionOwner && !lease.session, "invalid spatial borrower or pending submission");
+        lease.session = data.session.Acquire(_nestedSession.lock());
+        data.binding.Check(state);
+        if (stage >= 0 && data.checks)
+        {
+            lease.publication.checks = data.checks;
+            data.checks->Begin(iteration, stage);
+        }
+        return {{data.discrete, state, *data.reconstruction, *data.workspace, time}, data.spatial, data.auxiliary, derivative, lease.publication, *data.executionOwner};
+    }
+
+    void NonlinearSolver::FinishSpatialRows(SpatialLease &lease, EquationDofs &state, real time, EquationDofs &rate,
+                                            OptionalRef<EquationDofs> value, real mass, real rhsScale)
+    {
+        auto &data = *_data;
+        DNDS_check_throw_info(lease.session, "spatial rows were not submitted");
+        auto engine = data.stream.LockEngine();
+        state.RequireCompatible(rate);
+        for (const auto *input : {&state, &data.spatial})
+            EquationDofOperations::RequireDistinct(*input, rate);
+        if (value)
+        {
+            state.RequireCompatible(*value);
+            EquationDofOperations::RequireDistinct(state, *value);
+            EquationDofOperations::RequireDistinct(*value, rate);
+            data.operators.SubmitEquation(engine, data.stream, state, data.spatial, *value, std::ref(rate), mass, rhsScale);
+        }
+        else
+            data.operators.SubmitScaleRate(engine, data.stream, data.spatial, rate, false);
+        lease.publication.Observe();
+        data.PublishAuxiliary(state, time);
+        lease.session.reset();
+    }
+
+    std::function<std::vector<real>()> NonlinearSolver::ProduceRateNorm(const EquationDofs &rate, int normOrder,
+                                                                        std::shared_ptr<LocalNorm> &output, int slot,
+                                                                        OptionalRef<const EquationDofs> reference, OptionalRef<const EquationDofs> rawACMRate) const
+    {
+        auto engine = _data->stream.LockEngine();
+        output = _data->Partial(slot, rate.ComponentNumber() + 1 + bool(rawACMRate));
+        return _data->operators.SubmitRateNorm(engine, _data->stream, rate, normOrder, reference, rawACMRate, output);
     }
 
     NonlinearSession NonlinearSolver::Start(
@@ -570,17 +628,44 @@ namespace DNDS::Cauchy
         active->spatialPublication.checks = data.checks;
         if (data.checks)
             data.checks->Begin(control.resume && control.state ? control.state->iteration : 0, stage);
-        const auto evaluate = [active]
+        const auto input = [active]() -> SpatialResidual
+        {
+            auto &data = *active->owner;
+            DNDS_check_throw_info(data.executionOwner, "residual batch requires the domain execution context");
+            return {{data.discrete, active->state, *data.reconstruction, *data.workspace, active->time},
+                    data.spatial,
+                    data.auxiliary,
+                    data.CorrectionDerivative(),
+                    active->spatialPublication,
+                    *data.executionOwner};
+        };
+        const auto defect = [active](std::shared_ptr<LocalNorm> part)
+        {
+            auto &data = *active->owner;
+            auto engine = data.stream.LockEngine();
+            active->observeNorms = data.operators.SubmitDefect(engine, data.stream, active->state, data.spatial,
+                                                               active->source, data.defect, active->mass, active->rhsScale,
+                                                               active->activeComponents.HostView(), data.settings.normOrder,
+                                                               true, std::move(part));
+            if (data.settings.immediateNumericalChecks)
+                active->spatialPublication.Observe();
+        };
+        const auto produce = [active, defect](LocalNormSlots &slots)
+        {
+            auto &data = *active->owner;
+            slots[0] = data.Partial(0, active->state.ComponentNumber() + 1 + data.discrete.Equation().IsACM());
+            defect(slots[0]);
+        };
+        const auto evaluate = [active, defect]
         {
             auto &data = *active->owner;
             auto engine = data.stream.LockEngine();
             auto global = data.NormSlot(0, active->state.ComponentNumber() + 1 + data.discrete.Equation().IsACM());
-            data.EvaluateSpatial(active->state, active->time, engine, data.CorrectionDerivative(), active->spatialPublication, [&]
-                                 { active->observeNorms = data.operators.SubmitDefect(engine, data.stream, active->state, data.spatial,
-                                                                                      active->source, data.defect, active->mass, active->rhsScale, active->activeComponents.HostView(),
-                                                                                      data.settings.normOrder, true, std::move(global)); });
-            if (data.settings.immediateNumericalChecks)
-                active->spatialPublication.Observe();
+            data.EvaluateSpatial(active->state, active->time, engine, data.CorrectionDerivative(), active->spatialPublication);
+            defect(global->Partial());
+            global->Submit(engine, data.stream);
+            active->observeNorms = [global, read = std::move(active->observeNorms)]
+            { global->Publish(); return read(); };
         };
         const auto measure = [active](auto &norms)
         {
@@ -678,7 +763,11 @@ namespace DNDS::Cauchy
              {},
              [active]
              { return std::array<real, 2>{active->continuityRMS, 0}; },
-             contribute});
+             contribute,
+             {},
+             {},
+             input,
+             produce});
     }
 
     AuxiliaryValues NonlinearSolver::PreparedAuxValues() const
