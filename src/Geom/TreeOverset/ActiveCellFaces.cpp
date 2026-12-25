@@ -98,11 +98,31 @@ namespace DNDS::Geom::TreeOverset
             } });
         Setup::AgreeControl(context, signature);
         Setup::EntityHaloBatch::Exchange(context, fields);
+        // Native meshes imported without a preparation context still need
+        // a retained domain namespace for later boundary output. The shared
+        // mask route cannot substitute for that namespace on disjoint ranks.
+        // Membership and the missing-context flag were agreed by Exchange.
+        std::vector<MPI_Comm> retained(inputs.size(), MPI_COMM_NULL);
+        std::vector<MPI_Request> pending;
+        pending.reserve(inputs.size());
+        for (size_t i = 0; i < inputs.size(); ++i)
+            if (fields[i] && fields[i]->needsContext)
+            {
+                pending.push_back(MPI_REQUEST_NULL);
+                DNDS_check_throw_info(MPI_Comm_idup(inputs[i]->domain, &retained[i], &pending.back()) == MPI_SUCCESS,
+                                      "cannot retain active-face domain");
+            }
+        if (!pending.empty())
+            DNDS_check_throw_info(MPI_Waitall(int(pending.size()), pending.data(), MPI_STATUSES_IGNORE) == MPI_SUCCESS,
+                                  "active-face domain retention failed");
         context->LocalStage([&]
                             {
             for(size_t i=0;i<inputs.size();++i)
                 if(auto &input=inputs[i])
                 {
+                    if (retained[i] != MPI_COMM_NULL)
+                        input->cells = input->cells.WithCommunication(Runtime::CommunicationContext::Adopt(retained[i]));
+                    DNDS_check_throw_info(input->cells.Communication(), "missing active-face domain context");
                     auto &active = input->ownedActive;
                     active.reserve(fields[i]->values.size());
                     for(size_t j=active.size();j<fields[i]->values.size();++j)

@@ -9,14 +9,15 @@ namespace DNDS::Geom::Setup
         const MPIInfo mpi(control->Communicator());
         AgreeControl(control, std::array<uint64_t, 1>{inputs.size()});
         // Domain rank plus one, membership size, packed source offset,
-        // owned count, logical field width. Never gather an entity list.
-        using Metadata = std::array<index, 5>;
-        static_assert(sizeof(Metadata) == 5 * sizeof(index));
+        // owned count, logical field width and missing context flag.
+        // Never gather an entity list.
+        using Metadata = std::array<index, 6>;
+        static_assert(sizeof(Metadata) == 6 * sizeof(index));
         std::vector<Metadata> local, all;
         index total = 0;
         control->LocalStage([&]
                             {
-            DNDS_check_throw_info(!inputs.empty() && inputs.size() <= size_t(INT_MAX / 5), "invalid halo group count");
+            DNDS_check_throw_info(!inputs.empty() && inputs.size() <= size_t(INT_MAX / 6), "invalid halo group count");
             local.resize(inputs.size());
             all.resize(inputs.size() * size_t(mpi.size));
             for(size_t i = 0; i < inputs.size(); ++i)
@@ -32,10 +33,10 @@ namespace DNDS::Geom::Setup
                     }
                     const auto count = s.space->NumOwned();
                     DNDS_check_throw_info(count >= 0 && count <= INT64_MAX - total, "entity halo extent overflow");
-                    local[i] = {domain.rank+1, domain.size, total, count, index(s.columns)};
+                    local[i] = {domain.rank+1, domain.size, total, count, index(s.columns), !s.space->Communication()};
                     total += count;
                 } });
-        const int n = int(5 * inputs.size());
+        const int n = int(6 * inputs.size());
         DNDS_check_throw_info(MPI_Allgather(local.data(), n, DNDS_MPI_INDEX, all.data(), n, DNDS_MPI_INDEX,
                                             mpi.comm) == MPI_SUCCESS,
                               "entity halo membership exchange failed");
@@ -58,6 +59,7 @@ namespace DNDS::Geom::Setup
                     DNDS_check_throw_info(m[1] == count && m[0] > 0 && m[0] <= count && expected[m[0]-1] == -1,
                                           "inconsistent halo group membership");
                     expected[m[0]-1] = peer;
+                    inputs[i].needsContext |= m[5] != 0;
                     if (m[4])
                     {
                         DNDS_check_throw_info(!columns || columns == size_t(m[4]), "inconsistent entity field width");

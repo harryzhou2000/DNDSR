@@ -663,6 +663,12 @@ TEST_CASE("Overset manager commits one complete epoch and rejects stale or faile
     {
         const auto active = O::ActiveAssembly<2>::Build(epoch, {{G::BC_ID_DEFAULT_FAR}});
         CHECK_NOTHROW(active.Validate());
+        REQUIRE(active.Foreground().front());
+        const auto &domain = active.Foreground().front()->Cells().Communication();
+        REQUIRE(domain);
+        int relation = MPI_UNEQUAL;
+        REQUIRE(MPI_Comm_compare(domain->Communicator(), epoch.Foreground().front().mesh->getMPI().comm, &relation) == MPI_SUCCESS);
+        CHECK((relation == MPI_IDENT || relation == MPI_CONGRUENT));
         const O::ActiveMeshRead<2> start(active, 0, 0, 1), end(active, 0, 1, 2), bg(active, 1, .5, 3);
         CHECK_THROWS(start.ValidateFor(active, 0, 1, 1));
         const auto a = start.HostView(), b = end.HostView(), background = bg.HostView();

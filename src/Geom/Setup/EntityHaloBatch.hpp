@@ -16,6 +16,9 @@ namespace DNDS::Geom::Setup
         MPI_Comm domain;
         size_t columns = 0;
         std::vector<std::array<T, width>> values;
+        /// Agreed over all members. If any member lacks a retained domain
+        /// context, every member must participate in creating one for output.
+        bool needsContext = false;
     };
 
     /// Controller for one setup or motion round on a set of independent
@@ -29,6 +32,7 @@ namespace DNDS::Geom::Setup
             const EntitySpace *space;
             MPI_Comm domain;
             size_t columns;
+            bool needsContext = false;
         };
         static Runtime::RowTransferPlan Route(const std::shared_ptr<Runtime::CommunicationContext> &control,
                                               std::vector<Input> &inputs);
@@ -81,6 +85,7 @@ namespace DNDS::Geom::Setup
                     if (auto &slot = sets[id])
                     {
                         slot->columns = inputs[id].columns;
+                        slot->needsContext = inputs[id].needsContext;
                         slot->values.resize(slot->space.NumLocal());
                         for(index j = slot->space.NumOwned(); j < slot->space.NumLocal(); ++j)
                             std::copy_n(read.BorrowData(row++), width, slot->values[j].data());
