@@ -30,7 +30,7 @@ namespace DNDS::Cauchy
         std::unique_ptr<Data> _endpoint;
 
     public:
-        RankLinearSystem(const SimulationConfig &, const DomainPlacement &, std::vector<InterfaceDonorRow>, real stageTime = 0);
+        RankLinearSystem(const SimulationConfig &, const DomainPlacement &, std::vector<InterfaceDonorRow>, real stageTime = 0, std::shared_ptr<RankExecution> rank = {});
         ~RankLinearSystem();
         void SetGeometry(index domain, std::shared_ptr<const RankLinearGeometry> geometry);
         /// Prepare an independent graph with the current collective solve controls.

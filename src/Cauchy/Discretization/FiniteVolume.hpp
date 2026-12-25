@@ -754,7 +754,7 @@ namespace DNDS::Cauchy
         /// reconstruction state or scratch, and does not enable an unavailable
         /// solver capability. Drop the source handle to release CPU numerical
         /// caches. Reference mesh/configuration and host setup metadata remain.
-        FiniteVolume Placed(Runtime::Device device, Runtime::ExecutionContext context) const;
+        FiniteVolume Placed(Runtime::Device device, Runtime::ExecutionContext context, std::shared_ptr<RankExecution> rank = {}) const;
         Runtime::Device Device() const { return Metrics().Device(); }
         bool SharesPlan(const FiniteVolume &other) const { return _data && _data == other._data; }
         const CFV::FiniteVolumePlan &Metrics() const;

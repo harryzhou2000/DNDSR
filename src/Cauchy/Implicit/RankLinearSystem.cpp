@@ -1,3 +1,4 @@
+#include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Implicit/InterfaceLinearization.hpp"
 #include "Cauchy/Implicit/RankLinearGeometry.hpp"
@@ -152,6 +153,7 @@ namespace DNDS::Cauchy
     struct RankLinearSystem::Data
     {
         DomainPlacement placement;
+        std::shared_ptr<RankExecution> rank;
         std::vector<index> local;
         std::vector<DomainMap> maps;
         std::vector<InterfaceDonorRow> donors;
@@ -170,8 +172,8 @@ namespace DNDS::Cauchy
         uint64_t meanBytes = 0;
         std::optional<LinearSolver> solver;
 
-        Data(const SimulationConfig &config, const DomainPlacement &domains, std::vector<InterfaceDonorRow> input, real time)
-            : placement(domains), local(domains.LocalDomains()), maps(domains.DomainNumber()),
+        Data(const SimulationConfig &config, const DomainPlacement &domains, std::vector<InterfaceDonorRow> input, real time, std::shared_ptr<RankExecution> owner)
+            : placement(domains), rank(owner ? std::move(owner) : RankExecution::Create(config, domains)), local(domains.LocalDomains()), maps(domains.DomainNumber()),
               donors(std::move(input)), controls(config.Domains().front().settings.implicit),
               acm(config.Domains().front().settings.equation.system == "incompressibleACM"),
               extendedGas(!acm && (config.Domains().front().settings.equation.rans.model != "none" ||
@@ -325,7 +327,8 @@ namespace DNDS::Cauchy
                         sample.slot = slot(sample.row, sample.column);
                 } });
             auto halo = participants->Compact(BuildHalo(placement, maps, owned, ghosts));
-            LinearExecution execution;
+            LinearExecution execution{overlap, controls.collectiveChecks};
+            execution.streams = LinearExecution::Streams{rank->Compute(), rank->Communication()};
             context->LocalStage([&]
                                 {
                                     if (!halo)
@@ -339,7 +342,7 @@ namespace DNDS::Cauchy
 #ifdef DNDS_USE_CUDA
                                     if (participants->UsesCUDA())
                                     {
-                                        resident = std::make_unique<ResidentRankAssembly>(device, domains.size(), owned, width, domains.front().fv.Settings().execution.checkAccess);
+                                        resident = std::make_unique<ResidentRankAssembly>(device, domains.size(), owned, width, rank);
                                         if (amgx)
                                         {
                                             R::Array<real> host(R::RowLayout::Dense(weights.size(), 1));
@@ -529,8 +532,8 @@ namespace DNDS::Cauchy
     };
 
     RankLinearSystem::RankLinearSystem(const SimulationConfig &config, const DomainPlacement &placement,
-                                       std::vector<InterfaceDonorRow> rows, real stageTime)
-        : _data(std::make_unique<Data>(config, placement, std::move(rows), stageTime)) {}
+                                       std::vector<InterfaceDonorRow> rows, real stageTime, std::shared_ptr<RankExecution> rank)
+        : _data(std::make_unique<Data>(config, placement, std::move(rows), stageTime, std::move(rank))) {}
     RankLinearSystem::~RankLinearSystem() = default;
     void RankLinearSystem::SetGeometry(index domain, std::shared_ptr<const RankLinearGeometry> geometry)
     {
@@ -541,14 +544,14 @@ namespace DNDS::Cauchy
     std::unique_ptr<RankLinearSystem> RankLinearSystem::WithDonors(
         const SimulationConfig &config, std::vector<InterfaceDonorRow> donors, real time) const
     {
-        auto next = std::make_unique<RankLinearSystem>(config, _data->placement, std::move(donors), time);
+        auto next = std::make_unique<RankLinearSystem>(config, _data->placement, std::move(donors), time, _data->rank);
         next->UpdateTolerances(_data->controls.linear);
         return next;
     }
 
     void RankLinearSystem::SetEndpoint(const SimulationConfig &config, std::vector<InterfaceDonorRow> donors, real time)
     {
-        _endpoint = std::make_unique<Data>(config, _data->placement, std::move(donors), time);
+        _endpoint = std::make_unique<Data>(config, _data->placement, std::move(donors), time, _data->rank);
         UpdateTolerances(_data->controls.linear);
     }
 

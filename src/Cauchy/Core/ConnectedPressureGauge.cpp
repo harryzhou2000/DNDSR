@@ -113,14 +113,14 @@ namespace DNDS::Cauchy
             }
             bool Empty() const { return global == 0; }
 #ifdef DNDS_USE_CUDA
-            std::shared_ptr<ResidentPressureProjection> Place(const NumericalParticipants &participants, R::Device device, bool checked) const
+            std::shared_ptr<ResidentPressureProjection> Place(const NumericalParticipants &participants, R::Device device, std::shared_ptr<RankExecution> rank) const
             {
                 if (!participants.UsesCUDA() || Empty())
                     return {};
                 const auto payload = participants.Compact(*route);
                 if (!payload)
                     return {};
-                return std::make_shared<ResidentPressureProjection>(device, participants, *payload, slots, count, checked);
+                return std::make_shared<ResidentPressureProjection>(device, participants, *payload, slots, count, std::move(rank));
             }
 #endif
             void Apply(std::vector<Sum> &values, bool checkTargets) const
@@ -281,7 +281,7 @@ namespace DNDS::Cauchy
             cuda = participants.UsesCUDA();
             reduce = std::make_shared<Reduction>(placement, keys, participants);
 #ifdef DNDS_USE_CUDA
-            resident = reduce->Place(participants, device.value_or(R::Device::Host()), device && domains.at(placement.LocalDomains().front())->Discretization().Settings().execution.checkAccess);
+            resident = reduce->Place(participants, device.value_or(R::Device::Host()), device ? domains.at(placement.LocalDomains().front())->_execution.Context().Rank() : nullptr);
             if (resident)
             {
                 deviceTargets = resident->Upload(targets);

@@ -1,3 +1,4 @@
+#include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Core/NumericalReductions.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "DNDS/Runtime/Execution/EagerCopy.hpp"
@@ -111,19 +112,20 @@ namespace DNDS::Cauchy
     }
     struct NumericalReductions::DeviceState
     {
-        R::EagerEngine engine;
+        std::shared_ptr<RankExecution> rank;
         R::ExecutionStream lane;
         std::shared_ptr<R::NCCLTransferProvider> provider;
         ObservedSlot<int> integers;
         ObservedSlot<int64_t> indices;
         ObservedSlot<double> reals;
-        DeviceState(std::shared_ptr<R::NCCLTransferProvider> selected, R::Device where)
-            : lane(engine.CreateStream(std::make_shared<R::CUDALauncher>(where.ordinal))),
+        DeviceState(std::shared_ptr<R::NCCLTransferProvider> selected, R::Device where, std::shared_ptr<RankExecution> execution)
+            : rank(execution ? std::move(execution) : std::make_shared<RankExecution>(where, 0, false)),
+              lane(rank->Communication()),
               provider(std::move(selected)),
               integers(where, *provider), indices(where, *provider), reals(where, *provider) {}
     };
-    NumericalReductions::NumericalReductions(const std::shared_ptr<R::CommunicationContext> &comm, R::Device device)
-        : _comm(comm->Communicator()), _context(comm), _device(std::make_shared<DeviceState>(R::NCCLTransferProvider::Create(comm, device), device)) {}
+    NumericalReductions::NumericalReductions(const std::shared_ptr<R::CommunicationContext> &comm, R::Device device, std::shared_ptr<RankExecution> rank)
+        : _comm(comm->Communicator()), _context(comm), _device(std::make_shared<DeviceState>(R::NCCLTransferProvider::Create(comm, device), device, std::move(rank))) {}
     template <class T>
     std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<T> &source, R::Array<T> &destination, R::Reduction op) const
     {
@@ -142,7 +144,7 @@ namespace DNDS::Cauchy
     template std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<real> &, R::Array<real> &, R::Reduction) const;
     template std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<index> &, R::Array<index> &, R::Reduction) const;
     template std::shared_ptr<const R::GlobalReductionBinding> NumericalReductions::Bind(const R::Array<int> &, R::Array<int> &, R::Reduction) const;
-    void NumericalReductions::ReduceHost(int *p, size_t n, R::Reduction op) const { _device->integers.Reduce(p, n, op, _device->engine, _device->lane); }
-    void NumericalReductions::ReduceHost(int64_t *p, size_t n, R::Reduction op) const { _device->indices.Reduce(p, n, op, _device->engine, _device->lane); }
-    void NumericalReductions::ReduceHost(double *p, size_t n, R::Reduction op) const { _device->reals.Reduce(p, n, op, _device->engine, _device->lane); }
+    void NumericalReductions::ReduceHost(int *p, size_t n, R::Reduction op) const { _device->integers.Reduce(p, n, op, _device->rank->Engine(), _device->lane); }
+    void NumericalReductions::ReduceHost(int64_t *p, size_t n, R::Reduction op) const { _device->indices.Reduce(p, n, op, _device->rank->Engine(), _device->lane); }
+    void NumericalReductions::ReduceHost(double *p, size_t n, R::Reduction op) const { _device->reals.Reduce(p, n, op, _device->rank->Engine(), _device->lane); }
 }

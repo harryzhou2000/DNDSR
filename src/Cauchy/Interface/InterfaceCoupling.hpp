@@ -88,7 +88,7 @@ namespace DNDS::Cauchy
         InterfaceCoupling(const SimulationConfig &config, std::shared_ptr<Runtime::CommunicationContext> coupling,
                           const std::vector<std::optional<FiniteVolume>> &localDomains,
                           const std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> &workers = {},
-                          std::vector<VolumeConnection> volume = {}, real volumeTime = 0);
+                          std::vector<VolumeConnection> volume = {}, real volumeTime = 0, std::shared_ptr<RankExecution> rank = {});
         bool HasVolumeTime(int slot, real time) const;
         void SetVolumeRoutes(const SimulationConfig &, std::vector<VolumeConnection> volume, real time, int slot, bool replace = true);
         /// Whether values are refreshed once per coordinated nonlinear round.

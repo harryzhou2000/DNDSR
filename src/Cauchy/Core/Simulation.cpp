@@ -65,6 +65,8 @@ namespace DNDS::Cauchy
                 _nonlinearCollectiveChecks |= controls.collectiveChecks;
             }
         }
+        _placement.ControlContext()->LocalStage([&]
+                                                { _rank = RankExecution::Create(_config, _placement); }, "simulation rank execution setup failed");
         bool domainProgressWriter = false;
         for (auto local : _placement.LocalDomains())
             domainProgressWriter |= _placement.DomainRank(local) == 0;
@@ -162,7 +164,7 @@ namespace DNDS::Cauchy
             const real domainStarted = MPI_Wtime();
             _domains[iDomain] = std::make_unique<Domain>(
                 domain.placement.name, std::move(geometry), domain.settings,
-                _config.Time(), progress);
+                _config.Time(), progress, _rank);
             if (_awaitingOversetRestart || _awaitingImmersedRestart)
                 _domains[iDomain]->_state.time = _domains[iDomain]->_state.trialTime = _time;
             _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted;
@@ -205,7 +207,7 @@ namespace DNDS::Cauchy
                     workers[iDomain] = domains[iDomain]->ChemicalWorkers();
                 }
             interfaces = std::make_unique<InterfaceCoupling>(
-                _config, _placement.ControlContext(), local, workers, std::move(volume), _time);
+                _config, _placement.ControlContext(), local, workers, std::move(volume), _time, _rank);
 
             // Establish accepted-time traces before CFL/diagnostics or the
             // first trial. Domain trial fields initially equal accepted means.
@@ -299,7 +301,7 @@ namespace DNDS::Cauchy
         {
             auto donors = interfaces ? interfaces->DonorRows() : std::vector<InterfaceDonorRow>{};
             linear = _rankLinear ? _rankLinear->WithDonors(_config, std::move(donors), _time)
-                                 : std::make_unique<RankLinearSystem>(_config, _placement, std::move(donors), _time);
+                                 : std::make_unique<RankLinearSystem>(_config, _placement, std::move(donors), _time, _rank);
             for (auto id : _placement.LocalDomains())
                 if (auto &geometry = domains[id]->_problem.linearGeometry)
                     linear->SetGeometry(id, geometry);

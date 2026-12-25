@@ -55,6 +55,7 @@ namespace DNDS::Cauchy
         friend class OutputCoordinator;
         SimulationConfig _config;
         DomainPlacement _placement;
+        std::shared_ptr<RankExecution> _rank;
         OversetDiagnostics _overset;
         std::unique_ptr<TreeOversetRuntime> _tree;
         bool _awaitingOversetRestart = false, _awaitingImmersedRestart = false;

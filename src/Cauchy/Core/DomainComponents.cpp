@@ -169,8 +169,8 @@ namespace DNDS::Cauchy
         DomainProblem &problem, DomainState &state,
         const ExecutionSettings &settings,
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-        Diagnostics::SetupProgress progress, bool alreadyPlaced)
-        : context(settings, std::move(workers))
+        Diagnostics::SetupProgress progress, bool alreadyPlaced, std::shared_ptr<RankExecution> rank)
+        : context(settings, std::move(workers), std::move(rank))
     {
         {
             auto placementStage = progress.Stage("device/place");
@@ -185,7 +185,7 @@ namespace DNDS::Cauchy
                                       "CUDA domain placement requires combined AoS state");
                 if (problem.finiteVolume.Settings().rankLocalLinear)
                     problem.linearGeometry = std::make_shared<const RankLinearGeometry>(problem.finiteVolume);
-                auto placed = problem.finiteVolume.Placed(where.device, where);
+                auto placed = problem.finiteVolume.Placed(where.device, where, context.Rank());
                 auto field = placed.Metrics().BuildField(state.accepted.CoupledField().Owned().Layout(), where.device);
                 field.Owned().CopyFrom(state.accepted.CoupledField().Owned(), where).Wait();
                 auto accepted = EquationDofs::Coupled(problem.equation.Schema(), std::move(field), state.accepted.Fields().Name(0));

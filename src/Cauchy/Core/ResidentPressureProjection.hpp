@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Core/NumericalParticipants.hpp"
 #include "Cauchy/State/EquationDofs.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
@@ -9,7 +10,8 @@ namespace DNDS::Cauchy
     /// scalars per slot, independently of its number of cells or domains.
     class ResidentPressureProjection
     {
-        Runtime::EagerEngine _engine;
+        std::shared_ptr<RankExecution> _rank;
+        Runtime::EagerEngine &_engine;
         Runtime::ExecutionStream _stream;
         Runtime::Array<index> _slots;
         Runtime::Array<real> _local, _inbox, _sums, _delta;
@@ -29,7 +31,7 @@ namespace DNDS::Cauchy
             return host.To(_stream.Context().device, _stream.Context());
         }
         ResidentPressureProjection(Runtime::Device device, const NumericalParticipants &participants,
-                                   const Runtime::RowTransferPlan &route, const std::vector<index> &slots, index count, bool checked);
+                                   const Runtime::RowTransferPlan &route, const std::vector<index> &slots, index count, std::shared_ptr<RankExecution> rank);
         void Clear();
         void Accumulate(const CFV::FiniteVolumePlan &metrics, const EquationDofs &field,
                         const Runtime::Array<index> &keys, const Runtime::ExecutionStream &producer);

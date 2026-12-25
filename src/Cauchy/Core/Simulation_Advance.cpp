@@ -137,7 +137,10 @@ namespace DNDS::Cauchy
                         else
                             action(iDomain, *_domains[iDomain]);
                     }
-                ready = _controlReductions.Value<Runtime::Reduction::Min>(ready);
+                // Void actions have no numerical rejection to agree on.
+                // Exceptions follow the solver failure policy above.
+                if constexpr (std::is_same_v<decltype(action(index{}, std::declval<Domain &>())), StepResult>)
+                    ready = _controlReductions.Value<Runtime::Reduction::Min>(ready);
                 return ready ? StepResult{} : StepResult::Rejected("coordinated " + name + " rejected; accepted states unchanged: " + error);
             };
             const auto ports = [&](bool prepared, int coupledStage)
@@ -180,7 +183,7 @@ namespace DNDS::Cauchy
             };
             const auto beginNonlinearRefresh =
                 [&](real stageTime, int stage, int coupledStage,
-                    index iteration)
+                    index iteration, bool retainStage)
             {
                 DNDS_check_throw_info(
                     _interfaces &&
@@ -203,6 +206,13 @@ namespace DNDS::Cauchy
                         _interfaces->BeginValueRefresh(
                             ports(true, coupledStage), stageTime, epoch));
                 const auto completion = publication->CompletionEvent();
+                // All directed routes have posted. DITR needs two independent
+                // packet snapshots. Freeze them on the rank lane here, before
+                // installing callbacks that can run on that same lane. Delay
+                // the receiver binding until its normal consumption point so
+                // cached auxiliaries still see a pending publication.
+                if (retainStage)
+                    publication->Finish();
                 for (index iDomain = 0; iDomain < index(_domains.size());
                      ++iDomain)
                     if (auto &domain = _domains[size_t(iDomain)])
@@ -213,14 +223,14 @@ namespace DNDS::Cauchy
                         QueuedEvaluationDependency dependency;
                         dependency.completion = completion;
                         dependency.owner = publication;
-                        if (auto packet = publication->PendingInputs(iDomain))
-                            dependency.incoming = std::make_shared<const BoundaryInputs>(std::move(*packet));
-                        dependency.publish =
-                            [publication, receiver = std::move(receiver), iDomain]
+                        auto packet = retainStage ? publication->Inputs(iDomain) : publication->PendingInputs(iDomain);
+                        DNDS_check_throw_info(packet, "missing interface receiver packet");
+                        dependency.incoming = std::make_shared<const BoundaryInputs>(
+                            retainStage ? domain->RetainInterfaceInput(*packet, coupledStage) : std::move(*packet));
+                        dependency.publish = [publication, receiver = std::move(receiver), packet = dependency.incoming]
                         {
                             publication->Complete();
-                            if (const auto input = publication->Inputs(iDomain))
-                                receiver(*input);
+                            receiver(*packet);
                         };
                         domain->SetEvaluationDependency(
                             std::move(dependency));
@@ -266,7 +276,7 @@ namespace DNDS::Cauchy
                     publication = beginNonlinearRefresh(
                         description.times[size_t(coupledStage)],
                         description.stage, coupledStage,
-                        iteration);
+                        iteration, description.coupledStages == 2);
                 };
                 group.finishInterfaces = [&]
                 {

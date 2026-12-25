@@ -194,7 +194,7 @@ namespace DNDS::Cauchy
                               auto &old = *_domains[i];
                               const auto &config = _config.Domains()[i];
                               auto &next = replacement[i] = std::make_unique<Domain>(
-                                  config.placement.name, std::move(sources[i].value()), config.settings, _config.Time());
+                                  config.placement.name, std::move(sources[i].value()), config.settings, _config.Time(), Diagnostics::SetupProgress{}, _rank);
                               next->InheritAcceptedControls(old);
                               if (!request.reconstruct)
                                   continue;

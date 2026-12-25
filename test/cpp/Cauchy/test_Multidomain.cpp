@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Core/DomainRankGroup.hpp"
+#include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -10,11 +11,15 @@
 #include <filesystem>
 #include <unistd.h>
 #include <iostream>
+#include <type_traits>
 
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 using I = DNDS::index;
 static DNDS::MPIInfo mpi;
+static_assert(!std::is_copy_constructible_v<C::RankExecution> && !std::is_copy_assignable_v<C::RankExecution>);
+static_assert(!std::is_move_constructible_v<C::RankExecution> && !std::is_move_assignable_v<C::RankExecution>);
+static_assert(!std::is_copy_constructible_v<R::EagerEngine> && !std::is_copy_assignable_v<R::EagerEngine>);
 
 TEST_CASE("Local domain validation preserves rank order and permits overlap between groups")
 {
@@ -722,6 +727,32 @@ TEST_CASE("Moving ACM disk shares one pressure shift across a closed interface")
     RemoveCheckpoint(path);
 }
 
+TEST_CASE("Execution lanes are shared within each simulation rank and isolated between simulations")
+{
+    {
+        C::RankExecution owner(R::Device::Host(), 0, true);
+        auto borrowed = owner.Compute().LockEngine();
+        CHECK(borrowed.Owns(owner.Communication()));
+        CHECK_FALSE(owner.Compute().SameLane(owner.Communication()));
+    }
+    C::Json input{{"domains", Domains(false)}, {"time", {{"method", "bdf1"}}}, {"defaults", {{"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}}}, {"initialPrimitive", {1, .1, .2, .03, 1}}}}};
+    input["domains"][0]["overrides"]["execution"]["hostThreads"] = 1;
+    input["domains"][1]["overrides"]["execution"]["checkAccess"] = false;
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto factory = [](I, const auto &, const auto &domainMPI)
+    { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); };
+    C::Simulation first(config, mpi.comm, factory);
+    {
+        C::Simulation second(config, mpi.comm, factory);
+        CHECK(first.GetDomain(0).SharesExecutionWith(first.GetDomain(1)));
+        CHECK(second.GetDomain(0).SharesExecutionWith(second.GetDomain(1)));
+        CHECK_FALSE(first.GetDomain(0).SharesExecutionWith(second.GetDomain(0)));
+        REQUIRE(second.Advance(.001).accepted);
+        CHECK(first.Step() == 0);
+    }
+    REQUIRE(first.Advance(.001).accepted);
+}
+
 TEST_CASE("Coordinated domains retain single-domain time equations and atomic publication")
 {
     for (const std::string method : {"ssprk3", "bdf2", "esdirk4", "ditr"})
@@ -1235,6 +1266,8 @@ TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinea
                 changed.QueueRedistribution(std::move(requests), 1);
                 REQUIRE(reference.Advance(1e-4).accepted);
                 REQUIRE(changed.Advance(1e-4).accepted);
+                if (changed.Local(0) && changed.Local(1))
+                    CHECK(changed.GetDomain(0).SharesExecutionWith(changed.GetDomain(1)));
                 const auto a = snapshot(reference), b = snapshot(changed);
                 REQUIRE(a.size() == b.size());
                 for (size_t i = 0; i < a.size(); ++i)

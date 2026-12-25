@@ -64,19 +64,19 @@ namespace DNDS::Cauchy
         : Domain(std::move(name), PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL, settings.implicit.collectiveChecks),
                  settings, time, std::move(progress)) {}
     Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
-                   Diagnostics::SetupProgress progress)
-        : Domain(name, geometry, settings, time, ResolveEquation(name, settings, geometry), std::move(progress)) {}
+                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
+        : Domain(name, geometry, settings, time, ResolveEquation(name, settings, geometry), std::move(progress), std::move(rank)) {}
     Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
-                   Diagnostics::SetupProgress progress)
-        : Domain(name, geometry, ResolveInputs(settings, setup, MPIInfo(geometry.Communicator())), time, setup, std::move(progress)) {}
+                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
+        : Domain(name, geometry, ResolveInputs(settings, setup, MPIInfo(geometry.Communicator())), time, setup, std::move(progress), std::move(rank)) {}
     Domain::Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
-                   Diagnostics::SetupProgress progress)
+                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
         : _problem(std::move(name), std::move(geometry), inputs.settings, time,
                    std::move(setup.equation), progress),
           _state(_problem, inputs.settings, setup.workers,
                  inputs.initialConservative, progress),
           _execution(_problem, _state, inputs.settings.execution,
-                     std::move(setup.workers), progress),
+                     std::move(setup.workers), progress, false, std::move(rank)),
           _timeSettings(time)
     {
         auto setupStage = progress.Stage("implicit/setup");
@@ -316,9 +316,15 @@ namespace DNDS::Cauchy
     {
         return _state.timeStepper ? _state.timeStepper->GroupNumber() : 3;
     }
+    BoundaryInputs Domain::RetainInterfaceInput(const BoundaryInputs &input, int coupledStage) const
+    {
+        if (coupledStage >= 0 && _state.stageGroup && _state.stageGroup->coupledStages == 2)
+            return _problem.finiteVolume.FreezeBoundaryInputs(input, _execution.ComputeStream());
+        return input;
+    }
     void Domain::BindInterfaceInputs(const BoundaryInputs &input, int coupledStage)
     {
-        PrepareInterfaceReceiver(coupledStage)(input);
+        PrepareInterfaceReceiver(coupledStage)(RetainInterfaceInput(input, coupledStage));
     }
     StepResult Domain::BeginStep(real dt)
     {

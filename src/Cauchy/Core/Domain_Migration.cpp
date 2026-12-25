@@ -21,7 +21,7 @@ namespace DNDS::Cauchy
                  FieldMigration(_problem.finiteVolume, transfer).Allocate(source._state.residual),
                  FieldMigration(_problem.finiteVolume, transfer).Allocate(source._state.initial)),
           _execution(_problem, _state, source._problem.finiteVolume.Settings().execution,
-                     source._execution.ChemicalWorkers(), progress, true),
+                     source._execution.ChemicalWorkers(), progress, true, source._execution.Context().Rank()),
           _timeSettings(source._timeSettings)
     {
         const FieldMigration fields(_problem.finiteVolume, transfer);

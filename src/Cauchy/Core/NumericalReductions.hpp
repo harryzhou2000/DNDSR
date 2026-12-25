@@ -7,6 +7,8 @@
 
 namespace DNDS::Cauchy
 {
+    class RankExecution;
+
     /// Domain-scoped numerical collectives. Resident CUDA operators bind their
     /// output Arrays once. Host-side decisions use a separate, reusable slot.
     /// All calls on a communicator must have matching order across ranks.
@@ -22,7 +24,7 @@ namespace DNDS::Cauchy
 
     public:
         explicit NumericalReductions(MPI_Comm comm) : _comm(comm) {}
-        NumericalReductions(const std::shared_ptr<Runtime::CommunicationContext> &, Runtime::Device);
+        NumericalReductions(const std::shared_ptr<Runtime::CommunicationContext> &, Runtime::Device, std::shared_ptr<RankExecution> rank = {});
         explicit NumericalReductions(std::shared_ptr<Runtime::CommunicationContext> comm)
             : _comm(comm->Communicator()), _context(std::move(comm)) {}
         /// Collective setup on matching compact arrays. Submit on the producer's

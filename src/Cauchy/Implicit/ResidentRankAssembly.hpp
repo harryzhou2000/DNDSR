@@ -1,4 +1,5 @@
 #pragma once
+#include "Cauchy/Core/RankExecution.hpp"
 #include "RankLinearSystem.hpp"
 #include "Cauchy/Core/NumericalParticipants.hpp"
 #include "CUDA/RankAssembly.hpp"
@@ -18,14 +19,15 @@ namespace DNDS::Cauchy
             InterfacePhysics physics;
         };
         std::vector<Domain> _domains;
-        Runtime::EagerEngine _engine;
+        std::shared_ptr<RankExecution> _rank;
+        Runtime::EagerEngine &_engine;
         Runtime::ExecutionStream _compute, _communication;
         Runtime::Array<int> _held, _error;
         Runtime::Array<real> _empty;
         using Field = LinearSolver::Field;
 
     public:
-        ResidentRankAssembly(Runtime::Device device, index count, index owned, index width, bool checked);
+        ResidentRankAssembly(Runtime::Device device, index count, index owned, index width, std::shared_ptr<RankExecution> rank);
         void Place(index k, const std::vector<index> &rows, const std::vector<std::vector<index>> &slots,
                    std::vector<CUDA::Combined::Sample> samples, const DomainLinearRows &input);
         auto Context() const { return _compute.Context(); }

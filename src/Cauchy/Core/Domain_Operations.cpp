@@ -144,8 +144,7 @@ namespace DNDS::Cauchy
                 mean = _execution.timePPWorkspace, coarse = std::move(coarse),
                 middle = std::move(middle), coupled, coupledStage](const BoundaryInputs &input)
         {
-            const auto published = coupled ? discrete.FreezeBoundaryInputs(input)
-                                           : discrete.AliasBoundaryInputs(input);
+            const auto published = discrete.AliasBoundaryInputs(input);
             if (coupled)
                 packets->coupled[size_t(coupledStage)] = published;
             discrete.SetBoundaryInputs(*work, published);

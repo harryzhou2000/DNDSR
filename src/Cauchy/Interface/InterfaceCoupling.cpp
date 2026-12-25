@@ -1,3 +1,4 @@
+#include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "Cauchy/Interface/CPU/InterfacePacketKernels.hpp"
 #include "Cauchy/Interface/CPU/InterfaceSamplingKernels.hpp"
@@ -210,17 +211,13 @@ namespace DNDS::Cauchy
         }
         std::shared_ptr<R::CommunicationContext> control;
         MPIInfo mpi;
-        // A receiver's queued accesses must use its execution.checkAccess
-        // policy, including while its interface writer is still pending.
-        // The Runtime deliberately rejects overlapping checked/unchecked
-        // reservations. Share one lane pair per policy, not per connection;
-        // both run the identical transfer/mapping sequence below.
+        // The simulation resolves a common access policy for packet writers
+        // and consumers. A packet's producer event covers all directed links.
         struct ValueLane
         {
-            R::EagerEngine engine;
+            std::shared_ptr<RankExecution> rank;
+            R::EagerEngine &engine;
             R::ExecutionStream compute, communication;
-            // Each lane writes its own resident counter. Diagnostics is
-            // the sole host observation, after the refresh lease retires.
             std::optional<R::Array<unsigned long long>> fallbacks;
             index CountFallbacks() const
             {
@@ -229,27 +226,21 @@ namespace DNDS::Cauchy
                 const auto host = fallbacks->To(R::Device::Host());
                 return index(host.Read().View()(0, 0));
             }
-            explicit ValueLane(bool checked, R::Device device, size_t workers)
-                : engine(workers, checked ? std::make_shared<R::AccessTrackingContext>() : nullptr)
+            explicit ValueLane(std::shared_ptr<RankExecution> execution)
+                : rank(std::move(execution)), engine(rank->Engine()), compute(rank->Compute()), communication(rank->Communication())
             {
-                if (device == R::Device::Host())
+                const auto device = rank->Device();
+                if (device != R::Device::Host())
                 {
-                    compute = engine.CreateCPUStream();
-                    communication = engine.CreateCPUStream();
-                }
-                else
-                {
-                    compute = engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal));
-                    communication = engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal));
                     R::Array<unsigned long long> count(R::RowLayout::Dense(1, 1));
                     count.Write().View()(0, 0) = 0;
                     fallbacks.emplace(count.To(device, compute.Context()));
                 }
             }
         };
-        std::unique_ptr<ValueLane> checkedValues, uncheckedValues;
+        std::unique_ptr<ValueLane> valueLane;
         std::optional<NumericalParticipants> participants;
-        using PendingTransfers = std::vector<std::pair<index, R::TransferOperation>>;
+        using PendingTransfers = std::vector<R::TransferOperation>;
 
         void Bind(Connection::DonorField &field, const std::optional<R::RowTransferPlan> &route, std::string channel)
         {
@@ -264,20 +255,20 @@ namespace DNDS::Cauchy
             field.result.emplace(payload.Bind(source, field.values, transport, std::move(options)));
             ++bindings;
         }
-        void Send(index receiver, Connection::DonorField &field, PendingTransfers &pending)
+        void Send(Connection::DonorField &field, PendingTransfers &pending)
         {
             if (!field.result)
                 return;
-            auto &lane = Lane(receiver);
+            auto &lane = *valueLane;
             if (participants->UsesCUDA())
             {
                 // Both prefixes are native CUDA events. The portable binding
                 // posts receives now, and sends after its pack event completes.
                 lane.communication.WaitFor(lane.compute.Record());
-                pending.emplace_back(receiver, field.result->SubmitReady(lane.engine, lane.communication));
+                pending.emplace_back(field.result->SubmitReady(lane.engine, lane.communication));
             }
             else
-                pending.emplace_back(receiver, field.result->SubmitAfter(lane.engine, lane.communication, lane.compute.Record()));
+                pending.emplace_back(field.result->SubmitAfter(lane.engine, lane.communication, lane.compute.Record()));
             ++launches;
         }
         void Await(PendingTransfers &pending)
@@ -291,21 +282,16 @@ namespace DNDS::Cauchy
                 {
                     ready = true;
                     for (auto &item : pending)
-                        ready = item.second.Test() && ready;
+                        ready = item.Test() && ready;
                 } while (!ready);
             }
             for (const auto &item : pending)
-                item.second.EnqueueWait(Lane(item.first).compute);
-        }
-        std::vector<bool> receiverChecks;
-        ValueLane &Lane(index receiver)
-        {
-            return receiverChecks.at(size_t(receiver)) ? *checkedValues : *uncheckedValues;
+                item.EnqueueWait(valueLane->compute);
         }
         void CheckVolumeSamples(const Connection &connection, Connection::StageRoute &route, const EquationDofs &source,
                                 const std::shared_ptr<const AdmissibilityPolicy> &bounds)
         {
-            auto &lane = Lane(connection.receiver);
+            auto &lane = *valueLane;
             if (lane.fallbacks)
             {
 #ifdef DNDS_USE_CUDA
@@ -449,12 +435,10 @@ namespace DNDS::Cauchy
         std::shared_ptr<Runtime::CommunicationContext> context,
         const std::vector<std::optional<FiniteVolume>> &localDomains,
         const std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> &workers,
-        std::vector<VolumeConnection> volume, real volumeTime)
+        std::vector<VolumeConnection> volume, real volumeTime, std::shared_ptr<RankExecution> rank)
         : _data(std::make_shared<Data>(CouplingContext(config, std::move(context))))
     {
         auto &data = *_data;
-        for (const auto &domain : config.Domains())
-            data.receiverChecks.push_back(domain.settings.execution.checkAccess);
         const auto coupling = data.mpi.comm;
         if (!config.Interfaces().empty())
             data.refreshEveryNonlinearIteration =
@@ -484,8 +468,15 @@ namespace DNDS::Cauchy
                     localDevice = device;
                     hostThreads = std::max(hostThreads, size_t(config.Domains()[size_t(iDomain)].settings.execution.hostThreads));
                 }
-            data.checkedValues = std::make_unique<Data::ValueLane>(true, localDevice.value_or(R::Device::Host()), hostThreads);
-            data.uncheckedValues = std::make_unique<Data::ValueLane>(false, localDevice.value_or(R::Device::Host()), hostThreads);
+            const auto selected = localDevice.value_or(R::Device::Host());
+            if (!rank)
+            {
+                const bool checked = std::any_of(config.Domains().begin(), config.Domains().end(),
+                                                 [](const auto &d) { return d.settings.execution.checkAccess; });
+                rank = std::make_shared<RankExecution>(selected, hostThreads, checked);
+            }
+            DNDS_check_throw_info(rank->Device() == selected, "interface execution does not match the local domains");
+            data.valueLane = std::make_unique<Data::ValueLane>(std::move(rank));
             for (const auto &domain : config.Domains())
             {
                 data.motion.emplace_back(domain.settings.motion, domain.settings.mesh.dimension);
@@ -501,8 +492,8 @@ namespace DNDS::Cauchy
                         data.donorBounds[iDomain] = std::make_shared<AdmissibilityPolicy>(fv.PrepareAdmissibility(data.workers[iDomain]));
                     if(localDomains[iDomain]->HasInterfaces())
                     {
-                        data.incoming[iDomain]=localDomains[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.Lane(iDomain).compute);
-                        data.staging[iDomain]=localDomains[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.Lane(iDomain).compute);
+                        data.incoming[iDomain]=localDomains[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.valueLane->compute);
+                        data.staging[iDomain]=localDomains[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.valueLane->compute);
                     }
                 } });
         std::optional<R::Device> numericalDevice;
@@ -746,7 +737,7 @@ namespace DNDS::Cauchy
         for (const auto &connection : _data->connections)
             result.queryPoints += connection.receiverRows.RowCount();
         result.changedDonors = _data->changedDonors;
-        index counts[4]{result.queryPoints, result.changedDonors, _data->remoteValueBytes, _data->meanFallbacks.load() + _data->checkedValues->CountFallbacks() + _data->uncheckedValues->CountFallbacks()};
+        index counts[4]{result.queryPoints, result.changedDonors, _data->remoteValueBytes, _data->meanFallbacks.load() + _data->valueLane->CountFallbacks()};
         MPI::AllreduceInPlace<MPI::Reduction::Sum>(
             MPI::ContiguousView<index>{counts, std::size(counts)}, _data->mpi.comm);
         result.queryPoints = counts[0];
@@ -769,7 +760,7 @@ namespace DNDS::Cauchy
         auto state = std::make_shared<RefreshOperation::State>(
             _data, _data->Enter(), time, epoch);
         auto &data = *_data;
-        std::vector<std::pair<index, R::TransferOperation>> transfers;
+        Data::PendingTransfers transfers;
         data.control->LocalStage([&]
                                  {
             DNDS_check_throw_info(domains.size()==data.discrete.size()&&std::isfinite(time),"invalid interface refresh descriptors/time");
@@ -787,8 +778,8 @@ namespace DNDS::Cauchy
                 if(data.discrete[iDomain]&&data.discrete[iDomain]->HasInterfaces())
                 {
                     if(!data.staging[iDomain])
-                        data.staging[iDomain]=data.discrete[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.Lane(iDomain).compute);
-                    else data.discrete[iDomain]->BeginBoundaryUpdate(*data.staging[iDomain], data.Lane(iDomain).compute);
+                        data.staging[iDomain]=data.discrete[iDomain]->BuildBoundaryInputs(data.workers[iDomain], data.valueLane->compute);
+                    else data.discrete[iDomain]->BeginBoundaryUpdate(*data.staging[iDomain], data.valueLane->compute);
                 }
             } });
         for (auto &connection : data.connections)
@@ -1081,7 +1072,7 @@ namespace DNDS::Cauchy
                 route.sampling.reset();
                 route.sampling.emplace(std::move(metrics),
                                        std::move(reconstruction),
-                                       std::move(map), data.Lane(connection.receiver).compute.Context());
+                                       std::move(map), data.valueLane->compute.Context());
                 route.donorCells = route.sampling->DonorCells();
                 data.control->LocalStage([&]
                                          {
@@ -1122,9 +1113,9 @@ namespace DNDS::Cauchy
                             packet.QuadratureValues().ComponentNumber(),
                             packet.QuadratureValues().CoupledField().Owned().RowCount(),
                             packet.FaceCenterValues().CoupledField().Owned().RowCount(),
-                            data.Lane(connection.receiver).compute.Context());
+                            data.valueLane->compute.Context());
                     }
-                    const auto execution=data.Lane(connection.receiver).compute.Context();
+                    const auto execution=data.valueLane->compute.Context();
                     if (execution.device!=R::Device::Host())
                     {
                         if (data.usesShield[connection.receiver])
@@ -1162,7 +1153,7 @@ namespace DNDS::Cauchy
                     if (publication)
                         input.emplace(publication->SamplingInputs(iField));
                     route.sampling->EvaluateDonors(
-                        data.Lane(connection.receiver).engine, data.Lane(connection.receiver).compute, input,
+                        data.valueLane->engine, data.valueLane->compute, input,
                         *route.fields[size_t(iField)].workspace);
                 }
                 // Overset queries need not coincide with positivity quadrature
@@ -1177,14 +1168,14 @@ namespace DNDS::Cauchy
             {
                 // A shield is a cell diagnostic. Sample its donor mean using
                 // the identical route, never extrapolate it as a flow DOF.
-                auto &lane = data.Lane(connection.receiver);
+                auto &lane = *data.valueLane;
                 Data::SampleShield(lane, route, publication && publication->_turbulence ? &*publication->_turbulence : nullptr);
-                data.Send(connection.receiver, *route.shield, transfers);
+                data.Send(*route.shield, transfers);
                 data.remoteValueBytes += route.remoteRows * sizeof(real);
             }
             data.remoteValueBytes += route.remoteRows * connection.donorDescriptor.at(0) * sizeof(real);
             for (auto &field : route.fields)
-                data.Send(connection.receiver, field, transfers);
+                data.Send(field, transfers);
         }
         state->launches = transfers.size();
         data.Await(transfers);
@@ -1225,7 +1216,7 @@ namespace DNDS::Cauchy
                 }
                 // Several connections may fill disjoint rows of one packet.
                 // Preserve rows written by earlier connections on this lane.
-                auto &lane = data.Lane(connection.receiver);
+                auto &lane = *data.valueLane;
                 DNDS_check_throw_info(route.packet, "interface receiver has no prepared packet operator");
                 route.packet->Submit(lane.engine, lane.compute, inputs, quadrature, faces, rotation);
                 if (route.shield)
@@ -1256,8 +1247,7 @@ namespace DNDS::Cauchy
             }
         }
         state->pending = data.staging;
-        data.checkedValues->compute.WaitFor(data.uncheckedValues->compute.Record());
-        state->completion = data.checkedValues->compute.Record();
+        state->completion = data.valueLane->compute.Record();
         return RefreshOperation(std::move(state));
     }
     InterfaceCoupling::RefreshOperation InterfaceCoupling::BeginRefresh(
@@ -1340,7 +1330,11 @@ namespace DNDS::Cauchy
                 if (data.staging[iDomain])
                     data.discrete[iDomain]->PublishBoundaryInputs(
                         *data.staging[iDomain], state.time, state.epoch,
-                        std::move(state.sources[size_t(iDomain)]), data.Lane(iDomain).compute);
+                        std::move(state.sources[size_t(iDomain)]),
+                        // The recorded packet prefix is complete. A host
+                        // publication can run on that same lane and must
+                        // never wait on its own still-executing callback.
+                        data.participants->UsesCUDA() ? std::optional<R::ExecutionStream>(data.valueLane->compute) : std::nullopt);
         }
         catch (...)
         {

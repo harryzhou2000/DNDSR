@@ -61,7 +61,7 @@ namespace DNDS::Cauchy
         std::unique_ptr<InterfaceCoupling> interfaces;
         if (_interfaces)
         {
-            interfaces = std::make_unique<InterfaceCoupling>(_config, _placement.ControlContext(), discrete, workers);
+            interfaces = std::make_unique<InterfaceCoupling>(_config, _placement.ControlContext(), discrete, workers, std::vector<VolumeConnection>{}, 0, _rank);
             interfaces->TransferHistory(*_interfaces, [&](index i, const BoundaryInputs &input)
                                         { return discrete[i]->TransferBoundaryInputs(_domains[i]->Discretization(), input,
                                                                                      *transfers[i], packets[i], workers[i]); });

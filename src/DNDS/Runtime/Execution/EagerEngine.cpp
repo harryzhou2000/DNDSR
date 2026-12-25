@@ -480,6 +480,12 @@ namespace DNDS::Runtime
         bool draining = false;
         std::atomic<size_t> openBorrows{0};
         explicit ExecutionRuntime(size_t threads) : host(std::make_shared<CPUExecutor>(threads)) {}
+        // The controller, streams and registered progress refer to one stable
+        // runtime. Only handles to that identity may be shared.
+        ExecutionRuntime(const ExecutionRuntime &) = delete;
+        ExecutionRuntime &operator=(const ExecutionRuntime &) = delete;
+        ExecutionRuntime(ExecutionRuntime &&) = delete;
+        ExecutionRuntime &operator=(ExecutionRuntime &&) = delete;
         void CheckOpen() const
         {
             DNDS_check_throw_info(phase.load() == Phase::Open, "execution context is closing or closed");

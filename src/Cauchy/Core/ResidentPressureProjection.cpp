@@ -6,8 +6,8 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     ResidentPressureProjection::ResidentPressureProjection(R::Device device, const NumericalParticipants &participants,
-                                                           const R::RowTransferPlan &route, const std::vector<index> &slots, index count, bool checked)
-        : _engine(0, checked ? std::make_shared<R::AccessTrackingContext>() : nullptr), _stream(_engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal))),
+                                                           const R::RowTransferPlan &route, const std::vector<index> &slots, index count, std::shared_ptr<RankExecution> rank)
+        : _rank(std::move(rank)), _engine(_rank->Engine()), _stream(_rank->Compute()),
           _slots(Upload(slots)), _local(R::RowLayout::Dense(route.SourceRows(), 2), device),
           _inbox(R::RowLayout::Dense(slots.size(), 2), device), _sums(R::RowLayout::Dense(count, 2), device),
           _delta(R::RowLayout::Dense(route.SourceRows(), 1), device), _error(R::RowLayout::Dense(1, 1), device)

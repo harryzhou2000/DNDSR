@@ -106,9 +106,9 @@ namespace DNDS::Cauchy
         Json UpdatePolicyMetadata() const;
         bool Admissible(const EquationDofs &state) const;
         Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
-               Diagnostics::SetupProgress progress);
+               Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank);
         Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
-               Diagnostics::SetupProgress progress);
+               Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank);
         void BeginTrial(real dt);
         struct MigrationTag
         {
@@ -138,10 +138,13 @@ namespace DNDS::Cauchy
         InterfaceDonorPublication PublishInterfaceDonor(
             int coupledStage, bool prepared) const;
         void BindInterfaceInputs(const BoundaryInputs &input, int coupledStage = -1);
-        /// Retained receiver binding for a queued publication. Captures only
-        /// plan/workspace/packet owners, never a Domain pointer. Execute in
-        /// compute-lane order before boundary-dependent work, not concurrently
-        /// with another use of the same domain workspaces.
+        /// Retain a DITR packet before the next interface round recycles the
+        /// staging buffers. Controller only, after packet completion. Ordinary
+        /// stages can share the published rows for the current round.
+        BoundaryInputs RetainInterfaceInput(const BoundaryInputs &input, int coupledStage) const;
+        /// Local receiver binding for a retained publication. Captures only
+        /// plan/workspace/packet owners, never a Domain pointer. The callback
+        /// runs in compute order and must not enqueue and wait on its own lane.
         std::function<void(const BoundaryInputs &)> PrepareInterfaceReceiver(int coupledStage);
 
     private:
@@ -237,7 +240,12 @@ namespace DNDS::Cauchy
         /// remain a separate acceptance gate from public FiniteVolume Execute;
         /// unsupported profiles reject before allocating numerical state.
         Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time = {},
-               Diagnostics::SetupProgress progress = {});
+               Diagnostics::SetupProgress progress = {}, std::shared_ptr<RankExecution> rank = {});
+        /// Compare resource identity without exposing the controller or a mutable stream.
+        bool SharesExecutionWith(const Domain &other) const
+        {
+            return _execution.Context().Rank() == other._execution.Context().Rank();
+        }
         /// Pin one accepted generation for synchronous or asynchronous output.
         /// The returned zero-copy snapshot blocks accepted-state publication
         /// until all copies are released.

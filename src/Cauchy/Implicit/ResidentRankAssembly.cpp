@@ -17,9 +17,9 @@ namespace DNDS::Cauchy
         using One = R::FixedRows<1>;
     }
 
-    ResidentRankAssembly::ResidentRankAssembly(R::Device device, index count, index owned, index width, bool checked)
-        : _domains(count), _engine(0, checked ? std::make_shared<R::AccessTrackingContext>() : nullptr), _compute(_engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal))),
-          _communication(_engine.CreateStream(std::make_shared<R::CUDALauncher>(device.ordinal))),
+    ResidentRankAssembly::ResidentRankAssembly(R::Device device, index count, index owned, index width, std::shared_ptr<RankExecution> rank)
+        : _domains(count), _rank(std::move(rank)), _engine(_rank->Engine()),
+          _compute(_rank->Compute()), _communication(_rank->Communication()),
           _held(R::RowLayout::Dense(owned, 1), device), _error(R::RowLayout::Dense(1, 1), device),
           _empty(R::RowLayout::Dense(0, width), device) {}
 
@@ -67,7 +67,7 @@ namespace DNDS::Cauchy
         LinearExecution execution{overlap, checks};
         execution.streams = LinearExecution::Streams{_compute, _communication};
         if (participants.Provider())
-            execution.reductions.emplace(participants.Context(), Context().device);
+            execution.reductions.emplace(participants.Context(), Context().device, _rank);
         else
             execution.reductions.emplace(participants.Context());
         execution.projectCycle = [held = _held](R::EagerEngine &engine, const R::ExecutionStream &lane, R::Array<real> &field)

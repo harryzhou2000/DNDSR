@@ -160,7 +160,7 @@ namespace DNDS::Cauchy
         DomainExecution(DomainProblem &problem, DomainState &state,
                         const ExecutionSettings &settings,
                         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
-                        Diagnostics::SetupProgress progress = {}, bool alreadyPlaced = false);
+                        Diagnostics::SetupProgress progress = {}, bool alreadyPlaced = false, std::shared_ptr<RankExecution> rank = {});
 
         Runtime::EagerEngine &Engine() const { return context.Engine(); }
         DomainExecutionContext &Context() { return context; }

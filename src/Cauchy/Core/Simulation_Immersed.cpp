@@ -93,7 +93,7 @@ namespace DNDS::Cauchy
         if (!change || !admission)
             return {};
 
-        auto next = std::make_unique<Domain>(config.placement.name, std::move(change->geometry), config.settings, _config.Time());
+        auto next = std::make_unique<Domain>(config.placement.name, std::move(change->geometry), config.settings, _config.Time(), Diagnostics::SetupProgress{}, _rank);
         next->InheritAcceptedControls(old);
         if (old._state.pressureGauge)
         {
