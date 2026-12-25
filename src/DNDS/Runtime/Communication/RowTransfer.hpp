@@ -9,6 +9,7 @@
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
 #include "DNDS/Runtime/Communication/TransferProvider.hpp"
 #include <functional>
+#include <exception>
 #include <string>
 #include <cstring>
 #include <cmath>
@@ -274,16 +275,22 @@ namespace DNDS::Runtime
         friend class PayloadPlan;
         friend class TransferOperation;
         friend class TransferGroup;
+        friend class TransferBatch;
+        enum class Posting
+        {
+            Immediate,
+            Reserve
+        };
         TransferBinding(std::shared_ptr<const PayloadPlan::State> plan, Buffer source, Buffer destination,
                         std::shared_ptr<const Reducer> reducer, TransferTransport transport, TransferOptions options,
                         bool layoutsValid = true);
         TransferOperation StartChecked(const ExecutionStream &stream, bool callerValid,
-                                       bool observeProducer) const;
+                                       bool observeProducer, Posting posting = Posting::Immediate) const;
         TransferOperation StartManaged(const ExecutionStream &stream, bool checked,
                                        bool callerValid, bool observeProducer,
-                                       EagerEngine *emptyEngine = nullptr) const;
+                                       EagerEngine *emptyEngine = nullptr, Posting posting = Posting::Immediate) const;
         bool HasEmptyDirectPayload() const;
-        TransferOperation Start(ExecutionContext context, bool scheduled, std::shared_ptr<AccessTrackingContext> tracking = {}, uint64_t lane = 0, bool callerValid = true) const;
+        TransferOperation Start(ExecutionContext context, bool scheduled, std::shared_ptr<AccessTrackingContext> tracking = {}, uint64_t lane = 0, bool callerValid = true, Posting posting = Posting::Immediate) const;
 
     public:
         /// Whether this binding supplies a native stream enqueue operation.
@@ -376,6 +383,7 @@ namespace DNDS::Runtime
         friend class TransferBinding;
         friend class MPIProgress;
         friend class TransferGroup;
+        friend class TransferBatch;
         std::shared_ptr<const AccessOrder> CheckedOrder() const;
         explicit TransferOperation(std::unique_ptr<State> state);
         explicit TransferOperation(std::unique_ptr<Detail::TransferProviderOperation> provider);
@@ -411,6 +419,30 @@ namespace DNDS::Runtime
         void EnqueueWait(const ExecutionStream &consumer) const;
         /// Portable MPI may need controller work and cannot be graph captured.
         bool RequiresHostProgress() const { return !_nativeCompletion; }
+    };
+
+    /// Controller entry for one independent phase across any number of prepared
+    /// peer routes. The caller supplies matching routes in protocol order. Rank
+    /// membership may differ by route. All control ranks enter, including ranks
+    /// with no payload. Borrowed binding pointers need only survive submission.
+    ///
+    /// The control context selects one optional agreement for the entire round.
+    /// Portable MPI reserves all local members before posting any. On rejection
+    /// all unmodified reservations are cancelled. Native stream providers own
+    /// their enqueue checks and are fail-fast once the round commits. Bindings
+    /// using a separate communication worker are outside this protocol.
+    ///
+    /// Returned managed operations preserve field order. The controller must
+    /// order consumers after completion and progress every send in the round.
+    /// No consumer wait or engine drain is performed here.
+    class TransferBatch
+    {
+    public:
+        static std::vector<TransferOperation> SubmitAfter(
+            const CommunicationContext &control, EagerEngine &engine,
+            const ExecutionStream &communication, StreamEvent producer,
+            const std::vector<const TransferBinding *> &members,
+            std::exception_ptr preparationFailure = {});
     };
 
     /// Opt-in prepared CPU MPI bundle; existing separate starts remain default.

@@ -12,6 +12,7 @@
 #include <mutex>
 #include <atomic>
 #include <thread>
+#include <unordered_set>
 
 namespace DNDS::Runtime
 {
@@ -294,8 +295,14 @@ namespace DNDS::Runtime
         std::mutex mutex;
         std::shared_ptr<AccessTrackingContext> tracking;
         uint64_t lane = 0;
-        void Preflight(bool valid, const char *message) const
+        void Preflight(bool valid, const char *message, Posting posting = Posting::Immediate) const
         {
+            if (posting == Posting::Reserve)
+            {
+                // The controller will agree on every reservation together.
+                DNDS_check_throw_info(valid, message);
+                return;
+            }
             CommunicationDetail::Preflight(valid, comm, collectivePreflight, message);
         }
         ~State()
@@ -853,7 +860,7 @@ namespace DNDS::Runtime
     }
     TransferOperation TransferBinding::StartManaged(const ExecutionStream &stream, bool checked,
                                                     bool callerValid, bool observeProducer,
-                                                    EagerEngine *emptyEngine) const
+                                                    EagerEngine *emptyEngine, Posting posting) const
     {
         DNDS_check_throw_info(_state, "managed MPI begin requires an MPI binding; native providers use Enqueue");
         const bool emptyDirect = emptyEngine && HasEmptyDirectPayload();
@@ -888,14 +895,14 @@ namespace DNDS::Runtime
             if (checked)
             {
                 _state->Preflight(valid && idle && bool(stream._tracking),
-                                  "checked MPI stream preflight failed on a rank");
-                _state->Preflight(true, "unordered checked MPI access on a rank");
+                                  "checked MPI stream preflight failed on a rank", posting);
+                _state->Preflight(true, "unordered checked MPI access on a rank", posting);
             }
             const auto placed = [&](const Buffer &buffer)
             { return buffer.GetDevice() == Device::Host() || buffer.GetDevice() == context.device; };
             _state->Preflight(valid && idle && _state->plan->route.Valid() &&
                                   placed(_state->source) && placed(_state->destination),
-                              "transfer access/stream preflight failed on a rank");
+                              "transfer access/stream preflight failed on a rank", posting);
             auto retained = _state;
             try
             {
@@ -912,10 +919,10 @@ namespace DNDS::Runtime
         }
         try
         {
-            managed->operation = checked ? StartChecked(stream, valid, observeProducer)
-                                         : Start(context, true, {}, 0, valid);
+            managed->operation = checked ? StartChecked(stream, valid, observeProducer, posting)
+                                         : Start(context, true, {}, 0, valid, posting);
             managed->order = managed->operation.CheckedOrder();
-            managed->armed = true;
+            managed->armed = posting == Posting::Immediate;
         }
         catch (...)
         {
@@ -928,7 +935,7 @@ namespace DNDS::Runtime
         return result;
     }
     TransferOperation TransferBinding::StartChecked(const ExecutionStream &stream,
-                                                    bool callerValid, bool observeProducer) const
+                                                    bool callerValid, bool observeProducer, Posting posting) const
     {
         DNDS_check_throw_info(_state, "BeginChecked is an MPI bridge; native providers use Enqueue");
         auto tracking = stream._tracking;
@@ -964,15 +971,15 @@ namespace DNDS::Runtime
             MPI::AbortIfSolverFailure("MPI row transfer preparation failed");
             valid = false;
         }
-        _state->Preflight(valid, "checked MPI stream preflight failed on a rank");
-        return Start(stream.Context(), true, std::move(tracking), lane);
+        _state->Preflight(valid, "checked MPI stream preflight failed on a rank", posting);
+        return Start(stream.Context(), true, std::move(tracking), lane, true, posting);
     }
     void TransferBinding::Enqueue(EagerEngine &engine, const ExecutionStream &stream) const
     {
         DNDS_check_throw_info(_provider, "MPI transfer requires explicit host progress; Enqueue needs a stream-native provider");
         _provider->Enqueue(engine, stream);
     }
-    TransferOperation TransferBinding::Start(ExecutionContext context, bool scheduled, std::shared_ptr<AccessTrackingContext> tracking, uint64_t lane, bool callerValid) const
+    TransferOperation TransferBinding::Start(ExecutionContext context, bool scheduled, std::shared_ptr<AccessTrackingContext> tracking, uint64_t lane, bool callerValid, Posting posting) const
     {
         if (_provider)
         {
@@ -987,7 +994,7 @@ namespace DNDS::Runtime
             const bool valid = op->Prepare(scheduled, bool(tracking), callerValid);
             try
             {
-                _state->Preflight(valid, "transfer access/stream preflight failed on a rank");
+                _state->Preflight(valid, "transfer access/stream preflight failed on a rank", posting);
             }
             catch (...)
             {
@@ -995,6 +1002,8 @@ namespace DNDS::Runtime
                 op->CancelPrepared();
                 throw;
             }
+            if (posting == Posting::Reserve)
+                return;
             if (_state->options.communicationWorker)
             {
                 std::lock_guard<std::mutex> lock(_state->mutex);
@@ -1013,7 +1022,7 @@ namespace DNDS::Runtime
                     accesses.push_back({*buffer, AccessMode::Write});
             tracking->Submit(lane, accesses, [&](auto submission)
                              { op->checked = submission; begin(); }, [&](bool valid)
-                             { _state->Preflight(valid, "unordered checked MPI access on a rank"); });
+                             { _state->Preflight(valid, "unordered checked MPI access on a rank", posting); });
         }
         else
             begin();
@@ -1053,6 +1062,97 @@ namespace DNDS::Runtime
         }
         return result;
     }
+    std::vector<TransferOperation> TransferBatch::SubmitAfter(
+        const CommunicationContext &control, EagerEngine &engine,
+        const ExecutionStream &communication, StreamEvent producer,
+        const std::vector<const TransferBinding *> &members, std::exception_ptr failure)
+    {
+        std::vector<TransferOperation> operations;
+        if (!failure)
+            try
+            {
+                DNDS_check_throw_info(engine.Owns(communication), "batch communication stream belongs to another engine");
+                operations.resize(members.size());
+                std::unordered_set<const void *> unique;
+                bool observeOnHost = false;
+                for (const auto *member : members)
+                {
+                    DNDS_check_throw_info(member, "null transfer in batch");
+                    const auto &state = member->_state;
+                    const void *identity = state ? static_cast<const void *>(state.get()) : member->_provider.get();
+                    DNDS_check_throw_info(identity && unique.insert(identity).second,
+                                          "empty or repeated binding in transfer batch");
+                    if (!state)
+                        continue;
+                    DNDS_check_throw_info(!state->options.communicationWorker, "batched transfer requires controller progress");
+                    observeOnHost |= state->transport != TransferTransport::DevicePacked && !member->HasEmptyDirectPayload();
+                }
+                if (observeOnHost)
+                    producer.WaitHost();
+                communication.WaitFor(std::move(producer));
+                for (size_t i = 0; i < members.size(); ++i)
+                {
+                    const auto &binding = *members[i];
+                    if (binding._provider)
+                        continue;
+                    const bool importOrder = engine.ChecksAccess() && binding._state->transport == TransferTransport::DevicePacked;
+                    operations[i] = binding.StartManaged(communication, engine.ChecksAccess(), true, importOrder,
+                                                         &engine, TransferBinding::Posting::Reserve);
+                }
+            }
+            catch (...)
+            {
+                MPI::AbortIfSolverFailure("transfer batch preparation failed");
+                failure = std::current_exception();
+            }
+
+        // All CPU reservations and device pack launches precede this point.
+        // Device packs may run during the vote. No field has posted yet.
+        int valid = !failure;
+        if (control.ChecksCollectivePreflight())
+        {
+            MPI_Request agreement = MPI_REQUEST_NULL;
+            if (MPI_Iallreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, control.Communicator(), &agreement) != MPI_SUCCESS ||
+                MPI_Wait(&agreement, MPI_STATUS_IGNORE) != MPI_SUCCESS)
+                MPI::Abort(control.Communicator(), "transfer batch agreement failed");
+        }
+        else if (!valid)
+            MPI::Abort(control.Communicator(), "unchecked transfer batch preparation failed");
+        if (!valid)
+        {
+            for (auto &operation : operations)
+                if (auto &pending = operation._managed)
+                {
+                    pending->operation._state->CancelPrepared();
+                    pending->Retire();
+                }
+            if (failure)
+                std::rethrow_exception(failure);
+            MPI::CheckPreflight(false, "a peer rejected the transfer batch");
+        }
+        // A partial commit cannot be rolled back. Only the controller posts
+        // and arms entries. Registered progress skips unarmed reservations.
+        try
+        {
+            for (size_t i = 0; i < members.size(); ++i)
+            {
+                if (members[i]->_provider)
+                    operations[i] = members[i]->SubmitReady(engine, communication);
+                else if (auto &pending = operations[i]._managed)
+                {
+                    pending->operation._state->Post();
+                    pending->armed = true;
+                }
+                // An empty direct binding already has a no-op stream event.
+            }
+        }
+        catch (...)
+        {
+            MPI::AbortCaught(control.Communicator(), "transfer batch failed after commit");
+        }
+        return operations;
+    }
+
     TransferGroup::TransferGroup(std::shared_ptr<CommunicationContext> context, std::vector<TransferBinding> bindings)
         : _context(std::move(context)), _bindings(std::move(bindings))
     {

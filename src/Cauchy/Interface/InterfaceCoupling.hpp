@@ -76,6 +76,14 @@ namespace DNDS::Cauchy
         };
 
     private:
+        static std::vector<index> Describe(const InterfaceDonorPublication &publication);
+        /// Collective stage setup only. Establish schemas, point matches,
+        /// sampling workspaces and stable transfer bindings before value rounds.
+        void PrepareRoutes(const RefreshOperation::State &state);
+        /// Local production only. Check the frozen epoch and sample all donor
+        /// fields and shields into the prepared slots. The outer controller
+        /// owns reservation, agreement, transport and publication.
+        void SampleDonors(const RefreshOperation::State &state, bool valuesOnly);
         RefreshOperation BeginRefreshImpl(
             const std::vector<InterfaceDomainInput> &domains, real time,
             StateEpoch epoch, bool valuesOnly);

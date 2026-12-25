@@ -36,6 +36,13 @@ extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Dat
         ++reductionNumber;
     return PMPI_Allreduce(send, receive, count, type, operation, comm);
 }
+extern "C" int MPI_Iallreduce(const void *send, void *receive, int count, MPI_Datatype type, MPI_Op operation,
+                              MPI_Comm comm, MPI_Request *request)
+{
+    if (countReductions)
+        ++reductionNumber;
+    return PMPI_Iallreduce(send, receive, count, type, operation, comm, request);
+}
 
 int main(int argc, char **argv)
 {
@@ -138,6 +145,69 @@ TEST_CASE("Prepared CPU transfer groups retain separate payloads and perform one
                 // The same retained bindings still support ordinary starts.
                 for (const auto &binding : bindings)
                     binding.Begin().Wait();
+            }
+        }
+}
+
+TEST_CASE("One checked batch spans distinct payload namespaces and releases all fields on rejection")
+{
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const int participants = std::min(size, 2);
+    const int previous = (rank + participants - 1) % participants;
+    const bool member = rank < participants;
+    for (bool checked : {true, false})
+        for (bool tracking : {true, false})
+        {
+            CAPTURE(checked);
+            CAPTURE(tracking);
+            CommunicationContext control(MPI_COMM_WORLD, checked);
+            EagerEngine engine(tracking ? 1 : 0, tracking ? std::make_shared<AccessTrackingContext>() : nullptr);
+            auto compute = engine.CreateCPUStream(), communication = engine.CreateCPUStream();
+            std::vector<Array<double>> inputs, outputs;
+            std::vector<TransferBinding> bindings;
+            for (int field = 0; field < 3; ++field)
+            {
+                auto routeContext = std::make_shared<CommunicationContext>(MPI_COMM_WORLD);
+                std::vector<RowRequest> requests;
+                if (member)
+                    requests.push_back({previous, 0, 0});
+                RowTransferPlan route(routeContext, member, member, requests);
+                inputs.emplace_back(RowLayout::Dense(member, 1));
+                outputs.emplace_back(RowLayout::Dense(member, 1));
+                PayloadPlan payload(route, inputs.back().Layout(), outputs.back().Layout(), ElementSchema::For<double>());
+                bindings.push_back(payload.Bind(inputs.back(), outputs.back(), field == 1 ? TransferTransport::HostPacked : TransferTransport::Direct));
+            }
+            const std::vector<const TransferBinding *> fields{&bindings[0], &bindings[1], &bindings[2]};
+            if (checked)
+            {
+                const auto before = outputs[0].Version();
+                std::optional<Array<double>::WriteLease> busy;
+                if (!rank)
+                    busy.emplace(inputs.back().Write());
+                CHECK_THROWS(TransferBatch::SubmitAfter(control, engine, communication, compute.Record(), fields));
+                CHECK(outputs.front().Version() == before);
+                busy.reset();
+                CHECK_THROWS(TransferBatch::SubmitAfter(control, engine, communication, compute.Record(), {fields[0], fields[0]}));
+            }
+            for (int iteration = 0; iteration < 2; ++iteration)
+            {
+                if (member)
+                    for (int field = 0; field < 3; ++field)
+                        inputs[field].Write().View()(0, 0) = 100 * iteration + 10 * field + rank;
+                {
+                    CountReductions count;
+                    auto operations = TransferBatch::SubmitAfter(control, engine, communication, compute.Record(), fields);
+                    REQUIRE(operations.size() == fields.size());
+                    for (auto &operation : operations)
+                        operation.EnqueueWait(compute);
+                    compute.Record().WaitHost();
+                    CHECK(reductionNumber == int(checked));
+                }
+                if (member)
+                    for (int field = 0; field < 3; ++field)
+                        CHECK(outputs[field].Read().View()(0, 0) == 100 * iteration + 10 * field + previous);
             }
         }
 }
