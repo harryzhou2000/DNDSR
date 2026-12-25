@@ -189,12 +189,7 @@ namespace DNDS::Cauchy
                     _interfaces &&
                         _interfaces->RefreshEveryNonlinearIteration(),
                     "nonlinear interface refresh requested for a frozen cadence");
-                localPhase(
-                    [&](index, Domain &domain)
-                    {
-                        domain.PrepareInterface(coupledStage, true, stageTime);
-                    },
-                    "nonlinear interface donor reconstruction");
+                PrepareDonors(_domains, coupledStage, true, stageTime);
                 StateEpoch epoch;
                 epoch.acceptedStep = _step;
                 epoch.trial = trialIdentifier;
@@ -369,16 +364,12 @@ namespace DNDS::Cauchy
                         for (int slot = 0; slot < group.coupledStages; ++slot)
                         {
                             const real time = group.times[size_t(slot)];
-                            localPhase([&](index, Domain &domain)
-                                       { domain.PrepareInterface(slot, false, time); },
-                                       "interface predictor halos");
+                            PrepareDonors(_domains, slot, false, time);
                             refresh(time, group.stage, false, false, slot);
                             const int sweeps = group.implicit ? 1 : InitialTraceSweeps();
                             for (int sweep = 0; sweep < sweeps; ++sweep)
                             {
-                                localPhase([&](index, Domain &domain)
-                                           { domain.PrepareInterface(slot, true, time); },
-                                           "interface donor reconstruction");
+                                PrepareDonors(_domains, slot, true, time);
                                 refresh(time, group.stage, true, false, slot);
                             }
                         }
@@ -424,17 +415,15 @@ namespace DNDS::Cauchy
                                    // An idle residual must read the accepted
                                    // endpoint packet, never the previous
                                    // nonlinear evaluation's queued input.
-                                   domain._execution.Context().ClearEvaluationDependency();
-                                   domain.PrepareInterface(0, false, 0); }, "accepted-time predictor halos");
+                                   domain._execution.Context().ClearEvaluationDependency(); }, "clear trial packet bindings");
+                    PrepareDonors(_domains, 0, false, 0);
                     // The accepted packet must use the exact controller
                     // clock. A rounded (_time + dt) can differ by an ulp.
                     const real endpoint = _config.Time().steady ? _time : acceptedTime.value_or(_time + dt);
                     refresh(endpoint, 0, false, true);
                     for (int sweep = 0; sweep < AcceptedTraceSweeps(); ++sweep)
                     {
-                        localPhase([&](index, Domain &domain)
-                                   { domain.PrepareInterface(0, true, endpoint); },
-                                   "accepted interface traces");
+                        PrepareDonors(_domains, 0, true, endpoint);
                         refresh(endpoint, 0, true, true);
                     }
                     if (movingOverset && _config.TreeOverset()->initialRate.checkEndpoint)

@@ -373,26 +373,6 @@ namespace DNDS::Cauchy
         _stepClaim = std::move(claim);
         return result;
     }
-    void Domain::PrepareCoupledInterface(int coupledStage, bool reconstructed)
-    {
-        DNDS_check_throw_info(_state.stageGroup && _state.stageGroup->coupledStages == 2 &&
-                                  (coupledStage == 0 || coupledStage == 1) &&
-                                  _coupledMiddle,
-                              "invalid coupled interface preparation");
-        if (reconstructed)
-            ActivateCoupledInterface(coupledStage);
-        auto &state = _state.timeStepper->GroupState(
-            *_state.stageGroup, _state.trial, coupledStage);
-        auto &reconstruction = coupledStage == 0 ? *_coupledMiddle->state
-                                                 : *_state.reconstruction;
-        _problem.finiteVolume.Execute(
-            state, reconstruction, *_execution.workspace,
-            _execution.Context(),
-            reconstructed
-                ? FiniteVolumeEvaluation::Reconstruction(
-                      _state.stageGroup->times[size_t(coupledStage)])
-                : FiniteVolumeEvaluation::Sampling());
-    }
     InterfaceDonorPublication
     Domain::PublishCoupledInterfaceDonor(int coupledStage, bool reconstructed) const
     {

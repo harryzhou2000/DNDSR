@@ -55,6 +55,7 @@ namespace DNDS::Algebra
         std::shared_ptr<Data> _data;
 
     public:
+        class Prepared;
         class Operation
         {
             std::shared_ptr<Data> _data;
@@ -68,6 +69,7 @@ namespace DNDS::Algebra
             std::shared_ptr<SourceStamp> _source;
             bool _observed = false;
             friend class DofHalo;
+            friend class Prepared;
             Operation(std::shared_ptr<Data> data, Runtime::TransferOperation operation, Epoch epoch,
                       std::shared_ptr<SourceStamp> source = {})
                 : _data(std::move(data)), _operation(std::move(operation)), _epoch(std::move(epoch)),
@@ -177,6 +179,62 @@ namespace DNDS::Algebra
             }
         };
 
+    private:
+        /// Record the owned version at producer retirement. Taking Version()
+        /// at submission would capture the previous write on worker and GPU lanes.
+        auto CaptureSource(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream) const
+        {
+            auto source = std::make_shared<typename Operation::SourceStamp>();
+            engine.SubmitOperation(stream, [](Runtime::ExecutionContext) {}, [source, field = _data->field](std::exception_ptr error) noexcept
+                                   {
+                source->failure = error;
+                if (!error)
+                {
+                    try { source->version = field.Owned().Version(); }
+                    catch (...) { source->failure = std::current_exception(); }
+                } });
+            return source;
+        }
+
+    public:
+        /// A controller-owned publication ticket for a transfer batch. The
+        /// ticket records local source metadata only. Dropping a rejected
+        /// ticket leaves the previous publication and active flag untouched.
+        class Prepared
+        {
+            friend class DofHalo;
+            std::shared_ptr<Data> _data;
+            Epoch _epoch;
+            std::shared_ptr<typename Operation::SourceStamp> _source;
+            Prepared(std::shared_ptr<Data> data, Epoch epoch, std::shared_ptr<typename Operation::SourceStamp> source)
+                : _data(std::move(data)), _epoch(std::move(epoch)), _source(std::move(source)) {}
+
+        public:
+            Prepared(const Prepared &) = delete;
+            Prepared &operator=(const Prepared &) = delete;
+            Prepared(Prepared &&) = default;
+            const Runtime::TransferBinding &Binding() const { return _data->binding; }
+            /// Supply the operation at this ticket's batch offset exactly once.
+            /// Retire through Operation to publish the new ghost epoch.
+            Operation Accept(Runtime::TransferOperation operation) &&
+            {
+                DNDS_check_throw_info(_data && !_data->active, "invalid halo publication ticket");
+                _data->publication.reset();
+                _data->publicationFailure = {};
+                _data->active = true;
+                return Operation(std::move(_data), std::move(operation), std::move(_epoch), std::move(_source));
+            }
+        };
+        /// Call on the controller before admitting the complete transfer batch.
+        /// No posting or agreement occurs here. Serialize with Begin and Wait.
+        Prepared Prepare(Epoch epoch, Runtime::EagerEngine &engine, const Runtime::ExecutionStream &producer)
+        {
+            DNDS_check_throw_info(!_data->active && _data->Matches(_data->field) &&
+                                      producer.Context().device == _data->field.Device(),
+                                  "halo binding is stale, busy or has mismatched placement");
+            return Prepared(_data, std::move(epoch), CaptureSource(engine, producer));
+        }
+
         /// Collective construction. Layouts remain AoS/SoA/AoSoA as bound;
         /// ordinary direct h-indexed transfer is the default transport.
         DofHalo(Field &field, Runtime::RowTransferPlan route, Runtime::TransferOptions options = {},
@@ -220,22 +278,11 @@ namespace DNDS::Algebra
                 MPI::LocalStage(MPIInfo(_data->route.Communicator()), validate);
             _data->publication.reset();
             _data->publicationFailure = {};
-            // Source versions are committed at actual producer retirement.
-            // Capture the stamp in that order, rather than snapshotting a stale
-            // CPU version when native kernels have only been submitted.
-            auto source = std::make_shared<typename Operation::SourceStamp>();
-            auto field = _data->field;
+            std::shared_ptr<typename Operation::SourceStamp> source;
             Runtime::StreamEvent frontier;
             try
             {
-                engine.SubmitOperation(stream, [](Runtime::ExecutionContext) {}, [source, field](std::exception_ptr error) noexcept
-                                       {
-                    source->failure = error;
-                    if (!error)
-                    {
-                        try { source->version = field.Owned().Version(); }
-                        catch (...) { source->failure = std::current_exception(); }
-                    } });
+                source = CaptureSource(engine, stream);
                 frontier = stream.Record();
             }
             catch (...)

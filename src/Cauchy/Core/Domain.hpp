@@ -16,6 +16,7 @@ namespace DNDS::Cauchy
     struct ImmersedLoads;
     struct ImmersedSiteObservation;
     class PreparedImmersedWall;
+    struct SpatialInput;
     /// One participating domain. Placement/context ownership belongs to the
     /// simulation; this object owns only local mesh, equation, fields and
     /// numerical workspace. Simulation coordinates its accepted clock;
@@ -134,7 +135,9 @@ namespace DNDS::Cauchy
         int GroupNumber() const;
         /// Interface operands of the prepared group, or the accepted/trial
         /// endpoint when no group is active. Slot zero is the ordinary stage.
-        void PrepareInterface(int coupledStage, bool reconstructed, real time);
+        /// Select borrowed donor operands and the previous packet for this
+        /// stage. The simulation schedules all exchanges after gathering them.
+        SpatialInput InterfaceInput(int coupledStage, bool reconstructed, real time);
         InterfaceDonorPublication PublishInterfaceDonor(
             int coupledStage, bool prepared) const;
         void BindInterfaceInputs(const BoundaryInputs &input, int coupledStage = -1);
@@ -148,7 +151,6 @@ namespace DNDS::Cauchy
         std::function<void(const BoundaryInputs &)> PrepareInterfaceReceiver(int coupledStage);
 
     private:
-        void PrepareCoupledInterface(int coupledStage, bool reconstructed);
         InterfaceDonorPublication PublishCoupledInterfaceDonor(
             int coupledStage, bool reconstructed) const;
         void ActivateCoupledInterface(int coupledStage);

@@ -1,3 +1,4 @@
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Geometry/BackgroundConstruction.hpp"
@@ -67,6 +68,10 @@ namespace DNDS::Cauchy
         }
         _placement.ControlContext()->LocalStage([&]
                                                 { _rank = RankExecution::Create(_config, _placement); }, "simulation rank execution setup failed");
+        const bool checked = std::any_of(_config.Domains().begin(), _config.Domains().end(),
+                                         [](const auto &domain)
+                                         { return domain.settings.implicit.collectiveChecks; });
+        _spatialControl = checked ? _placement.ControlContext() : _placement.ControlContext()->WithPreflight(false);
         bool domainProgressWriter = false;
         for (auto local : _placement.LocalDomains())
             domainProgressWriter |= _placement.DomainRank(local) == 0;
@@ -174,6 +179,16 @@ namespace DNDS::Cauchy
         BindCoupling(_domains, std::move(volume), _interfaces, _pressureGauge, _rankLinear, _overset);
     }
 
+    void Simulation::PrepareDonors(std::vector<std::unique_ptr<Domain>> &domains, int slot, bool reconstruct, real time)
+    {
+        std::vector<SpatialInput> inputs;
+        inputs.reserve(_placement.LocalDomains().size());
+        for (auto &domain : domains)
+            if (domain)
+                inputs.push_back(domain->InterfaceInput(slot, reconstruct, time));
+        SpatialBatch::PrepareDonors(*_spatialControl, *_rank, inputs, _config, reconstruct);
+    }
+
     int Simulation::InitialTraceSweeps() const
     {
         return _tree && _config.Domains().front().settings.equation.system == "incompressibleACM"
@@ -214,12 +229,7 @@ namespace DNDS::Cauchy
             // Separate packet allocations preserve these traces on rejection.
             const auto initialize = [&](bool prepared)
             {
-                for (auto &domain : domains)
-                    if (domain)
-                    {
-                        auto &control = *domain;
-                        control.PrepareInterface(0, prepared, _time);
-                    }
+                PrepareDonors(domains, 0, prepared, _time);
                 std::vector<InterfaceDomainInput> ports(domains.size());
                 for (index iDomain = 0; iDomain < index(domains.size());
                      ++iDomain)

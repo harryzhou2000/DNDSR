@@ -1058,6 +1058,8 @@ namespace DNDS::Cauchy
                                                       std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
                                                       bool meanOnly, WorkspaceOptions options = WorkspaceOptions()) const;
         friend class NonlinearSolver;
+        friend class SpatialBatch;
+        struct SpatialFrame;
         void ExecuteImpl(EquationDofs &, ReconstructionState &, Workspace &, DomainExecutionContext &,
                          FiniteVolumeEvaluation, OptionalRef<SpatialPublication>) const;
         enum class SpatialPurpose

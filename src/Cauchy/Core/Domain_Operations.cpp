@@ -1,3 +1,4 @@
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/Domain.hpp"
 
 namespace DNDS::Cauchy
@@ -98,17 +99,21 @@ namespace DNDS::Cauchy
     {
         return _state.trialEpoch.trial;
     }
-    void Domain::PrepareInterface(int coupledStage, bool reconstructed, real time)
+    SpatialInput Domain::InterfaceInput(int coupledStage, bool reconstructed, real time)
     {
         if (_state.stageGroup && _state.stageGroup->coupledStages == 2)
         {
-            PrepareCoupledInterface(coupledStage, reconstructed);
-            return;
+            DNDS_check_throw_info((coupledStage == 0 || coupledStage == 1) && _coupledMiddle,
+                                  "invalid coupled interface preparation");
+            if (reconstructed)
+                ActivateCoupledInterface(coupledStage);
+            auto &state = _state.timeStepper->GroupState(*_state.stageGroup, _state.trial, coupledStage);
+            auto &reconstruction = coupledStage == 0 ? *_coupledMiddle->state : *_state.reconstruction;
+            return {_problem.finiteVolume, state, reconstruction, *_execution.workspace,
+                    _state.stageGroup->times[size_t(coupledStage)]};
         }
         DNDS_check_throw_info(coupledStage == 0, "ordinary interface has only one stage slot");
-        _problem.finiteVolume.Execute(
-            _state.trial, *_state.reconstruction, *_execution.workspace,
-            _execution.Context(), reconstructed ? FiniteVolumeEvaluation::Reconstruction(time) : FiniteVolumeEvaluation::Sampling());
+        return {_problem.finiteVolume, _state.trial, *_state.reconstruction, *_execution.workspace, time};
     }
     InterfaceDonorPublication
     Domain::PublishInterfaceDonor(int coupledStage, bool prepared) const
