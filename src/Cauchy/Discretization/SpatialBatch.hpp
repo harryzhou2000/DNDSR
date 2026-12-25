@@ -47,6 +47,7 @@ namespace DNDS::Cauchy
     {
         friend class FiniteVolume;
         std::shared_ptr<Runtime::CommunicationContext> _control;
+        std::shared_ptr<Runtime::CommunicationContext> _transfers;
         RankExecution &_rank;
         std::vector<index> _domains;
         int _sweeps = 0, _orders = 0;

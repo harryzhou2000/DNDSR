@@ -951,6 +951,10 @@ TEST_CASE("P3 flow5 crosses a posed disk interface with dense and sparse distrib
                 input["time"]["exactReconstructionRollback"] = true;
             const auto factory = [](I iDomain, const auto &, const auto &domainMPI)
             { return CauchyTest::VortexPatch(domainMPI, iDomain == 1, 12, 32); };
+            // This combination deliberately holds a reader on just one rank
+            // below and expects recoverable, coordinated rejection.
+            if (!split && omega != 0)
+                input["defaults"]["implicit"]["collectiveChecks"] = true;
             const auto sparseConfig = C::SimulationConfig::ResolveCollective(input, mpi.comm);
             C::Simulation sparse(sparseConfig, mpi.comm, factory);
             const auto initial = Integrals(sparse);

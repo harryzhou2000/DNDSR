@@ -53,7 +53,8 @@ namespace DNDS::Cauchy
         // Request each remote (domain, owned row) once per receiving rank.
         // The owner can have holes or a different set of local domains.
         R::RowTransferPlan BuildHalo(const DomainPlacement &placement, const std::vector<DomainMap> &maps,
-                                     index owned, const std::vector<Address> &ghosts)
+                                     index owned, const std::vector<Address> &ghosts,
+                                     const std::shared_ptr<R::CommunicationContext> &transfers)
         {
             const auto context = placement.ControlContext();
             std::vector<std::vector<index>> targets(placement.Size());
@@ -90,7 +91,7 @@ namespace DNDS::Cauchy
                         send[peer].push_back(row);
                     }
                 } });
-            return R::RowTransferPlan::Known(context, owned, index(ghosts.size()), std::move(send), std::move(receive));
+            return R::RowTransferPlan::Known(transfers, owned, index(ghosts.size()), std::move(send), std::move(receive));
         }
 
         R::TransferBinding Bind(const R::RowTransferPlan &route, Field &field, const NumericalParticipants &participants)
@@ -153,6 +154,7 @@ namespace DNDS::Cauchy
     struct RankLinearSystem::Data
     {
         DomainPlacement placement;
+        std::shared_ptr<R::CommunicationContext> executionControl, transfers;
         std::shared_ptr<RankExecution> rank;
         std::vector<index> local;
         std::vector<DomainMap> maps;
@@ -173,7 +175,7 @@ namespace DNDS::Cauchy
         std::optional<LinearSolver> solver;
 
         Data(const SimulationConfig &config, const DomainPlacement &domains, std::vector<InterfaceDonorRow> input, real time, std::shared_ptr<RankExecution> owner)
-            : placement(domains), rank(owner ? std::move(owner) : RankExecution::Create(config, domains)), local(domains.LocalDomains()), maps(domains.DomainNumber()),
+            : placement(domains), executionControl(placement.ControlContext()->WithPreflight(config.CheckLocalBatches())), rank(owner ? std::move(owner) : RankExecution::Create(config, domains)), local(domains.LocalDomains()), maps(domains.DomainNumber()),
               donors(std::move(input)), controls(config.Domains().front().settings.implicit),
               acm(config.Domains().front().settings.equation.system == "incompressibleACM"),
               extendedGas(!acm && (config.Domains().front().settings.equation.rans.model != "none" ||
@@ -181,6 +183,8 @@ namespace DNDS::Cauchy
               nccl(config.Domains().front().settings.execution.communication == "nccl"),
               overlap(config.Domains().front().settings.execution.overlap)
         {
+            controls.collectiveChecks = config.CheckLocalBatches();
+            transfers = placement.ControlContext()->WithPreflight(config.CheckTransferBatches());
             for (const auto &domain : config.Domains())
                 frames.push_back(RigidMotion(domain.settings.motion, domain.settings.mesh.dimension).At(time));
         }
@@ -198,7 +202,7 @@ namespace DNDS::Cauchy
             std::vector<index> core;
             const bool amgx = controls.linear.method == "amgx";
             const auto device = domains.empty() ? R::Device::Host() : domains.front().state.Device();
-            participants.emplace(context, domains.empty() ? std::nullopt : std::optional<R::Device>{device}, nccl);
+            participants.emplace(transfers, domains.empty() ? std::nullopt : std::optional<R::Device>{device}, nccl);
             Strengths strengths;
             std::vector<real> weights;
             context->LocalStage([&]
@@ -326,7 +330,7 @@ namespace DNDS::Cauchy
                     for (auto &sample : map.samples)
                         sample.slot = slot(sample.row, sample.column);
                 } });
-            auto halo = participants->Compact(BuildHalo(placement, maps, owned, ghosts));
+            auto halo = participants->Compact(BuildHalo(placement, maps, owned, ghosts, transfers));
             LinearExecution execution{overlap, controls.collectiveChecks};
             execution.streams = LinearExecution::Streams{rank->Compute(), rank->Communication()};
             context->LocalStage([&]
@@ -382,8 +386,8 @@ namespace DNDS::Cauchy
         template <class F>
         void VisitDomains(const std::vector<DomainLinearRows> &domains, F &&visit)
         {
-            placement.ControlContext()->LocalStage([&]
-                                                   {
+            executionControl->LocalStage([&]
+                                         {
                 std::exception_ptr failure;
                 for (size_t k = 0; k < domains.size(); ++k)
                     try
@@ -592,7 +596,7 @@ namespace DNDS::Cauchy
         const TimelineScope timeline("Cauchy/RankLinearCorrection");
         DNDS_check_throw_info(coupledStage == 0 || coupledStage == 1, "invalid rank correction stage");
         auto &data = coupledStage == 1 && _endpoint ? *_endpoint : *_data;
-        const auto context = data.placement.ControlContext();
+        const auto &context = data.executionControl;
         context->Preflight(domains.size() == data.local.size(), "rank correction membership changed");
         if (!data.prepared)
             data.Prepare(domains);
@@ -639,7 +643,7 @@ namespace DNDS::Cauchy
         Linear::LinearIterationReport report;
         context->LocalStage([&]
                             {if(data.solver) report=data.solver->Solve(*data.rhs); });
-        context->Preflight(!data.solver || report.usable, "unusable rank-local correction");
+        data.placement.ControlContext()->Preflight(!data.solver || report.usable, "unusable rank-local correction");
         context->LocalStage([&]
                             {
             if (!data.solver) return;

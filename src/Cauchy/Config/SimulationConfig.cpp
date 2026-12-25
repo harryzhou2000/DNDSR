@@ -13,6 +13,18 @@
 
 namespace DNDS::Cauchy
 {
+    bool SimulationConfig::CheckLocalBatches() const
+    {
+        return std::any_of(Domains().begin(), Domains().end(), [](const auto &d)
+                           { return d.settings.implicit.collectiveChecks; });
+    }
+
+    bool SimulationConfig::CheckTransferBatches() const
+    {
+        return std::any_of(Domains().begin(), Domains().end(), [](const auto &d)
+                           { return d.settings.CheckTransferBatch(); });
+    }
+
     namespace
     {
         std::string RankLinearIncompatibility(const std::vector<DomainConfig> &domains, const TimeSettings &time,
@@ -468,6 +480,20 @@ namespace DNDS::Cauchy
             Config::ValidatePartialJsonSchema(resolved.at("settings"), schema, "/domains/settings");
             // CLI map merges and array replacements can introduce partial entries.
             CompleteDomainEntryDefaults(resolved["settings"], "/domains/" + std::to_string(iDomain) + "/settings", data->provenance);
+            // Resolve omission through field provenance, including CLI
+            // overlays, before the fully expanded settings lose that distinction.
+            const auto prefix = "/domains/" + std::to_string(iDomain) + "/settings/";
+            auto &origin = data->provenance.at(prefix + "implicit/collectiveChecks");
+            if (origin == "schema default")
+            {
+                const auto &execution = resolved["settings"]["execution"];
+                const bool transfer = data->provenance.at(prefix + "execution/transferPreflight") != "schema default" &&
+                                      execution.at("transferPreflight") == "collective";
+                const bool freshness = execution.at("haloFreshnessChecks").get<bool>();
+                resolved["settings"]["implicit"]["collectiveChecks"] = transfer || freshness;
+                if (transfer || freshness)
+                    origin = transfer ? "explicit collective transfer" : "halo freshness audit";
+            }
             auto &numerics = resolved["settings"]["numerics"];
             const auto p1Path = "/domains/" + std::to_string(iDomain) + "/settings/numerics/p1Limiter";
             const auto limiterPath = "/domains/" + std::to_string(iDomain) + "/settings/numerics/limiter";

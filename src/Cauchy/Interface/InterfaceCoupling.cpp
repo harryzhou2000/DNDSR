@@ -44,9 +44,7 @@ namespace DNDS::Cauchy
             // agreement for this shared protocol; local membership must never
             // decide whether a collective is entered. WithPreflight shares
             // the communicator and tag namespace, without duplication.
-            bool collectiveChecks = false;
-            for (const auto &domain : config.Domains())
-                collectiveChecks |= domain.settings.implicit.collectiveChecks;
+            const bool collectiveChecks = config.CheckLocalBatches();
             return context->ChecksCollectivePreflight() == collectiveChecks
                        ? std::move(context)
                        : context->WithPreflight(collectiveChecks);
@@ -209,7 +207,7 @@ namespace DNDS::Cauchy
         {
             return OperationLease(operationBusy, publication);
         }
-        std::shared_ptr<R::CommunicationContext> control;
+        std::shared_ptr<R::CommunicationContext> control, admission;
         MPIInfo mpi;
         // The simulation resolves a common access policy for packet writers
         // and consumers. A packet's producer event covers all directed links.
@@ -423,6 +421,7 @@ namespace DNDS::Cauchy
         : _data(std::make_shared<Data>(CouplingContext(config, std::move(context))))
     {
         auto &data = *_data;
+        data.admission = data.control->WithPreflight(config.CheckTransferBatches());
         const auto coupling = data.mpi.comm;
         if (!config.Interfaces().empty())
             data.refreshEveryNonlinearIteration =
@@ -1207,7 +1206,7 @@ namespace DNDS::Cauchy
             failure = std::current_exception();
         }
         auto &lane = *data.valueLane;
-        auto transfers = R::TransferBatch::SubmitAfter(*data.control, lane.engine, lane.communication,
+        auto transfers = R::TransferBatch::SubmitAfter(*data.admission, lane.engine, lane.communication,
                                                        lane.compute.Record(), fields, failure);
         state->launches = transfers.size();
         data.launches += transfers.size();

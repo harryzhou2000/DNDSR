@@ -871,6 +871,25 @@ The full time coefficient remains in every smoother and finest norm. The
 separate DITR coupledStage cycles freeze their current resOther independently;
 no temporal coarsening or nested stage-convergence loop is introduced.
 
+### Simulation preflight policy
+
+The production configuration resolves optional agreement from the complete
+domain list. An omitted `implicit.collectiveChecks` selects local checks by
+default. An explicitly requested `execution.transferPreflight="collective"`
+or `execution.haloFreshnessChecks=true` enables agreement when the master
+is omitted. An explicit master value wins. Profiles, defaults, domain
+overrides and CLI patches keep their normal precedence. Resolved inputs
+contain the master value, so reading an expanded configuration preserves
+its choice. An old expanded input with the master enabled stays checked.
+
+The run manifest records the effective `preflight.localBatchAgreement` and
+`preflight.transferBatchAgreement` flags. A shared operation adopts the
+strongest request across configured members. Control-only ranks therefore
+make the same decision as numerical ranks. Raw C++ library construction
+and general Runtime bindings retain their checked defaults. A driver that
+expects to recover from rank-asymmetric invalid input must request
+collective checks before starting an operation.
+
 `implicit.collectiveChecks` also controls the optional agreement around local
 cycle algebra, identity copies, and repeated nonlinear/linear entry checks.
 Repeated equation-FV entry and correction-auxiliary CPU joins/preparation

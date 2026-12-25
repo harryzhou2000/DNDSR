@@ -9,7 +9,7 @@ namespace DNDS::Cauchy
     SpatialBatch::SpatialBatch(std::shared_ptr<R::CommunicationContext> control, RankExecution &rank,
                                const DomainPlacement &placement, const SimulationConfig &config,
                                std::vector<index> components)
-        : _control(std::move(control)), _rank(rank), _domains(placement.LocalDomains()),
+        : _control(std::move(control)), _transfers(_control->WithPreflight(config.CheckTransferBatches())), _rank(rank), _domains(placement.LocalDomains()),
           _ditr(!config.Time().steady && config.Time().method == "ditr")
     {
         const bool implicit = config.Time().steady || config.Time().method != "ssprk3";
@@ -55,7 +55,7 @@ namespace DNDS::Cauchy
     }
 
     SpatialBatch::SpatialBatch(RankExecution &rank, const FiniteVolume &plan, index components)
-        : _control(plan.Metrics().Communication()), _rank(rank), _domains{0}, _ditr(true)
+        : _control(plan.Metrics().Communication()), _transfers(_control->WithPreflight(plan.Settings().CheckTransferBatch())), _rank(rank), _domains{0}, _ditr(true)
     {
         const auto &n = plan.Settings().numerics;
         _sweeps = n.reconstruction == "variational" ? n.reconstructionIterations : 0;

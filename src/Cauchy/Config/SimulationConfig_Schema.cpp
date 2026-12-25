@@ -7,6 +7,8 @@ namespace DNDS::Cauchy
         const auto inputDomainSchema = [](const char *description)
         {
             auto schema = DomainSettings::schema(description);
+            // The standalone C++ API keeps its checked library default.
+            schema.at("properties").at("implicit").at("properties").at("collectiveChecks").at("default") = false;
             auto &numerics = schema.at("properties").at("numerics").at("properties");
             numerics.at("cfv").at("properties").at("boundaryDerivativeWeights").at("default") = NumericsSettings{}.cfv.boundaryDerivativeWeights;
             auto &fields = numerics.at("riemann").at("properties");

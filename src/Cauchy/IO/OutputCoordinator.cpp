@@ -614,6 +614,8 @@ namespace DNDS::Cauchy
                     const Json manifest{
                         {"schema", "dndsr.cauchy.run-output.v1"},
                         {"resolvedConfig", plan.ResolvedPath()},
+                        {"preflight", {{"localBatchAgreement", config.CheckLocalBatches()},
+                                       {"transferBatchAgreement", config.CheckTransferBatches()}}},
                         {"historySchema", output.historyStateBounds ? "dndsr.cauchy.detailed-history.v3" : "dndsr.cauchy.detailed-history.v2"},
                         {"progressStatus",
                          {{"nonlinearIteration", 0},

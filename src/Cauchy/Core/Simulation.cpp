@@ -68,10 +68,7 @@ namespace DNDS::Cauchy
         }
         _placement.ControlContext()->LocalStage([&]
                                                 { _rank = RankExecution::Create(_config, _placement); }, "simulation rank execution setup failed");
-        const bool checked = std::any_of(_config.Domains().begin(), _config.Domains().end(),
-                                         [](const auto &domain)
-                                         { return domain.settings.implicit.collectiveChecks; });
-        const auto spatialControl = checked ? _placement.ControlContext() : _placement.ControlContext()->WithPreflight(false);
+        const auto spatialControl = _placement.ControlContext()->WithPreflight(_config.CheckLocalBatches());
         bool domainProgressWriter = false;
         for (auto local : _placement.LocalDomains())
             domainProgressWriter |= _placement.DomainRank(local) == 0;

@@ -160,6 +160,8 @@ second iteration loop. One-stage policies refresh traces and visit all domains;
 the DITR policy refreshes and visits all intermediate states before doing the same
 for endpoint states. Colocated and dislocated placements use this same order.
 Ranks with no local domain still participate in control-communicator ordering.
+The [simulation preflight policy](CauchyImplicit.md#simulation-preflight-policy)
+uses local checks by default and retains explicit collective requests.
 Optional iteration-check collectives are selected from the full simulation
 configuration, not from rank-local domain membership.
 

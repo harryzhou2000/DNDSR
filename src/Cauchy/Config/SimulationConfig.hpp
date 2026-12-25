@@ -149,7 +149,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(fieldGrouping, "equationBlocks: separate flow/RANS/species fields; coupled: one physical table with the same logical blocks");
             DNDS_FIELD(communication, "Domain field halo transport: mpi-direct or nccl (device-packed CUDA halos)");
             DNDS_FIELD(nonlinearReduction, "Domain numerical reduction backend: mpi or nccl (device-resident CUDA collectives)");
-            DNDS_FIELD(transferPreflight, "MPI launch validation: collective (default) or abortOnFailure (local checks, fatal MPI abort, no per-launch global agreement); setup remains collective");
+            DNDS_FIELD(transferPreflight, "Batch admission with the master enabled. An explicit collective request enables the master when omitted. abortOnFailure uses local checks and fatal abort. Setup remains collective");
             DNDS_FIELD(hostThreads, "CPU worker count; zero means inline execution");
             DNDS_FIELD(communicationExecution, "MPI payload execution: caller (default) or worker (CPU Direct/HostPacked, requires MPI_THREAD_MULTIPLE)");
             DNDS_FIELD(reconstructionKernel, "auto uses fp64V2 for coupled AoS variational relaxation on GPUs sharing the A100 preset (RTX 30/40/50 series, A100/A800, H100/H200/H20, B200/B300). fp64V2SIMT and fp64V2MMA require a supported compact shape. fp64 uses general FP64 arithmetic. Historical pipeline and comparison selectors require DNDS_CFV_CUDA_ENABLE_V1_KERNELS. Launch dimensions use numerics.cfv.cudaSweep.");
@@ -761,7 +761,7 @@ namespace DNDS::Cauchy
             DNDS_FIELD(ransRelaxation, "Additional implicit RANS increment multiplier in (0,1], applied before scalar repair");
             DNDS_FIELD(relaxation, "Multiplier on each computed correction in (0,1]");
             DNDS_FIELD(roeDissipation, "Use full equation-owned characteristic dissipation; requires block diagonal");
-            DNDS_FIELD(collectiveChecks, "Optional solver and Runtime halo safety agreements, default on; false also disables extra halo freshness audits. Routing/protocol and numerical collectives remain. Runtime local launch failure then aborts instead of rank-asymmetric recovery");
+            DNDS_FIELD(collectiveChecks, "Optional solver and halo agreements. Simulation defaults to local checks. Explicit false overrides halo audit and collective transfer requests. Required protocol and numerical decisions remain collective");
             DNDS_FIELD(immediateNumericalChecks, "Observe numerical status immediately inside fixed-work nonlinear updates for diagnosis");
             DNDS_FIELD(requireConvergedReconstruction, "Require the requested VR tolerance as well as the mean equation target; false preserves Euler-style fixed-sweep acceptance");
             DNDS_FIELD(rejectUnconvergedStages, "Reject a finite admissible stage or coupled DITR solve at its iteration cap; false advances the final iterate like Euler while retaining an unconverged report");
@@ -898,6 +898,7 @@ namespace DNDS::Cauchy
             return numerics.limiter == "LVR" ? numerics.limitedVR.o2ReferenceUsePP : GradientPositivity();
         }
         /// Extra halo audits are opt-in and respect the umbrella check switch.
+        bool CheckTransferBatch() const { return implicit.collectiveChecks && execution.transferPreflight == "collective"; }
         bool CheckHaloFreshness() const { return execution.haloFreshnessChecks && implicit.collectiveChecks; }
         DNDS_DECLARE_CONFIG(DomainSettings)
         {
@@ -1342,6 +1343,11 @@ namespace DNDS::Cauchy
         const OutputSettings &Output() const { return _data->output; }
         const std::vector<InterfaceSettings> &Interfaces() const { return _data->interfaces; }
         const auto &TreeOverset() const { return _data->treeOverset; }
+        /// Shared phases use the full resolved list, including absent domains.
+        /// A member can promote its batch but cannot override another member's
+        /// explicit request for checked execution.
+        bool CheckLocalBatches() const;
+        bool CheckTransferBatches() const;
         bool RankLocalLinear() const { return _data->domains.front().settings.rankLocalLinear; }
         std::vector<DomainRankGroup> RankGroups() const;
     };

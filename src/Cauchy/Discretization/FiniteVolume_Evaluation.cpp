@@ -991,6 +991,12 @@ namespace DNDS::Cauchy
     {
         const TimelineScope timeline("Cauchy/FV/Evaluate");
         using Frame = FiniteVolume::SpatialFrame;
+        const auto standalone = !batch && control.ChecksCollectivePreflight() &&
+                                        !requests.front().input.plan.Settings().CheckTransferBatch()
+                                    ? control.WithPreflight(false)
+                                    : nullptr;
+        const auto &admission = batch ? *batch->_transfers : standalone ? *standalone
+                                                                        : control;
         std::vector<std::shared_ptr<Frame>> frames;
         // Destroy the schedule first on failure. Its cleanup orders retained
         // callbacks before releasing any workspace ticket.
@@ -1040,7 +1046,7 @@ namespace DNDS::Cauchy
         {
             failure = std::current_exception();
         }
-        halos.Post(control, engine, compute, communication, failure);
+        halos.Post(admission, engine, compute, communication, failure);
         if (!samplingOnly)
             for (auto &f : frames)
                 f->SubmitCore(schedule);
@@ -1063,7 +1069,7 @@ namespace DNDS::Cauchy
             if (f->NeedsRawGradient())
                 halos.Add(f->work.directGradientInputHalo);
         }
-        halos.Post(control, engine, compute, communication);
+        halos.Post(admission, engine, compute, communication);
         for (auto &f : frames)
             f->SubmitGradientCore();
         halos.Consume(schedule, compute);
@@ -1081,7 +1087,7 @@ namespace DNDS::Cauchy
                         f->work.SubmitBoundary(engine, compute, f->state, true, f->time, {}, f->incoming, f->incomingCenters);
                     halos.Add(f->reconstruction.coefficientHalo);
                 }
-            halos.Post(control, engine, compute, communication);
+            halos.Post(admission, engine, compute, communication);
             for (auto &f : frames)
                 if (f->NeedsCoefficients(iteration) && f->overlap && !f->_data->reconstructionAMG)
                     f->Sweep(CFV::ReconstructionRegion::Core);
@@ -1122,7 +1128,7 @@ namespace DNDS::Cauchy
             for (auto &f : frames)
                 if (usesOrder(*f))
                     halos.Add(f->reconstruction.FinalizedHalo());
-            halos.Post(control, engine, compute, communication);
+            halos.Post(admission, engine, compute, communication);
             for (auto &f : frames)
                 if (usesOrder(*f) && f->overlap)
                     f->LimitModal(order, CFV::ReconstructionRegion::Core);
@@ -1147,7 +1153,7 @@ namespace DNDS::Cauchy
             if (!f->gradientAuxiliary || !f->work.nativeDirectGradient)
                 halos.Add(f->work.directViscousGradientHalo);
         }
-        halos.Post(control, engine, compute, communication);
+        halos.Post(admission, engine, compute, communication);
         for (auto &f : frames)
             f->SubmitFluxCore();
         halos.Consume(schedule, compute);
