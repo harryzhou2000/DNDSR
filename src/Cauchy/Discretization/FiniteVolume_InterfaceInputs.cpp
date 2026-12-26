@@ -462,7 +462,7 @@ namespace DNDS::Cauchy
                     const auto &active = centers ? input._layout->deviceInterfaceFaces : input._layout->deviceInterfaceQuadrature;
                     checker = std::make_shared<MeanStateCheck>(values.Space(), *input._admissibility, lane.Context(), active);
                 }
-                RequireNumericalSuccess(checker->Evaluate(engine, lane, values), "ValidateInterfacePacketRows");
+                RequireNumericalSuccess(checker->Evaluate({engine, lane}, values), "ValidateInterfacePacketRows");
             };
             check(input._quadrature, false, input._quadratureCheck);
             check(input._faceCenters, true, input._faceCheck);

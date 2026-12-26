@@ -1170,6 +1170,46 @@ TEST_CASE("Coupled implicit positivity and validation use one schedule across do
         }
 }
 
+TEST_CASE("Independent ACM domains preserve their free pressure references on partial rank groups")
+{
+    if (mpi.size < 4)
+        return;
+    for (bool split : {false, true})
+    {
+        auto input = MovingACMInput();
+        input.erase("interfaces");
+        input["defaults"].erase("boundaries");
+        input["domains"] = Domains(split);
+        auto &domains = input["domains"];
+        if (split)
+        {
+            domains[0]["ranks"] = {0};
+            domains[1]["ranks"] = {2, 1};
+        }
+        input["defaults"]["equation"].erase("acmPressureMean");
+        domains[0]["overrides"] = {{"initialState", ACMState(-1.25)}, {"equation", {{"acmPressureMean", 7.}}}};
+        domains[1]["overrides"] = {{"initialState", ACMState(-3.)}};
+        const auto configuration = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation simulation(configuration, mpi.comm, [](I, const auto &, const auto &group)
+                                 { return CauchyTest::PeriodicQuads(group, 4, 10); });
+        auto check = [&]
+        {
+            for (I id : simulation.Placement().LocalDomains())
+            {
+                const auto values = Values(simulation.GetDomain(id));
+                REQUIRE(!values.empty());
+                for (size_t i = 3; i < values.size(); i += 4)
+                    CHECK(values[i] == doctest::Approx(id == 0 ? 7. : -3.).epsilon(1e-11));
+            }
+        };
+        if (split && mpi.rank == 3)
+            CHECK(simulation.Placement().LocalDomains().empty());
+        check();
+        REQUIRE(simulation.Advance(.0001).accepted);
+        check();
+    }
+}
+
 TEST_CASE("Independent implicit solves keep collective counts fixed across domain widths")
 {
     if (mpi.size < 4)

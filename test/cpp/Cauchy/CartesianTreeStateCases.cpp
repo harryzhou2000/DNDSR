@@ -57,7 +57,7 @@ namespace
                     T::Upload(state.CoupledField().Owned(), values, lane.Context());
                     T::Upload(residual.CoupledField().Owned(), rhs, lane.Context());
                     T::C::MeanStateCheck predicate(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
-                    CHECK(bool(predicate.Evaluate(engine, lane, state)));
+                    CHECK(bool(predicate.Evaluate({engine, lane}, state)));
                     CHECK(plan.Admissible(state));
                     // An invalid active row is still rejected; holes are not a
                     // license to omit the complete-equation predicate.
@@ -65,10 +65,10 @@ namespace
                     for (T::I cell = 0; cell < invalid.rows(); ++cell)
                         if (g.active[size_t(cell)]) { invalid(cell, 0) = acm ? T::Poison : -1; break; }
                     T::Upload(state.CoupledField().Owned(), invalid, lane.Context());
-                    CHECK(bool(predicate.Evaluate(engine, lane, state)) == (T::ActiveCount(g) == 0));
+                    CHECK(bool(predicate.Evaluate({engine, lane}, state)) == (T::ActiveCount(g) == 0));
                     CHECK(plan.Admissible(state) == (T::Global(T::ActiveCount(g)) == 0));
                     T::Upload(state.CoupledField().Owned(), values, lane.Context());
-                    CHECK(bool(predicate.Evaluate(engine, lane, state)));
+                    CHECK(bool(predicate.Evaluate({engine, lane}, state)));
 
                     T::C::StateDiagnostics diagnostics(plan.Metrics(), plan.Equation(), lane.Context());
                     std::vector<double> expected(14, 0);
@@ -232,7 +232,7 @@ namespace
             auto placed = T::Field(plan, layout);
             T::Upload(placed.CoupledField().Owned(), T::PoisonHoles(g, expected), lane.Context());
             T::C::MeanStateCheck check(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
-            CHECK(bool(check.Evaluate(engine, lane, placed)));
+            CHECK(bool(check.Evaluate({engine, lane}, placed)));
             auto constant = T::PoisonHoles(g, baseline);
             for (T::I cell = 0; cell < constant.rows(); ++cell)
                 if (g.active[size_t(cell)])

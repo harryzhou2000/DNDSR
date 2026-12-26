@@ -1,3 +1,4 @@
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Implicit/CorrectionBatch.hpp"
@@ -161,12 +162,12 @@ namespace DNDS::Cauchy
             auto &geometry = *sources[iDomain];
             auto &progress = *progressByDomain[iDomain];
             const real domainStarted = MPI_Wtime();
-            _domains[iDomain] = std::make_unique<Domain>(
-                domain.placement.name, std::move(geometry), domain.settings,
-                _config.Time(), progress, _rank);
-            if (_awaitingOversetRestart || _awaitingImmersedRestart)
-                _domains[iDomain]->_state.time = _domains[iDomain]->_state.trialTime = _time;
+            _domains[iDomain]=DomainInitialization::Prepare(domain,std::move(geometry),_config.Time(),progress,_rank);
             _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted; }, "domain setup failed on another rank");
+        DomainInitialization::Finish(_config, _placement, *_rank, _domains, progressByDomain, &_setupTimings);
+        if (_awaitingOversetRestart || _awaitingImmersedRestart)
+            for (auto id : members)
+                _domains[id]->_state.time = _domains[id]->_state.trialTime = _time;
         if (_domains.size() == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
             _controlReductions = _domains[0]->Discretization().Reductions();
         std::vector<index> components(_domains.size());

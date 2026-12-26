@@ -35,7 +35,7 @@ namespace
                     T::Upload(constant.CoupledField().Owned(), b, lane.Context());
                     T::Upload(increment.CoupledField().Owned(), d, lane.Context());
                     T::C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context(), T::C::PreparePseudoTimeScale(plan,lane.Context()));
-                    CHECK_NOTHROW(operators.ValidateMeans(engine, lane, mean));
+                    CHECK_NOTHROW(operators.ValidateMeans({engine, lane}, mean));
                     std::vector<double> scale(size_t(width + 1), 0);
                     for (T::I cell = 0; cell < rows; ++cell)
                         if (g.active[size_t(cell)])
@@ -44,7 +44,7 @@ namespace
                             for (T::I col = 0; col < width; ++col) scale[size_t(col)] += v * std::abs(u(cell, col));
                             scale[size_t(width)] += v;
                         }
-                    T::CheckVector(operators.MeasureMeanState(engine, lane, mean), scale);
+                    T::CheckVector(operators.MeasureMeanState({engine, lane}, mean), scale);
                     std::vector<uint8_t> selection(size_t(width), 1);
                     selection[1] = 0;
                     for (int norm : {1, 2})
@@ -67,7 +67,7 @@ namespace
                                 if (acm) sums[size_t(width + 1)] += r(cell, 3) * r(cell, 3) / v;
                             }
                         T::Upload(output.CoupledField().Owned(), T::Matrix::Constant(rows, width, T::Sentinel), lane.Context());
-                        T::CheckVector(operators.AssembleDefect(engine, lane, mean, rhs, constant, output, .31, .73,
+                        T::CheckVector(operators.AssembleDefect({engine, lane}, mean, rhs, constant, output, .31, .73,
                                                                {selection.data(), width}, norm, true), sums);
                         T::CheckRows(g, output.CoupledField().Owned(), expected);
                         std::fill(sums.begin(), sums.end(), 0);
@@ -83,7 +83,7 @@ namespace
                                 sums[size_t(width)] += v;
                                 if (acm) sums[size_t(width + 1)] += v * r(cell, 3) * r(cell, 3);
                             }
-                        T::CheckVector(operators.MeasureRateNorm(engine, lane, rhs, norm, std::cref(constant),
+                        T::CheckVector(operators.MeasureRateNorm({engine, lane}, rhs, norm, std::cref(constant),
                                                                acm ? DNDS::OptionalRef<const T::C::EquationDofs>(rhs) : DNDS::OptionalRef<const T::C::EquationDofs>{}), sums);
                     }
                     T::Matrix expectedRate = T::Matrix::Zero(rows, width), expectedEquation = expectedRate;
@@ -94,12 +94,12 @@ namespace
                                 expectedRate(cell, col) = r(cell, col) / T::Volume(g, cell);
                                 expectedEquation(cell, col) = (acm && col == 3 ? 0 : .31 * u(cell, col)) - .73 * expectedRate(cell, col);
                             }
-                    operators.SubmitEquation(engine, lane, mean, rhs, output, std::ref(rate), .31, .73);
+                    operators.SubmitEquation({engine, lane}, mean, rhs, output, std::ref(rate), .31, .73);
                     engine.Synchronize();
                     T::CheckRows(g, output.CoupledField().Owned(), expectedEquation);
                     T::CheckRows(g, rate.CoupledField().Owned(), expectedRate);
-                    operators.SubmitScaleRate(engine, lane, rhs, output, false);
-                    operators.SubmitScaleRate(engine, lane, output, rate, true);
+                    operators.SubmitScaleRate({engine, lane}, rhs, output, false);
+                    operators.SubmitScaleRate({engine, lane}, output, rate, true);
                     engine.Synchronize();
                     T::CheckRows(g, output.CoupledField().Owned(), expectedRate);
                     T::CheckRows(g, rate.CoupledField().Owned(), r);
@@ -107,7 +107,7 @@ namespace
                     // A new candidate copies the reference hole bytes, without
                     // evaluating a physical state or increment in those rows.
                     T::Upload(candidate.CoupledField().Owned(), T::Matrix::Constant(rows, width, T::Sentinel), lane.Context());
-                    const auto corrected = operators.ApplyCorrection(engine, lane, mean, increment, candidate,
+                    const auto corrected = operators.ApplyCorrection({engine, lane}, mean, increment, candidate,
                                                                       {selection.data(), width}, {.7, .9, 2, false});
                     engine.Synchronize();
                     T::Matrix expectedCandidate = u;
@@ -128,7 +128,7 @@ namespace
                     T::Upload(output.CoupledField().Owned(), d, lane.Context());
                     // ACM has no thermal positivity policy or deferred RHS
                     // alpha. Its spectral pseudo-time still uses active volume.
-                    const auto limited = operators.PreparePseudoTime(engine, lane, mean, output, spectral, inverse,
+                    const auto limited = operators.PreparePseudoTime({engine, lane}, mean, output, spectral, inverse,
                         acm ? DNDS::OptionalRef<T::R::Array<double>>{} : DNDS::OptionalRef<T::R::Array<double>>(alpha),
                         {1.7, 1, .9, 2, !acm, false});
                     // ACM submits without a host reduction observation, even
@@ -143,7 +143,7 @@ namespace
                     if (!acm)
                     {
                         T::CheckRows(g, alpha, T::Matrix::Ones(rows, 1), 1);
-                        operators.SubmitAgreedRHSAlpha(engine, lane, alpha, inverse, output, 1, T::C::AlphaReduction::MinimumAll, false);
+                        operators.SubmitAgreedRHSAlpha({engine, lane}, alpha, inverse, output, 1, T::C::AlphaReduction::MinimumAll, false);
                         engine.Synchronize();
                         T::CheckRows(g, inverse, expectedInverse);
                     } });

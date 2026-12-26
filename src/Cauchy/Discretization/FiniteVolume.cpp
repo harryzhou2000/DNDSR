@@ -572,7 +572,7 @@ namespace DNDS::Cauchy
             else DNDS_check_throw_info(false, "CUDA admissibility is not compiled");
 #endif
             MeanStateCheck check(Metrics(), policy, stream.Context());
-            valid = bool(check.Evaluate(engine, stream, state)); });
+            valid = bool(check.Evaluate({engine, stream}, state)); });
         valid = Reductions().Value<R::Reduction::Min>(valid);
         return valid;
     }

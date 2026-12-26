@@ -1,3 +1,4 @@
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
@@ -83,7 +84,7 @@ namespace DNDS::Cauchy
             _state.limitedVRBackup.emplace(fields.Move(*source._state.limitedVRBackup, _problem.name + "/limitedVRBackup"));
         auto settings = _problem.finiteVolume.Settings();
         settings.implicit = source._implicitControls;
-        InitializeImplicit(settings, _timeSettings);
+        DomainInitialization::Rebind(*this, settings);
         UpdateImplicitSettings(source._implicitControls);
         if (_state.timeStepper)
         {

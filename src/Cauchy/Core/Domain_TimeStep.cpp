@@ -5,21 +5,6 @@
 
 namespace DNDS::Cauchy
 {
-    void Domain::ConfigureTimeStep(const TimeSettings &time, int power)
-    {
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      { time.positivity.Validate(); });
-        const auto &control = time.positivity;
-        real agreement[]{real(control.enabled), -real(control.enabled), control.relax, -control.relax,
-                         control.scale, -control.scale, control.increaseLimit, -control.increaseLimit,
-                         real(power), -real(power), real(time.steady), -real(time.steady)};
-        _problem.finiteVolume.Reductions().Reduce<Runtime::Reduction::Min>(
-            SpanView<real>{agreement, 12});
-        for (int j = 0; j < 12; j += 2)
-            DNDS_check_throw_info(agreement[j] == -agreement[j + 1], "physical timestep policy differs between domain ranks");
-        _timePP = control;
-        _timeCompressionPower = power;
-    }
     /// Gather local operands before entering either spatial layer. The
     /// communicator and rank lanes come from Simulation. A standalone Domain
     /// supplies one slot and runs the same selection against its own group.

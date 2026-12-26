@@ -1,3 +1,4 @@
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
@@ -56,7 +57,7 @@ namespace DNDS::Cauchy
                     {"method_stopping_residual", false}};
         return _execution.nonlinearSetup->policy->Descriptor().Metadata();
     }
-    void Domain::InitializeImplicit(const DomainSettings &settings, const TimeSettings &time)
+    void Domain::PrepareImplicit(const DomainSettings &settings, const TimeSettings &time, int groupRank)
     {
         _steady = time.steady;
         _coupledReconstructionTolerance = settings.implicit.requireConvergedReconstruction &&
@@ -70,33 +71,31 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(!settings.implicit.multigrid.levels, "polynomial FAS requires an implicit time method");
             return;
         }
-        const MPIInfo mpi(_problem.finiteVolume.Metrics().Communicator());
-        MPI::LocalStage(mpi, [&]
-                        { time.ditr.Validate();
-                          _implicitControls = time.method == "ditr" ? time.ditr.ResolveControls(settings.implicit) : settings.implicit;
-                          if (!_steady && time.method != "bdf1" && time.method != "bdf2" &&
-                              _problem.equation.Schema().AccumulationKind() == PhysicalAccumulationKind::ConstantDensityVelocityPressure)
-                              _algebraicRateComponent = _problem.equation.Schema().ResolveComponents({"p"}).front();
-                          _ditrComponents = _problem.equation.Schema().ResolveComponents(settings.implicit.residualComponents);
-                          const bool ditr = time.method == "ditr";
-                          if (ditr)
-                              for (auto &slot : _execution.coupledSourceDerivative)
-                                  slot = _problem.finiteVolume.BuildSourceDerivative(_state.trial);
-                          if (ditr && _algebraicRateComponent >= 0)
-                          {
-                              const ODE::DITRCoefficients coefficients(time.ditr.fraction, time.ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2);
-                              DNDS_check_throw_info(coefficients.AlgebraicReciprocalCondition(time.ditr.theta) > 64 * std::numeric_limits<real>::epsilon(),
-                                                    "DITR coupled algebraic equations are numerically singular at the requested fraction/theta");
-                          }
-                          _execution.nonlinearSetup = std::make_unique<NonlinearSolveSetup>(
-                              _implicitControls, _problem.equation.Schema(), mpi.rank,
-                              _implicitControls.updatePolicy,
-                              UpdatePolicyRequirements{
-                                  ditr ? 2 : 1,
-                                  ditr ? NonlinearDetail::ResidualObservation::AfterUpdate
-                                       : NonlinearDetail::ResidualObservation::BeforeUpdate,
-                                  ditr}); });
-        _execution.coupledFactory = [this, settings, mpi](EquationDofs &middle)
+        time.ditr.Validate();
+        _implicitControls = time.method == "ditr" ? time.ditr.ResolveControls(settings.implicit) : settings.implicit;
+        if (!_steady && time.method != "bdf1" && time.method != "bdf2" &&
+            _problem.equation.Schema().AccumulationKind() == PhysicalAccumulationKind::ConstantDensityVelocityPressure)
+            _algebraicRateComponent = _problem.equation.Schema().ResolveComponents({"p"}).front();
+        _ditrComponents = _problem.equation.Schema().ResolveComponents(settings.implicit.residualComponents);
+        const bool ditr = time.method == "ditr";
+        if (ditr)
+            for (auto &slot : _execution.coupledSourceDerivative)
+                slot = _problem.finiteVolume.BuildSourceDerivative(_state.trial);
+        if (ditr && _algebraicRateComponent >= 0)
+        {
+            const ODE::DITRCoefficients coefficients(time.ditr.fraction, time.ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2);
+            DNDS_check_throw_info(coefficients.AlgebraicReciprocalCondition(time.ditr.theta) > 64 * std::numeric_limits<real>::epsilon(),
+                                  "DITR coupled algebraic equations are numerically singular at the requested fraction/theta");
+        }
+        _execution.nonlinearSetup = std::make_unique<NonlinearSolveSetup>(
+            _implicitControls, _problem.equation.Schema(), groupRank,
+            _implicitControls.updatePolicy,
+            UpdatePolicyRequirements{
+                ditr ? 2 : 1,
+                ditr ? NonlinearDetail::ResidualObservation::AfterUpdate
+                     : NonlinearDetail::ResidualObservation::BeforeUpdate,
+                ditr});
+        _execution.coupledFactory = [this, settings](EquationDofs &middle)
         {
             const auto *op = _immersed && _immersed->alternate ? &*_immersed->alternate : nullptr;
             const auto reconstruction = op ? op->reconstruction : _problem.finiteVolume.BuildReconstructionState(middle);
@@ -131,11 +130,11 @@ namespace DNDS::Cauchy
                 { solver->UpdateImplicitSettings(updated); },
                 solver, multigrid};
         };
-        MPI::LocalStage(mpi, [&]
-                        {
+        {
             // The ODE driver checks local bindings. Peers agree at the
             // enclosing stage boundary, never inside a method callback.
-            const auto local = [](const auto &run) { run(); };
+            const auto local = [](const auto &run)
+            { run(); };
             const ODE::DITRSettings ditr{time.ditr.fraction, time.ditr.theta,
                                          time.ditr.variant == "U2R1" ? ODE::DITRVariant::U2R1 : ODE::DITRVariant::U2R2};
             // Pressure is an algebraic constraint on the current fluid
@@ -144,14 +143,30 @@ namespace DNDS::Cauchy
             const bool stageConstraint = _problem.equation.IsACM() && (settings.immersedWall.enabled || settings.movingOverset);
             const auto history = stageConstraint ? ODE::RateHistory::DifferentialOnly : ODE::RateHistory::Full;
             _state.timeStepper = std::make_unique<EquationTimeStepper>(_state.trial, _steady ? "bdf1" : time.method,
-                                                                        local, ditr, QueuedEquationOperations(_execution.Context().ComputeStream()), history); });
-        _execution.implicit = std::make_unique<NonlinearSolver>(
-            _problem.finiteVolume, _state.trial, _state.reconstruction, _execution.workspace,
-            _execution.Context(), settings,
-            Algebra::ComponentSelection(_state.trial.ComponentNumber(), _ditrComponents), _state.pressureGauge);
+                                                                       local, ditr, QueuedEquationOperations(_execution.Context().ComputeStream()), history);
+        }
+    }
+    void DomainInitialization::Rebind(Domain &domain, const DomainSettings &settings)
+    {
+        const MPIInfo mpi(domain.Communicator());
+        MPI::LocalStage(mpi, [&]
+                        { domain.PrepareImplicit(settings, domain._timeSettings, mpi.rank); });
+        BindImplicit(domain, settings);
+    }
+    void DomainInitialization::BindImplicit(Domain &domain, const DomainSettings &settings)
+    {
+        if (!domain._state.timeStepper)
+            return;
+        auto &execution = domain._execution;
+        auto &state = domain._state;
+        const auto &fv = domain._problem.finiteVolume;
+        execution.implicit = std::make_unique<NonlinearSolver>(
+            fv, state.trial, state.reconstruction, execution.workspace,
+            execution.Context(), settings,
+            Algebra::ComponentSelection(state.trial.ComponentNumber(), domain._ditrComponents), state.pressureGauge);
         if (settings.implicit.multigrid.levels)
-            _execution.multigrid = std::make_unique<PolynomialMultigrid>(
-                _problem.finiteVolume, _state.trial, *_execution.implicit, _execution.Context(), settings);
+            execution.multigrid = std::make_unique<PolynomialMultigrid>(
+                fv, state.trial, *execution.implicit, execution.Context(), settings);
     }
     void Domain::UpdateImplicitSettings(const ImplicitSettings &settings)
     {

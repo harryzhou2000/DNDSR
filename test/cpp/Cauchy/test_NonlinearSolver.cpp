@@ -150,7 +150,7 @@ TEST_CASE("Cell geometry reduces pseudo-time in larger cells across periodic and
                                         C::AdmissibilityPolicy(equation, n.densityFloor, n.temperatureFloor,
                                                                n.sensibleEnergyFloor, n.pressureFloor),
                                         stream.Context());
-        operators.PreparePseudoTime(engine, stream, mean, defect, spectral, inverse, {}, {cfl});
+        operators.PreparePseudoTime({engine, stream}, mean, defect, spectral, inverse, {}, {cfl});
         const auto time = inverse.Read();
         for (index iCell = 0; iCell < metrics.NumCell(); ++iCell)
         {

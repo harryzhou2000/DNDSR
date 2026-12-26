@@ -1,3 +1,4 @@
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
@@ -209,12 +210,12 @@ namespace DNDS::Cauchy
                           const auto start = MPI_Wtime();
                           std::vector<std::optional<AcceptedDonor>> donors(_domains.size());
                           Geom::Setup::PrepareGroups(_placement.ControlContext(), _placement.LocalDomains(), [&](index i)
+                                                     { replacement[i] = DomainInitialization::Prepare(_config.Domains()[i], std::move(sources[i].value()), _config.Time(), {}, _rank); }, "moving domain construction failed on another group");
+                          DomainInitialization::Finish(_config, _placement, *_rank, replacement);
+                          Geom::Setup::PrepareGroups(_placement.ControlContext(), _placement.LocalDomains(), [&](index i)
                                                      {
-                              auto &old = *_domains[i];
-                              const auto &config = _config.Domains()[i];
-                              auto &next = replacement[i] = std::make_unique<Domain>(
-                                  config.placement.name, std::move(sources[i].value()), config.settings, _config.Time(), Diagnostics::SetupProgress{}, _rank);
-                              next->InheritAcceptedControls(old);
+                              auto &old=*_domains[i];
+                              replacement[i]->InheritAcceptedControls(old);
                               if (!request.reconstruct)
                                   return;
                               const auto &fv = old.Discretization();

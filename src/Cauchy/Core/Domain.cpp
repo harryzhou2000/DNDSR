@@ -1,4 +1,4 @@
-#include "Cauchy/Implicit/ScalarPressureControl.hpp"
+#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
@@ -13,7 +13,6 @@
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Input/StateInput.hpp"
 #include "Cauchy/Operators/Source/ChemicalSource.hpp"
-#include "Cauchy/Implicit/NonlinearOperators.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
@@ -24,14 +23,6 @@ namespace DNDS::Cauchy
     namespace R = Runtime;
     namespace
     {
-        DomainSettings SpatialSettings(const DomainSettings &settings, const TimeSettings &time)
-        {
-            time.ValidateSourceIntegration();
-            auto result = settings;
-            if (time.sourceSplitting == "strang" && settings.equation.source == "chemical")
-                result.equation.source = "none";
-            return result;
-        }
         PhysicsResources ResolveEquation(const std::string &name, const DomainSettings &settings, const PreparedDomainGeometry &geometry)
         {
             const MPIInfo mpi(geometry.Communicator());
@@ -68,6 +59,12 @@ namespace DNDS::Cauchy
                  settings, time, std::move(progress)) {}
     Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
                    Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
+        : Domain(PendingSetup{}, std::move(name), std::move(geometry), settings, time, progress, std::move(rank))
+    {
+        DomainInitialization::Standalone(*this, progress);
+    }
+    Domain::Domain(PendingSetup, std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
+                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
         : Domain(name, geometry, settings, time, ResolveEquation(name, settings, geometry), std::move(progress), std::move(rank)) {}
     Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
                    Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
@@ -82,11 +79,7 @@ namespace DNDS::Cauchy
                      std::move(setup.workers), progress, false, std::move(rank)),
           _timeSettings(time)
     {
-        auto setupStage = progress.Stage("implicit/setup");
-        // All spatial operators, including coarse FAS and approximate
-        // Jacobians, see the same source-free transport profile when splitting.
-        // Physical config/material metadata still describe the chemical PDE.
-        const auto settings = SpatialSettings(inputs.settings, time);
+        const auto &settings = _problem.finiteVolume.Settings();
         _sourceStrang = time.sourceSplitting == "strang" && inputs.settings.equation.source == "chemical";
         _state.exactReconstructionRollback = time.exactReconstructionRollback;
         _reactorControls = time.reactor;
@@ -95,36 +88,13 @@ namespace DNDS::Cauchy
         _fluxMeanEpochs.resize(_state.accepted.PhysicalFieldNumber());
         DNDS_check_throw_info(_problem.finiteVolume.Metrics().Dimension() == settings.mesh.dimension, "Cauchy config/mesh dimension differs");
         _problem.admissibility.emplace(_problem.finiteVolume.PrepareAdmissibility(_execution.ChemicalWorkers()));
-        // A frozen interface trace supplies pressure during the local solve.
-        // Simulation validates the reference across domains before the first exchange.
-        if (_problem.equation.IsACM() && !settings.connectedPressure && !_problem.finiteVolume.HasPressureBoundary() && !_problem.finiteVolume.HasInterfaces())
-        {
-            auto &engine = _execution.Engine();
-            const auto &lane = _execution.ComputeStream();
-            const NonlinearOperators operators(_problem.finiteVolume.Metrics(), *_problem.admissibility, lane.Context());
-            ScalarPressureControl pressure(_problem.finiteVolume);
-            const auto requested = settings.equation.acmPressureMean;
-            _state.pressureGauge = std::make_shared<real>(requested ? *requested : pressure.Mean(operators, engine, lane, _state.accepted));
-            if (requested)
-            {
-                pressure.Project(operators, engine, lane, _state.accepted, *requested);
-                EquationDofOperations::Copy(engine, lane, _state.trial, _state.accepted);
-            }
-        }
-        if (_problem.finiteVolume.HasRANSWallFunctionTargets())
-            _problem.finiteVolume.ApplyRANSWallFunction(_execution.Engine(), _execution.ComputeStream(),
-                                                        _state.accepted, _state.time);
-        DNDS_check_throw_info(Admissible(_state.accepted), "Cauchy initial means violate density or minimum-temperature internal-energy bounds");
-        ConfigureTimeStep(time, settings.implicit.positivity.compressionPower);
-        InitializeImplicit(settings, time);
-        InitializeStatistics();
     }
     bool Domain::LocalAdmissible(const EquationDofs &state) const
     {
         DNDS_assert(_problem.admissibility);
         if (!_execution.meanCheck)
             _execution.meanCheck.emplace(_problem.finiteVolume.Metrics(), *_problem.admissibility, _execution.ComputeStream().Context());
-        return bool(_execution.meanCheck->Evaluate(_execution.Engine(), _execution.ComputeStream(), state));
+        return bool(_execution.meanCheck->Evaluate({_execution.Engine(), _execution.ComputeStream()}, state));
     }
 
     bool Domain::Admissible(const EquationDofs &state) const

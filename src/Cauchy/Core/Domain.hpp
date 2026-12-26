@@ -30,6 +30,7 @@ namespace DNDS::Cauchy
     {
         friend class DomainStateSnapshot;
         friend class Simulation;
+        friend class DomainInitialization;
         friend class StageCoordinator;
         friend class HistoryBatch;
         friend class PhysicalStepCoordinator;
@@ -112,8 +113,7 @@ namespace DNDS::Cauchy
         void ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt);
         [[nodiscard]] StepResult FinishChemicalStep();
         void PublishTrial(real time, StateEpoch epoch);
-        void InitializeImplicit(const DomainSettings &settings, const TimeSettings &time);
-        void ConfigureTimeStep(const TimeSettings &time, int compressionPower);
+        void PrepareImplicit(const DomainSettings &settings, const TimeSettings &time, int groupRank);
         void PrepareGroupOperators(bool resume);
         NonlinearSession CreateCoupledNonlinearSession(
             bool resume);
@@ -124,6 +124,13 @@ namespace DNDS::Cauchy
         bool RecordImplicitStage(NonlinearIterationReport report);
         Json UpdatePolicyMetadata() const;
         bool Admissible(const EquationDofs &state) const;
+        // Only the assembly controller can hold a domain before its
+        // pressure reference, initial-state admission and implicit bindings.
+        struct PendingSetup
+        {
+        };
+        Domain(PendingSetup, std::string name, PreparedDomainGeometry geometry, const DomainSettings &, const TimeSettings &,
+               Diagnostics::SetupProgress, std::shared_ptr<RankExecution>);
         Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
                Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank);
         Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,

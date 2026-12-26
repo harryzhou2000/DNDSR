@@ -176,7 +176,7 @@ namespace
         result.step = plan.StableStep(state, auxiliary, .71);
         T::R::Array<double> inverse(T::R::RowLayout::Dense(g.physical.owned, 1), lane.Context().device);
         C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context(), T::C::PreparePseudoTimeScale(plan, lane.Context()));
-        operators.PreparePseudoTime(engine, lane, state, rhs, auxiliary.cellSpectralSum->Owned(), inverse, {},
+        operators.PreparePseudoTime({engine, lane}, state, rhs, auxiliary.cellSpectralSum->Owned(), inverse, {},
                                     {1.7, 0, .9, 2, false, false});
         engine.Synchronize();
         result.inverse = T::Read(inverse);
@@ -466,15 +466,15 @@ namespace
             SameBits(T::Read(initial.CoupledField().Owned()), baseline);
             C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
             if (T::ActiveCount(g))
-                CHECK_THROWS(operators.ValidateMeans(engine, lane, trial));
+                CHECK_THROWS(operators.ValidateMeans({engine, lane}, trial));
             else
-                CHECK_NOTHROW(operators.ValidateMeans(engine, lane, trial));
+                CHECK_NOTHROW(operators.ValidateMeans({engine, lane}, trial));
             // A caller-owned retry uses the same operator and accepted input;
             // fixed dt is not secretly clipped by source setup or UpdateFlow.
             C::QueuedEquationOperations(lane).Copy(trial, initial);
             stages.UpdateFlow(engine, lane, initial, rhs, trial, {}, 1, {.05 * Tau, 0, 1});
             engine.Synchronize();
-            CHECK_NOTHROW(operators.ValidateMeans(engine, lane, trial));
+            CHECK_NOTHROW(operators.ValidateMeans({engine, lane}, trial));
             T::CheckHoleCopy(g, trial.CoupledField().Owned(), baseline);
         }
     }

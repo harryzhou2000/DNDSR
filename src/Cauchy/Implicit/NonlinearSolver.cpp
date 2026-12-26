@@ -275,7 +275,7 @@ namespace DNDS::Cauchy
         void ValidateMeans(const EquationDofs &state) const
         {
             auto engine = stream.LockEngine();
-            operators.ValidateMeans(engine, stream, state);
+            operators.ValidateMeans({engine, stream}, state);
         }
         NonlinearCorrectionResult BuildCandidate(const EquationDofs &state, const EquationDofs &increment, real scale,
                                                  const std::vector<index> &updateComponents, real time, bool queuedPublication)
@@ -300,7 +300,7 @@ namespace DNDS::Cauchy
                     for (index j = 0; j < state.ComponentNumber(); ++j)
                         active[j] = selection.Includes(j);
                 }
-                result = data.operators.ApplyCorrection(engine, data.stream, state, increment, data.candidate,
+                result = data.operators.ApplyCorrection({engine, data.stream}, state, increment, data.candidate,
                                                         {active.data(), index(active.size())}, {scale, data.settings.positivity.incrementRelax, data.settings.positivity.compressionPower, data.positivity, data.settings.ransRelaxation}, data.positivity || !queuedPublication ? OptionalRef<IterationChecks>{} : data.QueuedChecks());
             }
             if (data.resolvedCellOmega && (wallColumns & 2))
@@ -337,7 +337,7 @@ namespace DNDS::Cauchy
                     if (pressure)
                     {
                         auto engine = stream.LockEngine();
-                        *read = operators.SubmitLocalPressure(engine, stream, candidate, pressure);
+                        *read = operators.SubmitLocalPressure({engine, stream}, candidate, pressure);
                     }
                     return result.alpha;
                 },
@@ -370,7 +370,7 @@ namespace DNDS::Cauchy
         {
             auto engine = stream.LockEngine();
             AlphaStatistics statistics;
-            statistics = operators.PreparePseudoTime(engine, stream, state, defect,
+            statistics = operators.PreparePseudoTime({engine, stream}, state, defect,
                                                      auxiliary.cellSpectralSum->Owned(), inversePseudoTime,
                                                      cellRHSAlpha ? OptionalRef<R::Array<real>>(*cellRHSAlpha) : OptionalRef<R::Array<real>>{},
                                                      {cfl, settings.positivity.rhsFPPScale, settings.positivity.rhsFPPRelax,
@@ -393,7 +393,7 @@ namespace DNDS::Cauchy
                                       "invalid global RHS positivity statistics");
                 if (cellRHSAlpha && statistics.minimum < 1)
                 {
-                    operators.SubmitAgreedRHSAlpha(engine, stream, *cellRHSAlpha, inversePseudoTime, defect,
+                    operators.SubmitAgreedRHSAlpha({engine, stream}, *cellRHSAlpha, inversePseudoTime, defect,
                                                    statistics.minimum, rhsFPPReduction, settings.positivity.rhsFPPMode == "rhs");
                     // The following CPU Jacobian preparation is still a
                     // synchronous operator. Publish this agreed-alpha
@@ -455,7 +455,7 @@ namespace DNDS::Cauchy
                 const auto count = rows.state.ComponentNumber();
                 lane.scaling = Partial(5, count + 1);
                 auto engine = stream.LockEngine();
-                auto read = operators.SubmitLocalMeanScale(engine, stream, rows.state, lane.scaling);
+                auto read = operators.SubmitLocalMeanScale({engine, stream}, rows.state, lane.scaling);
                 lane.observe = [read = std::move(read), count, first = flowFirst]
                 { return NonlinearDetail::NormalizeMeanStateScales(read(), count, first); };
             }
@@ -467,7 +467,7 @@ namespace DNDS::Cauchy
                 return {};
             auto engine = stream.LockEngine();
             auto slot = NormSlot(5, state.ComponentNumber() + 1);
-            auto read = operators.SubmitLocalMeanScale(engine, stream, state, slot->Partial());
+            auto read = operators.SubmitLocalMeanScale({engine, stream}, state, slot->Partial());
             slot->Submit(engine, stream);
             slot->Publish();
             return NonlinearDetail::NormalizeMeanStateScales(read(),
@@ -604,7 +604,7 @@ namespace DNDS::Cauchy
     void NonlinearSolver::StoreSpatialRate(const EquationDofs &residual, EquationDofs &rate) const
     {
         auto engine = _data->stream.LockEngine();
-        _data->operators.SubmitScaleRate(engine, _data->stream, residual, rate, false);
+        _data->operators.SubmitScaleRate({engine, _data->stream}, residual, rate, false);
         _data->stream.Record().WaitHost();
     }
     void NonlinearSolver::EvaluateRate(EquationDofs &state, EquationDofs &rate, real time, OptionalRef<R::Array<real>> derivative)
@@ -642,7 +642,7 @@ namespace DNDS::Cauchy
             for (const auto *input : {&state, &data.spatial})
                 EquationDofOperations::RequireDistinct(*input, rate); });
         data.EvaluateSpatial(held->means, time, engine, derivative, held->publication, [&]
-                             { data.operators.SubmitScaleRate(engine, data.stream, data.spatial, rate, false); });
+                             { data.operators.SubmitScaleRate({engine, data.stream}, data.spatial, rate, false); });
         if (data.settings.immediateNumericalChecks)
             held->publication.Observe();
         return [held, time]
@@ -657,7 +657,7 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_data, "nonlinear session was moved");
         auto session = _data->session.Acquire(_nestedSession.lock());
         auto engine = _data->stream.LockEngine();
-        return _data->operators.MeasureRateNorm(engine, _data->stream, rate, normOrder, reference, rawACMRate);
+        return _data->operators.MeasureRateNorm({engine, _data->stream}, rate, normOrder, reference, rawACMRate);
     }
 
     std::function<std::vector<real>()> NonlinearSolver::SubmitGlobalRateNorm(const EquationDofs &rate, int normOrder, int slot,
@@ -665,7 +665,7 @@ namespace DNDS::Cauchy
     {
         auto engine = _data->stream.LockEngine();
         auto global = _data->NormSlot(slot, rate.ComponentNumber() + 1 + bool(rawACMRate));
-        auto read = _data->operators.SubmitRateNorm(engine, _data->stream, rate, normOrder, reference, rawACMRate, global->Partial());
+        auto read = _data->operators.SubmitRateNorm({engine, _data->stream}, rate, normOrder, reference, rawACMRate, global->Partial());
         global->Submit(engine, _data->stream);
         return [global, read = std::move(read)]
         { global->Publish(); return read(); };
@@ -700,10 +700,10 @@ namespace DNDS::Cauchy
             state.RequireCompatible(*value);
             EquationDofOperations::RequireDistinct(state, *value);
             EquationDofOperations::RequireDistinct(*value, rate);
-            data.operators.SubmitEquation(engine, data.stream, state, data.spatial, *value, std::ref(rate), mass, rhsScale);
+            data.operators.SubmitEquation({engine, data.stream}, state, data.spatial, *value, std::ref(rate), mass, rhsScale);
         }
         else
-            data.operators.SubmitScaleRate(engine, data.stream, data.spatial, rate, false);
+            data.operators.SubmitScaleRate({engine, data.stream}, data.spatial, rate, false);
         lease.publication.Observe();
         data.PublishAuxiliary(state, time);
         lease.session.reset();
@@ -715,7 +715,7 @@ namespace DNDS::Cauchy
     {
         auto engine = _data->stream.LockEngine();
         output = _data->Partial(slot, rate.ComponentNumber() + 1 + bool(rawACMRate));
-        return _data->operators.SubmitRateNorm(engine, _data->stream, rate, normOrder, reference, rawACMRate, output);
+        return _data->operators.SubmitRateNorm({engine, _data->stream}, rate, normOrder, reference, rawACMRate, output);
     }
 
     NonlinearSession NonlinearSolver::Start(
@@ -807,7 +807,7 @@ namespace DNDS::Cauchy
         {
             auto &data = *active->owner;
             auto engine = data.stream.LockEngine();
-            active->observeNorms = data.operators.SubmitDefect(engine, data.stream, active->state, data.spatial,
+            active->observeNorms = data.operators.SubmitDefect({engine, data.stream}, active->state, data.spatial,
                                                                active->source, data.defect, active->mass, active->rhsScale,
                                                                active->activeComponents.HostView(), data.settings.normOrder,
                                                                true, std::move(part));
@@ -997,7 +997,7 @@ namespace DNDS::Cauchy
         if (value)
         {
             auto engine = data.stream.LockEngine();
-            data.operators.SubmitEquation(engine, data.stream, state, data.spatial, *value, rate, mass, scale);
+            data.operators.SubmitEquation({engine, data.stream}, state, data.spatial, *value, rate, mass, scale);
             engine.Synchronize();
         }
         lease.session.reset();
@@ -1047,7 +1047,7 @@ namespace DNDS::Cauchy
                     state.RequireCompatible(*cachedRate);
                     EquationDofOperations::RequireDistinct(data.spatial, *cachedRate);
                 }
-                if (data.checks) data.operators.SubmitMeanCheck(engine, data.stream, state, *data.checks);
+                if (data.checks) data.operators.SubmitMeanCheck({engine, data.stream}, state, *data.checks);
                 else data.ValidateMeans(state);
                 state.RequireCompatible(source);
                 EquationDofOperations::RequireDistinct(state, source);
@@ -1125,7 +1125,7 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(!data.sourceDerivative || cachedDerivative,
                                   "cached correction rate requires its integrated quadrature source derivative");
             data.Stage([&]
-                       { data.operators.SubmitScaleRate(engine, data.stream, *cachedRate, data.spatial, true); });
+                       { data.operators.SubmitScaleRate({engine, data.stream}, *cachedRate, data.spatial, true); });
         };
         report.pseudoCFL = control.initialPseudoCFL == 0 ? data.settings.pseudoCFL : control.initialPseudoCFL;
         {
@@ -1136,7 +1136,7 @@ namespace DNDS::Cauchy
         }
         // A prescribed correction needs the defect but never makes a stopping decision.
         data.Stage([&]
-                   { data.operators.SubmitDefect(engine, data.stream, state, data.spatial, source, data.defect,
+                   { data.operators.SubmitDefect({engine, data.stream}, state, data.spatial, source, data.defect,
                                                  mass, rhsScale, activeComponents.HostView(), data.settings.normOrder, false, {}, data.QueuedChecks())(); });
         std::tie(report.reconstructionIterations, report.reconstructionRelativeUpdate) = ReconstructionStats();
         report.reconstructionUpdateMeasured = std::isfinite(report.reconstructionRelativeUpdate);
@@ -1285,7 +1285,7 @@ namespace DNDS::Cauchy
                                           queuedPublication && data.checks ? data.NormSlot(4, 2) : nullptr);
         if (queuedPublication && data.checks && !data.positivity)
         {
-            data.operators.SubmitMeanCheck(engine, data.stream, data.candidate, *data.checks);
+            data.operators.SubmitMeanCheck({engine, data.stream}, data.candidate, *data.checks);
             for (index f = 0; f < state.PhysicalFieldNumber(); ++f)
                 data.checks->CopyIfValid(data.candidate.PhysicalField(f).Owned(), state.PhysicalField(f).Owned());
             return {0, 1};
@@ -1328,7 +1328,7 @@ namespace DNDS::Cauchy
         data.PublishAuxiliary(state, time);
         data.Stage([&]
                    {
-            data.operators.SubmitEquation(engine, data.stream, state, data.spatial, value, rate, mass, rhsScale);
+            data.operators.SubmitEquation({engine, data.stream}, state, data.spatial, value, rate, mass, rhsScale);
             engine.Synchronize(); });
     }
     R::SessionAccess::Lease NonlinearSolver::ReserveForMultigrid()
