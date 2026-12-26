@@ -34,22 +34,29 @@ namespace DNDS::Cauchy
     Vector3 FiniteVolume::LastBoundaryForce(const Workspace &work, const std::vector<int> &zones,
                                             std::optional<R::ExecutionStream> stream) const
     {
+        Vector3 force{};
+        Reductions().LocalStage([&]
+                                { force = LocalBoundaryForce(work, zones, stream); });
+        Reductions().Reduce<R::Reduction::Sum>(SpanView<real>{force.data(), 3});
+        return force;
+    }
+
+    Vector3 FiniteVolume::LocalBoundaryForce(const Workspace &work, const std::vector<int> &zones,
+                                             std::optional<R::ExecutionStream> stream) const
+    {
         if (work.fixedFlowRHS)
         {
             DNDS_check_throw_info(work.owner == _data && work.boundaryMomentumCurrent,
                                   "fixed-flow boundary force requires a completed RHS evaluation");
             auto force = work.diagnostics.BoundaryForce(zones);
-            Reductions().Reduce<Runtime::Reduction::Sum>(
-                SpanView<real>{force.data(), 3});
             return force;
         }
         Vector3 force{};
         auto engine = stream ? stream->LockEngine() : R::EagerEngine{};
         const auto lane = stream ? *stream : engine.CreateCPUStream();
-        Metrics().Communication()->LocalStage([&]
-                                              {
+        {
             DNDS_check_throw_info(work.owner == _data && work.boundaryMomentumCurrent,
-                "equation boundary force requires a completed RHS evaluation");
+                                  "equation boundary force requires a completed RHS evaluation");
             std::vector<int> walls;
             for (const int zone : zones)
             {
@@ -59,13 +66,29 @@ namespace DNDS::Cauchy
                     walls.push_back(zone);
             }
             DNDS_check_throw_info(lane.Context().device == Device(), "boundary force needs a matching execution stream");
-            if (!work.boundaryForceReduction) work.boundaryForceReduction.emplace(lane.Context());
-            force = work.boundaryForceReduction->Evaluate(engine, lane, _data->stencil, _data->BoundaryFaces(), work.boundaryMomentumFlux, walls); });
-        Reductions().Reduce<Runtime::Reduction::Sum>(SpanView<real>{force.data(), 3});
+            if (!work.boundaryForceReduction)
+                work.boundaryForceReduction.emplace(lane.Context());
+            force = work.boundaryForceReduction->Evaluate(engine, lane, _data->stencil, _data->BoundaryFaces(), work.boundaryMomentumFlux, walls);
+        }
         return force;
     }
 
     std::vector<BoundaryFluxIntegral> FiniteVolume::LastBoundaryFluxIntegrals(
+        const Workspace &work, const std::vector<int> &zones,
+        std::optional<R::ExecutionStream> stream) const
+    {
+        if (zones.empty() || !Reductions().Value<R::Reduction::Min>(int(work.owner == _data && work.boundaryFacialFluxCurrent)))
+            return {};
+        std::vector<BoundaryFluxIntegral> result;
+        Reductions().LocalStage([&]
+                                { result = LocalBoundaryFluxIntegrals(work, zones, stream); });
+        auto sums = PackBoundaryIntegrals(result);
+        Reductions().Reduce<R::Reduction::Sum>(SpanView<real>{sums.data(), index(sums.size())});
+        UnpackBoundaryIntegrals(result, sums.data());
+        return result;
+    }
+
+    std::vector<BoundaryFluxIntegral> FiniteVolume::LocalBoundaryFluxIntegrals(
         const Workspace &work, const std::vector<int> &zones,
         std::optional<R::ExecutionStream> stream) const
     {
@@ -74,15 +97,13 @@ namespace DNDS::Cauchy
         const index components = work.componentNumber;
         const index stride = components + 4;
         std::vector<real> sums(zones.size() * size_t(stride), real(0));
-        const bool available = Reductions().Value<Runtime::Reduction::Min>(
-                                   int(work.owner == _data && work.boundaryFacialFluxCurrent)) != 0;
+        const bool available = work.owner == _data && work.boundaryFacialFluxCurrent;
         if (!available)
             return {};
 
         auto engine = stream ? stream->LockEngine() : R::EagerEngine{};
         const auto lane = stream ? *stream : engine.CreateCPUStream();
-        Metrics().Communication()->LocalStage([&]
-                                              {
+        {
             for (const int zone : zones)
                 DNDS_check_throw_info(_data->settings.boundaries.count(std::to_string(zone)),
                                       "integrated boundary zone has no boundary condition");
@@ -92,9 +113,8 @@ namespace DNDS::Cauchy
                 work.boundaryFluxReduction.emplace(lane.Context());
             sums = work.boundaryFluxReduction->EvaluateLocal(
                 engine, lane, _data->boundaryOutputRows,
-                work.faceFlux, work.boundaryMomentumFlux, Metrics(), zones); });
-
-        Reductions().Reduce<Runtime::Reduction::Sum>(SpanView<real>{sums.data(), index(sums.size())});
+                work.faceFlux, work.boundaryMomentumFlux, Metrics(), zones);
+        }
 
         std::vector<BoundaryFluxIntegral> result;
         result.reserve(zones.size());

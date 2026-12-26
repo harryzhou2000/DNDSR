@@ -1,4 +1,5 @@
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Core/NumericalReductions.hpp"
@@ -548,6 +549,45 @@ namespace DNDS::Cauchy
                 domain.get().SubmitObservation();
         for (auto domain : domains)
             domain.get().Observe();
+        if (_measureHistory)
+            CombineHistory();
+    }
+
+    bool NonlinearSolveGroup::HasLocalHistory() const
+    {
+        for (const auto &session : domains)
+        {
+            const auto &c = session.get()._data->problem.control;
+            if (c.measureStateBounds || c.measureBoundaryFluxes || c.measureReconstructionPositivity)
+                return true;
+        }
+        return false;
+    }
+
+    void NonlinearSolveGroup::CombineHistory()
+    {
+        // Only a prepared spatial group owns native partials. Standalone
+        // custom nonlinear callbacks can already supply published reports.
+        DNDS_check_throw_info(spatial && domains.size() == spatial->LocalSlots().size(), "incomplete history observer group");
+        std::vector<HistorySample> rows(spatial->SlotCount());
+        for (size_t i = 0; i < domains.size(); ++i)
+        {
+            auto &row = rows[spatial->LocalSlots()[i]];
+            auto &session = *domains[i].get()._data;
+            row.member = true;
+            row.bounds.swap(session.report.stateBounds);
+            row.fluxes.swap(session.report.boundaryFluxes);
+            row.positivity = session.reconstructionPositivity;
+        }
+        HistoryBatch::Combine(rows, reductions ? *reductions : NumericalReductions(spatial->ControlCommunicator()), false);
+        for (size_t i = 0; i < domains.size(); ++i)
+        {
+            auto &row = rows[spatial->LocalSlots()[i]];
+            auto &session = *domains[i].get()._data;
+            session.report.stateBounds.swap(row.bounds);
+            session.report.boundaryFluxes.swap(row.fluxes);
+            session.reconstructionPositivity = row.positivity;
+        }
     }
 
     void NonlinearSolveGroup::Correct()
@@ -683,7 +723,7 @@ namespace DNDS::Cauchy
         // unambiguous, including control ranks with no local domain. This is
         // required algorithmic ordering, independent of optional diagnostics.
         index bounds[]{1, 1, std::numeric_limits<index>::max(),
-                       std::numeric_limits<index>::max()};
+                       std::numeric_limits<index>::max(), index(!group.HasLocalHistory())};
         for (auto reference : group.domains)
         {
             const auto &session = reference.get();
@@ -696,7 +736,8 @@ namespace DNDS::Cauchy
             bounds[3] = std::min(bounds[3], -session.NextIteration());
         }
         if (group.communication)
-            (group.reductions ? *group.reductions : NumericalReductions(group.communication->Communicator())).Reduce<Runtime::Reduction::Min>(SpanView<index>{bounds, 4});
+            (group.reductions ? *group.reductions : NumericalReductions(group.communication->Communicator())).Reduce<Runtime::Reduction::Min>(SpanView<index>{bounds, 5});
+        group._measureHistory = group.spatial && !bounds[4];
         DNDS_check_throw_info((bounds[0] || bounds[1]) &&
                                   bounds[2] != std::numeric_limits<index>::max() &&
                                   bounds[2] == -bounds[3],

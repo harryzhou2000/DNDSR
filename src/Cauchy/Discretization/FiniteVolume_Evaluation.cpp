@@ -187,53 +187,70 @@ namespace DNDS::Cauchy
     void FiniteVolume::ObserveBoundary(EquationDofs &state, EquationDofs &scratch, ReconstructionState &reconstruction,
                                        Workspace &work, DomainExecutionContext &context, real time) const
     {
+        const bool valid = Reductions().Value<R::Reduction::Min>(int(reconstruction.FinalizedCurrent())) != 0;
+        SpatialBatch(*context.Rank(), *this).ObserveBoundaries({{{*this, state, reconstruction, work, time}, scratch, valid}});
+    }
+
+    void SpatialBatch::ObserveBoundaries(const std::vector<EndpointInput> &inputs)
+    {
         const TimelineScope timeline("Cauchy/FV/EndpointFlux");
-        // A restored warm guess can predate its limiter publication. Only
-        // that exceptional case needs isolated modal storage. Keep ordinary
-        // VR observations on the actual finalized modes, including LVR.
-        const bool valid = Reductions().Value<Runtime::Reduction::Min>(int(reconstruction.FinalizedCurrent())) != 0;
-        std::shared_ptr<ReconstructionState> detached;
-        if (!valid)
+        // Keep the previously reported solver diagnostics across an endpoint
+        // flux refresh, including a failed refresh or warm-only restart.
+        struct Saved
         {
-            detached = BuildReconstructionState(state);
-            RestoreReconstructionGuess(*detached, reconstruction.WarmValues(), {}, context.ComputeStream());
-        }
-        const auto iterations = work.iterations;
-        const auto relative = work.relativeUpdate;
-        const auto fallbacks = work.faceFallbacks;
-        const auto characteristic = work.characteristicFallbacks;
-        const auto limited = work.directPPLimited;
-        const auto minimum = work.directPPMinimum;
-        const auto positivity = work.positivity;
-        const auto restoreDiagnostics = [&]
-        {
-            work.iterations = iterations;
-            work.relativeUpdate = relative;
-            work.faceFallbacks = fallbacks;
-            work.characteristicFallbacks = characteristic;
-            work.directPPLimited = limited;
-            work.directPPMinimum = minimum;
-            work.positivity = positivity;
+            FiniteVolume::Workspace &work;
+            decltype(work.iterations) iterations = work.iterations;
+            decltype(work.relativeUpdate) relative = work.relativeUpdate;
+            decltype(work.faceFallbacks) fallbacks = work.faceFallbacks;
+            decltype(work.characteristicFallbacks) characteristic = work.characteristicFallbacks;
+            decltype(work.directPPLimited) limited = work.directPPLimited;
+            decltype(work.directPPMinimum) minimum = work.directPPMinimum;
+            decltype(work.positivity) positivity = work.positivity;
+            std::shared_ptr<FiniteVolume::ReconstructionState> detached;
+            explicit Saved(FiniteVolume::Workspace &w) : work(w) {}
+            ~Saved()
+            {
+                work.iterations = iterations;
+                work.relativeUpdate = relative;
+                work.faceFallbacks = fallbacks;
+                work.characteristicFallbacks = characteristic;
+                work.directPPLimited = limited;
+                work.directPPMinimum = minimum;
+                work.positivity = positivity;
+            }
         };
-        work.physicalLoads.reset();
+        std::vector<std::unique_ptr<Saved>> saved;
+        std::vector<Request> requests;
         try
         {
-            // A warm-only restart can require a bounded positivity pass.
-            // Its per-cell decisions must not replace the solver's statistics.
-            if (detached && positivity)
-                Reductions().LocalStage([&]
-                                        { work.positivity = std::make_shared<PositivityWorkspace>(_data, state, work.workers); });
-            EvaluateImpl(state, OptionalRef<EquationDofs>(scratch), detached ? *detached : reconstruction,
-                         work, context.Engine(), context.ComputeStream(), context.CommunicationStream(), time,
-                         {}, {}, {}, {}, {}, false, detached ? SpatialPurpose::FinalizeForObservation : SpatialPurpose::Observe);
+            for (const auto &entry : inputs)
+            {
+                const auto &in = entry.input;
+                auto &work = in.work;
+                auto &guard = *saved.emplace_back(std::make_unique<Saved>(work));
+                work.physicalLoads.reset();
+                // A restored warm guess can predate limiter publication. Keep
+                // that reconstruction and its positivity decisions private.
+                if (!entry.finalized)
+                {
+                    guard.detached = in.plan.BuildReconstructionState(in.state);
+                    in.plan.RestoreReconstructionGuess(*guard.detached, in.reconstruction.WarmValues(), {}, _rank.Compute());
+                    if (guard.positivity)
+                        work.positivity = std::make_shared<FiniteVolume::PositivityWorkspace>(in.plan._data, in.state, work.workers);
+                }
+                requests.push_back({{in.plan, in.state, guard.detached ? *guard.detached : in.reconstruction, work, in.time},
+                                    std::ref(entry.scratch)});
+                requests.back().purpose = entry.finalized ? FiniteVolume::SpatialPurpose::Observe
+                                                          : FiniteVolume::SpatialPurpose::FinalizeForObservation;
+            }
+            Run(*_control, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 0, _orders, false, this);
         }
         catch (...)
         {
-            work.boundaryMomentumCurrent = work.boundaryFacialFluxCurrent = false;
-            restoreDiagnostics();
+            for (auto &slot : saved)
+                slot->work.boundaryMomentumCurrent = slot->work.boundaryFacialFluxCurrent = false;
             throw;
         }
-        restoreDiagnostics();
     }
 
     /// Stable local state between phases. All queued kernels borrow their

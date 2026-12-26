@@ -1,4 +1,6 @@
 #include "Cauchy/IO/OutputCoordinator.hpp"
+#include "Cauchy/IO/OutputStaging.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
 
 #include "Cauchy/IO/AsyncOutput.hpp"
 #include "Cauchy/IO/PreparedImmersedWall.hpp"
@@ -849,11 +851,9 @@ namespace DNDS::Cauchy
 
         void FlushPending()
         {
-            Visit([&](index iDomain, Domain &domain)
-                  { MPI::LocalStage(
-                        MPIInfo(domain.Discretization().Metrics().Communicator()),
-                        [&]
-                        { progress[size_t(iDomain)]->FlushIterations(); }); });
+            MPI::LocalStage(mpi, [&]
+                            { Visit([&](index id, Domain &)
+                                    { progress[size_t(id)]->FlushIterations(); }); });
         }
 
         bool Record(real dt, index retries,
@@ -886,21 +886,12 @@ namespace DNDS::Cauchy
                 const auto &d = simulation.LastImmersedUpdate();
                 motion = MovingStepProgress{d.fluid + d.solid, d.fluid, d.fresh, d.retired, d.refined, d.coarsened, {}};
             }
-            Visit([&](index iDomain, Domain &domain)
-                  {
-                      const bool writeStepHistory =
-                          forceHistory ||
-                          (output.historyInterval > 0 && domain.Epoch().acceptedStep % uint64_t(output.historyInterval) == 0);
-                      // Only the accepted history row consumes integrated forces.
-                      const std::vector<int> noForces;
-                      std::vector<BoundaryFluxIntegral> bndFluxes;
-                      if (writeStepHistory && !boundaryZones[size_t(iDomain)].empty())
-                          bndFluxes = domain.MeasureBoundaryFluxes(boundaryZones[size_t(iDomain)]);
-                      const auto values = domain.Diagnostics(
-                          config.Domains()[iDomain].settings, writeStepHistory ? output.forceZones : noForces);
-                      std::vector<real> stateBounds;
-                      if (output.historyStateBounds && writeStepHistory)
-                          stateBounds = domain.MeasureStateBounds(false);
+            auto samples = HistoryBatch::Accepted(simulation, output.forceZones, boundaryZones, record, output.historyStateBounds);
+            MPI::LocalStage(mpi, [&]
+                            { Visit([&](index iDomain, Domain &domain)
+                                    {
+                      auto &sample = samples[size_t(iDomain)];
+                      const auto &values = sample.diagnostics;
                       auto &baseline = baselines[size_t(iDomain)];
                       if (baseline == 0 && std::isfinite(values[4]))
                           baseline = std::max(values[4], real(1e-300));
@@ -913,10 +904,7 @@ namespace DNDS::Cauchy
                           nonlinearIterations += report.iterations;
                           linearIterations += report.linearIterations;
                       }
-                      MPI::LocalStage(
-                          MPIInfo(domain.Discretization().Metrics().Communicator()),
-                          [&]
-                          {
+                      {
                               const ProgressLocation location{
                                   domain.Epoch().acceptedStep, -1, -1, -1,
                                   retries, domain.Time(), dt,
@@ -936,8 +924,8 @@ namespace DNDS::Cauchy
                               if (config.RankLocalLinear())
                                   accepted.rankSolves = simulation.RankLinearWork().solves;
                               accepted.diagnostics = values;
-                              accepted.stateBounds = std::move(stateBounds);
-                              accepted.boundaryFluxes = std::move(bndFluxes);
+                              accepted.stateBounds = std::move(sample.bounds);
+                              accepted.boundaryFluxes = std::move(sample.fluxes);
                               accepted.faceFallbacks = domain.LastFaceFallbacks();
                               accepted.retries = retries;
                               accepted.implicitStages =
@@ -963,7 +951,7 @@ namespace DNDS::Cauchy
                               accepted.timeGrowthLimited = limit.growthLimited;
                               progress[size_t(iDomain)]->StepEnd(
                                   location, accepted, forceHistory, printConsole);
-                          });
+                          }
                       const bool outerTarget =
                           time.steadyTolerance <= 0 ||
                           values[4] / baseline <= time.steadyTolerance;
@@ -981,7 +969,7 @@ namespace DNDS::Cauchy
                               time.steadyTolerance > 0 &&
                               domain.Epoch().acceptedStep >=
                                   uint64_t(time.steadyMinSteps) &&
-                              outerTarget; });
+                              outerTarget; }); });
             allReached = MPI::AllreduceValue<MPI::Reduction::Min>(allReached,
                                                                   mpi.comm);
             lastObservedStage = -1;
@@ -1004,9 +992,8 @@ namespace DNDS::Cauchy
         {
             if (visualization && output.immersedWall && !wall)
                 wall = CaptureWall();
-            if (visualization && !wall)
-                Visit([](index, Domain &domain)
-                      { domain.PrepareEndpointOutput(); });
+            if (visualization && !wall && !asynchronous)
+                HistoryBatch::PrepareVisualization(simulation);
             const auto manifest = SnapshotManifest(token, checkpoint, visualization);
             if (asynchronous)
             {
@@ -1022,7 +1009,9 @@ namespace DNDS::Cauchy
                 Visit([&](index iDomain, Domain &domain)
                       {
                           const auto prefix = plan.VisualizationPrefix(iDomain, token);
-                          domain.WriteVisualization(prefix, output.hdfDeflateLevel);
+                          OutputStaging staging;
+                          domain.CaptureVisualization(output.hdfDeflateLevel, staging).Write(
+                              prefix, domain.Discretization().Metrics().Communication());
                           if (wall)
                               wall->Write(prefix, domain.Discretization().Metrics().Communication(), ImmersedOutputSettings(output)); });
             MPI::LocalStage(mpi, [&]

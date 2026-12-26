@@ -8,6 +8,8 @@
 #include <atomic>
 #include <chrono>
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
+#include "../CFV/ReconstructionFixture.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
 #include "CartesianFixture.hpp"
@@ -955,6 +957,77 @@ TEST_CASE("CFL and positivity use one placement schedule and preserve domain rep
     }
 }
 
+TEST_CASE("Accepted history refreshes an entire stale slot and ignores logical nonmembers")
+{
+    if (mpi.size < 2)
+        return;
+    for (bool split : {false, true})
+    {
+        std::optional<std::pair<int, int>> counts;
+        for (int width : {2, 4})
+        {
+            CAPTURE(split);
+            CAPTURE(width);
+            auto domains = Domains(false);
+            if (split)
+            {
+                domains[0]["ranks"] = {1, 0};
+                domains[1]["ranks"] = mpi.size > 2 ? C::Json::array({2}) : C::Json::array({1});
+            }
+            const auto pair = domains;
+            for (int i = 2; i < width; ++i)
+            {
+                auto entry = pair[i % 2];
+                entry["name"] = "copy" + std::to_string(i);
+                domains.push_back(entry);
+            }
+            C::Json input{
+                {"domains", domains}, {"time", {{"method", "ssprk3"}}}, {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}, {"initialPrimitive", {1., .2, .1, .05, 1.}}, {"numerics", {{"reconstruction", "gradient"}, {"flux", "rusanov"}}}}}, {"output", {{"boundaryFacialFluxes", true}}}};
+            const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+            C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &group)
+                              { return CFVTest::CartesianHexes(group, 3); });
+            REQUIRE(run.Advance(.0001).accepted);
+            const std::vector<std::vector<int>> zones(size_t(width), std::vector<int>{7});
+            const auto before = C::HistoryBatch::Accepted(run, {}, zones, true, true);
+            // No ranks except zero write. Only even-numbered groups refresh.
+            if (mpi.rank == 0)
+                for (int i = 0; i < width; i += 2)
+                {
+                    auto write = run.GetDomain(i).Dofs().CoupledField().Owned().Write();
+                    for (I j = 0; j < write.View().RowCount(); ++j)
+                        write.View()(j, 4) += .5;
+                }
+            blockingNormVotes = postedNormVotes = 0;
+            countingNorms = true;
+            const auto after = C::HistoryBatch::Accepted(run, {}, zones, true, true);
+            countingNorms = false;
+            const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+            if (!counts)
+                counts = calls;
+            CHECK(calls == *counts);
+            for (int i = 0; i < width; ++i)
+            {
+                CHECK(after[i].member == run.Local(i));
+                if (!run.Local(i))
+                {
+                    CHECK(after[i].fluxes.empty());
+                    CHECK(after[i].bounds.empty());
+                    continue;
+                }
+                auto &domain = run.GetDomain(i);
+                REQUIRE(before[i].fluxes.size() == 1);
+                REQUIRE(after[i].fluxes.size() == 1);
+                CHECK(after[i].bounds == domain.MeasureStateBounds(false));
+                CHECK((after[i].bounds != before[i].bounds) == (i % 2 == 0));
+                const auto cache = domain.MeasureBoundaryFluxes({7});
+                REQUIRE(cache.size() == 1);
+                CHECK(cache[0].flux == after[i].fluxes.front().flux);
+                CHECK(cache[0].area == after[i].fluxes.front().area);
+            }
+        }
+    }
+}
+
 TEST_CASE("Coupled implicit positivity and validation use one schedule across domain widths")
 {
     if (mpi.size < 2)
@@ -988,11 +1061,33 @@ TEST_CASE("Coupled implicit positivity and validation use one schedule across do
                 C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &domainMPI)
                                   { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
                 REQUIRE(run.Advance(.0001).accepted);
+                std::vector<std::vector<C::NonlinearProgress>> histories(width);
+                for (I i : run.Placement().LocalDomains())
+                    run.GetDomain(i).SetProgressObserver([&, i](const auto &entry)
+                                                         { histories[i].push_back(entry); }, 1, true);
                 blockingNormVotes = postedNormVotes = 0;
                 countingNorms = true;
                 const auto step = run.Advance(.0001);
                 countingNorms = false;
                 REQUIRE(step.accepted);
+                for (I i : run.Placement().LocalDomains())
+                {
+                    REQUIRE_FALSE(histories[i].empty());
+                    CHECK(histories[i].back().terminal);
+                    for (const auto &entry : histories[i])
+                    {
+                        // Ordinary implicit progress reports the first
+                        // correction against the unsampled initial state.
+                        if (entry.observedIteration == 0 && !entry.terminal)
+                        {
+                            CHECK(entry.stateBounds.empty());
+                            continue;
+                        }
+                        REQUIRE(entry.stateBounds.size() == 10);
+                        for (int j = 0; j < 10; j += 2)
+                            CHECK(entry.stateBounds[j] <= entry.stateBounds[j + 1]);
+                    }
+                }
                 const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
                 REQUIRE(calls.first + calls.second > 0);
                 if (!expected)

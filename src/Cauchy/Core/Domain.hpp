@@ -18,6 +18,7 @@ namespace DNDS::Cauchy
     struct ImmersedSiteObservation;
     class PreparedImmersedWall;
     struct SpatialInput;
+    struct HistorySample;
     /// One participating domain. Placement/context ownership belongs to the
     /// simulation; this object owns only local mesh, equation, fields and
     /// numerical workspace. Simulation coordinates its accepted clock;
@@ -30,12 +31,14 @@ namespace DNDS::Cauchy
         friend class DomainStateSnapshot;
         friend class Simulation;
         friend class StageCoordinator;
+        friend class HistoryBatch;
         friend class PhysicalStepCoordinator;
         std::shared_ptr<TemporalStatistics> _statistics;
         void RecordStatistics(real previousTime);
         void InitializeStatistics();
         void InheritAcceptedControls(const Domain &source);
         friend class AsyncOutput;
+        friend class OutputCoordinator;
         friend class ConnectedPressureGauge;
         PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation,
                                              OutputStaging &staging, bool latestIterate = false) const;
@@ -56,6 +59,12 @@ namespace DNDS::Cauchy
         std::vector<uint64_t> _observedWarmEpochs;
         void PublishFluxOrigin(bool fromTrial);
         bool EndpointTraceCurrent() const;
+        /// Rank-local reporting. The optional profile requests the density
+        /// oracle on the same state as the thermodynamic extrema.
+        void SampleHistory(HistorySample &, bool bounds, const DomainSettings *profile);
+        std::vector<real> LocalStateBounds(bool trial);
+        std::vector<BoundaryFluxIntegral> LocalBoundaryFluxes(const std::vector<int> &zones);
+        void PublishEndpointFlux();
         void EnsureEndpointFlux(bool forceOnly = false);
         TimeSettings _timeSettings;
         std::vector<NonlinearIterationReport> _lastImplicit;

@@ -19,6 +19,15 @@ namespace DNDS::Cauchy
         real time;
     };
 
+    /// A quiescent observation borrows the idle step-start RHS scratch.
+    /// The controller resolves finalized mode availability across each slot.
+    struct EndpointInput
+    {
+        SpatialInput input;
+        EquationDofs &scratch;
+        bool finalized;
+    };
+
     /// A prescribed correction reuses the method rate. Only a changed
     /// packet or field invalidates the matching auxiliary publication.
     struct CorrectionInput
@@ -92,6 +101,7 @@ namespace DNDS::Cauchy
         std::shared_ptr<Runtime::CommunicationContext> _transfers;
         RankExecution &_rank;
         std::vector<index> _domains;
+        size_t _slotCount = 1;
         int _sweeps = 0, _orders = 0;
         int _limiterLayers = -1;
         static int LimiterLayers(const NumericsSettings &);
@@ -130,6 +140,12 @@ namespace DNDS::Cauchy
         SpatialBatch(RankExecution &, const FiniteVolume &);
         /// One-domain driver for the public standalone stepping API.
         SpatialBatch(RankExecution &, const FiniteVolume &, index components, const TimeSettings &);
+        size_t SlotCount() const { return _slotCount; }
+        const std::vector<index> &LocalSlots() const { return _domains; }
+        MPI_Comm ControlCommunicator() const { return _control->Communicator(); }
+        /// All ranks enter, including those with no stale local traces.
+        /// No reconstruction sweep is requested at this observation point.
+        void ObserveBoundaries(const std::vector<EndpointInput> &);
         bool HasAlgebraicRates() const { return _hasAlgebraicRates; }
         bool DITR() const { return _ditr; }
         /// Publish the accepted spectral sums without touching VR state.

@@ -1,5 +1,6 @@
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/Core/StepResult.hpp"
@@ -559,7 +560,38 @@ namespace DNDS::Cauchy
                                                 _execution.ComputeStream().Context(), _execution.ChemicalWorkers(), _problem.finiteVolume.Reductions());
         _execution.stateDiagnostics->PrepareBounds();
     }
-    std::vector<real> Domain::MeasureStateBounds(bool trial)
+    void Domain::SampleHistory(HistorySample &row, bool bounds, const DomainSettings *profile)
+    {
+        auto &exec = _execution;
+        exec.Synchronize();
+        row.member = true;
+        auto &state = _state.accepted;
+        const auto &fv = Discretization();
+        const auto rhs = fv.LastSpatialResidual(*exec.workspace);
+        if (!exec.stateDiagnostics)
+            exec.stateDiagnostics.emplace(fv.Metrics(), _problem.equation, exec.ComputeStream().Context(),
+                                          exec.ChemicalWorkers(), fv.Reductions());
+        auto &v = row.diagnostics;
+        v = exec.stateDiagnostics->Evaluate(exec.Engine(), exec.ComputeStream(), state, rhs ? *rhs : state);
+        row.residualAvailable = bool(rhs);
+        v[8] = fv.LastReconstructionIterations(*exec.workspace);
+        v[9] = fv.LastReconstructionUpdate(*exec.workspace);
+        if (bounds)
+            row.bounds = LocalStateBounds(false);
+        if (profile)
+        {
+            if (!exec.flowError)
+                exec.flowError.emplace(fv, exec.ComputeStream().Context());
+            const auto partial = exec.flowError->Local(exec.Engine(), exec.ComputeStream(), state,
+                                                       profile->initialProfile, profile->initialPrimitive, Time());
+            // Only density is requested by the history schema.
+            for (int k = 0; k < 3; ++k)
+                v[10 + k] = partial.errors[k][0];
+            row.volume = partial.volume;
+        }
+    }
+
+    std::vector<real> Domain::LocalStateBounds(bool trial)
     {
         if (trial && _immersed && _immersed->alternate && _state.stageGroup && _state.stageGroup->coupledStages == 1)
         {
@@ -567,10 +599,31 @@ namespace DNDS::Cauchy
             StateDiagnostics diagnostics(fv.Metrics(), _problem.equation, _execution.ComputeStream().Context(),
                                          _execution.ChemicalWorkers(), fv.Reductions());
             diagnostics.PrepareBounds();
-            return diagnostics.MeasureBounds(_execution.Engine(), _execution.ComputeStream(), _state.trial);
+            return diagnostics.LocalBounds(_execution.Engine(), _execution.ComputeStream(), _state.trial);
         }
         PrepareStateBounds();
-        return _execution.stateDiagnostics->MeasureBounds(_execution.Engine(), _execution.ComputeStream(), trial ? _state.trial : _state.accepted);
+        return _execution.stateDiagnostics->LocalBounds(_execution.Engine(), _execution.ComputeStream(), trial ? _state.trial : _state.accepted);
+    }
+
+    std::vector<real> Domain::MeasureStateBounds(bool trial)
+    {
+        std::vector<real> result;
+        const auto &reductions = Discretization().Reductions();
+        reductions.LocalStage([&]
+                              { result = LocalStateBounds(trial); });
+        reductions.Reduce<R::Reduction::Max>(SpanView<real>{result.data(), index(result.size())});
+        for (size_t j = 0; j < result.size(); j += 2)
+            result[j] = -result[j];
+        return result;
+    }
+    std::vector<BoundaryFluxIntegral> Domain::LocalBoundaryFluxes(const std::vector<int> &zones)
+    {
+        if (zones.empty())
+            return {};
+        _execution.Synchronize();
+        if (_immersed && _immersed->alternate && _state.stageGroup && _state.stageGroup->coupledStages == 1)
+            return _immersed->alternate->volume.LocalBoundaryFluxIntegrals(*_immersed->alternate->workspace, zones, _execution.ComputeStream());
+        return _problem.finiteVolume.LocalBoundaryFluxIntegrals(*_execution.workspace, zones, _execution.ComputeStream());
     }
 
     std::vector<BoundaryFluxIntegral> Domain::MeasureBoundaryFluxes(const std::vector<int> &zones)
@@ -587,75 +640,7 @@ namespace DNDS::Cauchy
 
     std::array<real, 14> Domain::Diagnostics(const DomainSettings &settings, const std::vector<int> &forceZones)
     {
-        _execution.Synchronize();
-        const auto rhs = _problem.finiteVolume.LastSpatialResidual(*_execution.workspace);
-        std::array<real, 14> result{};
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      {
-            if (!_execution.stateDiagnostics)
-                _execution.stateDiagnostics.emplace(_problem.finiteVolume.Metrics(), _problem.equation,
-                    _execution.ComputeStream().Context(), _execution.ChemicalWorkers(), _problem.finiteVolume.Reductions());
-            result = _execution.stateDiagnostics->Evaluate(_execution.Engine(), _execution.ComputeStream(),
-                _state.accepted, rhs ? *rhs : _state.accepted); });
-        _problem.finiteVolume.Reductions().Reduce<Runtime::Reduction::Sum>(
-            SpanView<real>{result.data(), 2});
-        _problem.finiteVolume.Reductions().Reduce<Runtime::Reduction::Min>(
-            SpanView<real>{result.data() + 2, 2});
-        result[4] = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Sum>(result[4]);
-        if (_problem.equation.IsACM())
-        {
-            _problem.finiteVolume.Reductions().Reduce<Runtime::Reduction::Sum>(SpanView<real>{result.data() + 10, 2});
-            result[10] = std::sqrt(result[10] / result[0]);
-            result[11] /= result[0];
-        }
-        else
-            result[13] = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(result[13]);
-        // Report the volume-integrated L2 defect, matching Euler's res0
-        // convention rather than a volume-averaged residual.
-        const bool available = _problem.finiteVolume.Reductions().Value<Runtime::Reduction::Min>(int(bool(rhs))) != 0;
-        result[4] = available ? std::sqrt(result[4]) : std::numeric_limits<real>::quiet_NaN();
-        const auto &geometry = _problem.finiteVolume.PreparedGeometry();
-        const auto &wall = geometry.Immersed();
-        Vector3 force{};
-        // Output zones are requested across the whole simulation. A wall of
-        // one foreground need not be present on the BG or the other bodies.
-        std::vector<int> other;
-        for (int zone : forceZones)
-            if ((!wall || !wall->HasZone(zone)) && settings.boundaries.count(std::to_string(zone)))
-                other.push_back(zone);
-        if (!other.empty() && !_stepClaim)
-            EnsureEndpointFlux(true);
-        if ((!_stepClaim || available) && !other.empty())
-            force = _problem.finiteVolume.LastBoundaryForce(*_execution.workspace, other, _execution.ComputeStream());
-        if (wall)
-        {
-            // One accepted-state reconstruction serves all requested bodies.
-            // Keep the physical quadrature separate from Cartesian face fluxes.
-            std::vector<std::optional<index>> selected;
-            for (const auto &body : wall->bodies)
-                if (std::find(forceZones.begin(), forceZones.end(), body.surface.Zone()) != forceZones.end())
-                    selected.emplace_back(body.surface.Body());
-            if (!selected.empty())
-                for (const auto &loads : ObserveImmersed(selected))
-                    for (int d = 0; d < 3; ++d)
-                        force[d] += loads.pressureForce[d] + loads.viscousForce[d];
-        }
-        for (int d = 0; d < 3; ++d)
-            result[5 + d] = force[d];
-        result[8] = _problem.finiteVolume.LastReconstructionIterations(*_execution.workspace);
-        result[9] = _problem.finiteVolume.LastReconstructionUpdate(*_execution.workspace);
-        if (!_problem.equation.IsACM() && !_problem.equation.HasMixture() && !_problem.equation.HasRANS() && settings.initialProfile.kind == "isentropicVortex")
-        {
-            _problem.finiteVolume.Reductions().LocalStage([&]
-                                                          {
-                if (!_execution.flowError)
-                    _execution.flowError.emplace(_problem.finiteVolume, _execution.ComputeStream().Context()); });
-            const auto error = _execution.flowError->Evaluate(_execution.Engine(), _execution.ComputeStream(),
-                                                              _state.accepted, settings.initialProfile, settings.initialPrimitive, _state.time);
-            for (int i = 0; i < 3; ++i)
-                result[10 + i] = error[i][0];
-        }
-        return result;
+        return HistoryBatch::Single(*this, settings, forceZones);
     }
     void Domain::WriteVisualization(const std::string &prefix, int hdfDeflateLevel)
     {
@@ -663,6 +648,7 @@ namespace DNDS::Cauchy
     }
     PreparedVisualization Domain::PrepareVisualization(int hdfDeflateLevel)
     {
+        PrepareEndpointOutput();
         OutputStaging staging;
         return CaptureVisualization(hdfDeflateLevel, staging);
     }
@@ -704,26 +690,11 @@ namespace DNDS::Cauchy
         auto &work = *_execution.workspace;
         if (!forceOnly && !work.captureBoundaryFlux)
             return;
-        const auto &fv = _problem.finiteVolume;
-        _execution.Synchronize();
-        const bool reusable = EndpointTraceCurrent() &&
-                              (!work.captureBoundaryFlux || (_acceptedFlux && work.boundaryFacialFluxCurrent &&
-                                                             _acceptedFlux->epoch.trial == _state.epoch.trial && _acceptedFlux->evaluationTime == _state.time));
-        if (fv.Reductions().Value<Runtime::Reduction::Min>(int(reusable)))
-            return;
+        HistoryBatch::PrepareSingle(*this);
+    }
 
-        // A retired attempt leaves its trial and step-start vectors idle.
-        // Both are reinitialized in BeginTrial. Keep residual and accepted
-        // storage untouched, even when the last rate is still observed.
-        auto claim = _trialSlot.Acquire();
-        _acceptedFlux.reset();
-        fv.Reductions().LocalStage([&]
-                                   {
-            EquationDofOperations::Copy(_execution.Engine(), _execution.ComputeStream(),
-                                        _state.trial, _state.accepted);
-            _execution.Synchronize(); });
-        fv.ObserveBoundary(_state.trial, _state.initial, *_state.reconstruction, work,
-                           _execution.Context(), _state.time);
+    void Domain::PublishEndpointFlux()
+    {
         PublishFluxOrigin(false);
         if (!_state.reconstruction->FinalizedCurrent())
         {
@@ -765,7 +736,6 @@ namespace DNDS::Cauchy
     }
     PreparedVisualization Domain::CaptureVisualization(int hdfDeflateLevel, OutputStaging &staging)
     {
-        PrepareEndpointOutput();
         auto prepared = _problem.finiteVolume.PackVisualization(_state.accepted, *_state.reconstruction, *_execution.workspace, _state.time,
                                                                 hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
                                                                 _execution.ComputeStream(), staging, VisualizationFluxOrigin(false));

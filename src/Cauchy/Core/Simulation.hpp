@@ -54,6 +54,7 @@ namespace DNDS::Cauchy
         };
         Simulation(SimulationConfig config, MPI_Comm comm, const GeometryFactory &factory, GeometryFactoryTag);
         friend class OutputCoordinator;
+        friend class HistoryBatch;
         SimulationConfig _config;
         DomainPlacement _placement;
         std::shared_ptr<RankExecution> _rank;

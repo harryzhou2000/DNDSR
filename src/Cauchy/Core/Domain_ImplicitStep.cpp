@@ -29,19 +29,19 @@ namespace DNDS::Cauchy
             control.measureStateBounds = [this](index iteration, bool terminal)
             {
                 if (_stateBoundsHistoryInterval > 0 && (terminal || (iteration > 0 && iteration % _stateBoundsHistoryInterval == 0)))
-                    return MeasureStateBounds(true);
+                    return LocalStateBounds(true);
                 return std::vector<real>{};
             };
         if (!_boundaryFluxZones.empty())
             control.measureBoundaryFluxes = [this](index iteration, bool terminal)
             {
                 if (_boundaryFluxHistoryInterval > 0 && (terminal || (iteration > 0 && iteration % _boundaryFluxHistoryInterval == 0)))
-                    return MeasureBoundaryFluxes(_boundaryFluxZones);
+                    return LocalBoundaryFluxes(_boundaryFluxZones);
                 return std::vector<BoundaryFluxIntegral>{};
             };
         if (_positivity && _reportReconstructionPositivity)
             control.measureReconstructionPositivity = [this]
-            { return _problem.finiteVolume.PositivityReconstructionStats(*_execution.workspace); };
+            { return _problem.finiteVolume.LocalPositivityStats(*_execution.workspace); };
         if (_quiescentObserver)
             control.quiescent = [observer = _quiescentObserver](const NonlinearSolveState &state)
             { observer(state); };

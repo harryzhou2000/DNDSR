@@ -28,6 +28,7 @@ set(CPPS
     Core/Domain_Operations.cpp
     Core/DomainStateSnapshot.cpp
     Core/Domain.cpp
+    Core/HistoryBatch.cpp
     Core/Domain_ExplicitStage.cpp
     Core/CPU/TimeStageKernels.cpp
     Core/TimeStageOperators.cpp

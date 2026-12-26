@@ -110,10 +110,12 @@ namespace DNDS::Cauchy
         /// receives copied scalar/vector data and may buffer it for a safe
         /// frontend flush boundary.
         std::function<void(const NonlinearProgress &)> progress;
-        /// Measure bounds on the observed state at configured history points.
+        /// A native spatial group requests local (-minimum, maximum)
+        /// pairs. The controller publishes ordinary (minimum, maximum)
+        /// pairs after all local sessions have sampled their state.
         /// All ranks of the domain must install the same cadence.
         std::function<std::vector<real>(index, bool)> measureStateBounds;
-        /// Measure integrated fluxes for opted-in boundaries at configured history points.
+        /// Return local integrals in the prepared zone order. The group sums them.
         std::function<std::vector<BoundaryFluxIntegral>(index, bool)> measureBoundaryFluxes;
         /// Optional live setup publication. Iterate updates it before the
         /// progress observer, so checkpoint/console/CSV see one state source.

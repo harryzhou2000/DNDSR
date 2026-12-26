@@ -975,6 +975,14 @@ namespace DNDS::Cauchy
         std::vector<BoundaryFluxIntegral> LastBoundaryFluxIntegrals(
             const Workspace &workspace, const std::vector<int> &zones,
             std::optional<Runtime::ExecutionStream> stream = {}) const;
+
+        /// Rank-local wall products for the progress coordinator. An empty
+        /// flux vector on a requested zone means the face cache is stale.
+        Vector3 LocalBoundaryForce(const Workspace &, const std::vector<int> &,
+                                   std::optional<Runtime::ExecutionStream>) const;
+        std::vector<BoundaryFluxIntegral> LocalBoundaryFluxIntegrals(
+            const Workspace &, const std::vector<int> &, std::optional<Runtime::ExecutionStream>) const;
+
         /// All conservative blocks plus mean thermodynamic/species fields and
         /// reconstructed boundary traces. Reads the supplied spatial workspace;
         /// does not modify the production reconstruction or any state values.

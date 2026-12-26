@@ -33,6 +33,10 @@ namespace DNDS::Cauchy
         /// Observe active owned means in logical component order as interleaved
         /// (minimum, maximum) pairs over the domain communicator.
         void PrepareBounds() const;
+        /// Local (-min, max) pairs ready for a single maximum across ranks.
+        /// CUDA exports only the compact status vector at this output boundary.
+        std::vector<real> LocalBounds(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                      const EquationDofs &mean) const;
         std::vector<real> MeasureBounds(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                         const EquationDofs &mean) const;
     };

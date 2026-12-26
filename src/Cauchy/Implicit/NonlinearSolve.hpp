@@ -133,6 +133,9 @@ namespace DNDS::Cauchy
     private:
         index _iteration = 0;
         bool _interrupted = false;
+        bool _measureHistory = false;
+        bool HasLocalHistory() const;
+        void CombineHistory();
         friend void SolveNonlinearGroup(NonlinearSolveGroup &group);
     };
 

@@ -24,7 +24,6 @@ namespace DNDS::Cauchy
         R::Array<CUDA::StateDiagnosticSummary> partial, result;
         R::Array<unsigned int> completed;
         std::optional<R::Array<real>> boundsPartial, boundsResult;
-        std::shared_ptr<const R::GlobalReductionBinding> boundsMaximum;
 #endif
         Data(CFV::FiniteVolumePlan geometry, EquationSystem physics, R::ExecutionContext where,
              std::optional<Physics::Chemistry::ChemicalWorkerPool> pool)
@@ -64,14 +63,13 @@ namespace DNDS::Cauchy
         {
             _data->boundsPartial.emplace(R::RowLayout::Dense(CUDA::StateDiagnosticScratchRows(_data->metrics.NumCell()), width), _data->context.device);
             _data->boundsResult.emplace(R::RowLayout::Dense(1, width), _data->context.device);
-            _data->boundsMaximum = _data->reductions.Bind(*_data->boundsResult, *_data->boundsResult, R::Reduction::Max);
             _data->boundsPartial->SetName("diagnostics/stateBoundsPartials", DNDS_ALLOCATION_SITE());
             _data->boundsResult->SetName("diagnostics/stateBoundsResult", DNDS_ALLOCATION_SITE());
         }
 #endif
     }
-    std::vector<real> StateDiagnostics::MeasureBounds(R::EagerEngine &engine, const R::ExecutionStream &stream,
-                                                      const EquationDofs &mean) const
+    std::vector<real> StateDiagnostics::LocalBounds(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                    const EquationDofs &mean) const
     {
         const auto retained = _data;
         const auto context = stream.Context();
@@ -105,7 +103,6 @@ namespace DNDS::Cauchy
             R::SubmitArrayBatch(engine, stream, [retained, geometry, means](auto launch, auto input, auto, auto partial, auto result, auto completed)
                                 { geometry->VisitCells([&](auto cells)
                                                        { CUDA::MeasureStateBounds(launch, Table(input[means.firstSlot]), cells, partial, result, completed); }); }, std::move(inputs), Outputs{}, std::make_tuple(R::WriteAs<R::TableRows>(*retained->boundsPartial), R::WriteAs<R::TableRows>(*retained->boundsResult), R::WriteAs<R::FixedRows<1>>(retained->completed)));
-            retained->boundsMaximum->Submit(engine, stream);
             stream.Record().WaitHost();
             const auto host = retained->boundsResult->To(R::Device::Host(), context);
             const auto read = host.Read();
@@ -113,8 +110,16 @@ namespace DNDS::Cauchy
                 bounds[j] = read.View()(0, j);
         }
 #endif
-        if (context.device == R::Device::Host())
-            retained->reductions.Reduce<Runtime::Reduction::Max>(SpanView<real>{bounds.data(), index(bounds.size())});
+        return bounds;
+    }
+    std::vector<real> StateDiagnostics::MeasureBounds(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                      const EquationDofs &mean) const
+    {
+        std::vector<real> bounds;
+        _data->reductions.LocalStage([&]
+                                     { bounds = LocalBounds(engine, stream, mean); });
+        const index width = index(bounds.size());
+        _data->reductions.Reduce<R::Reduction::Max>(SpanView<real>{bounds.data(), width});
         for (index j = 0; j < width; j += 2)
             bounds[j] = -bounds[j];
         return bounds;

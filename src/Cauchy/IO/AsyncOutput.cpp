@@ -1,3 +1,4 @@
+#include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/IO/AsyncOutput.hpp"
 #include "Cauchy/IO/OutputQueue.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
@@ -156,6 +157,8 @@ namespace DNDS::Cauchy
                              const std::string &token, bool checkpoint, bool visualization, Json outputController, Json snapshotManifest,
                              std::shared_ptr<const PreparedImmersedWall> wall)
     {
+        if (visualization && !wall)
+            HistoryBatch::PrepareVisualization(simulation);
         _data->queue->Enqueue([&, controller = std::move(outputController), manifest = std::move(snapshotManifest)]() mutable -> OutputQueue::Action
                               {
             // Capacity one retires the preceding write before these slots are reused.
