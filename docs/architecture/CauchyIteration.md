@@ -88,12 +88,22 @@ the routes for that membership.
 3. [BuildOperators](../../src/CFV/Prepare/FiniteVolumePlan_Reconstruction.cpp)
    registers parent imports, exchanges them, then assembles local gradients
    and VR operators. The packed diagnostic count sum and condition maximum
-   start together. A second reduction chooses the smallest original cell ID
-   among ties at each maximum.
+   start together. A second reduction selects the smallest reported ID
+   among ties at each maximum. Unstructured meshes use original cell IDs.
+   Cartesian meshes use global rows in the current numerical numbering.
 4. The controller admits boundary usage and sampling imports before
-   publication. Stationary wall tables and single-domain immersed wall
-   plans have separate setup requirements. Neither provider runs on a
-   moving fitted FG/BG update.
+   publication. For stationary body-fitted walls,
+   [BuildWallRayBatch](../../src/Cauchy/Boundary/WallRaySearch.cpp)
+   advances all participating meshes by partition crossing depth.
+   After the last crossing, the controller returns hits and sends
+   donor requests. Local archive readers contribute to the same route
+   admission. Each rank enters every control round even if its local
+   ray queue is empty. CUDA placement reuses those tables and routes.
+5. [SpatialPreparation](../../src/Cauchy/Discretization/FiniteVolume_WorkspaceFactory.cpp)
+   adds each distributed fitted station field to its slot's halo requests
+   before the common binding call. Single-domain immersed columns have a
+   separate provider. Neither wall-column provider runs on a moving fitted
+   FG/BG update.
 
 The solver lends its rank engine and communication stream. Standalone
 construction uses the same metric batch and creates a temporary CPU

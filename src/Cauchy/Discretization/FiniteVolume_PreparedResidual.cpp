@@ -91,7 +91,7 @@ namespace DNDS::Cauchy
             work->BeginNumericalStatus(engine, stream, true);
             constexpr auto all = CFV::ReconstructionRegion::All;
             work->SubmitWallDonors(engine, stream, state);
-            if (const auto *binding = work->WallBinding())
+            if (const auto binding = work->WallBinding())
             {
                 auto exchange = binding->SubmitAfter(engine, stream, stream.Record());
                 exchange.EnqueueWait(stream);

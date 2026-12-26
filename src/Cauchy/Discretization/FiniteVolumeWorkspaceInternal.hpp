@@ -127,10 +127,16 @@ namespace DNDS::Cauchy
         const bool captureBoundaryFlux;
         struct HostWallColumns;
         std::shared_ptr<HostWallColumns> hostWallColumns;
-        void PrepareHostWallColumns();
-        /// Provider setup after all device wall buffers have been allocated
-        /// and the controller has admitted the wall profile on every member.
-        void BindDeviceWallColumns();
+        /// Borrow these arrays only to describe a field to SpatialPreparation.
+        /// Host columns or device flux data retain the storage for the workspace.
+        struct WallBuffers
+        {
+            const R::Array<real> &send, &receive;
+        };
+        WallBuffers PrepareHostWallColumns();
+        WallBuffers PrepareWallBuffers();
+        /// The controller installs a binding only on multi-rank fitted domains.
+        std::optional<R::TransferBinding> wallBinding;
 
         mutable std::optional<BoundaryForceReduction> boundaryForceReduction;
         mutable std::optional<BoundaryFluxReduction> boundaryFluxReduction;
@@ -545,8 +551,12 @@ namespace DNDS::Cauchy
         const R::Array<real> &WallGradient(bool equilibrium, const R::Array<real> &means) const;
         void SubmitWallDonors(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
         void SubmitHostWallDonors(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
-        const R::TransferBinding *WallBinding() const;
-        const R::TransferBinding *HostWallBinding() const;
+        OptionalRef<const R::TransferBinding> WallBinding() const
+        {
+            if (wallBinding)
+                return std::cref(*wallBinding);
+            return {};
+        }
         void SubmitHostWallColumns(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &state,
                                    EquationDofs &residual, R::Array<real> &faceValues, CFV::ReconstructionRegion region,
                                    std::shared_ptr<const RHSSubmission> canonical = {});

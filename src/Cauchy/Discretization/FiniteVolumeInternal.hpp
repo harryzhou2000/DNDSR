@@ -2,6 +2,7 @@
 
 #include "Cauchy/IO/BoundaryOutputGeometry.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
+#include <string_view>
 
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Discretization/RANSWallProjection.hpp"
@@ -102,7 +103,7 @@ namespace DNDS::Cauchy
         mutable bool hasModeledWallFunction = false;
         mutable uint8_t wallProjectionColumns = 0;
         std::shared_ptr<const WallModel::WallTables> wallTables;
-        void PrepareWallColumns(Runtime::ExecutionContext context);
+        void PlaceWallColumns(Runtime::ExecutionContext context);
         NumericalReductions reductions{metrics.Communication()};
         /// Present only for the variational family. Constant/P0 and explicit
         /// physical-gradient P1 own no Taylor basis, VR matrices or modal plan.
@@ -204,15 +205,15 @@ namespace DNDS::Cauchy
         /// Allocate/fill PP query maps, borrowing face/source caches without
         /// changing the canonical per-cell point order or sampling rules.
         void BuildPositivityQuadrature(bool limitedVR);
-        Runtime::TransferBinding BindHalo(CFV::FVField &field, const char *channel = "cauchy-field") const
+        Runtime::TransferBinding BindHalo(CFV::FVField &field, std::string_view channel = "cauchy-field") const
         {
             return metrics.BindHalo(field, HaloTransferOptions(channel));
         }
-        Algebra::DofHalo<> BindTrackedHalo(CFV::FVField &field, const char *channel = "cauchy-mean") const
+        Algebra::DofHalo<> BindTrackedHalo(CFV::FVField &field, std::string_view channel = "cauchy-mean") const
         {
             return metrics.BindTrackedHalo(field, HaloTransferOptions(channel));
         }
-        Runtime::TransferOptions HaloTransferOptions(const char *channel) const
+        Runtime::TransferOptions HaloTransferOptions(std::string_view channel) const
         {
             Runtime::TransferOptions options;
             options.provider = haloProvider;

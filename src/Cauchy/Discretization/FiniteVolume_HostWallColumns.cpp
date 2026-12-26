@@ -20,83 +20,74 @@ namespace DNDS::Cauchy
         std::vector<Face> faces;
         std::vector<WallModel::StationFlux> selected;
         R::Array<real> send, receive, unusedLow, unusedLowFaces;
-        std::optional<R::TransferBinding> binding;
+
+        DNDS_LOCAL_OPERATOR explicit HostWallColumns(const Data &plan);
     };
 
-    void FiniteVolume::Workspace::PrepareHostWallColumns()
+    FiniteVolume::Workspace::HostWallColumns::HostWallColumns(const Data &plan)
+        : gas(plan.equation.Gas()), tables(plan.wallTables)
     {
-        auto wall = std::make_shared<HostWallColumns>();
-        const auto &settings = owner->settings.numerics.wallModel;
-        wall->controls = {settings.referenceLength, settings.heatFluxFloor,
-                          settings.eta.value_or(-1), settings.lambda.value_or(-1)};
-        wall->gas = owner->equation.Gas();
-        wall->tables = owner->wallTables;
-        const auto &tables = *wall->tables;
-        const auto comm = owner->metrics.Communication();
-        comm->LocalStage([&]
-                         {
-            const auto &n = owner->settings.numerics;
-            DNDS_check_throw_info(owner->equation.Schema().LogicalComponents().size() == 5 &&
-                                      !owner->equation.IsACM() && !owner->equation.HasMixture() && !owner->equation.HasRANS() &&
-                                      owner->metrics.Dimension() == 3 && owner->equation.Viscous() &&
-                                      n.viscousGradient == "polynomial" && !n.firstOrderConvection &&
-                                      (n.reconstruction == "gradient" || (owner->reconstruction &&
-                                       (wall->controls.PureEquilibrium() || owner->limitedVRGeometry))) &&
-                                      n.isothermalWallInviscidMirror && !n.noRsOnWall && !owner->settings.execution.overlap,
-                                  "CPU wall columns require an unsplit 3-D viscous flow5 RHS with stationary mirrored isothermal walls; mixed variational reconstruction requires active LVR");
-            const auto metrics = owner->metrics.AcquireRead();
-            const auto view = metrics.HostView();
-            std::unordered_map<index, const BoundaryOutputRow *> byFace;
-            std::map<std::pair<index, int>, const BoundaryOutputRow *> byParentZone;
-            for (const auto &row : owner->boundaryOutputRows)
-            {
-                byFace.emplace(row.face, &row);
-                if (!settings.archive.empty())
-                {
-                    const auto inserted = byParentZone.emplace(std::make_pair(row.cell, row.zone), &row);
-                    if (!inserted.second)
-                        inserted.first->second = nullptr;
-                }
-            }
-            for (bool local : {true, false})
-            {
-                const auto rays = (local ? tables.local : tables.exchanged).Read();
-                const auto references = (local ? tables.localReference : tables.exchangedReference).Read();
-                for (index i = 0; i < rays.View().RowCount(); ++i)
-                {
-                    const auto &ray = rays.BorrowElement(i, 0);
-                    const auto &ref = references.BorrowElement(i, 0);
-                    const auto *row = ray.face >= 0 ? byFace.at(ray.face) : byParentZone.at({ray.parent, ray.zone});
-                    DNDS_check_throw_info(row && row->cell == ray.parent && row->zone == ray.zone &&
-                                              std::abs(std::abs(WallModel::Dot(ref.normal, row->normal)) - 1) < 1e-8,
-                                          "CPU wall ray must reference a unique matching local wall face");
-                    const Geom::tPoint displacement = view.GetCellBary(ray.parent) - view.GetFaceCent(row->face);
-                    real height = 0;
-                    for (int d = 0; d < 3; ++d)
-                        height += displacement[d] * ref.normal[d];
-                    wall->faces.push_back({*row, height});
-                }
-            }
-            wall->selected.resize(wall->faces.size());
-            const index width = wall->controls.PureEquilibrium() ? WallModel::EquilibriumSegmentWidth : WallModel::MixedSegmentWidth;
-            wall->send = R::Array<real>(R::RowLayout::Dense(tables.route->SourceRows(), width));
-            wall->receive = R::Array<real>(R::RowLayout::Dense(tables.route->DestinationRows(), width));
-            wall->unusedLow = R::Array<real>(R::RowLayout::Dense(0, 5));
-            wall->unusedLowFaces = R::Array<real>(R::RowLayout::Dense(0, 5));
-            wall->send.SetName("Cauchy/WallModel/donorSend", DNDS_ALLOCATION_SITE());
-            wall->receive.SetName("Cauchy/WallModel/donorReceive", DNDS_ALLOCATION_SITE()); });
-        if (owner->geometry.UnstructuredOwner()->getMPI().size > 1)
+        const auto &settings = plan.settings.numerics.wallModel;
+        controls = {settings.referenceLength, settings.heatFluxFloor, settings.eta.value_or(-1), settings.lambda.value_or(-1)};
+        const auto &n = plan.settings.numerics;
+        DNDS_check_throw_info(plan.equation.Schema().LogicalComponents().size() == 5 &&
+                                  !plan.equation.IsACM() && !plan.equation.HasMixture() && !plan.equation.HasRANS() &&
+                                  plan.metrics.Dimension() == 3 && plan.equation.Viscous() &&
+                                  n.viscousGradient == "polynomial" && !n.firstOrderConvection &&
+                                  (n.reconstruction == "gradient" || (plan.reconstruction &&
+                                                                      (controls.PureEquilibrium() || plan.limitedVRGeometry))) &&
+                                  n.isothermalWallInviscidMirror && !n.noRsOnWall && !plan.settings.execution.overlap,
+                              "CPU wall columns require an unsplit 3-D viscous flow5 RHS with stationary mirrored isothermal walls; mixed variational reconstruction requires active LVR");
+        const auto metrics = plan.metrics.AcquireRead();
+        const auto view = metrics.HostView();
+        using FaceRow = OptionalRef<const BoundaryOutputRow>;
+        std::unordered_map<index, FaceRow> byFace;
+        std::map<std::pair<index, int>, FaceRow> byParentZone;
+        for (const auto &row : plan.boundaryOutputRows)
         {
-            R::PayloadPlan payload(*tables.route, wall->send.Layout(), wall->receive.Layout(), R::ElementSchema::Arithmetic<real>());
-            wall->binding.emplace(payload.Bind(wall->send, wall->receive, R::TransferTransport::HostPacked,
-                                               owner->HaloTransferOptions("wall-column-payload")));
+            byFace.emplace(row.face, std::cref(row));
+            if (!settings.archive.empty())
+            {
+                const auto inserted = byParentZone.emplace(std::make_pair(row.cell, row.zone), std::cref(row));
+                if (!inserted.second)
+                    inserted.first->second.Reset();
+            }
         }
-        hostWallColumns = std::move(wall);
+        for (bool local : {true, false})
+        {
+            const auto rays = (local ? tables->local : tables->exchanged).Read();
+            const auto references = (local ? tables->localReference : tables->exchangedReference).Read();
+            for (index i = 0; i < rays.View().RowCount(); ++i)
+            {
+                const auto &ray = rays.BorrowElement(i, 0);
+                const auto &ref = references.BorrowElement(i, 0);
+                const auto row = ray.face >= 0 ? byFace.at(ray.face) : byParentZone.at({ray.parent, ray.zone});
+                DNDS_check_throw_info(row && row->cell == ray.parent && row->zone == ray.zone &&
+                                          std::abs(std::abs(WallModel::Dot(ref.normal, row->normal)) - 1) < 1e-8,
+                                      "CPU wall ray must reference a unique matching local wall face");
+                const Geom::tPoint displacement = view.GetCellBary(ray.parent) - view.GetFaceCent(row->face);
+                real height = 0;
+                for (int d = 0; d < 3; ++d)
+                    height += displacement[d] * ref.normal[d];
+                faces.push_back({*row, height});
+            }
+        }
+        selected.resize(faces.size());
+        const index width = controls.PureEquilibrium() ? WallModel::EquilibriumSegmentWidth : WallModel::MixedSegmentWidth;
+        send = R::Array<real>(R::RowLayout::Dense(tables->route->SourceRows(), width));
+        receive = R::Array<real>(R::RowLayout::Dense(tables->route->DestinationRows(), width));
+        unusedLow = R::Array<real>(R::RowLayout::Dense(0, 5));
+        unusedLowFaces = R::Array<real>(R::RowLayout::Dense(0, 5));
+        send.SetName("Cauchy/WallModel/donorSend", DNDS_ALLOCATION_SITE());
+        receive.SetName("Cauchy/WallModel/donorReceive", DNDS_ALLOCATION_SITE());
     }
 
-    const R::TransferBinding *FiniteVolume::Workspace::HostWallBinding() const
+    FiniteVolume::Workspace::WallBuffers FiniteVolume::Workspace::PrepareHostWallColumns()
     {
-        return hostWallColumns && hostWallColumns->binding ? &*hostWallColumns->binding : nullptr;
+        DNDS_check_throw_info(!hostWallColumns && owner->metrics.Device() == R::Device::Host(),
+                              "CPU wall column buffers were already prepared or have the wrong placement");
+        hostWallColumns = std::make_shared<HostWallColumns>(*owner);
+        return {hostWallColumns->send, hostWallColumns->receive};
     }
 
     const R::Array<real> &FiniteVolume::Workspace::WallGradient(bool equilibrium, const R::Array<real> &means) const

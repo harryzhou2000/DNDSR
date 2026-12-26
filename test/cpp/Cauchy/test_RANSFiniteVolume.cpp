@@ -1,10 +1,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "FittedWallFixture.hpp"
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Boundary/WallRaySearch.hpp"
 #include "Cauchy/Boundary/RANSWallFunction.hpp"
 #include "Cauchy/Discretization/RANSWallProjection.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/CPU/FiniteVolumePointKernels.hpp"
 #include "Cauchy/Discretization/PressureFluxBlend.hpp"
@@ -1148,30 +1151,43 @@ TEST_CASE("CPU Fu wall RHS preserves native-ray donor exchange and area-scaled f
     auto mesh = CFVTest::CartesianHexes(mpi, 4);
     mesh->BuildNodeWallDist([](auto zone)
                             { return zone == 7; });
-    auto base = Settings();
-    base.mesh.dimension = 3;
-    base.equation.gamma = 1.4;
-    base.equation.gasConstant = 2.3610278222016489e-4;
-    base.equation.viscosityModel = "sutherland";
-    base.equation.viscosity = 3.183248494125077e-6;
-    base.equation.viscosityReferenceTemperature = 273.15;
-    base.equation.sutherlandConstant = 110.4;
-    base.equation.prandtl = .72;
-    auto &wall = base.boundaries["7"];
-    wall.kind = "noSlipWall";
-    wall.thermal = "isothermal";
-    wall.temperature = 295.56;
-    base.numerics.reconstruction = "gradient";
-    base.numerics.isothermalWallInviscidMirror = true;
-    base.numerics.noRsOnWall = false;
-    base.execution.overlap = false;
-    base.numerics.wallModel.referenceLength = 1;
-    base.numerics.wallModel.search.enabled = true;
-    base.numerics.wallModel.search.zones = {7};
-    base.numerics.wallModel.search.maxHeight = .75;
-    base.numerics.wallModel.search.maxCenterOffset = .1;
-
+    const auto base = FittedWallTest::Settings();
+    const auto &wall = base.boundaries.at("7");
     const auto equation = C::EquationSystem::Resolve(base.equation);
+    // Exercise the canonical grouped path with both station widths.
+    // A serial rank needs the tables but no remote response binding.
+    {
+        using Plans = C::FiniteVolumePreparation;
+        using Fields = C::SpatialPreparation;
+        std::vector<std::optional<Plans::Input>> inputs(3);
+        for (size_t slot : {0u, 2u})
+        {
+            auto settings = base;
+            if (slot == 0)
+                settings.numerics.wallModel.eta = settings.numerics.wallModel.lambda = 0;
+            else
+            {
+                settings.numerics.wallModel.eta.reset();
+                settings.numerics.wallModel.lambda.reset();
+            }
+            inputs[slot].emplace(Plans::Input{C::PreparedDomainGeometry(mesh), std::move(settings), equation, {}, {}});
+        }
+        auto plans = Plans::Build(mpi, std::move(inputs));
+        std::vector<std::optional<C::EquationDofs>> states(3);
+        std::vector<std::optional<Fields::Input>> fields(3);
+        for (size_t slot : {0u, 2u})
+        {
+            auto &state = states[slot].emplace(C::EquationDofs::Coupled(equation.Schema(), plans[slot]->Metrics().BuildField(5)));
+            fields[slot].emplace(Fields::Input{*plans[slot], state});
+        }
+        const auto work = Fields::Build(mpi, fields);
+        CHECK_FALSE(work[1].workspace);
+        for (size_t slot : {0u, 2u})
+        {
+            REQUIRE(work[slot].workspace);
+            CHECK(bool(work[slot].workspace->WallBinding()) == (mpi.size > 1));
+        }
+    }
     const auto conservative = equation.Gas().Conservative({1., 0., .4, 0., .084});
     using CellState = C::WallModel::CellState;
     const CellState uniform{conservative[0], conservative[1], conservative[2], conservative[3], conservative[4]};

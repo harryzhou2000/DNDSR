@@ -44,7 +44,6 @@ namespace DNDS::Cauchy
         std::array<std::optional<CUDA::RHSFacePackages>, 3> packages;
         std::shared_ptr<const WallModel::WallTables> wallExchange;
         R::Array<real> wallSend, wallReceive;
-        std::optional<R::TransferBinding> wallBinding;
         WallModel::MixedControls mixedWallControls;
 
         void PrepareWallModel(const WallModelSettings &settings, R::ExecutionContext context)
@@ -61,6 +60,7 @@ namespace DNDS::Cauchy
             const auto mpi = owner->geometry.UnstructuredOwner()->getMPI();
             wallExchange = owner->wallTables;
             const auto &data = *wallExchange;
+            DNDS_check_throw_info(data.route && data.route->Valid(), "CUDA wall columns require a prepared station route");
             const auto width = equilibrium ? WallModel::EquilibriumSegmentWidth : WallModel::MixedSegmentWidth;
             wallSend = R::Array<real>(R::RowLayout::Dense(data.route->SourceRows(), width), context.device);
             wallReceive = R::Array<real>(R::RowLayout::Dense(data.route->DestinationRows(), width), context.device);
@@ -273,31 +273,18 @@ namespace DNDS::Cauchy
     };
 #endif
 
-    void FiniteVolume::Workspace::BindDeviceWallColumns()
+    FiniteVolume::Workspace::WallBuffers FiniteVolume::Workspace::PrepareWallBuffers()
     {
-#ifdef DNDS_USE_CUDA
-        DNDS_check_throw_info(deviceFlux && deviceFlux->wallExchange && !deviceFlux->wallBinding,
-                              "CUDA wall column buffers are missing or already bound");
-        if (owner->geometry.UnstructuredOwner()->getMPI().size > 1)
-        {
-            auto &flux = *deviceFlux;
-            const R::PayloadPlan payload(*flux.wallExchange->route, flux.wallSend.Layout(), flux.wallReceive.Layout(),
-                                         R::ElementSchema::Arithmetic<real>());
-            flux.wallBinding.emplace(payload.Bind(flux.wallSend, flux.wallReceive, R::TransferTransport::DevicePacked,
-                                                  owner->HaloTransferOptions("wall-column-payload")));
-        }
-#else
-        DNDS_check_throw_info(false, "CUDA wall columns are not built");
-#endif
-    }
-
-    const R::TransferBinding *FiniteVolume::Workspace::WallBinding() const
-    {
+        DNDS_check_throw_info(owner->wallTables && !meanOnly && !wallBinding,
+                              "fitted wall column workspace is missing or already bound");
 #ifdef DNDS_USE_CUDA
         if (deviceFlux)
-            return deviceFlux->wallBinding ? &*deviceFlux->wallBinding : nullptr;
+        {
+            DNDS_check_throw_info(deviceFlux->wallExchange == owner->wallTables, "missing CUDA wall column buffers");
+            return {deviceFlux->wallSend, deviceFlux->wallReceive};
+        }
 #endif
-        return HostWallBinding();
+        return PrepareHostWallColumns();
     }
 
     void FiniteVolume::Workspace::SubmitWallDonors(R::EagerEngine &engine, const R::ExecutionStream &stream,

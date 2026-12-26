@@ -6,12 +6,17 @@ import subprocess
 import sys
 
 
-def check_unit(args, commands, source, selector, roots, options):
+def checked_source(commands, source):
     source = Path(source).resolve()
     # A nearby command inferred by ClangTool cannot establish coverage.
     matches = [row for row in commands if (Path(row['directory']) / row['file']).resolve() == source]
     if not source.is_file() or len(matches) != 1:
         raise ValueError(f'expected one host compilation command for {source}, found {len(matches)}')
+    return source
+
+
+def check_unit(args, commands, source, selector, roots, options):
+    source = checked_source(commands, source)
     result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--fail-on-findings',
                              '--root-filter=' + selector, *options, '-p', str(args.database.resolve()),
                              str(source)], text=True, stdout=subprocess.PIPE)
@@ -29,6 +34,42 @@ def check_unit(args, commands, source, selector, roots, options):
                            for line in found) for symbol, path in roots.items())
             or not any(line.startswith('SUMMARY ') and ' findings=0 ' in line for line in lines)):
         raise ValueError(f'incomplete checker coverage for {selector} in {source}')
+    return 0
+
+
+def check_group_callbacks(args, commands):
+    """Follow typed per-domain callbacks through the FV providers to Runtime in a single graph."""
+    ns = 'DNDS::Cauchy::'
+    directory = Path('src/Cauchy/Discretization')
+    providers = {
+        directory / 'FiniteVolume.cpp': ns + 'FiniteVolumePreparation::BuildImpl',
+        directory / 'FiniteVolume_Placement.cpp': ns + 'FiniteVolume::Placed',
+        directory / 'FiniteVolume_WorkspaceFactory.cpp': ns + 'SpatialPreparation::Prepare',
+        directory / 'FiniteVolume_HostWallColumns.cpp': ns + 'FiniteVolume::Workspace::PrepareHostWallColumns',
+        directory / 'FiniteVolume_RHSQueued.cpp': ns + 'FiniteVolume::Workspace::PrepareWallBuffers',
+        Path('src/Cauchy/Boundary/WallRaySearch.cpp'): ns + 'WallModel::BuildWallRayBatch',
+        Path('src/DNDS/Runtime/Communication/RowTransfer.cpp'): 'DNDS::Runtime::FixedBindingBatch::Prepare',
+    }
+    sources = [str(checked_source(commands, path)) for path in providers]
+    # A coordinator may wait after posting the entire batch. Restrict the
+    # prohibition to the loop. Phase records check definition coverage only.
+    result = subprocess.run([str(args.checker.resolve()), '--annotated-only', '--jobs=2',
+                             '--forbid-loop-waits=DNDS::Geom::Setup::PrepareGroups',
+                             *('--phase-owner=' + name for name in providers.values()),
+                             '-p', str(args.database.resolve()), *sources], text=True, stdout=subprocess.PIPE)
+    lines = result.stdout.splitlines()
+    for line in lines:
+        if line.startswith('PHASE-OWNER '):
+            break
+        print(line)
+    if result.returncode:
+        return result.returncode
+    for path, name in providers.items():
+        if not any(line.startswith(f'PHASE-OWNER {path.resolve()}:') and line.endswith(' ' + name)
+                   for line in lines):
+            raise ValueError(f'missing provider definition for {name} in {path}')
+    if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
+        raise ValueError('missing PrepareGroups callback check')
     return 0
 
 
@@ -61,9 +102,10 @@ def main():
             return result
         namespace = 'DNDS::Cauchy::FiniteVolume::LimitedVRWorkspace::Pass::'
         decisions = ('NeedsBranches', 'Temporal')
-        return check_unit(args, commands, directory / 'FiniteVolume_LimitedVRExecution.cpp', namespace,
-                          {namespace + key: directory / 'LimitedVRInternal.hpp' for key in decisions},
-                          ['--additional-root=::Pass::' + key for key in decisions])
+        result = check_unit(args, commands, directory / 'FiniteVolume_LimitedVRExecution.cpp', namespace,
+                            {namespace + key: directory / 'LimitedVRInternal.hpp' for key in decisions},
+                            ['--additional-root=::Pass::' + key for key in decisions])
+        return result or check_group_callbacks(args, commands)
     except (OSError, KeyError, ValueError, TypeError) as error:
         parser.error(str(error))
 

@@ -1382,7 +1382,7 @@ namespace DNDS::Cauchy
                 f->PrepareFlux();
                 f->SubmitOwnedFluxInputs();
                 if (f->residual)
-                    if (const auto *binding = f->work.WallBinding())
+                    if (const auto binding = f->work.WallBinding())
                         halos.Add(*binding);
                 if (!f->work.nativeDirectGradient)
                     halos.Add(f->reconstruction.FinalizedHalo());

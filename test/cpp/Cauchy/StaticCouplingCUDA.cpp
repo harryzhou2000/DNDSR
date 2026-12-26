@@ -1,4 +1,9 @@
 #include "doctest.h"
+#include "FittedWallFixture.hpp"
+#include "../CFV/ReconstructionFixture.hpp"
+#include "Cauchy/Core/DomainExecutionContext.hpp"
+#include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
+#include "Cauchy/State/EquationDofAlgebra.hpp"
 #include "CUDATestStream.hpp"
 #include "StaticOversetFixture.hpp"
 #include "RotatingVortexFixture.hpp"
@@ -636,4 +641,84 @@ TEST_CASE("Resident stationary wall traces and physical loads agree with CPU")
     C::Json input = {{"defaults", s}, {"time", {{"method", "bdf1"}}}};
     input["defaults"]["implicit"] = Implicit();
     Compare(input, C::Simulation::MeshFactory{}, false);
+}
+
+TEST_CASE("Resident fitted wall placement reuses station routes and refreshes donor values")
+{
+    const auto mpi = CauchyTest::WorldMPI();
+    const auto mesh = CFVTest::CartesianHexes(mpi, 4);
+    for (bool mixed : {false, true})
+    {
+        CAPTURE(mixed);
+        auto settings = FittedWallTest::Settings();
+        settings.execution.communication = "mpi-direct";
+        settings.execution.nonlinearReduction = "mpi";
+        auto &wall = settings.numerics.wallModel;
+        if (mixed)
+        {
+            wall.eta.reset();
+            wall.lambda.reset();
+        }
+        else
+            wall.eta = wall.lambda = 0;
+
+        const auto equation = C::EquationSystem::Resolve(settings.equation);
+        const C::FiniteVolume host(mesh, settings, equation);
+        std::array<std::vector<double>, 2> expected;
+        for (bool resident : {false, true})
+        {
+            CAPTURE(resident);
+            auto execution = settings.execution;
+            execution.device = resident ? "cuda" : "cpu";
+            C::DomainExecutionContext context(execution);
+            const auto device = resident ? R::Device::CUDA(0) : R::Device::Host();
+            const R::ExecutionContext copy{device, nullptr};
+            blockingStatisticsVotes = postedStatisticsVotes = 0;
+            countingStatistics = true;
+            const auto plan = resident ? host.Placed(device, copy) : host;
+            countingStatistics = false;
+            CHECK(blockingStatisticsVotes.load() == 0);
+            CHECK(postedStatisticsVotes.load() == 0);
+            auto state = C::EquationDofs::Coupled(equation.Schema(), plan.Metrics().BuildField(5));
+            auto residual = C::EquationDofOperations::NewVector(state);
+            auto reconstruction = plan.BuildReconstructionState(state);
+            auto work = plan.BuildWorkspace(state, {}, C::FiniteVolume::WorkspaceOptions(C::FiniteVolume::RHSKernelPolicy::Auto, true));
+            CHECK(bool(work->WallBinding()) == (mpi.size > 1));
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                CAPTURE(pass);
+                auto values = host.Metrics().BuildField(5);
+                {
+                    auto write = values.Owned().Write();
+                    for (I cell = 0; cell < write.View().RowCount(); ++cell)
+                    {
+                        const auto mean = equation.Gas().Conservative({1., 0., .4 - .03 * pass + .001 * mpi.rank, 0., .084});
+                        for (int j = 0; j < 5; ++j)
+                            write.View()(cell, j) = mean[j];
+                    }
+                }
+                state.CoupledField().Owned().CopyFrom(values.Owned(), copy).Wait();
+                plan.Evaluate(state, residual, *reconstruction, *work, context.Engine(), context.ComputeStream());
+                context.Engine().Synchronize();
+                const auto loads = plan.LastBoundaryFluxIntegrals(*work, {7}, context.ComputeStream());
+                REQUIRE(loads.size() == 1);
+                REQUIRE(loads[0].flux.size() == 5);
+                auto observed = loads[0].flux;
+                const auto rhs = residual.CoupledField().Owned().To(R::Device::Host());
+                const auto read = rhs.Read();
+                for (I cell = 0; cell < rhs.RowCount(); ++cell)
+                    for (int j = 0; j < 5; ++j)
+                        observed.push_back(read.View()(cell, j));
+                if (!resident)
+                    expected[pass] = std::move(observed);
+                else
+                {
+                    REQUIRE(observed.size() == expected[pass].size());
+                    for (size_t i = 0; i < observed.size(); ++i)
+                        CHECK(observed[i] == doctest::Approx(expected[pass][i]).epsilon(2e-9).scale(1));
+                }
+            }
+        }
+        CHECK(expected[0] != expected[1]);
+    }
 }

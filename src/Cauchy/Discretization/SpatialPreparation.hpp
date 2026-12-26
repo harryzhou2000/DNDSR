@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Cauchy/Discretization/FiniteVolume.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
+#include <string>
 
 namespace DNDS::Cauchy
 {
@@ -15,7 +17,7 @@ namespace DNDS::Cauchy
         {
             const FiniteVolume &plan;
             CFV::FVField &field;
-            const char *channel = "cauchy-field";
+            std::string channel = "cauchy-field";
         };
         struct Reconstruction
         {
@@ -69,6 +71,10 @@ namespace DNDS::Cauchy
             Workspace,
             Reconstruction
         };
+        /// Cell fields and any fitted wall payloads share a single
+        /// admission. The wall payload follows the cell fields in its slot.
+        static std::vector<std::vector<Runtime::TransferBinding>> CompileHalos(
+            const MPIInfo &control, const std::vector<std::vector<Halo>> &slots, OptionalRef<std::vector<Result>> workspaces);
         static std::vector<Result> Prepare(const MPIInfo &, const std::vector<std::optional<Input>> &, Parts);
         static std::string WorkspaceControls(const Input &, bool meanOnly);
         static void CollectWorkspaceHalos(const FiniteVolume &, FiniteVolume::Workspace &, std::vector<Halo> &);

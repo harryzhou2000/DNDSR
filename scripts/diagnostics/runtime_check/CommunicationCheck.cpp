@@ -28,6 +28,7 @@ static llvm::cl::list<std::string> inspectHeaders("inspect-system-header", llvm:
 static llvm::cl::list<std::string> additionalRoots("additional-root", llvm::cl::desc("Also seed functions or lexical lambda names containing this string"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::opt<std::string> filter("root-filter", llvm::cl::desc("Only seed functions whose qualified name contains this string"), llvm::cl::init(""), llvm::cl::cat(category));
 static llvm::cl::list<std::string> loopOwners("loop-owner", llvm::cl::desc("Review loops in matching coordinator functions for paths to blocking calls"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
+static llvm::cl::list<std::string> forbiddenLoops("forbid-loop-waits", llvm::cl::desc("Reject paths from a loop in this exact qualified function to a known wait (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::list<std::string> phaseOwners("phase-owner", llvm::cl::desc("Review direct calls in a coordinator by qualified name or name suffix (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 struct Edge
 {
@@ -248,10 +249,11 @@ public:
     template <class F>
     bool withLoop(Stmt *stmt, F traverse)
     {
-        if (!current || loopOwners.empty())
+        if (!current || (loopOwners.empty() && forbiddenLoops.empty()))
             return traverse();
         const auto &owner = graph[identity(current)];
-        if (std::none_of(loopOwners.begin(), loopOwners.end(), [&](const auto &pattern)
+        if (std::find(forbiddenLoops.begin(), forbiddenLoops.end(), owner.name) == forbiddenLoops.end() &&
+            std::none_of(loopOwners.begin(), loopOwners.end(), [&](const auto &pattern)
                          { return pattern == "*" || (!pattern.empty() && owner.name.find(pattern) != std::string::npos); }))
             return traverse();
         const size_t start = owner.calls.size();
@@ -425,17 +427,37 @@ static bool reportWait(const WaitPaths &witness, llvm::StringRef label, const st
     }
 }
 
-static void reportLoops(const WaitPaths &witness, Loops &loops)
+// Only opt in loop owners whose iteration axis is known. Template
+// specializations of a group driver share a lexical location, but retain
+// distinct callback edges. A common agreement after the loop is legal.
+static int reportLoops(const WaitPaths &witness, Loops &loops)
 {
-    unsigned candidates = 0;
+    std::set<std::string> missing(forbiddenLoops.begin(), forbiddenLoops.end());
+    unsigned candidates = 0, rejected = 0;
     for (auto &[owner, calls] : loops)
     {
+        const bool check = std::find(forbiddenLoops.begin(), forbiddenLoops.end(), owner.first) != forbiddenLoops.end();
+        if (check)
+            missing.erase(owner.first);
         deduplicate(calls);
         for (const auto &call : calls)
-            candidates += reportWait(witness, "LOOP-WAIT", owner.second, owner.first, call);
+            if (reportWait(witness, check ? "FORBIDDEN-LOOP-WAIT" : "LOOP-WAIT", owner.second, owner.first, call))
+            {
+                ++candidates;
+                if (check)
+                    ++rejected;
+            }
     }
     llvm::outs() << "LOOP-SUMMARY loops=" << loops.size() << " candidates=" << candidates
                  << " (review iteration axis, membership, conditional paths and completion order)\n";
+    if (!forbiddenLoops.empty())
+    {
+        for (const auto &name : missing)
+            llvm::errs() << "NO-LOOP-MATCH " << name << '\n';
+        llvm::outs() << "LOOP-GATE rejected=" << rejected << " unmatched=" << missing.size() << '\n';
+    }
+    return !missing.empty() ? 2 : rejected ? 1
+                                           : 0;
 }
 
 // Independent providers can also be invoked in successive statements.
@@ -571,11 +593,12 @@ int main(int argc, const char **argv)
         deduplicate(n.effects);
         deduplicate(n.unknown);
     }
-    if (!loopOwners.empty() || !phaseOwners.empty())
+    int loopStatus = 0;
+    if (!loopOwners.empty() || !forbiddenLoops.empty() || !phaseOwners.empty())
     {
         const auto witness = blockingPaths(graph);
-        if (!loopOwners.empty())
-            reportLoops(witness, result.loops);
+        if (!loopOwners.empty() || !forbiddenLoops.empty())
+            loopStatus = reportLoops(witness, result.loops);
         if (!phaseOwners.empty())
             reportPhases(graph, witness);
     }
@@ -635,5 +658,6 @@ int main(int argc, const char **argv)
         }
     }
     llvm::outs() << "SUMMARY functions=" << graph.size() << " reachable=" << parent.size() << " findings=" << findings << " (manual review required)\n";
-    return fail && findings ? 1 : 0;
+    return loopStatus ? loopStatus : fail && findings ? 1
+                                                      : 0;
 }

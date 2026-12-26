@@ -95,7 +95,7 @@ namespace DNDS::Cauchy
             R::EagerEngine engine;
             const auto stream = engine.CreateCPUStream();
             work.SubmitWallDonors(engine, stream, state);
-            if (const auto *binding = work.WallBinding())
+            if (const auto binding = work.WallBinding())
             {
                 auto exchange = binding->SubmitAfter(engine, stream, stream.Record());
                 exchange.EnqueueWait(stream);

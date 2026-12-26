@@ -1,7 +1,6 @@
 #include "Cauchy/Discretization/FiniteVolumeInternal.hpp"
-#include "Cauchy/Boundary/WallRaySearch.hpp"
+#include "Cauchy/Boundary/WallModelExchange.hpp"
 #include "Cauchy/Discretization/ImmersedColumns.hpp"
-#include <set>
 #include "Cauchy/Discretization/LimitedVRInternal.hpp"
 #include "Cauchy/Discretization/PerfectGasKernelPoint.hpp"
 #include "Cauchy/Config/CUDAKernelDefaults.hpp"
@@ -10,34 +9,24 @@
 
 namespace DNDS::Cauchy
 {
-    void FiniteVolume::Data::PrepareWallColumns(Runtime::ExecutionContext context)
+    /// The host already admitted the table and matched its peers. A
+    /// placement changes only numerical storage. Reuse the prepared route.
+    void FiniteVolume::Data::PlaceWallColumns(Runtime::ExecutionContext context)
     {
-        const auto &wall = settings.numerics.wallModel;
-        if (!immersedColumns && (wall.search.enabled || !wall.archive.empty()))
-        {
-            DNDS_check_throw_info(!motion.At(0).moving && !geometry.IsCartesian() && !geometry.Activity(),
-                                  "wall-model columns require a stationary body-fitted unstructured domain");
-            auto &mesh = *geometry.UnstructuredOwner();
-            if (wall.search.enabled)
-                wallTables = std::make_shared<WallModel::WallTables>(
-                    WallModel::BuildWallRayTables(mesh, metrics, boundary, wall.search, wall.referenceLength, context));
-            else
-            {
-                const auto original = mesh.CurrentNativeState()->ReadOriginalEntityIds(Geom::EntityKind::Cell);
-                const auto ids = original->View();
-                std::set<std::pair<int, int>> keys;
-                const auto validate = [&](WallModel::RayRow ray, WallModel::WallReference ref)
-                {
-                    const auto &bc = boundary.At(ray.zone);
-                    DNDS_check_throw_info(bc.kind == BoundaryKind::NoSlipWall && bc.isothermal && bc.velocity == Vector3{} &&
-                                              std::abs(bc.temperature - ref.temperature) < 1e-8 && keys.emplace(ray.parent, ray.zone).second,
-                                          "invalid or duplicate isothermal wall-model ray");
-                };
-                wallTables = std::make_shared<WallModel::WallTables>(WallModel::WallTables::Read(
-                    wall.archive, mesh.getMPI(), metrics.Communication(), mesh.NumCell(), [&](index i)
-                    { return ids(i, 0); }, validate, context));
-            }
-        }
+        if (!wallTables)
+            return;
+        const auto &from = *wallTables;
+        auto placed = std::make_shared<WallModel::WallTables>();
+        placed->local = from.local.To(context.device, context);
+        placed->exchanged = from.exchanged.To(context.device, context);
+        placed->points = from.points.To(context.device, context);
+        placed->localReference = from.localReference.To(context.device, context);
+        placed->exchangedReference = from.exchangedReference.To(context.device, context);
+        placed->tasks = from.tasks.To(context.device, context);
+        placed->cells = from.cells.To(context.device, context);
+        placed->sparse = from.sparse;
+        placed->route = from.route;
+        wallTables = std::move(placed);
     }
 
     FiniteVolume FiniteVolume::Placed(Runtime::Device device, Runtime::ExecutionContext context, std::shared_ptr<RankExecution> rank) const
@@ -65,7 +54,7 @@ namespace DNDS::Cauchy
         // host-owned; replaced numerical payloads do not retain CPU duplicates.
         auto placed = std::make_shared<Data>(*_data);
         ResolveAutomaticCUDAKernels(placed->settings, GetCUDAKernelDeviceProfile(device), !_data->equation.HasRANS());
-        placed->PrepareWallColumns(context);
+        placed->PlaceWallColumns(context);
         placed->metrics = _data->metrics.Placed(device, context);
         if (_data->shiftedWallSites)
             placed->shiftedWallSites.emplace(_data->shiftedWallSites->To(device, context));

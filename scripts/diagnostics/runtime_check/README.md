@@ -283,6 +283,25 @@ ordering test. Loop candidates are advisory and do not count toward
 `--fail-on-findings`, which still applies to the separate local roots.
 Always check `LOOP-SUMMARY` for matched loops.
 
+For a driver known to iterate over domains, use
+`--forbid-loop-waits=DNDS::Geom::Setup::PrepareGroups`. Each repeated
+argument selects an exact qualified name. The checker follows direct
+calls, including instantiated typed callbacks, across all supplied
+translation units. It prints a `FORBIDDEN-LOOP-WAIT` witness and exits 1
+when a loop reaches a recognized blocking call. A missing loop or a
+parse failure exits 2. A local prepare, nonblocking start or common
+agreement after the loop is legal. This check runs independently of
+`--fail-on-findings` and the advisory loop inventory.
+
+The host CI command checks this driver in a single graph spanning FV
+construction, placement, workspace creation, wall buffer preparation,
+station search and Runtime binding. It verifies compile commands and
+provider definitions, since an unparsed helper can otherwise break a
+witness chain. Update the production list in `check_host.py` when
+splitting a provider. Indirect calls, erased callbacks, device-only
+branches and code outside that graph still need review. MPI ordering
+tests cover the actual schedules and membership.
+
 To review consecutive providers even when no loop surrounds them, pass
 `--phase-owner=FiniteVolumePreparation::BuildImpl`. This option selects
 a qualified function name or a suffix starting at a `::` boundary. Repeat

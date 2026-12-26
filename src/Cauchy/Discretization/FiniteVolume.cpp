@@ -6,6 +6,7 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
+#include "Cauchy/Boundary/WallRaySearch.hpp"
 #include "CFV/Detail/CellSmoothScale.hpp"
 #include "CFV/Detail/ParentColumns.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
@@ -404,10 +405,23 @@ namespace DNDS::Cauchy
             }
         }
 
-        /// Stationary wall tables and single-domain IBM receiver plans
-        /// have their own setup protocols. A fitted motion update cannot
-        /// use either provider.
-        void PrepareWallProvider()
+        /// Registration borrows geometry from the unpublished candidate.
+        /// Stationary tables are built once on the host, including for a
+        /// CUDA destination. Device placement never walks the mesh again.
+        DNDS_LOCAL_OPERATOR WallModel::WallRayInput StationInput() const
+        {
+            const auto &geometry = data->geometry;
+            const auto &wall = data->settings.numerics.wallModel;
+            DNDS_check_throw_info(!data->motion.At(0).moving && !geometry.IsCartesian() && !geometry.Activity(),
+                                  "wall-model columns require a stationary body-fitted unstructured domain");
+            DNDS_check_throw_info(wall.search.enabled == wall.archive.empty(),
+                                  "choose either native wall-ray search or a legacy archive");
+            return {*geometry.UnstructuredOwner(), data->metrics, data->boundary, wall.search, wall.referenceLength, {}, wall.archive};
+        }
+
+        /// Immersed columns use a distinct single-tree search. A fitted
+        /// update cannot use that provider.
+        void PrepareImmersedProvider()
         {
             const auto &settings = data->settings;
             const auto &equation = data->equation;
@@ -430,8 +444,6 @@ namespace DNDS::Cauchy
                 if (settings.numerics.wallModel.search.enabled)
                     data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));
             }
-            if (data->settings.execution.device == "cpu")
-                data->PrepareWallColumns({});
         }
     };
 
@@ -457,32 +469,43 @@ namespace DNDS::Cauchy
         const bool imports = std::any_of(inputs.begin(), inputs.end(), [](const auto &input)
                                          { return input && input->redistribution && input->redistribution->policy == CFV::DerivedDataPolicy::Migrate &&
                                                   !input->geometry.IsCartesian(); });
-        const auto needsWall = [](const auto &input)
+        const auto stations = [](const auto &input)
         {
-            if (!input)
+            if (!input || input->settings.immersedWall.Reconstructed())
                 return false;
-            const auto &settings = input->settings;
-            const auto &wall = settings.numerics.wallModel;
-            return settings.immersedWall.Reconstructed() ||
-                   (settings.execution.device == "cpu" && (wall.search.enabled || !wall.archive.empty()));
+            const auto &wall = input->settings.numerics.wallModel;
+            return wall.search.enabled || !wall.archive.empty();
         };
-        const bool walls = std::any_of(inputs.begin(), inputs.end(), needsWall);
-        std::array<int, 6> extent{count, -count, grouped, -grouped, int(!walls), int(!imports)};
+        const bool immersed = std::any_of(inputs.begin(), inputs.end(), [](const auto &input)
+                                          { return input && input->settings.immersedWall.Reconstructed(); });
+        enum
+        {
+            Count,
+            NegativeCount,
+            Grouped,
+            NegativeGrouped,
+            NoImmersed,
+            NoImports,
+            NoStations
+        };
+        std::array<int, 7> extent{count, -count, grouped, -grouped, int(!immersed), int(!imports),
+                                  int(!std::any_of(inputs.begin(), inputs.end(), stations))};
         MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
-        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1] && extent[2] == -extent[3],
+        DNDS_check_throw_info(extent[Count] >= 0 && extent[Count] == -extent[NegativeCount] && extent[Grouped] == -extent[NegativeGrouped],
                               "inconsistent finite-volume preparation slots or execution mode");
         std::vector<MPI::GroupDescription> descriptions;
         std::vector<std::optional<Candidate>> slots;
         std::vector<std::optional<CFV::Detail::CellSmoothScalePreparation>> scales;
         std::vector<CFV::Detail::ParentColumns> volumeColumns;
-        std::vector<size_t> members, wallMembers;
+        std::vector<size_t> members, immersedMembers, stationMembers;
+        std::vector<std::optional<WallModel::WallRayInput>> wallInputs;
         std::vector<std::optional<BoundaryUsage>> usage;
         std::vector<std::optional<FiniteVolume>> plans;
         MPI::LocalStage(control, [&]
                         {
             descriptions.resize(inputs.size());
             slots.resize(inputs.size());
-            if (!extent[5]) volumeColumns.resize(inputs.size());
+            if (!extent[NoImports]) volumeColumns.resize(inputs.size());
             scales.resize(inputs.size());
             usage.resize(inputs.size());
             plans.resize(inputs.size());
@@ -494,7 +517,8 @@ namespace DNDS::Cauchy
                     input->settings = ResolveSweepOrdering(std::move(input->settings));
                     descriptions[i] = candidate.Schedule(control);
                     members.push_back(i);
-                    if (needsWall(input)) wallMembers.push_back(i);
+                    if (input->settings.immersedWall.Reconstructed()) immersedMembers.push_back(i);
+                    if (stations(input)) stationMembers.push_back(i);
                 } }, "invalid finite-volume setup on another rank");
         MPI::AgreeGroupDescriptions(control, descriptions);
         descriptions.clear();
@@ -565,22 +589,33 @@ namespace DNDS::Cauchy
                 const auto started = MPI_Wtime();
                 slots[i]->data->hasPressureBoundary = anchors[i];
                 OptionalRef<CFV::Detail::ParentColumns> columns;
-                if (!extent[5] && !slots[i]->data->metrics.IsCartesian())
+                if (!extent[NoImports] && !slots[i]->data->metrics.IsCartesian())
                     columns = std::ref(volumeColumns[i]);
                 slots[i]->PrepareSampling(columns);
                 if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
+            }
+            if (!extent[NoStations])
+            {
+                wallInputs.resize(slots.size());
+                for (auto i : stationMembers)
+                    wallInputs[i].emplace(slots[i]->StationInput());
             } }, "finite-volume sampling failed on another rank");
-        if (!extent[5])
+        if (!extent[NoImports])
             CFV::Detail::ParentColumns::Exchange(control, volumeColumns);
-        if (!extent[4])
-            Geom::Setup::PrepareGroups(control, wallMembers, [&](size_t i)
+        std::vector<std::optional<WallModel::WallTables>> stationTables;
+        if (!extent[NoStations])
+            stationTables = WallModel::BuildWallRayBatch(control, wallInputs);
+        if (!extent[NoImmersed])
+            Geom::Setup::PrepareGroups(control, immersedMembers, [&](size_t i)
                                        {
                 const auto started = MPI_Wtime();
-                slots[i]->PrepareWallProvider();
+                slots[i]->PrepareImmersedProvider();
                 if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "wall provider preparation failed on another group");
 
         MPI::LocalStage(control, [&]
                         {
+            for (auto i : stationMembers)
+                slots[i]->data->wallTables = std::make_shared<WallModel::WallTables>(std::move(stationTables.at(i).value()));
             for(auto i:members)
             {
                 const auto started = MPI_Wtime();
@@ -588,7 +623,7 @@ namespace DNDS::Cauchy
                 if(fv.Equation().HasRANS()) fv.BuildRANSWallFunctionTargets();
                 plans[i].emplace(std::move(fv));
                 if (auto elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started;
-            } }, "RANS wall-function target setup failed on another rank");
+            } }, "wall station or RANS wall-function target setup failed on another rank");
         return plans;
     }
     const CFV::FiniteVolumePlan &FiniteVolume::Metrics() const { return _data->metrics; }

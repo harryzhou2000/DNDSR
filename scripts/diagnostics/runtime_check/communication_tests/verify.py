@@ -173,3 +173,26 @@ assert r.returncode == 0 and 'findings=0' in r.stdout, (r.stdout, r.stderr)
 r = subprocess.run([exe, '--fail-on-findings', '--root-filter=unmarked_method', types,
                     '--', '-std=c++17'], text=True, capture_output=True)
 assert r.returncode == 1 and 'ExecutionStream' in r.stdout and 'distributed capability' in r.stdout, (r.stdout, r.stderr)
+
+# A typed callback inside a per-domain driver is an error even when
+# neither function is annotated as a local root. The post-loop agreement
+# and a nonblocking initiation are outside this wait-only rule.
+def group_callbacks(*options, flags=()):
+    source = str(pathlib.Path(root) / 'group_callbacks.cpp')
+    return subprocess.run([exe, '--annotated-only', *options, source, b,
+                           '--', '-std=c++17', *flags], text=True, capture_output=True)
+
+
+gate = '--forbid-loop-waits=Setup::PrepareGroups'
+bad = ('-DBLOCKING_PROVIDER',)
+r = group_callbacks(gate)
+assert r.returncode == 0 and 'LOOP-GATE rejected=0 unmatched=0' in r.stdout, (r.stdout, r.stderr)
+r = group_callbacks(gate, flags=bad)
+assert r.returncode == 1 and 'LOOP-GATE rejected=1 unmatched=0' in r.stdout, (r.stdout, r.stderr)
+assert 'FORBIDDEN-LOOP-WAIT ' in r.stdout and 'Setup::wall_provider' in r.stdout and 'MPI_Allreduce' in r.stdout
+parallel = group_callbacks(gate, '--jobs=2', flags=bad)
+assert parallel.returncode == 1 and parallel.stdout == r.stdout
+r = group_callbacks(gate, '--forbid-loop-waits=Setup::missing')
+assert r.returncode == 2 and 'NO-LOOP-MATCH Setup::missing' in r.stderr, (r.stdout, r.stderr)
+r = group_callbacks('--loop-owner=PrepareGroups', flags=bad)
+assert r.returncode == 0 and 'LOOP-WAIT ' in r.stdout and 'LOOP-GATE ' not in r.stdout
