@@ -209,6 +209,55 @@ TEST_CASE("Detached transition retains source scopes and publishes matching nati
     CHECK_THROWS(prepared.Publish());
 }
 
+TEST_CASE("Joint host attachments preserve logical column order through a failed layout and retry")
+{
+    using Transition = PreparedMeshTransition;
+    const auto mpi = TransitionMPI();
+    auto first = TransitionFixture(mpi), second = TransitionFixture(mpi);
+    MeshTransitionHandle a(first), b(second);
+    const auto mapA = TransitionInput(*first), mapB = TransitionInput(*second);
+    auto values = std::make_shared<R::Array<double>>(R::RowLayout::ColMajor(size_t(first->NumCell()), 3));
+    auto ids = std::make_shared<R::Array<int64_t>>(R::RowLayout::Dense(size_t(second->NumCell()), 1, 3));
+    {
+        auto writeA = values->Write();
+        auto writeB = ids->Write();
+        for (DNDS::index i = 0; i < first->NumCell(); ++i)
+            for (DNDS::index j = 0; j < 3; ++j)
+                writeA.View()(i, j) = 10 * first->OriginalEntityId(EntityKind::Cell, i) + j;
+        for (DNDS::index i = 0; i < second->NumCell(); ++i)
+            writeB.View()(i, 0) = second->OriginalEntityId(EntityKind::Cell, i);
+    }
+    const auto idA = values->Identity(), idB = ids->Identity();
+    const auto registerValues = [&](DNDS::index width)
+    {
+        return RegisterArray(values, EntityKind::Cell, "vector", R::ElementSchema::For<double>(),
+                             R::ExecutionContext::Host(), CompanionDisposition::TransferIfReordered,
+                             R::TransferLayout::TiledColMajor(width, 4));
+    };
+    std::vector<CompanionEntry> fieldsA{registerValues(mpi.rank == 0 ? 2 : 3)};
+    std::vector<CompanionEntry> fieldsB{RegisterArray(ids, EntityKind::Cell, "id")};
+    std::vector<std::optional<Transition::Request>> requests{
+        Transition::Request{a, mapA, fieldsA, 1}, std::nullopt, Transition::Request{b, mapB, fieldsB, 1}};
+    CHECK_THROWS(Transition::PrepareBatch(mpi, requests));
+    CHECK(a.Get() == first);
+    CHECK(b.Get() == second);
+    CHECK(values->Identity() == idA);
+    CHECK(ids->Identity() == idB);
+    fieldsA[0] = registerValues(3);
+    auto batch = Transition::PrepareBatch(mpi, requests);
+    Transition::PublishBatch(mpi, batch);
+    CHECK(values->Layout().Kind() == R::RowLayoutKind::TiledColMajorTable);
+    CHECK(ids->Layout().Stride() == 3);
+    const auto readA = values->Read();
+    const auto readB = ids->Read();
+    const auto nextA = a.Get(), nextB = b.Get();
+    for (DNDS::index i = 0; i < nextA->NumCell(); ++i)
+        for (DNDS::index j = 0; j < 3; ++j)
+            CHECK(readA.View()(i, j) == 10 * nextA->OriginalEntityId(EntityKind::Cell, i) + j);
+    for (DNDS::index i = 0; i < nextB->NumCell(); ++i)
+        CHECK(readB.View()(i, 0) == nextB->OriginalEntityId(EntityKind::Cell, i));
+}
+
 TEST_CASE("Detached periodic transition retains geometry and relation companion rows")
 {
     auto mpi = TransitionMPI();

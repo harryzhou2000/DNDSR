@@ -1493,7 +1493,10 @@ namespace DNDS::Geom
         RunOwned(control, context, moves);
         for (size_t k = 0; k < moves.size(); ++k)
             if (moves[k])
+            {
+                moves[k]->result.incoming = std::move(moves[k]->incoming);
                 results[k].emplace(std::move(moves[k]->result));
+            }
         return results;
     }
 

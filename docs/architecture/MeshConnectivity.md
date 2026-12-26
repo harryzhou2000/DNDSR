@@ -545,8 +545,19 @@ entity family. Mesh leaders supply missing namespaces and all owners
 contribute their maximum IDs to a single metadata reduction. Validation
 finishes before the detached states can be published.
 
-Explicit topology recreation and attached field adapters still contain
-blocking subgroup work.
+Native host scalar attachments use the same sender offsets as the retained
+mesh. A registered adapter describes local storage and constructs an
+unpublished result. The controller groups active columns by scalar type
+and initiates all the transfers before waiting. The numerical field layout
+can differ from the application's wire layout. Table stride, padded capacity
+and column ordering are reconstructed from the requested destination
+policy. The compatibility Runtime Field moves its full stride. A field on
+an unchanged family can be rebound without moving the owned values.
+
+The multi-mesh attachment route requires retained topology and native host
+scalar schemas. The one-mesh API also accepts application-defined collective
+callbacks, device fields and explicit topology recreation. These providers
+and the optional output-cache rebuild still contain subgroup protocols.
 
 ## Closure and sentinels
 

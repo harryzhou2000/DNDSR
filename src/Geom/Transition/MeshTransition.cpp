@@ -1,7 +1,7 @@
 #include "Geom/Setup/GroupDescriptions.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
-#include "Geom/Transition/FieldTransfer.hpp"
+#include "Geom/Transition/CompanionRows.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
 #include <array>
@@ -364,50 +364,78 @@ namespace DNDS::Geom
                                  for (const auto &[kind, permutation] : input.localPermutations)
                                      plan.reorderedKinds.insert(kind); }, "subgroup mesh rebuild failed");
 
+        // Capture the registered local adapters after mesh ownership is
+        // fixed. All active scalar columns share one prepared transfer round.
+        using namespace FieldTransferDetail;
         std::vector<std::vector<size_t>> active;
-        index rounds = 0;
-        int rebuildOutput = 0;
-        // Form one ordered schema for all staged fields. An inactive rank
-        // carries no rows or field bindings for that slot.
+        std::vector<std::vector<std::unique_ptr<PreparedCompanion>>> staged;
+        std::vector<std::optional<CompanionInput>> columns;
+        std::array<int, 3> schedule{}; // native host payload, standalone provider, output cache
         MPI::LocalStage(control, [&]
                         {
             active.resize(n);
+            staged.resize(n);
+            columns.resize(n);
             for(auto k:local)
             {
                 const auto &fields=requests[k]->fields;
-                descriptions[k].bytes=plans[k].CompanionDescription(fields,true);
+                auto &description=descriptions[k].bytes;
+                description=plans[k].CompanionDescription(fields,true);
+                bool joint = bool(retained[k]);
                 for(size_t i=0;i<fields.size();++i)
-                    if(plans[k].reorderedKinds.count(fields[i].kind)) active[k].push_back(i);
-                rounds=std::max(rounds,index(active[k].size()));
-                rebuildOutput|=requests[k]->caches==TransitionCachePolicy::RebuildOutput;
+                    if(plans[k].reorderedKinds.count(fields[i].kind))
+                    {
+                        active[k].push_back(i);
+                        joint = joint && fields[i].prepare.target<HostPreparation>();
+                    }
+                schedule[2]|=requests[k]->caches==TransitionCachePolicy::RebuildOutput;
+                if (active[k].empty()) continue;
+                description+=joint ? "/joint" : "/standalone";
+                staged[k].resize(fields.size());
+                if (joint)
+                {
+                    schedule[0]=1;
+                    columns[k].emplace(CompanionInput{results[k]->_source->mpi, plans[k],
+                        retained[k]->incoming, fields, active[k], staged[k]});
+                }
+                else
+                {
+                    DNDS_check_throw_info(n==1, "multi-mesh fields require retained topology and native host scalar adapters");
+                    schedule[1]=1;
+                }
             } });
         Setup::AgreeGroupDescriptions(control, descriptions);
-
-        // A field provider completes its own subgroup payload. Collect the
-        // readiness of all providers at this ordinal before the next round.
-        std::array<index, 2> schedule{rounds, rebuildOutput};
         MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, control.comm);
-        for (size_t round = 0; round < size_t(schedule[0]); ++round)
+        if (schedule[0])
+            PrepareHostRows(control, context, columns);
+        // Single-mesh compatibility for explicit recreation, device fields
+        // and application-defined callbacks with their own transfer protocol.
+        if (schedule[1])
             Setup::PrepareGroups(control, local, [&](size_t k)
                                  {
-                if(round>=active[k].size()) return;
-                const auto i=active[k][round];
-                const auto &field=requests[k]->fields[i];
-                auto &result=*results[k];
-                auto staged=field.prepare(plans[k].transfers.at(field.kind),result._source->mpi);
-                DNDS_check_throw_info(staged,"native field preparation returned no value");
-                if(field.requiresEntityBinding)
+                for (auto i : active[k])
                 {
-                    result._bindings.emplace_back(field.kind,staged.get());
-                    result._bindingPrepared[i]=true;
-                }
-                result._fields.fields.push_back(std::move(staged)); }, "subgroup companion preparation failed");
+                    const auto &field=requests[k]->fields[i];
+                    staged[k][i]=field.prepare(plans[k].transfers.at(field.kind),results[k]->_source->mpi);
+                    DNDS_check_throw_info(staged[k][i],"standalone field preparation returned no value");
+                } }, "standalone field preparation failed");
         MPI::LocalStage(control, [&]
                         {
             for(auto k:local)
             {
                 auto &result=*results[k];
                 const auto &fields=requests[k]->fields;
+                for(auto i:active[k])
+                {
+                    auto &field=staged[k][i];
+                    DNDS_check_throw_info(field,"native field preparation returned no value");
+                    if(fields[i].requiresEntityBinding)
+                    {
+                        result._bindings.emplace_back(fields[i].kind,field.get());
+                        result._bindingPrepared[i]=true;
+                    }
+                    result._fields.fields.push_back(std::move(field));
+                }
                 for (size_t i = 0; i < fields.size(); ++i)
                     if (fields[i].requiresEntityBinding && !result._bindingPrepared[i])
                     {
@@ -422,7 +450,7 @@ namespace DNDS::Geom
                 if(checkpoint) checkpoint("rebuilt");
                 result._parentTransfers=std::move(plans[k].transfers);
             } });
-        if (schedule[1])
+        if (schedule[2])
             Setup::PrepareGroups(control, local, [&](size_t k)
                                  {
                 if(requests[k]->caches!=TransitionCachePolicy::RebuildOutput) return;

@@ -35,6 +35,9 @@ namespace DNDS::Geom
         NativeOwnedMeshData owned;
         std::unordered_map<EntityKind, PermutationTransfer> transfers;
         std::map<EntityKind, EntitySpace> sourceSpaces;
+        /// MoveCaptured retains the per-sender offsets for distributed
+        /// columns so attached fields need no second count discovery.
+        std::map<EntityKind, std::vector<index>> incoming;
     };
 
     /// Detached host-native transition. Persistent IDs and ordered companions

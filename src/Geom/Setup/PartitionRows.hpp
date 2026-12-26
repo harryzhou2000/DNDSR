@@ -19,6 +19,7 @@ namespace DNDS::Geom::Setup
         const std::vector<index> *sendOffsets;
         const std::vector<index> *sendRows;
         const std::vector<index> *incoming;
+        Runtime::TransferLayout destinationLayout{};
     };
 
     /// Combine columns of one element type, in mesh slot then column order.
@@ -91,7 +92,13 @@ namespace DNDS::Geom::Setup
                                        {
                     const auto row = order[i];
                     if (auto n = in.RowSize(row))
-                        std::copy_n(in.Row(row), n, out.Row(start + index(i))); });
+                    {
+                        if (reader.Layout().IsContiguousRows())
+                            std::copy_n(in.Row(row), n, out.Row(start + index(i)));
+                        else
+                            for (index j = 0; j < n; ++j)
+                                out(start + index(i), j) = in(row, j);
+                    } });
                 start += index(order.size());
             }
         }
@@ -120,11 +127,15 @@ namespace DNDS::Geom::Setup
                 sizes.resize(size_t(column->incoming->back()));
                 for (size_t i = 0; i < sizes.size(); ++i)
                     sizes[i] = size_t(in.RowSize(first + index(i)));
-                const auto layout = Runtime::TransferLayout{}.Apply(column->rows.Layout(), sizes);
+                const auto layout = column->destinationLayout.Apply(column->rows.Layout(), sizes);
                 *column->output = Runtime::BuildArrayRows<T>(layout, [&](size_t i, auto row)
                                                              {
-                    if (sizes[i])
-                        std::copy_n(in.Row(first + index(i)), sizes[i], row.begin()); }, true);
+                    if (!sizes[i]) return;
+                    if (layout.IsContiguousRows())
+                        std::copy_n(in.Row(first + index(i)), sizes[i], row.begin());
+                    else
+                        for (size_t j = 0; j < sizes[i]; ++j)
+                            row[j] = in(first + index(i), index(j)); }, true);
             }
         }
     };
