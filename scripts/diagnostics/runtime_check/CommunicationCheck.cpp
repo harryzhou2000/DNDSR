@@ -21,6 +21,7 @@ static llvm::cl::opt<bool> fail("fail-on-findings", llvm::cl::desc("Return 1 for
 static llvm::cl::opt<bool> annotatedOnly("annotated-only", llvm::cl::desc("Seed only explicitly annotated local operators"), llvm::cl::cat(category));
 static llvm::cl::list<std::string> additionalRoots("additional-root", llvm::cl::desc("Also seed functions or lexical lambda names containing this string"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::opt<std::string> filter("root-filter", llvm::cl::desc("Only seed functions whose qualified name contains this string"), llvm::cl::init(""), llvm::cl::cat(category));
+static llvm::cl::list<std::string> loopOwners("loop-owner", llvm::cl::desc("Review loops in matching coordinator functions for paths to blocking calls"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 struct Edge
 {
     std::string target, site, detail;
@@ -36,6 +37,10 @@ struct Node
     std::vector<Edge> calls, effects, unknown;
 };
 static std::map<std::string, Node> graph;
+// Collect individual loop call sites separately from local roots. A scheduler
+// can legally wait between dependency levels or after all ready submissions.
+// A candidate here always needs a review of the iteration axis and ordering.
+static std::map<std::pair<std::string, std::string>, std::vector<Edge>> loops;
 static std::string identity(const FunctionDecl *f)
 {
     std::string prefix;
@@ -205,6 +210,42 @@ public:
         return withFunction(f, [&]
                             { return RecursiveASTVisitor<Visitor>::TraverseCXXConversionDecl(f); });
     }
+    template <class F>
+    bool withLoop(Stmt *stmt, F traverse)
+    {
+        if (!current || loopOwners.empty())
+            return traverse();
+        const auto &owner = graph[identity(current)];
+        if (std::none_of(loopOwners.begin(), loopOwners.end(), [&](const auto &pattern)
+                         { return pattern == "*" || (!pattern.empty() && owner.name.find(pattern) != std::string::npos); }))
+            return traverse();
+        const size_t start = owner.calls.size();
+        if (!traverse())
+            return false;
+        auto &calls = loops[{owner.name, location(stmt->getBeginLoc(), ctx.getSourceManager())}];
+        calls.insert(calls.end(), owner.calls.begin() + start, owner.calls.end());
+        return true;
+    }
+    bool TraverseForStmt(ForStmt *s)
+    {
+        return withLoop(s, [&]
+                        { return RecursiveASTVisitor<Visitor>::TraverseForStmt(s); });
+    }
+    bool TraverseCXXForRangeStmt(CXXForRangeStmt *s)
+    {
+        return withLoop(s, [&]
+                        { return RecursiveASTVisitor<Visitor>::TraverseCXXForRangeStmt(s); });
+    }
+    bool TraverseWhileStmt(WhileStmt *s)
+    {
+        return withLoop(s, [&]
+                        { return RecursiveASTVisitor<Visitor>::TraverseWhileStmt(s); });
+    }
+    bool TraverseDoStmt(DoStmt *s)
+    {
+        return withLoop(s, [&]
+                        { return RecursiveASTVisitor<Visitor>::TraverseDoStmt(s); });
+    }
     bool VisitCallExpr(CallExpr *call)
     {
         if (!current)
@@ -287,6 +328,70 @@ static void deduplicate(std::vector<Edge> &edges)
                             { return !(a < b) && !(b < a); }),
                 edges.end());
 }
+static bool blockingCall(llvm::StringRef name)
+{
+    // Begin and MPI_I* calls alone are not waits. Follow their definitions
+    // as usual to expose any internal, possibly conditional, agreements.
+    for (auto direct : {"MPI_Allreduce", "MPI_Allgather", "MPI_Allgatherv", "MPI_Alltoall", "MPI_Alltoallv",
+                        "MPI_Alltoallw", "MPI_Reduce", "MPI_Reduce_scatter", "MPI_Bcast", "MPI_Gather",
+                        "MPI_Gatherv", "MPI_Scatter", "MPI_Scatterv", "MPI_Barrier", "MPI_Scan", "MPI_Exscan",
+                        "MPI_Send", "MPI_Ssend", "MPI_Recv", "MPI_Sendrecv", "MPI_Wait", "MPI_Waitall",
+                        "MPI_Waitany", "MPI_Waitsome", "MPI_Comm_dup", "MPI_Comm_split"})
+        if (name == direct)
+            return true;
+    for (auto suffix : {"::TransferOperation::Wait", "::TransferBatch::Wait", "::GlobalReductionOperation::Wait",
+                        "::MPI::AllreduceValue", "::MPI::AllreduceInPlace"})
+        if (name.ends_with(suffix))
+            return true;
+    return false;
+}
+
+static void reportLoops()
+{
+    // Reverse BFS stores one shortest blocking witness per callee. Reuse
+    // those paths across loops and across template instantiations.
+    std::map<std::string, std::vector<std::pair<std::string, const Edge *>>> callers;
+    std::map<std::string, const Edge *> witness;
+    std::queue<std::string> ready;
+    for (const auto &[id, node] : graph)
+        for (const auto &call : node.calls)
+        {
+            if (blockingCall(call.detail) && witness.emplace(id, &call).second)
+                ready.push(id);
+            callers[call.target].emplace_back(id, &call);
+        }
+    while (!ready.empty())
+    {
+        const auto target = ready.front();
+        ready.pop();
+        for (const auto &[parent, edge] : callers[target])
+            if (witness.emplace(parent, edge).second)
+                ready.push(parent);
+    }
+    unsigned candidates = 0;
+    for (auto &[owner, calls] : loops)
+    {
+        deduplicate(calls);
+        for (const auto &call : calls)
+        {
+            if (!blockingCall(call.detail) && !witness.count(call.target))
+                continue;
+            ++candidates;
+            llvm::outs() << "LOOP-WAIT " << owner.second << " " << owner.first << '\n';
+            const Edge *edge = &call;
+            for (;;)
+            {
+                llvm::outs() << "  via " << edge->site << " " << edge->detail << '\n';
+                if (blockingCall(edge->detail))
+                    break;
+                edge = witness.at(edge->target);
+            }
+        }
+    }
+    llvm::outs() << "LOOP-SUMMARY loops=" << loops.size() << " candidates=" << candidates
+                 << " (review iteration axis, membership, conditional paths and completion order)\n";
+}
+
 class Consumer : public ASTConsumer
 {
 public:
@@ -320,6 +425,8 @@ int main(int argc, const char **argv)
         deduplicate(n.effects);
         deduplicate(n.unknown);
     }
+    if (!loopOwners.empty())
+        reportLoops();
     for (const auto &[id, n] : graph)
         for (const auto &e : n.effects)
             llvm::outs() << "EFFECT-OWNER " << e.site << " " << n.name << " -> " << e.detail << '\n';

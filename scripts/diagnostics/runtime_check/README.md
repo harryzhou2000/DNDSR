@@ -120,6 +120,26 @@ Declarations annotated `[[clang::annotate("dnds_communication_effect")]]`
 are also effects. `EFFECT-OWNER` lists recognized direct effects regardless
 of root reachability for ownership review.
 
+Use `--loop-owner=<qualified-name-substring>` to inspect an outer
+coordinator separately. Repeat the option for several owners in one
+invocation or pass `--loop-owner='*'` for all parsed functions.
+The report covers ordinary and range-based `for`, `while`
+and `do` loops. Each `LOOP-WAIT` gives the loop location and a shortest
+observed call path from a call site in that loop to a recognized blocking
+MPI call or Runtime wait. A nonblocking start by itself is permitted.
+A reachable internal agreement can still appear in the report.
+
+For example, compare `--loop-owner=::Assemble` with
+`--loop-owner=::PrepareMaterialSize` on the same build. An independent
+foreground loop calling a complete exchange can serialize ranks. Waiting
+once per smoothing pass after all ready foregrounds have been submitted
+is a data dependency. The checker cannot distinguish those meanings or
+decide whether a conditional wait executes. Inspect membership, loop
+axis, unparsed definitions and submission order alongside the MPI
+ordering test. Loop candidates are advisory and do not count toward
+`--fail-on-findings`, which still applies to the separate local roots.
+Always check `LOOP-SUMMARY` for matched loops.
+
 Direct calls, constructors and local-object destructors are traversed, including template instances and
 reachable non-system header definitions. It reports shortest discovered paths
 to recognized distributed operations, indirect and virtual calls, and calls

@@ -95,3 +95,16 @@ r = types_run('--fail-on-findings', '--root-filter=rank_queries')
 assert r.returncode == 0 and 'EFFECT ' not in r.stdout, (r.stdout, r.stderr)
 r = types_run('--fail-on-findings', '--root-filter=local_clock')
 assert r.returncode == 0 and 'EFFECT ' not in r.stdout, (r.stdout, r.stderr)
+
+loops = str(pathlib.Path(root) / 'loops.cpp')
+r = subprocess.run([exe, '--annotated-only', '--loop-owner=visit_', loops, b, '--', '-std=c++17'],
+                   text=True, capture_output=True)
+assert r.returncode == 0, (r.stdout, r.stderr)
+assert 'LOOP-SUMMARY loops=4 candidates=2' in r.stdout, r.stdout
+assert 'LOOP-WAIT ' + loops + ':12:' in r.stdout, r.stdout
+assert 'LOOP-WAIT ' + loops + ':18:' in r.stdout, r.stdout
+assert r.stdout.count('via ' + b + ':2:') == 2, r.stdout
+assert 'via ' + loops + ':13:' not in r.stdout and 'via ' + loops + ':14:' not in r.stdout, r.stdout
+r = subprocess.run([exe, '--annotated-only', '--loop-owner=*', loops, b, '--', '-std=c++17'],
+                   text=True, capture_output=True)
+assert r.returncode == 0 and 'LOOP-SUMMARY loops=4 candidates=2' in r.stdout, (r.stdout, r.stderr)
