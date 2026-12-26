@@ -1,3 +1,4 @@
+#include "Geom/Setup/PreparationBatch.hpp"
 #include <cstdlib>
 #include "BackgroundConstruction.hpp"
 #include "Geom/Cartesian/MaterialSizing.hpp"
@@ -201,7 +202,7 @@ namespace DNDS::Cauchy
             void AddPassive(const SimulationConfig &config, real begin, real end, O::BackgroundSizeUpdate &size) const
             {
                 size.settings.construction.eligibleRanks = backgroundRanks;
-                O::PreparationFailures passiveFailure;
+                Geom::Setup::PreparationFailures passiveFailure;
                 if (bool(passive))
                     try
                     {
@@ -592,7 +593,7 @@ namespace DNDS::Cauchy
                         if (epoch.Foreground()[b].mesh)
                             sources[ids[b]] = PreparedDomainGeometry(epoch.Foreground()[b].mesh)
                                 .WithActivity(*active.Foreground()[b], farZones[b].front()); });
-                O::PreparationFailures projectionFailure;
+                Geom::Setup::PreparationFailures projectionFailure;
                 if (bool(bg))
                     try
                     {
@@ -781,7 +782,7 @@ namespace DNDS::Cauchy
             std::vector<O::MaterialCell> solid;
             std::vector<std::vector<int32_t>> farZones;
             std::vector<O::BodyMotion> stationary(bodies);
-            O::PreparationFailures wallFailures;
+            Geom::Setup::PreparationFailures wallFailures;
             for (size_t b = 0; b < bodies; ++b)
             {
                 const auto &body = group.foreground[b];
@@ -832,7 +833,7 @@ namespace DNDS::Cauchy
             const auto &cart = config.Domains()[background].settings.mesh.cartesian;
             if (!cart.meshSizeSources.empty())
             {
-                O::PreparationFailures readFailure;
+                Geom::Setup::PreparationFailures readFailure;
                 if (bool(bg))
                     try
                     {

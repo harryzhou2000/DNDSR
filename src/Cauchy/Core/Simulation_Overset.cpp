@@ -1,3 +1,4 @@
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
@@ -207,15 +208,15 @@ namespace DNDS::Cauchy
                       {
                           const auto start = MPI_Wtime();
                           std::vector<std::optional<AcceptedDonor>> donors(_domains.size());
-                          for (auto i : _placement.LocalDomains())
-                          {
+                          Geom::Setup::PrepareGroups(_placement.ControlContext(), _placement.LocalDomains(), [&](index i)
+                                                     {
                               auto &old = *_domains[i];
                               const auto &config = _config.Domains()[i];
                               auto &next = replacement[i] = std::make_unique<Domain>(
                                   config.placement.name, std::move(sources[i].value()), config.settings, _config.Time(), Diagnostics::SetupProgress{}, _rank);
                               next->InheritAcceptedControls(old);
                               if (!request.reconstruct)
-                                  continue;
+                                  return;
                               const auto &fv = old.Discretization();
                               auto &execution = old._execution;
                               auto &donor = donors[i].emplace(AcceptedDonor{EquationDofOperations::NewVector(old.Dofs()), {}, {}, {}});
@@ -226,8 +227,7 @@ namespace DNDS::Cauchy
                                   fv.CopyReconstructionState(*donor.reconstruction, *old._state.reconstruction, execution.ComputeStream());
                               donor.workspace = fv.BuildWorkspace(donor.state, old.ChemicalWorkers());
                               if (const auto &input = execution.interfaces->active)
-                                  fv.SetBoundaryInputs(*donor.workspace, *input);
-                          }
+                                  fv.SetBoundaryInputs(*donor.workspace, *input); }, "moving assembly preparation failed on another group");
                           if (request.reconstruct)
                           {
                               std::vector<SpatialInput> inputs;

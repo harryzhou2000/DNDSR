@@ -33,13 +33,35 @@ namespace DNDS::Cauchy
         valid &= serialized == reference && length > 0;
         valid = MPI::AllreduceValue<MPI::Reduction::Min>(valid, simulation);
         MPI::CheckPreflight(valid, "Cauchy domain groups are invalid or differ across simulation ranks");
-        for (const auto &group : groups)
+        // The common descriptor is already validated. Group construction
+        // requires only the named ranks, unlike a split on the entire parent.
+        // Sequential group order permits tag reuse on this private context.
+        // Disjoint groups can create their communicators independently.
+        struct GroupHandle
         {
-            const int localRank = RankInGroup(group, state->rank);
-            const bool member = localRank >= 0;
+            MPI_Group value = MPI_GROUP_NULL;
+            ~GroupHandle()
+            {
+                if (value != MPI_GROUP_NULL)
+                    MPI_Group_free(&value);
+            }
+        };
+        GroupHandle parent;
+        const auto control = state->control->Communicator();
+        DNDS_check_throw_info(MPI_Comm_group(control, &parent.value) == MPI_SUCCESS, "failed to inspect simulation membership");
+        state->contexts.resize(groups.size());
+        for (size_t i = 0; i < groups.size(); ++i)
+        {
+            const auto &group = groups[i];
+            if (RankInGroup(group, state->rank) < 0)
+                continue;
+            GroupHandle members;
+            DNDS_check_throw_info(MPI_Group_incl(parent.value, int(group.ranks.size()), group.ranks.data(), &members.value) == MPI_SUCCESS,
+                                  "failed to select domain membership");
             MPI_Comm domain = MPI_COMM_NULL;
-            MPI_Comm_split(simulation, member ? 0 : MPI_UNDEFINED, member ? localRank : 0, &domain);
-            state->contexts.push_back(member ? Runtime::CommunicationContext::Adopt(domain) : nullptr);
+            DNDS_check_throw_info(MPI_Comm_create_group(control, members.value, 0, &domain) == MPI_SUCCESS && domain != MPI_COMM_NULL,
+                                  "failed to create domain communicator");
+            state->contexts[i] = Runtime::CommunicationContext::Adopt(domain);
         }
         state->groups = std::move(groups);
         _state = std::move(state);

@@ -1,3 +1,4 @@
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -43,21 +44,35 @@ namespace DNDS::Cauchy
         std::vector<std::vector<CFV::DerivedTransferRecord>> records(count);
         std::vector<std::optional<FiniteVolume>> discrete(count);
         std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> workers(count);
-        for (size_t i = 0; i < count; ++i)
-            _placement.ControlContext()->LocalStage([&]
-                                                    {
-            if (const auto &domain = _domains[i])
+        const auto members = _placement.LocalDomains();
+        const auto control = _placement.ControlContext();
+        control->LocalStage([&]
+                            {
+            for (auto i : members)
             {
-                domain->DrainEvaluationDependency();
-                geometry[i] = PreparedGeometryRedistribution::Prepare(domain->Discretization().PreparedGeometry(),
-                    _pendingRedistribution->domains[i], _pendingRedistribution->ghostLayers, domain->Discretization().Metrics().Communication());
-                transfers[i] = &geometry[i]->Transfer();
-                candidates[i] = domain->PrepareRedistribution(*transfers[i], packets[i]);
-                discrete[i] = candidates[i]->Discretization();
-                workers[i] = candidates[i]->ChemicalWorkers();
-                if (sessions[i])
-                    replacements[i] = candidates[i]->PrepareGroupSolve();
+                _domains[i]->DrainEvaluationDependency();
+                _domains[i]->_execution.Synchronize();
             } });
+        // Geometry and solver candidates are separate collective providers.
+        // A disjoint group can finish its geometry while another is busy.
+        // No survivor sees a candidate until the entire phase is admitted.
+        Geom::Setup::PrepareGroups(control, members, [&](index i)
+                                   {
+            const auto &fv = _domains[i]->Discretization();
+            geometry[i] = PreparedGeometryRedistribution::Prepare(fv.PreparedGeometry(),
+                _pendingRedistribution->domains[i], _pendingRedistribution->ghostLayers, fv.Metrics().Communication());
+            transfers[i] = &geometry[i]->Transfer(); }, "geometry redistribution failed on another group");
+        Geom::Setup::PrepareGroups(control, members, [&](index i)
+                                   {
+            const auto &domain = *_domains[i];
+            const auto &fv = domain.Discretization();
+            const auto context = domain._execution.ComputeStream().Context();
+            auto spatial = fv.Redistribute(*transfers[i],fv.Settings().execution.redistributionSetup,context,{});
+            candidates[i].reset(new Domain(Domain::MigrationTag{},domain,std::move(spatial),*transfers[i],packets[i],{}));
+            discrete[i] = candidates[i]->Discretization();
+            workers[i] = candidates[i]->ChemicalWorkers();
+            if (sessions[i])
+                replacements[i] = candidates[i]->PrepareGroupSolve(); }, "solver redistribution failed on another group");
         std::unique_ptr<InterfaceCoupling> interfaces;
         if (_interfaces)
         {

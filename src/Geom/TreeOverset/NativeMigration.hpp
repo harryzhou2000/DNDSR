@@ -3,34 +3,12 @@
 #include "PartitionPolicy.hpp"
 #include "ForegroundSnapshot.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
-#include <exception>
+#include "Geom/Setup/PreparationBatch.hpp"
 #include <map>
 #include <type_traits>
 
 namespace DNDS::Geom::TreeOverset
 {
-    /// Retain the first failure while completing every other scheduled
-    /// membership. Each independent operation must already have coordinated
-    /// failure within its own group. Call Agree once at the common boundary,
-    /// even on a rank with no participating groups. No communication occurs
-    /// when an error is recorded.
-    class PreparationFailures final
-    {
-        std::exception_ptr _failure;
-
-    public:
-        void Record()
-        {
-            if (!_failure)
-                _failure = std::current_exception();
-        }
-        void Agree(const std::shared_ptr<Runtime::CommunicationContext> &coupling, const char *message) const
-        {
-            coupling->LocalStage([&]
-                                 { if(_failure) std::rethrow_exception(_failure); }, message);
-        }
-    };
-
     /// CPU fields attached to one native FG. This is a typed registration
     /// catalog over EntityField, not a replacement Array/storage facility.
     /// Forked slots are private to a prepared mesh transition; source slots

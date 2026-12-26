@@ -9,6 +9,7 @@
 #include <chrono>
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -32,6 +33,22 @@ namespace
 {
     std::atomic<bool> countingNorms{false};
     std::atomic<int> blockingNormVotes{0}, postedNormVotes{0};
+    std::atomic<bool> countingPlacement{false};
+    std::atomic<int> parentSplits{0}, groupCreates{0};
+}
+
+extern "C" int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm *result)
+{
+    if (countingPlacement)
+        ++parentSplits;
+    return PMPI_Comm_split(comm, color, key, result);
+}
+
+extern "C" int MPI_Comm_create_group(MPI_Comm comm, MPI_Group group, int tag, MPI_Comm *result)
+{
+    if (countingPlacement)
+        ++groupCreates;
+    return PMPI_Comm_create_group(comm, group, tag, result);
 }
 
 extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
@@ -46,6 +63,58 @@ extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype
     if (countingNorms)
         ++postedNormVotes;
     return PMPI_Iallreduce(in, out, count, type, op, comm, request);
+}
+
+TEST_CASE("Placement creates only member contexts and completes independent groups after a rejection")
+{
+    if (mpi.size < 2)
+        return;
+    MPI_Comm reversed = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, 0, mpi.size - 1 - mpi.rank, &reversed);
+    {
+        const DNDS::MPIInfo parent(reversed);
+        const std::vector<C::DomainRankGroup> groups{{"first", {0}}, {"second", {1}}, {"shared", {1, 0}}};
+        parentSplits = groupCreates = 0;
+        countingPlacement = true;
+        C::DomainPlacement placement(reversed, groups);
+        countingPlacement = false;
+        CHECK(parentSplits == 0);
+        CHECK(groupCreates == (parent.rank < 2 ? 2 : 0));
+        CHECK(placement.Rank() == parent.rank);
+        const auto slots = placement.LocalDomains();
+        for (I i = 0; i < placement.DomainNumber(); ++i)
+        {
+            const int expected = C::RankInGroup(groups[i], parent.rank);
+            CHECK(placement.DomainRank(i) == expected);
+            if (expected < 0)
+                CHECK_THROWS(placement.Context(i));
+            else
+            {
+                const DNDS::MPIInfo group(placement.Context(i)->Communicator());
+                CHECK(group.rank == expected);
+                CHECK(group.size == int(groups[i].ranks.size()));
+            }
+        }
+        // A rejected singleton must still join the subsequent shared
+        // provider. Control-only ranks see the failure at the common vote.
+        std::vector<I> visited;
+        const auto run = [&](bool reject)
+        {
+            DNDS::Geom::Setup::PrepareGroups(placement.ControlContext(), slots, [&](I i)
+                                             {
+                visited.push_back(i);
+                DNDS_check_throw_info(!reject || i != 0, "singleton rejected");
+                int count = 1;
+                MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_INT, MPI_SUM, placement.Context(i)->Communicator());
+                CHECK(count == int(groups[i].ranks.size())); }, "another group rejected its setup");
+        };
+        CHECK_THROWS(run(true));
+        CHECK(visited == slots);
+        visited.clear();
+        run(false);
+        CHECK(visited == slots);
+    }
+    MPI_Comm_free(&reversed);
 }
 
 TEST_CASE("Complementary domain work precedes one packed nonlinear observation")

@@ -134,7 +134,7 @@ namespace DNDS::Geom::TreeOverset
         // Retain every private candidate through the common decision. Disjoint
         // groups progress independently. MeshTransition currently remains a
         // synchronous provider on each participating communicator.
-        PreparationFailures failures;
+        Setup::PreparationFailures failures;
         for (size_t i = 0; i < inputs.size(); ++i)
         {
             auto &lane = lanes[i];

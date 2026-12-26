@@ -1,3 +1,4 @@
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
@@ -150,22 +151,11 @@ namespace DNDS::Cauchy
             sources[iDomain].emplace(std::move(geometry));
             progressByDomain[iDomain].emplace(std::move(progress));
         };
-        Geom::TreeOverset::PreparationFailures ingress;
-        for (auto i : _placement.LocalDomains())
-        {
-            try
-            {
-                prepareDomain(i);
-            }
-            catch (...)
-            {
-                ingress.Record();
-            }
-        }
-        ingress.Agree(_placement.ControlContext(), "another rank rejected the domain input");
+        const auto members = _placement.LocalDomains();
+        Geom::Setup::PrepareGroups(_placement.ControlContext(), members, prepareDomain, "another rank rejected the domain input");
         auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree, checkpoint ? checkpoint->resume.get() : nullptr);
-        for (auto iDomain : _placement.LocalDomains())
-        {
+        Geom::Setup::PrepareGroups(_placement.ControlContext(), members, [&](index iDomain)
+                                   {
             const auto &domain = _config.Domains()[iDomain];
             auto &geometry = *sources[iDomain];
             auto &progress = *progressByDomain[iDomain];
@@ -175,8 +165,7 @@ namespace DNDS::Cauchy
                 _config.Time(), progress, _rank);
             if (_awaitingOversetRestart || _awaitingImmersedRestart)
                 _domains[iDomain]->_state.time = _domains[iDomain]->_state.trialTime = _time;
-            _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted;
-        }
+            _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted; }, "domain setup failed on another rank");
         if (_domains.size() == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
             _controlReductions = _domains[0]->Discretization().Reductions();
         std::vector<index> components(_domains.size());

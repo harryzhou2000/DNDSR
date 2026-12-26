@@ -1,3 +1,4 @@
+#include "Geom/Setup/PreparationBatch.hpp"
 #include <cstdlib>
 #include "BackgroundConstruction.hpp"
 #include "TreeOversetRuntime.hpp"
@@ -62,7 +63,7 @@ namespace DNDS::Cauchy
         std::optional<PreparedDomainGeometry> Sized(const SimulationConfig &config, const DomainPlacement &placement, index bg)
         {
             using Tree = DT::DistributedDyadicTree<dim>;
-            using Geom::TreeOverset::PreparationFailures;
+            using Geom::Setup::PreparationFailures;
             const auto &group = *config.TreeOverset();
             const auto &cart = config.Domains().at(bg).settings.mesh.cartesian;
             const auto initial = InitialBackgroundSizing(config, bg, 0);

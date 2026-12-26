@@ -4,15 +4,6 @@
 
 namespace DNDS::Cauchy
 {
-    std::unique_ptr<Domain> Domain::PrepareRedistribution(CFV::DerivedDataTransfer &transfer, BoundaryMigrationCache &packets, Diagnostics::SetupProgress progress) const
-    {
-        _execution.Synchronize();
-        const auto context = _execution.ComputeStream().Context();
-        auto spatial = _problem.finiteVolume.Redistribute(transfer,
-                                                          _problem.finiteVolume.Settings().execution.redistributionSetup, context, progress);
-        return std::unique_ptr<Domain>(new Domain(MigrationTag{}, *this, std::move(spatial), transfer, packets, std::move(progress)));
-    }
-
     Domain::Domain(MigrationTag, const Domain &source, FiniteVolume spatial,
                    CFV::DerivedDataTransfer &transfer, BoundaryMigrationCache &packets, Diagnostics::SetupProgress progress)
         : _problem(source._problem.name, source._problem.equation, std::move(spatial)),

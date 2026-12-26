@@ -135,12 +135,6 @@ namespace DNDS::Cauchy
         Domain(MigrationTag, const Domain &, FiniteVolume, CFV::DerivedDataTransfer &, BoundaryMigrationCache &, Diagnostics::SetupProgress);
 
     public:
-        /// Detached same-geometry migration, entered collectively only after
-        /// the complete finest nonlinear group has published. No live owner is
-        /// modified. Caller publishes the returned owner and rebinds its active
-        /// session in the same serialized controller boundary.
-        std::unique_ptr<Domain> PrepareRedistribution(CFV::DerivedDataTransfer &, BoundaryMigrationCache &,
-                                                      Diagnostics::SetupProgress = {}) const;
         /// The public step boundary methods are one-domain adapters for
         /// Python and checkpoint clients. Simulation calls StageCoordinator
         /// directly and never enters the standalone communication path.
