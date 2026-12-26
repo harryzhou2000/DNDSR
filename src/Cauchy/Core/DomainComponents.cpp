@@ -3,8 +3,6 @@
 #include "Cauchy/IO/BoundaryName.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
-#include "Cauchy/Discretization/WallDistanceSamples.hpp"
-#include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -99,21 +97,6 @@ namespace DNDS::Cauchy
             auto setupStage = progress.Stage(std::move(phase));
             return build();
         }
-        PreparedDomainGeometry WithWallDistance(PreparedDomainGeometry geometry,
-                                                const EquationSystem &equation, const DomainSettings &settings,
-                                                Diagnostics::SetupProgress progress)
-        {
-            if (!equation.HasRANS() || geometry.IsCartesian() || geometry.Activity())
-                return geometry;
-            const auto comm = geometry.Communicator();
-            ssp<Geom::UnstructuredMesh> mesh;
-            R::CommunicationDetail::LocalStage(comm, settings.implicit.collectiveChecks, [&]
-                                               {
-                geometry.Validate();
-                mesh = geometry.UnstructuredOwner(); }, "invalid wall-distance source on another rank");
-            mesh = EnsureDomainWallDistance(std::move(mesh), settings, progress);
-            return PrepareUnstructuredDomainGeometry(std::move(mesh), comm, settings.implicit.collectiveChecks);
-        }
     }
 
     DomainProblem::DomainProblem(std::string domainName,
@@ -127,9 +110,11 @@ namespace DNDS::Cauchy
 
     namespace
     {
-        PreparedDomainGeometry AdmitOne(PreparedDomainGeometry geometry, const EquationSystem &equation, bool checks)
+        PreparedDomainGeometry AdmitOne(PreparedDomainGeometry geometry, const EquationSystem &equation, const DomainSettings &settings,
+                                        const Diagnostics::SetupProgress &progress)
         {
-            AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, equation.HasRANS(), checks}});
+            if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, equation.HasRANS(), settings.implicit.collectiveChecks}}))
+                EnsureDomainWallDistance(geometry.UnstructuredOwner(), settings, progress);
             return geometry;
         }
     }
@@ -138,15 +123,15 @@ namespace DNDS::Cauchy
                                  const DomainSettings &settings, const TimeSettings &time,
                                  EquationSystem domainEquation, Diagnostics::SetupProgress progress,
                                  std::shared_ptr<Runtime::CommunicationWorker> worker)
-        : DomainProblem(ActivityChecked{}, std::move(domainName), AdmitOne(std::move(geometry), domainEquation, settings.implicit.collectiveChecks),
-                        settings, time, domainEquation, std::move(progress), std::move(worker)) {}
+        : DomainProblem(ActivityChecked{}, std::move(domainName), AdmitOne(std::move(geometry), domainEquation, settings, progress),
+                        settings, time, domainEquation, progress, std::move(worker)) {}
 
     DomainProblem::DomainProblem(ActivityChecked, std::string domainName, PreparedDomainGeometry geometry,
                                  const DomainSettings &settings, const TimeSettings &time,
                                  EquationSystem domainEquation, Diagnostics::SetupProgress progress,
                                  std::shared_ptr<Runtime::CommunicationWorker> worker)
         : name(std::move(domainName)), equation(std::move(domainEquation)),
-          finiteVolume(WithWallDistance(std::move(geometry), equation, settings, progress),
+          finiteVolume(std::move(geometry),
                        SpatialSettings(settings, time), equation, progress, std::move(worker))
     {
         ValidateIndependentGeometry(finiteVolume, equation);

@@ -32,7 +32,18 @@ namespace DNDS::Cauchy
     /// Load the domain-owned mesh and apply its solver-frame geometry transform once.
     ssp<Geom::UnstructuredMesh> ReadDomainMesh(const DomainConfig &, const MPIInfo &,
                                                const std::shared_ptr<Runtime::CommunicationContext> &, DomainSetupTimings &, Diagnostics::SetupProgress);
-    /// Reuse archived nodal vectors or compute them using this domain's no-slip zones.
+    struct DomainWallInput
+    {
+        Geom::UnstructuredMesh &mesh;
+        const DomainSettings &settings;
+        Diagnostics::SetupProgress progress;
+    };
+    /// Admit all independent unstructured RANS sources before entering any
+    /// wall builder. Empty slots denote nonmembers or other geometry types.
+    /// Existing vectors require no subgroup operation. Only a missing field
+    /// or an explicit request to include slip walls starts a geometry search.
+    void EnsureDomainWallDistances(const MPIInfo &control, const std::vector<std::optional<DomainWallInput>> &inputs);
+    /// Standalone one-slot entry using the same reuse and selection rules.
     ssp<Geom::UnstructuredMesh> EnsureDomainWallDistance(ssp<Geom::UnstructuredMesh>, const DomainSettings &, Diagnostics::SetupProgress);
     /// Collective mesh-only frontend. Each domain writes one H5 archive before solver-frame transforms.
     void WritePartitionedMeshes(const SimulationConfig &, MPI_Comm);

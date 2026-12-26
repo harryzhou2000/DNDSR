@@ -42,6 +42,10 @@ and parallel archive access still have group-specific setup calls.
 Before allocating solver state, `AdmitDomainActivity` checks for at least
 one active row in every overset domain and verifies fitted RANS wall data
 on every member. It combines the per-slot decisions on the control group.
+For independent unstructured RANS domains, the controller agrees on the
+presence of archived vectors and the wall selection before constructing
+the first FV plan. Reuse performs no subgroup communication. Fresh
+wall searches still enter the distributed Geom builder on their mesh group.
 Standalone Cartesian ACM still checks connected pressure components.
 The solver reports RANS cell-center and first-layer distance minima from
 the time-policy reduction. A rank with no reporting callback contributes

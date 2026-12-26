@@ -1,4 +1,5 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
+#include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Input/StateInput.hpp"
 #include "Cauchy/Geometry/DomainGeometryAdmission.hpp"
 #include "Cauchy/Discretization/WallDistanceSamples.hpp"
@@ -55,20 +56,22 @@ namespace DNDS::Cauchy
             return {std::move(resources), std::move(inputs)};
         }
 
-        static PendingSetup Single(const std::string &name, const DomainSettings &settings, const PreparedDomainGeometry &geometry)
+        static PendingSetup Single(const std::string &name, const DomainSettings &settings, const PreparedDomainGeometry &geometry,
+                                   const Diagnostics::SetupProgress &progress)
         {
             std::optional<PendingSetup> result;
             MPI::LocalStage(MPIInfo(geometry.Communicator()), [&]
                             { result.emplace(Resolve(name, settings, geometry)); });
-            AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, result->resources.equation.HasRANS(),
-                                                                    result->inputs.settings.implicit.collectiveChecks}});
+            if (AdmitDomainActivity(MPIInfo(geometry.Communicator()), {{&geometry, result->resources.equation.HasRANS(),
+                                                                        result->inputs.settings.implicit.collectiveChecks}}))
+                EnsureDomainWallDistance(geometry.UnstructuredOwner(), result->inputs.settings, progress);
             return std::move(result.value());
         }
     };
 
     Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
                    Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
-        : Domain(PendingSetup::Single(name, settings, geometry), name, geometry, time, progress, std::move(rank))
+        : Domain(PendingSetup::Single(name, settings, geometry, progress), name, geometry, time, progress, std::move(rank))
     {
         DomainInitialization::Standalone(*this, progress);
     }
@@ -134,7 +137,21 @@ namespace DNDS::Cauchy
                               prepared[id]->inputs.settings.implicit.collectiveChecks};
                 if(timings) timings->at(id).domainSetup=MPI_Wtime()-started;
             } }, "another rank rejected domain physics or initial data");
-        AdmitDomainActivity(MPIInfo(control->Communicator()), activity);
+        const MPIInfo group(control->Communicator());
+        if (AdmitDomainActivity(group, activity))
+        {
+            std::vector<std::optional<DomainWallInput>> walls;
+            MPI::LocalStage(group, [&]
+                            {
+                walls.resize(activity.size());
+                for(const auto id:members)
+                {
+                    const auto &a=activity[id];
+                    if(a.rans && !a.source->IsCartesian() && !a.source->Activity())
+                        walls[id].emplace(DomainWallInput{*a.source->UnstructuredOwner(),prepared[id]->inputs.settings,observer(id)});
+                } });
+            EnsureDomainWallDistances(group, walls);
+        }
         // The FV and linear setup providers retain group-specific plans.
         // Their construction must finish before the initial gauge reduction.
         Geom::Setup::PrepareGroups(control, members, [&](index id)

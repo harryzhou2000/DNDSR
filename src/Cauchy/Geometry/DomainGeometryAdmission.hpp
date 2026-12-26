@@ -20,7 +20,9 @@ namespace DNDS::Cauchy
         bool rans = false;
         bool collectiveChecks = true;
     };
-    void AdmitDomainActivity(const MPIInfo &control, const std::vector<DomainActivityInput> &inputs);
+    /// The common return value requests the independent unstructured wall
+    /// preparation phase. Fitted fields were already checked in this vote.
+    bool AdmitDomainActivity(const MPIInfo &control, const std::vector<DomainActivityInput> &inputs);
 
     /// For a tree outside overset, validate the physical mask and ACM
     /// connected components. The overset controller checks its own graph.

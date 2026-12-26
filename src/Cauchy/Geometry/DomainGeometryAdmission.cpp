@@ -7,7 +7,7 @@
 
 namespace DNDS::Cauchy
 {
-    void AdmitDomainActivity(const MPIInfo &control, const std::vector<DomainActivityInput> &inputs)
+    bool AdmitDomainActivity(const MPIInfo &control, const std::vector<DomainActivityInput> &inputs)
     {
         // Slot count and ordered memberships come from the admitted placement.
         // A bit for "some active row" is sufficient. No global cell count is needed.
@@ -18,6 +18,8 @@ namespace DNDS::Cauchy
             Independent,
             Checked,
             Unchecked,
+            PrepareWall,
+            SkipWall,
             Width
         };
         std::vector<int> flags;
@@ -31,6 +33,8 @@ namespace DNDS::Cauchy
                     source->Validate();
                     auto *slot=flags.data()+k*Width;
                     slot[inputs[k].collectiveChecks ? Checked : Unchecked]=1;
+                    const bool prepare=inputs[k].rans && !source->IsCartesian() && !source->Activity();
+                    slot[prepare ? PrepareWall : SkipWall]=1;
                     if(const auto &active=source->Activity())
                     {
                         slot[Masked]=1;
@@ -43,13 +47,17 @@ namespace DNDS::Cauchy
                 } });
         if (!flags.empty())
             MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{flags.data(), flags.size()}, control.comm);
+        bool needsWalls = false;
         for (size_t k = 0; k < inputs.size(); ++k)
         {
             const auto *slot = flags.data() + k * Width;
             DNDS_check_throw_info(slot[Masked] + slot[Independent] == 1, "inconsistent domain activity across members");
             DNDS_check_throw_info(slot[Checked] + slot[Unchecked] == 1, "collective preflight policy differs between domain members");
+            DNDS_check_throw_info(slot[PrepareWall] + slot[SkipWall] == 1, "inconsistent wall-distance preparation across members");
             DNDS_check_throw_info(!slot[Masked] || slot[Active], "overset domain has no active volume");
+            needsWalls |= slot[PrepareWall] != 0;
         }
+        return needsWalls;
     }
 
     void ValidateDomainGeometry(const FiniteVolume &finiteVolume, const EquationSystem &equation)

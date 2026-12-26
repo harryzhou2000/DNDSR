@@ -368,33 +368,75 @@ namespace DNDS::Cauchy
         return results;
     }
 
+    namespace
+    {
+        struct WallSource : Geom::Setup::MeshMember
+        {
+            const DomainWallInput &input;
+            bool available;
+            explicit WallSource(const DomainWallInput &in)
+                : MeshMember(in.mesh.getMPI()), input(in), available(in.mesh.HasNodeWallDist()) {}
+
+            std::string Describe() const
+            {
+                const auto &mesh = input.settings.mesh;
+                std::ostringstream result;
+                result << available << '/' << mesh.includeSlipWallDistance;
+                if (!available || mesh.includeSlipWallDistance)
+                {
+                    result << '/' << mesh.wallSearch.backend << '/' << mesh.wallDistExecution;
+                    for (const auto &[zone, condition] : input.settings.boundaries)
+                        if (Selected(condition))
+                            result << '/' << zone.size() << '/' << zone;
+                }
+                return result.str();
+            }
+            bool Selected(const BoundarySettings &boundary) const
+            {
+                return boundary.kind == "noSlipWall" ||
+                       (input.settings.mesh.includeSlipWallDistance && boundary.kind == "slipWall");
+            }
+            void Build() const
+            {
+                const auto &settings = input.settings;
+                Geom::UnstructuredMesh::WallDistOptions options;
+                options.search = settings.mesh.wallSearch;
+                options.wallDistExecution = settings.mesh.wallDistExecution;
+                input.mesh.BuildNodeWallDist([&](auto zone)
+                                             {
+                    const auto found=settings.boundaries.find(std::to_string(zone));
+                    return found!=settings.boundaries.end() && Selected(found->second); }, options);
+            }
+        };
+    }
+
+    void EnsureDomainWallDistances(const MPIInfo &control, const std::vector<std::optional<DomainWallInput>> &inputs)
+    {
+        Geom::Setup::MeshGroup<WallSource> batch(control, {}, inputs);
+        std::vector<WallSource *> builders;
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto *source:batch.members)
+                if(!source->available || source->input.settings.mesh.includeSlipWallDistance)
+                    builders.push_back(source);
+                else
+                {
+                    auto used=source->input.progress.Stage("mesh/wall-distance","reuse published nodal vectors");
+                } });
+        // Fresh search still uses the mesh provider's dependent geometry
+        // and halo rounds. Never enter those through an FV constructor.
+        Geom::Setup::PrepareGroups(control, builders, [](const WallSource *source)
+                                   {
+            auto stage=source->input.progress.Stage("mesh/wall-distance",
+                source->input.settings.mesh.includeSlipWallDistance ? "compute from no-slip and slip zones" : "compute from no-slip zones");
+            source->Build(); }, "another group rejected wall-distance construction");
+    }
+
     ssp<Geom::UnstructuredMesh> EnsureDomainWallDistance(
         ssp<Geom::UnstructuredMesh> mesh,
         const DomainSettings &settings, Diagnostics::SetupProgress progress)
     {
-        const auto mpi = mesh->getMPI();
-        int available = mesh->HasNodeWallDist();
-        available = MPI::AllreduceValue<MPI::Reduction::Sum>(available,
-                                                             mpi.comm);
-        DNDS_check_throw_info(
-            available == 0 || available == mpi.size,
-            "nodal wall-field presence differs between ranks");
-        auto setupStage = progress.Stage("mesh/wall-distance", available ? "reuse published nodal vectors" : "compute from no-slip zones");
-        if (!available || settings.mesh.includeSlipWallDistance)
-        {
-            Geom::UnstructuredMesh::WallDistOptions options;
-            options.search = settings.mesh.wallSearch;
-            options.wallDistExecution = settings.mesh.wallDistExecution;
-            mesh->BuildNodeWallDist(
-                [&](auto zone)
-                {
-                    const auto found = settings.boundaries.find(
-                        std::to_string(zone));
-                    return found != settings.boundaries.end() &&
-                           (found->second.kind == "noSlipWall" || (settings.mesh.includeSlipWallDistance && found->second.kind == "slipWall"));
-                },
-                options);
-        }
+        EnsureDomainWallDistances(mesh->getMPI(), {DomainWallInput{*mesh, settings, progress}});
         return mesh;
     }
 
@@ -465,6 +507,18 @@ namespace DNDS::Cauchy
             if (!bases[id].empty() && config.Domains()[id].settings.mesh.kind == "unstructured")
                 partitions[id].emplace(DomainMeshInput{config.Domains()[id], placement.Context(id), fileTimings[id], {}, false});
         auto files = ReadDomainMeshes(placement.ControlContext(), partitions);
+        if (std::any_of(config.Domains().begin(), config.Domains().end(), [](const auto &domain)
+                        { return domain.settings.mesh.kind == "unstructured" && domain.settings.mesh.partitionWallDistance; }))
+        {
+            std::vector<std::optional<DomainWallInput>> walls;
+            MPI::LocalStage(MPIInfo(control), [&]
+                            {
+                walls.resize(files.size());
+                for(auto id:placement.LocalDomains())
+                    if(files[id] && config.Domains()[id].settings.mesh.partitionWallDistance)
+                        walls[id].emplace(DomainWallInput{*files[id],config.Domains()[id].settings,{}}); });
+            EnsureDomainWallDistances(MPIInfo(control), walls);
+        }
         for (const auto id : placement.LocalDomains())
         {
             if (bases[id].empty())
@@ -509,8 +563,6 @@ namespace DNDS::Cauchy
                 continue;
             }
             auto mesh = std::move(files[id]);
-            if (settings.partitionWallDistance)
-                EnsureDomainWallDistance(mesh, domain.settings, {});
             auto writer = Geom::DefaultPartitionedMeshWriter();
             writer.hdfChunkSize = compression.chunkSize;
             writer.hdfDeflateLevel = settings.hdfDeflateLevel;

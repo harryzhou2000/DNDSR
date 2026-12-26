@@ -293,6 +293,30 @@ TEST_CASE("Partition-only H5 preserves nodal wall distances in the input frame")
         domain.settings.mesh.repartition = repartition;
         const auto restored = C::ReadDomainMesh(domain, mpi, communication, timing, {});
         REQUIRE(restored->HasNodeWallDist());
+        // The solver-frame and replayed meshes both own vectors. Adding
+        // another read-only source must not add a per-mesh agreement.
+        const auto originalStamp = original->versions.Stamp(), restoredStamp = restored->versions.Stamp();
+        const auto votes = [&](const std::vector<std::optional<C::DomainWallInput>> &batch)
+        {
+            reductions = 0;
+            countReductions = true;
+            C::EnsureDomainWallDistances(mpi, batch);
+            countReductions = false;
+            return reductions.load();
+        };
+        auto other = settings;
+        const C::DomainWallInput first{*original, settings, {}}, second{*restored, other, {}};
+        const auto one = votes({first});
+        CHECK(one > 0);
+        if (mpi.size > 1)
+        {
+            other.mesh.includeSlipWallDistance = mpi.rank == 0;
+            CHECK_THROWS(C::EnsureDomainWallDistances(mpi, {first, std::nullopt, second}));
+            other.mesh.includeSlipWallDistance = false;
+        }
+        CHECK(votes({first, std::nullopt, second}) == one);
+        CHECK(originalStamp.Valid());
+        CHECK(restoredStamp.Valid());
         CHECK(restored->Entities(DNDS::Geom::EntityKind::Face).NumGlobal() ==
               original->Entities(DNDS::Geom::EntityKind::Face).NumGlobal());
         for (DNDS::index i = 0; i < restored->NumNodeProc(); ++i)
