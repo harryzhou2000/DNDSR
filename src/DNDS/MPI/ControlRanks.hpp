@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <numeric>
 
-namespace DNDS::Geom::Setup
+namespace DNDS::MPI
 {
     /// Local translation only. The caller verifies membership agreement
     /// separately, before posting any subgroup operations.
@@ -23,7 +23,7 @@ namespace DNDS::Geom::Setup
             MPI_Group_free(&b);
         DNDS_check_throw_info(status == MPI_SUCCESS &&
                                   std::find(actual.begin(), actual.end(), MPI_UNDEFINED) == actual.end(),
-                              "mesh communicator must be a subgroup of the control communicator");
+                              "communicator must be a subgroup of the control communicator");
         return actual;
     }
 }

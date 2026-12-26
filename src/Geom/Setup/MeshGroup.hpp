@@ -1,7 +1,7 @@
 #pragma once
 
-#include "Geom/Setup/ControlRanks.hpp"
-#include "Geom/Setup/GroupDescriptions.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "Geom/Setup/MeshPhases.hpp"
 #include "DNDS/Core/CheckedSize.hpp"
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
@@ -41,7 +41,7 @@ namespace DNDS::Geom::Setup
             MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
             DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "mesh slot counts differ");
             DNDS_check_throw_info(extent[2] == -extent[3], "mesh batch context policy differs");
-            std::vector<GroupDescription> descriptions;
+            std::vector<MPI::GroupDescription> descriptions;
             MPI::LocalStage(control, [&]
                             {
                 if (this->context)
@@ -62,7 +62,7 @@ namespace DNDS::Geom::Setup
                         const MPIInfo actual(lane.mpi.comm);
                         DNDS_check_throw_info(actual.size == lane.mpi.size && actual.rank == lane.mpi.rank,
                                               "mesh communicator metadata mismatch");
-                        lane.controlRanks = ControlRanks(lane.mpi.comm, lane.mpi.size, control.comm);
+                        lane.controlRanks = MPI::ControlRanks(lane.mpi.comm, lane.mpi.size, control.comm);
                         lane.memberRanks.assign(size_t(control.size), -1);
                         for (int r = 0; r < lane.mpi.size; ++r)
                             lane.memberRanks.at(lane.controlRanks[r]) = r;
@@ -74,7 +74,7 @@ namespace DNDS::Geom::Setup
                         descriptions[i] = {lane.mpi.size, lane.mpi.rank == 0, description + "/" + lane.Describe()};
                         members.push_back(&lane);
                     } });
-            AgreeGroupDescriptions(control, descriptions);
+            MPI::AgreeGroupDescriptions(control, descriptions);
         }
 
         const std::shared_ptr<Runtime::CommunicationContext> &Context()

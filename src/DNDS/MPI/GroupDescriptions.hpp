@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace DNDS::Geom::Setup
+namespace DNDS::MPI
 {
     struct GroupDescription
     {
@@ -22,13 +22,17 @@ namespace DNDS::Geom::Setup
     /// group leader supplies its bytes. Nonmembers contribute identities and
     /// compare no payload. This is only for bounded preparation metadata.
     /// Every control rank must have the same previously agreed slot count.
-    inline void AgreeGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups)
+    /// With a destination, publish the leader's bytes to its members.
+    /// Otherwise require byte-for-byte agreement of all members.
+    inline void ExchangeGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups,
+                                          std::vector<std::string> *destination)
     {
         if (groups.empty())
             return;
         std::vector<index> header;
         MPI::LocalStage(control, [&]
                         {
+            if (destination) destination->assign(groups.size(), {});
             DNDS_check_throw_info(groups.size()<=size_t(std::numeric_limits<int>::max()/4),"too many mesh groups");
             header.resize(4*groups.size());
             for(size_t i=0;i<groups.size();++i)
@@ -50,7 +54,7 @@ namespace DNDS::Geom::Setup
             {
                 const auto *row=header.data()+4*i;
                 DNDS_check_throw_info(row[0]==row[2] && row[1]==int(row[0]!=0) &&
-                    (!groups[i].members || (groups[i].members==row[2] && index(groups[i].bytes.size())==row[3])),
+                    (!groups[i].members || (groups[i].members==row[2] && (destination || index(groups[i].bytes.size())==row[3]))),
                     "incomplete group membership or description length mismatch");
                 DNDS_check_throw_info(row[3]<=std::numeric_limits<int>::max()-index(total),"mesh group descriptions exceed MPI count");
                 total+=size_t(row[3]);
@@ -72,10 +76,24 @@ namespace DNDS::Geom::Setup
             for(size_t i=0;i<groups.size();++i)
             {
                 const auto &g=groups[i];
-                if(g.members)
+                if(g.members && destination)
+                    destination->at(i).assign(canonical.begin()+offset, canonical.begin()+offset+size_t(header[4*i+3]));
+                else if(g.members)
                     DNDS_check_throw_info(std::equal(g.bytes.begin(),g.bytes.end(),canonical.begin()+offset,
                         [](unsigned char a,unsigned char b){return a==b;}),"mesh group descriptions differ");
                 offset+=size_t(header[4*i+3]);
             } });
+    }
+
+    inline void AgreeGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups)
+    {
+        ExchangeGroupDescriptions(control, groups, nullptr);
+    }
+
+    inline std::vector<std::string> PublishGroupDescriptions(const MPIInfo &control, const std::vector<GroupDescription> &groups)
+    {
+        std::vector<std::string> result;
+        ExchangeGroupDescriptions(control, groups, &result);
+        return result;
     }
 }

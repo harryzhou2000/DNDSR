@@ -47,6 +47,15 @@ Explicit `context`/`tag` retains the fixed-tag API. `isolatedNamespace=true`
 deliberately duplicates at setup and cannot also select a shared context.
 No tag negotiation or new collective is added to Begin or steady halo exchange.
 
+At multi-mesh setup, `CommunicationPolicies::Prepare` verifies the ordered
+membership and requested preflight setting of every slot on a common
+control communicator. It returns aliases of the input resources. Existing
+tag reservations still apply across aliases. Nonmembers leave a null entry
+while members without owned rows supply a real context. Drain prior
+operations before replacing a policy. The number of collective rounds is
+independent of the number of slots. The descriptions grow with the sum
+of group sizes. A scalar caller can still use `WithPreflight`.
+
 Launch validation is independent of persistent/transient request lifetime.
 `TransferOptions::preflight` defaults to `TransferPreflight::Inherit`, which
 uses the immutable binding or route context policy. `Collective` adds an

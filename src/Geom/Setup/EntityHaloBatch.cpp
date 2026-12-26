@@ -1,5 +1,5 @@
 #include "EntityHaloBatch.hpp"
-#include "Geom/Setup/ControlRanks.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
 
 namespace DNDS::Geom::Setup
 {
@@ -70,7 +70,7 @@ namespace DNDS::Geom::Setup
                 auto &slot = inputs[i];
                 if (!slot.space) continue;
                 slot.columns = columns;
-                const auto actual = ControlRanks(slot.domain, count, mpi.comm);
+                const auto actual = MPI::ControlRanks(slot.domain, count, mpi.comm);
                 DNDS_check_throw_info(actual == expected, "entity halo domain rank translation differs");
                 const auto numbering = slot.space->ReadNumbering();
                 auto request = [&](index global)

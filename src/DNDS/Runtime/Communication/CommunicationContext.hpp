@@ -16,6 +16,7 @@ namespace DNDS::Runtime
     /// ranks. No rank-local allocation counter determines message matching.
     class CommunicationContext
     {
+        friend struct CommunicationPolicies;
         struct State
         {
             MPI_Comm comm = MPI_COMM_NULL;

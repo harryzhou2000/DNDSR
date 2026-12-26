@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "DNDS/Runtime/Communication/CommunicationWorker.hpp"
+#include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
@@ -447,6 +448,47 @@ TEST_CASE("Communication context adoption and policy aliases retain one resource
     CHECK(sum == size);
     reservation.reset();
     CHECK_NOTHROW(alias->Reserve(71));
+}
+
+TEST_CASE("Group policy agreement has constant collective count and retains each tag namespace")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const auto full = CommunicationContext::Duplicate(control.comm);
+    MPI_Comm split = MPI_COMM_NULL;
+    const int parity = control.rank % 2;
+    MPI_Comm_split(control.comm, parity, control.size - control.rank, &split);
+    const auto part = CommunicationContext::Adopt(split);
+    std::vector<CommunicationPolicies::Setting> inputs(4);
+    inputs[0] = {full, false};
+    const size_t k = size_t(1 + parity);
+    inputs[k] = {part, true};
+    if (control.size > 1)
+    {
+        inputs[0].collectivePreflight = control.rank == 0;
+        CHECK_THROWS(CommunicationPolicies::Prepare(control, inputs));
+        inputs[0].collectivePreflight = false;
+    }
+    int one = 0;
+    {
+        CountReductions count;
+        auto aliases = CommunicationPolicies::Prepare(control, {{full, false}});
+        one = reductionNumber.load();
+        REQUIRE(aliases.size() == 1);
+    }
+    CountReductions count;
+    const auto aliases = CommunicationPolicies::Prepare(control, inputs);
+    CHECK(reductionNumber.load() == one);
+    REQUIRE(aliases[0]);
+    REQUIRE(aliases[k]);
+    CHECK_FALSE(aliases[3 - k]);
+    CHECK_FALSE(aliases[3]);
+    CHECK_FALSE(aliases[0]->ChecksCollectivePreflight());
+    CHECK(aliases[k]->ChecksCollectivePreflight());
+    CHECK(full->ChecksCollectivePreflight());
+    CHECK(part->SharesResource(*aliases[k]));
+    const auto lease = full->Reserve(73);
+    CHECK_THROWS(aliases[0]->Reserve(73));
+    CHECK_NOTHROW(aliases[k]->Reserve(73));
 }
 
 TEST_CASE("Communication context agrees its immutable safety policy before preparing routes")

@@ -4,13 +4,13 @@
 #include "Geom/Transition/NativeMeshTransition.hpp"
 #include "Geom/Transition/NativeMeshAssembler.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
-#include "Geom/Setup/ControlRanks.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
 #include "Geom/Setup/MeshPhases.hpp"
 #include "Geom/Setup/MeshPulls.hpp"
 #include "Geom/Setup/PartitionCounts.hpp"
 #include "Geom/Setup/PartitionRows.hpp"
 #include "Geom/Transition/NodeSupports.hpp"
-#include "Geom/Setup/GroupDescriptions.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Connectivity/NativePeriodicMatch.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
@@ -1412,7 +1412,7 @@ namespace DNDS::Geom
     {
         OwnedMove::Batch batch{control, std::move(context), moves.size(), {}};
         std::vector<size_t> local;
-        std::vector<Setup::GroupDescription> descriptions;
+        std::vector<MPI::GroupDescription> descriptions;
         MPI::LocalStage(control, [&]
                         {
             descriptions.resize(moves.size());
@@ -1423,12 +1423,12 @@ namespace DNDS::Geom
                     auto &m=*moves[k];
                     m.Describe();
                     m.slot = k;
-                    m.controlRanks = Setup::ControlRanks(m.mpi.comm,m.mpi.size,control.comm);
+                    m.controlRanks = MPI::ControlRanks(m.mpi.comm,m.mpi.size,control.comm);
                     batch.members.push_back(&m);
                     m.schedule += !m.source.communication || m.source.communication->ChecksCollectivePreflight() ? "/checked" : "/local";
                     descriptions[k]={m.mpi.size,m.mpi.rank==0,std::move(m.schedule)};
                 } });
-        Setup::AgreeGroupDescriptions(control, descriptions);
+        MPI::AgreeGroupDescriptions(control, descriptions);
         MeshTransitionDetail::CompleteNodeSupports(batch, moves.size());
         std::array<int, 2> limits{};
         MPI::LocalStage(control, [&]

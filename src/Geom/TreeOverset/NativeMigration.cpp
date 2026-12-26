@@ -1,6 +1,6 @@
 #include "NativeMigration.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
-#include "Geom/Setup/ControlRanks.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -41,7 +41,7 @@ namespace DNDS::Geom::TreeOverset
             const auto domain = source->getMPI();
             local[2*i]=domain.rank+1;
             local[2*i+1]=domain.size;
-            translated = Setup::ControlRanks(domain.comm, domain.size, mpi.comm);
+            translated = MPI::ControlRanks(domain.comm, domain.size, mpi.comm);
                 } });
             Setup::AgreeControl(coupling, description);
             if (!width)

@@ -1,5 +1,5 @@
 #include "Cauchy/Geometry/GeometryRedistribution.hpp"
-#include "Geom/Setup/GroupDescriptions.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 
 namespace DNDS::Cauchy
@@ -34,7 +34,7 @@ namespace DNDS::Cauchy
         using Transition = Geom::PreparedMeshTransition;
         auto result = std::make_unique<Data>();
         std::vector<std::optional<Transition::Request>> meshRequests;
-        std::vector<Geom::Setup::GroupDescription> descriptions;
+        std::vector<MPI::GroupDescription> descriptions;
         const std::vector<Geom::CompanionEntry> fields;
         std::vector<size_t> local;
         int any = 0;
@@ -67,7 +67,7 @@ namespace DNDS::Cauchy
                 handle=std::make_unique<Geom::MeshTransitionHandle>(source.UnstructuredOwner());
                 meshRequests[k].emplace(Transition::Request{*handle,std::get<Geom::ReorderInput>(input),fields,ghostLayers});
             } });
-        Geom::Setup::AgreeGroupDescriptions(mpi, descriptions);
+        MPI::AgreeGroupDescriptions(mpi, descriptions);
         if (MPI::AllreduceValue<MPI::Reduction::Max>(any, mpi.comm))
             result->unstructured.emplace(Transition::PrepareBatch(control, meshRequests));
 

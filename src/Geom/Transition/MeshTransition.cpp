@@ -1,4 +1,4 @@
-#include "Geom/Setup/GroupDescriptions.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
 #include "Geom/Transition/CompanionRows.hpp"
@@ -222,7 +222,7 @@ namespace DNDS::Geom
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{&width, 1}, control.comm);
         Batch batch;
         auto &results = batch._slots;
-        std::vector<Setup::GroupDescription> descriptions;
+        std::vector<MPI::GroupDescription> descriptions;
         std::vector<ReorderPlan> plans;
         std::vector<size_t> local;
         std::vector<std::optional<NativeOwnedMeshData>> captures;
@@ -312,7 +312,7 @@ namespace DNDS::Geom
                 }
                 if(checkpoint) checkpoint("cloned");
             } });
-        Setup::AgreeGroupDescriptions(control, descriptions);
+        MPI::AgreeGroupDescriptions(control, descriptions);
         auto retained = NativeMeshTransition::MoveCaptured(control, context, moves);
         moves.clear();
         captures.clear();
@@ -404,7 +404,7 @@ namespace DNDS::Geom
                     schedule[1]=1;
                 }
             } });
-        Setup::AgreeGroupDescriptions(control, descriptions);
+        MPI::AgreeGroupDescriptions(control, descriptions);
         MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, control.comm);
         if (schedule[0])
             PrepareHostRows(control, context, columns);
