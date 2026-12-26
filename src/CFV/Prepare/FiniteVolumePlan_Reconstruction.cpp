@@ -1,9 +1,13 @@
 #include "CFV/Detail/ReconstructionData.hpp"
+#include "CFV/Detail/ReconstructionPreparation.hpp"
+#include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Transition/ReconstructionMigration.hpp"
 #include "CFV/Math/ReconstructionMatrixAccess.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
 #include "DNDS/Core/OMP.hpp"
 
 namespace DNDS::CFV
@@ -81,41 +85,39 @@ namespace DNDS::CFV
                     boundaryWeight = width++;
             }
         };
-    }
 
-    VariationalReconstructionPlan VariationalReconstructionPlan::ConstructRecCoeff(FiniteVolumePlan metrics, ReconstructionSettings settings,
-                                                                                   ReconstructionCapabilities capabilities,
-                                                                                   Diagnostics::SetupProgress progress,
-                                                                                   bool packRawMatricesOnHost)
-    {
-        if (metrics.IsCartesian())
-            return ConstructCartesianRecCoeff(std::move(metrics), std::move(settings), capabilities, std::move(progress), packRawMatricesOnHost);
-        return ConstructRecCoeffImpl(std::move(metrics), std::move(settings), capabilities, std::move(progress), packRawMatricesOnHost, {});
-    }
-    VariationalReconstructionPlan VariationalReconstructionPlan::ConstructRecCoeffImpl(FiniteVolumePlan metrics, ReconstructionSettings settings,
-                                                                                       ReconstructionCapabilities capabilities, Diagnostics::SetupProgress progress, bool packRawMatricesOnHost,
-                                                                                       std::unique_ptr<Detail::ReconstructionMigration> migration)
-    {
-        auto completeStage = progress.Stage("VR/complete");
-        auto geometry = metrics._data;
-        // Capability differences change payload construction and diagnostics
-        // collectives. This is required protocol agreement, not optional safety.
-        const auto &storage = settings.storage;
-        const bool imported = bool(migration);
-        const bool inheritedDiagnostics = imported && migration->aggregateDiagnostics.has_value();
-        const bool packB = storage.PackedRawB() && (migration ? migration->floats.count("rawMatrixB32") != 0 : packRawMatricesOnHost);
-        const bool packInverse = storage.PackedInverse() && (migration ? migration->floats.count("localInverse32") != 0 : packRawMatricesOnHost);
-        const auto table = [&](const char *name, const R::RowLayout &layout, R::AllocationOptions allocation = {})
-        { return imported ? migration->Take<real>(name) : R::Array<real>(layout, R::Device::Host(), allocation); };
-        const auto floatTable = [&](const char *name, const R::RowLayout &layout)
-        { return imported ? migration->Take<float>(name) : R::Array<float>(layout, R::Device::Host(), storage.Allocation()); };
-        const int mode = capabilities.Mask() | (int(packB) << 5) | (int(packInverse) << 6);
-        int modes[]{mode, -mode};
-        MPI_Allreduce(MPI_IN_PLACE, modes, 2, MPI_INT, MPI_MIN, geometry->communication->Communicator());
-        DNDS_check_throw_info(modes[0] == -modes[1], "VR preparation capabilities differ between ranks");
-        std::shared_ptr<Detail::ReconstructionData> data;
-        geometry->communication->LocalStage([&]
-                                            {
+        using Input = Detail::ReconstructionPreparation::Input;
+        struct PreparationMode
+        {
+            bool packB, packInverse;
+            int mask;
+
+            PreparationMode(const Input &input, const Detail::ReconstructionMigration *migration)
+                : packB(input.settings.storage.PackedRawB() &&
+                        (migration ? migration->floats.count("rawMatrixB32") != 0 : input.packRawMatricesOnHost)),
+                  packInverse(input.settings.storage.PackedInverse() &&
+                              (migration ? migration->floats.count("localInverse32") != 0 : input.packRawMatricesOnHost)),
+                  mask(input.capabilities.Mask() | (int(packB) << 5) | (int(packInverse) << 6)) {}
+        };
+
+        // All leases and full-order scratch retire before face basis setup.
+        // This phase is local even when it adopts previously migrated tables.
+        std::shared_ptr<Detail::ReconstructionData> Assemble(
+            const Input &input, const std::shared_ptr<const Detail::FiniteVolumeData> &geometry,
+            const PreparationMode &mode, Detail::ReconstructionMigration *migration)
+        {
+            const auto &metrics = input.metrics;
+            const auto &settings = input.settings;
+            const auto &storage = settings.storage;
+            const auto &progress = input.progress;
+            const auto capabilities = input.capabilities;
+            const bool imported = bool(migration);
+            const bool inheritedDiagnostics = imported && migration->aggregateDiagnostics.has_value();
+            const bool packB = mode.packB, packInverse = mode.packInverse;
+            const auto table = [&](const char *name, const R::RowLayout &layout, R::AllocationOptions allocation = {})
+            { return imported ? migration->Take<real>(name) : R::Array<real>(layout, R::Device::Host(), allocation); };
+            const auto floatTable = [&](const char *name, const R::RowLayout &layout)
+            { return imported ? migration->Take<float>(name) : R::Array<float>(layout, R::Device::Host(), storage.Allocation()); };
             metrics.Validate();
             DNDS_check_throw_info(!metrics.IsCartesian(), "Cartesian VR template operators are not implemented yet");
             settings.Validate();
@@ -128,7 +130,7 @@ namespace DNDS::CFV
             const auto mesh = meshRead.HostView();
             const auto topologyRead = metrics.AcquireTopologyRead();
             const auto topology = topologyRead.View();
-            data = std::make_shared<Detail::ReconstructionData>(metrics, settings, capabilities);
+            auto data = std::make_shared<Detail::ReconstructionData>(metrics, settings, capabilities);
             const bool needInverse = capabilities.sweeps || capabilities.localPreconditioner || capabilities.inverseDiagnostics;
             data->workPartition.emplace(metrics.CellWorkPartition());
             const auto *eligible = metrics.OversetRows();
@@ -178,9 +180,9 @@ namespace DNDS::CFV
             std::vector<uint8_t> active(size_t(nFace), 0); // local faces only
             index incidences = 0, boundaryCount = 0;
             {
-            auto countStage = progress.Stage("VR/count-prefix");
-            OMP::ForSetupRows(0, nCell, [&](index iCell)
-            {
+                auto countStage = progress.Stage("VR/count-prefix");
+                OMP::ForSetupRows(0, nCell, [&](index iCell)
+                                  {
                 const auto faces = topology.CellFaces(iCell);
                 index boundaries = 0;
                 for (index slot = 0; slot < faces.size(); ++slot)
@@ -189,18 +191,17 @@ namespace DNDS::CFV
                     if (topology.CellFaceOther(iCell, iFace, rowsize(slot)) == UnInitIndex)
                         boundaries = IndexBounds::Add<LocalIndex>(boundaries, faceOffset(iFace + 1, 0) - faceOffset(iFace, 0), "CFV boundary points per cell");
                 }
-                boundaryCounts[size_t(iCell)] = boundaries;
-            });
-            incidences = offsets(nCell, 0);
-            boundaryCount = OMP::ExclusivePrefixRows<LocalIndex>(
-                nCell, [&](index row) noexcept { return boundaryCounts[size_t(row)]; },
-                [](index, index) noexcept {}, "CFV reconstruction boundary point offsets");
-            OMP::ForSetupRows(0, nFace, [&](index iFace)
-            {
+                boundaryCounts[size_t(iCell)] = boundaries; });
+                incidences = offsets(nCell, 0);
+                boundaryCount = OMP::ExclusivePrefixRows<LocalIndex>(
+                    nCell, [&](index row) noexcept
+                    { return boundaryCounts[size_t(row)]; },
+                    [](index, index) noexcept {}, "CFV reconstruction boundary point offsets");
+                OMP::ForSetupRows(0, nFace, [&](index iFace)
+                                  {
                 const auto parents = topology.FaceCells(iFace);
                 active[size_t(iFace)] = (parents[0] >= 0 && parents[0] < nCell) ||
-                                        (parents[1] >= 0 && parents[1] < nCell);
-            });
+                                        (parents[1] >= 0 && parents[1] < nCell); });
             }
             data->Unstructured().moments = table("moments", R::RowLayout::Dense(mesh.NumCellProc(), n + 1));
             data->Unstructured().moments.SetName("CFV/quadrature/cellMoments", DNDS_ALLOCATION_SITE());
@@ -314,16 +315,16 @@ namespace DNDS::CFV
             auto momentWrite = data->Unstructured().moments.Write();
             const auto moment = momentWrite.View<R::TableRows>();
             const bool needHalfBoxes = !imported && faceSystem.width &&
-                settings.functional.scaleType == ReconstructionFunctionalSettings::LengthScale::MeanAACBB;
+                                       settings.functional.scaleType == ReconstructionFunctionalSettings::LengthScale::MeanAACBB;
             R::Array<real> halfBoxStorage(R::RowLayout::Dense(needHalfBoxes ? mesh.NumCellProc() : 0, 3));
             halfBoxStorage.SetName("CFV/setup/halfBoxes", DNDS_ALLOCATION_SITE());
             data->preparationRuntimeScratchBytes += halfBoxStorage.Storage().Bytes();
             auto halfBoxWrite = halfBoxStorage.Write();
             const auto halfBoxes = halfBoxWrite.View<R::FixedRows<3>>();
             {
-            auto setupStage = progress.Stage("VR/moments");
-            OMP::ForSetupRows(imported ? nCell : 0, mesh.NumCellProc(), [&](index iCell)
-            {
+                auto setupStage = progress.Stage("VR/moments");
+                OMP::ForSetupRows(imported ? nCell : 0, mesh.NumCellProc(), [&](index iCell)
+                                  {
                 SmallMatrix full;
                 tSmallCoords coords;
                 std::fill(moment[iCell].begin(), moment[iCell].end(), 0.);
@@ -343,8 +344,7 @@ namespace DNDS::CFV
                     for (int j = 0; j <= n; ++j) moment(iCell, j) += full(0, j) * weight;
                 }
                 const real volume = moment(iCell, 0);
-                for (int j = 0; j <= n; ++j) moment(iCell, j) /= volume;
-            });
+                for (int j = 0; j <= n; ++j) moment(iCell, j) /= volume; });
             }
             OptionalTableWriter systemWrite(systems);
             const auto system = systemWrite.values;
@@ -363,9 +363,9 @@ namespace DNDS::CFV
                 }
             };
             {
-            auto setupStage = progress.Stage("VR/face-systems");
-            OMP::ForSetupRows(0, nFace, [&](index iFace)
-            {
+                auto setupStage = progress.Stage("VR/face-systems");
+                OMP::ForSetupRows(0, nFace, [&](index iFace)
+                                  {
                 if (imported || !active[size_t(iFace)]) return;
                 if (!faceSystem.width) return;
                 SmallMatrix left, right, weighted, aL, aR, bLR, secondaryL, secondaryR;
@@ -486,8 +486,7 @@ namespace DNDS::CFV
                     scaleSecondary(iR, secondaryR);
                     Eigen::Map<Matrix>(system[iFace].data() + faceSystem.secondary, n, n) = secondaryL;
                     Eigen::Map<Matrix>(system[iFace].data() + faceSystem.secondary + n * n, n, n) = secondaryR;
-                }
-            });
+                } });
             }
             auto facesWrite = data->Unstructured().faces.Write();
             auto bOffsetsWrite = data->Unstructured().boundaryOffsets.Write(), bPointsWrite = data->Unstructured().boundaryPoints.Write();
@@ -497,10 +496,10 @@ namespace DNDS::CFV
             const auto bPoints = bPointsWrite.View<R::FixedRows<4>>();
             const auto matrices = matrixWrite.values, vectors = vectorWrite.values, secondaries = secondaryWrite.values, injections = injectionWrite.values;
             {
-            auto prefixStage = progress.Stage("VR/prefix");
-            std::vector<index> entryBoundaryCounts(static_cast<size_t>(incidences));
-            OMP::ForSetupRows(0, nCell, [&](index iCell)
-            {
+                auto prefixStage = progress.Stage("VR/prefix");
+                std::vector<index> entryBoundaryCounts(static_cast<size_t>(incidences));
+                OMP::ForSetupRows(0, nCell, [&](index iCell)
+                                  {
                 index iEntry = offsets(iCell, 0);
                 const auto c2f = topology.CellFaces(iCell);
                 for (index slot = 0; slot < c2f.size(); ++slot, ++iEntry)
@@ -510,21 +509,22 @@ namespace DNDS::CFV
                         topology.CellFaceOther(iCell, iFace, rowsize(slot)) == UnInitIndex
                             ? faceOffset(iFace + 1, 0) - faceOffset(iFace, 0)
                             : 0;
-                }
-            });
-            const index publishedBoundaryCount = OMP::ExclusivePrefixRows(
-                incidences, [&](index row) noexcept { return entryBoundaryCounts[size_t(row)]; },
-                [&](index row, index value) noexcept { bOffsets(row, 0) = value; });
-            DNDS_check_throw_info(publishedBoundaryCount == boundaryCount, "VR setup incidence count changed");
+                } });
+                const index publishedBoundaryCount = OMP::ExclusivePrefixRows(
+                    incidences, [&](index row) noexcept
+                    { return entryBoundaryCounts[size_t(row)]; },
+                    [&](index row, index value) noexcept
+                    { bOffsets(row, 0) = value; });
+                DNDS_check_throw_info(publishedBoundaryCount == boundaryCount, "VR setup incidence count changed");
             }
             OptionalTableWriter conditionsWrite(data->Unstructured().inverseConditions);
             const auto conditions = conditionsWrite.values;
             data->inverseDiagnostics.cells = nCell;
             {
-            auto setupStage = progress.Stage("VR/SVD-matrices");
-            const auto boundaryFlags = metrics.BoundaryFlags();
-            OMP::ForSetupRows(0, nCell, [&](index iCell)
-            {
+                auto setupStage = progress.Stage("VR/SVD-matrices");
+                const auto boundaryFlags = metrics.BoundaryFlags();
+                OMP::ForSetupRows(0, nCell, [&](index iCell)
+                                  {
                 // Setup scratch and Eigen decompositions belong to this cell.
                 SmallMatrix A, inverse, left, rawMatrixScratch(n, n);
                 Eigen::VectorXd rawVectorScratch(n);
@@ -682,8 +682,7 @@ namespace DNDS::CFV
                             bPoints(iBoundary, 0) = iCell, bPoints(iBoundary, 1) = iFace;
                             bPoints(iBoundary, 2) = iQ - faceOffset(iFace, 0), bPoints(iBoundary, 3) = iQ;
                         }
-                }
-            });
+                } });
             }
             DNDS_check_throw_info(std::find(inverseSymmetry.begin(), inverseSymmetry.end(), uint8_t(0)) == inverseSymmetry.end(),
                                   "local VR inverse is not symmetric to the packed-storage tolerance; full storage is required");
@@ -707,33 +706,174 @@ namespace DNDS::CFV
                         summary.maxCondition = condition;
                         summary.maxConditionCell = original(iCell, 0);
                     }
-                } });
-        // The matrix assembly's full derivative scratch and mutable moments
-        // leases are gone. Hot sampling prepares only its requested rows and
-        // never retains the full-order setup matrices.
+                }
+            return data;
+        }
+
+        // Only owned-cell scalars cross the controller. Pack the four
+        // counters and rank histogram into the same integer sum. The winning
+        // original cell ID depends on the maximum condition number.
+        class InverseSummaries
+        {
+            using Summary = ReconstructionInverseDiagnostics;
+            static constexpr size_t width = 4 + std::tuple_size_v<decltype(Summary::rankCounts)>;
+            std::vector<Summary *> _local;
+            std::vector<index> _counts, _winners;
+            std::vector<real> _conditions;
+
+        public:
+            void Prepare(size_t size)
+            {
+                DNDS_check_throw_info(size <= size_t(INT_MAX) / width, "too many VR inverse diagnostic slots");
+                _local.resize(size);
+                _counts.resize(size * width);
+                _winners.resize(size, INT64_MAX);
+                _conditions.resize(size);
+            }
+            void Add(size_t slot, Summary &summary)
+            {
+                _local[slot] = &summary;
+                auto *counts = _counts.data() + slot * width;
+                counts[0] = summary.cells;
+                counts[1] = summary.filteredCells;
+                counts[2] = summary.discardedModes;
+                counts[3] = summary.rankZeroCells;
+                std::copy(summary.rankCounts.begin(), summary.rankCounts.end(), counts + 4);
+                _conditions[slot] = summary.maxCondition;
+            }
+            void Reduce(MPI_Comm comm)
+            {
+                if (_local.empty())
+                    return;
+                MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{_counts.data(), _counts.size()}, comm);
+                MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{_conditions.data(), _conditions.size()}, comm);
+                for (size_t i = 0; i < _local.size(); ++i)
+                    if (const auto *s = _local[i]; s && s->maxCondition == _conditions[i] && s->maxConditionCell != UnInitIndex)
+                        _winners[i] = s->maxConditionCell;
+                MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<index>{_winners.data(), _winners.size()}, comm);
+                for (size_t i = 0; i < _local.size(); ++i)
+                    if (auto *s = _local[i])
+                    {
+                        const auto *counts = _counts.data() + i * width;
+                        *s = {counts[0], counts[1], counts[2], counts[3], _conditions[i], _winners[i] == INT64_MAX ? UnInitIndex : _winners[i], {}};
+                        std::copy_n(counts + 4, s->rankCounts.size(), s->rankCounts.begin());
+                    }
+            }
+        };
+    }
+
+    VariationalReconstructionPlan VariationalReconstructionPlan::ConstructRecCoeff(FiniteVolumePlan metrics, ReconstructionSettings settings,
+                                                                                   ReconstructionCapabilities capabilities,
+                                                                                   Diagnostics::SetupProgress progress,
+                                                                                   bool packRawMatricesOnHost)
+    {
+        if (metrics.IsCartesian())
+            return ConstructCartesianRecCoeff(std::move(metrics), std::move(settings), capabilities, std::move(progress), packRawMatricesOnHost);
+        return ConstructRecCoeffImpl(std::move(metrics), std::move(settings), capabilities, std::move(progress), packRawMatricesOnHost, {});
+    }
+    VariationalReconstructionPlan VariationalReconstructionPlan::ConstructRecCoeffImpl(FiniteVolumePlan metrics, ReconstructionSettings settings,
+                                                                                       ReconstructionCapabilities capabilities, Diagnostics::SetupProgress progress, bool packRawMatricesOnHost,
+                                                                                       std::unique_ptr<Detail::ReconstructionMigration> migration)
+    {
+        auto completeStage = progress.Stage("VR/complete");
+        const auto geometry = metrics._data;
+        const Input input{metrics, settings, capabilities, progress, packRawMatricesOnHost};
+        const PreparationMode mode(input, migration.get());
+        int modes[]{mode.mask, -mode.mask};
+        MPI_Allreduce(MPI_IN_PLACE, modes, 2, MPI_INT, MPI_MIN, geometry->communication->Communicator());
+        DNDS_check_throw_info(modes[0] == -modes[1], "VR preparation capabilities differ between ranks");
+        std::shared_ptr<Detail::ReconstructionData> data;
+        geometry->communication->LocalStage([&]
+                                            { data = Assemble(input, geometry, mode, migration.get()); });
+        InverseSummaries summaries;
         {
             auto setupStage = progress.Stage("VR/face-basis");
             geometry->communication->LocalStage([&]
-                                                { Detail::PrepareFaceBasis(*data, *geometry); });
+                                                {
+                Detail::PrepareFaceBasis(*data, *geometry);
+                if (migration && migration->aggregateDiagnostics)
+                    data->inverseDiagnostics = *migration->aggregateDiagnostics;
+                else if (capabilities.inverseDiagnostics)
+                {
+                    summaries.Prepare(1);
+                    summaries.Add(0, data->inverseDiagnostics);
+                } });
         }
-        if (inheritedDiagnostics)
-            data->inverseDiagnostics = *migration->aggregateDiagnostics;
-        else if (capabilities.inverseDiagnostics)
-        {
-            auto &summary = data->inverseDiagnostics;
-            index local[]{summary.cells, summary.filteredCells, summary.discardedModes, summary.rankZeroCells}, global[4]{};
-            MPI::Allreduce(local, global, 4, DNDS_MPI_INDEX, MPI_SUM, geometry->Unstructured().mesh->getMPI().comm);
-            real condition = 0;
-            MPI::Allreduce(&summary.maxCondition, &condition, 1, DNDS_MPI_REAL, MPI_MAX, geometry->Unstructured().mesh->getMPI().comm);
-            const index localCell = summary.maxCondition == condition && summary.maxConditionCell != UnInitIndex ? summary.maxConditionCell : INT64_MAX;
-            index globalCell = INT64_MAX;
-            MPI::Allreduce(&localCell, &globalCell, 1, DNDS_MPI_INDEX, MPI_MIN, geometry->Unstructured().mesh->getMPI().comm);
-            if (globalCell == INT64_MAX)
-                globalCell = UnInitIndex;
-            std::array<index, 20> ranks{};
-            MPI::Allreduce(summary.rankCounts.data(), ranks.data(), int(ranks.size()), DNDS_MPI_INDEX, MPI_SUM, geometry->Unstructured().mesh->getMPI().comm);
-            summary = {global[0], global[1], global[2], global[3], condition, globalCell, ranks};
-        }
+        summaries.Reduce(geometry->Unstructured().mesh->getMPI().comm);
         return VariationalReconstructionPlan(std::move(data));
+    }
+
+    std::vector<std::optional<VariationalReconstructionPlan>> Detail::ReconstructionPreparation::Build(
+        const MPIInfo &control, const std::vector<std::optional<Input>> &slots)
+    {
+        const int n = slots.size() <= size_t(INT_MAX / 4) ? int(slots.size()) : -1;
+        std::array<int, 4> extent{n, -n, 1, 1};
+        for (const auto &slot : slots)
+            if (slot)
+            {
+                extent[2] = 0;
+                if (slot->capabilities.inverseDiagnostics)
+                    extent[3] = 0;
+            }
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
+        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "inconsistent VR preparation slot count");
+
+        std::vector<std::optional<VariationalReconstructionPlan>> result;
+        std::vector<std::shared_ptr<ReconstructionData>> data;
+        std::vector<std::optional<PreparationMode>> modes;
+        std::vector<MPI::GroupDescription> groups;
+        InverseSummaries summaries;
+        MPI::LocalStage(control, [&]
+                        {
+            result.resize(slots.size());
+            if (extent[2]) return;
+            data.resize(slots.size());
+            modes.resize(slots.size());
+            groups.resize(slots.size());
+            if (!extent[3]) summaries.Prepare(slots.size());
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (const auto &input = slots[i])
+                {
+                    const auto &metrics = input->metrics;
+                    metrics.Validate();
+                    DNDS_check_throw_info(!metrics.IsCartesian() && (!input->rebuild ||
+                        (!input->rebuild->IsCartesian() && input->rebuild->Mesh().DestinationMesh() == metrics.MeshOwner())),
+                        "grouped VR requires the prepared unstructured destination");
+                    const MPIInfo group(metrics.Communicator());
+                    const auto &mode = modes[i].emplace(*input, nullptr);
+                    auto &g = groups[i];
+                    g.members = group.size;
+                    g.leader = group.rank == 0;
+                    g.bytes = std::to_string(mode.mask) + (input->rebuild ? "/rebuild" : "/fresh");
+                    for (const int rank : MPI::ControlRanks(group.comm, group.size, control.comm))
+                        g.bytes += "/" + std::to_string(rank);
+                } }, "invalid unstructured VR inputs on another rank");
+        if (extent[2])
+            return result;
+        MPI::AgreeGroupDescriptions(control, groups);
+        MPI::LocalStage(control, [&]
+                        {
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (const auto &input = slots[i])
+                {
+                    const auto started = MPI_Wtime();
+                    auto completeStage = input->progress.Stage("VR/complete");
+                    if (input->rebuild)
+                        input->rebuild->Record("CFV/VR/operators", 0, false, "operator rebuild policy");
+                    const auto &geometry = input->metrics._data;
+                    data[i] = Assemble(*input, geometry, *modes[i], nullptr);
+                    {
+                        auto setupStage = input->progress.Stage("VR/face-basis");
+                        PrepareFaceBasis(*data[i], *geometry);
+                    }
+                    if (input->capabilities.inverseDiagnostics)
+                        summaries.Add(i, data[i]->inverseDiagnostics);
+                    if (input->seconds) *input->seconds += MPI_Wtime() - started;
+                } }, "unstructured VR assembly failed on another rank");
+        summaries.Reduce(control.comm);
+        for (size_t i = 0; i < data.size(); ++i)
+            if (data[i])
+                result[i].emplace(VariationalReconstructionPlan(std::move(data[i])));
+        return result;
     }
 }

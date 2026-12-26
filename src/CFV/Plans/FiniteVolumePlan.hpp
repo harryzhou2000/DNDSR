@@ -123,6 +123,8 @@ namespace DNDS::CFV
 
     namespace Detail
     {
+        class CellSmoothScalePreparation;
+        class ReconstructionPreparation;
         struct FiniteVolumeData;
         struct FiniteVolumeReadData;
         struct FiniteVolumeTopologyReadData;
@@ -345,10 +347,14 @@ namespace DNDS::CFV
         friend class GradientPlan;
         friend class ReconstructionBasisRead;
         friend class PolynomialSamplingPlan;
+        friend class Detail::CellSmoothScalePreparation;
+        friend class Detail::ReconstructionPreparation;
         static void PrepareCellQuadratures(Detail::FiniteVolumeData &, const std::vector<CellQuadratureRequest> &, index firstCell = 0);
         static FiniteVolumePlan CartesianPlan(std::shared_ptr<Detail::FiniteVolumeData>);
         static FiniteVolumePlan ConstructMetricsImpl(ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions,
                                                      const FiniteVolumePlan *, DerivedDataTransfer *);
+        static std::shared_ptr<Detail::FiniteVolumeData> ConstructMetricsData(
+            ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions, const FiniteVolumePlan *, DerivedDataTransfer *, bool grouped);
         FiniteVolumePlan PlacedReconstructionGeometry(Runtime::Device, Runtime::ExecutionContext,
                                                       bool full, bool centers, bool facePrefix, bool mirror) const;
 
@@ -788,6 +794,7 @@ namespace DNDS::CFV
     /// storage. CPU kernels consume explicit arrays; no legacy VR owner exists.
     class VariationalReconstructionPlan
     {
+        friend class Detail::ReconstructionPreparation;
         friend class PolynomialSamplingPlan;
         friend class CellPolynomialSampling;
         friend class ReconstructionAMGPlan;

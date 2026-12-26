@@ -154,6 +154,10 @@ namespace DNDS::Geom
         /// Use an explicit congruent context and its immutable safety policy.
         /// Mapping/epoch and peer order are retained, not rediscovered.
         Runtime::RowTransferPlan BuildRowTransferPlan(std::shared_ptr<Runtime::CommunicationContext> context) const;
+        /// Local description for grouped setup. The caller must enforce one
+        /// entity kind per slot and admit the result through KnownGroups.
+        /// Peer IDs are ranks in the congruent entity-space communicator.
+        Runtime::RowTransferPlan::KnownRows DescribeRowTransfer(const Runtime::CommunicationContext &context) const;
     };
 
     class EntitySpace::NumberingRead

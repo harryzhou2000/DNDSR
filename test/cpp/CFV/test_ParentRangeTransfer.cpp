@@ -3,6 +3,7 @@
 #include "CFV/Transition/ParentRangeTransfer.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Plans/CellPolynomialSampling.hpp"
+#include "CFV/Detail/CellSmoothScale.hpp"
 #include "DNDS/Runtime/Storage/AllocationDiagnostics.hpp"
 #include "ReconstructionFixture.hpp"
 #include <set>
@@ -152,6 +153,23 @@ TEST_CASE("Parent range migration rejects a malformed prefix collectively")
     CHECK_NOTHROW(DNDS::CFV::ParentRangeTransfer(route, {0, 0, 2}));
 }
 
+// The batched route uses nonblocking counts. A second single-mesh
+// BuildRowTransferPlan for wall flags would issue a blocking Alltoall.
+static MPI_Comm wallControl = MPI_COMM_NULL;
+static int wallRounds = 0, blockingRoutes = 0;
+extern "C" int MPI_Alltoall(const void *in, int n, MPI_Datatype type, void *out, int m, MPI_Datatype result, MPI_Comm comm)
+{
+    if (wallControl != MPI_COMM_NULL && n == 1 && m == 1 && type == MPI_INT && result == MPI_INT)
+        ++blockingRoutes;
+    return PMPI_Alltoall(in, n, type, out, m, result, comm);
+}
+extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm, MPI_Request *request)
+{
+    if (comm == wallControl && count == 1 && type == MPI_INT && op == MPI_MIN && in == MPI_IN_PLACE)
+        ++wallRounds;
+    return PMPI_Iallreduce(in, out, count, type, op, comm, request);
+}
+
 TEST_CASE("FV migration matches cold full-local wall geometry and shares sampling prefixes")
 {
     namespace F = DNDS::CFV;
@@ -203,6 +221,67 @@ TEST_CASE("FV migration matches cold full-local wall geometry and shares samplin
             compare(moved.WallDistance()->CellMeans(), cold.WallDistance()->CellMeans());
             CHECK(moved.WallDistance()->CellOffsets().Identity() == moved.VolumeQuadrature(3).Offsets().Identity());
             CHECK(moved.WallDistance()->FaceOffsets().Identity() == moved.FaceOffsets().Identity());
+            if (policy == F::DerivedDataPolicy::Rebuild)
+            {
+                using Preparation = F::Detail::CellSmoothScalePreparation;
+                R::CommunicationContext control(mpi.comm);
+                R::EagerEngine engine;
+                const auto communication = engine.CreateCPUStream();
+                const auto check = [&](const F::FiniteVolumePlan &actual, const F::FiniteVolumePlan &expected)
+                {
+                    REQUIRE(actual.WallDistance());
+                    const auto &a = *actual.WallDistance(), &b = *expected.WallDistance();
+                    compare(a.CellValues(), b.CellValues());
+                    compare(a.FaceValues(), b.FaceValues());
+                    compare(a.CellMeans(), b.CellMeans());
+                    CHECK(a.CellOffsets().Identity() == actual.VolumeQuadrature(3).Offsets().Identity());
+                    CHECK(a.FaceOffsets().Identity() == actual.FaceOffsets().Identity());
+                    const auto x = a.FirstLayerCells().Read(), y = b.FirstLayerCells().Read();
+                    REQUIRE(x.View().RowCount() == y.View().RowCount());
+                    for (I i = 0; i < x.View().RowCount(); ++i)
+                    {
+                        CHECK(x.View()(i, 0).cell == y.View()(i, 0).cell);
+                        CHECK(x.View()(i, 0).distance == y.View()(i, 0).distance);
+                    }
+                };
+                auto flagsOnly = options;
+                flagsOnly.nIterCellSmoothScale = 0;
+                flagsOnly.collectivePreflight = false;
+                if (mpi.size > 1 && !center)
+                {
+                    // The binding protocol still checks flags if mesh
+                    // preflight is disabled. Failed candidates stay private.
+                    auto invalid = flagsOnly;
+                    invalid.wallDistance->replaceFirstLayerSamples = mpi.rank != 0;
+                    std::vector<std::optional<Preparation>> bad(1);
+                    bad[0].emplace(mesh, invalid);
+                    CHECK_THROWS(Preparation::Finalize(control, engine, communication, bad));
+                    CHECK_THROWS(std::move(*bad[0]).Release());
+                }
+                blockingRoutes = wallRounds = 0;
+                wallControl = control.Communicator();
+                std::vector<std::optional<Preparation>> slots(4);
+                slots[0].emplace(mesh, flagsOnly);
+                if (center)
+                {
+                    slots[2].emplace(source, transfer);
+                    slots[3].emplace(mesh, options);
+                }
+                const bool prepared = Preparation::Finalize(control, engine, communication, slots);
+                wallControl = MPI_COMM_NULL;
+                REQUIRE(prepared);
+                CHECK(blockingRoutes == 0);
+                CHECK(wallRounds == (center ? 2 : 1));
+                check(std::move(*slots[0]).Release(), source);
+                if (center)
+                    for (int slot : {2, 3})
+                    {
+                        const auto actual = std::move(*slots[slot]).Release();
+                        const auto &expected = slot == 2 ? cold : source;
+                        check(actual, expected);
+                        compare(actual.CellSmoothScaleFactors(), expected.CellSmoothScaleFactors());
+                    }
+            }
             uint64_t bytes = 0;
             for (const auto &record : transfer.Records())
                 if (record.migrated)

@@ -1,4 +1,5 @@
 #include "CFV/Plans/WallDistanceSamples.hpp"
+#include "CFV/Detail/CellSmoothScale.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 #include "Geom/Boundary/PreparedBoundaryQueries.hpp"
@@ -821,13 +822,10 @@ namespace DNDS::CFV
             }
             else return WallDistanceSamples(CartesianWallSamples(geometry, metric, options)); });
     }
-    R::ArrayPair<uint8_t> WallDistanceSamples::BuildFirstLayerMask(
-        Geom::UnstructuredMesh &mesh, std::shared_ptr<R::CommunicationContext> communication,
-        const std::function<bool(int)> &isWallZone)
+    R::ArrayPair<uint8_t> Detail::MarkFirstLayer(Geom::UnstructuredMesh &mesh, const std::function<bool(int)> &isWallZone)
     {
         R::ArrayPair<uint8_t> flags;
-        communication->LocalStage([&]
-                                  {
+        {
             auto access = mesh.AcquireRead(Geom::MeshReadRequirements::CellFlux());
             const auto view = access.HostView();
             flags.owned = R::Array<uint8_t>(R::RowLayout::Dense(view.NumCell(), 1));
@@ -838,10 +836,20 @@ namespace DNDS::CFV
             {
                 const auto faces = view.CellFaces(iCell);
                 marked(iCell, 0) = std::any_of(faces.begin(), faces.end(), [&](index iFace)
-                                              {
+                                               {
                     const auto zone = view.GetFaceZone(iFace);
                     return Geom::FaceIDIsExternalBC(zone) && isWallZone(zone); });
-            } });
+            }
+        }
+        return flags;
+    }
+    R::ArrayPair<uint8_t> WallDistanceSamples::BuildFirstLayerMask(
+        Geom::UnstructuredMesh &mesh, std::shared_ptr<R::CommunicationContext> communication,
+        const std::function<bool(int)> &isWallZone)
+    {
+        R::ArrayPair<uint8_t> flags;
+        communication->LocalStage([&]
+                                  { flags = Detail::MarkFirstLayer(mesh, isWallZone); });
         const auto route = mesh.Entities(Geom::EntityKind::Cell).BuildRowTransferPlan(communication);
         R::PayloadPlan(route, flags.owned.Layout(), flags.ghost.Layout(), R::ElementSchema::For<uint8_t>())
             .Bind(flags.owned, flags.ghost, R::TransferTransport::Direct,

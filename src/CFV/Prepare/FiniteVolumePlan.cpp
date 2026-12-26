@@ -1,5 +1,7 @@
 #include "DNDS/Algebra/DofHalo.hpp"
 #include "CFV/Detail/ReconstructionData.hpp"
+#include "CFV/Detail/CellSmoothScale.hpp"
+#include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Math/HardEigen.hpp"
@@ -68,22 +70,47 @@ namespace DNDS::CFV
                     DNDS_check_throw_info(std::isfinite(distance(q, 0)) && distance(q, 0) > 0, "invalid viscous distance");
                 } });
         }
-        void ConstructCellSmoothScale(const FiniteVolumePlan &plan, R::Array<real> &factors, int iterations)
+        bool NeedsFirstLayer(const FiniteVolumeMetricOptions &options)
         {
-            const auto communication = plan.Communication();
-            const index ownedCount = plan.NumCell(), localCount = plan.NumCellProc();
-            std::optional<FiniteVolumeTopologyRead> topology;
-            std::optional<FVField> scale;
+            return options.wallDistance && (options.wallDistance->replaceFirstLayerSamples || options.wallDistance->retainFirstLayer);
+        }
+
+        auto SelectWall(const WallDistanceOptions &wall)
+        {
+            return [&wall](int zone)
+            { return std::find(wall.wallZones.begin(), wall.wallZones.end(), zone) != wall.wallZones.end(); };
+        }
+
+        // Fresh and rebuilt geometry need only the completed wall flags.
+        // An imported cache can additionally move owned samples via transfer.
+        void ConstructWallSamples(Detail::FiniteVolumeData &data, OptionalRef<const R::ArrayPair<uint8_t>> flags,
+                                  const WallDistanceSamples *source = nullptr, DerivedDataTransfer *transfer = nullptr)
+        {
+            const auto &wall = data.options.wallDistance.value();
+            auto &geometry = data.Unstructured();
+            geometry.wallDistance.emplace(WallDistanceSamples::Construct(
+                geometry.mesh, wall.integrationOrder, wall.minimumDistance, flags, wall.firstLayerMethod,
+                wall.retainFirstLayer, wall.replaceFirstLayerSamples, wall.centerQuadratureSamples,
+                &geometry.cellQuadratures.at(wall.integrationOrder).PointLayout(),
+                wall.integrationOrder == data.faceIntOrder ? &geometry.faceOffsets : nullptr,
+                source, transfer));
+        }
+
+        struct CellScaleWork
+        {
+            const index ownedCount, localCount;
+            FiniteVolumeTopologyRead topology;
+            FVField scale;
             std::vector<real> next;
-            communication->LocalStage([&]
-                                      {
-                scale.emplace(plan.Space(), factors.Layout(), R::Device::Host());
-                next.resize(ownedCount);
-                topology.emplace(plan.AcquireTopologyRead());
-                const auto mesh = topology->View();
+
+            CellScaleWork(const FiniteVolumePlan &plan, R::Array<real> &factors)
+                : ownedCount(plan.NumCell()), localCount(plan.NumCellProc()), topology(plan.AcquireTopologyRead()),
+                  scale(plan.Space(), factors.Layout(), R::Device::Host()), next(ownedCount)
+            {
+                const auto mesh = topology.View();
                 const auto geometry = plan.AcquireRead();
                 const auto metric = geometry.HostView();
-                auto scaleWrite = scale->Owned().Write();
+                auto scaleWrite = scale.Owned().Write();
                 auto factorWrite = factors.Write();
                 const auto current = scaleWrite.View<R::FixedRows<1>>();
                 const auto initial = factorWrite.View<R::FixedRows<1>>();
@@ -93,52 +120,244 @@ namespace DNDS::CFV
                     for (const auto iFace : mesh.CellFaces(iCell))
                         area += metric.GetFaceArea(iFace);
                     const real h = metric.GetCellVol(iCell) / (area + verySmallReal);
-                    initial(iCell, 0) = current(iCell, 0) = h; }); });
-
-            const auto halo = plan.BindHalo(*scale);
-            const auto mesh = topology->View();
-            for (int pass = 0; pass < iterations; ++pass)
-            {
-                halo.Begin().Wait();
-                communication->LocalStage([&]
-                                          {
-                    {
-                        const auto ownedRead = scale->Owned().Read();
-                        const auto ghostRead = scale->Ghost().Read();
-                        const auto owned = ownedRead.View<R::FixedRows<1>>();
-                        const auto ghost = ghostRead.View<R::FixedRows<1>>();
-                        OMP::ForSetupRows(0, ownedCount, [&](index iCell)
-                                          {
-                            const auto faces = mesh.CellFaces(iCell);
-                            real sum = 0, count = 0;
-                            for (rowsize slot = 0; slot < faces.size(); ++slot)
-                            {
-                                const index iOther = mesh.CellFaceOther(iCell, faces[slot], slot);
-                                if (iOther == UnInitIndex)
-                                    continue;
-                                DNDS_check_throw_info(iOther >= 0 && iOther < localCount,
-                                                      "FV smoothing needs complete face-neighbor closure");
-                                sum += iOther < ownedCount ? owned(iOther, 0) : ghost(iOther - ownedCount, 0);
-                                ++count;
-                            }
-                            const real h = owned(iCell, 0);
-                            // Euler's min-filter with weight 1 for the cell and all its neighbors combined.
-                            next[iCell] = count ? std::min(h, (sum + count * h) / (2 * count)) : h; });
-                    }
-                    auto scaleWrite = scale->Owned().Write();
-                    const auto current = scaleWrite.View<R::FixedRows<1>>();
-                    OMP::ForSetupRows(0, ownedCount, [&](index iCell)
-                                      { current(iCell, 0) = next[iCell]; }); });
+                    initial(iCell, 0) = current(iCell, 0) = h; });
             }
-            communication->LocalStage([&]
+
+            void Filter()
+            {
+                const auto mesh = topology.View();
+                {
+                    const auto ownedRead = scale.Owned().Read();
+                    const auto ghostRead = scale.Ghost().Read();
+                    const auto owned = ownedRead.View<R::FixedRows<1>>();
+                    const auto ghost = ghostRead.View<R::FixedRows<1>>();
+                    OMP::ForSetupRows(0, ownedCount, [&](index iCell)
                                       {
-                const auto scaleRead = scale->Owned().Read();
+                        const auto faces = mesh.CellFaces(iCell);
+                        real sum = 0, count = 0;
+                        for (rowsize slot = 0; slot < faces.size(); ++slot)
+                        {
+                            const index iOther = mesh.CellFaceOther(iCell, faces[slot], slot);
+                            if (iOther == UnInitIndex)
+                                continue;
+                            DNDS_check_throw_info(iOther >= 0 && iOther < localCount,
+                                                  "FV smoothing needs complete face-neighbor closure");
+                            sum += iOther < ownedCount ? owned(iOther, 0) : ghost(iOther - ownedCount, 0);
+                            ++count;
+                        }
+                        const real h = owned(iCell, 0);
+                        // Euler's min-filter with weight 1 for the cell and all its neighbors combined.
+                        next[iCell] = count ? std::min(h, (sum + count * h) / (2 * count)) : h; });
+                }
+                auto scaleWrite = scale.Owned().Write();
+                const auto current = scaleWrite.View<R::FixedRows<1>>();
+                OMP::ForSetupRows(0, ownedCount, [&](index iCell)
+                                  { current(iCell, 0) = next[iCell]; });
+            }
+            void Normalize(R::Array<real> &factors)
+            {
+                const auto scaleRead = scale.Owned().Read();
                 auto factorWrite = factors.Write();
                 const auto smoothed = scaleRead.View<R::FixedRows<1>>();
                 const auto ratio = factorWrite.View<R::FixedRows<1>>();
                 OMP::ForSetupRows(0, ownedCount, [&](index iCell)
-                                  { ratio(iCell, 0) = smoothed(iCell, 0) / ratio(iCell, 0); }); });
+                                  { ratio(iCell, 0) = smoothed(iCell, 0) / ratio(iCell, 0); });
+            }
+        };
+
+        void ConstructCellSmoothScale(const FiniteVolumePlan &plan, R::Array<real> &factors, int iterations)
+        {
+            const auto communication = plan.Communication();
+            std::optional<CellScaleWork> work;
+            communication->LocalStage([&]
+                                      { work.emplace(plan, factors); });
+            const auto halo = plan.BindHalo(work->scale);
+            for (int pass = 0; pass < iterations; ++pass)
+            {
+                halo.Begin().Wait();
+                communication->LocalStage([&]
+                                          { work->Filter(); });
+            }
+            communication->LocalStage([&]
+                                      { work->Normalize(factors); });
         }
+    }
+
+    Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options)
+        : _data(FiniteVolumePlan::ConstructMetricsData(std::move(mesh), std::move(options), nullptr, nullptr, true)) {}
+
+    Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(const FiniteVolumePlan &source, DerivedDataTransfer &transfer)
+    {
+        source.Validate();
+        DNDS_check_throw_info(!source.IsCartesian() && !transfer.IsCartesian() && transfer.Mesh().SourceMesh() == source.MeshOwner(),
+                              "FV cell metric rebuild source differs");
+        _data = FiniteVolumePlan::ConstructMetricsData(transfer.Mesh().DestinationMesh(), source._data->options, nullptr, &transfer, true);
+    }
+
+    FiniteVolumePlan Detail::CellSmoothScalePreparation::Release() &&
+    {
+        DNDS_check_throw_info(_ready && _data && _data->halo, "cannot publish incomplete FV cell metrics");
+        return FiniteVolumePlan(std::move(_data));
+    }
+
+    bool Detail::CellSmoothScalePreparation::Finalize(
+        const R::CommunicationContext &control, R::EagerEngine &engine, const R::ExecutionStream &communication,
+        std::vector<std::optional<CellSmoothScalePreparation>> &slots)
+    {
+        const MPIInfo mpi(control.Communicator());
+        int localRounds = -1;
+        size_t maskCount = 0;
+        for (const auto &slot : slots)
+            if (slot)
+            {
+                localRounds = std::max(localRounds, slot->_data ? slot->_data->options.nIterCellSmoothScale : 0);
+                if (slot->_data && NeedsFirstLayer(slot->_data->options))
+                    ++maskCount;
+            }
+        // A first-layer-only domain still exchanges one row per cell.
+        if (maskCount)
+            localRounds = std::max(localRounds, 1);
+        const int rounds = MPI::AllreduceValue<MPI::Reduction::Max>(localRounds, mpi.comm);
+        if (rounds < 0)
+            return false;
+
+        // Even slots with zero smoothing passes need their numerical halo.
+        // The entity kind is fixed by this operator on every participating
+        // rank. KnownGroups admits the exact membership and version stamps.
+        std::vector<R::RowTransferPlan::KnownGroup> groups;
+        MPI::LocalStage(mpi, [&]
+                        {
+            groups.resize(slots.size());
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (const auto &slot = slots[i])
+                {
+                    DNDS_check_throw_info(slot->_data && !slot->_data->halo && slot->_data->cells.Kind() == EntityKind::Cell,
+                                          "invalid or previously admitted FV cell metrics");
+                    // With no first-layer policy, nodal sampling is local
+                    // and can finish even if this batch has no halo rounds.
+                    const auto &options = slot->_data->options;
+                    if (options.wallDistance && !NeedsFirstLayer(options))
+                        ConstructWallSamples(*slot->_data, {});
+                    auto &group = groups[i];
+                    group.context = slot->_data->communication;
+                    group.rows.push_back(slot->_data->cells.DescribeRowTransfer(*group.context));
+                } }, "FV cell route preparation failed on another rank");
+        auto routes = R::RowTransferPlan::KnownGroups(mpi, std::move(groups));
+        for (size_t i = 0; i < slots.size(); ++i)
+            if (auto &slot = slots[i])
+            {
+                slot->_data->halo.emplace(std::move(routes[i].front()));
+                slot->_ready = !rounds;
+            }
+        if (!rounds)
+            return true;
+
+        std::vector<std::optional<CellScaleWork>> work;
+        std::vector<std::pair<size_t, R::ArrayPair<uint8_t>>> masks;
+        std::vector<const R::TransferBinding *> ready;
+        R::FixedBindingBatch::Requests requests;
+        MPI::LocalStage(mpi, [&]
+                        {
+            work.resize(slots.size());
+            masks.reserve(maskCount);
+            ready.reserve(slots.size() + maskCount);
+            requests.resize(slots.size());
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (auto &slot = slots[i])
+                {
+                    auto &data = *slot->_data;
+                    const FiniteVolumePlan plan(slot->_data);
+                    if (data.options.nIterCellSmoothScale)
+                    {
+                        auto &member = work[i].emplace(plan, data.Unstructured().cellSmoothScaleFactors);
+                        // Include pass counts even for unchecked mesh setup.
+                        R::TransferOptions options;
+                        options.channel = "CFV/cell-smooth-scale/" + std::to_string(plan.CellSmoothScaleIterations());
+                        requests[i].emplace_back(plan.HaloRoute(), member.scale.Owned(), member.scale.Ghost(),
+                                                 R::TransferTransport::Direct, std::move(options));
+                    }
+                    if (NeedsFirstLayer(data.options))
+                    {
+                        const auto &wall = *data.options.wallDistance;
+                        auto &flags = masks.emplace_back(i, MarkFirstLayer(*data.Unstructured().mesh, SelectWall(wall))).second;
+                        R::TransferOptions options;
+                        options.mode = R::TransferMode::Transient;
+                        options.channel = "CFV/first-wall-layer/" + std::to_string(wall.integrationOrder) + "/" +
+                                          std::to_string(wall.retainFirstLayer) + "/" + std::to_string(wall.replaceFirstLayerSamples);
+                        requests[i].emplace_back(plan.HaloRoute(), flags.owned, flags.ghost,
+                                                 R::TransferTransport::Direct, std::move(options));
+                    }
+                } }, "FV cell scale or first-layer preparation failed on another rank");
+        const auto bindings = R::FixedBindingBatch::Prepare(mpi, requests);
+        // Consume the previous halo before exposing this pass's owned rows.
+        // A completed slot drops out while all control ranks keep attending.
+        const auto produce = [&](int completed)
+        {
+            ready.clear();
+            // The first round publishes every requested field. Only the
+            // first (scale) binding of a smoothing slot recurs on later passes.
+            if (!completed)
+            {
+                for (const auto &slot : bindings)
+                    for (const auto &binding : slot)
+                        ready.push_back(&binding);
+                return;
+            }
+            for (size_t i = 0; i < work.size(); ++i)
+                if (auto &member = work[i])
+                {
+                    auto &data = *slots[i]->_data;
+                    const int passes = data.options.nIterCellSmoothScale;
+                    if (completed > passes)
+                        continue;
+                    member->Filter();
+                    if (completed == passes)
+                        member->Normalize(data.Unstructured().cellSmoothScaleFactors);
+                    else
+                        ready.push_back(&bindings[i].front());
+                }
+        };
+        std::exception_ptr failure;
+        for (int pass = 0; pass < rounds; ++pass)
+        {
+            R::StreamEvent producer;
+            if (!failure)
+                try
+                {
+                    produce(pass);
+                    producer = communication.Record();
+                }
+                catch (...)
+                {
+                    MPI::AbortIfSolverFailure("FV cell scale producer failed");
+                    failure = std::current_exception();
+                }
+            auto posted = R::TransferBatch::SubmitAfter(control, engine, communication, std::move(producer), ready, failure);
+            // Direct host transfers have all posted. Retire the complete
+            // round before folding any failure into the next admission.
+            for (auto &operation : posted)
+                try
+                {
+                    operation.Wait();
+                }
+                catch (...)
+                {
+                    MPI::AbortIfSolverFailure("FV cell scale halo failed");
+                    if (!failure)
+                        failure = std::current_exception();
+                }
+        }
+        MPI::LocalStage(mpi, [&]
+                        {
+            if (failure)
+                std::rethrow_exception(failure);
+            produce(rounds);
+            for (const auto &[slot, flags] : masks)
+                ConstructWallSamples(*slots[slot]->_data, std::cref(flags)); }, "FV cell scale or wall sampling failed on another rank");
+        for (auto &slot : slots)
+            if (slot)
+                slot->_ready = true;
+        return true;
     }
 
     void ReconstructionSettings::Validate() const
@@ -169,6 +388,12 @@ namespace DNDS::CFV
     }
     FiniteVolumePlan FiniteVolumePlan::ConstructMetricsImpl(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
                                                             const FiniteVolumePlan *source, DerivedDataTransfer *transfer)
+    {
+        return FiniteVolumePlan(ConstructMetricsData(std::move(mesh), std::move(options), source, transfer, false));
+    }
+    std::shared_ptr<Detail::FiniteVolumeData> FiniteVolumePlan::ConstructMetricsData(
+        ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options, const FiniteVolumePlan *source,
+        DerivedDataTransfer *transfer, bool grouped)
     {
         auto setupStage = options.progress.Stage("FV/metrics");
         DNDS_check_throw_info(mesh, "finite-volume metrics require a mesh");
@@ -469,7 +694,7 @@ namespace DNDS::CFV
             constexpr size_t count = 4 + INT_ORDER_MAX;
             std::array<int, 2 * count> schedule{};
             schedule[0] = options.nIterCellSmoothScale;
-            schedule[1] = bool(source);
+            schedule[1] = int(bool(source)) | (int(grouped) << 1);
             if (options.wallDistance)
             {
                 const auto &wall = *options.wallDistance;
@@ -489,7 +714,8 @@ namespace DNDS::CFV
             for (size_t i = 0; i < count; ++i)
                 DNDS_check_throw_info(schedule[i] == -schedule[count + i], "FV optional-geometry setup schedules differ across ranks");
         }
-        data->halo.emplace(data->cells.BuildRowTransferPlan(communication));
+        if (!grouped)
+            data->halo.emplace(data->cells.BuildRowTransferPlan(communication));
         FiniteVolumePlan plan(data);
         auto quadratureRequests = options.cellQuadratures;
         if (options.wallDistance)
@@ -531,30 +757,26 @@ namespace DNDS::CFV
         {
             if (source)
                 transfer->CopyCells(source->_data->Unstructured().cellSmoothScaleFactors, data->Unstructured().cellSmoothScaleFactors, 1, "FV/cellSmoothScaleFactors");
-            else
+            else if (!grouped)
                 ConstructCellSmoothScale(plan, data->Unstructured().cellSmoothScaleFactors, options.nIterCellSmoothScale);
         }
-        if (options.wallDistance)
+        if (options.wallDistance && !grouped)
         {
-            const auto &wall = *options.wallDistance;
             std::optional<R::ArrayPair<uint8_t>> firstLayer;
-            if (wall.replaceFirstLayerSamples || wall.retainFirstLayer)
+            if (NeedsFirstLayer(options))
                 firstLayer.emplace(WallDistanceSamples::BuildFirstLayerMask(*data->Unstructured().mesh, plan.Communication(),
-                                                                            [&](int zone)
-                                                                            { return std::find(wall.wallZones.begin(), wall.wallZones.end(), zone) != wall.wallZones.end(); }));
+                                                                            SelectWall(*options.wallDistance)));
             const auto prepareWall = [&]
-            { data->Unstructured().wallDistance.emplace(WallDistanceSamples::Construct(data->Unstructured().mesh, wall.integrationOrder, wall.minimumDistance,
-                                                                                       firstLayer ? OptionalRef<const R::ArrayPair<uint8_t>>(*firstLayer) : OptionalRef<const R::ArrayPair<uint8_t>>{},
-                                                                                       wall.firstLayerMethod, wall.retainFirstLayer, wall.replaceFirstLayerSamples, wall.centerQuadratureSamples,
-                                                                                       &data->Unstructured().cellQuadratures.at(wall.integrationOrder).PointLayout(),
-                                                                                       wall.integrationOrder == data->faceIntOrder ? &data->Unstructured().faceOffsets : nullptr,
-                                                                                       source ? &*source->WallDistance() : nullptr, transfer)); };
+            {
+                ConstructWallSamples(*data, firstLayer ? OptionalRef<const R::ArrayPair<uint8_t>>(*firstLayer) : OptionalRef<const R::ArrayPair<uint8_t>>{},
+                                     source ? &*source->WallDistance() : nullptr, transfer);
+            };
             if (transfer)
                 prepareWall();
             else
                 plan.Communication()->LocalStage(prepareWall);
         }
-        return plan;
+        return data;
     }
     void FiniteVolumePlan::Validate() const
     {
