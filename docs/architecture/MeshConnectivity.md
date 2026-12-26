@@ -537,8 +537,16 @@ uses the resolved ghost maps again for coordinates, IDs, element metadata
 and periodic data. Traversals have independent registry scratch per slot.
 The standalone ghost API also returns reusable per-family Runtime routes.
 
-Final state validation, explicit topology recreation and attached field
-adapters still contain blocking subgroup work.
+State publication compares the mesh inventories and all audit switches
+before exchanging ID evidence. Each ghost sends its claimed persistent ID
+to the owning row. An optional global uniqueness check sends owned IDs to
+hash buckets in the same exchange. Buckets are scoped to a mesh and an
+entity family. Mesh leaders supply missing namespaces and all owners
+contribute their maximum IDs to a single metadata reduction. Validation
+finishes before the detached states can be published.
+
+Explicit topology recreation and attached field adapters still contain
+blocking subgroup work.
 
 ## Closure and sentinels
 

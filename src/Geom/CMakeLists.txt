@@ -106,6 +106,7 @@ Geometry/UnstructuredMesh_Geometry.cpp
 Geometry/MeshEdit.cpp
 Unstructured/UnstructuredMeshSnapshot.cpp
 Unstructured/UnstructuredMeshState.cpp
+Unstructured/MeshIdentity.cpp
 Unstructured/NativeMeshBuilder.cpp
 Transition/NativeMeshTransition.cpp
 Unstructured/NativeMeshPreparation.cpp

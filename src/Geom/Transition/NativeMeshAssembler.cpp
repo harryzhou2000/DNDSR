@@ -5,7 +5,6 @@
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Setup/GhostRows.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
 #include "Geom/Transition/NodeSupports.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Geom/Transition/NativeMeshPartitionGraph.hpp"
@@ -714,15 +713,15 @@ namespace DNDS::Geom
         using Companions = Setup::MeshPhase<&Assembly::PrepareColumns, Payloads, &Assembly::FinishColumns>;
         Setup::RunMeshPhases<Companions>(batch);
 
-        std::vector<std::shared_ptr<const UnstructuredMeshState>> result;
+        using Publication = UnstructuredMeshState::PublicationInput;
+        std::vector<std::optional<Publication>> states;
         MPI::LocalStage(control, [&]
-                        { result.resize(inputs.size()); });
-        // Final identity and epoch checks are still mesh-group providers.
-        Setup::PrepareGroups(control, batch.members, [&](Assembly *mesh)
-                             {
-            auto &state = result[mesh->slot];
-            state = UnstructuredMeshState::FromNative(mesh->mpi, std::move(mesh->data), std::move(mesh->spaces),
-                                                       std::move(mesh->ids), mesh->owned.requirements); }, "native state publication failed");
+                        {
+            states.resize(inputs.size());
+            for (auto *mesh : batch.members)
+                states[mesh->slot].emplace(Publication{mesh->mpi, std::move(mesh->data), std::move(mesh->spaces),
+                                                      std::move(mesh->ids), mesh->owned.requirements}); });
+        auto result = UnstructuredMeshState::FromNativeBatch(control, batch.context, std::move(states));
         MPI::LocalStage(control, [&]
                         {
             for (auto *mesh : batch.members)
