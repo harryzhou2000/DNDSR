@@ -11,6 +11,9 @@
 #include "Cauchy/Discretization/ImmersedObservations.hpp"
 #include "Cauchy/Discretization/ImmersedColumnKernels.hpp"
 #include "Geom/Cartesian/SegmentQueries.hpp"
+#include "Geom/Cartesian/WallFootprint.hpp"
+#include "Cauchy/Discretization/ImmersedFluxProjection.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
 #include <cstdlib>
 #include <filesystem>
@@ -449,6 +452,43 @@ TEST_CASE("Stationary reconstructed IBM preserves equilibrium across direct P1 a
         }
 }
 
+TEST_CASE("Projected quadrature tiles partition tilted wall facets and reproduce constant loads")
+{
+    using DNDS::Geom::Cartesian::WallFootprint;
+    for (const double x : {0., .1, .7, 4.})
+        for (const double y : {0., .3, 1.})
+            for (const double offset : {-.23, .38})
+                for (const int split : {1, 2, 5})
+                {
+                    const tPoint n = tPoint(x, y, 1.).normalized();
+                    const auto project = [&](const tPoint &p) -> tPoint
+                    { return p + (offset - p.dot(n)) * n; };
+                    const auto a = project({0, 0, 0}), b = project({1, 0, 0}), c = project({1, 1, 0}), d = project({0, 1, 0});
+                    const tPoint tri[2][3] = {{a, b, c}, {a, c, d}};
+                    double sum[2]{};
+                    for (int j = 0; j < split; ++j)
+                        for (int k = 0; k < split; ++k)
+                        {
+                            const double h = 1. / split;
+                            WallFootprint tile{{(j + .5) * h, (k + .5) * h, 0}, -tPoint::UnitZ(), {tPoint::UnitX(), tPoint::UnitY()}, {.5 * h, .5 * h}, 3};
+                            double area = 0;
+                            tPoint witness;
+                            for (int i = 0; i < 2; ++i)
+                            {
+                                const auto part = tile.Overlap(tri[i], 3, n, witness);
+                                CHECK(part >= 0);
+                                area += part;
+                                sum[i] += part;
+                                CHECK(tile.Overlap(tri[i], 3, -n, witness) == 0);
+                                CHECK(tile.Overlap(tri[i], 3, tPoint::UnitX(), witness) == 0);
+                            }
+                            CHECK(std::abs(area - h * h * n.z()) < 1.e-14);
+                        }
+                    for (double mass : sum)
+                        CHECK(std::abs(mass - .5 * n.z()) < 1.e-14);
+                }
+}
+
 TEST_CASE("Immersed normal rays honor half-open contacts and physical area fractions")
 {
     using DNDS::Geom::Cartesian::SegmentInterval;
@@ -462,17 +502,18 @@ TEST_CASE("Immersed normal rays honor half-open contacts and physical area fract
     using S = C::ShiftedWall;
     std::array<double, S::Width> record{};
     record[S::Normal + 1] = 1;
-    std::array<C::ImmersedColumn, 2> q{};
-    q[0].site = 0;
-    q[0].area = 1;
-    q[1].site = 1;
-    q[1].area = 3;
+    std::array<C::ImmersedFluxWeight, 2> q{{{0, .5}, {1, 1.5}}};
     std::array<std::array<double, 6>, 2> samples{{{2, 0, 0, 4, 0, 0}, {3, 0, 0, 5, 0, 0}}};
     const auto corrected = [&]()
     {
-        C::SumImmersedFlux({0, 2, 0, 1, 2}, [&](int i, int)
-                           { return q[i]; }, [&](int i, int d)
-                           { return samples[i][d]; }, [&](int, int d) -> double &
+        using Sample = std::array<double, 6>;
+        const auto value = [](Sample &sample)
+        {
+            return [&sample](int, int d)
+            { return sample[d]; };
+        };
+        C::SumImmersedFlux({0, 2, 0}, [&](int i, int)
+                           { return q[i]; }, 1, value(samples[0]), value(samples[1]), [&](int, int d) -> double &
                            { return record[d]; });
         S::State diffusion{0, -4, 6, 0, -10};
         S::ReplaceShearHeat(record, {1, 0, 0, 0, 2.5}, diffusion);
@@ -491,6 +532,106 @@ TEST_CASE("Immersed normal rays honor half-open contacts and physical area fract
     CHECK(all[1] * 2 == doctest::Approx(-11));
     CHECK(all[2] == 6);
     CHECK(all[4] * 2 == doctest::Approx(-19));
+}
+
+TEST_CASE("Projected model retains normal stress and work, including at a grazing receiver")
+{
+    using S = C::ShiftedWall;
+    std::array<double, S::Width> record{};
+    record[S::Normal] = .6;
+    record[S::Normal + 1] = .8;
+    // A true zero footprint removes the full resolved shear and heat.
+    const auto unused = [](int, int)
+    { return 0.; };
+    C::SumImmersedFlux({0, 0, 0}, [](int, int)
+                       { return C::ImmersedFluxWeight{}; }, 0, unused, unused, [&](int, int d) -> double &
+                       { return record[d]; });
+    CHECK(record[S::Fraction] == 1);
+    for (const double un : {-.125, 0., .25})
+        for (const double mismatch : {-3., 4.})
+        {
+            const S::State primitiveTrace{2, 1.2 * un, 1.6 * un, 0, 4};
+            // Vary the unresolved shear while keeping the normal load 5.
+            S::State viscous{0, 3 - .8 * mismatch, 4 + .6 * mismatch, 9, 13};
+            const auto initial = viscous;
+            S::ReplaceShearHeat(record, primitiveTrace, viscous);
+            CHECK(viscous[0] == 0);
+            CHECK(viscous[1] == doctest::Approx(3));
+            CHECK(viscous[2] == doctest::Approx(4));
+            CHECK(viscous[3] == 0);
+            CHECK(viscous[4] == doctest::Approx(5 * un));
+            auto supplied = record;
+            supplied[S::Model] = .8;
+            supplied[S::Model + 1] = -.6;
+            supplied[S::Model + 3] = 2.;
+            viscous = initial;
+            S::ReplaceShearHeat(supplied, primitiveTrace, viscous);
+            CHECK(viscous[1] == doctest::Approx(2.2));
+            CHECK(viscous[2] == doctest::Approx(4.6));
+            CHECK(viscous[4] == doctest::Approx(5 * un - 2));
+        }
+}
+
+namespace
+{
+    // Recover the full physical measure for every site independently, using
+    // actual CFV integration weights. A split triangle must not receive its
+    // entire area on each touching rank. This fixture is the unit diameter circle.
+    void CheckCircleProjection(const C::FiniteVolume &fv, bool modal)
+    {
+        using I = DNDS::index;
+        namespace R = DNDS::Runtime;
+        const auto sites = C::OwnedColumnSites(fv);
+        const auto map = C::PrepareFluxProjection(fv, sites);
+        R::Array<I> ids(R::RowLayout::Dense(I(sites.size()), 1));
+        {
+            auto write = ids.Write();
+            for (I i = 0; i < I(sites.size()); ++i)
+                write.View()(i, 0) = sites[i].primitive;
+        }
+        const auto ghosts = map.route ? DNDS::Geom::Setup::Transfer(*map.route, ids) : R::Array<I>(R::RowLayout::Dense(0, 1));
+        const auto local = ids.Read(), remote = ghosts.Read();
+        const auto siteId = [&](I slot)
+        {
+            return slot < I(sites.size()) ? local.View()(slot, 0) : remote.View()(slot - I(sites.size()), 0);
+        };
+        const auto &obs = C::ImmersedObservations::Of(fv).Sites();
+        const auto slots = map.observers.HostView();
+        REQUIRE(slots.size() == obs.size());
+        for (size_t i = 0; i < obs.size(); ++i)
+            CHECK(siteId(slots[i]) == obs[i].site);
+        const auto points = modal ? fv.BoundaryPoints() : fv.BoundaryFaces();
+        std::array<double, 256> measure{};
+        const auto rows = map.rows.Read();
+        const auto entries = map.weights.Read();
+        const auto geometry = fv.Metrics().AcquireRead();
+        geometry.VisitTyped([&](const auto &metric)
+                            {
+            I previous=-1;
+            for(I i=0;i<map.rows.RowCount();++i)
+            {
+                const auto row=rows.View()(i,0);
+                CHECK(row.point>previous);
+                previous=row.point;
+                const auto &p=points.at(row.point);
+                CHECK(p.zone==2);
+                double w=0;
+                const I begin=metric.FaceQuadratureBegin(p.face);
+                for(I j=begin;j<metric.FaceQuadratureEnd(p.face);++j)
+                    if (!modal || j-begin==p.quadrature) w+=metric.GetFaceWeight(j);
+                CHECK(w>0);
+                for (I j=row.first;j<row.end;++j)
+                {
+                    const auto &edge=entries.View()(j,0);
+                    CHECK(edge.coefficient>0);
+                    measure.at(siteId(edge.slot))+=w*edge.coefficient;
+                }
+            } });
+        DNDS::MPI::AllreduceInPlace<DNDS::MPI::Reduction::Sum>(measure, mpi.comm);
+        for (double weight : measure)
+            CHECK(std::abs(weight - std::acos(-1.) / measure.size()) < 1.e-13);
+        CHECK(bool(map.route) == (mpi.size > 1));
+    }
 }
 
 TEST_CASE("Immersed normal stations select from the current solution on a fixed adaptive mesh")
@@ -532,6 +673,7 @@ TEST_CASE("Immersed normal stations select from the current solution on a fixed 
             s.numerics.cfv.intOrder = 3;
         }
         C::Simulation simulation(Config(s), mpi.comm);
+        CheckCircleProjection(simulation.GetDomain(0).Discretization(), degree != 0);
         const auto rest = simulation.MeasureImmersedLoads();
         // Equilibrium columns admit the stationary zero-shear solution.
         // All wall-unit distances tie at rest, so the nearest station wins.

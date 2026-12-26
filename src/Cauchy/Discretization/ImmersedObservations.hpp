@@ -22,8 +22,8 @@ namespace DNDS::Cauchy
     class FiniteVolume;
     class ImmersedColumnWorkspace;
 
-    /// A physical quadrature site is assigned to a single visible immersed
-    /// face. One-hot weights preserve its integral even across MPI cuts.
+    /// One visible fluid cell evaluates the polynomial for each physical
+    /// observation. The load transfer to the residual has its own stencil.
     /// Receiver ordinals refer to the stationary FV boundary registry.
     struct ImmersedReceiver
     {

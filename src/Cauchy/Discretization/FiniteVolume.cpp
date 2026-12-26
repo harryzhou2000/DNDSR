@@ -217,7 +217,14 @@ namespace DNDS::Cauchy
             }
             data->immersedObservations = std::make_shared<ImmersedObservations>(FiniteVolume(data));
             if (settings.numerics.wallModel.search.enabled)
+            {
                 data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));
+                const auto &p = data->immersedColumns->projection;
+                auto report = progress.Stage("FV/IBM-load-transfer", fmt::format(
+                                                                         "local sites {}, ghosts {}, points {}, entries {}, repaired sites/points {}/{}, max raw source / final receiver defects {:.3g}/{:.3g}",
+                                                                         data->immersedColumns->samples, p.ghosts, p.rows.RowCount(), p.weights.RowCount(), p.repairedSites, p.repairedRows,
+                                                                         p.maxSourceDefect, p.maxRowDefect));
+            }
         }
         if (limitedVR)
         {

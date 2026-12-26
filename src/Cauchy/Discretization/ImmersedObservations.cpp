@@ -89,19 +89,24 @@ namespace DNDS::Cauchy
                                   "invalid immersed load publication");
             using Rows = Runtime::UniformTableRows;
             const auto means = fields.mean.Owned().Read(where);
-            std::optional<Runtime::Array<real>::ReadLease> owned, ghost, matches;
+            std::optional<Runtime::Array<real>::ReadLease> owned, ghost, matches, ghostMatches;
             if (!constant)
             {
                 owned.emplace(fields.reconstructed->Owned().Read(where));
                 ghost.emplace(fields.reconstructed->Ghost().Read(where));
             }
             if (columns)
+            {
                 matches.emplace(columns->values.Read(where));
+                ghostMatches.emplace(columns->ghostValues.Read(where));
+            }
             const WallLoad::Input input{_plan->parameters.View(where.device), _plan->sites.View(where.device),
                                         _plan->neighbors.View(where.device), means.View<Rows>(),
                                         owned ? owned->View<Rows>() : WallLoad::Read{},
                                         ghost ? ghost->View<Rows>() : WallLoad::Read{},
                                         matches ? matches->View<Rows>() : WallLoad::Read{},
+                                        ghostMatches ? ghostMatches->View<Rows>() : WallLoad::Read{},
+                                        columns ? columns->ObservationSlots(where.device) : SpanView<const index>{},
                                         direct, constant, bool(body), body.value_or(0)};
             WallLoad::Partial total;
             std::vector<WallLoad::Partial> captured;

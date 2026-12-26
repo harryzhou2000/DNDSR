@@ -1,5 +1,5 @@
 #include "ImmersedColumns.hpp"
-#include "ImmersedObservations.hpp"
+#include "ImmersedFluxProjection.hpp"
 #include "ImmersedWall.hpp"
 #include "FiniteVolume.hpp"
 #include "Cauchy/Boundary/WallStationSelection.hpp"
@@ -158,7 +158,7 @@ namespace DNDS::Cauchy
 
         template <int dim>
         std::vector<Station> Trace(const CartesianDomainSource<dim> &source, const ImmersedWall &wall,
-                                   const std::vector<ImmersedReceiver> &sites, const WallRaySearchSettings &search,
+                                   const std::vector<ImmersedColumnSite> &sites, const WallRaySearchSettings &search,
                                    real length, std::vector<Ray> &rays)
         {
             const auto &tree = source.space.Mesh().Topology();
@@ -331,7 +331,7 @@ namespace DNDS::Cauchy
             const auto &settings = fv.Settings();
             const auto &model = settings.numerics.wallModel;
             const auto &search = model.search;
-            const auto &sites = ImmersedObservations::Of(fv).Sites();
+            const auto sites = OwnedColumnSites(fv);
             std::vector<Ray> rays;
             context->LocalStage([&]
                                 {
@@ -341,11 +341,7 @@ namespace DNDS::Cauchy
                 OMP::ForSetupRows(0, index(sites.size()), [&](index i)
                                   {
                     const auto &q=sites[i];
-                    const auto &bc=settings.boundaries.at(std::to_string(q.zone));
-                    const bool selected=std::find(search.zones.begin(),search.zones.end(),q.zone)!=search.zones.end();
-                    const bool eligible=bc.kind=="noSlipWall" && bc.thermal=="isothermal" && bc.temperature>0;
-                    DNDS_check_throw_info(!selected || eligible,"immersed wall model needs a stationary isothermal wall");
-                    if (!eligible || (!search.zones.empty() && !selected)) return;
+                    if (!q.selected) return;
                     real lo=search.minHeight,hi=search.maxHeight;
                     for (const auto &region:search.regions)
                     {
@@ -357,16 +353,12 @@ namespace DNDS::Cauchy
                     }
                     rays[size_t(i)] = {i,lo*model.referenceLength,hi*model.referenceLength};
                 });
-                rays.erase(std::remove_if(rays.begin(), rays.end(), [](const Ray &ray) { return ray.site < 0; }), rays.end());
-                std::stable_sort(rays.begin(),rays.end(),[&](const auto &a,const auto &b){
-                    return sites[a.site].faceRow<sites[b.site].faceRow;
-                }); });
+                rays.erase(std::remove_if(rays.begin(), rays.end(), [](const Ray &ray) { return ray.site < 0; }), rays.end()); });
             DNDS_check_throw_info(MPI::AllreduceValue<MPI::Reduction::Sum>(index(rays.size()), mpi.comm) > 0,
                                   "empty immersed wall-model selection");
             auto traced = Trace(source, wall, sites, search, model.referenceLength, rays);
             R::Array<ImmersedColumn> columnRows;
             R::Array<WallModel::PointRow> stationRows;
-            R::Array<ImmersedFaceColumns> faceRows;
             index remote = 0;
             std::vector<R::RowRequest> requests;
             context->LocalStage([&]
@@ -399,7 +391,6 @@ namespace DNDS::Cauchy
                         auto &column = columns[size_t(i)];
                         const auto &q = sites[ray.site];
                         column.site = ray.site;
-                        column.area = q.weight;
                         column.wall = {{q.normal.x(), q.normal.y(), q.normal.z()}, settings.boundaries.at(std::to_string(q.zone)).temperature};
                         auto &fallback = molecule[size_t(i)];
                         eligible.clear();
@@ -421,16 +412,6 @@ namespace DNDS::Cauchy
                     { const auto &ray = rays[size_t(i)]; return ray.end - ray.first; },
                     [&](index i, index offset) { stationOffsets[size_t(i)] = offset; }, "selected immersed station offsets");
                 std::vector<WallModel::PointRow> stations(static_cast<size_t>(stationCount));
-                const auto faceStart = [&](index i)
-                { return i == 0 || sites[rays[size_t(i - 1)].site].faceRow != sites[rays[size_t(i)].site].faceRow; };
-                std::vector<index> faceOffsets(rays.size() + 1);
-                const auto faceCount = OMP::ExclusivePrefixRows(count, faceStart,
-                    [&](index i, index offset) { faceOffsets[size_t(i)] = offset; }, "immersed column face offsets");
-                std::vector<index> faceStarts(size_t(faceCount) + 1, count);
-                OMP::ForRows(0, count, [&](index i)
-                             { if (faceStart(i)) faceStarts[size_t(faceOffsets[size_t(i)])] = i; });
-                std::vector<ImmersedFaceColumns> faces(static_cast<size_t>(faceCount));
-
                 std::map<std::pair<int,int>,int> slots;
                 const auto insert=[&](int rank, int cell){
                     auto [it,added]=slots.try_emplace({rank,cell},Slot(requests.size()));
@@ -441,34 +422,6 @@ namespace DNDS::Cauchy
                     }
                     return it->second;
                 };
-                const auto read=source.space.Mesh().AcquireRead();
-                const auto grid=read.HostView();
-                const auto records=fv.ReadBoundaryFaces();
-                const auto recordView = records.View();
-                const bool modal=settings.numerics.reconstruction=="variational";
-                std::map<index,std::pair<index,index>> ranges;
-                if (modal)
-                {
-                    const auto points=fv.BoundaryPoints();
-                    for (index j=0;j<index(points.size());++j)
-                    {
-                        auto &range=ranges[points[j].face];
-                        if (!range.second) range.first=j;
-                        DNDS_check_throw_info(j==range.first+range.second,"disjoint quadrature row range");
-                        ++range.second;
-                    }
-                }
-                const auto &faceRanges = std::as_const(ranges);
-                OMP::ForSetupRows(0, faceCount, [&](index i)
-                                  {
-                    const auto firstColumn = faceStarts[size_t(i)];
-                    const auto &site = sites[rays[size_t(firstColumn)].site];
-                    const auto &row = recordView(site.faceRow, 0);
-                    const auto n = modal ? faceRanges.at(row.face).second : 1;
-                    const auto first = modal ? faceRanges.at(row.face).first : site.faceRow;
-                    DNDS_check_throw_info(first >= 0 && n > 0, "invalid immersed face quadrature");
-                    faces[size_t(i)] = {firstColumn, faceStarts[size_t(i + 1)], first, n, std::pow(grid.FaceSide(row.face), dim - 1)};
-                });
                 for (index i = 0; i < count; ++i)
                 {
                     const auto &r = rays[size_t(i)];
@@ -491,12 +444,10 @@ namespace DNDS::Cauchy
                 }
                 columnRows=ArrayOf(columns);
                 stationRows=ArrayOf(stations);
-                faceRows=ArrayOf(faces);
                 columnRows.SetName("Cauchy/WallModel/IBM/columns", DNDS_ALLOCATION_SITE());
-                stationRows.SetName("Cauchy/WallModel/IBM/stations", DNDS_ALLOCATION_SITE());
-                faceRows.SetName("Cauchy/WallModel/IBM/faceColumns", DNDS_ALLOCATION_SITE()); });
+                stationRows.SetName("Cauchy/WallModel/IBM/stations", DNDS_ALLOCATION_SITE()); });
             R::RowTransferPlan route(context, source.numbering->Cells().NumOwned(), index(requests.size()), requests);
-            return {std::move(columnRows), std::move(stationRows), std::move(faceRows), std::move(route), index(sites.size()), remote};
+            return {std::move(columnRows), std::move(stationRows), PrepareFluxProjection(fv, sites), std::move(route), index(sites.size()), remote};
         }
     }
 

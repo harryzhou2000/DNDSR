@@ -31,29 +31,28 @@ namespace DNDS::Cauchy
         output(column.site, 5) = flux.height;
     }
 
-    /// Normalization is by the full physical support of this face, including
-    /// resolved sites. The integrated modeled flux is divided by the Cartesian
-    /// area exactly once, here. All face quadrature rows use that density.
-    template <class Columns, class Values, class Traces>
-    DNDS_DEVICE_CALLABLE void SumImmersedFlux(ImmersedFaceColumns f, Columns columns, Values values, Traces traces)
+    /// A failed match leaves its share resolved. A grazing row with
+    /// zero projected area removes resolved shear and heat entirely.
+    template <class Weights, class Values, class Traces>
+    DNDS_DEVICE_CALLABLE void SumImmersedFlux(ImmersedFluxRow f, Weights weights, index owned,
+                                              Values values, Values ghosts, Traces traces)
     {
         real total = 0, modeled = 0;
         std::array<real, 4> flux{};
         for (index i = f.first; i < f.end; ++i)
         {
-            const auto q = columns(i, 0);
-            total += q.area;
-            if (values(q.site, 4) == 0)
+            const auto q = weights(i, 0);
+            total += q.coefficient;
+            const auto &source = q.slot < owned ? values : ghosts;
+            const index row = q.slot < owned ? q.slot : q.slot - owned;
+            if (source(row, 4) == 0)
                 continue;
-            modeled += q.area;
+            modeled += q.coefficient;
             for (int d = 0; d < 4; ++d)
-                flux[d] += q.area * values(q.site, d);
+                flux[d] += q.coefficient * source(row, d);
         }
-        for (index i = f.point; i < f.point + f.count; ++i)
-        {
-            traces(i, ShiftedWall::Fraction) = total > 0 ? modeled / total : 0;
-            for (int d = 0; d < 4; ++d)
-                traces(i, ShiftedWall::Model + d) = flux[d] / f.area;
-        }
+        traces(f.point, ShiftedWall::Fraction) = total > 0 ? modeled / total : 1;
+        for (int d = 0; d < 4; ++d)
+            traces(f.point, ShiftedWall::Model + d) = flux[d];
     }
 }

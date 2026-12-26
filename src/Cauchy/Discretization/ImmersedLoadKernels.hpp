@@ -46,7 +46,8 @@ namespace DNDS::Cauchy::WallLoad
         SpanView<const Descriptor> parameters;
         SpanView<const Site> sites;
         SpanView<const Entry> neighbors;
-        Read means, owned, ghost, stations;
+        Read means, owned, ghost, stations, ghostStations;
+        SpanView<const index> stationSlots;
         bool direct, constant, selectBody;
         index body;
     };
@@ -117,7 +118,11 @@ namespace DNDS::Cauchy::WallLoad
                         g[d] += basis.ReconstructionDerivative<false>(1 + d, m, p) * coefficient(cell, c, m);
             return g;
         };
-        const int selected = input.stations.RowCount() ? int(input.stations(i, 4)) : 0;
+        const index slot = input.stationSlots.size() ? input.stationSlots[i] : -1;
+        const index local = input.stations.RowCount();
+        const auto station = [&](int d)
+        { return slot < local ? input.stations(slot, d) : input.ghostStations(slot - local, d); };
+        const int selected = slot >= 0 ? int(station(4)) : 0;
         if (!selected)
             ++loads.resolvedSites;
         else if (selected == 1)
@@ -218,9 +223,9 @@ namespace DNDS::Cauchy::WallLoad
         if (selected)
         {
             for (int d = 0; d < 3; ++d)
-                loads.viscousForce[d] = q.normal[d] * normalForce + q.area * input.stations(i, d);
-            loads.heatIntoWall += q.area * input.stations(i, 3);
-            loads.maximumStationHeight = input.stations(i, 5);
+                loads.viscousForce[d] = q.normal[d] * normalForce + q.area * station(d);
+            loads.heatIntoWall += q.area * station(3);
+            loads.maximumStationHeight = station(5);
         }
         for (int d = 0; d < 3; ++d)
         {

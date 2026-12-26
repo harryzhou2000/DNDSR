@@ -44,8 +44,8 @@ For [stationary CUDA](../guides/cauchy_multidomain.md#stationary-cuda-execution)
 use `reconstruction` or `auto`. Setup places the same owner rows, wall
 sites, projection, basis and station routes as on CPU. The direct gradient
 or VR kernel applies the wall contribution. The flux kernel evaluates the
-shifted trace at the face. Equilibrium columns exchange candidate states
-on the chosen transport. Force and heat diagnostics evaluate the physical
+shifted trace at the face. Equilibrium columns pull donor means and share the resulting wall
+loads through the configured transport. Force and heat diagnostics evaluate the physical
 surface sites on device and return a reduced record per rank. An optional
 wall dump also returns a compact row for each locally evaluated site.
 
@@ -244,14 +244,72 @@ Each residual uses current cell means, including remote rows transferred
 through the prepared route. Equilibrium selection prefers the lowest
 eligible height in the wall-unit band. The first visible fluid station
 can provide the molecular fallback outside the requested matching band.
-Without a valid match the resolved flux remains. A physical site has
-one assigned Cartesian receiver. Its area contributes once to integrated
-shear and heat. Only the modeled fraction of the resolved shear and heat
-is replaced. The normal viscous stress, pressure and corresponding work
-remain in the numerical flux. The same correction enters both members of
-the positivity pair. Physical loads report equilibrium, molecular and
-resolved site counts separately. Treat instantaneous startup and shock
-interactions as separate accuracy checks for a chosen wall model.
+
+### Projecting wall loads to Cartesian quadrature
+
+The physical quadrature owner solves each selected column once. For an
+imported surface this is the owner of the leaf containing the facet
+centroid, including when that leaf lies in solid. The polynomial used to
+observe the physical wall can belong to another rank. During setup, the
+active fluid owner intersects the footprints of its Cartesian subfaces
+with the retained local wall support. Local and ghost geometry are read
+only. A direct P1 face has one footprint. Variational reconstruction
+partitions the face along each tangential coordinate using cumulative
+tensor-product weights, including on 2:1 subfaces.
+
+Let $m$ point out of the fluid, $n$ from the physical wall into the
+fluid, and $w_i$ be the dimensional Cartesian area weight. Clip each
+physical facet by the extrusion of the footprint along its normal.
+Projected overlaps are nonnegative. On a fully covered plane their
+sum at a receiver is $w_i\max(0,-m\cdot n)$. Across ranks, sum the
+raw overlaps at each site owner and scale them to recover that site's
+physical quadrature measure. Store the result $a_{is}/w_i$ per entry.
+With physical tangential traction $t_s$ on the body and heat $q_s$
+into the wall, the complete modeled diffusion densities are
+
+$$
+G_i=\sum_s \frac{a_{is}}{w_i}(t_s,q_s),\quad r_i=n_i^T\tau_{F_i}m_i,\qquad
+D_{m,i}=r_i n_i-G_i^t,\quad D_{E,i}=r_i(n_i\cdot u_i)-G_i^q .
+$$
+
+Here $\tau_{F_i}$ includes the existing gradient penalty and $u_i$
+is the shifted viscous face velocity. The face kernel applies $w_i$
+once. Keep the normal projection of resolved traction and its work,
+the shifted inviscid flux and both members of the positivity pair.
+Transport the imposed shear in global coordinates. Physical pressure
+and normal viscous stress in diagnostics still come from the
+polynomial evaluation at the physical wall.
+
+This prescription conserves the modeled loads. Its Cartesian tangential
+traction omits the action of the resolved tangent-plane stress block
+on the tangential part of $m$. In particular, for a smooth no-slip wall
+with Stokes' hypothesis and normal stress $\sigma$, that block at the
+physical wall is $-\sigma I/2$ in tangent coordinates. Its contribution
+can be significant on individual oblique faces during compression or
+expansion even when the signed integral nearly cancels. The normal
+projection retained in the residual comes from the surrogate gradient.
+It is independent of the normal stress reported at the physical wall.
+
+- Curved and faceted surfaces can leave gaps or overlap. Prefer the
+  physical area constraint. A positive empty tile takes its projected
+  share from the visible reference facet. An isolated site with at most
+  $10^{-12}$ of its physical area covered instead uses its unique
+  observation face with that face's quadrature weights. A true grazing
+  tile has zero modeled shear and heat. The setup log reports local
+  repair counts, the largest raw relative site-area defect and the
+  largest absolute deviation of the final row sum from the reference
+  cosine. Curved surfaces need not satisfy both area constraints.
+- A failed equilibrium match tries a molecular station. If both fail,
+  retain the resolved contribution on that fraction of the row. Physical
+  diagnostics count equilibrium, molecular and resolved sites separately.
+  Unselected wall zones keep the ordinary resolved path.
+- After matching, pull one six-scalar result per required remote site
+  and requesting rank. This includes remote observation dependencies.
+  Skip the second transfer when the entire plan is local. The same
+  owner and ghost slots serve accepted-state refresh and observation.
+  No overlap search, communication per overlap edge or stress-tensor
+  exchange occurs in the face kernels. Rebuilding the stationary
+  discretization rebuilds the map and transfer bindings.
 
 ### Reference projected fit
 
@@ -456,7 +514,8 @@ Do not interpret those initial values as resolved wall stresses.
 Enabled wall-model stations still use the current means. An input
 write must finish before measurement.
 
-Each physical site belongs to one visible same-patch Cartesian receiver.
+One visible same-patch fluid cell evaluates each physical observation.
+Several surrogate faces can receive load from that same site.
 The diagnostics include integrated heat
 into the wall, unsigned normal velocity before shifting, pressure extrema
 and inadmissible site fallbacks. The ACM normal momentum defect uses a

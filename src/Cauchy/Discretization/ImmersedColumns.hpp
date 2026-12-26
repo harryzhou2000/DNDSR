@@ -3,6 +3,7 @@
 #include "Cauchy/Boundary/WallModelExchange.hpp"
 #include "Cauchy/Boundary/ShiftedWall.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
+#include "DNDS/Runtime/Storage/Metadata.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -14,19 +15,36 @@ namespace DNDS::Cauchy
     {
         WallModel::WallReference wall{};
         index first = 0, end = 0, site = -1, molecular = -1;
-        real area = 0, height = 0;
+        real height = 0;
     };
-    struct ImmersedFaceColumns
+    /// Each active subface quadrature point owns one row. Coefficients
+    /// already include the conversion from physical to Cartesian area.
+    struct ImmersedFluxRow
     {
-        index first = 0, end = 0, point = 0, count = 0;
-        real area = 0;
+        index first, end, point;
+    };
+    struct ImmersedFluxWeight
+    {
+        index slot;
+        real coefficient;
+    };
+
+    struct ImmersedFluxProjection
+    {
+        Runtime::Array<ImmersedFluxRow> rows;
+        Runtime::Array<ImmersedFluxWeight> weights;
+        Runtime::MetadataBuffer<index> observers;
+        std::optional<Runtime::RowTransferPlan> route;
+        index ghosts = 0, repairedSites = 0, repairedRows = 0;
+        real maxSourceDefect = 0, maxRowDefect = 0;
+        ImmersedFluxProjection Placed(Runtime::ExecutionContext context) const;
     };
 
     struct ImmersedColumnPlan
     {
         Runtime::Array<ImmersedColumn> columns;
         Runtime::Array<WallModel::PointRow> stations;
-        Runtime::Array<ImmersedFaceColumns> faces;
+        ImmersedFluxProjection projection;
         Runtime::RowTransferPlan route;
         index samples = 0, remote = 0;
         static ImmersedColumnPlan Prepare(const FiniteVolume &volume);
@@ -37,14 +55,20 @@ namespace DNDS::Cauchy
     {
         std::shared_ptr<const ImmersedColumnPlan> _plan;
         Runtime::Array<real> _means, _traces;
-        std::optional<Runtime::TransferBinding> _binding;
+        std::optional<Runtime::TransferBinding> _binding, _fluxBinding;
         PerfectGas _gas;
+        void MatchReady(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
+        void ProjectReady(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
         const Runtime::Array<real> &Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                              const Runtime::TransferBinding &);
 
     public:
         /// Packed physical traction, heating, selection kind and height per site.
-        Runtime::Array<real> values;
+        Runtime::Array<real> values, ghostValues;
+        SpanView<const index> ObservationSlots(Runtime::Device device) const
+        {
+            return _plan->projection.observers.View(device);
+        }
         ImmersedColumnWorkspace(std::shared_ptr<const ImmersedColumnPlan>, const PerfectGas &,
                                 const Runtime::Array<real> &state, const Runtime::Array<real> &traces,
                                 Runtime::TransferOptions options = {});
