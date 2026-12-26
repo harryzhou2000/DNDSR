@@ -152,7 +152,7 @@ namespace DNDS::Geom::TreeOverset
                 if(lane.handle)
                     requests[i].emplace(PreparedMeshTransition::Request{*lane.handle,lane.input,lane.registrations,ghostLayers});
             } });
-        auto prepared = PreparedMeshTransition::PrepareBatch(mpi, requests, checkpoint);
+        auto prepared = PreparedMeshTransition::PrepareBatch(coupling, requests, checkpoint);
         PreparedMeshTransition::PublishBatch(mpi, prepared);
         for (size_t i = 0; i < lanes.size(); ++i)
             if (lanes[i].handle)

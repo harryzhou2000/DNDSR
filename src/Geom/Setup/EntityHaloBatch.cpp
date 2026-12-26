@@ -4,7 +4,7 @@
 namespace DNDS::Geom::Setup
 {
     Runtime::RowTransferPlan EntityHaloBatch::Route(
-        const std::shared_ptr<Runtime::CommunicationContext> &control, std::vector<Input> &inputs)
+        const std::shared_ptr<Runtime::CommunicationContext> &control, std::vector<Input> &inputs, bool optionalSlots)
     {
         const MPIInfo mpi(control->Communicator());
         AgreeControl(control, std::array<uint64_t, 1>{inputs.size()});
@@ -49,6 +49,7 @@ namespace DNDS::Geom::Setup
                 int count = 0;
                 for(int peer = 0; peer < mpi.size; ++peer)
                     count += member(peer)[0] != 0;
+                if (!count && optionalSlots) continue;
                 DNDS_check_throw_info(count > 0, "entity halo slot has no owner group");
                 std::vector<int> expected(count, -1);
                 size_t columns = 0;
@@ -79,15 +80,59 @@ namespace DNDS::Geom::Setup
                 if (b != MPI_GROUP_NULL) MPI_Group_free(&b);
                 DNDS_check_throw_info(status == MPI_SUCCESS && actual == expected, "entity halo domain rank translation differs");
                 const auto numbering = slot.space->ReadNumbering();
-                for (index j = slot.space->NumOwned(); j < slot.space->NumLocal(); ++j)
+                auto request = [&](index global)
                 {
-                    const auto [rank, owner] = numbering.OwnerRow(numbering.LocalToGlobal(j));
+                    const auto [rank, owner] = numbering.OwnerRow(global);
                     const int peer = actual.at(rank);
                     const auto &metadata = member(peer);
                     DNDS_check_throw_info(owner >= 0 && owner < metadata[3], "invalid ghost owner row");
                     requests.push_back({peer, metadata[2]+owner, index(requests.size())});
-                }
+                };
+                if (slot.requested)
+                    for (index global : *slot.requested) request(global);
+                else
+                    for (index j = slot.space->NumOwned(); j < slot.space->NumLocal(); ++j)
+                        request(numbering.LocalToGlobal(j));
             } });
         return Runtime::RowTransferPlan(control, total, index(requests.size()), requests);
+    }
+
+    EntityHaloBatch::LookupOperation EntityHaloBatch::BeginLookup(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<IndexLookup> &sets)
+    {
+        DNDS_check_throw_info(control, "missing lookup batch communicator");
+        std::vector<Input> inputs;
+        control->LocalStage([&]
+                            {
+            inputs.reserve(sets.size());
+            for (const auto &slot : sets)
+            {
+                if (slot.space)
+                {
+                    slot.space->Validate();
+                    DNDS_check_throw_info(slot.domain != MPI_COMM_NULL && slot.values && slot.requested &&
+                        slot.values->size() == size_t(slot.space->NumOwned()), "invalid entity lookup input");
+                }
+                inputs.push_back({slot.space, slot.domain, 1, false, slot.requested});
+            } });
+        const auto route = Route(control, inputs, true);
+        Runtime::Array<index> source;
+        control->LocalStage([&]
+                            {
+            source = Runtime::Array<index>(Runtime::RowLayout::Dense(route.SourceRows(), 1));
+            auto write = source.Write();
+            index row = 0;
+            for (const auto &slot : sets)
+                if (slot.space)
+                    for (auto value : *slot.values) write.View()(row++, 0) = value; });
+        const Runtime::PayloadPlan payload(route, source.Layout(), Runtime::ElementSchema::Arithmetic<index>());
+        LookupOperation result;
+        control->LocalStage([&]
+                            { result._replies = Runtime::Array<index>(payload.DestinationLayout()); });
+        Runtime::TransferOptions options;
+        options.mode = Runtime::TransferMode::Transient;
+        options.channel = "entity-index-lookup";
+        result._operation = payload.Bind(source, result._replies, Runtime::TransferTransport::Direct, options).Begin();
+        return result;
     }
 }

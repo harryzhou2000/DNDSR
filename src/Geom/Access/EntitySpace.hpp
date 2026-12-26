@@ -56,6 +56,9 @@ namespace DNDS::Geom
         // Construct maps only after the public entry has collectively validated
         // kind/count/source. Sibling creation must not agree the inputs twice.
         static EntitySpace CreateOwnedMaps(EntityKind kind, MPIInfo mpi, index owned);
+        /// Used when every group member detaches its ghost rows.
+        EntitySpace WithoutGhosts() const;
+        EntitySpace WithGhostMap(std::shared_ptr<OffsetAscendIndexMapping> ghost) const;
         // MeshAdjacencyRead owns read leases for both numbering epochs, so
         // these private map operations need no generation mutex per incidence.
         // Public descriptor queries still validate on every call.

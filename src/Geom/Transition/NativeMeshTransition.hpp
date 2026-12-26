@@ -41,6 +41,9 @@ namespace DNDS::Geom
     /// move as payload; topology indices use sparse owner-directed remapping.
     class NativeMeshTransition
     {
+        struct OwnedMove;
+        static void RunOwned(const MPIInfo &control, std::shared_ptr<Runtime::CommunicationContext> context,
+                             std::vector<std::unique_ptr<OwnedMove>> &moves);
         static NativeOwnedMeshTransitionResult BuildOwnedImpl(const NativeOwnedMeshData &source, const MPIInfo &mpi,
                                                               const ReorderInput &input,
                                                               const std::vector<index> *cellOld2New,
@@ -50,6 +53,21 @@ namespace DNDS::Geom
                                                     const std::vector<index> *cellOld2New);
 
     public:
+        /// A retained input is pinned by the caller. Validate sourceOrder
+        /// against the published spaces before detaching their ghost maps.
+        struct CapturedInput
+        {
+            const NativeOwnedMeshData &source;
+            MPIInfo mpi;
+            const ReorderInput &input;
+        };
+        /// Coordinate owned placement and remap across all ready meshes.
+        /// Absent slots supply no rows. The caller owns inventory agreement
+        /// for the captures and assembles closure only after this returns.
+        static std::vector<std::optional<NativeOwnedMeshTransitionResult>> MoveCaptured(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<CapturedInput>> &inputs);
+
         /// Redistribute authoritative owned global rows and companions, then
         /// allow further owned topology construction before final assembly.
         /// This stage retains all families; explicit reconstruction uses Build.

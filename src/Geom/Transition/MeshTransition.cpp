@@ -3,6 +3,7 @@
 #include "Geom/Transition/MeshTransition.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
+#include "Geom/Transition/NativeMeshAssembler.hpp"
 #include <array>
 #include <type_traits>
 
@@ -201,6 +202,21 @@ namespace DNDS::Geom
         const MPIInfo &control, const std::vector<std::optional<Request>> &requests,
         const std::function<void(const char *)> &checkpoint)
     {
+        return PrepareBatchImpl(control, nullptr, requests, checkpoint);
+    }
+
+    PreparedMeshTransition::Batch PreparedMeshTransition::PrepareBatch(
+        const std::shared_ptr<Runtime::CommunicationContext> &control, const std::vector<std::optional<Request>> &requests,
+        const std::function<void(const char *)> &checkpoint)
+    {
+        DNDS_check_throw_info(control, "mesh transition requires a communication context");
+        return PrepareBatchImpl(MPIInfo(control->Communicator()), control, requests, checkpoint);
+    }
+
+    PreparedMeshTransition::Batch PreparedMeshTransition::PrepareBatchImpl(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<Request>> &requests, const std::function<void(const char *)> &checkpoint)
+    {
         const auto n = requests.size();
         index width = index(n);
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{&width, 1}, control.comm);
@@ -209,11 +225,15 @@ namespace DNDS::Geom
         std::vector<Setup::GroupDescription> descriptions;
         std::vector<ReorderPlan> plans;
         std::vector<size_t> local;
+        std::vector<std::optional<NativeOwnedMeshData>> captures;
+        std::vector<std::optional<NativeMeshTransition::CapturedInput>> moves;
         MPI::LocalStage(control, [&]
                         {
             DNDS_check_throw_info(index(n)==width,"transition slot count differs");
             results.resize(n);
             plans.resize(n);
+            captures.resize(n);
+            moves.resize(n);
             descriptions.resize(n);
             std::unordered_set<const void *> targets,attachments;
             for(size_t k=0;k<n;++k)
@@ -280,10 +300,23 @@ namespace DNDS::Geom
                     schedule+="m"+std::to_string(int(map.kind))+";";
                 for(const auto &follow:input.follows)
                     schedule+="f"+std::to_string(int(follow.follower))+":"+std::to_string(int(follow.leader))+":"+follow.follower2leader.Signature()+";";
+                if(input.destroyKinds.empty())
+                {
+                    auto state=source.RequireNative();
+                    if(input.sourceOrder)
+                        input.sourceOrder->Validate([&](EntityKind kind){return state->Entities(kind);});
+                    std::string inventory;
+                    auto &capture=captures[k].emplace(NativeMeshAssembler::CaptureLocal(*state,source.mpi,inventory));
+                    schedule+="c"+std::to_string(inventory.size())+":"+inventory;
+                    moves[k].emplace(NativeMeshTransition::CapturedInput{capture,source.mpi,input});
+                }
                 if(checkpoint) checkpoint("cloned");
             } });
         Setup::AgreeGroupDescriptions(control, descriptions);
-        // Native topology rebuild is a synchronous subgroup provider. A
+        auto retained = NativeMeshTransition::MoveCaptured(control, context, moves);
+        moves.clear();
+        captures.clear();
+        // Closure and explicit topology recreation remain subgroup providers. A
         // group failure may not skip a later, overlapping membership.
         Setup::PrepareGroups(control, local, [&](size_t k)
                              {
@@ -291,7 +324,14 @@ namespace DNDS::Geom
                                  auto &source = *result._source;
                                  const auto &mpi = source.mpi;
                                  const auto &input = requests[k]->input;
-                                 auto moved = NativeMeshTransition::Build(*source.RequireNative(), mpi, input, requests[k]->ghostLayers);
+                                 NativeMeshTransitionResult moved;
+                                 if(retained[k])
+                                 {
+                                     moved.state=AssembleNativeMesh(mpi,std::move(retained[k]->owned), requests[k]->ghostLayers);
+                                     moved.transfers=std::move(retained[k]->transfers);
+                                 }
+                                 else
+                                     moved = NativeMeshTransition::Build(*source.RequireNative(), mpi, input, requests[k]->ghostLayers);
                                  {
                                      result._next = UnstructuredMesh::FromNative(mpi, std::move(moved.state));
                                      result._next->mRank = source.mRank;
@@ -313,9 +353,7 @@ namespace DNDS::Geom
                                      for (auto kind : {EntityKind::Node, EntityKind::Bnd})
                                          plan.reorderedKinds.insert(kind);
                                  for (const auto &[kind, permutation] : input.localPermutations)
-                                     plan.reorderedKinds.insert(kind);
-                             },
-                             "subgroup mesh rebuild failed");
+                                     plan.reorderedKinds.insert(kind); }, "subgroup mesh rebuild failed");
 
         std::vector<std::vector<size_t>> active;
         index rounds = 0;

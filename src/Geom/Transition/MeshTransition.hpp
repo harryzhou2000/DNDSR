@@ -105,6 +105,18 @@ namespace DNDS::Geom
         /// remain serialized against unrelated writers through publication.
         static Batch PrepareBatch(const MPIInfo &control, const std::vector<std::optional<Request>> &requests,
                                   const std::function<void(const char *)> &checkpoint = {});
+        /// Reuse an existing matching namespace for the combined setup routes.
+        static Batch PrepareBatch(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                  const std::vector<std::optional<Request>> &requests,
+                                  const std::function<void(const char *)> &checkpoint = {});
+
+    private:
+        static Batch PrepareBatchImpl(const MPIInfo &control,
+                                      const std::shared_ptr<Runtime::CommunicationContext> &context,
+                                      const std::vector<std::optional<Request>> &requests,
+                                      const std::function<void(const char *)> &checkpoint);
+
+    public:
         /// Reserve every local target and validate all attachments before
         /// publishing any part of the batch. Includes control-only ranks.
         static void PublishBatch(const MPIInfo &control, Batch &prepared);
@@ -143,6 +155,9 @@ namespace DNDS::Geom
     public:
         Batch(const Batch &) = delete;
         Batch(Batch &&) noexcept = default;
+        /// Borrow a retained parent correspondence for downstream numerical
+        /// preparation. A consumer cannot publish or remove a single slot.
+        const PreparedMeshTransition &At(size_t slot) const { return _slots.at(slot).value(); }
     };
 
     /// Collective primary-only checkpoint, including per-rank JSON. Preserves

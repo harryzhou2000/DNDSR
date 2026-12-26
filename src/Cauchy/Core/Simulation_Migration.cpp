@@ -36,7 +36,7 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(_pendingRedistribution, "missing redistribution request");
         const size_t count = _domains.size();
-        std::vector<std::unique_ptr<PreparedGeometryRedistribution>> geometry(count);
+        std::vector<std::optional<PreparedGeometryRedistribution::Request>> requests(count);
         std::vector<CFV::DerivedDataTransfer *> transfers(count, nullptr);
         std::vector<std::unique_ptr<Domain>> candidates(count);
         std::vector<BoundaryMigrationCache> packets(count);
@@ -52,16 +52,13 @@ namespace DNDS::Cauchy
             {
                 _domains[i]->DrainEvaluationDependency();
                 _domains[i]->_execution.Synchronize();
+                const auto &fv = _domains[i]->Discretization();
+                requests[i].emplace(PreparedGeometryRedistribution::Request{fv.PreparedGeometry(),
+                    _pendingRedistribution->domains[i], _pendingRedistribution->ghostLayers, fv.Metrics().Communication()});
             } });
-        // Geometry and solver candidates are separate collective providers.
-        // A disjoint group can finish its geometry while another is busy.
-        // No survivor sees a candidate until the entire phase is admitted.
-        Geom::Setup::PrepareGroups(control, members, [&](index i)
-                                   {
-            const auto &fv = _domains[i]->Discretization();
-            geometry[i] = PreparedGeometryRedistribution::Prepare(fv.PreparedGeometry(),
-                _pendingRedistribution->domains[i], _pendingRedistribution->ghostLayers, fv.Metrics().Communication());
-            transfers[i] = &geometry[i]->Transfer(); }, "geometry redistribution failed on another group");
+        auto geometry = PreparedGeometryRedistribution::PrepareBatch(control, requests);
+        for (auto i : members)
+            transfers[i] = &geometry->Transfer(i);
         Geom::Setup::PrepareGroups(control, members, [&](index i)
                                    {
             const auto &domain = *_domains[i];
@@ -92,9 +89,7 @@ namespace DNDS::Cauchy
         // All numerical owners and interface packets exist before publication.
         // Mesh handles are detached transaction slots, so failures above leave
         // every live domain, session and frozen packet usable.
-        for (size_t i = 0; i < count; ++i)
-            if (geometry[i])
-                geometry[i]->Publish();
+        geometry->Publish();
         for (size_t i = 0; i < count; ++i)
             if (replacements[i])
                 sessions[i]->RebindNumerics(std::move(*replacements[i]));

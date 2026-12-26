@@ -139,127 +139,137 @@ namespace DNDS::Geom
                                                           CaptureScope scope)
     {
         NativeOwnedMeshData result;
+        std::string inventory;
+        FieldTransferDetail::LocalStage(mpi, source.PreparationCommunication(), [&]
+                                        { result = CaptureLocal(source, mpi, inventory, scope); });
+        Agree(mpi, result, inventory);
+        return result;
+    }
+
+    NativeOwnedMeshData NativeMeshAssembler::CaptureLocal(const UnstructuredMeshState &source, const MPIInfo &mpi,
+                                                          std::string &inventory, CaptureScope scope)
+    {
+        NativeOwnedMeshData result;
         const bool primary = scope == CaptureScope::Primary;
         const auto captureFamily = [primary](EntityKind kind)
         {
             return !primary || kind == EntityKind::Cell || kind == EntityKind::Node || kind == EntityKind::Bnd;
         };
-        const auto cell = source._spaces.find(EntityKind::Cell);
-        if (cell != source._spaces.end())
-            result.communication = cell->second.identity.Communication();
-        std::string inventory;
-        result.LocalStage(mpi, [&]
-                          {
-            source.Validate();
-            const auto &snapshot = source.Snapshot(Runtime::Device::Host()).Live();
-            result.retainedRead = std::make_shared<MeshReadAccess>(source.Snapshot(Runtime::Device::Host()).AcquireRead());
-            result.identity = {source.MeshNamespace(), source.IdHighWater()};
-            result.provenance = source.Provenance();
-            if (primary)
+        result.communication = source.PreparationCommunication();
+        inventory.clear();
+        source.Validate();
+        const auto &snapshot = source.Snapshot(Runtime::Device::Host()).Live();
+        result.retainedRead = std::make_shared<MeshReadAccess>(source.Snapshot(Runtime::Device::Host()).AcquireRead());
+        result.identity = {source.MeshNamespace(), source.IdHighWater()};
+        result.provenance = source.Provenance();
+        if (primary)
+        {
+            for (auto kind : {EntityKind::Face, EntityKind::Edge})
             {
-                for (auto kind : {EntityKind::Face, EntityKind::Edge})
+                result.identity.nextIds.erase(kind);
+                if (result.provenance)
                 {
-                    result.identity.nextIds.erase(kind);
-                    if (result.provenance)
-                    {
-                        result.provenance->sourceIds.erase(kind);
-                        result.provenance->sourceKinds.erase(kind);
-                    }
+                    result.provenance->sourceIds.erase(kind);
+                    result.provenance->sourceKinds.erase(kind);
                 }
-                if (result.provenance && result.provenance->sourceIds.empty())
-                    result.provenance.reset();
             }
-            if (result.provenance)
-                for (const auto &[kind, values] : result.provenance->sourceIds)
-                    result.retainedProvenance.push_back(std::make_shared<Runtime::Array<index>::ReadLease>(values.Read()));
-            if (primary)
-                result.requirements.wallDistance = source.Requirements().wallDistance;
-            else
-                result.requirements = source.Requirements();
-            result.audit = source.AuditOptions();
-            if (!primary)
+            if (result.provenance && result.provenance->sourceIds.empty())
+                result.provenance.reset();
+        }
+        if (result.provenance)
+            for (const auto &[kind, values] : result.provenance->sourceIds)
+                result.retainedProvenance.push_back(std::make_shared<Runtime::Array<index>::ReadLease>(values.Read()));
+        if (primary)
+            result.requirements.wallDistance = source.Requirements().wallDistance;
+        else
+            result.requirements = source.Requirements();
+        result.audit = source.AuditOptions();
+        if (!primary)
+        {
+            result.ghostSpec = source.GhostSpecification();
+            for (int part = 0; part < source.NLocalParts(); ++part)
+                result.localPartRanges.push_back(source.LocalPartRanges(part));
+        }
+        result.dimension = snapshot.semantics.dim;
+        result.periodic = snapshot.semantics.isPeriodic;
+        result.periodicInfo = snapshot.semantics.periodicInfo;
+        // Fixed query slots and named descriptors can be exact aliases.
+        // Validate each descriptor, but convert one retained payload once.
+        using CaptureKey = std::tuple<uintptr_t, EntityKind, EntityKind, MeshAdjState>;
+        std::map<CaptureKey, RArray> converted;
+        auto global = [&](const AdjacencyDescriptor &key, const Runtime::ArrayPair<index> &rows, MeshAdjState state)
+        {
+            MeshAdjacencyRead read(key, source.Entities(key.from), source.Entities(key.to), state, rows.owned, &rows.ghost);
+            const CaptureKey identity{reinterpret_cast<uintptr_t>(rows.owned.SharedStorage().get()), key.from, key.to, state};
+            auto found = converted.find(identity);
+            if (found != converted.end())
+                return found->second;
+            const auto &shape = rows.owned.Layout();
+            auto result = Runtime::BuildArrayRows<index>(shape, [&](size_t row, auto output)
+                                                         { read.ConvertRowTo(index(row), Adj_PointToGlobal, output.data()); }, true);
+            converted.emplace(identity, result);
+            return result;
+        };
+        for (size_t slot = 0; slot < snapshot.relations.size(); ++slot)
+            if (snapshot.relations[slot] &&
+                (!primary || slot == size_t(MeshRelation::CellNodes) || slot == size_t(MeshRelation::BoundaryNodes)))
             {
-                result.ghostSpec = source.GhostSpecification();
-                for (int part = 0; part < source.NLocalParts(); ++part)
-                    result.localPartRanges.push_back(source.LocalPartRanges(part));
+                auto array = global(FacadeKey(slot), *snapshot.relations[slot], Adj_PointToLocal);
+                result.relations[slot] = std::move(array);
             }
-            result.dimension = snapshot.semantics.dim;
-            result.periodic = snapshot.semantics.isPeriodic;
-            result.periodicInfo = snapshot.semantics.periodicInfo;
-            // Fixed query slots and named descriptors can be exact aliases.
-            // Validate each descriptor, but convert one retained payload once.
-            using CaptureKey = std::tuple<uintptr_t, EntityKind, EntityKind, MeshAdjState>;
-            std::map<CaptureKey, RArray> converted;
-            auto global = [&](const AdjacencyDescriptor &key, const Runtime::ArrayPair<index> &rows, MeshAdjState state)
-            {
-                MeshAdjacencyRead read(key, source.Entities(key.from), source.Entities(key.to), state, rows.owned, &rows.ghost);
-                const CaptureKey identity{reinterpret_cast<uintptr_t>(rows.owned.SharedStorage().get()), key.from, key.to, state};
-                auto found = converted.find(identity);
-                if (found != converted.end()) return found->second;
-                const auto &shape = rows.owned.Layout();
-                auto result = Runtime::BuildArrayRows<index>(shape,
-                                                             [&](size_t row, auto output)
-                                                             {
-                    read.ConvertRowTo(index(row), Adj_PointToGlobal, output.data());
-                }, true);
-                converted.emplace(identity, result);
-                return result;
-            };
-            for (size_t slot = 0; slot < snapshot.relations.size(); ++slot)
-                if (snapshot.relations[slot] &&
-                    (!primary || slot == size_t(MeshRelation::CellNodes) || slot == size_t(MeshRelation::BoundaryNodes)))
-                {
-                    auto array = global(FacadeKey(slot), *snapshot.relations[slot], Adj_PointToLocal);
-                    result.relations[slot] = std::move(array);
-                }
-            result.cellCellsComplete = source.Requirements().inverse &&
-                                       result.relations[size_t(MeshRelation::CellCells)].has_value();
-            if (!primary)
-                for (const auto &[key, relation] : source._namedRelations)
-                    result.namedRelations.emplace(key, global(key, relation.data.rows, relation.data.state));
-            auto capture = [](auto &destination, const auto &pair) { if (pair) destination = pair->owned; };
-            capture(result.coords, snapshot.coords);
-            capture(result.nodeWallDist, snapshot.nodeWallDist);
-            capture(result.cellInfo, snapshot.cellInfo);
-            capture(result.bndInfo, snapshot.bndInfo);
-            capture(result.cellNodesPbi, snapshot.cellNodesPbi);
-            capture(result.bndNodesPbi, snapshot.bndNodesPbi);
-            if (!primary)
-            {
-                capture(result.faceInfo, snapshot.faceInfo);
-                capture(result.edgeInfo, snapshot.edgeInfo);
-                capture(result.cellFacesPbi, snapshot.cellFacesPbi);
-                capture(result.faceNodesPbi, snapshot.faceNodesPbi);
-                capture(result.cellEdgesPbi, snapshot.cellEdgesPbi);
-                capture(result.edgeNodesPbi, snapshot.edgeNodesPbi);
-            }
-            for (const auto &[kind, family] : source._spaces)
-            {
-                if (!captureFamily(kind))
-                    continue;
-                EntitySpace::CheckCommunicator(family.identity._mpi.comm, mpi.comm);
-                auto read = source._originalIds.at(kind).Read();
-                RArray ids(Runtime::RowLayout::Dense(size_t(family.owned), 1));
-                { auto write = ids.Write();
-                  for (index row = 0; row < family.owned; ++row) write.View()(size_t(row), 0) = read.View()(size_t(row), 0); }
-                result.ids.emplace(kind, std::move(ids));
-                inventory += "k" + std::to_string(int(kind)) + ":";
-                for (auto count : family.global->RLengths()) inventory += std::to_string(count) + ",";
-            }
-            inventory += "d" + std::to_string(result.dimension) + "p" + std::to_string(result.periodic) + ":" + result.identity.meshNamespace;
-            for (const auto &[kind, next] : result.identity.nextIds) inventory += "i" + std::to_string(int(kind)) + ":" + std::to_string(next) + ";";
-            const auto &r = result.requirements;
-            inventory += "q" + std::to_string(r.faces) + std::to_string(r.inverse) + std::to_string(r.edges) +
-                         std::to_string(r.cellFaceNeighbors) + std::to_string(r.wallDistance) + std::to_string(r.allFaceCellsLocal);
-            for (size_t slot = 0; slot < result.relations.size(); ++slot)
-                if (result.relations[slot]) inventory += "r" + std::to_string(slot) + ";";
-            for (const auto &[key, unused] : result.namedRelations) inventory += key.Signature();
-            inventory += result.provenance ? "p" + result.provenance->Signature() : "p;";
-            DNDS_check_throw_info(inventory.size() <= size_t(INT_MAX), "native capture inventory exceeds MPI range"); });
-        Agree(mpi, result, inventory);
+        result.cellCellsComplete = source.Requirements().inverse &&
+                                   result.relations[size_t(MeshRelation::CellCells)].has_value();
+        if (!primary)
+            for (const auto &[key, relation] : source._namedRelations)
+                result.namedRelations.emplace(key, global(key, relation.data.rows, relation.data.state));
+        auto capture = [](auto &destination, const auto &pair)
+        { if (pair) destination = pair->owned; };
+        capture(result.coords, snapshot.coords);
+        capture(result.nodeWallDist, snapshot.nodeWallDist);
+        capture(result.cellInfo, snapshot.cellInfo);
+        capture(result.bndInfo, snapshot.bndInfo);
+        capture(result.cellNodesPbi, snapshot.cellNodesPbi);
+        capture(result.bndNodesPbi, snapshot.bndNodesPbi);
+        if (!primary)
+        {
+            capture(result.faceInfo, snapshot.faceInfo);
+            capture(result.edgeInfo, snapshot.edgeInfo);
+            capture(result.cellFacesPbi, snapshot.cellFacesPbi);
+            capture(result.faceNodesPbi, snapshot.faceNodesPbi);
+            capture(result.cellEdgesPbi, snapshot.cellEdgesPbi);
+            capture(result.edgeNodesPbi, snapshot.edgeNodesPbi);
+        }
         for (const auto &[kind, family] : source._spaces)
-            if (captureFamily(kind))
-                result.spaces.emplace(kind, family.identity.WithGhosts({}));
+        {
+            if (!captureFamily(kind))
+                continue;
+            EntitySpace::CheckCommunicator(family.identity._mpi.comm, mpi.comm);
+            auto read = source._originalIds.at(kind).Read();
+            RArray ids(Runtime::RowLayout::Dense(size_t(family.owned), 1));
+            {
+                auto write = ids.Write();
+                for (index row = 0; row < family.owned; ++row)
+                    write.View()(size_t(row), 0) = read.View()(size_t(row), 0);
+            }
+            result.ids.emplace(kind, std::move(ids));
+            result.spaces.emplace(kind, family.identity.WithoutGhosts());
+            inventory += "k" + std::to_string(int(kind)) + ":";
+            for (auto count : family.global->RLengths())
+                inventory += std::to_string(count) + ",";
+        }
+        inventory += "d" + std::to_string(result.dimension) + "p" + std::to_string(result.periodic) + ":" + result.identity.meshNamespace;
+        for (const auto &[kind, next] : result.identity.nextIds)
+            inventory += "i" + std::to_string(int(kind)) + ":" + std::to_string(next) + ";";
+        const auto &r = result.requirements;
+        inventory += "q" + std::to_string(r.faces) + std::to_string(r.inverse) + std::to_string(r.edges) +
+                     std::to_string(r.cellFaceNeighbors) + std::to_string(r.wallDistance) + std::to_string(r.allFaceCellsLocal);
+        for (size_t slot = 0; slot < result.relations.size(); ++slot)
+            if (result.relations[slot])
+                inventory += "r" + std::to_string(slot) + ";";
+        for (const auto &[key, unused] : result.namedRelations)
+            inventory += key.Signature();
+        inventory += result.provenance ? "p" + result.provenance->Signature() : "p;";
+        DNDS_check_throw_info(inventory.size() <= size_t(INT_MAX), "native capture inventory exceeds MPI range");
         return result;
     }
 

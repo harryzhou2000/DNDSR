@@ -474,8 +474,8 @@ namespace DNDS::Geom
     {
         auto global = std::make_shared<GlobalOffsetsMapping>();
         global->setMPIAlignBcast(anchor._mpi, owned);
-        std::vector<index> empty;
-        auto ghosts = std::make_shared<OffsetAscendIndexMapping>((*global)(anchor._mpi.rank, 0), owned, empty, *global, anchor._mpi);
+        auto ghosts = std::make_shared<OffsetAscendIndexMapping>((*global)(anchor._mpi.rank, 0), owned,
+                                                                 OffsetAscendIndexMapping::OwnedOnly{anchor._mpi.size});
         Runtime::VersionTracker versions;
         EntitySpace result(kind, anchor._mpi, owned, 0, anchor._identity, versions.Stamp(), global, ghosts, versions);
         result._publishedMaps = true;

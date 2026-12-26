@@ -36,8 +36,8 @@ namespace DNDS::Geom
     {
         auto global = std::make_shared<GlobalOffsetsMapping>();
         global->setMPIAlignBcast(mpi, owned);
-        std::vector<index> empty;
-        auto ghost = std::make_shared<OffsetAscendIndexMapping>((*global)(mpi.rank, 0), owned, empty, *global, mpi);
+        auto ghost = std::make_shared<OffsetAscendIndexMapping>((*global)(mpi.rank, 0), owned,
+                                                                OffsetAscendIndexMapping::OwnedOnly{mpi.size});
         Runtime::VersionTracker versions;
         EntitySpace result(kind, mpi, owned, 0, std::make_shared<const uint8_t>(0),
                            versions.Stamp(), std::move(global), std::move(ghost), versions);
@@ -69,6 +69,18 @@ namespace DNDS::Geom
         CheckNativeSpaceInput(_mpi, _kind, _owned, valid);
         auto ghost = std::make_shared<OffsetAscendIndexMapping>((*_global)(_mpi.rank, 0), _owned,
                                                                 globals, *_global, _mpi);
+        return WithGhostMap(std::move(ghost));
+    }
+
+    EntitySpace EntitySpace::WithoutGhosts() const
+    {
+        Validate();
+        return WithGhostMap(std::make_shared<OffsetAscendIndexMapping>(
+            (*_global)(_mpi.rank, 0), _owned, OffsetAscendIndexMapping::OwnedOnly{_mpi.size}));
+    }
+
+    EntitySpace EntitySpace::WithGhostMap(std::shared_ptr<OffsetAscendIndexMapping> ghost) const
+    {
         const auto count = index(ghost->ghostIndex.size());
         EntitySpace result(_kind, _mpi, _owned, count, _identity, _stamp,
                            _global, std::move(ghost), _versions);

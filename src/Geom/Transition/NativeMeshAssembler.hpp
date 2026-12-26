@@ -28,6 +28,12 @@ namespace DNDS::Geom
             Primary ///< Cell and boundary node cones, primary IDs, and their companions.
         };
 
+        /// Local phase. Pins the input and detaches the owned rows from
+        /// the old ghost schedule. The coordinator must compare the complete
+        /// inventory on the mesh membership before distributed consumption.
+        static NativeOwnedMeshData CaptureLocal(const UnstructuredMeshState &source, const MPIInfo &mpi,
+                                                std::string &inventory, CaptureScope scope = CaptureScope::Full);
+        /// One-mesh driver for capture and inventory agreement.
         static NativeOwnedMeshData CaptureOwned(const UnstructuredMeshState &source, const MPIInfo &mpi,
                                                 CaptureScope scope = CaptureScope::Full);
         static std::shared_ptr<const UnstructuredMeshState> Build(const MPIInfo &mpi, NativeOwnedMeshData owned,

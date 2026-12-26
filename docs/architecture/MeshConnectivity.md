@@ -481,6 +481,45 @@ are rank-offset addresses. Persistent `(namespace, kind, ID)` identity is
 separate and is never used as an adjacency subscript. Maps must be refreshed
 when numbering changes; equal counts do not prove the same order.
 
+## Coordinated placement and remapping
+
+Single-mesh callers keep the synchronous transition APIs. Cauchy submits
+an ordered slot list through `PreparedMeshTransition::PrepareBatch`. Each
+rank omits the slots for groups it does not belong to. A member that owns
+zero rows still participates. The retained path shares the same owned
+transition code with `NativeMeshTransition::BuildOwned`.
+
+1. `NativeMeshAssembler::CaptureLocal` pins the source, validates its
+   published ordering and converts owned incidences to global numbering.
+   The caller agrees the exact inventory before consuming it. Ownership
+   here excludes all ghost suffixes throughout the group. It is safe to
+   construct an empty push and pull schedule locally. An empty pull list
+   on one rank alone would be insufficient.
+2. `NativeMeshTransition::RunOwned` resolves explicit and default follow
+   specifications by dependency depth. Each local builder identifies
+   remote leader rows. It coalesces references from all followers of
+   the same leader. The controller submits a combined lookup across mesh
+   groups, waits and returns results to the corresponding local builders.
+   The rank numbers in those results are in the mesh communicator.
+3. The controller constructs placement routes, then uses another combined
+   lookup to remap remote references. It submits relation payloads for
+   every slot before retiring the batch and sorting ordered aliases.
+   Companion payloads have a separate completion point. Final assembly
+   materializes the requested ghost closure. The coordinator reserves all
+   destination handles and field attachments before publishing any.
+
+The default follow list moves nodes and boundary records with cells.
+An explicit list replaces that default. TreeOverset includes both and
+also follows retained faces and edges through their cell incidences. A
+shared entity goes to the smallest target rank among its incident cells.
+A physical periodic boundary follows its own side. This preserves
+persistent IDs and ordered topology across an ownership change. Explicit
+destruction and recreation allocates new identities.
+
+Some providers still make blocking calls within a mesh group, including
+missing inverse construction, permutation and route setup, and final
+closure. A combined payload wait does not remove those dependencies.
+
 ## Closure and sentinels
 
 `NumCell()` counts owned cells; `NumCellProc()` includes ghosts. An entry in a

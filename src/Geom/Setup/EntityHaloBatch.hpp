@@ -33,11 +33,43 @@ namespace DNDS::Geom::Setup
             MPI_Comm domain;
             size_t columns;
             bool needsContext = false;
+            const std::vector<index> *requested = nullptr;
         };
         static Runtime::RowTransferPlan Route(const std::shared_ptr<Runtime::CommunicationContext> &control,
-                                              std::vector<Input> &inputs);
+                                              std::vector<Input> &inputs, bool optionalSlots = false);
 
     public:
+        /// Ordered sparse pulls on independent numberings. A null space
+        /// denotes an absent membership or a slot unused in this round.
+        /// Supply every owned row even on members with no requests.
+        struct IndexLookup
+        {
+            const EntitySpace *space = nullptr;
+            MPI_Comm domain = MPI_COMM_NULL;
+            const std::vector<index> *values = nullptr;
+            const std::vector<index> *requested = nullptr;
+        };
+
+        /// Transport belongs to the coordinator. Local builders retain no
+        /// requests. BeginLookup copies the inputs into one Runtime transfer.
+        /// Wait returns replies in slot order, then in requested row order.
+        class LookupOperation
+        {
+            friend class EntityHaloBatch;
+            Runtime::Array<index> _replies;
+            Runtime::TransferOperation _operation;
+
+        public:
+            Runtime::Array<index> Wait()
+            {
+                _operation.Wait();
+                return std::move(_replies);
+            }
+        };
+
+        static LookupOperation BeginLookup(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                                           const std::vector<IndexLookup> &sets);
+
         /// Append ghosts in each original local numbering. The source group
         /// order may differ from coupling order. Return the agreed logical
         /// width to members whose local owned extent was zero.

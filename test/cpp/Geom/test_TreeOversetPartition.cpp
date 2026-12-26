@@ -65,6 +65,35 @@ TEST_CASE("A joint geometry halo preserves distinct mesh numbering with reversed
             CHECK(slot.values[row] == std::array<double, 4>{id, -id, id + 1, id + 2});
         }
     }
+    // Explicit lookup can request a different subset and ordering from a
+    // published ghost list. Exercise repeated keys, send-only ranks and
+    // one slot absent on every member in this round.
+    using Halo = G::Setup::EntityHaloBatch;
+    std::vector<Halo::IndexLookup> requests(4);
+    std::array<std::vector<DNDS::index>, 3> ownedKeys, pulls;
+    std::vector<DNDS::index> expected;
+    for (int i = 0; i < 3; ++i)
+        if (spaces[i])
+        {
+            const auto &space = *spaces[i];
+            for (DNDS::index row = 0; row < space.NumOwned(); ++row)
+                ownedKeys[i].push_back(10000 * i + space.LocalToGlobal(row));
+            if (world.rank || world.size == 1)
+                pulls[i] = {space.NumGlobal() - 1, 0, space.NumGlobal() - 1};
+            for (auto g : pulls[i])
+                expected.push_back(10000 * i + g);
+            requests[i] = {&space, communicators[i], &ownedKeys[i], &pulls[i]};
+        }
+    auto lookup = Halo::BeginLookup(control, requests);
+    for (auto &input : ownedKeys)
+        input.clear();
+    for (auto &keys : pulls)
+        keys.clear();
+    const auto replies = lookup.Wait();
+    REQUIRE(replies.RowCount() == expected.size());
+    const auto read = replies.Read();
+    for (size_t i = 0; i < expected.size(); ++i)
+        CHECK(read.View()(i, 0) == expected[i]);
     fields.clear();
     for (auto &space : spaces)
         space.reset();
@@ -483,6 +512,33 @@ TEST_CASE("Overset recuts keep each retained face with an incident cell")
         }
         CheckFields({migrated.mesh, migrated.fields});
         CheckFields(fixture);
+    }
+}
+
+TEST_CASE("Two distributed recuts use independent leader maps and preserve both face closures")
+{
+    if (world.size < 2)
+        return;
+    const auto coupling = R::CommunicationContext::Duplicate(world.comm);
+    auto a = Fixture(world, coupling), b = Fixture(world, coupling);
+    std::vector<int> split(size_t(a.mesh->NumCell()));
+    for (size_t i = 0; i < split.size(); ++i)
+        split[i] = int(i % world.size);
+    const auto first = O::PrepareNativeMigrations(coupling, {{0, a.mesh, a.fields, split}, {1, b.mesh, b.fields, split}});
+    REQUIRE(first.size() == 2);
+    std::vector<int> left(size_t(first[0].mesh->NumCell()), 0);
+    std::vector<int> right(size_t(first[1].mesh->NumCell()), world.size - 1);
+    const auto second = O::PrepareNativeMigrations(coupling, {{0, first[0].mesh, first[0].fields, left},
+                                                              {1, first[1].mesh, first[1].fields, right}});
+    REQUIRE(second.size() == 2);
+    for (size_t i = 0; i < second.size(); ++i)
+    {
+        const bool owner = world.rank == (i ? world.size - 1 : 0);
+        const auto &mesh = *second[i].mesh;
+        CHECK(mesh.Entities(G::EntityKind::Cell).NumLocal() == (owner ? 32 : 0));
+        CHECK(mesh.Entities(G::EntityKind::Face).NumLocal() == (owner ? 56 : 0));
+        CheckFields({first[i].mesh, first[i].fields});
+        CheckFields({second[i].mesh, second[i].fields});
     }
 }
 
