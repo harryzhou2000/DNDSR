@@ -52,6 +52,7 @@ namespace DNDS::Cauchy::CheckpointMetadata
     std::optional<Runtime::Array<index>> OversetActivity(const FiniteVolume &fv, bool fullLeaves = false);
     Runtime::Array<index> CellIds(const Domain &domain, bool fullLeaves = false);
     MeshEnvelope DescribeMesh(const Domain &domain, bool legacyRows = false);
+    Json MeshHashes(const MeshEnvelope &envelope, const std::array<uint64_t, 2> &hashes);
     Json GlobalMeshHashes(const MeshEnvelope &envelope, const MPIInfo &mpi);
     bool SameRows(const Runtime::Array<real> &left, const Runtime::Array<real> &right);
     std::string RowDifference(const Runtime::Array<real> &left, const Runtime::Array<real> &right,

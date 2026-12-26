@@ -190,7 +190,7 @@ namespace DNDS::Cauchy
                 auto &input = pending[id].emplace(prepared[id]->SpatialInput(std::move(sources[id].value()), config.Time(), observer(id), rank));
                 if (timings) input.seconds = &timings->at(id).domainSetup;
             } });
-        auto plans = FiniteVolumePreparation::Build(group, std::move(pending));
+        auto plans = FiniteVolumePreparation::Build(*control, *rank, std::move(pending));
         // Component detection and device providers have their own protocols.
         // Host state evaluation in between uses only the shared control group.
         Geom::Setup::PrepareGroups(control, members, [&](index id)
@@ -391,10 +391,6 @@ namespace DNDS::Cauchy
                 d.PrepareImplicit(fv.Settings(),d._timeSettings,MPIInfo(d.Communicator()).rank);
             } }, "a domain rejected its initial state");
         BindImplicit(control, rank, local, membership.size());
-        Geom::Setup::PrepareGroups(control, local, [](const Input &input)
-                                   {
-            const auto start=MPI_Wtime();
-            input.domain.InitializeStatistics();
-            if(input.seconds) *input.seconds+=MPI_Wtime()-start; }, "implicit setup failed on another rank");
+        BindStatistics(MPIInfo(control->Communicator()), local);
     }
 }

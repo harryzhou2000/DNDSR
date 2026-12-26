@@ -146,8 +146,10 @@ namespace DNDS::Cauchy
     class DofLinearSolver
     {
         friend class IndependentLinearSystems;
+        friend class LinearPreparation;
         struct Data;
         std::shared_ptr<Data> _data;
+        explicit DofLinearSolver(std::shared_ptr<Data> data) : _data(std::move(data)) {}
 
     public:
         using HaloBinder = LinearSolver::HaloBinder;

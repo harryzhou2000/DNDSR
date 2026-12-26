@@ -116,8 +116,7 @@ namespace DNDS::Cauchy
         if (data.internal)
             serializer->WriteInt("cauchy_internal_format", 1);
         serializer->WriteString("resolved_config", resolved.dump());
-        auto metadata = data.metadata;
-        metadata["mesh_hashes"] = CheckpointMetadata::GlobalMeshHashes(data.mesh, mpi);
+        const auto &metadata = data.metadata;
         serializer->WriteString("metadata_json", metadata.dump());
         if (!outputController.is_null() && metadata.at("restart_scope") != "latest_iterate")
             serializer->WriteString("output_controller_json", outputController.dump());

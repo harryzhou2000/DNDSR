@@ -40,6 +40,11 @@ namespace DNDS::Geom
 
 namespace DNDS::Cauchy
 {
+    namespace Detail
+    {
+        struct BoundaryPacketGroup;
+        struct BoundaryPacketBatch;
+    }
     class FieldMigrationBatch;
     class PreparedDomainGeometry;
     class DomainExecutionContext;
@@ -221,9 +226,7 @@ namespace DNDS::Cauchy
         explicit FiniteVolume(std::shared_ptr<const Data> data) : _data(std::move(data)) {}
         FiniteVolume(PreparedDomainGeometry, const DomainSettings &, const EquationSystem &,
                      Diagnostics::SetupProgress, std::shared_ptr<Runtime::CommunicationWorker>,
-                     std::optional<CFV::FiniteVolumePlan> = {},
-                     std::optional<CFV::VariationalReconstructionPlan> = {}, const FiniteVolume *source = nullptr,
-                     CFV::DerivedDataTransfer *transfer = nullptr);
+                     std::optional<CFV::FiniteVolumePlan> = {});
         void ValidateBoundaryLayout(const BoundaryInputs &input) const;
         enum class BoundaryTarget
         {
@@ -1027,11 +1030,10 @@ namespace DNDS::Cauchy
         friend class Domain;
         friend class HistoryBatch;
         friend class DomainInitialization;
-        /// The controller admits all groups' ordered publication identities
-        /// before calling the subgroup payload provider.
-        std::vector<BoundaryInputs> TransferAdmittedBoundaryPackets(
-            const FiniteVolume &, const std::vector<BoundaryInputs> &, CFV::DerivedDataTransfer &,
-            std::optional<Physics::Chemistry::ChemicalWorkerPool>) const;
+        friend struct Detail::BoundaryPacketGroup;
+        /// The controller admits ordered identities before combining boundary
+        /// parents. Only the FV owner writes the unpublished shield columns.
+        static void TransferAdmittedBoundaryPackets(Detail::BoundaryPacketBatch &);
         std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryObservation() const;
         /// A null cell destination skips volume evaluation and transfer, including on CUDA.
         void CaptureHostFields(const EquationDofs &, const Workspace &, bool capture,

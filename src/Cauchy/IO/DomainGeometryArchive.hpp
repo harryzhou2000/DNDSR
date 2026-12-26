@@ -17,6 +17,10 @@ namespace DNDS::Cauchy
     public:
         static DomainGeometryArchive Capture(const PreparedDomainGeometry &geometry,
                                              Geom::DyadicTree::BalanceMode balance = Geom::DyadicTree::BalanceMode::Face);
+        /// Material checkpoint phase. Pins the native source and returns its
+        /// exact inventory. The controller must agree that inventory across
+        /// mesh members before this image can reach a file provider.
+        static DomainGeometryArchive CaptureMaterialLocal(const PreparedDomainGeometry &, std::string &inventory);
         void Write(const std::shared_ptr<Runtime::CommunicationContext> &io,
                    const Serializer::SerializerBaseSSP &serializer) const;
         /// Authoritative Cartesian ingress, before Domain/state construction.

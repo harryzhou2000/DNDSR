@@ -19,6 +19,9 @@ namespace DNDS::Cauchy
             real *seconds;
         };
         static void BindImmersed(Domain &);
+        static bool BindStatistics(const MPIInfo &, const std::vector<Input> &);
+        friend class Domain;
+        static void ResetStatistics(Domain &);
         static DomainCoupledStageOperator BuildMiddle(Domain &, EquationDofs &, const DomainSettings &);
         static void BindSpatial(const MPIInfo &, const std::vector<Input> &, size_t);
         static void BindImplicit(const std::shared_ptr<Runtime::CommunicationContext> &, RankExecution &,

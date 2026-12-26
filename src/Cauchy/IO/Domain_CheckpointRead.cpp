@@ -1,6 +1,7 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Implicit/ScalarPressureControl.hpp"
 #include "Cauchy/IO/TemporalStatistics.hpp"
+#include "Geom/Setup/RecordBatch.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "Cauchy/IO/StateArchive.hpp"
@@ -261,7 +262,11 @@ namespace DNDS::Cauchy
                 _statistics->Drain();
                 checkpoint->statistics = std::make_shared<TemporalStatistics>(fv, _state.accepted.ComponentNumber(), boundary); });
             if (statistics)
-                checkpoint->statistics->Restore(metadata.at("statistics"), *statistics, route);
+            {
+                auto values = Geom::Setup::Transfer(route, *statistics);
+                MPI::LocalStage(mpi, [&]
+                                { checkpoint->statistics->RestoreLocal(metadata.at("statistics"), values); });
+            }
         }
         const auto currentActivity = OversetActivity(_problem.finiteVolume);
         DNDS_check_throw_info(bool(currentActivity) == bool(activity), "restart changes overset participation");

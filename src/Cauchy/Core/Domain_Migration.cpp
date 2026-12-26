@@ -1,6 +1,8 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/IO/TemporalStatistics.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Geom/Setup/MeshGroup.hpp"
+#include "Geom/Setup/PartitionRows.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Cauchy/Core/FieldMigration.hpp"
 #include "Cauchy/Discretization/BoundaryMigration.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -79,6 +81,52 @@ namespace DNDS::Cauchy
         _state.trial.Fields().SetName(_problem.name + "/trial", DNDS_ALLOCATION_SITE());
         _state.initial.Fields().SetName(_problem.name + "/initial", DNDS_ALLOCATION_SITE());
         _state.residual.Fields().SetName(_problem.name + "/residual", DNDS_ALLOCATION_SITE());
+    }
+
+    namespace
+    {
+        struct StatisticsInput
+        {
+            const TemporalStatistics &source;
+            TemporalStatistics &destination;
+            const Runtime::RowTransferPlan &route;
+        };
+
+        /// One ragged record per owned parent. Reuse the cell permutation
+        /// and preserve peer order even when the material boundary moved.
+        struct StatisticsRows : Geom::Setup::MeshMember
+        {
+            const StatisticsInput &input;
+            std::tuple<std::vector<Geom::Setup::PartitionColumn<real>>> payloads;
+            std::vector<index> sendOffsets, send, receiveOffsets, receive;
+            Json metadata;
+            Runtime::Array<real> received;
+            explicit StatisticsRows(const StatisticsInput &input)
+                : MeshMember(MPIInfo(input.route.Communicator())), input(input) {}
+            DNDS_LOCAL_OPERATOR std::string Describe() const { return "Cauchy/statistics/v1"; }
+            DNDS_LOCAL_OPERATOR void Prepare()
+            {
+                const auto &route = input.route;
+                DNDS_check_throw_info(route.Valid() && !route.HasCollisions(), "invalid statistics migration route");
+                auto archive = input.source.Archive();
+                DNDS_check_throw_info(archive.second.RowCount() == route.SourceRows(), "statistics source rows changed");
+                metadata = std::move(archive.first);
+                const auto flatten = [](const auto &peers, auto &offsets, auto &rows, index count)
+                {
+                    offsets.push_back(0);
+                    for (const auto &peer : peers)
+                    {
+                        rows.insert(rows.end(), peer.begin(), peer.end());
+                        offsets.push_back(index(rows.size()));
+                    }
+                    DNDS_check_throw_info(index(rows.size()) == count, "incomplete statistics permutation");
+                };
+                flatten(route.SendRows(), sendOffsets, send, route.SourceRows());
+                flatten(route.ReceiveRows(), receiveOffsets, receive, route.DestinationRows());
+                std::get<0>(payloads).push_back({std::move(archive.second), &received, &sendOffsets, &send, &receiveOffsets, {}, &receive});
+            }
+            DNDS_LOCAL_OPERATOR void Finish() { input.destination.RestoreLocal(metadata, received); }
+        };
     }
 
     void DomainInitialization::Migrate(const std::shared_ptr<Runtime::CommunicationContext> &control, RankExecution &rank,
@@ -226,6 +274,7 @@ namespace DNDS::Cauchy
             if (oldInterfaces)
                 retained.emplace(oldInterfaces->CaptureHistory());
             packets.resize(count);
+            DNDS_check_throw_info(count <= size_t(std::numeric_limits<int>::max()) / roles, "too many boundary migration roles");
             flags.resize(count * roles);
             for (const auto &input : local)
             {
@@ -256,11 +305,11 @@ namespace DNDS::Cauchy
 
         // flags is already global. Nonmembers must join the same agreement
         // even when no packet is retained anywhere on their own rank.
-        std::vector<MPI::GroupDescription> descriptions;
+        std::vector<std::optional<Detail::BoundaryPacketGroup>> groups;
         MPI::LocalStage(mpi, [&]
                         {
             if (std::any_of(flags.begin(), flags.end(), [](int bits) { return bits & present; }))
-                descriptions.resize(count);
+                groups.resize(count);
             for (const auto &input : local)
             {
                 auto &group = packets[input.slot];
@@ -278,27 +327,20 @@ namespace DNDS::Cauchy
                         group.unique.push_back(**group.targets[i]);
                 }
                 if (!group.unique.empty())
-                    descriptions[input.slot] = Detail::DescribeBoundaryPackets(
-                        MPIInfo(input.domain.Communicator()), group.unique, &group.indices);
+                    groups[input.slot].emplace(Detail::BoundaryPacketGroup{
+                        input.domain.Discretization(), sources[input.slot]->Discretization(), group.unique,
+                        *transfers[input.slot], input.domain.ChemicalWorkers(), &group.indices, {}});
             } }, "interface migration allocation failed on another rank");
-        MPI::AgreeGroupDescriptions(mpi, descriptions);
-
-        // Variable boundary parents and statistics still have synchronous
-        // subgroup providers. Do not start them inside a local stage.
-        Geom::Setup::PrepareGroups(control, local, [&](const Input &input)
-                                   {
-            const auto slot = input.slot;
-            auto &group = packets[slot];
-            if (group.unique.empty())
-                return;
-            const auto moved = input.domain.Discretization().TransferAdmittedBoundaryPackets(
-                sources[slot]->Discretization(), group.unique, *transfers[slot], input.domain.ChemicalWorkers());
-            for (size_t i = 0; i < roles; ++i)
-                if (flags[slot * roles + i] & present)
-                    *group.targets[i] = moved.at(group.indices[i]); }, "frozen interface migration failed on another group");
+        if (!groups.empty())
+            Detail::BoundaryPacketGroup::Transfer(control, groups);
 
         MPI::LocalStage(mpi, [&]
                         {
+            for (size_t slot = 0; slot < groups.size(); ++slot)
+                if (groups[slot])
+                    for (size_t i = 0; i < roles; ++i)
+                        if (flags[slot * roles + i] & present)
+                            *packets[slot].targets[i] = groups[slot]->moved.at(packets[slot].indices[i]);
             if (newInterfaces)
                 newInterfaces->PublishHistory(std::move(*retained));
             for (const auto &input : local)
@@ -310,17 +352,23 @@ namespace DNDS::Cauchy
                 if (domain._coupledMiddle && domain._coupledMiddle->bindBoundary && inputs.coupled[0])
                     domain._coupledMiddle->bindBoundary(*inputs.coupled[0]);
             } }, "migrated interface binding failed on another rank");
-        Geom::Setup::PrepareGroups(control, local, [&](const Input &input)
-                                   {
-            const auto &source = *sources[input.slot];
-            if (!source._statistics)
-                return;
-            auto &domain = input.domain;
-            domain.InitializeStatistics();
-            std::pair<Json, Runtime::Array<real>> packed;
-            const auto &route = transfers[input.slot]->Cells();
-            route.Context()->LocalStage([&]
-                                        { packed = source._statistics->Archive(); });
-            domain._statistics->Restore(packed.first, packed.second, route); }, "temporal statistics migration failed on another group");
+        // One common migration phase even when some ranks own no recorder.
+        if (!BindStatistics(mpi, local))
+            return;
+        std::vector<std::optional<StatisticsInput>> statistics;
+        MPI::LocalStage(mpi, [&]
+                        {
+            statistics.resize(count);
+            for (const auto &input : local)
+            {
+                const auto &old = sources[input.slot]->_statistics;
+                auto &next = input.domain._statistics;
+                DNDS_check_throw_info(bool(old) == bool(next), "statistics policy changed during migration");
+                if (old)
+                    statistics[input.slot].emplace(StatisticsInput{*old, *next, transfers[input.slot]->Cells()});
+            } });
+        Geom::Setup::MeshGroup<StatisticsRows> batch(mpi, control, statistics);
+        using Move = Geom::Setup::MeshPhase<&StatisticsRows::Prepare, Geom::Setup::PayloadRound<real>, &StatisticsRows::Finish>;
+        Geom::Setup::RunMeshPhases<Move>(batch);
     }
 }

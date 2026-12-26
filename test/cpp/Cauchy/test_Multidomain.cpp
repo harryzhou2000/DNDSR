@@ -3,6 +3,7 @@
 #include "Cauchy/Core/DomainRankGroup.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Implicit/NonlinearNormSum.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
@@ -35,6 +36,8 @@ namespace
 {
     std::atomic<bool> countingNorms{false};
     std::atomic<int> blockingNormVotes{0}, postedNormVotes{0};
+    MPI_Comm scaleControl = MPI_COMM_NULL;
+    int scaleRounds = 0, scaleRoutes = 0;
     std::atomic<bool> countingRefresh{false};
     std::atomic<int> refreshBroadcasts{0};
     std::atomic<bool> countingPlacement{false};
@@ -73,7 +76,79 @@ extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype
 {
     if (countingNorms)
         ++postedNormVotes;
+    if (comm == scaleControl && count == 1 && type == MPI_INT && op == MPI_MIN && in == MPI_IN_PLACE)
+        ++scaleRounds;
     return PMPI_Iallreduce(in, out, count, type, op, comm, request);
+}
+
+extern "C" int MPI_Ialltoall(const void *in, int n, MPI_Datatype type, void *out, int m, MPI_Datatype result,
+                             MPI_Comm comm, MPI_Request *request)
+{
+    if (scaleControl != MPI_COMM_NULL && comm != scaleControl && n == 1 && m == 1 && type == MPI_INT && result == MPI_INT)
+        ++scaleRoutes;
+    return PMPI_Ialltoall(in, n, type, out, m, result, comm, request);
+}
+
+TEST_CASE("Unstructured FV metrics bind every halo once and smooth by common dependency rounds")
+{
+    using Preparation = C::FiniteVolumePreparation;
+    std::vector<C::DomainRankGroup> groups{{"short", {0}}, {"disabled", {0}}, {"long", {0}}, {"single", {0}}};
+    if (mpi.size > 1)
+    {
+        groups[0].ranks.push_back(1);
+        groups[1].ranks = {1};
+        groups[2].ranks.insert(groups[2].ranks.begin(), 1);
+    }
+    const std::array<int, 4> passes{1, 0, 4, 2};
+    C::DomainPlacement placement(mpi.comm, groups);
+    C::RankExecution rank(R::Device::Host(), 0, true);
+    C::DomainSettings settings;
+    settings.numerics.reconstruction = "constant";
+    settings.numerics.limiter = "none";
+    settings.implicit.collectiveChecks = true;
+    const auto equation = C::EquationSystem::Resolve(settings.equation);
+    std::vector<std::optional<Preparation::Input>> inputs(groups.size());
+    std::vector<std::optional<C::FiniteVolume>> reference(groups.size());
+    for (auto i : placement.LocalDomains())
+    {
+        const DNDS::MPIInfo group(placement.Context(i)->Communicator());
+        auto mesh = CauchyTest::PeriodicQuads(group, 3, 1, 1. / 6);
+        settings.implicit.nIterCellSmoothScale = passes[i];
+        reference[i].emplace(mesh, settings, equation);
+        inputs[i].emplace(Preparation::Input{C::PreparedDomainGeometry(mesh), settings, equation, {}, {}});
+    }
+    // A rejected membership must still complete all later overlapping
+    // preparations. Retry below with a consistent pass count.
+    if (mpi.size > 1)
+    {
+        auto invalid = inputs;
+        if (mpi.rank == 1)
+            ++invalid[0]->settings.implicit.nIterCellSmoothScale;
+        CHECK_THROWS(Preparation::Build(*placement.ControlContext(), rank, std::move(invalid)));
+    }
+    scaleRounds = scaleRoutes = 0;
+    scaleControl = placement.Control();
+    auto plans = Preparation::Build(*placement.ControlContext(), rank, std::move(inputs));
+    scaleControl = MPI_COMM_NULL;
+    CHECK(scaleRounds == 4);
+    CHECK(scaleRoutes == int(placement.LocalDomains().size()));
+    REQUIRE(plans.size() == reference.size());
+    for (size_t i = 0; i < plans.size(); ++i)
+    {
+        REQUIRE(bool(plans[i]) == bool(reference[i]));
+        if (!plans[i])
+            continue;
+        const auto &actual = plans[i]->Metrics();
+        const auto &expected = reference[i]->Metrics();
+        CHECK(actual.CellSmoothScaleIterations() == passes[i]);
+        CHECK(actual.HaloRoute().SendRows() == expected.HaloRoute().SendRows());
+        CHECK(actual.HaloRoute().ReceiveRows() == expected.HaloRoute().ReceiveRows());
+        REQUIRE(actual.CellSmoothScaleFactors().RowCount() == (passes[i] ? actual.NumCell() : 0));
+        const auto a = actual.CellSmoothScaleFactors().Read();
+        const auto b = expected.CellSmoothScaleFactors().Read();
+        for (I cell = 0; cell < a.View().RowCount(); ++cell)
+            CHECK(a.View()(cell, 0) == b.View()(cell, 0));
+    }
 }
 
 TEST_CASE("Placement creates only member contexts and completes independent groups after a rejection")
@@ -2131,6 +2206,13 @@ TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinea
             // Fixed-work transport comparison, not an ACM constraint solve.
             input["defaults"]["implicit"]["algebraicRateTolerance"] = 1.;
             input["defaults"]["execution"]["redistributionSetup"] = "migrate";
+            // Rebuild and import can share a controller even when their
+            // memberships and the number of halo rounds differ.
+            if (method == "ditr" && cadence == "stageFrozen")
+            {
+                input["domains"][0]["overrides"]["execution"]["redistributionSetup"] = "rebuild";
+                input["output"]["statistics"] = {{"enabled", true}, {"method", "cumulative"}, {"boundary", false}};
+            }
             for (auto &connection : input["interfaces"])
                 connection["refreshCadence"] = cadence;
             const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
@@ -2153,6 +2235,10 @@ TEST_CASE("Coupled redistribution preserves frozen interface rounds and nonlinea
                 REQUIRE(changed.Advance(1e-4).accepted);
                 if (changed.Local(0) && changed.Local(1))
                     CHECK(changed.GetDomain(0).SharesExecutionWith(changed.GetDomain(1)));
+                if (config.Output().statistics.enabled)
+                    for (I d = 0; d < 2; ++d)
+                        if (changed.Local(d))
+                            CHECK(changed.GetDomain(d).ReadStatistics()->metadata.at("volume").at("samples") == step + 1);
                 const auto a = snapshot(reference), b = snapshot(changed);
                 REQUIRE(a.size() == b.size());
                 for (size_t i = 0; i < a.size(); ++i)

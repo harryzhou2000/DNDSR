@@ -3,7 +3,7 @@
 #include "Cauchy/Implicit/NonlinearPreparation.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
 #include "DNDS/MPI/ControlRanks.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
+#include "Cauchy/Implicit/LinearPreparation.hpp"
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
@@ -215,13 +215,17 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(record.unique(), "previous nonlinear norm observation still owns this slot");
             return record;
         }
-        void PrepareLinear(EquationDofs &state, bool overlap)
+        LinearExecution LinearPolicy(bool overlap) const
         {
             LinearExecution execution{overlap, settings.collectiveChecks};
             execution.reductions = discrete.Reductions();
             execution.streams = LinearExecution::Streams{stream, executionOwner ? executionOwner->CommunicationStream() : stream};
+            return execution;
+        }
+        void PrepareLinear(EquationDofs &state, bool overlap)
+        {
             linear = std::make_unique<DofLinearSolver>(problem, state, [&](auto &field)
-                                                       { return discrete.BindHalo(field); }, NonlinearDetail::ResolveLinear(settings), execution);
+                                                       { return discrete.BindHalo(field); }, NonlinearDetail::ResolveLinear(settings), LinearPolicy(overlap));
         }
         OptionalRef<IterationChecks> QueuedChecks() const
         {
@@ -572,7 +576,8 @@ namespace DNDS::Cauchy
         std::vector<std::optional<PseudoTimeInput>> smoothing;
         std::vector<std::optional<ImplicitSettings>> controls;
         std::vector<std::unique_ptr<NonlinearSolver>> result;
-        std::vector<size_t> members, independent;
+        std::vector<std::optional<LinearPreparation::Input>> independent;
+        std::vector<size_t> members;
         // Slot count and memberships are inherited from the controller.
         // Never start a conditional provider before admitting every member.
         MPI::LocalStage(mpi, [&]
@@ -581,6 +586,7 @@ namespace DNDS::Cauchy
             smoothing.resize(inputs.size());
             controls.resize(inputs.size());
             result.resize(inputs.size());
+            independent.resize(inputs.size());
             for(size_t k=0;k<inputs.size();++k)
                 if(const auto &request=inputs[k])
                 {
@@ -595,7 +601,6 @@ namespace DNDS::Cauchy
                         EquationBindingDescriptor(input.state,description)}.dump()};
                     smoothing[k].emplace(PseudoTimeInput{fv});
                     members.push_back(k);
-                    if(!input.settings.rankLocalLinear) independent.push_back(k);
                 } }, "another rank rejected implicit solver inputs");
         MPI::AgreeGroupDescriptions(mpi, descriptions);
         auto scales = PreparePseudoTimeScales(*control, rank, smoothing);
@@ -616,12 +621,16 @@ namespace DNDS::Cauchy
                     data->pressureGauge=input.pressureGauge;
                 }
                 data->AttachExecution(input.context,input.settings);
+                if(!input.settings.rankLocalLinear)
+                    independent[k].emplace(LinearPreparation::Input{data->discrete,data->problem,input.state,
+                        NonlinearDetail::ResolveLinear(data->settings),data->LinearPolicy(input.settings.execution.overlap)});
                 result[k].reset(new NonlinearSolver(std::move(data)));
             } }, "implicit allocation or initial mean validation failed on another rank");
         // Combined rank systems build their linear operator only after all
-        // domains have joined. Independent linear providers own setup here.
-        Geom::Setup::PrepareGroups(control, independent, [&](size_t k)
-                                   { result[k]->_data->PrepareLinear(inputs[k]->state, inputs[k]->settings.execution.overlap); }, "independent linear provider failed on another rank");
+        // domains have joined. Keep their slots empty in this preparation.
+        auto solvers = LinearPreparation::Build(mpi, std::move(independent));
+        for (auto k : members)
+            result[k]->_data->linear = std::move(solvers[k]);
         return result;
     }
 

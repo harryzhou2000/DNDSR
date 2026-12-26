@@ -1,5 +1,6 @@
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/IO/AsyncOutput.hpp"
+#include "Cauchy/IO/CheckpointBatch.hpp"
 #include "Cauchy/IO/OutputQueue.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Cauchy/Core/Simulation.hpp"
@@ -188,6 +189,9 @@ namespace DNDS::Cauchy
                 for (index iDomain = 0; iDomain < placement.DomainNumber(); ++iDomain)
                     if (simulation.Local(iDomain)) simulation.GetDomain(iDomain).RequireAcceptedClock(batch->time, simulation.Step());
             });
+            CheckpointBatch::Images checkpoints;
+            if (checkpoint)
+                checkpoints = CheckpointBatch::Capture(simulation, {config.Output().checkpointReconstruction, true}, _data->staging, _data->domains);
             std::filesystem::path generation;
             const std::filesystem::path archive(batch->checkpointPath);
             if (checkpoint && !batch->direct)
@@ -213,7 +217,6 @@ namespace DNDS::Cauchy
             for (index iDomain = 0; iDomain < placement.DomainNumber(); ++iDomain)
             {
                 if (!simulation.Local(iDomain)) continue;
-                auto &domain = simulation.GetDomain(iDomain);
                 DomainFiles files;
                 files.communication = _data->domains[iDomain];
                 if (wall)
@@ -224,7 +227,7 @@ namespace DNDS::Cauchy
                 }
                 if (checkpoint)
                 {
-                    files.checkpoint.emplace(domain.CaptureCheckpoint(files.communication, {config.Output().checkpointReconstruction, true}, _data->staging));
+                    files.checkpoint = std::move(checkpoints[iDomain]);
                     files.checkpointPath = batch->direct ? batch->checkpointPath
                         : (archive.parent_path() / batch->domainPaths[iDomain]["file"].get<std::string>()).string();
                 }

@@ -30,6 +30,14 @@ namespace DNDS::Cauchy
             } });
     }
 
+    DomainGeometryArchive DomainGeometryArchive::CaptureMaterialLocal(
+        const PreparedDomainGeometry &geometry, std::string &inventory)
+    {
+        const auto &mesh = geometry.UnstructuredOwner();
+        return DomainGeometryArchive(std::make_shared<Data>(
+            Geom::NativeMeshAssembler::CaptureLocal(*mesh->CurrentNativeState(), MPIInfo(geometry.Communicator()), inventory)));
+    }
+
     void DomainGeometryArchive::Write(const std::shared_ptr<Runtime::CommunicationContext> &io,
                                       const Serializer::SerializerBaseSSP &serializer) const
     {

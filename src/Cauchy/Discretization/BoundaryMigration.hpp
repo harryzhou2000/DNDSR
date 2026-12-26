@@ -8,12 +8,35 @@
 #include <cstring>
 #include <limits>
 
+namespace DNDS::CFV
+{
+    class DerivedDataTransfer;
+}
+
 namespace DNDS::Cauchy::Detail
 {
     /// Active, midpoint, endpoint, incoming and accepted, in that order.
     /// Each entry is its physical packet column group, or noPacket.
     constexpr size_t boundaryRoles = 5, noPacket = boundaryRoles;
     using BoundaryPacketRoles = std::array<size_t, boundaryRoles>;
+
+    /// One already deduplicated set of retained publications. The controller
+    /// provides the same slot order on every rank. A nonmember supplies an
+    /// empty slot and a member with zero local points still supplies its group.
+    struct BoundaryPacketGroup
+    {
+        const FiniteVolume &destination, &source;
+        const std::vector<BoundaryInputs> &inputs;
+        CFV::DerivedDataTransfer &transfer;
+        std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
+        const BoundaryPacketRoles *roles = nullptr;
+        std::vector<BoundaryInputs> moved;
+
+        /// Collective identity check and one ragged payload on the control
+        /// communicator. Publish the moved sets only after all groups succeed.
+        static void Transfer(const std::shared_ptr<Runtime::CommunicationContext> &control,
+                             std::vector<std::optional<BoundaryPacketGroup>> &groups);
+    };
 
     /// Describe only shared publication data. Row counts, addresses, local
     /// donor handles and allocation versions may legitimately differ by rank.
@@ -70,6 +93,9 @@ namespace DNDS::Cauchy::Detail
             // BoundaryInputs stores the equation in canonical component order.
             integer(packet.QuadratureValues().ComponentNumber());
             integer(packet.FaceCenterValues().ComponentNumber());
+            integer(packet.QuadratureValues().PhysicalFieldNumber());
+            for (index field = 0; field < packet.QuadratureValues().PhysicalFieldNumber(); ++field)
+                integer(packet.QuadratureValues().PhysicalField(field).Width());
             integer(packet.InterfaceShield(true) != nullptr);
             const auto &origins = packet.InterfaceSources();
             integer(origins.size());

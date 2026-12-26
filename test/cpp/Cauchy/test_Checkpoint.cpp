@@ -430,6 +430,51 @@ TEST_CASE("Prepared checkpoint owns its fields metadata and communicator beyond 
     prepared.reset();
     Remove({path});
 }
+TEST_CASE("Checkpoint capture admits every domain before opening a child and retries after a local lease conflict")
+{
+    // Two disjoint groups at np2. At np4 rank 1 owns both groups and rank 3
+    // owns neither. The isolated writer on the last group rejects both files.
+    const int writer = std::min(2, mpi.size - 1);
+    std::vector<int> first{0}, second{writer};
+    if (mpi.size >= 3)
+    {
+        first.insert(first.begin(), 1);
+        second.push_back(1);
+    }
+    const C::Json input{
+        {"domains", C::Json::array({{{"name", "a"}, {"ranks", first}},
+                                    {{"name", "b"}, {"ranks", second}, {"overrides", {{"numerics", {{"reconstruction", "constant"}}}}}}})},
+        {"defaults", {{"numerics", {{"reconstruction", "variational"}, {"limiter", "none"}, {"reconstructionIterations", 2}, {"cfv", {{"maxOrder", 2}}}}}}},
+        {"output", {{"checkpointFullMesh", true}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto factory = [](DNDS::index id, const auto &, const auto &comm)
+    { return CauchyTest::PeriodicQuads(comm, 3 + id); };
+    C::Simulation simulation(config, mpi.comm, factory);
+    for (auto id : simulation.Placement().LocalDomains())
+        Initialize(simulation.GetDomain(id));
+    const auto path = Path("cauchy-capture-round-");
+    const auto generations = path + ".parts";
+    simulation.WriteCheckpoint(path, true);
+    {
+        std::optional<R::Array<double>::WriteLease> held;
+        if (mpi.rank == writer)
+            held.emplace(simulation.GetDomain(1).Dofs().CoupledField().Owned().Write());
+        CHECK_THROWS(simulation.WriteCheckpoint(path, true));
+        if (held)
+            held->CancelUnmodified();
+    }
+    if (mpi.rank == 0)
+        CHECK(std::distance(std::filesystem::directory_iterator(generations), std::filesystem::directory_iterator{}) == 1);
+    C::Simulation restored(config, mpi.comm, factory);
+    restored.ReadCheckpoint(path);
+    for (auto id : simulation.Placement().LocalDomains())
+        CompareEquation(restored.GetDomain(id).Dofs(), simulation.GetDomain(id).Dofs());
+    simulation.WriteCheckpoint(path, true);
+    Remove({path});
+    if (mpi.rank == 0)
+        CHECK(std::filesystem::remove_all(generations) > 0);
+}
+
 TEST_CASE("Full native mesh is recoverable and coordinate validation can be disabled independently")
 {
     const auto path = Path("cauchy-full-mesh-");

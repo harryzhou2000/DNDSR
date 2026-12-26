@@ -5,6 +5,8 @@
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/IO/CheckpointMetadata.hpp"
+#include "Cauchy/IO/CheckpointBatch.hpp"
+#include "Cauchy/IO/OutputStaging.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/IO/OutputMeasurement.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -98,6 +100,10 @@ namespace DNDS::Cauchy
             GetDomain(0).WriteCheckpoint(path, _config.Root(), includeReconstruction, outputController);
             return;
         }
+        // Admit and retain every image before opening any child or creating
+        // its generation. Live CPU leases span the whole provider round.
+        OutputStaging staging;
+        const auto images = CheckpointBatch::Capture(*this, {includeReconstruction, false}, staging);
         // Never overwrite children referenced by a previously published
         // manifest. Retain older generations; cleanup is an explicit user task.
         const std::filesystem::path manifest(path);
@@ -126,7 +132,7 @@ namespace DNDS::Cauchy
         // manifest after every group has reported success, including groups
         // which have no ranks in common with the manifest writer.
         Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
-                                   { GetDomain(id).WriteCheckpoint(children[id], _config.Root(), includeReconstruction); }, "another domain failed to write a checkpoint");
+                                   { images[id]->Write(children[id], _config.Root()); }, "another domain failed to write a checkpoint");
         const auto temporary = manifest.parent_path() / generation / "manifest.h5";
         Serializer::SerializerH5 serializer(control);
         serializer.OpenFile(temporary.string(), false);

@@ -1,3 +1,4 @@
+#include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/DomainInitialization.hpp"
@@ -44,7 +45,7 @@ namespace DNDS::Cauchy
         std::vector<std::unique_ptr<Domain>> candidates;
         std::vector<std::optional<NonlinearSession>> replacements;
         std::vector<std::vector<CFV::DerivedTransferRecord>> records;
-        std::vector<std::optional<FiniteVolume>> discrete;
+        std::vector<std::optional<FiniteVolumePreparation::Redistribution>> spatial;
         std::vector<std::optional<Physics::Chemistry::ChemicalWorkerPool>> workers;
         control->LocalStage([&]
                             {
@@ -55,7 +56,7 @@ namespace DNDS::Cauchy
             candidates.resize(count);
             replacements.resize(count);
             records.resize(count);
-            discrete.resize(count);
+            spatial.resize(count);
             workers.resize(count);
             for (auto i : members)
             {
@@ -67,15 +68,17 @@ namespace DNDS::Cauchy
             _rank->Engine().Synchronize(); });
         auto geometry = PreparedGeometryRedistribution::PrepareBatch(control, requests);
 
-        // Metric rebuild and VR export are still domain-group providers.
-        // Complete their schedules before constructing any numerical owner.
-        Geom::Setup::PrepareGroups(control, members, [&](index i)
-                                   {
-            transfers[i] = &geometry->Transfer(i);
-            const auto &domain = *_domains[i];
-            const auto &fv = domain.Discretization();
-            const auto context = domain._execution.ComputeStream().Context();
-            discrete[i].emplace(fv.Redistribute(*transfers[i], fv.Settings().execution.redistributionSetup, context, {})); }, "spatial redistribution failed on another group");
+        control->LocalStage([&]
+                            {
+            for (auto i : members)
+            {
+                transfers[i] = &geometry->Transfer(i);
+                const auto &domain = *_domains[i];
+                const auto &fv = domain.Discretization();
+                spatial[i].emplace(FiniteVolumePreparation::Redistribution{
+                    fv, *transfers[i], fv.Settings().execution.redistributionSetup, domain._execution.ComputeStream().Context(), {}});
+            } });
+        auto discrete = FiniteVolumePreparation::Redistribute(*control, _rank, std::move(spatial));
         control->LocalStage([&]
                             {
             for (auto i : members)

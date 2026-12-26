@@ -264,10 +264,10 @@ namespace DNDS::Cauchy
             options.progress = std::move(progress);
             return options;
         }
-        static CFV::FiniteVolumePlan PrepareMetrics(const PreparedDomainGeometry &geometry,
-                                                    const DomainSettings &settings, const EquationSystem &equation,
-                                                    Diagnostics::SetupProgress progress,
-                                                    std::shared_ptr<const CFV::ImmersedConstraints> immersed)
+        static CFV::FiniteVolumeMetricOptions PrepareMetricOptions(const PreparedDomainGeometry &geometry,
+                                                                   const DomainSettings &settings, const EquationSystem &equation,
+                                                                   Diagnostics::SetupProgress progress,
+                                                                   std::shared_ptr<const CFV::ImmersedConstraints> immersed)
         {
             auto options = MetricOptions(settings, equation, geometry.IsCartesian(), progress);
             options.immersed = std::move(immersed);
@@ -335,6 +335,14 @@ namespace DNDS::Cauchy
             }
             options.activity = geometry.Activity();
             options.interfaceZone = geometry.InterfaceZone();
+            return options;
+        }
+        static CFV::FiniteVolumePlan PrepareMetrics(const PreparedDomainGeometry &geometry,
+                                                    const DomainSettings &settings, const EquationSystem &equation,
+                                                    Diagnostics::SetupProgress progress,
+                                                    std::shared_ptr<const CFV::ImmersedConstraints> immersed)
+        {
+            auto options = PrepareMetricOptions(geometry, settings, equation, std::move(progress), std::move(immersed));
             return geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan
                                         {
                 if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
@@ -378,6 +386,16 @@ namespace DNDS::Cauchy
                   fluxPolicy(FiniteVolumeDetail::ResolveFluxKernelPolicy(settings, flux)),
                   boundary(settings.boundaries, equation) {}
         };
+        static CFV::ReconstructionCapabilities SweepCapabilities(const DomainSettings &settings)
+        {
+            // LVR's P1 WBAP uses GradientPlan. Only modal WBAP reads the secondary matrices.
+            return CFV::ReconstructionCapabilities::ForSweeps(settings.numerics.limiter == "WBAP");
+        }
+        static bool PackSweepMatrices(const DomainSettings &settings)
+        {
+            const auto &storage = settings.numerics.cfv.storage;
+            return settings.execution.device == "cpu" && (storage.PackedRawB() || storage.PackedInverse());
+        }
         Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics, PointOperators &&operators,
              Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics,
              std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
@@ -389,9 +407,7 @@ namespace DNDS::Cauchy
               // Only the variational family owns Taylor bases, reconstruction
               // matrices and modal coefficient storage. Direct P0/P1 consume
               // means or physical gradients without a compatibility plan.
-              reconstruction(preparedReconstruction ? std::move(preparedReconstruction) : settings.numerics.reconstruction == "variational" ? std::make_optional(CFV::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings.numerics.cfv,
-                                                                                                                                                                                                                       // LVR's P1 WBAP uses GradientPlan. Only modal WBAP reads the secondary matrices.
-                                                                                                                                                                                                                       CFV::ReconstructionCapabilities::ForSweeps(settings.numerics.limiter == "WBAP"), progress, settings.execution.device == "cpu" && (settings.numerics.cfv.storage.PackedRawB() || settings.numerics.cfv.storage.PackedInverse())))
+              reconstruction(preparedReconstruction ? std::move(preparedReconstruction) : settings.numerics.reconstruction == "variational" ? std::make_optional(CFV::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings.numerics.cfv, SweepCapabilities(settings), progress, PackSweepMatrices(settings)))
                                                                                                                                             : std::nullopt),
               gradient(CFV::GradientPlan::Prepare(metrics, settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
                                                                                                                                                                                : CFV::GradientMethod::LeastSquares,

@@ -2,6 +2,8 @@
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/IO/BoundaryOutputPlan.hpp"
 #include "Cauchy/Core/Domain.hpp"
+#include "Cauchy/Core/DomainInitialization.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include <cmath>
@@ -386,10 +388,8 @@ namespace DNDS::Cauchy
         return {Metadata(), std::move(values)};
     }
 
-    void TemporalStatistics::Restore(const Json &metadata, const R::Array<real> &src, const R::RowTransferPlan &route)
+    void TemporalStatistics::RestoreLocal(const Json &metadata, const R::Array<real> &values)
     {
-        const auto comm = route.Context();
-        const MPIInfo mpi(comm->Communicator());
         // Archives written before the volume selector always recorded cells.
         auto saved = metadata.at("policy");
         if (!saved.contains("volume"))
@@ -400,20 +400,6 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(metadata.at("version") == 1 && metadata.at("acm") == _acm &&
                                   nlohmann::json(saved) == nlohmann::json(Policy()),
                               "incompatible statistics checkpoint policy, use resetOnRestart to discard it");
-        const auto layout = route.DestinationLayout(src.Layout());
-        R::Array<real> values;
-        MPI::LocalStage(mpi, [&]
-                        { values = R::Array<real>(layout); });
-        R::PayloadPlan(route, src.Layout(), values.Layout(), R::ElementSchema::For<real>())
-            .Bind(src, values, R::TransferTransport::Direct, {R::TransferMode::Transient, comm, 0})
-            .Begin()
-            .Wait();
-        MPI::LocalStage(mpi, [&]
-                        { Unpack(metadata, values); });
-    }
-
-    void TemporalStatistics::Unpack(const Json &metadata, const R::Array<real> &values)
-    {
         const auto load = [](const Json &entry)
         {
             Clock c{entry.at("samples").get<index>(), entry.at("duration").get<real>(), entry.at("weight").get<real>(), entry.at("lastTime").get<real>()};
@@ -476,16 +462,63 @@ namespace DNDS::Cauchy
         }
     }
 
-    void Domain::InitializeStatistics()
+    bool DomainInitialization::BindStatistics(const MPIInfo &control, const std::vector<Input> &local)
     {
-        const auto &fv = _problem.finiteVolume;
-        const auto &settings = fv.Settings().statistics;
-        if (!settings.enabled)
-            return;
-        settings.Validate(_timeSettings.steady);
-        const auto boundary = settings.boundary ? fv.PrepareBoundaryObservation() : nullptr;
-        MPI::LocalStage(MPIInfo(fv.Metrics().Communicator()), [&]
-                        { _statistics = std::make_shared<TemporalStatistics>(fv, _state.accepted.ComponentNumber(), boundary); });
+        // Only a surface consumer needs the file-order mesh provider.
+        // Volume-only recorders never enter a domain communicator.
+        int needed = 0;
+        for (const auto &input : local)
+        {
+            const auto &settings = input.domain.Discretization().Settings().statistics;
+            if (settings.enabled)
+                needed = std::max(needed, settings.boundary ? 2 : 1);
+        }
+        needed = MPI::AllreduceValue<MPI::Reduction::Max>(needed, control.comm);
+        if (!needed)
+            return false;
+
+        std::vector<size_t> selected;
+        std::vector<std::shared_ptr<const BoundaryOutputGeometry>> surfaces;
+        MPI::LocalStage(control, [&]
+                        {
+            surfaces.resize(local.size());
+            for (size_t i = 0; i < local.size(); ++i)
+            {
+                const auto &domain = local[i].domain;
+                const auto &settings = domain.Discretization().Settings().statistics;
+                if (!settings.enabled)
+                    continue;
+                settings.Validate(domain._timeSettings.steady);
+                if (settings.boundary)
+                    selected.push_back(i);
+            } }, "invalid statistics settings on another rank");
+        if (needed == 2)
+            Geom::Setup::PrepareGroups(control, selected, [&](size_t i)
+                                       {
+                const auto start = MPI_Wtime();
+                surfaces[i] = local[i].domain.Discretization().PrepareBoundaryObservation();
+                if (local[i].seconds)
+                    *local[i].seconds += MPI_Wtime() - start; }, "boundary statistics geometry failed on another group");
+        MPI::LocalStage(control, [&]
+                        {
+            for (size_t i = 0; i < local.size(); ++i)
+            {
+                const auto &input = local[i];
+                auto &domain = input.domain;
+                const auto &fv = domain.Discretization();
+                if (!fv.Settings().statistics.enabled)
+                    continue;
+                const auto start = MPI_Wtime();
+                domain._statistics = std::make_shared<TemporalStatistics>(fv, domain._state.accepted.ComponentNumber(), surfaces[i]);
+                if (input.seconds)
+                    *input.seconds += MPI_Wtime() - start;
+            } }, "statistics allocation failed on another rank");
+        return true;
+    }
+
+    void DomainInitialization::ResetStatistics(Domain &domain)
+    {
+        BindStatistics(MPIInfo(domain.Communicator()), {{0, domain, {}, nullptr}});
     }
 
     void Domain::RecordStatistics(real previousTime)
@@ -516,7 +549,7 @@ namespace DNDS::Cauchy
         if (_statistics)
         {
             _statistics->Drain();
-            InitializeStatistics();
+            DomainInitialization::ResetStatistics(*this);
         }
     }
 }

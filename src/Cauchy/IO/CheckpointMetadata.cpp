@@ -690,6 +690,11 @@ namespace DNDS::Cauchy::CheckpointMetadata
     {
         auto hashes = envelope.localHashes;
         MPI::AllreduceInPlace<MPI::Reduction::BitXor>(MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, mpi.comm);
+        return MeshHashes(envelope, hashes);
+    }
+
+    Json MeshHashes(const MeshEnvelope &envelope, const std::array<uint64_t, 2> &hashes)
+    {
         return {{"algorithm", envelope.algorithm}, {"nodes", envelope.globalCounts[0]}, {"cells", envelope.globalCounts[1]}, {"boundaries", envelope.globalCounts[2]}, {"topology", hashes[0]}, {"coordinates", hashes[1]}};
     }
     bool SameRows(const Runtime::Array<real> &left, const Runtime::Array<real> &right)

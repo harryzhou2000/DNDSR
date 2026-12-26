@@ -31,7 +31,6 @@ namespace DNDS::Cauchy
         void SnapshotVolume(StatisticsFrame &) const;
         index CellArchiveWidth(index row, index momentWidth) const;
         std::vector<size_t> ArchiveRowLengths(index momentWidth, index faceWidth) const;
-        void Unpack(const Json &, const Runtime::Array<real> &);
         Runtime::Array<real> _cells, _boundary;
         struct Clock
         {
@@ -56,7 +55,9 @@ namespace DNDS::Cauchy
         void Record(real start, real end, uint64_t step, std::optional<BoundaryFluxOrigin> origin, const Capture &);
         StatisticsFrame Snapshot() const;
         std::pair<Json, Runtime::Array<real>> Archive() const;
-        void Restore(const Json &, const Runtime::Array<real> &, const Runtime::RowTransferPlan &);
+        /// Validate metadata and import a controller-routed archive in
+        /// current owned cell order. Only detached accumulators may import.
+        void RestoreLocal(const Json &, const Runtime::Array<real> &);
         void Drain() const;
     };
 }

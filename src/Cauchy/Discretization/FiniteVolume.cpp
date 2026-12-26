@@ -1,7 +1,10 @@
+#include "CFV/Detail/ReconstructionPreparation.hpp"
 #include "Cauchy/Config/BuildFeatures.hpp"
 #include "ImmersedColumns.hpp"
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/FiniteVolumePreparation.hpp"
+#include "Cauchy/Core/RankExecution.hpp"
+#include "CFV/Detail/CellSmoothScale.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Discretization/FlowErrorOperator.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
@@ -76,36 +79,68 @@ namespace DNDS::Cauchy
     FiniteVolume FiniteVolume::Redistribute(CFV::DerivedDataTransfer &transfer, CFV::DerivedDataPolicy policy,
                                             Runtime::ExecutionContext context, Diagnostics::SetupProgress progress) const
     {
-        auto metrics = _data->metrics.Redistribute(transfer, policy);
-        std::optional<CFV::VariationalReconstructionPlan> reconstruction;
-        if (_data->reconstruction)
-            reconstruction = _data->reconstruction->Redistribute(metrics, transfer, policy, progress,
-                                                                 _data->settings.execution.device == "cpu");
-        auto destination = transfer.IsCartesian()
-                               ? transfer.VisitCartesian([&](const auto &geometry)
-                                                         { return PreparedDomainGeometry(geometry.destinationSpace, geometry.destinationSolid,
-                                                                                         _data->geometry.Immersed(), {}, _data->geometry.ImportedWall(),
-                                                                                         _data->geometry.PassiveSizing()); })
-                               : PreparedDomainGeometry(transfer.Mesh().DestinationMesh());
-        FiniteVolume result(std::move(destination), _data->settings, _data->equation, progress, _data->communicationWorker,
-                            std::move(metrics), std::move(reconstruction), policy == CFV::DerivedDataPolicy::Migrate ? this : nullptr,
-                            &transfer);
-        transfer.Record("CFV/gradient/operators", 0, false, "rebuild destination incidence weights and boundary slots");
-        if (_data->limitedVRGeometry)
-            transfer.Record("CFV/LVR/stencil", 0, false, "rebuild destination neighbor and halo routes");
-        transfer.Record("Cauchy/routing-workspace-linear", 0, false, "partition-dependent setup");
-        return context.device == R::Device::Host() ? result : result.Placed(context.device, context);
+        std::vector<std::optional<FiniteVolumePreparation::Redistribution>> requests;
+        requests.emplace_back(FiniteVolumePreparation::Redistribution{*this, transfer, policy, context, std::move(progress)});
+        auto plans = FiniteVolumePreparation::Redistribute(*Metrics().Communication(), {}, std::move(requests));
+        return std::move(*plans.front());
+    }
+
+    std::vector<std::optional<FiniteVolume>> FiniteVolumePreparation::Redistribute(
+        const R::CommunicationContext &control, const std::shared_ptr<RankExecution> &rank,
+        std::vector<std::optional<Redistribution>> requests)
+    {
+        const MPIInfo mpi(control.Communicator());
+        std::vector<std::optional<Input>> inputs;
+        std::vector<size_t> members;
+        MPI::LocalStage(mpi, [&]
+                        {
+            inputs.resize(requests.size());
+            for (size_t i = 0; i < requests.size(); ++i)
+                if (auto &request = requests[i])
+                {
+                    const auto &source = request->source;
+                    auto &transfer = request->transfer;
+                    source.Metrics().Validate();
+                    DNDS_check_throw_info(request->policy != CFV::DerivedDataPolicy::Unknown &&
+                                              transfer.IsCartesian() == source.Metrics().IsCartesian(),
+                                          "FV redistribution geometry kind or policy differs");
+                    const auto &old = source.PreparedGeometry();
+                    if (!transfer.IsCartesian())
+                        DNDS_check_throw_info(transfer.Mesh().SourceMesh() == old.UnstructuredOwner(),
+                                              "FV redistribution source differs");
+                    auto destination = transfer.IsCartesian()
+                                           ? transfer.VisitCartesian([&](const auto &geometry)
+                                                                     { return PreparedDomainGeometry(geometry.destinationSpace, geometry.destinationSolid,
+                                                                                                     old.Immersed(), {}, old.ImportedWall(), old.PassiveSizing()); })
+                                           : PreparedDomainGeometry(transfer.Mesh().DestinationMesh());
+                    inputs[i].emplace(Input{std::move(destination), source.Settings(), source.Equation(), std::move(request->progress),
+                                            source._data->communicationWorker, {}, {}, &*request});
+                    members.push_back(i);
+                } }, "invalid FV redistribution source on another rank");
+
+        // Every rank participates, including an idle rank. Rebuilt unstructured
+        // metrics use the same halo rounds as fresh plans. Migrate preserves
+        // the existing transfer records and skips those smoothing rounds.
+        auto plans = rank ? Build(control, *rank, std::move(inputs)) : Build(mpi, std::move(inputs));
+        Geom::Setup::PrepareGroups(mpi, members, [&](size_t i)
+                                   {
+            auto &request = *requests[i];
+            if (request.context.device != R::Device::Host())
+                plans[i] = plans[i]->Placed(request.context.device, request.context, rank);
+            request.transfer.Record("CFV/gradient/operators", 0, false, "rebuild destination incidence weights and boundary slots");
+            if (request.source._data->limitedVRGeometry)
+                request.transfer.Record("CFV/LVR/stencil", 0, false, "rebuild destination neighbor and halo routes");
+            request.transfer.Record("Cauchy/routing-workspace-linear", 0, false, "partition-dependent setup"); }, "redistributed spatial placement failed on another group");
+        return plans;
     }
     FiniteVolume::FiniteVolume(PreparedDomainGeometry geometry, const DomainSettings &settings, const EquationSystem &equation,
                                Diagnostics::SetupProgress progress, std::shared_ptr<Runtime::CommunicationWorker> worker,
-                               std::optional<CFV::FiniteVolumePlan> preparedMetrics,
-                               std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
-                               const FiniteVolume *source, CFV::DerivedDataTransfer *transfer)
+                               std::optional<CFV::FiniteVolumePlan> preparedMetrics)
     {
         const MPIInfo control(geometry.Communicator());
         std::vector<std::optional<FiniteVolumePreparation::Input>> inputs;
         inputs.emplace_back(FiniteVolumePreparation::Input{std::move(geometry), settings, equation, std::move(progress),
-                                                           std::move(worker), std::move(preparedMetrics), std::move(preparedReconstruction), source, transfer});
+                                                           std::move(worker), std::move(preparedMetrics)});
         auto plans = FiniteVolumePreparation::Build(control, std::move(inputs));
         _data = std::move(plans.front()->_data);
     }
@@ -188,16 +223,63 @@ namespace DNDS::Cauchy
                                   "unknown Cauchy viscous gradient scheme");
         }
 
-        void PrepareMetrics()
+        void PrepareMetrics(std::optional<CFV::Detail::CellSmoothScalePreparation> *pending)
         {
             auto &geometry = input.geometry;
+            if (const auto *request = input.redistribution)
+            {
+                if (pending && !geometry.IsCartesian() && request->policy == CFV::DerivedDataPolicy::Rebuild)
+                    pending->emplace(request->source.Metrics(), request->transfer);
+                else
+                    input.preparedMetrics.emplace(request->source.Metrics().Redistribute(request->transfer, request->policy));
+            }
             if (geometry.IsCartesian())
                 geometry = input.preparedMetrics ? geometry.WithCartesianNumbering(input.preparedMetrics->CartesianNumbering())
                                                  : geometry.PrepareNumericalSpace();
             if (input.settings.immersedWall.Reconstructed())
                 R::CommunicationDetail::LocalStage(geometry.Communicator(), input.settings.implicit.collectiveChecks, [&]
                                                    { immersed = ImmersedWall::PrepareConstraints(geometry, input.settings); }, "invalid stationary immersed projection setup");
-            data = std::make_shared<FiniteVolume::Data>(std::move(geometry), ResolveSweepOrdering(std::move(input.settings)),
+            input.settings = ResolveSweepOrdering(std::move(input.settings));
+            if (pending && !geometry.IsCartesian() && !input.preparedMetrics && !*pending)
+            {
+                auto options = FiniteVolume::Data::PrepareMetricOptions(geometry, input.settings, input.equation, input.progress, immersed.constraints);
+                pending->emplace(geometry.UnstructuredOwner(), std::move(options));
+            }
+            if (!pending || !*pending)
+                PrepareOperators();
+        }
+
+        /// Only fresh and rebuilt unstructured slots enter this round.
+        /// Imported operators use the corresponding transition's export path.
+        void PrepareSweep(std::optional<CFV::Detail::ReconstructionPreparation::Input> &slot)
+        {
+            const auto &settings = input.settings;
+            if (input.preparedReconstruction || settings.numerics.reconstruction != "variational")
+                return;
+            if (const auto *request = input.redistribution)
+            {
+                const auto &old = request->source._data->reconstruction;
+                DNDS_check_throw_info(old && request->policy == CFV::DerivedDataPolicy::Rebuild,
+                                      "missing VR rebuild source");
+                old->Validate();
+                slot.emplace(CFV::Detail::ReconstructionPreparation::Input{
+                    *input.preparedMetrics, old->Settings(), old->Capabilities(), input.progress,
+                    settings.execution.device == "cpu", &request->transfer, input.seconds});
+            }
+            else
+                slot.emplace(CFV::Detail::ReconstructionPreparation::Input{
+                    *input.preparedMetrics, settings.numerics.cfv, FiniteVolume::Data::SweepCapabilities(settings),
+                    input.progress, FiniteVolume::Data::PackSweepMatrices(settings), nullptr, input.seconds});
+        }
+
+        void PrepareOperators()
+        {
+            if (const auto *request = input.redistribution; request && !input.preparedReconstruction)
+                if (const auto &reconstruction = request->source._data->reconstruction)
+                    input.preparedReconstruction.emplace(reconstruction->Redistribute(*input.preparedMetrics, request->transfer,
+                                                                                      request->policy, input.progress,
+                                                                                      input.settings.execution.device == "cpu"));
+            data = std::make_shared<FiniteVolume::Data>(std::move(input.geometry), std::move(input.settings),
                                                         input.equation, std::move(operators), input.progress, std::move(input.preparedMetrics), std::move(input.preparedReconstruction),
                                                         immersed.constraints);
         }
@@ -207,8 +289,9 @@ namespace DNDS::Cauchy
             const auto &settings = data->settings;
             const auto &equation = data->equation;
             const auto &progress = input.progress;
-            const auto *source = input.source;
-            auto *transfer = input.transfer;
+            const auto *request = input.redistribution;
+            const auto *source = request && request->policy == CFV::DerivedDataPolicy::Migrate ? &request->source : nullptr;
+            auto *transfer = request ? &request->transfer : nullptr;
             const bool limitedVR = settings.numerics.limiter == "LVR" && settings.numerics.limitedVR.Active();
             {
                 auto setupStage = progress.Stage("FV/source-quadrature");
@@ -257,13 +340,28 @@ namespace DNDS::Cauchy
     std::vector<std::optional<FiniteVolume>> FiniteVolumePreparation::Build(
         const MPIInfo &control, std::vector<std::optional<Input>> inputs)
     {
+        return BuildImpl(control, std::move(inputs), {});
+    }
+
+    std::vector<std::optional<FiniteVolume>> FiniteVolumePreparation::Build(
+        const R::CommunicationContext &control, RankExecution &rank, std::vector<std::optional<Input>> inputs)
+    {
+        return BuildImpl(MPIInfo(control.Communicator()), std::move(inputs), Execution{control, rank});
+    }
+
+    std::vector<std::optional<FiniteVolume>> FiniteVolumePreparation::BuildImpl(
+        const MPIInfo &control, std::vector<std::optional<Input>> inputs, std::optional<Execution> execution)
+    {
         std::vector<std::optional<Candidate>> slots;
+        std::vector<std::optional<CFV::Detail::CellSmoothScalePreparation>> scales;
         std::vector<size_t> members;
         std::vector<std::optional<BoundaryUsage>> usage;
         std::vector<std::optional<FiniteVolume>> plans;
         MPI::LocalStage(control, [&]
                         {
             slots.resize(inputs.size());
+            if (execution)
+                scales.resize(inputs.size());
             usage.resize(inputs.size());
             plans.resize(inputs.size());
             for(size_t i=0;i<inputs.size();++i)
@@ -278,8 +376,34 @@ namespace DNDS::Cauchy
         Geom::Setup::PrepareGroups(control, members, [&](size_t i)
                                    {
             const auto started = MPI_Wtime();
-            slots[i]->PrepareMetrics();
+            slots[i]->PrepareMetrics(execution ? &scales[i] : nullptr);
             if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume metrics failed on another group");
+
+        // Fresh unstructured plans stay private until their common last
+        // dependency round. Reconstruction and gradients see final metrics.
+        if (execution && CFV::Detail::CellSmoothScalePreparation::Finalize(
+                             execution->control, execution->rank.Engine(), execution->rank.Communication(), scales))
+        {
+            std::vector<std::optional<CFV::Detail::ReconstructionPreparation::Input>> sweeps;
+            MPI::LocalStage(control, [&]
+                            {
+                sweeps.resize(inputs.size());
+                for (auto i : members)
+                    if (scales[i])
+                    {
+                        inputs[i]->preparedMetrics.emplace(std::move(*scales[i]).Release());
+                        slots[i]->PrepareSweep(sweeps[i]);
+                    } }, "invalid reconstruction source on another rank");
+            auto reconstruction = CFV::Detail::ReconstructionPreparation::Build(control, sweeps);
+            Geom::Setup::PrepareGroups(control, members, [&](size_t i)
+                                       {
+                if (!scales[i]) return;
+                const auto started = MPI_Wtime();
+                if (reconstruction[i])
+                    inputs[i]->preparedReconstruction = std::move(reconstruction[i]);
+                slots[i]->PrepareOperators();
+                if (auto *elapsed = inputs[i]->seconds) *elapsed += MPI_Wtime() - started; }, "finite-volume reconstruction failed on another group");
+        }
 
         MPI::LocalStage(control, [&]
                         {

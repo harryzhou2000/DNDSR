@@ -36,9 +36,9 @@ namespace DNDS::Cauchy
         std::shared_ptr<TemporalStatistics> _statistics;
         /// Record locally after the controller has refreshed any required boundary traces.
         void RecordStatistics(real previousTime);
-        void InitializeStatistics();
         void InheritAcceptedControls(const Domain &source);
         friend class AsyncOutput;
+        friend class CheckpointBatch;
         friend class OutputCoordinator;
         friend class ConnectedPressureGauge;
         PreparedCheckpoint CaptureCheckpoint(std::shared_ptr<Runtime::CommunicationContext>, CheckpointPreparation,
