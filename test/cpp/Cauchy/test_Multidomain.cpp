@@ -1327,10 +1327,87 @@ TEST_CASE("Automatic linear coupling preserves explicit choices and requires a c
         CHECK_THROWS(resolve(frozen));
         auto incompatible = input;
         incompatible["domains"][0]["overrides"]["implicit"]["linear"]["iterations"] = 1;
-        CHECK_FALSE(resolve(incompatible).RankLocalLinear());
-        incompatible["linearCoupling"] = "rankLocal";
-        CHECK_THROWS(resolve(incompatible));
+        for (const auto *coupling : {"auto", "rankLocal", "perDomain"})
+        {
+            CAPTURE(coupling);
+            incompatible["linearCoupling"] = coupling;
+            CHECK_THROWS_WITH_AS(resolve(incompatible), doctest::Contains("common implicit schedule"), std::exception);
+        }
     }
+}
+
+TEST_CASE("Implicit domains require matching linear rounds and polynomial smoother schedules")
+{
+    // A member of just one group must still reject a mismatch with its peer.
+    C::Json input{{"domains", Domains(true)}, {"time", {{"method", "bdf1"}}}, {"linearCoupling", "perDomain"}};
+    auto &defaults = input["defaults"];
+    defaults["numerics"] = {{"reconstruction", "variational"}, {"cfv", {{"maxOrder", 3}, {"intOrder", 5}}}};
+    auto &implicit = defaults["implicit"];
+    implicit = {{"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", "jacobi"}, {"stopping", "fixedCount"}, {"iterations", 2}}}};
+    const auto reject = [&](const C::Json &patch)
+    {
+        INFO("implicit override " << patch.dump());
+        auto mixed = input;
+        mixed["domains"][1]["overrides"]["implicit"] = patch;
+        CHECK_THROWS_WITH_AS(C::SimulationConfig::ResolveCollective(mixed, mpi.comm),
+                             doctest::Contains("common implicit schedule"), std::exception);
+    };
+    REQUIRE_NOTHROW(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    // A second ILU sweep needs a defect exchange while Jacobi can already post.
+    reject({{"linear", {{"method", "ilu"}}}});
+    reject({{"linear", {{"stopping", "residual"}}}});
+    reject({{"linear", {{"jacobiLocalSweeps", 2}}}});
+    input["time"] = {{"method", "ssprk3"}, {"steady", true}};
+    reject({{"linear", {{"method", "ilu"}}}});
+    input["time"]["steady"] = false;
+    auto explicitStep = input;
+    explicitStep["domains"][1]["overrides"]["implicit"]["linear"]["method"] = "ilu";
+    CHECK_NOTHROW(C::SimulationConfig::ResolveCollective(explicitStep, mpi.comm));
+
+    input["time"]["method"] = "ditr";
+    implicit["linear"] = {{"method", "gmres"}, {"preconditioner", "sgs"}, {"stopping", "residual"}};
+    REQUIRE_NOTHROW(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    reject({{"linear", {{"preconditioner", "jacobi"}}}});
+    reject({{"linear", {{"residualCheckInterval", 2}}}});
+    reject({{"linear", {{"relativeTolerance", .025}}}});
+    reject({{"linear", {{"absoluteTolerance", 1e-6}}}});
+    reject({{"linear", {{"subspace", 4}}}});
+    reject({{"sgs", {{"sweeps", 2}}}});
+    reject({{"sgs", {{"exchangeBetweenSweeps", true}}}});
+    implicit["linear"]["preconditioner"] = "ilu";
+    reject({{"ilu", {{"preconditionerCorrections", 2}}}});
+
+    input["time"]["method"] = "bdf1";
+    implicit["linear"]["preconditioner"] = "sgs";
+    implicit["multigrid"] = {{"levels", 2}, {"cycles", 3}, {"preSmooth", 1}, {"postSmooth", 1}, {"coarseSmooth", 2}};
+    REQUIRE_NOTHROW(C::SimulationConfig::ResolveCollective(input, mpi.comm));
+    reject({{"multigrid", {{"levels", 0}}}});
+    reject({{"multigrid", {{"levels", 1}}}});
+    reject({{"multigrid", {{"cycles", 2}}}});
+    reject({{"multigrid", {{"reuseCoarseRate", false}}}});
+    reject({{"iterations", 77}});
+    reject({{"multigrid", {{"preSmooth", 2}}}});
+    reject({{"multigrid", {{"postSmooth", 0}}}});
+    reject({{"multigrid", {{"coarseSmooth", 1}}}});
+    const auto rejectLevel = [&](const char *level, const C::Json &patch)
+    {
+        C::Json change;
+        change["multigrid"]["coarseLevelSettings"][level] = patch;
+        reject(change);
+    };
+    rejectLevel("1", {{"preSmooth", 2}});
+    rejectLevel("1", {{"postSmooth", 0}});
+    rejectLevel("2", {{"postSmooth", 1}});
+    rejectLevel("1", {{"solver", {{"linear", {{"preconditioner", "jacobi"}}}}}});
+    rejectLevel("2", {{"solver", {{"linear", {{"iterations", 3}}}}}});
+    rejectLevel("2", {{"solver", {{"sgs", {{"exchangeBetweenSweeps", true}}}}}});
+
+    // Explicit and inherited values that produce the same schedule agree.
+    auto &peer = input["domains"][1]["overrides"];
+    peer["execution"]["overlap"] = false;
+    peer["implicit"]["multigrid"]["coarseLevelSettings"]["1"] =
+        {{"preSmooth", 1}, {"postSmooth", 1}, {"solver", {{"linear", {{"preconditioner", "sgs"}}}}}};
+    CHECK_NOTHROW(C::SimulationConfig::ResolveCollective(input, mpi.comm));
 }
 
 TEST_CASE("DITR couples directed surface rows on colocated and disjoint ranks")
@@ -2055,6 +2132,31 @@ TEST_CASE("Independent ACM domains preserve their free pressure references on pa
     }
 }
 
+TEST_CASE("Common linear controls retain independent matrices and residual stopping")
+{
+    C::Json input{{"domains", Domains(false)}, {"time", {{"method", "bdf1"}}}, {"linearCoupling", "perDomain"}};
+    auto &defaults = input["defaults"];
+    defaults["initialPrimitive"] = {1., .1, .2, .03, 1.};
+    defaults["numerics"] = {{"reconstruction", "constant"}, {"flux", "rusanov"}, {"positivity", false}};
+    defaults["implicit"] = {{"iterations", 1}, {"minIterations", 1}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", "jacobi"}, {"iterations", 2}, {"stopping", "residual"}, {"absoluteTolerance", 1e-6}, {"relativeTolerance", 0}}}};
+    input["domains"][1]["overrides"]["initialProfile"] = {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    REQUIRE_FALSE(config.RankLocalLinear());
+    C::Simulation run(config, mpi.comm, [](I id, const auto &, const auto &group)
+                      { return CauchyTest::PeriodicQuads(group, id ? 6 : 4, 10); });
+    REQUIRE(run.Advance(.0001).accepted);
+    // Both domains enter the linear batch. Only the vortex needs a sweep.
+    for (I id : run.Placement().LocalDomains())
+    {
+        CAPTURE(id);
+        const auto &domain = run.GetDomain(id);
+        CHECK(domain.LocalLinearWork().solves == 1);
+        REQUIRE(domain.LastImplicitStages().size() == 1);
+        const auto &report = domain.LastImplicitStages().front();
+        CHECK((report.linearIterations > 0) == (id == 1));
+    }
+}
+
 TEST_CASE("Independent FAS resolves GMRES scaling and positivity per smoother level")
 {
     if (mpi.size < 2)
@@ -2062,7 +2164,8 @@ TEST_CASE("Independent FAS resolves GMRES scaling and positivity per smoother le
     auto domains = Domains(false);
     if (mpi.size >= 4)
     {
-        // One ordinary system, one distributed hierarchy and an idle rank.
+        // A singleton and a distributed hierarchy share the same schedule.
+        // The fourth rank participates only in control.
         domains[0]["ranks"] = {0};
         domains[1]["ranks"] = {2, 1};
     }
@@ -2070,7 +2173,7 @@ TEST_CASE("Independent FAS resolves GMRES scaling and positivity per smoother le
     {
         C::Json input{
             {"domains", domains}, {"time", {{"method", "bdf1"}}}, {"linearCoupling", "perDomain"}, {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"numerics", {{"reconstruction", "variational"}, {"flux", "rusanov"}, {"positivity", true}, {"reconstructionIterations", 1}, {"reconstructionTolerance", 0}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}}}, {"implicit", {{"collectiveChecks", false}, {"iterations", 1}, {"minIterations", 1}, {"requireConvergedReconstruction", false}, {"rejectUnconvergedStages", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"positivity", {{"rhsFPPMode", finePP ? "rhs" : "none"}, {"rhsFPPReduction", "minimumAll"}}}, {"linear", {{"method", "jacobi"}, {"iterations", 1}, {"stopping", "fixedCount"}}}}}}}};
-        auto &mg = input["domains"][1]["overrides"]["implicit"]["multigrid"];
+        auto &mg = input["defaults"]["implicit"]["multigrid"];
         mg = {{"levels", 1}, {"cycles", 1}, {"preSmooth", 1}, {"postSmooth", 1}, {"coarseSmooth", 1}, {"coarseRHSFPP", optIn}};
         auto &coarse = mg["coarseLevelSettings"]["1"]["solver"];
         coarse["linear"] = {{"method", "gmres"}, {"preconditioner", "jacobi"}, {"stopping", "residual"}, {"componentScaling", scaled ? "meanState" : "none"}, {"relativeTolerance", 0}, {"absoluteTolerance", 0}};
@@ -2083,8 +2186,12 @@ TEST_CASE("Independent FAS resolves GMRES scaling and positivity per smoother le
         const auto step = run.Advance(.0001);
         countingNorms = false;
         REQUIRE(step.accepted);
-        if (run.Local(1))
-            REQUIRE(run.GetDomain(1).LastImplicitStages().back().multigridCycles == 1);
+        for (auto id : run.Placement().LocalDomains())
+        {
+            const auto &stage = run.GetDomain(id).LastImplicitStages().back();
+            CHECK(stage.multigridCycles == 1);
+            CHECK(stage.levelCorrections == std::vector<I>{2, 1});
+        }
         return postedNormVotes.load();
     };
     // One coarse mean-state sum. Each permitted RHS forecast adds a
@@ -2194,10 +2301,6 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
                         domains[0]["ranks"] = {0};
                         domains[1]["ranks"] = {2, 1};
                     }
-                    if (linearMethod == "multigrid" || linearMethod == "scaledFAS")
-                        domains[1]["overrides"]["implicit"]["multigrid"]["levels"] = 0;
-                    if (linearMethod == "nested")
-                        domains[1]["overrides"]["implicit"]["multigrid"]["levels"] = 1;
                     const auto pair = domains;
                     for (int i = 2; i < width; ++i)
                     {
@@ -2253,6 +2356,16 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
                     {
                         const auto after = Values(run.GetDomain(i));
                         CHECK(after != before[i]);
+                        const auto &stage = run.GetDomain(i).LastImplicitStages().back();
+                        const auto &mg = config.Domains()[i].settings.implicit.multigrid;
+                        if (mg.levels)
+                        {
+                            const I cycles = stage.multigridCycles;
+                            CHECK(cycles == (timeMethod == "ditr" ? 4 : 2));
+                            std::vector<I> corrections(mg.levels + 1, (mg.preSmooth + mg.postSmooth) * cycles);
+                            corrections.back() = mg.coarseSmooth * cycles;
+                            CHECK(stage.levelCorrections == corrections);
+                        }
                         if (i >= 2)
                             CHECK(after == Values(run.GetDomain(i % 2)));
                     }

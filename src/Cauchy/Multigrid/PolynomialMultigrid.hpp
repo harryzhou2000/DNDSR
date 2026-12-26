@@ -12,8 +12,7 @@ namespace DNDS::Cauchy
     struct NonlinearSolveSetup;
     class SpatialBatch;
     class CorrectionBatch;
-    /// Maximum pass counts are derived from the common configuration. A rank
-    /// without a particular level has no level storage or work for that slot.
+    /// One common traversal. A nonmember has no level storage for that slot.
     class PolynomialBatch final
     {
         std::vector<index> down, up;
@@ -105,6 +104,8 @@ namespace DNDS::Cauchy
                                             OptionalRef<const EquationDofs> rate = {}, OptionalRef<const Runtime::Array<real>> derivative = {});
         /// Number of edges below the finest level, fixed at hierarchy setup.
         index CoarseLevelCount() const;
+        /// Refresh inherited linear limits without replacing the level matrices.
+        void UpdateLinearLimits(const ImplicitSettings &fine);
         /// Apply one caller-ordered traversal with the configured per-level smoothers.
         /// All domain ranks supply the same steps and frozen stage source.
         NonlinearIterationReport ApplySchedule(const std::vector<Multigrid::FASOperation> &steps,

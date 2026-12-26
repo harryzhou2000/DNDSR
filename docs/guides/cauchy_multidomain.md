@@ -167,6 +167,15 @@ solid/fluid receiver face. The optional `exposedWallZone` selects a physical
 wall condition for fully exposed solid patches. The default BG receiver zone
 is 10001. Setup assigns interface conditions to receiver zones.
 
+Place the [common implicit controls](../architecture/CauchyImplicit.md#multidomain-correction)
+under `defaults.implicit`. All placements require matching linear methods,
+preconditioners, linear stopping controls, SGS exchange settings and
+polynomial multigrid schedules. A level-specific smoother can differ from
+the fine solver if every domain uses that smoother at that level.
+A mismatch is rejected even with `linearCoupling` set to `auto` or
+`perDomain`. Separate systems retain their own convergence histories
+and can finish on different iterations.
+
 Use the [implicit controls](../architecture/CauchyImplicit.md) for assembled
 CPU ILU or SGS, CPU or CUDA block Jacobi, or CUDA AmgX. The default `linearCoupling` value `auto` resolves to
 `rankLocal` for supported implicit interface systems. It adds directed

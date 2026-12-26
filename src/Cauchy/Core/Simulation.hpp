@@ -97,6 +97,9 @@ namespace DNDS::Cauchy
         std::unique_ptr<InterfaceCoupling> _interfaces;
         std::unique_ptr<RankLinearSystem> _rankLinear;
         std::unique_ptr<IndependentLinearSystems> _independentLinear;
+        index _liveIterationLimit = _config.Domains().front().settings.implicit.iterations;
+        ImplicitLinearSettings _liveLinear = _config.Domains().front().settings.implicit.linear;
+        void PublishImplicitSettings(index domain, const ImplicitSettings &controls, bool updatePseudoCFL);
         std::unique_ptr<ConnectedPressureGauge> _pressureGauge;
         std::shared_ptr<const UpdatePolicy> _updatePolicy;
         bool _nonlinearCollectiveChecks = false;
@@ -150,7 +153,13 @@ namespace DNDS::Cauchy
         /// Tree weights are per owned leaf; explicit cuts must be leaf edges.
         void QueueRedistribution(GeometryRedistributionRequest request, index afterIteration = 1, int ghostLayers = 1);
         const auto &RedistributionRecords() const { return _redistributionRecords; }
-        /// Supply domain controls before method overrides, on every control rank.
+        /// Supply the same controls on every simulation rank, in configuration
+        /// order, before method overrides. The caller owns rank agreement.
+        /// Linear limits must change together, even with independent matrices.
+        void ApplyLiveImplicitSettings(const std::vector<ImplicitSettings> &settings,
+                                       const std::vector<bool> &updatePseudoCFL = {});
+        /// Single-domain convenience and domain-specific nonlinear steering.
+        /// A multidomain linear change requires the group overload.
         void ApplyLiveImplicitSettings(index domain, const ImplicitSettings &settings, bool updatePseudoCFL = false);
         const DomainSetupTimings &SetupTimings(index iDomain) const { return _setupTimings.at(size_t(iDomain)); }
         Simulation(SimulationConfig config, MPI_Comm comm, const MeshFactory &factory = {});

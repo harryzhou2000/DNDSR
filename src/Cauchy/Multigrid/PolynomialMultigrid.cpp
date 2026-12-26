@@ -1,3 +1,4 @@
+#include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/Multigrid/PolynomialMultigrid.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/Multigrid/PolynomialMultigridOperations.hpp"
@@ -28,27 +29,6 @@ namespace DNDS::Cauchy
     namespace R = Runtime;
     namespace
     {
-        Multigrid::FASCycleSettings LevelSweeps(const PolynomialMultigridSettings &control)
-        {
-            Multigrid::FASCycleSettings sweeps{control.preSmooth, control.postSmooth, control.coarseSmooth, control.updateComponents};
-            sweeps.preSmoothByLevel.assign(size_t(control.levels), control.preSmooth);
-            sweeps.postSmoothByLevel.assign(size_t(control.levels), control.postSmooth);
-            for (const auto &[name, level] : control.coarseLevelSettings)
-            {
-                const index number = name == "1" ? 1 : 2;
-                if (number < control.levels)
-                {
-                    if (level.preSmooth >= 0)
-                        sweeps.preSmoothByLevel[number] = level.preSmooth;
-                    if (level.postSmooth >= 0)
-                        sweeps.postSmoothByLevel[number] = level.postSmooth;
-                }
-                else if (number == control.levels)
-                    sweeps.coarseSmooth = (level.preSmooth < 0 ? control.coarseSmooth : level.preSmooth) +
-                                          (level.postSmooth < 0 ? 0 : level.postSmooth);
-            }
-            return sweeps;
-        }
         struct EquationProfile
         {
             using State = EquationDofs;
@@ -913,36 +893,18 @@ namespace DNDS::Cauchy
                                 _data->fineSolver.ReserveForMultigrid());
     }
 
-    PolynomialBatch::PolynomialBatch(const SimulationConfig &config) : down(1, 0), up(1, 0), _checked(config.CheckLocalBatches())
+    PolynomialBatch::PolynomialBatch(const SimulationConfig &config) : _checked(config.CheckLocalBatches())
     {
-        for (const auto &domain : config.Domains())
-        {
-            const auto &control = domain.settings.implicit.multigrid;
-            if (!control.levels)
-            {
-                down[0] = std::max(down[0], index(1));
-                continue;
-            }
-            const auto q = LevelSweeps(control);
-            const auto depth = size_t(control.levels);
-            if (depth >= down.size())
-            {
-                down.resize(depth + 1);
-                up.resize(depth + 1);
-            }
-            for (size_t l = 0; l < depth; ++l)
-            {
-                down[l] = std::max(down[l], q.preSmoothByLevel[l]);
-                up[l] = std::max(up[l], q.postSmoothByLevel[l]);
-            }
-            down[depth] = std::max(down[depth], q.coarseSmooth);
-        }
+        const auto &control = config.Domains().front().settings.implicit.multigrid;
+        auto schedule = LevelSweeps(control);
+        down = std::move(schedule.preSmoothByLevel);
+        up = std::move(schedule.postSmoothByLevel);
+        down.push_back(control.levels ? schedule.coarseSmooth : 1);
+        up.push_back(0);
     }
 
-    /// Traverse every hierarchy in the same depth order. An ordinary
-    /// independent system contributes once on descent at level zero.
-    /// Each smoother consumes its own cached rate or submits a new local
-    /// RHS. Extra passes on a deeper peer never advance a completed level.
+    /// All members traverse the admitted schedule. A completed system can
+    /// still be held while another system finishes its own nonlinear solve.
     void PolynomialBatch::Execute(const std::vector<DomainLinearRows> &rows, const std::vector<index> &slots,
                                   SpatialBatch &spatial, CorrectionBatch &corrections, const Smoother &solve) const
     {
@@ -1138,6 +1100,17 @@ namespace DNDS::Cauchy
         auto session = _data->fineSolver.ReserveForMultigrid();
         return _data->ApplyCycle(source, mass, rhsScale, time, stage, pseudoCFL, rate, derivative);
     }
+    void PolynomialMultigrid::UpdateLinearLimits(const ImplicitSettings &fine)
+    {
+        for (size_t i = 0; i < _data->coarse.size(); ++i)
+        {
+            auto &level = *_data->coarse[i];
+            auto controls = level.discrete.Settings().implicit;
+            controls.linear = fine.ResolveCoarseLevel(index(i + 1)).linear;
+            level.solver->UpdateImplicitSettings(controls);
+        }
+    }
+
     index PolynomialMultigrid::CoarseLevelCount() const
     {
         return index(_data->coarse.size());

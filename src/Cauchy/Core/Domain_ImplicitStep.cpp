@@ -1,3 +1,4 @@
+#include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
@@ -176,6 +177,15 @@ namespace DNDS::Cauchy
                 if (const auto i = input.slot; middle[i])
                 {
                     std::shared_ptr<PolynomialMultigrid> hierarchy(std::move(hierarchies[2 * i + 1]));
+                    if (input.restore)
+                    {
+                        // A detached checkpoint midpoint can be rebuilt long
+                        // after this simulation accepted new linear limits.
+                        const auto &live = input.domain._implicitControls;
+                        built[2 * i + 1]->UpdateImplicitSettings(live);
+                        if (hierarchy)
+                            hierarchy->UpdateLinearLimits(live);
+                    }
                     midpoints[i].emplace(DomainCoupledStageOperator{
                         middle[i]->state.PhysicalField(0).Owned().SharedStorage(),
                         hierarchy ? hierarchy->PrepareBoundaryInputBinding() : std::function<void(const BoundaryInputs &)>{},
@@ -202,25 +212,32 @@ namespace DNDS::Cauchy
     }
     void Domain::UpdateImplicitSettings(const ImplicitSettings &settings)
     {
-        _implicitControls.iterations = settings.iterations;
-        _implicitControls.minIterations = settings.minIterations;
-        _implicitControls.pseudoCFL = settings.pseudoCFL;
-        _implicitControls.maxPseudoCFL = settings.maxPseudoCFL;
-        _implicitControls.pseudoGrowth = settings.pseudoGrowth;
-        _implicitControls.pseudoGrowthStart = settings.pseudoGrowthStart;
-        _implicitControls.relaxation = settings.relaxation;
-        _implicitControls.ransRelaxation = settings.ransRelaxation;
-        _implicitControls.relativeTolerance = settings.relativeTolerance;
-        _implicitControls.absoluteTolerance = settings.absoluteTolerance;
-        _implicitControls.linear.iterations = settings.linear.iterations;
-        _implicitControls.linear.relativeTolerance = settings.linear.relativeTolerance;
-        _implicitControls.linear.absoluteTolerance = settings.linear.absoluteTolerance;
+        const auto &owner = _problem.finiteVolume.Settings();
+        const bool sharedCap = owner.rankLocalLinear || (owner.coordinatedLinear && _implicitControls.multigrid.levels);
+        DNDS_check_throw_info(((!owner.rankLocalLinear && !owner.coordinatedLinear) || SameLinearLimits(_implicitControls.linear, settings.linear)) &&
+                                  (!sharedCap || _implicitControls.iterations == settings.iterations),
+                              "managed solver limits must be applied through the simulation");
+        auto candidate = _implicitControls;
+        CopyLiveImplicitControls(candidate, settings);
+        candidate.ValidateLiveControls();
+        PublishImplicitSettings(candidate);
+    }
+
+    void Domain::PublishImplicitSettings(const ImplicitSettings &settings)
+    {
+        CopyLiveImplicitControls(_implicitControls, settings);
         if (_execution.nonlinearSetup)
             _execution.nonlinearSetup->settings = _implicitControls;
         if (_execution.implicit)
             _execution.implicit->UpdateImplicitSettings(_implicitControls);
+        if (_execution.multigrid)
+            _execution.multigrid->UpdateLinearLimits(_implicitControls);
         if (_coupledMiddle)
+        {
             _coupledMiddle->solver->UpdateImplicitSettings(_implicitControls);
+            if (_coupledMiddle->multigrid)
+                _coupledMiddle->multigrid->UpdateLinearLimits(_implicitControls);
+        }
     }
 
     void Domain::CopyImmersedInitialRate(EquationDofs &rate, real time)
@@ -338,6 +355,10 @@ namespace DNDS::Cauchy
         std::shared_ptr<PolynomialMultigrid> hierarchy;
         if (settings.implicit.multigrid.levels)
             hierarchy = std::make_shared<PolynomialMultigrid>(fv, middle, *solver, execution.Context(), settings);
+        if (!alternate)
+            solver->UpdateImplicitSettings(domain._implicitControls);
+        if (hierarchy)
+            hierarchy->UpdateLinearLimits(domain._implicitControls);
         return DomainCoupledStageOperator{middle.PhysicalField(0).Owned().SharedStorage(),
                                           hierarchy ? hierarchy->PrepareBoundaryInputBinding() : std::function<void(const BoundaryInputs &)>{},
                                           std::move(reconstruction), std::move(solver), std::move(hierarchy)};

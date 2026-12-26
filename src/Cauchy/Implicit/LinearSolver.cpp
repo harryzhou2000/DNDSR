@@ -895,30 +895,18 @@ namespace DNDS::Cauchy
                                                local.empty() ? std::nullopt : std::optional(rank->Device()),
                                                config.Domains().front().settings.execution.nonlinearReduction == "nccl");
             corrections.Bind(participants);
+            // Admission already compared every resolved level. Even a rank
+            // outside domain zero can use this global schedule. Only fields,
+            // convergence and membership remain per slot.
+            const auto &fine = config.Domains().front().settings.implicit;
             for (index l = 0; l <= cycles.Depth(); ++l)
             {
                 auto &plan = levels[l];
                 plan.rank = rank;
-                for (index i = 0; i < placement.DomainNumber(); ++i)
-                {
-                    const auto &settings = config.Domains()[i].settings.implicit;
-                    auto &q = plan.settings.emplace_back();
-                    const auto configure = [&](const ImplicitSettings &resolved)
-                    {
-                        q = NonlinearDetail::ResolveLinear(resolved);
-                        if (q.method == "gmres" && resolved.linear.componentScaling == "meanState")
-                            scaleLevel[l] = true;
-                    };
-                    if (l == 0)
-                        configure(config.Time().method == "ditr" ? config.Time().ditr.ResolveControls(settings) : settings);
-                    else if (l <= settings.multigrid.levels)
-                        configure(settings.ResolveCoarseLevel(l));
-                    else
-                    {
-                        q.maxIterations = 0;
-                        q.stopping = "fixedCount";
-                    }
-                }
+                plan.slots = config.Domains().size();
+                const auto &resolved = l ? fine.ResolveCoarseLevel(l) : fine;
+                plan.settings = NonlinearDetail::ResolveLinear(resolved);
+                scaleLevel[l] = plan.settings.method == "gmres" && resolved.linear.componentScaling == "meanState";
             }
             // All levels have the same equation layout. Agree the widths
             // once, including on control-only ranks. The table can be reused
@@ -939,15 +927,12 @@ namespace DNDS::Cauchy
             {
                 plan.control = participants.Context()->WithPreflight(config.CheckLocalBatches());
                 plan.transfers = participants.Context();
-                if (std::none_of(plan.settings.begin(), plan.settings.end(), [](const auto &q)
-                                 { return q.method == "gmres" || q.stopping != "fixedCount"; }))
+                const auto &q = plan.settings;
+                if (q.method != "gmres" && q.stopping == "fixedCount")
                     continue;
                 std::vector<PackedSums::Slot> slots;
                 for (index i = 0; i < placement.DomainNumber(); ++i)
-                {
-                    const auto &q = plan.settings[i];
                     slots.push_back({q.method == "gmres" ? q.subspace + 1 : 1, index(placement.Group(i).ranks.size())});
-                }
                 plan.products = std::make_unique<PackedSums>(participants, rank->Device(), std::move(slots));
             }
         }
@@ -955,9 +940,16 @@ namespace DNDS::Cauchy
     IndependentLinearSystems::IndependentLinearSystems(const SimulationConfig &config, const DomainPlacement &placement, std::shared_ptr<RankExecution> rank, std::vector<index> components)
         : _data(std::make_unique<Data>(config, placement, std::move(rank), std::move(components))) {}
     IndependentLinearSystems::~IndependentLinearSystems() = default;
-    void IndependentLinearSystems::SetLimit(index slot, index iterations)
+    void IndependentLinearSystems::SetLimits(const ImplicitSettings &settings)
     {
-        _data->levels.front().settings.at(slot).maxIterations = iterations;
+        for (size_t l = 0; l < _data->levels.size(); ++l)
+        {
+            const auto &limits = l ? settings.ResolveCoarseLevel(index(l)).linear : settings.linear;
+            auto &q = _data->levels[l].settings;
+            q.maxIterations = limits.iterations;
+            q.relativeTolerance = limits.relativeTolerance;
+            q.absoluteTolerance = limits.absoluteTolerance;
+        }
     }
     void IndependentLinearSystems::Correct(const std::vector<DomainLinearRows> &rows, SpatialBatch &spatial)
     {
@@ -993,7 +985,9 @@ namespace DNDS::Cauchy
                 if(!r.correction) continue;
                 const auto &system=r.independent.value();
                 auto &solver=*system.solver._data;
-                DNDS_check_throw_info(&system.matrix==solver.problem.get() && solver.settings.maxIterations==plan.settings.at(d.local[k]).maxIterations,
+                DNDS_check_throw_info(&system.matrix==solver.problem.get() && solver.settings.maxIterations==plan.settings.maxIterations &&
+                                      solver.settings.relativeTolerance==plan.settings.relativeTolerance &&
+                                      solver.settings.absoluteTolerance==plan.settings.absoluteTolerance,
                                       "stale independent linear controls or matrix");
                 if(system.scaling)
                 {

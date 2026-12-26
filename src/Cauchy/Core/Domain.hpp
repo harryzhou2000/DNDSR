@@ -78,6 +78,7 @@ namespace DNDS::Cauchy
         real _lastCoupledTargetRatio = 0;
         std::vector<index> _ditrComponents;
         ImplicitSettings _implicitControls;
+        void PublishImplicitSettings(const ImplicitSettings &settings);
         real _coupledReconstructionTolerance = 0;
         /// Logical component of the algebraic constraint, or -1 when the
         /// time method needs no independent multistage constraint check.
@@ -335,7 +336,8 @@ namespace DNDS::Cauchy
         {
             _quiescentObserver = std::move(observer);
         }
-        /// Apply runtime-steered implicit controls for subsequent and active solves.
+        /// Local nonlinear controls only when managed by Simulation. Route
+        /// linear limits through the simulation so all levels stay consistent.
         void UpdateImplicitSettings(const ImplicitSettings &settings);
         index LastCoupledIterations() const { return _lastCoupledIterations; }
         /// Maximum of the selected I+H component ratios and the ACM stage

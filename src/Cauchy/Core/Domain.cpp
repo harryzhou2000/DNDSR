@@ -144,7 +144,7 @@ namespace DNDS::Cauchy
         _reportReconstructionPositivity = source._reportReconstructionPositivity;
         _quiescentObserver = source._quiescentObserver;
         _lastImplicit = source._lastImplicit;
-        UpdateImplicitSettings(source._implicitControls);
+        PublishImplicitSettings(source._implicitControls);
     }
 
     int Domain::GroupNumber() const

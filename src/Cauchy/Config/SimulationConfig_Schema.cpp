@@ -38,7 +38,7 @@ namespace DNDS::Cauchy
                      {{"$schema", {{"type", "string"}, {"description", "JSON Schema reference for editors"}}},
                       {"schemaVersion", {{"type", "integer"}, {"enum", {1}}, {"default", 1}}},
                       {"treeOverset", TreeOversetSettings::schema("Static CPU volume coupling")},
-                      {"linearCoupling", {{"type", "string"}, {"enum", {"auto", "perDomain", "rankLocal"}}, {"default", "auto"}, {"description", "Auto selects rankLocal for compatible implicit CPU interface systems, including DITR, and perDomain otherwise"}}},
+                      {"linearCoupling", {{"type", "string"}, {"enum", {"auto", "perDomain", "rankLocal"}}, {"default", "auto"}, {"description", "Implicit domains share the linear solver and polynomial cycle schedule. Auto selects rankLocal for supported connected systems and perDomain for separate matrices."}}},
                       {"profiles", {{"type", "object"}, {"additionalProperties", inputDomainSchema("Named settings patch")}}},
                       {"defaults", inputDomainSchema("Root domain-settings patch")},
                       {"domains", {{"type", "array"}, {"items", domain}, {"minItems", 1}}},

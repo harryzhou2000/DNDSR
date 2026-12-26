@@ -2294,6 +2294,9 @@ TEST_CASE("Single-subset DITR checkpoint admits the cursor on idle control ranks
     const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &group)
     { return CauchyTest::PeriodicQuads(group, 4); };
     C::Simulation reference(config, mpi.comm, factory);
+    auto live = config.Domains().front().settings.implicit;
+    live.linear.absoluteTolerance = 2.e-13;
+    reference.ApplyLiveImplicitSettings(0, live);
     if (reference.Local(0))
         Initialize(reference.GetDomain(0));
     {
@@ -2315,6 +2318,9 @@ TEST_CASE("Single-subset DITR checkpoint admits the cursor on idle control ranks
     const C::OutputPlan plan(config.Output(), 1);
     const auto path = plan.InternalCheckpointPath(0, C::OutputPlan::InternalToken(1, 0, 1));
     C::Simulation resumed(config, mpi.comm, factory);
+    // Restoring the detached midpoint must preserve the live solver limits
+    // on the domain members and the control-only root.
+    resumed.ApplyLiveImplicitSettings(0, live);
     CHECK_THROWS(resumed.ReadCheckpoint(path, mpi.rank == 0 ? C::CheckpointLoadMode::MeansOnly : C::CheckpointLoadMode::Resume));
     {
         // A failure after preparing the trial must reject the entire read,

@@ -1,3 +1,4 @@
+#include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
@@ -416,18 +417,70 @@ namespace DNDS::Cauchy
         return *_domains[iDomain];
     }
 
+    void Simulation::ApplyLiveImplicitSettings(const std::vector<ImplicitSettings> &settings, const std::vector<bool> &updatePseudoCFL)
+    {
+        DNDS_check_throw_info(settings.size() == _domains.size() && (updatePseudoCFL.empty() || updatePseudoCFL.size() == settings.size()),
+                              "supply one implicit control entry per domain");
+        const auto &time = _config.Time();
+        if (!time.steady && time.method == "ssprk3")
+            return;
+        std::vector<ImplicitSettings> resolved;
+        resolved.reserve(settings.size());
+        for (size_t i = 0; i < settings.size(); ++i)
+        {
+            const auto &requested = settings[i];
+            // Keep the prepared method and level overrides. Fine linear
+            // changes can expose a formerly equal explicit coarse override.
+            auto admitted = _config.Domains()[i].settings.implicit;
+            CopyLiveImplicitControls(admitted, requested);
+            admitted.ValidateLiveControls();
+            requested.ValidateLiveControls();
+            const auto structural = ImplicitScheduleMismatch(admitted, requested);
+            DNDS_check_throw_info(structural.empty(), "cannot steer structural implicit controls at /implicit" + structural);
+            if (i)
+            {
+                const auto mismatch = ImplicitScheduleMismatch(settings.front(), requested);
+                DNDS_check_throw_info(mismatch.empty(), "live changes require a common implicit schedule at /implicit" + mismatch);
+                DNDS_check_throw_info(!_rankLinear || requested.iterations == settings.front().iterations,
+                                      "rankLocal nonlinear iteration limits must change together");
+            }
+            resolved.push_back(time.method == "ditr" ? time.ditr.ResolveControls(admitted) : std::move(admitted));
+        }
+        const auto &linear = resolved.front().linear;
+        if (_independentLinear)
+            _independentLinear->SetLimits(resolved.front());
+        if (_rankLinear)
+            _rankLinear->UpdateTolerances(linear);
+        _liveIterationLimit = settings.front().iterations;
+        _liveLinear = linear;
+        for (index i : _placement.LocalDomains())
+            PublishImplicitSettings(i, resolved[i], !updatePseudoCFL.empty() && updatePseudoCFL[i]);
+    }
+
     void Simulation::ApplyLiveImplicitSettings(index iDomain, const ImplicitSettings &settings, bool updatePseudoCFL)
     {
-        DNDS_check_throw_info(iDomain >= 0 && iDomain < index(_domains.size()),
-                              "invalid Cauchy domain index");
-        const auto controls = _config.Time().method == "ditr" ? _config.Time().ditr.ResolveControls(settings) : settings;
-        if (_independentLinear)
-            _independentLinear->SetLimit(iDomain, controls.linear.iterations);
-        if (_rankLinear && iDomain == 0)
-            _rankLinear->UpdateTolerances(controls.linear);
+        DNDS_check_throw_info(iDomain >= 0 && iDomain < index(_domains.size()), "invalid Cauchy domain index");
+        if (_domains.size() == 1)
+            return ApplyLiveImplicitSettings(std::vector<ImplicitSettings>{settings}, {updatePseudoCFL});
+        const auto &time = _config.Time();
+        if (!time.steady && time.method == "ssprk3")
+            return;
+        auto controls = _config.Domains()[iDomain].settings.implicit;
+        DNDS_check_throw_info(SameLinearLimits(_liveLinear, settings.linear) &&
+                                  ((!_rankLinear && !controls.multigrid.levels) || _liveIterationLimit == settings.iterations),
+                              "change shared limits on every domain with the simulation batch");
+        CopyLiveImplicitControls(controls, settings);
+        controls.ValidateLiveControls();
+        if (time.method == "ditr")
+            controls = time.ditr.ResolveControls(controls);
+        PublishImplicitSettings(iDomain, controls, updatePseudoCFL);
+    }
+
+    void Simulation::PublishImplicitSettings(index iDomain, const ImplicitSettings &controls, bool updatePseudoCFL)
+    {
         if (!Local(iDomain))
             return;
-        _domains[size_t(iDomain)]->UpdateImplicitSettings(controls);
+        _domains[size_t(iDomain)]->PublishImplicitSettings(controls);
         if (_activeSessions && size_t(iDomain) < _activeSessions->size() && (*_activeSessions)[size_t(iDomain)])
             (*_activeSessions)[size_t(iDomain)]->UpdateSettings(controls, updatePseudoCFL);
     }

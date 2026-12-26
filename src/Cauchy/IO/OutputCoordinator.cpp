@@ -297,7 +297,7 @@ namespace DNDS::Cauchy
                 const real prevCkptTime = output.checkpointTimeInterval;
                 const real prevVisTime = plan.VisualizationTimeInterval();
                 bool outputChanged = false;
-                std::vector<bool> domainImplicitChanged(size_t(domains), false);
+                bool implicitChanged = false;
                 std::vector<bool> domainPseudoCFLChanged(size_t(domains), false);
 
                 for (const auto &[pointer, value] : normalized.items())
@@ -314,7 +314,7 @@ namespace DNDS::Cauchy
                             const auto d = index(std::stoll(rest.substr(0, slash)));
                             if (d >= 0 && d < domains)
                             {
-                                domainImplicitChanged[size_t(d)] = true;
+                                implicitChanged = true;
                                 if (pointer == "/domains/" + std::to_string(d) + "/settings/implicit/pseudoCFL")
                                     domainPseudoCFLChanged[size_t(d)] = true;
                             }
@@ -347,12 +347,12 @@ namespace DNDS::Cauchy
                                   output.implicit.consoleInterval > 0); });
                 }
 
-                for (index d = 0; d < domains; ++d)
+                if (implicitChanged)
                 {
-                    if (!domainImplicitChanged[size_t(d)])
-                        continue;
-                    const auto settings = currentConfigJson["domains"][size_t(d)]["settings"]["implicit"].get<ImplicitSettings>();
-                    simulation.ApplyLiveImplicitSettings(d, settings, domainPseudoCFLChanged[size_t(d)]);
+                    std::vector<ImplicitSettings> settings;
+                    for (const auto &domain : currentConfigJson.at("domains"))
+                        settings.push_back(domain.at("settings").at("implicit").get<ImplicitSettings>());
+                    simulation.ApplyLiveImplicitSettings(settings, domainPseudoCFLChanged);
                 }
 
                 if (control && mpi.rank == 0)

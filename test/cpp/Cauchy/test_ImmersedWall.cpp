@@ -1043,7 +1043,11 @@ TEST_CASE("Moving passive P1 sizing follows an IBM body and preserves the admitt
     source.metric = "maximumEdge";
     source.averageMinPasses = 1;
     source.motion = "6";
-    C::Simulation flow(Config(s, "ditr"), mpi.comm);
+    const auto config = Config(s, "ditr");
+    C::Simulation flow(config, mpi.comm);
+    auto live = config.Domains().front().settings.implicit;
+    live.linear.absoluteTolerance = 2.e-13;
+    flow.ApplyLiveImplicitSettings(0, live);
     const auto prepared = flow.GetDomain(0).Discretization().PreparedGeometry().PassiveSizing();
     REQUIRE(prepared);
     REQUIRE(flow.Advance(.08).accepted);

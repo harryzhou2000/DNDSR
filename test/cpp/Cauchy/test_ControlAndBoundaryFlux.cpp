@@ -195,6 +195,55 @@ TEST_CASE("Live DITR controls respect explicit overrides and the inherited lower
     CHECK(patch("linear/iterations", 3));
 }
 
+TEST_CASE("Live linear changes validate every domain and inherited coarse solver before publication")
+{
+    C::Json input{
+        {"domains", C::Json::array({{{"name", "left"}}, {{"name", "right"}}})},
+        {"time", {{"method", "bdf1"}}},
+        {"linearCoupling", "perDomain"},
+        {"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "variational"}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}}}, {"implicit", {{"iterations", 3}, {"multigrid", {{"levels", 1}, {"coarseSmooth", 1}}}, {"diagonal", "block"}, {"linear", {{"method", "jacobi"}, {"iterations", 2}, {"stopping", "fixedCount"}}}}}}}};
+    const auto resolve = [&]()
+    { return C::SimulationConfig::ResolveCollective(input, mpi.comm); };
+    const auto config = resolve();
+    const std::string left = "/domains/0/settings/implicit/linear/", right = "/domains/1/settings/implicit/linear/";
+    const C::Json common{{left + "iterations", 3}, {right + "iterations", 3}};
+    const auto accepted = [&](const C::SimulationConfig &c, const C::Json &patch)
+    {
+        C::RunControl control(c, mpi.rank);
+        return control.EnqueueConfigPatch(patch, C::ControlBoundary::Iteration).first;
+    };
+    CHECK_FALSE(accepted(config, {{left + "iterations", 3}}));
+    CHECK_FALSE(accepted(config, {{right + "relativeTolerance", .003}}));
+    CHECK_FALSE(accepted(config, {{left + "absoluteTolerance", .009}}));
+    CHECK(accepted(config, common));
+    // Both domains agree initially, but only one would inherit a higher cap.
+    input["domains"][1]["overrides"]["implicit"]["multigrid"]["coarseLevelSettings"]["1"]["solver"]["linear"]["iterations"] = 2;
+    CHECK_FALSE(accepted(resolve(), common));
+    CHECK_FALSE(accepted(config, {{"/domains/1/settings/implicit/minIterations", 5}}));
+    auto single = input;
+    single.erase("domains");
+    single["defaults"]["implicit"]["multigrid"]["coarseLevelSettings"]["1"]["solver"]["pseudoCFL"] = 50;
+    const auto one = C::SimulationConfig::ResolveCollective(single, mpi.comm);
+    CHECK_FALSE(accepted(one, {{"/implicit/maxPseudoCFL", 25}}));
+
+    C::Simulation run(config, mpi.comm, [](DNDS::index, const auto &, const auto &domainMPI)
+                      { return CauchyTest::PeriodicQuads(domainMPI, 6, 10); });
+    std::vector<C::ImplicitSettings> batch;
+    for (const auto &domain : config.Domains())
+        batch.push_back(domain.settings.implicit);
+    batch[0].linear.iterations = 3;
+    CHECK_THROWS(run.ApplyLiveImplicitSettings(0, batch[0]));
+    CHECK_THROWS(run.GetDomain(0).UpdateImplicitSettings(batch[0]));
+    CHECK_THROWS(run.ApplyLiveImplicitSettings(batch));
+    REQUIRE(run.Advance(.0001).accepted);
+    batch[1].linear.iterations = 3;
+    REQUIRE_NOTHROW(run.ApplyLiveImplicitSettings(batch));
+    auto invalid = batch;
+    invalid[1].minIterations = 10;
+    CHECK_THROWS(run.ApplyLiveImplicitSettings(invalid));
+    REQUIRE(run.Advance(.0001).accepted);
+}
+
 TEST_CASE("Steering aliases retain canonical rule positions and single-domain scope")
 {
     namespace S = DNDS::Cauchy::Steering;

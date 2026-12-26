@@ -184,7 +184,7 @@ namespace DNDS::Cauchy
                 const auto &source = *sources[slot];
                 const auto &fv = domain.Discretization();
                 auto &transfer = *transfers[slot];
-                domain.UpdateImplicitSettings(source._implicitControls);
+                domain.PublishImplicitSettings(source._implicitControls);
                 auto &state = domain._state;
                 const auto &old = source._state;
                 fv.CollectReconstructionTransfer(*fields, slot, *state.reconstruction, *old.reconstruction, transfer);

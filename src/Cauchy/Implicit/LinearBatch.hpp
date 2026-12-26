@@ -16,22 +16,15 @@ namespace DNDS::Cauchy::Detail
     /// an excluded rank. No vote is needed to discover a fixed sweep.
     struct LinearRounds
     {
-        std::vector<LinearSolveSettings> settings;
+        LinearSolveSettings settings;
+        size_t slots = 1;
         std::shared_ptr<R::CommunicationContext> control, transfers;
         std::shared_ptr<RankExecution> rank;
         std::unique_ptr<PackedSums> products;
-        bool HasGMRES() const
-        {
-            return std::any_of(settings.begin(), settings.end(), [](const auto &q)
-                               { return q.method == "gmres"; });
-        }
         bool Observe(index round) const
         {
-            for (const auto &q : settings)
-                if (q.method != "gmres" && q.stopping != "fixedCount" && round <= q.maxIterations &&
-                    (round % q.residualCheckInterval == 0 || round == q.maxIterations))
-                    return true;
-            return false;
+            return settings.stopping != "fixedCount" && round <= settings.maxIterations &&
+                   (round % settings.residualCheckInterval == 0 || round == settings.maxIterations);
         }
     };
 
@@ -335,8 +328,8 @@ namespace DNDS::Cauchy::Detail
                     p->values.assign(sums.data(), sums.data() + p->probes.size());
                 }
             if (includeGMRES)
-                for (size_t i = 0; i < plan.settings.size(); ++i)
-                    if (plan.settings[i].method == "gmres" && plan.products->Present(i))
+                for (size_t i = 0; i < plan.slots; ++i)
+                    if (plan.products->Present(i))
                         return true;
             return false;
         }
@@ -346,16 +339,11 @@ namespace DNDS::Cauchy::Detail
         // and repeated SGS sweeps each expose their own halo round.
         void Precondition()
         {
-            int depth = 0;
-            bool middle = false;
-            for (const auto &q : plan.settings)
-                if (q.method == "gmres")
-                {
-                    const bool sgs = q.preconditioner == "sgs";
-                    depth = std::max(depth, sgs ? q.sgsSweeps : q.preconditioner == "ilu" ? q.iluPreconditionerCorrections
-                                                                                          : 1);
-                    middle |= sgs && q.exchangeBetweenSweeps;
-                }
+            const auto &q = plan.settings;
+            const bool sgs = q.preconditioner == "sgs";
+            const bool middle = sgs && q.exchangeBetweenSweeps;
+            const int depth = sgs ? q.sgsSweeps : q.preconditioner == "ilu" ? q.iluPreconditionerCorrections
+                                                                            : 1;
             for (int k = 0; k < depth; ++k)
             {
                 Stage([&]
@@ -364,17 +352,16 @@ namespace DNDS::Cauchy::Detail
                     {
                         if(!p->Ready(Request::Precondition)) continue;
                         auto &d=p->d;
-                        const auto &q=d.settings;
                         const auto &rhs=p->cursor->Input();
                         auto &y=p->cursor->Output();
                         if(q.preconditioner=="sgs")
                         {
-                            if(k<q.sgsSweeps) AddAction(*p,Op::SGS,d.old, d.next, std::cref(rhs), k == 0);
+                            AddAction(*p,Op::SGS,d.old, d.next, std::cref(rhs), k == 0);
                         }
                         else if(q.preconditioner=="ilu" && q.iluPreconditionerCorrections>1)
                         {
                             if(!k) d.ApplyILU(rhs,d.old);
-                            else if(k<q.iluPreconditionerCorrections) AddAction(*p,Op::Matrix,d.old,d.action);
+                            else AddAction(*p,Op::Matrix,d.old,d.action);
                         }
                         else if(!k)
                         {
@@ -389,10 +376,9 @@ namespace DNDS::Cauchy::Detail
                     {
                         if(!p->Ready(Request::Precondition)) continue;
                         auto &d=p->d;
-                        const auto &q=d.settings;
-                        if(q.preconditioner=="sgs" && k<q.sgsSweeps)
+                        if(sgs)
                             d.algebra.Copy(k+1==q.sgsSweeps ? p->cursor->Output() : d.old,d.next);
-                        if(q.preconditioner=="ilu" && k>0 && k<q.iluPreconditionerCorrections)
+                        if(q.preconditioner=="ilu" && k>0)
                         {
                             d.algebra.LinearCombination(d.residual,1,p->cursor->Input(),-1,d.action);
                             d.ApplyILU(d.residual,d.action);
@@ -572,16 +558,12 @@ namespace DNDS::Cauchy::Detail
             {
                 Stage([&]
                       {for(auto &p:solves) p->Begin(); });
-                index steps = 0;
-                bool middle = false, residual = false, stationaryMatrix = false;
-                for (const auto &q : plan.settings)
-                    if (q.method != "gmres")
-                    {
-                        steps = std::max(steps, q.maxIterations);
-                        middle |= q.method == "sgs" && q.exchangeBetweenSweeps;
-                        residual |= q.stopping != "fixedCount";
-                        stationaryMatrix |= q.method != "jacobi" && q.method != "sgs";
-                    }
+                const auto &q = plan.settings;
+                bool krylov = q.method == "gmres";
+                const index steps = krylov ? 0 : q.maxIterations;
+                const bool middle = q.method == "sgs" && q.exchangeBetweenSweeps;
+                const bool residual = !krylov && q.stopping != "fixedCount";
+                const bool stationaryMatrix = !krylov && q.method != "jacobi" && q.method != "sgs";
                 // Only standalone callers can supply an initial guess.
                 if (!plan.control && residual && solves.front()->guess)
                 {
@@ -590,7 +572,6 @@ namespace DNDS::Cauchy::Detail
                     Products(false);
                     a.SetTarget(std::sqrt(a.values[0]));
                 }
-                bool krylov = plan.HasGMRES();
                 for (index round = 0; round < steps || (round == steps && residual) || krylov; ++round)
                 {
                     // Fixed Jacobi/SGS start directly with a sweep. They
@@ -617,7 +598,7 @@ namespace DNDS::Cauchy::Detail
                                                     const std::vector<real> &scales, OptionalRef<IterationChecks> checks = {},
                                                     LinearRounds rounds = {})
         {
-            rounds.settings.push_back(d.settings);
+            rounds.settings = d.settings;
             LinearBatch batch(rounds);
             batch.Add(0, d, rhs, guess, scales, checks);
             batch.Run();

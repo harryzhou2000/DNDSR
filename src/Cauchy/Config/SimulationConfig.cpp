@@ -1,3 +1,4 @@
+#include "Cauchy/Config/ImplicitSchedule.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "Cauchy/Implicit/UpdatePolicy.hpp"
 #include "Geom/Geometry/AnalyticRegion.hpp"
@@ -13,6 +14,59 @@
 
 namespace DNDS::Cauchy
 {
+    void CopyLiveImplicitControls(ImplicitSettings &dest, const ImplicitSettings &source)
+    {
+        dest.iterations = source.iterations;
+        dest.minIterations = source.minIterations;
+        dest.pseudoCFL = source.pseudoCFL;
+        dest.maxPseudoCFL = source.maxPseudoCFL;
+        dest.pseudoGrowth = source.pseudoGrowth;
+        dest.pseudoGrowthStart = source.pseudoGrowthStart;
+        dest.relaxation = source.relaxation;
+        dest.ransRelaxation = source.ransRelaxation;
+        dest.relativeTolerance = source.relativeTolerance;
+        dest.absoluteTolerance = source.absoluteTolerance;
+        dest.linear.iterations = source.linear.iterations;
+        dest.linear.relativeTolerance = source.linear.relativeTolerance;
+        dest.linear.absoluteTolerance = source.linear.absoluteTolerance;
+    }
+
+    std::string ImplicitScheduleMismatch(const ImplicitSettings &reference, const ImplicitSettings &candidate)
+    {
+        const auto signature = [](const ImplicitSettings &s)
+        {
+            const auto linear = [](const ImplicitSettings &level)
+            {
+                Json controls = level.linear;
+                // Independent matrices may choose different physical layouts.
+                controls.erase("matrixStorage");
+                return Json{{"linear", std::move(controls)}, {"sgs", level.sgs}, {"ilu", level.ilu}, {"diagonal", level.diagonal}, {"jacobianAction", level.jacobianAction == "assembled" ? "assembled" : "directEvaluated"}};
+            };
+            auto result = linear(s);
+            const auto &mg = s.multigrid;
+            // ordered_json may relocate children when a sibling is added.
+            Json schedule{{"levels", mg.levels}};
+            if (mg.levels)
+            {
+                const auto counts = LevelSweeps(mg);
+                schedule["cycles"] = mg.cycles;
+                schedule["reuseCoarseRate"] = mg.reuseCoarseRate;
+                // In a coordinated visit the outer iteration budget also
+                // limits the number of finest corrections.
+                result["iterations"] = s.iterations;
+                schedule["preSmooth"] = counts.preSmoothByLevel;
+                schedule["postSmooth"] = counts.postSmoothByLevel;
+                schedule["coarseSmooth"] = counts.coarseSmooth;
+                for (index level = 1; level <= mg.levels; ++level)
+                    schedule["coarseLevelSettings"][std::to_string(level)]["solver"] = linear(s.ResolveCoarseLevel(level));
+            }
+            result["multigrid"] = std::move(schedule);
+            return result;
+        };
+        const auto difference = Json::diff(signature(reference), signature(candidate));
+        return difference.empty() ? std::string{} : difference.front().at("path").get<std::string>();
+    }
+
     bool SimulationConfig::CheckLocalBatches() const
     {
         return std::any_of(Domains().begin(), Domains().end(), [](const auto &d)
@@ -52,9 +106,9 @@ namespace DNDS::Cauchy
                     return "rankLocal requires a compatible nonlinear update policy";
                 if (!movingTree && (s.motion.angularVelocity != Vector3{} || s.motion.translationVelocity != Vector3{}))
                     return "rankLocal requires supported motion";
-                for (auto key : {"linear", "sgs", "ilu", "iterations"})
-                    if (resolved["implicit"][key] != first["implicit"][key])
-                        return "rankLocal linear controls or iteration limits differ on " + domains[i].placement.name;
+                if (resolved["implicit"]["linear"]["matrixStorage"] != first["implicit"]["linear"]["matrixStorage"] ||
+                    impl.iterations != domains.front().settings.implicit.iterations)
+                    return "rankLocal matrix storage or nonlinear iteration limits differ on " + domains[i].placement.name;
                 auto equation = resolved["equation"], reference = first["equation"];
                 equation.erase("acmPressureMean");
                 reference.erase("acmPressureMean");
@@ -696,6 +750,18 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(condition != boundaries.end() && condition->second.kind == "interface", "receiver zone must have an interface boundary condition");
             data->interfaces.push_back(std::move(connection));
         }
+        // Admit the same schedule for every placement before auto chooses the
+        // graph. Falling back to separate matrices cannot repair incompatible
+        // exchange rounds. Steady input may still have the default SSPRK tag.
+        if (data->time.steady || data->time.method != "ssprk3")
+            for (size_t i = 1; i < data->domains.size(); ++i)
+            {
+                const auto &first = data->domains.front();
+                const auto &other = data->domains[i];
+                const auto mismatch = ImplicitScheduleMismatch(first.settings.implicit, other.settings.implicit);
+                DNDS_check_throw_info(mismatch.empty(), "domains " + first.placement.name + " and " + other.placement.name +
+                                                            " require a common implicit schedule, differing at /implicit" + mismatch);
+            }
         // Resolve once from global settings, including on ranks with no local
         // domain. An explicit request must never silently lose donor blocks.
         if (coupling != "perDomain")

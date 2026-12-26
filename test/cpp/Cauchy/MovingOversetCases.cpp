@@ -23,12 +23,13 @@ namespace
     // Apply the same collective patch on ranks without a local copy of domain zero too.
     void SetLinearIterations(C::Simulation &simulation, const C::SimulationConfig &config, int iterations)
     {
-        for (DNDS::index d = 0; d < DNDS::index(config.Domains().size()); ++d)
+        std::vector<C::ImplicitSettings> batch;
+        for (const auto &domain : config.Domains())
         {
-            auto settings = config.Domains()[d].settings.implicit;
-            settings.linear.iterations = iterations;
-            simulation.ApplyLiveImplicitSettings(d, settings);
+            batch.push_back(domain.settings.implicit);
+            batch.back().linear.iterations = iterations;
         }
+        simulation.ApplyLiveImplicitSettings(batch);
     }
 }
 
@@ -1015,14 +1016,15 @@ TEST_CASE("Moving numerical rejection preserves the accepted addresses and suppo
     C::Simulation fresh(config, mpi.comm, T::Geometry);
     for (auto *sim : {&trial, &fresh})
     {
-        for (auto d : sim->Placement().LocalDomains())
+        std::vector<C::ImplicitSettings> controls;
+        for (const auto &domain : config.Domains())
         {
-            auto relaxed = config.Domains()[d].settings.implicit;
+            auto &relaxed = controls.emplace_back(domain.settings.implicit);
             relaxed.iterations = 60;
             relaxed.absoluteTolerance = 1.e-10;
             relaxed.relativeTolerance = 1.e-6;
-            sim->GetDomain(d).UpdateImplicitSettings(relaxed);
         }
+        sim->ApplyLiveImplicitSettings(controls);
         REQUIRE(sim->Advance(.001).accepted);
         CHECK(sim->GetOversetDiagnostics().epoch == 0);
     }

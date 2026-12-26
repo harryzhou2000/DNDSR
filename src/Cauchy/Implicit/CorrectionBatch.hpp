@@ -45,7 +45,7 @@ namespace DNDS::Cauchy
     public:
         IndependentLinearSystems(const SimulationConfig &, const DomainPlacement &, std::shared_ptr<RankExecution>, std::vector<index> components);
         ~IndependentLinearSystems();
-        void SetLimit(index domain, index iterations);
+        void SetLimits(const ImplicitSettings &settings);
         void Correct(const std::vector<DomainLinearRows> &, SpatialBatch &);
 
     private:

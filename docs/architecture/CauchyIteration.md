@@ -295,7 +295,7 @@ happens for the midpoint first, then for the endpoint. A rank-local
 coupled graph uses the same linear iteration driver with one system.
 Single-system callers retain the direct `Solve` entry point.
 
-### Mixed polynomial hierarchies
+### Polynomial hierarchies
 
 `PolynomialBatch` visits levels in depth order on descent and reverse
 depth order on ascent. The schedule comes from the common configuration.
@@ -305,9 +305,10 @@ evaluation. New fine and coarse operator values go through `SpatialBatch`
 with their original domain slots. The correction controller admits the
 prolongated increments before the next smoother starts.
 
-An ordinary independent system joins only the first fine-level solve.
-A shorter hierarchy holds its state while deeper peers finish. A rank
-outside a domain's placement creates no visit, halo or matrix for it.
+All domains use the same depth, cycle schedule, coarse rate reuse
+and effective smoothing counts. The controller reads one admitted schedule for each level.
+An independently converged domain holds its state while peers finish.
+A rank outside a domain's placement creates no visit, halo or matrix for it.
 It still participates in the simulation's control rounds. A domain
 member with zero owned rows keeps its bindings and contributes neutral
 values where appropriate.

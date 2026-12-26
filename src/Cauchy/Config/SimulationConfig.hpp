@@ -727,6 +727,9 @@ namespace DNDS::Cauchy
         ImplicitPositivitySettings positivity;
         PolynomialMultigridSettings multigrid;
         void Validate() const;
+        /// Recheck mutable controls and inherited coarse limits. The equation
+        /// layout and immutable component selection were admitted at setup.
+        void ValidateLiveControls() const { ValidateControls(std::nullopt); }
         /// Resolve one coarse smoother by merging its partial solver settings
         /// into domain defaults and validating the resulting typed controls.
         /// The returned settings disable recursive multigrid. Level 1 is O2.

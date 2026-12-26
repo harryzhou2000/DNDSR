@@ -475,16 +475,35 @@ retain direct setup.
 
 ### Multidomain correction
 
+Every steady or implicit multidomain simulation uses one linear schedule
+per level. This applies to shared, overlapping and disjoint rank groups.
+Resolution compares the effective `implicit.linear`, `implicit.sgs`,
+`implicit.ilu`, `diagonal` and `jacobianAction` settings after profiles,
+defaults, overrides and CLI patches. Independent matrices may choose their
+own `linear.matrixStorage`. Active polynomial hierarchies must agree on
+depth, cycle count, finest iteration budget, coarse residual reuse,
+effective smoothing counts and each level's solver settings. A coarse
+level may differ from the fine level. Explicit and
+inherited values are equivalent when they resolve to the same schedule.
+
 The root setting `linearCoupling` defaults to `auto`. It selects `rankLocal` for a
 connected system with a common equation and schema, assembled
 block Jacobi, CPU ILU or SGS, or CUDA AmgX, a supported implicit policy and common linear
 controls. Surface interfaces must refresh at `nonlinearIteration` cadence.
-TreeOverset refreshes at that cadence automatically. Single-domain, uncoupled
-and incompatible configurations resolve to `perDomain`. Read the concrete
-choice in the resolved root. Explicit `rankLocal` rejects incompatible inputs.
-Use explicit `perDomain` to reproduce independent corrections or to request
+TreeOverset refreshes at that cadence automatically. A schedule mismatch
+fails during configuration, before coupling selection. With a valid schedule,
+single-domain, uncoupled and otherwise incompatible configurations resolve
+to `perDomain`. Explicit `rankLocal` rejects incompatible inputs.
+Use explicit `perDomain` for independent corrections or to request
 mid-solve redistribution. Ownership stays fixed during a rank-local solve.
-Apply a live change to the iteration cap or linear tolerances on all domains.
+
+Change the linear iteration cap and tolerances in one live patch covering
+all domains. The C++ equivalent is the vector overload of
+`Simulation::ApplyLiveImplicitSettings`, in configuration order. An
+inherited coarse limit follows the new value. A pinned limit remains
+fixed. If the resulting level controls disagree, the request is rejected
+before publication. Both the rank-local graph and a shared polynomial
+cycle need a common nonlinear iteration cap.
 
 The single-stage policy observes all residuals before correcting. In
 `rankLocal` mode each domain writes its ordinary blocks directly through
@@ -514,11 +533,11 @@ orders four operations around the common linear solve.
    The same protocol handles both stage slots and ordinary implicit updates.
 
 The independent `perDomain` providers have separate solver workspaces,
-matrices, stopping criteria and reports. For any number of simulation domains,
+matrices, residual histories, stopping decisions and reports. For any number of simulation domains,
 [the independent controller](CauchyIteration.md#independent-implicit-matrices)
 also uses the common forecast, trial and publication protocol. It batches
 ready actions from the separate systems, including smoothers on
-[mixed polynomial hierarchies](CauchyIteration.md#mixed-polynomial-hierarchies).
+[polynomial hierarchies](CauchyIteration.md#polynomial-hierarchies).
 The group prepares component widths once. Every level using mean-state GMRES
 scaling reduces fresh partials before its smoother consumes them. Coarse
 positivity forecasts use the resolved smoother mode and the coarse-level
