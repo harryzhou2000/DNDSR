@@ -154,6 +154,20 @@ intermediate would reintroduce premature assembly. `PrepareNativeMeshTopology`
 is a completed operation on an existing publication; the underlying
 `NativeMeshTopology::Build` consumes and returns owned data.
 
+For multiple meshes, use `NativeMeshTopology::BuildBatch` on their common
+control group. Each slot retains its own communicator, numbering, generated
+ID floors and requested families. The scalar entry forms a one-slot batch.
+The builder enumerates faces and edges from the same cell closure. It
+resolves remote parents, routes boundary associations to their owners and
+recovers surviving identities by periodic incidence keys. Named relations
+and ancestry use separate source and target remap rounds after identity
+recovery. A local phase can request several columns via `Setup::MeshPulls`.
+These columns share one row selection and replies restore request order,
+including repeated rows. Column destinations must outlive completion.
+All members of a mesh declare the same ordered columns even with zero
+requests. Ranks outside a mesh leave its slot empty and still enter the
+common schedule.
+
 For an entire construction pipeline use `ReadNativeCGNSOwned` or
 `ReadNativeOpenFOAMOwned`, `NativeMeshPreparation::PartitionOwned`, optional
 `NativeMeshRefinement::{ElevateOwned,BisectOwned}`,

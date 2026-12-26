@@ -725,6 +725,55 @@ namespace
     }
 }
 
+TEST_CASE("Joint topology creates remote boundary faces while disjoint groups recover named incidence and ancestry")
+{
+    const auto mpi = MPI();
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    MPI_Comm part = MPI_COMM_NULL;
+    const int color = mpi.rank % 2;
+    MPI_Comm_split(mpi.comm, color, mpi.size - 1 - mpi.rank, &part);
+    {
+        const DNDS::MPIInfo group(part);
+        using K = G::EntityKind;
+        using Topology = G::NativeMeshTopology;
+        auto all = Fixture(mpi, 2);
+        auto sub = RefreshPayloads(G::PrepareNativeMeshTopology(*Fixture(group, 3), group, true, true), group);
+        const auto expected = RefreshOracle(*sub, group);
+        G::ReorderInput move;
+        for (auto kind : {K::Cell, K::Node, K::Bnd, K::Face, K::Edge})
+            move.explicitMaps.push_back({kind, std::vector<DNDS::MPI_int>(size_t(sub->NumOwned(kind)), (group.rank + 1 + int(kind)) % group.size)});
+        sub = G::NativeMeshTransition::Build(*sub, group, move).state;
+        std::vector<std::optional<Topology::Input>> slots(4);
+        slots[0].emplace(Topology::Input{mpi, G::NativeMeshAssembler::CaptureOwned(*all, mpi)});
+        slots[1 + color].emplace(Topology::Input{group, G::NativeMeshAssembler::CaptureOwned(*sub, group), true, true});
+        auto result = Topology::BuildBatch(mpi, control, slots);
+        REQUIRE(result.size() == 4);
+        REQUIRE(result[0]);
+        REQUIRE(result[1 + color]);
+        CHECK_FALSE(result[2 - color]);
+        CHECK_FALSE(result[3]);
+        const auto &boundary = *result[0];
+        CHECK(boundary.spaces.at(K::Face).NumGlobal() == 5);
+        const auto faces = boundary.relations[size_t(G::MeshRelation::BoundaryFaces)]->Read();
+        const auto reference = Topology::Build(slots[0]->owned, mpi);
+        const auto expectedFaces = reference.relations[size_t(G::MeshRelation::BoundaryFaces)]->Read();
+        REQUIRE(faces.View().RowCount() == expectedFaces.View().RowCount());
+        for (I i = 0; i < faces.View().RowCount(); ++i)
+            CHECK(faces.View()(i, 0) == expectedFaces.View()(i, 0));
+        const auto rebuilt = G::AssembleNativeMesh(group, std::move(*result[1 + color]));
+        CHECK(RefreshOracle(*rebuilt, group) == expected);
+        CheckRefreshPayloads(*rebuilt);
+        if (mpi.size > 1)
+        {
+            if (mpi.rank == 0)
+                slots[0]->generatedIdStarts[K::Face] = 100;
+            CHECK_THROWS(Topology::BuildBatch(mpi, control, std::move(slots)));
+            CHECK(RefreshOracle(*sub, group) == expected);
+        }
+    }
+    MPI_Comm_free(&part);
+}
+
 TEST_CASE("Ordinary native topology refresh recovers every high ID after reorder and independent redistribution")
 {
     const auto mpi = MPI();

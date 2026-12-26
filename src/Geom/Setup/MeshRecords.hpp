@@ -22,6 +22,13 @@ namespace DNDS::Geom::Setup
         static MeshRecord Unpack(int peer, const index *src) { return {peer, src[0], src[1]}; }
     };
 
+    /// One variable-length index message per nonempty peer. Providers
+    /// preserve the mesh rank order of lane.outbox and lane.inbox.
+    struct PeerMessage
+    {
+        static constexpr int width = 0;
+    };
+
     /// One count discovery and one transient Runtime transfer for a whole
     /// batch of inverse incidences or row requests. A rank with no outgoing
     /// rows can still receive. No global entity table is materialized.
@@ -30,6 +37,8 @@ namespace DNDS::Geom::Setup
     {
         using Batch = MeshGroup<Lane>;
         static constexpr int columns = 1 + Record::width;
+        static constexpr bool variable = std::is_same_v<Record, PeerMessage>;
+        using Layout = std::conditional_t<variable, Runtime::RowLayout, Runtime::FixedRows<columns, columns>>;
         Batch &_batch;
         Runtime::Array<index> _incoming;
         Runtime::TransferOperation _pending;
@@ -43,7 +52,22 @@ namespace DNDS::Geom::Setup
             MeshRecords round(batch);
             int any = 0;
             for (auto *lane : batch.members)
-                any |= !lane->outgoing.empty();
+                if constexpr (variable)
+                {
+                    for (const auto &packet : lane->outbox)
+                        any |= !packet.empty();
+                }
+                else
+                    any |= !lane->outgoing.empty();
+            if constexpr (variable)
+                MPI::LocalStage(batch.control, [&]
+                                {
+                    for(auto *lane:batch.members)
+                    {
+                        lane->inbox.clear();
+                        lane->inbox.resize(lane->mpi.size);
+                        DNDS_check_throw_info(lane->outbox.size()==size_t(lane->mpi.size),"invalid mesh message peer count");
+                    } });
             if (!MPI::AllreduceValue<MPI::Reduction::Max>(any, batch.control.comm))
                 return round;
             std::vector<std::vector<index>> destinations;
@@ -51,6 +75,31 @@ namespace DNDS::Geom::Setup
             MPI::LocalStage(batch.control, [&]
                             {
                 destinations.resize(size_t(batch.control.size));
+                if constexpr(variable)
+                {
+                    std::vector<size_t> sizes;
+                    for(auto *lane:batch.members)
+                        for(const auto &packet:lane->outbox)
+                            if(!packet.empty()) sizes.push_back(CheckedSize::Add(packet.size(),size_t(1)));
+                    source=Runtime::Array<index>(Runtime::RowLayout::Ragged(sizes));
+                    auto write=source.Write();
+                    index i=0;
+                    for(auto *lane:batch.members)
+                    {
+                        for(size_t peer=0;peer<lane->outbox.size();++peer)
+                        {
+                            const auto &packet=lane->outbox[peer];
+                            if(packet.empty()) continue;
+                            destinations.at(lane->controlRanks.at(peer)).push_back(i);
+                            auto *row=write.View().Row(i++);
+                            row[0]=index(lane->slot);
+                            std::copy(packet.begin(),packet.end(),row+1);
+                        }
+                        lane->outbox.clear();
+                    }
+                }
+                else
+                {
                 size_t count = 0;
                 for (auto *lane : batch.members)
                     count = CheckedSize::Add(count, lane->outgoing.size());
@@ -68,6 +117,7 @@ namespace DNDS::Geom::Setup
                         ++row;
                     }
                     lane->outgoing.clear();
+                }
                 } });
             const auto route = Runtime::SparseBatchExchange::Build(batch.Context(), source.RowCount(), std::move(destinations));
             const Runtime::PayloadPlan payload(route.Route(), source.Layout(), Runtime::ElementSchema::Arithmetic<index>());
@@ -90,13 +140,20 @@ namespace DNDS::Geom::Setup
             MPI::LocalStage(_batch.control, [&]
                             {
                 const auto read = _incoming.Read();
-                const auto rows = read.View<Runtime::FixedRows<columns, columns>>();
+                const auto rows = read.View<Layout>();
                 for (int r = 0; r < _batch.control.size; ++r)
                     for (index i = _offsets[r]; i < _offsets[r+1]; ++i)
                     {
+                        DNDS_check_throw_info(rows.RowSize(i)>0,"missing mesh record envelope");
                         auto &lane = _batch.slots.at(size_t(rows(i, 0)));
                         DNDS_check_throw_info(lane && lane->memberRanks[r] >= 0, "mesh record outside membership");
-                        lane->received.push_back(Record::Unpack(lane->memberRanks[r],rows.Row(i)+1));
+                        if constexpr(variable)
+                        {
+                            auto &packet=lane->inbox.at(lane->memberRanks[r]);
+                            DNDS_check_throw_info(packet.empty() && rows.RowSize(i)>1, "duplicate or empty mesh message");
+                            packet.assign(rows.Row(i)+1,rows.Row(i)+rows.RowSize(i));
+                        }
+                        else lane->received.push_back(Record::Unpack(lane->memberRanks[r],rows.Row(i)+1));
                     } });
         }
     };

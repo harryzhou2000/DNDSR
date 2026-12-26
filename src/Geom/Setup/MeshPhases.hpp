@@ -15,13 +15,21 @@ namespace DNDS::Geom::Setup
     template <auto Prepare, class Provider, auto Complete = nullptr>
     struct MeshPhase
     {
+    private:
+        // Invoke inherited phases on the declaring subobject explicitly.
+        // GCC can otherwise diagnose the implicit member-pointer adjustment
+        // as type punning when optimizing a derived mesh lane.
+        template <class Member, class Owner>
+        static Owner *Receiver(Member Owner::*);
+
+    public:
         template <class Batch, class... Args>
         static void Run(Batch &batch, const Args &...args)
         {
             MPI::LocalStage(batch.control, [&]
                             {
                 for (auto *mesh : batch.members)
-                    (mesh->*Prepare)(args...); });
+                    (static_cast<decltype(Receiver(Prepare))>(mesh)->*Prepare)(args...); });
             // No early return for an empty local membership. Other ranks
             // can still need this rank in a joint provider or agreement.
             auto pending = Provider::Submit(batch);
@@ -30,7 +38,7 @@ namespace DNDS::Geom::Setup
                 MPI::LocalStage(batch.control, [&]
                                 {
                     for (auto *mesh : batch.members)
-                        (mesh->*Complete)(args...); });
+                        (static_cast<decltype(Receiver(Complete))>(mesh)->*Complete)(args...); });
         }
     };
 

@@ -20,6 +20,9 @@ namespace DNDS::Geom::Setup
         const std::vector<index> *sendRows;
         const std::vector<index> *incoming;
         Runtime::TransferLayout destinationLayout{};
+        /// Optional permutation from peer-grouped slots to caller request
+        /// order. Repeated requests still have distinct destination rows.
+        const std::vector<index> *receiveRows = nullptr;
     };
 
     /// Combine columns of one element type, in mesh slot then column order.
@@ -51,7 +54,8 @@ namespace DNDS::Geom::Setup
                 DNDS_check_throw_info(start.size() == peers.size() + 1 && start.front() == 0 &&
                                           start.back() == index(order.size()) && std::is_sorted(start.begin(), start.end()) &&
                                           incoming.size() == peers.size() + 1 && incoming.front() == 0 &&
-                                          std::is_sorted(incoming.begin(), incoming.end()),
+                                          std::is_sorted(incoming.begin(), incoming.end()) &&
+                                          (!column.receiveRows || index(column.receiveRows->size()) == incoming.back()),
                                       "partition column extent mismatch");
                 _slices.push_back({&column, route.destinationRows});
                 const auto source = route.sourceRows, target = route.destinationRows;
@@ -64,7 +68,11 @@ namespace DNDS::Geom::Setup
                     for (auto i = start[r]; i < start[r + 1]; ++i)
                         send.push_back(source + i);
                     for (auto i = incoming[r]; i < incoming[r + 1]; ++i)
-                        receive.push_back(target + i);
+                    {
+                        const auto dst = column.receiveRows ? column.receiveRows->at(size_t(i)) : i;
+                        DNDS_check_throw_info(dst >= 0 && dst < incoming.back(), "invalid requested destination row");
+                        receive.push_back(target + dst);
+                    }
                 }
                 const auto shape = column.rows.Layout();
                 for (auto row : order)
