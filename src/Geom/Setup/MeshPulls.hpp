@@ -55,6 +55,11 @@ namespace DNDS::Geom::Setup
             for (size_t k = 0; k < _routes.size(); ++k)
                 for (auto &field : _columns[k])
                 {
+                    if (_routes[k].Empty())
+                    {
+                        field.target = Array(Runtime::TransferLayout{}.Apply(field.values.Layout(), std::vector<size_t>{}));
+                        continue;
+                    }
                     auto column = _routes[k].Column(field.values, field.target);
                     column.receiveRows = &_order[k];
                     std::get<0>(payloads).push_back(std::move(column));

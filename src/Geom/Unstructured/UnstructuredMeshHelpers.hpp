@@ -47,7 +47,21 @@ namespace DNDS::Geom
         NativeOwnedMeshData owned, const MPIInfo &mpi,
         const PartitionOptions &partOpts, int elevation, int bisect);
 
-    inline std::shared_ptr<const UnstructuredMeshState> PrepareNativeMeshForSolverOwned(
+    struct SolverMeshInput
+    {
+        MPIInfo mpi;
+        NativeOwnedMeshData owned;
+        PrepareMeshOptions options;
+    };
+
+    /// One owned-only pipeline over the common control communicator. Inputs
+    /// are aligned by mesh slot. Nonmembers have an empty input and receive
+    /// a null state. Each present slot keeps its own ghost and worker policy.
+    std::vector<std::shared_ptr<const UnstructuredMeshState>> PrepareNativeMeshesForSolverOwned(
+        const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+        std::vector<std::optional<SolverMeshInput>> inputs);
+
+    std::shared_ptr<const UnstructuredMeshState> PrepareNativeMeshForSolverOwned(
         NativeOwnedMeshData owned, const MPIInfo &mpi, const PrepareMeshOptions &opts);
 
     /// Read and partition without publishing an intermediate primary state.
@@ -178,38 +192,6 @@ namespace DNDS::Geom
         auto owned = ReadNativeOpenFOAMOwned(mpi, meshFile, nameMapping, nameMapper, readerRank,
                                              {1, true, audit, std::move(communication)}, periodic, NativeSerialDistribution::ReaderOwned);
         return DeriveAndPartitionNativeMeshOwned(std::move(owned), mpi, partOpts, elevation, bisect);
-    }
-
-    inline std::shared_ptr<const UnstructuredMeshState> PrepareNativeMeshForSolverOwned(
-        NativeOwnedMeshData owned, const MPIInfo &mpi, const PrepareMeshOptions &opts)
-    {
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !owned.communication || owned.communication->ChecksCollectivePreflight());
-        std::array<int, 7> settings{opts.reorderCells, opts.reorderParts, int(opts.buildSerialOut),
-                                    opts.reorderPartsInner, opts.ghostLayers, int(opts.buildEdges), int(opts.coreFirst)},
-            expected = settings;
-        MPI_Bcast(expected.data(), int(expected.size()), MPI_INT, 0, mpi.comm);
-        owned.LocalStage(mpi, [&]
-                         { DNDS_check_throw_info(settings == expected && opts.ghostLayers > 0 &&
-                                                     (opts.reorderCells == 0 || opts.reorderCells == 1),
-                                                 "native preparation options differ across ranks or invalid depth"); });
-        if (opts.reorderCells == 1)
-        {
-            auto stage = opts.progress.Stage("mesh/reorder");
-            owned = NativeMeshTransition::ReorderOwnedCells(owned, mpi, opts.reorderParts, opts.reorderPartsInner, opts.coreFirst).owned;
-        }
-        {
-            auto stage = opts.progress.Stage("mesh/topology");
-            owned = NativeMeshTopology::Build(std::move(owned), mpi, true, opts.buildEdges);
-        }
-        GhostSpec recipe;
-        owned.LocalStage(mpi, [&]
-                         {
-            recipe = DefaultNativeMeshGhostSpec(owned, opts.ghostLayers, true);
-            if (owned.ghostSpec)
-                recipe.chains.insert(recipe.chains.end(), owned.ghostSpec->chains.begin(), owned.ghostSpec->chains.end());
-            owned.ghostSpec = recipe; });
-        auto stage = opts.progress.Stage("mesh/ghost");
-        return NativeMeshAssembler::Build(mpi, std::move(owned), recipe);
     }
 
     inline ssp<UnstructuredMesh> ReadNativeMeshFromOpenFOAM(

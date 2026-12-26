@@ -1,4 +1,5 @@
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
+#include "Geom/Geometry/DetachedGeometry.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Connectivity/AdjacencyRegistry.hpp"
 #include "DNDS/Core/OMP.hpp"
@@ -95,15 +96,45 @@ namespace DNDS::Geom
         PublishNativeGeometry(std::move(prepared), stamp);
     }
 
+    std::shared_ptr<const UnstructuredMeshState> TransformNativeGeometry(
+        const UnstructuredMeshState &current, const Eigen::Matrix3d &rotation, real scale)
+    {
+        DNDS_check_throw_info(rotation.allFinite() && std::isfinite(scale) && scale > 0 &&
+                                  (rotation.transpose() * rotation - Eigen::Matrix3d::Identity()).norm() < 1e-10 &&
+                                  std::abs(rotation.determinant() - 1.0) < 1e-10,
+                              "geometry transform requires a proper rotation and positive scale");
+        const auto view = current.BorrowHostView();
+        const bool rotate = !(rotation.array() == Eigen::Matrix3d::Identity().array()).all();
+        auto transform = [&](const tPoint &point) -> tPoint
+        {
+            // Preserve the legacy pure scale/rotation operation order.
+            // Identity matrix products can erase signed zero; a combined
+            // transform explicitly rotates first, then scales the result.
+            const tPoint rotated = rotate ? tPoint((rotation * point).eval()) : point;
+            return scale == 1.0 ? rotated : tPoint((scale * rotated).eval());
+        };
+        auto coordinates = GeometryRows(view, [&](index node)
+                                        { return transform(view.Coord(node)); });
+        std::optional<Runtime::ArrayPair<real>> walls;
+        if (view.HasNodeWallDist())
+            walls = GeometryRows(view, [&](index node)
+                                 { return transform(view.NodeWallDist(node)); });
+        auto frame = view.Periodic();
+        if (rotate)
+            for (auto &r : frame.rotation)
+                r.map() = (rotation * r.map() * rotation.transpose()).eval();
+        for (auto &center : frame.rotationCenter)
+            center.map() = transform(center.map());
+        for (auto &translation : frame.translation)
+            translation.map() = transform(translation.map());
+        return current.WithGeometry(std::move(coordinates), std::move(walls), frame);
+    }
+
     void UnstructuredMesh::ApplyGeometryTransform(const Eigen::Matrix3d &rotation, real scale)
     {
         const auto communication = CheckGeometryEdit(*this);
         FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                        { DNDS_check_throw_info(HasNativeState(), "geometry transform requires native mesh authority");
-                DNDS_check_throw_info(rotation.allFinite() && std::isfinite(scale) && scale > 0 &&
-                                                                    (rotation.transpose() * rotation - Eigen::Matrix3d::Identity()).norm() < 1e-10 &&
-                                                                    std::abs(rotation.determinant() - 1.0) < 1e-10,
-                                                                "geometry transform requires a proper rotation and positive scale"); });
+                                        { DNDS_check_throw_info(HasNativeState(), "geometry transform requires native mesh authority"); });
         // Transforming every owned/ghost row locally is valid only if all
         // ranks use the same affine map. Detect disagreement before writes.
         std::array<real, 10> parameters{};
@@ -116,27 +147,7 @@ namespace DNDS::Geom
         FieldTransferDetail::LocalStage(mpi, communication, [&]
                                         {
             DNDS_check_throw_info(parameters == expected, "native geometry transform differs across ranks");
-            const auto current = RequireNative();
-            const auto view = current->BorrowHostView();
-            const bool rotate = !(rotation.array() == Eigen::Matrix3d::Identity().array()).all();
-            auto transform = [&](const tPoint &point) -> tPoint
-            {
-                // Preserve the legacy pure scale/rotation operation order.
-                // Identity matrix products can erase signed zero; a combined
-                // transform explicitly rotates first, then scales the result.
-                const tPoint rotated = rotate ? tPoint((rotation * point).eval()) : point;
-                return scale == 1.0 ? rotated : tPoint((scale * rotated).eval());
-            };
-            auto coordinates = GeometryRows(view, [&](index node) { return transform(view.Coord(node)); });
-            std::optional<Runtime::ArrayPair<real>> walls;
-            if (view.HasNodeWallDist())
-                walls = GeometryRows(view, [&](index node) { return transform(view.NodeWallDist(node)); });
-            auto frame = view.Periodic();
-            if (rotate)
-                for (auto &r : frame.rotation) r.map() = (rotation * r.map() * rotation.transpose()).eval();
-            for (auto &center : frame.rotationCenter) center.map() = transform(center.map());
-            for (auto &translation : frame.translation) translation.map() = transform(translation.map());
-            prepared = current->WithGeometry(std::move(coordinates), std::move(walls), frame); });
+            prepared=TransformNativeGeometry(*RequireNative(),rotation,scale); });
         PublishNativeGeometry(std::move(prepared), stamp);
     }
 

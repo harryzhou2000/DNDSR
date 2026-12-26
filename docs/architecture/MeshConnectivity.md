@@ -180,6 +180,25 @@ worker intervals travel in `NativeOwnedMeshData::localPartRanges`. Final
 assembly publishes both exact intervals for each worker. Redistribution clears
 the old membership because rows may move between ranks.
 
+`PrepareNativeMeshesForSolverOwned` runs the independent permutations,
+topology builds and final assemblies in phase order. Primary-only inputs
+request the new numbers of remote cells they reference. Inputs with faces
+use the retained transition for the full set of families. Both paths retain
+the original rank offsets. The permutation uses cached facial rows when
+available. Otherwise one temporary closure can supply both facial graph
+construction and core classification. The solver recipe preserves custom
+ghost chains and appends them to the default coverage before assembly.
+
+Cauchy passes unstructured file sources to `ReadDomainMeshes`, including
+the foregrounds of a partition-only sized background. File ingress timings
+are per input. Each member's mesh preparation timing includes the shared
+batch wall time and its own conversion to the solver frame. These intervals
+overlap and cannot be summed for total startup time. The rotation and
+positive scale are agreed before transforming owned and ghost coordinates,
+periodic frames and any wall vectors on the detached state. Partition
+archives stay in the file frame. Injected geometry and restored publications
+are admitted separately to avoid a second read or transform.
+
 The completed C++ read helper retains owned data through partition/refinement
 before returning its requested readable mesh. `PrepareMesh` similarly captures
 owned data once, permutes, constructs faces and assembles once. Separate calls

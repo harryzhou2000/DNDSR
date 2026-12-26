@@ -44,6 +44,7 @@ namespace DNDS::Geom
     /// move as payload; topology indices use sparse owner-directed remapping.
     class NativeMeshTransition
     {
+        struct Ordering;
         struct OwnedMove;
         static void RunOwned(const MPIInfo &control, std::shared_ptr<Runtime::CommunicationContext> context,
                              std::vector<std::unique_ptr<OwnedMove>> &moves);
@@ -76,6 +77,18 @@ namespace DNDS::Geom
         /// This stage retains all families; explicit reconstruction uses Build.
         static NativeOwnedMeshTransitionResult BuildOwned(const NativeOwnedMeshData &source, const MPIInfo &mpi,
                                                           const ReorderInput &input);
+        struct OrderInput
+        {
+            const NativeOwnedMeshData &source;
+            MPIInfo mpi;
+            int nParts = 1, nPartsInner = 1;
+            bool coreFirst = false;
+        };
+        /// Shared closure and remote renumbering across independent permutations.
+        /// This retains mesh ownership, including on ranks with zero local cells.
+        static std::vector<std::optional<NativeOwnedMeshTransitionResult>> ReorderOwnedCellsBatch(
+            const MPIInfo &control, const std::shared_ptr<Runtime::CommunicationContext> &context,
+            const std::vector<std::optional<OrderInput>> &inputs);
         /// Owned-only local permutation using exact temporary facial graph
         /// scratch and full node-neighbor private-cell classification. Carries
         /// the resulting local partition ranges through final assembly.

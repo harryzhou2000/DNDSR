@@ -109,40 +109,39 @@ namespace DNDS::Cauchy
             if (size)
             {
                 const size_t bodies = size->foreground.size();
-                std::vector<ssp<Geom::UnstructuredMesh>> meshes(bodies);
+                std::vector<DomainSetupTimings> timings(bodies);
+                std::vector<std::optional<DomainMeshInput>> inputs(bodies);
                 std::vector<std::optional<CT::MaterialSizeInput>> sizing(bodies);
                 std::vector<CT::MeshSizeSource> sources(bodies);
-                PreparationFailures sizeFailures;
-                for (size_t b = 0; b < size->foreground.size(); ++b)
-                {
-                    const auto &body = group.foreground[b];
-                    const auto &domains = config.Domains();
-                    const auto found = std::find_if(domains.begin(), domains.end(), [&](const auto &d)
-                                                    { return d.placement.name == body.domain; });
-                    DNDS_check_throw_info(found != domains.end(), "unknown sizing foreground");
-                    const index id = found - domains.begin();
-                    if (placement.DomainRank(id) >= 0)
-                        try
+                const MPIInfo control(context->Communicator());
+                MPI::LocalStage(control, [&]
+                                {
+                    for(size_t b=0;b<bodies;++b)
+                    {
+                        const auto &body=group.foreground[b];
+                        const auto &domains=config.Domains();
+                        const auto found=std::find_if(domains.begin(),domains.end(),[&](const auto &d)
+                            {return d.placement.name==body.domain;});
+                        DNDS_check_throw_info(found!=domains.end(),"unknown sizing foreground");
+                        const index id=found-domains.begin();
+                        if(placement.DomainRank(id)<0) continue;
+                        inputs[b].emplace(DomainMeshInput{*found,placement.Context(id),timings[b],{}});
+                        auto &spec=sources[b];
+                        spec.multiplier=body.sizeMultiplier;
+                        spec.padding=Geom::ElementsGeometry::NonnegativeSumUpper(body.sizePadding,
+                            group.motionInterval>0?body.displacement:0);
+                        if(group.motionInterval>0)
+                            spec.pose=MaterialMotion(found->settings.motion,dim,0,0,0).pose;
+                    } });
+                auto meshes = ReadDomainMeshes(context, inputs);
+                MPI::LocalStage(control, [&]
+                                {
+                    for(size_t b=0;b<bodies;++b)
+                        if(meshes[b] && !size->foreground[b].cellField.empty())
                         {
-                            const auto fgContext = placement.Context(id);
-                            DomainSetupTimings timings;
-                            auto &mesh = meshes[b];
-                            mesh = ReadDomainMesh(*found, MPIInfo(fgContext->Communicator()), fgContext, timings, {});
-                            if (!size->foreground[b].cellField.empty())
-                                sizing[b].emplace(CT::MaterialSizeInput{*mesh, body.sizeField, body.averageMinPasses});
-                            auto &spec = sources[b];
-                            spec.multiplier = body.sizeMultiplier;
-                            spec.padding = Geom::ElementsGeometry::NonnegativeSumUpper(body.sizePadding,
-                                                                                       group.motionInterval > 0 ? body.displacement : 0);
-                            if (group.motionInterval > 0)
-                                spec.pose = MaterialMotion(found->settings.motion, dim, 0, 0, 0).pose;
-                        }
-                        catch (...)
-                        {
-                            sizeFailures.Record();
-                        }
-                }
-                sizeFailures.Agree(context, "failed to read a material FG");
+                            const auto &body=group.foreground[b];
+                            sizing[b].emplace(CT::MaterialSizeInput{*meshes[b],body.sizeField,body.averageMinPasses});
+                        } });
                 auto fields = CT::PrepareMaterialSizes(context, sizing);
                 MPI::LocalStage(MPIInfo(context->Communicator()), [&]
                                 {

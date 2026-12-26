@@ -7,10 +7,15 @@
 #include "Geom/Cartesian/StaticMesh.hpp"
 #include "Geom/Cartesian/LogicalSymmetryPlane.hpp"
 #include "Geom/IO/BoundaryCGNS.hpp"
+#include "Geom/Geometry/DetachedGeometry.hpp"
+#include "Geom/Setup/MeshGroup.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
+#include <sstream>
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "Cauchy/IO/HDFOutputCompression.hpp"
 #include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include <filesystem>
 #include <set>
 
@@ -27,7 +32,7 @@ namespace DNDS::Cauchy
         {
             return IsArchive(path) ? path.substr(0, path.size() - archiveSuffix.size()) : path;
         }
-        ssp<Geom::UnstructuredMesh> ReadPartition(
+        Geom::SolverMeshInput ReadOwnedPartition(
             const DomainConfig &domain, const MPIInfo &mpi,
             const std::shared_ptr<Runtime::CommunicationContext> &domainCommunication, DomainSetupTimings &timings,
             Diagnostics::SetupProgress progress)
@@ -35,6 +40,10 @@ namespace DNDS::Cauchy
             // A preceding colocated domain may already have entered the
             // per-rank context. Restore the reader-owned team for this domain's
             // import, serial partitioning and distribution.
+            struct RestoreTeam
+            {
+                ~RestoreTeam() { OMP::set_full_parallel_OMP(); }
+            } restoreTeam;
             OMP::set_serial_ingress_OMP();
             DNDS_check_throw_info(!domain.settings.mesh.file.empty(),
                                   "Cauchy mesh path is empty");
@@ -91,43 +100,108 @@ namespace DNDS::Cauchy
             // Native topology, reorder, CFV setup and solver work now belong to
             // distributed ranks and must not inherit the node-wide reader team.
             OMP::set_full_parallel_OMP();
-            const real prepareStarted = MPI_Wtime();
             Geom::PrepareMeshOptions prepare;
             prepare.buildSerialOut = false;
             prepare.reorderCells = 1;
             prepare.coreFirst = domain.settings.execution.coreFirstCellOrdering.value_or(domain.settings.execution.overlap);
             prepare.reorderParts = OMP::DistributedThreads();
             prepare.progress = progress;
-            auto mesh = Geom::UnstructuredMesh::FromNative(
-                mpi, Geom::PrepareNativeMeshForSolverOwned(
-                         std::move(owned), mpi, prepare));
-            timings.meshPreparation = MPI_Wtime() - prepareStarted;
-            return mesh;
+            return {mpi, std::move(owned), std::move(prepare)};
         }
+
+        struct Ingress : Geom::Setup::MeshMember
+        {
+            const DomainMeshInput &input;
+            explicit Ingress(const DomainMeshInput &in)
+                : MeshMember(MPIInfo(in.context->Communicator())), input(in) {}
+
+            // Agree the reader branch and exact frame before invoking a
+            // subgroup file provider. SimulationConfig already admits the
+            // complete group configuration on the parent communicator.
+            std::string Describe() const
+            {
+                const auto &s = input.domain.settings.mesh;
+                DNDS_check_throw_info(s.kind == "unstructured" && !s.file.empty(), "expected an unstructured mesh file");
+                DNDS_check_throw_info(!input.solverFrame || (std::isfinite(s.scale) && s.scale > 0 && std::isfinite(s.rotationZDegrees)),
+                                      "invalid unstructured solver-frame transform");
+                std::ostringstream text;
+                text << s.dimension << '/' << s.elevation << '/' << s.bisect << '/' << s.repartition << '/'
+                     << input.domain.settings.implicit.collectiveChecks << '/' << input.solverFrame << std::hexfloat;
+                if (input.solverFrame)
+                    text << '/' << s.rotationZDegrees << '/' << s.scale;
+                for (auto length : s.periodicLengths)
+                    text << '/' << length;
+                text << '/' << s.file;
+                return text.str();
+            }
+
+            DNDS_LOCAL_OPERATOR ssp<Geom::UnstructuredMesh> Finish(std::shared_ptr<const Geom::UnstructuredMeshState> state) const
+            {
+                const auto &settings = input.domain.settings.mesh;
+                if (input.solverFrame && (settings.scale != 1 || settings.rotationZDegrees != 0))
+                {
+                    auto stage = input.progress.Stage("mesh/geometry");
+                    const real angle = settings.rotationZDegrees * std::acos(real(-1)) / 180;
+                    const real c = std::cos(angle), s = std::sin(angle);
+                    Eigen::Matrix3d rotation;
+                    rotation << c, -s, 0, s, c, 0, 0, 0, 1;
+                    state = Geom::TransformNativeGeometry(*state, rotation, settings.scale);
+                }
+                return Geom::UnstructuredMesh::FromNative(mpi, std::move(state));
+            }
+        };
+    }
+
+    std::vector<ssp<Geom::UnstructuredMesh>> ReadDomainMeshes(
+        const std::shared_ptr<Runtime::CommunicationContext> &context,
+        const std::vector<std::optional<DomainMeshInput>> &inputs)
+    {
+        DNDS_check_throw_info(context, "unstructured mesh preparation requires a control context");
+        const MPIInfo control(context->Communicator());
+        MPI::LocalStage(control, [&]
+                        {
+            for(const auto &input:inputs)
+                if(input) DNDS_check_throw_info(input->context,"missing unstructured mesh context"); });
+        Geom::Setup::MeshGroup<Ingress> batch(control, context, inputs);
+        std::vector<std::optional<Geom::SolverMeshInput>> owned;
+        MPI::LocalStage(control, [&]
+                        { owned.resize(inputs.size()); });
+        if (!MPI::AllreduceValue<MPI::Reduction::Max>(int(!batch.members.empty()), control.comm))
+            return std::vector<ssp<Geom::UnstructuredMesh>>(inputs.size());
+        // CGNS, archive readers and partitioners still own their subgroup
+        // protocols. Do not enter any control collective inside that loop.
+        Geom::Setup::PrepareGroups(control, batch.members, [&](auto *mesh)
+                                   {
+            const auto &in=mesh->input;
+            owned[mesh->slot].emplace(ReadOwnedPartition(in.domain,mesh->mpi,in.context,in.timings,in.progress)); }, "unstructured mesh ingress failed on another group");
+        OMP::set_full_parallel_OMP();
+        const auto start = MPI_Wtime();
+        auto states = Geom::PrepareNativeMeshesForSolverOwned(control, context, std::move(owned));
+        const auto preparation = MPI_Wtime() - start;
+        std::vector<ssp<Geom::UnstructuredMesh>> results;
+        MPI::LocalStage(control, [&]
+                        {
+            results.resize(inputs.size());
+            for(auto *mesh:batch.members)
+            {
+                const auto transform=MPI_Wtime();
+                results[mesh->slot]=mesh->Finish(std::move(states[mesh->slot]));
+                mesh->input.timings.meshPreparation=preparation+(MPI_Wtime()-transform);
+            } });
+        return results;
     }
 
     ssp<Geom::UnstructuredMesh> ReadDomainMesh(const DomainConfig &domain, const MPIInfo &mpi,
                                                const std::shared_ptr<Runtime::CommunicationContext> &communication, DomainSetupTimings &timings,
                                                Diagnostics::SetupProgress progress)
     {
-        DNDS_check_throw_info(domain.settings.mesh.kind == "unstructured", "ReadDomainMesh requires unstructured input; use ReadDomainGeometry for Cartesian input");
-        auto mesh = ReadPartition(domain, mpi, communication, timings, progress);
-        const real started = MPI_Wtime();
-        const auto &settings = domain.settings.mesh;
-        if (settings.scale != 1 || settings.rotationZDegrees != 0)
-        {
-            auto setupStage = progress.Stage("mesh/geometry");
-            // Import/matching uses the file frame. The ordinary Geom
-            // publication transforms coordinates AND periodic frames
-            // together, exactly once before metrics/initial-state sampling.
-            const real angle = settings.rotationZDegrees * std::acos(real(-1)) / 180;
-            const real c = std::cos(angle), s = std::sin(angle);
-            Eigen::Matrix3d rotation;
-            rotation << c, -s, 0, s, c, 0, 0, 0, 1;
-            mesh->ApplyGeometryTransform(rotation, settings.scale);
-        }
-        timings.meshPreparation += MPI_Wtime() - started;
-        return mesh;
+        DNDS_check_throw_info(communication && mpi.comm != MPI_COMM_NULL, "unstructured reader requires a mesh communicator");
+        int order = MPI_UNEQUAL;
+        DNDS_check_throw_info(MPI_Comm_compare(mpi.comm, communication->Communicator(), &order) == MPI_SUCCESS &&
+                                  (order == MPI_IDENT || order == MPI_CONGRUENT),
+                              "unstructured mesh reader context mismatch");
+        auto meshes = ReadDomainMeshes(communication, {DomainMeshInput{domain, communication, timings, progress}});
+        return std::move(meshes.front());
     }
 
     PreparedDomainGeometry ReadDomainGeometry(const DomainConfig &domain, const MPIInfo &mpi,
@@ -139,6 +213,13 @@ namespace DNDS::Cauchy
             auto mesh = ReadDomainMesh(domain, mpi, communication, timings, progress);
             return PrepareUnstructuredDomainGeometry(std::move(mesh), mpi.comm, domain.settings.implicit.collectiveChecks);
         }
+        return ReadCartesianDomain(domain, communication, timings, progress);
+    }
+
+    PreparedDomainGeometry ReadCartesianDomain(const DomainConfig &domain,
+                                               const std::shared_ptr<Runtime::CommunicationContext> &communication, DomainSetupTimings &timings,
+                                               Diagnostics::SetupProgress progress)
+    {
         DNDS_check_throw_info(domain.settings.mesh.kind == "cartesian", "unknown domain geometry kind");
         const real started = MPI_Wtime();
         const auto &settings = domain.settings;
@@ -264,6 +345,12 @@ namespace DNDS::Cauchy
                                                    !std::filesystem::equivalent(base + std::string(archiveSuffix), input)),
                                               "partition archive would overwrite an input mesh or wall");
         auto sizedGeometry = sized ? BuildSizedBackground(config, placement, *sized) : std::optional<PreparedDomainGeometry>{};
+        std::vector<DomainSetupTimings> fileTimings(bases.size());
+        std::vector<std::optional<DomainMeshInput>> partitions(bases.size());
+        for (auto id : placement.LocalDomains())
+            if (!bases[id].empty() && config.Domains()[id].settings.mesh.kind == "unstructured")
+                partitions[id].emplace(DomainMeshInput{config.Domains()[id], placement.Context(id), fileTimings[id], {}, false});
+        auto files = ReadDomainMeshes(placement.ControlContext(), partitions);
         for (const auto id : placement.LocalDomains())
         {
             if (bases[id].empty())
@@ -307,7 +394,7 @@ namespace DNDS::Cauchy
                     log() << "Cartesian mesh " << domain.placement.name << ": " << path << std::endl;
                 continue;
             }
-            auto mesh = ReadPartition(domain, mpi, context, timings, {});
+            auto mesh = std::move(files[id]);
             if (settings.partitionWallDistance)
                 EnsureDomainWallDistance(mesh, domain.settings, {});
             auto writer = Geom::DefaultPartitionedMeshWriter();

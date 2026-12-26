@@ -110,6 +110,7 @@ Unstructured/MeshIdentity.cpp
 Unstructured/NativeMeshBuilder.cpp
 Transition/NativeMeshTransition.cpp
 Unstructured/NativeMeshPreparation.cpp
+Unstructured/SolverMeshPreparation.cpp
 Unstructured/NativeMeshBuilder_Construct.cpp
 Connectivity/NativeMeshTopology_Prepare.cpp
 Unstructured/UnstructuredMesh_Topology.cpp

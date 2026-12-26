@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
 #include "Cauchy/Core/DomainRankGroup.hpp"
+#include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Implicit/NonlinearNormSum.hpp"
@@ -116,6 +117,74 @@ TEST_CASE("Placement creates only member contexts and completes independent grou
         CHECK(visited == slots);
     }
     MPI_Comm_free(&reversed);
+}
+
+TEST_CASE("Shared unstructured ingress recovers from a disagreement and finishes each phase across memberships")
+{
+    namespace D = DNDS::Diagnostics;
+    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+    const auto file = (root / "data/mesh/Uniform_3x3_wall.cgns").string();
+    std::vector<C::DomainRankGroup> groups{{"first", {0}}, {"second", {mpi.size > 1 ? 1 : 0}}, {"shared", {0}}};
+    if (mpi.size > 1)
+        groups[2].ranks.insert(groups[2].ranks.begin(), 1);
+    C::DomainPlacement placement(mpi.comm, groups);
+    std::vector<C::DomainConfig> domains(groups.size());
+    std::vector<C::DomainSetupTimings> timing(groups.size());
+    std::vector<std::optional<C::DomainMeshInput>> inputs(groups.size());
+    std::vector<std::pair<I, std::string>> starts;
+    const auto slots = placement.LocalDomains();
+    for (auto id : slots)
+    {
+        auto &d = domains[id];
+        d.placement = groups[id];
+        d.settings.mesh.file = file;
+        d.settings.mesh.boundaryIds = {{"WALL", 7}};
+        d.settings.mesh.scale = 2;
+        d.settings.mesh.rotationZDegrees = 90;
+        d.settings.implicit.collectiveChecks = id != 1;
+        D::SetupProgress progress([&, id](const D::SetupProgressEvent &event)
+                                  {
+            if(event.state==D::SetupProgressState::Starting && (event.phase=="mesh/reorder" ||
+                event.phase=="mesh/topology" || event.phase=="mesh/ghost"))
+                starts.emplace_back(id,event.phase); });
+        inputs[id].emplace(C::DomainMeshInput{d, placement.Context(id), timing[id], progress, id == 2});
+    }
+    if (mpi.size > 1)
+    {
+        if (mpi.rank == 0)
+            domains[2].settings.mesh.scale = 3;
+        CHECK_THROWS(C::ReadDomainMeshes(placement.ControlContext(), inputs));
+        CHECK(starts.empty());
+        if (mpi.rank == 0)
+            domains[2].settings.mesh.scale = 2;
+    }
+    auto results = C::ReadDomainMeshes(placement.ControlContext(), inputs);
+    REQUIRE(results.size() == groups.size());
+    for (size_t i = 0; i < groups.size(); ++i)
+        CHECK(bool(results[i]) == bool(inputs[i]));
+    std::vector<std::pair<I, std::string>> expected;
+    for (const auto phase : {"mesh/reorder", "mesh/topology", "mesh/ghost"})
+        for (auto id : slots)
+            expected.emplace_back(id, phase);
+    CHECK(starts == expected);
+    if (slots.empty())
+        return;
+    const auto &fileMesh = results[mpi.rank];
+    const auto &posed = results[2];
+    REQUIRE(fileMesh);
+    REQUIRE(posed);
+    CHECK(fileMesh->Entities(DNDS::Geom::EntityKind::Cell).ChecksCollectivePreflight() == (mpi.rank == 0));
+    CHECK(posed->Entities(DNDS::Geom::EntityKind::Cell).ChecksCollectivePreflight());
+    std::map<I, DNDS::Geom::tPoint> coordinates;
+    for (I i = 0; i < fileMesh->NumNode(); ++i)
+        coordinates.emplace(fileMesh->OriginalEntityId(DNDS::Geom::EntityKind::Node, i), fileMesh->Coord(i));
+    for (I i = 0; i < posed->NumNodeProc(); ++i)
+    {
+        const auto point = coordinates.at(posed->OriginalEntityId(DNDS::Geom::EntityKind::Node, i));
+        const auto value = posed->Coord(i);
+        CHECK(value[0] == doctest::Approx(-2 * point[1]).scale(1));
+        CHECK(value[1] == doctest::Approx(2 * point[0]).scale(1));
+    }
 }
 
 TEST_CASE("Complementary domain work precedes one packed nonlinear observation")

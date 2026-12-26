@@ -17,6 +17,7 @@ namespace DNDS::Geom
 {
     class UnstructuredMeshState;
     class EntitySpace;
+    struct NativeCellClosure;
     struct NativeOwnedMeshData;
     struct NativePartitionOptions;
 
@@ -77,6 +78,8 @@ namespace DNDS::Geom
         /// the legacy vertex-sharing cell neighborhood and is the fast partition
         /// input when a primary Cell2Cell relation is available.
         NativePartitionGraph BuildOwnedPrimaryCellGraph(const NativeOwnedMeshData &source, const MPIInfo &mpi);
+        /// Local unit-weight graph on a complete, caller-prepared cell closure.
+        NativePartitionGraph LocalFacialGraph(const NativeOwnedMeshData &source, const NativeCellClosure &closure);
         /// Temporary exact facial incidence from owned cell cones. Remote
         /// inputs are sparse closure scratch, with no Face family/publication.
         NativePartitionGraph BuildOwnedPartitionGraph(const NativeOwnedMeshData &source, const MPIInfo &mpi, int edgeWeightMethod = 0);

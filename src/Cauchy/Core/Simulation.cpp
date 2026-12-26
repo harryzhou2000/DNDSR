@@ -22,9 +22,7 @@ namespace DNDS::Cauchy
     Simulation::Simulation(SimulationConfig config, MPI_Comm comm,
                            const MeshFactory &factory)
         : Simulation(std::move(config), comm, factory ? GeometryFactory([factory](index id, const DomainConfig &domain, const MPIInfo &mpi)
-                                                                        {
-            auto mesh = factory(id, domain, mpi);
-            return PrepareUnstructuredDomainGeometry(std::move(mesh), mpi.comm, domain.settings.implicit.collectiveChecks); })
+                                                                        { return PreparedDomainGeometry(factory(id, domain, mpi)); })
                                                       : GeometryFactory{},
                      GeometryFactoryTag{}) {}
 
@@ -83,14 +81,19 @@ namespace DNDS::Cauchy
         const int observedIngress = Diagnostics::SetupProgress::ObservedWorkers(ingressWorkers);
         std::vector<std::optional<PreparedDomainGeometry>> sources(_domains.size());
         std::vector<std::optional<Diagnostics::SetupProgress>> progressByDomain(_domains.size());
-        auto prepareDomain = [&](index iDomain)
-        {
-            const auto &domain = _config.Domains()[iDomain];
-            const MPIInfo mpi(_placement.Context(iDomain)->Communicator());
-            // An injected/archived mesh already owns its geometry. Reject a
-            // second preprocessing request rather than scaling it twice.
-            DNDS_check_throw_info(!factory || checkpoint || (domain.settings.mesh.scale == 1 && domain.settings.mesh.rotationZDegrees == 0),
-                                  "factory-injected meshes require identity mesh preprocessing");
+        const auto members = _placement.LocalDomains();
+        const MPIInfo control(_placement.Control());
+        std::vector<std::optional<DomainMeshInput>> inputs(_domains.size());
+        std::vector<std::optional<Diagnostics::SetupProgress::Scope>> complete(_domains.size());
+        std::vector<index> providers, immersed;
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto iDomain:members)
+            {
+                const auto &domain=_config.Domains()[iDomain];
+                DNDS_check_throw_info(!factory || checkpoint ||
+                    (domain.settings.mesh.scale==1 && domain.settings.mesh.rotationZDegrees==0),
+                    "factory-injected meshes require identity mesh preprocessing");
             const std::string domainPrefix = _domains.size() > 1
                                                  ? "D[" + domain.placement.name + "]/"
                                                  : "";
@@ -120,41 +123,74 @@ namespace DNDS::Cauchy
                     setupLogger->Progress(line, line);
                 });
             progress = progress.WithPrefix(domainPrefix);
-            auto completeStage = progress.Stage("complete");
-            const real started = MPI_Wtime();
-            if (factory)
-                OMP::set_full_parallel_OMP();
-            std::optional<DomainConfig> posed;
-            if (!factory && _config.TreeOverset() && domain.placement.name == _config.TreeOverset()->background)
-                _placement.Context(iDomain)->LocalStage([&]
-                                                        { posed.emplace(domain).settings.mesh.cartesian = InitialBackgroundSizing(_config, iDomain, _time); });
-            auto geometry = factory ? factory(iDomain, domain, mpi)
-                                    : ReadDomainGeometry(posed ? *posed : domain, mpi,
-                                                         _placement.Context(iDomain), _setupTimings[iDomain], progress);
-            // Factories own any collectives they perform. Only their returned
-            // local source is admitted here, before entering Domain setup.
-            Runtime::CommunicationDetail::AgreePolicy(mpi.comm, domain.settings.implicit.collectiveChecks);
-            Runtime::CommunicationDetail::LocalStage(mpi.comm, domain.settings.implicit.collectiveChecks, [&]
-                                                     {
-                geometry.Validate();
-                int relation = MPI_UNEQUAL;
-                DNDS_check_throw_info(geometry.Communicator() != MPI_COMM_NULL &&
-                    MPI_Comm_compare(mpi.comm, geometry.Communicator(), &relation) == MPI_SUCCESS &&
-                    (relation == MPI_IDENT || relation == MPI_CONGRUENT),
-                    "factory geometry communicator differs from its assigned domain"); }, "invalid domain factory geometry on another rank");
-            if (factory)
-                _setupTimings[iDomain].meshIngress = MPI_Wtime() - started;
-            if (domain.settings.immersedWall.enabled)
+            complete[iDomain].emplace(progress.Stage("complete"));
+            progressByDomain[iDomain].emplace(progress);
+            if(!factory && domain.settings.mesh.kind=="unstructured")
+                inputs[iDomain].emplace(DomainMeshInput{domain,_placement.Context(iDomain),_setupTimings[iDomain],progress});
+            else providers.push_back(iDomain);
+            if(domain.settings.immersedWall.enabled) immersed.push_back(iDomain);
+            } });
+        // Independent file-backed domains share the native preparation
+        // schedule. Factories, including checkpoint restore, already own
+        // their geometry and must never enter that schedule a second time.
+        if (!factory && std::any_of(_config.Domains().begin(), _config.Domains().end(),
+                                    [](const auto &d)
+                                    { return d.settings.mesh.kind == "unstructured"; }))
+        {
+            auto meshes = ReadDomainMeshes(_placement.ControlContext(), inputs);
+            MPI::LocalStage(control, [&]
+                            {
+                for(auto id:members)
+                    if(inputs[id]) sources[id].emplace(std::move(meshes[id])); });
+        }
+        if (factory || std::any_of(_config.Domains().begin(), _config.Domains().end(),
+                                   [](const auto &d)
+                                   { return d.settings.mesh.kind != "unstructured"; }))
+            Geom::Setup::PrepareGroups(control, providers, [&](index iDomain)
+                                       {
+                const auto &domain=_config.Domains()[iDomain];
+                const MPIInfo mpi(_placement.Context(iDomain)->Communicator());
+                const real started=MPI_Wtime();
+                if(factory)
+                {
+                    OMP::set_full_parallel_OMP();
+                    sources[iDomain].emplace(factory(iDomain,domain,mpi));
+                    _setupTimings[iDomain].meshIngress=MPI_Wtime()-started;
+                    return;
+                }
+                std::optional<DomainConfig> posed;
+                if(_config.TreeOverset() && domain.placement.name==_config.TreeOverset()->background)
+                    _placement.Context(iDomain)->LocalStage([&]{
+                        posed.emplace(domain).settings.mesh.cartesian=InitialBackgroundSizing(_config,iDomain,_time); });
+                sources[iDomain].emplace(ReadCartesianDomain(posed?*posed:domain,_placement.Context(iDomain),
+                    _setupTimings[iDomain],*progressByDomain[iDomain])); }, "another rank rejected the domain input");
+
+        // One admission boundary across all returned local results. Do not
+        // let a failed geometry enter another provider on just some ranks.
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto id:members)
             {
-                auto stage = progress.Stage(domain.settings.immersedWall.Reconstructed() ? "IBM/reconstruction" : "IBM/projected");
-                geometry = ImmersedWall::Initialize(geometry, domain.settings, _time, _immersedUpdate,
-                                                    !checkpoint || domain.settings.mesh.repartition);
-            }
-            sources[iDomain].emplace(std::move(geometry));
-            progressByDomain[iDomain].emplace(std::move(progress));
-        };
-        const auto members = _placement.LocalDomains();
-        Geom::Setup::PrepareGroups(_placement.ControlContext(), members, prepareDomain, "another rank rejected the domain input");
+                auto &geometry=sources[id].value();
+                geometry.Validate();
+                int relation=MPI_UNEQUAL;
+                DNDS_check_throw_info(geometry.Communicator()!=MPI_COMM_NULL &&
+                    MPI_Comm_compare(_placement.Context(id)->Communicator(),geometry.Communicator(),&relation)==MPI_SUCCESS &&
+                    (relation==MPI_IDENT || relation==MPI_CONGRUENT),
+                    "factory geometry communicator differs from its assigned domain");
+            } }, "invalid domain factory geometry on another rank");
+        if (std::any_of(_config.Domains().begin(), _config.Domains().end(),
+                        [](const auto &d)
+                        { return d.settings.immersedWall.enabled; }))
+            Geom::Setup::PrepareGroups(control, immersed, [&](index iDomain)
+                                       {
+                const auto &domain=_config.Domains()[iDomain];
+                auto &geometry=*sources[iDomain];
+                auto &progress=*progressByDomain[iDomain];
+                auto stage=progress.Stage(domain.settings.immersedWall.Reconstructed()?"IBM/reconstruction":"IBM/projected");
+                geometry=ImmersedWall::Initialize(geometry,domain.settings,_time,_immersedUpdate,
+                                                   !checkpoint || domain.settings.mesh.repartition); }, "another rank rejected immersed wall initialization");
+        complete.clear();
         auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree, checkpoint ? checkpoint->resume.get() : nullptr);
         Geom::Setup::PrepareGroups(_placement.ControlContext(), members, [&](index iDomain)
                                    {

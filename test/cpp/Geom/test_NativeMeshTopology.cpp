@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "Geom/Connectivity/NativeMeshTopology.hpp"
 #include "Geom/Unstructured/NativeMeshBuilder.hpp"
+#include "Geom/Unstructured/UnstructuredMeshHelpers.hpp"
 #include "Geom/Access/RelationAccess.hpp"
 #include "Geom/Connectivity/NativeMeshClosure.hpp"
 #include "Geom/IO/NativeMeshArchive.hpp"
@@ -769,6 +770,76 @@ TEST_CASE("Joint topology creates remote boundary faces while disjoint groups re
                 slots[0]->generatedIdStarts[K::Face] = 100;
             CHECK_THROWS(Topology::BuildBatch(mpi, control, std::move(slots)));
             CHECK(RefreshOracle(*sub, group) == expected);
+        }
+    }
+    MPI_Comm_free(&part);
+}
+
+TEST_CASE("Grouped solver mesh preparation preserves primary and retained topology across reversed subgroups")
+{
+    const auto mpi = MPI();
+    const auto control = R::CommunicationContext::Duplicate(mpi.comm);
+    const int color = mpi.rank % 2;
+    MPI_Comm part = MPI_COMM_NULL;
+    MPI_Comm_split(mpi.comm, color, mpi.size - 1 - mpi.rank, &part);
+    {
+        const DNDS::MPIInfo group(part);
+        const auto primary = Fixture(mpi, 2);
+        const auto retained = RefreshPayloads(G::PrepareNativeMeshTopology(*Fixture(group, 3), group, true, true), group);
+        const auto retainedKeys = RefreshOracle(*retained, group);
+        auto primaryOwned = G::NativeMeshAssembler::CaptureOwned(*primary, mpi);
+        auto retainedOwned = G::NativeMeshAssembler::CaptureOwned(*retained, group);
+        G::PrepareMeshOptions options;
+        options.reorderCells = 1;
+        options.reorderParts = 2;
+        options.coreFirst = true;
+        options.buildSerialOut = false;
+        auto volumeOptions = options;
+        volumeOptions.buildEdges = true;
+
+        // Separate singleton preparations are the reference for each slot.
+        const auto primaryReference = G::PrepareNativeMeshForSolverOwned(primaryOwned, mpi, options);
+        const auto retainedReference = G::PrepareNativeMeshForSolverOwned(retainedOwned, group, volumeOptions);
+        const auto primaryTopology = PersistentTopology(*primaryReference, mpi);
+        const auto retainedTopology = PersistentTopology(*retainedReference, group);
+
+        auto makeInputs = [&]
+        {
+            std::vector<std::optional<G::SolverMeshInput>> slots(4);
+            slots[0].emplace(G::SolverMeshInput{mpi, primaryOwned, options});
+            slots[size_t(1 + color)].emplace(G::SolverMeshInput{group, retainedOwned, volumeOptions});
+            return slots;
+        };
+        if (mpi.size > 1)
+        {
+            auto conflicting = makeInputs();
+            if (mpi.rank == 0)
+                conflicting[0]->options.coreFirst = false;
+            CHECK_THROWS(G::PrepareNativeMeshesForSolverOwned(mpi, control, std::move(conflicting)));
+        }
+        const auto result = G::PrepareNativeMeshesForSolverOwned(mpi, control, makeInputs());
+        REQUIRE(result.size() == 4);
+        REQUIRE(result[0]);
+        REQUIRE(result[size_t(1 + color)]);
+        CHECK_FALSE(result[size_t(2 - color)]);
+        CHECK_FALSE(result[3]);
+        CHECK(PersistentTopology(*result[0], mpi) == primaryTopology);
+        CHECK(PersistentTopology(*result[size_t(1 + color)], group) == retainedTopology);
+        CHECK(RefreshOracle(*result[size_t(1 + color)], group) == retainedKeys);
+        CheckRefreshPayloads(*result[size_t(1 + color)]);
+        for (const auto &pair : {std::make_pair(result[0], primaryReference),
+                                 std::make_pair(result[size_t(1 + color)], retainedReference)})
+        {
+            REQUIRE(pair.first->NLocalParts() == pair.second->NLocalParts());
+            for (int worker = 0; worker < pair.first->NLocalParts(); ++worker)
+            {
+                const auto actual = pair.first->LocalPartRanges(worker);
+                const auto expected = pair.second->LocalPartRanges(worker);
+                CHECK(actual.first.begin == expected.first.begin);
+                CHECK(actual.first.end == expected.first.end);
+                CHECK(actual.second.begin == expected.second.begin);
+                CHECK(actual.second.end == expected.second.end);
+            }
         }
     }
     MPI_Comm_free(&part);
