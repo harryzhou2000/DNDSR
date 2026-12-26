@@ -58,6 +58,7 @@ namespace DNDS::Cauchy
 
     private:
         friend class FiniteVolume;
+        friend class SpatialBatch;
         struct Data;
         std::shared_ptr<Data> _data;
     };
@@ -1042,6 +1043,12 @@ namespace DNDS::Cauchy
                                                         std::optional<Physics::Chemistry::ChemicalWorkerPool>,
                                                         AuxiliaryInputs, bool exchangeMeans,
                                                         OptionalRef<CFV::FVField> barthOutput = {}) const;
+        /// Verify local provenance and bind the center samples used to
+        /// produce a raw gradient. No halo is posted by either helper.
+        OptionalRef<const Runtime::Array<real>> CheckGradientInputs(const EquationDofs &, MeanGradients &,
+                                                                    real time, const AuxiliaryInputs &, bool exchangeMeans) const;
+        AuxiliaryPreparation PrepareGradientProperties(EquationDofs &, AuxiliaryValues &, MeanGradients &,
+                                                       real time, std::optional<Physics::Chemistry::ChemicalWorkerPool>, AuxiliaryInputs) const;
         /// Publish the queued gradient/auxiliary generations after completion.
         void FinishMeanGradientAuxValues(const EquationDofs &, AuxiliaryValues &, MeanGradients &,
                                          AuxiliaryPreparation &) const;

@@ -93,7 +93,14 @@ namespace DNDS::Cauchy
         if (work.hostWallColumns)
         {
             R::EagerEngine engine;
-            work.SubmitHostWallColumns(engine, engine.CreateCPUStream(), state, residual,
+            const auto stream = engine.CreateCPUStream();
+            work.SubmitWallDonors(engine, stream, state);
+            if (const auto *binding = work.WallBinding())
+            {
+                auto exchange = binding->SubmitAfter(engine, stream, stream.Record());
+                exchange.EnqueueWait(stream);
+            }
+            work.SubmitHostWallColumns(engine, stream, state, residual,
                                        faceOutput ? *faceOutput : work.faceFlux, region);
             engine.Synchronize();
         }

@@ -94,25 +94,31 @@ namespace DNDS::Cauchy
         hostWallColumns = std::move(wall);
     }
 
-    void FiniteVolume::Workspace::SubmitHostWallColumns(R::EagerEngine &engine, const R::ExecutionStream &stream,
-                                                        const EquationDofs &state, EquationDofs &residual,
-                                                        R::Array<real> &faceValues, CFV::ReconstructionRegion region,
-                                                        std::shared_ptr<const RHSSubmission> canonical)
+    const R::TransferBinding *FiniteVolume::Workspace::HostWallBinding() const
     {
-        DNDS_check_throw_info(region == CFV::ReconstructionRegion::All, "wall columns require the full RHS");
+        return hostWallColumns && hostWallColumns->binding ? &*hostWallColumns->binding : nullptr;
+    }
+
+    const R::Array<real> &FiniteVolume::Workspace::WallGradient(bool equilibrium, const R::Array<real> &means) const
+    {
+        if (equilibrium)
+            return means;
+        const auto &fields = owner->settings.numerics.reconstruction == "gradient" &&
+                                     FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings)
+                                 ? directViscousGradients
+                                 : directGradients;
+        DNDS_check_throw_info(fields.size() == 1, "mixed wall columns require the physical P1 gradient");
+        return fields.front().Owned();
+    }
+
+    void FiniteVolume::Workspace::SubmitHostWallDonors(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                       const EquationDofs &state)
+    {
         const auto wall = hostWallColumns;
-        const auto &tables = *wall->tables;
         const bool pure = wall->controls.PureEquilibrium();
         const auto &mean = state.PhysicalField(0).Owned();
-        const R::Array<real> *grad = &mean;
-        if (!pure)
-        {
-            const auto &fields = !owner->reconstruction && FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings)
-                                     ? directViscousGradients
-                                     : directGradients;
-            DNDS_check_throw_info(fields.size() == 1, "mixed wall columns require the physical P1 gradient");
-            grad = &fields.front().Owned();
-        }
+        const auto *grad = &WallGradient(pure, mean);
+        const auto &tables = *wall->tables;
         if (tables.tasks.RowCount())
             R::SubmitArrays(engine, stream, [wall, pure](auto, auto tasks, auto points, auto means, auto gradient, auto output)
                             { OMP::ForRows(0, tasks.RowCount(), [&](index i)
@@ -122,18 +128,25 @@ namespace DNDS::Cauchy
                         WallModel::WriteStation(output, i, 0, WallModel::ReduceEquilibrium(wall->gas, task.wall, task.begin, task.end, points, means));
                     else
                         WallModel::WriteMixed(output, i, WallModel::ReduceMixed(wall->controls, wall->gas, task.wall, task.begin, task.end, points, means, gradient)); }); }, R::ReadAs<R::FixedRows<1>>(tables.tasks), R::ReadAs<R::FixedRows<1>>(tables.cells), R::ReadAs<R::UniformTableRows>(mean), R::ReadAs<R::UniformTableRows>(*grad), R::WriteAs<R::UniformTableRows>(wall->send));
-        if (wall->binding)
-        {
-            auto transfer = wall->binding->SubmitAfter(engine, stream, stream.Record());
-            transfer.EnqueueWait(stream);
-        }
+    }
+
+    void FiniteVolume::Workspace::SubmitHostWallColumns(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                        const EquationDofs &state, EquationDofs &residual,
+                                                        R::Array<real> &faceValues, CFV::ReconstructionRegion region,
+                                                        std::shared_ptr<const RHSSubmission> canonical)
+    {
+        DNDS_check_throw_info(region == CFV::ReconstructionRegion::All, "wall columns require the full RHS");
+        const auto wall = hostWallColumns;
+        const bool pure = wall->controls.PureEquilibrium();
+        const auto &mean = state.PhysicalField(0).Owned();
+        const auto *grad = &WallGradient(pure, mean);
         if (wall->faces.empty())
             return;
         auto &lowCells = lowOrderResidual ? lowOrderResidual->PhysicalField(0).Owned() : wall->unusedLow;
         auto &lowFaces = !fixedFlowRHS && lowOrderFaceFlux ? *lowOrderFaceFlux : wall->unusedLowFaces;
         R::SubmitArrays(engine, stream, [wall, pure, plan = owner, canonical](auto, auto means, auto gradient, auto received, auto high, auto low, auto rhs, auto lowRhs, auto force)
                         {
-            // All ranks must participate in the exchange above, even if a
+            // All ranks have already participated in the exchange, even if a
             // canonical face failed and its partial residual will be rejected.
             if (canonical && !canonical->fluxStatus)
                 return;

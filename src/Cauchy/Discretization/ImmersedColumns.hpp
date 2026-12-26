@@ -39,8 +39,6 @@ namespace DNDS::Cauchy
         Runtime::Array<real> _means, _traces;
         std::optional<Runtime::TransferBinding> _binding;
         PerfectGas _gas;
-        const Runtime::Array<real> &Evaluate(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
-                                             const Runtime::TransferBinding &);
 
     public:
         /// Packed physical traction, heating, selection kind and height per site.
@@ -48,11 +46,12 @@ namespace DNDS::Cauchy
         ImmersedColumnWorkspace(std::shared_ptr<const ImmersedColumnPlan>, const PerfectGas &,
                                 const Runtime::Array<real> &state, const Runtime::Array<real> &traces,
                                 Runtime::TransferOptions options = {});
-        const Runtime::Array<real> &Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
-        /// Refresh the same station buffers from accepted means only when
-        /// no corresponding spatial evaluation is available.
-        void Refresh(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const Runtime::Array<real> &,
-                     Runtime::TransferOptions);
+        const Runtime::TransferBinding &Binding() const { return *_binding; }
+        /// Endpoint observation may use accepted state rather than the trial
+        /// buffer. Its coordinator owns this transient binding.
+        Runtime::TransferBinding BindAccepted(const Runtime::Array<real> &, Runtime::TransferOptions);
+        /// Evaluate the local station rows after the controller imports means.
+        const Runtime::Array<real> &EvaluateReady(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
         const Runtime::Array<real> &Traces() const { return _traces; }
     };
 }

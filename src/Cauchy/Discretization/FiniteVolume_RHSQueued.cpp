@@ -279,6 +279,40 @@ namespace DNDS::Cauchy
     };
 #endif
 
+    const R::TransferBinding *FiniteVolume::Workspace::WallBinding() const
+    {
+#ifdef DNDS_USE_CUDA
+        if (deviceFlux)
+            return deviceFlux->wallBinding ? &*deviceFlux->wallBinding : nullptr;
+#endif
+        return HostWallBinding();
+    }
+
+    void FiniteVolume::Workspace::SubmitWallDonors(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                   const EquationDofs &state)
+    {
+        if (hostWallColumns)
+            return SubmitHostWallDonors(engine, stream, state);
+#ifdef DNDS_USE_CUDA
+        if (deviceFlux && deviceFlux->wallExchange)
+        {
+            const auto pin = deviceFlux;
+            const auto &data = *pin->wallExchange;
+            // Preserve the selected tiled inputs. The subsequent face pass
+            // reuses the same cache epoch. An LVR target is already physical.
+            const auto &meanInput = pin->Input(0, state.CoupledField().Owned(), engine, stream);
+            const bool pure = pin->mixedWallControls.PureEquilibrium();
+            const auto *wallGradient = &WallGradient(pure, meanInput);
+            if (!pure && pin->controls.direct)
+                wallGradient = &pin->Input(FiniteVolumeDetail::UsesUnlimitedViscousReconstruction(owner->settings) ? 4 : 2,
+                                           *wallGradient, engine, stream);
+            if (data.tasks.RowCount())
+                R::SubmitArrays(engine, stream, [pin](R::ExecutionContext context, auto tasks, auto positions, auto means, auto gradient, auto output)
+                                { CUDA::EvaluateWallDonors(context, pin->mixedWallControls, tasks, positions, pin->Parameters(), means, gradient, output); }, R::ReadAs<R::FixedRows<1>>(data.tasks), R::ReadAs<R::FixedRows<1>>(data.cells), R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(*wallGradient), R::WriteAs<R::UniformTableRows>(pin->wallSend));
+        }
+#endif
+    }
+
     void FiniteVolume::Workspace::BuildDeviceFlux()
     {
         if (owner->metrics.Device() == R::Device::Host())
@@ -471,27 +505,9 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(region == CFV::ReconstructionRegion::All && !controls.frame.moving,
                                   "wallModel requires a stationary full-region RHS");
             const auto &data = *pin->wallExchange;
-            const R::Array<real> *wallGradient = &meanInput;
+            const auto *wallGradient = &meanInput;
             if (!pin->mixedWallControls.PureEquilibrium())
-            {
-                if (controls.direct)
-                    wallGradient = controls.distinctViscous ? &visInput : &recInput;
-                else
-                {
-                    // LVR already publishes limited physical P1 derivatives.
-                    // Modal coefficients are never used as gradients here.
-                    DNDS_check_throw_info(directGradients.size() == 1, "mixed wall model requires the LVR P1 target gradient");
-                    wallGradient = &directGradients.front().Owned();
-                }
-            }
-            if (data.tasks.RowCount())
-                R::SubmitArrays(engine, stream, [pin](R::ExecutionContext context, auto tasks, auto positions, auto means, auto gradient, auto output)
-                                { CUDA::EvaluateWallDonors(context, pin->mixedWallControls, tasks, positions, pin->Parameters(), means, gradient, output); }, R::ReadAs<R::FixedRows<1>>(data.tasks), R::ReadAs<R::FixedRows<1>>(data.cells), R::ReadAs<R::UniformTableRows>(meanInput), R::ReadAs<R::UniformTableRows>(*wallGradient), R::WriteAs<R::UniformTableRows>(pin->wallSend));
-            if (pin->wallBinding)
-            {
-                auto operation = pin->wallBinding->SubmitAfter(engine, stream, stream.Record());
-                operation.EnqueueWait(stream);
-            }
+                wallGradient = controls.direct ? (controls.distinctViscous ? &visInput : &recInput) : &WallGradient(false, meanInput);
             R::SubmitArrays(engine, stream, [pin, low = controls.produceLow](R::ExecutionContext context, auto local, auto exchanged, auto points, auto localRef, auto exchangedRef, auto means, auto gradient, auto received, auto high, auto lowFlux, auto force, auto status)
                             {
                                 const WallModel::WallRows rows{local, exchanged, points, localRef, exchangedRef};

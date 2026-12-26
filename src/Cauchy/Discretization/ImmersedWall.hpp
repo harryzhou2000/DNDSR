@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ImmersedDiagnostics.hpp"
+#include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 #include "Cauchy/Config/SimulationConfig.hpp"
 #include "CFV/Prepare/ImmersedExtension.hpp"
@@ -90,9 +91,13 @@ namespace DNDS::Cauchy
         std::optional<CFV::ImmersedExtension> _plan;
         real _time = 0;
         std::vector<index> _faces;
-        Runtime::Array<real> _values;
+        Runtime::Array<real> _values, _donors;
 
     public:
+        /// Prepare a new pose only on a cache miss. The controller keeps
+        /// the binding alive until all independent requests are posted.
+        Runtime::TransferBinding Prepare(const FiniteVolume &, const Runtime::Array<real> &, real time, Runtime::TransferOptions);
+        const Runtime::Array<real> &ApplyReady(real viscosity);
         const Runtime::Array<real> &Evaluate(const FiniteVolume &volume, const Runtime::Array<real> &owned, real time);
         const Runtime::Array<real> &Traces() const { return _values; }
     };

@@ -477,19 +477,17 @@ namespace DNDS::Cauchy
                                   "a local VR seed requires the Jacobi reconstruction operator");
         }
 
+        bool NeedsHostTrace() const { return _data->geometry.Immersed() && !_data->shiftedWallSites; }
+
+        void ApplyTrace()
+        {
+            const auto &traces = work.immersed->ApplyReady(_data->geometry.Immersed()->viscosity);
+            incomingCenters.Emplace(traces);
+            incoming.Emplace(traces);
+        }
+
         void Prepare()
         {
-            if (_data->geometry.Immersed() && !_data->shiftedWallSites)
-            {
-                // Join the producing stream before the matching host donor pull.
-                // Direct P1 shares the face-center packet between GG and the flux.
-                stream.Record().WaitHost();
-                if (!work.immersed)
-                    work.immersed = std::make_shared<ImmersedTrace>();
-                const auto &traces = work.immersed->Evaluate(plan, state.CoupledField().Owned(), time);
-                incomingCenters.Emplace(traces);
-                incoming.Emplace(traces);
-            }
             if (gradientAuxiliary || centerSourceGradient || ransP1Overlay)
                 plan.EnsureMeanGradientWorkspace(state, work);
             // Mean-only Barth bounds require no raw-gradient halo. Publish both
@@ -606,24 +604,25 @@ namespace DNDS::Cauchy
             }
         }
 
+        void PrepareGradientProperties()
+        {
+            auto &gradients = *work.meanGradients;
+            AuxiliaryInputs inputs;
+            if (boundary)
+                inputs.boundary.Emplace(*boundary);
+            inputs.deferBoundary = bool(dependency);
+            const auto centers = plan.CheckGradientInputs(state, gradients, time, inputs, false);
+            plan.SubmitMeanGradientBoundary(engine, stream, state, gradients, time, work.workers, centers);
+            if (overlap)
+                plan.SubmitMeanGradientRows(engine, stream, state, gradients, CFV::ReconstructionRegion::Core, producerBarth);
+            plan.SubmitMeanGradientRows(engine, stream, state, gradients, rest, producerBarth);
+            auxiliaryPreparation.emplace(plan.PrepareGradientProperties(state, *auxiliary, gradients, time, work.workers, inputs));
+        }
+
         void CompleteGradients()
         {
-            if (needsAuxiliaryPreparation)
+            if (needsAuxiliaryPreparation || gradientAuxiliary)
                 auxiliaryPreparation->Apply(engine, stream, rest);
-            else if (gradientAuxiliary)
-            {
-                // Two-equation transport explicitly needs mean gradients; those
-                // are independent of the reconstruction being computed below.
-                // Reuse the already ordered mean halo. The private session queues
-                // boundary/gradient/gradient-halo/auxiliary work; publication waits
-                // for this enclosing schedule's final completion, on every backend.
-                AuxiliaryInputs inputs;
-                if (boundary)
-                    inputs.boundary.Emplace(*boundary);
-                inputs.deferBoundary = bool(dependency);
-                auxiliaryPreparation.emplace(plan.QueueMeanGradientAuxValues(state, *auxiliary, *work.meanGradients,
-                                                                             engine, stream, communication, time, work.workers, inputs, false, producerBarth));
-            }
             if (gradientWork)
                 Gradient(rest);
             if (directGradientWork && !frozen)
@@ -825,16 +824,19 @@ namespace DNDS::Cauchy
                     force(reconstruction.MutableFinalized(), fluxGradient);
             }
         }
-        void SubmitFluxCore()
+        void SubmitOwnedFluxInputs()
         {
-            // Publish the direct physical gradients after limiter/PP, once per row.
             if (work.immersedColumns)
-                incoming.Emplace(work.immersedColumns->Submit(engine, stream));
+                incoming.Emplace(work.immersedColumns->EvaluateReady(engine, stream));
             else if (_data->shiftedWallSites)
                 incoming.Emplace(*_data->shiftedWallSites);
-            // The physical-gradient RHS itself never interprets coefficient data.
             work.SubmitDirectGradients(engine, stream, state, false);
+            if (residual)
+                work.SubmitWallDonors(engine, stream, state);
+        }
 
+        void SubmitFluxCore()
+        {
             if (overlap && residual)
                 SubmitSpatialRows(CFV::ReconstructionRegion::Core);
         }
@@ -1022,20 +1024,35 @@ namespace DNDS::Cauchy
         {
             failure = std::current_exception();
         }
-        // A host immersed extension can still require its own donor pull.
-        // Do not enter that path from inside a recoverable local validation.
+        // Moving ACM prepares geometry once per new pose. Its repeated
+        // donor pulls share the mean layer with native IBM and fitted FV.
+        std::vector<R::TransferBinding> traces;
         if (!samplingOnly)
         {
             control.LocalStage([&]
                                { if (failure) std::rethrow_exception(failure); });
             for (auto &f : frames)
-                f->Prepare();
+                if (f->NeedsHostTrace())
+                {
+                    auto &trace = f->work.immersed;
+                    if (!trace)
+                        trace = std::make_shared<ImmersedTrace>();
+                    traces.push_back(trace->Prepare(f->plan, f->state.CoupledField().Owned(), f->time,
+                                                    f->_data->HaloTransferOptions("immersed-traces")));
+                }
+            halos.Add(traces);
         }
         try
         {
             if (!failure)
                 for (auto &f : frames)
                 {
+                    if (!samplingOnly)
+                    {
+                        f->Prepare();
+                        if (f->work.immersedColumns)
+                            halos.Add(f->work.immersedColumns->Binding());
+                    }
                     auto &rec = f->reconstruction;
                     ++rec.meanEpoch;
                     for (auto &halo : rec.meanHalo)
@@ -1053,8 +1070,21 @@ namespace DNDS::Cauchy
         halos.Post(admission, engine, compute, communication, failure);
         if (!samplingOnly)
             for (auto &f : frames)
-                f->SubmitCore(schedule);
+                if (!f->NeedsHostTrace())
+                    f->SubmitCore(schedule);
         halos.Consume(schedule, compute);
+        if (!traces.empty())
+        {
+            // The CPU fit reads its payload synchronously. This local fence
+            // is after every independent post and core submission.
+            compute.Record().WaitHost();
+            for (auto &f : frames)
+                if (f->NeedsHostTrace())
+                {
+                    f->ApplyTrace();
+                    f->SubmitCore(schedule);
+                }
+        }
         if (samplingOnly)
         {
             control.LocalStage([&]
@@ -1065,6 +1095,24 @@ namespace DNDS::Cauchy
             return;
         }
 
+        // The mean halo is already ready. SST and DES use the same raw
+        // gradient twice, first locally and then on the received ghost rows.
+        // Declare the issued ghost generation only after its write is reserved.
+        for (auto &f : frames)
+            if (f->gradientAuxiliary)
+            {
+                f->PrepareGradientProperties();
+                halos.Add(f->work.meanGradients->_data->gradientHalo);
+            }
+        halos.Post(admission, engine, compute, communication);
+        for (auto &f : frames)
+            if (f->gradientAuxiliary)
+            {
+                f->work.meanGradients->_data->RecordQueued(f->state, f->time, true);
+                if (f->overlap)
+                    f->auxiliaryPreparation->Apply(engine, compute, CFV::ReconstructionRegion::Core);
+            }
+        halos.Consume(schedule, compute);
         for (auto &f : frames)
         {
             f->CompleteGradients();
@@ -1231,6 +1279,10 @@ namespace DNDS::Cauchy
         for (auto &f : frames)
         {
             f->PrepareFlux();
+            f->SubmitOwnedFluxInputs();
+            if (f->residual)
+                if (const auto *binding = f->work.WallBinding())
+                    halos.Add(*binding);
             if (!f->work.nativeDirectGradient)
                 halos.Add(f->reconstruction.FinalizedHalo());
             else if (!f->gradientAuxiliary || f->numerics.P1Limiter() != "none" || f->_data->settings.PreparedP1Positivity())

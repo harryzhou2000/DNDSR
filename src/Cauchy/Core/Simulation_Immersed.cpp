@@ -10,6 +10,24 @@
 
 namespace DNDS::Cauchy
 {
+    namespace
+    {
+        /// Single-tree observation has a different mean binding from the
+        /// stage residual. Retire the trace producer before the host reader.
+        void RefreshStations(const DomainExecutionContext &context, FiniteVolume::Workspace &work,
+                             const Runtime::Array<real> &owned)
+        {
+            auto lease = work.session.Acquire();
+            auto &engine = context.Engine();
+            const auto &compute = context.ComputeStream();
+            const auto binding = work.immersedColumns->BindAccepted(owned, work.owner->HaloTransferOptions("immersed-stations"));
+            auto exchange = binding.SubmitAfter(engine, context.CommunicationStream(), compute.Record());
+            exchange.EnqueueWait(compute);
+            work.immersedColumns->EvaluateReady(engine, compute);
+            compute.Record().WaitHost();
+        }
+    }
+
     Simulation::ImmersedTrial::ImmersedTrial(Simulation &simulation, real dt, real end)
         : _simulation(simulation)
     {
@@ -244,12 +262,7 @@ namespace DNDS::Cauchy
         // Without a spatial publication the only known solution is the mean.
         // Fu still needs station values at those means, on the same wall plan.
         if (!spatial && work.immersedColumns)
-        {
-            auto lease = work.session.Acquire();
-            work.immersedColumns->Refresh(_execution.Engine(), _execution.ComputeStream(), owned,
-                                          work.owner->HaloTransferOptions("immersed-stations"));
-            _execution.Synchronize();
-        }
+            RefreshStations(_execution.Context(), work, owned);
         for (auto body : bodies)
         {
             std::vector<ImmersedSiteObservation> part;
@@ -330,12 +343,7 @@ namespace DNDS::Cauchy
                 if (spatial)
                     inputs = fv->PublishInterfaceDonor(*state, *reconstruction, *work, true).SamplingInputs(0);
                 else if (work->immersedColumns)
-                {
-                    auto lease = work->session.Acquire();
-                    work->immersedColumns->Refresh(_execution.Engine(), _execution.ComputeStream(), mean.Owned(),
-                                                   work->owner->HaloTransferOptions("immersed-stations"));
-                    _execution.Synchronize();
-                }
+                    RefreshStations(_execution.Context(), *work, mean.Owned());
                 ImmersedObservations::Of(*fv).Measure(*fv, inputs, {}, work->immersedColumns.get(),
                                                       _execution.ComputeStream().Context(), &rows);
             }

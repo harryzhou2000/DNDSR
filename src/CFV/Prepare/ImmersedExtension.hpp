@@ -3,6 +3,11 @@
 #include "Geom/Cartesian/ImmersedSurface.hpp"
 #include "Geom/Cartesian/CartesianCellNumbering.hpp"
 
+namespace DNDS::Runtime
+{
+    class PayloadPlan;
+}
+
 namespace DNDS::CFV
 {
     /// Stationary Cartesian coordinates. A zero targetSide requests a
@@ -47,6 +52,12 @@ namespace DNDS::CFV
                                          const std::vector<ImmersedSite> &sites,
                                          const Geom::Cartesian::CartesianCellNumbering *numbering = nullptr);
         const ImmersedFitCounters &Counters() const;
+        /// Each donor slot refers to one row of this immutable route.
+        const Runtime::PayloadPlan &DonorPlan() const;
+        /// Pure local fits from rows already received in DonorPlan order.
+        std::vector<ImmersedValue> ApplyReady(const Runtime::Array<real> &values, real kinematicViscosity) const;
+        std::vector<Geom::tPoint> ApplyMomentumRateReady(const Runtime::Array<real> &values,
+                                                         const std::vector<ImmersedValue> &state) const;
         /// Input is dense owned [u,v,w,p]. Recompute dependent values from
         /// the current iterate, including pressure's acceleration/viscous term.
         std::vector<ImmersedValue> Apply(const Runtime::Array<real> &owned, real kinematicViscosity) const;

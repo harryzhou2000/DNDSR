@@ -255,20 +255,29 @@ namespace DNDS::CFV
 
     const ImmersedFitCounters &ImmersedExtension::Counters() const { return _data->stats; }
 
+    const R::PayloadPlan &ImmersedExtension::DonorPlan() const { return *_data->plan; }
+
     std::vector<ImmersedValue> ImmersedExtension::Apply(const R::Array<real> &owned, real viscosity) const
     {
-        const auto &plan = *_data->plan;
+        const auto &plan = DonorPlan();
         R::Array<real> values(plan.DestinationLayout());
         auto binding = plan.Bind(owned, values);
         binding.Begin().Wait();
-        std::vector<ImmersedValue> output(_data->fits.size());
+        std::vector<ImmersedValue> result;
         _data->context->LocalStage([&]
-                                   {
-            DNDS_check_throw_info(std::isfinite(viscosity) && viscosity >= 0, "invalid immersed kinematic viscosity");
-            const auto read = values.Read();
-            const auto q = read.View();
-            OMP::ForSetupRows(0, index(output.size()), [&](index i)
-                              {
+                                   { result = ApplyReady(values, viscosity); });
+        return result;
+    }
+
+    std::vector<ImmersedValue> ImmersedExtension::ApplyReady(const R::Array<real> &values, real viscosity) const
+    {
+        DNDS_check_throw_info(values.Layout() == DonorPlan().DestinationLayout(), "immersed donor layout mismatch");
+        std::vector<ImmersedValue> output(_data->fits.size());
+        DNDS_check_throw_info(std::isfinite(viscosity) && viscosity >= 0, "invalid immersed kinematic viscosity");
+        const auto read = values.Read();
+        const auto q = read.View();
+        OMP::ForSetupRows(0, index(output.size()), [&](index i)
+                          {
                 const auto &fit = _data->fits[i];
                 const auto &site = fit.site;
                 auto &v = output[i];
@@ -293,26 +302,32 @@ namespace DNDS::CFV
                     v.wallPressure += w.wallPressure * delta;
                 }
                 DNDS_check_throw_info(v.velocity.allFinite() && v.wallGradient.allFinite() && v.laplacian.allFinite() &&
-                                      std::isfinite(v.pressure) && std::isfinite(v.wallPressure), "invalid immersed donor state");
-            }); });
+                                      std::isfinite(v.pressure) && std::isfinite(v.wallPressure), "invalid immersed donor state"); });
         return output;
     }
 
     std::vector<tPoint> ImmersedExtension::ApplyMomentumRate(const R::Array<real> &ownedRate,
                                                              const std::vector<ImmersedValue> &state) const
     {
-        const auto &plan = *_data->plan;
+        const auto &plan = DonorPlan();
         R::Array<real> values(plan.DestinationLayout());
         auto binding = plan.Bind(ownedRate, values);
         binding.Begin().Wait();
-        std::vector<tPoint> output(_data->fits.size());
+        std::vector<tPoint> result;
         _data->context->LocalStage([&]
-                                   {
-            DNDS_check_throw_info(output.size() == state.size(), "immersed rate and state site counts differ");
-            const auto read = values.Read();
-            const auto q = read.View();
-            OMP::ForSetupRows(0, index(output.size()), [&](index i)
-                              {
+                                   { result = ApplyMomentumRateReady(values, state); });
+        return result;
+    }
+
+    std::vector<tPoint> ImmersedExtension::ApplyMomentumRateReady(const R::Array<real> &values, const std::vector<ImmersedValue> &state) const
+    {
+        DNDS_check_throw_info(values.Layout() == DonorPlan().DestinationLayout(), "immersed donor layout mismatch");
+        std::vector<tPoint> output(_data->fits.size());
+        DNDS_check_throw_info(output.size() == state.size(), "immersed rate and state site counts differ");
+        const auto read = values.Read();
+        const auto q = read.View();
+        OMP::ForSetupRows(0, index(output.size()), [&](index i)
+                          {
                 const auto &fit = _data->fits[i];
                 // Differentiate no-slip along the material trajectory,
                 // then subtract convection to get the fixed-box rate.
@@ -320,8 +335,7 @@ namespace DNDS::CFV
                 output[i] = datum;
                 for (const auto &w : fit.support)
                     output[i] += w.value * (tPoint(q(w.slot, 0), q(w.slot, 1), q(w.slot, 2)) - datum);
-                DNDS_check_throw_info(output[i].allFinite(), "invalid immersed donor rate");
-            }); });
+                DNDS_check_throw_info(output[i].allFinite(), "invalid immersed donor rate"); });
         return output;
     }
 

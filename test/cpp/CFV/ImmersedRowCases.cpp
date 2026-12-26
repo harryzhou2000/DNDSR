@@ -88,9 +88,9 @@ TEST_CASE("Immersed modal gain restores a null mode and is invariant to duplicat
         const Matrix h = a + 4 * s.basis * s.basis.transpose();
         CHECK((Eigen::Map<const Matrix>(map + op.constrained, 2, 2) - h.inverse()).norm() < 1e-12);
         Field mean{{1, .2, .1, 0, 2.525}}, coeff;
-        double rhs[5][19]{}, z[5][19]{};
+        double rhs[7][19]{}, z[7][19]{};
         rhs[0][0] = rhs[3][0] = 2;
-        REQUIRE(D::ImmersedCandidate(op, map, 2, mean, coeff, rhs, z));
+        REQUIRE(D::ImmersedCandidate(op, map, 2, mean, coeff, op.gamma > 0 ? 5 : 4, rhs, z));
         if (i < 2)
         {
             CHECK(z[0][0] == doctest::Approx(1.));

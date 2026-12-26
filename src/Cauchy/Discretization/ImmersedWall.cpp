@@ -91,7 +91,8 @@ namespace DNDS::Cauchy
             }
     }
 
-    const Runtime::Array<real> &ImmersedTrace::Evaluate(const FiniteVolume &volume, const Runtime::Array<real> &owned, real time)
+    Runtime::TransferBinding ImmersedTrace::Prepare(const FiniteVolume &volume, const Runtime::Array<real> &owned, real time,
+                                                    Runtime::TransferOptions options)
     {
         const auto &geometry = volume.PreparedGeometry();
         const auto &wall = *geometry.Immersed();
@@ -143,9 +144,22 @@ namespace DNDS::Cauchy
                 }
                 _values = Runtime::Array<real>(Runtime::RowLayout::Dense(faces.size(), 4));
                 return CFV::ImmersedExtension::Prepare(source.space, source.solid.Activity(), sites, source.numbering.get()); });
+            _donors = Runtime::Array<real>(_plan->DonorPlan().DestinationLayout());
             _time = time;
         }
-        const auto result = _plan->Apply(owned, wall.viscosity);
+        return _plan->DonorPlan().Bind(owned, _donors, Runtime::TransferTransport::Direct, std::move(options));
+    }
+
+    const Runtime::Array<real> &ImmersedTrace::Evaluate(const FiniteVolume &volume, const Runtime::Array<real> &owned, real time)
+    {
+        auto binding = Prepare(volume, owned, time, {});
+        binding.Begin().Wait();
+        return ApplyReady(volume.PreparedGeometry().Immersed()->viscosity);
+    }
+
+    const Runtime::Array<real> &ImmersedTrace::ApplyReady(real viscosity)
+    {
+        const auto result = _plan->ApplyReady(_donors, viscosity);
         auto write = _values.Write();
         for (size_t i = 0; i < result.size(); ++i)
         {

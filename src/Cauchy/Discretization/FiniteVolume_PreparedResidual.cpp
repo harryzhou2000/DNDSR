@@ -90,6 +90,12 @@ namespace DNDS::Cauchy
         {
             work->BeginNumericalStatus(engine, stream, true);
             constexpr auto all = CFV::ReconstructionRegion::All;
+            work->SubmitWallDonors(engine, stream, state);
+            if (const auto *binding = work->WallBinding())
+            {
+                auto exchange = binding->SubmitAfter(engine, stream, stream.Record());
+                exchange.EnqueueWait(stream);
+            }
             held->flux = work->SubmitRHS(engine, stream, state, residual, all, time, {}, auxiliary, {}, incoming,
                                          work->incoming ? work->incoming->InterfaceShield(_data->stencil.quadratureBoundaryValues) : nullptr);
             work->SubmitVolumeSource(engine, stream, state, residual, time, all, {},

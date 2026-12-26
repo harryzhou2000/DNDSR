@@ -104,7 +104,8 @@ namespace DNDS::Cauchy
         void PrepareDonors(std::vector<std::unique_ptr<Domain>> &domains, int slot, bool reconstruct, real time);
         int InitialTraceSweeps() const;
         int AcceptedTraceSweeps() const;
-        static real EvaluateOversetContinuity(Domain &domain, EquationDofs &rate, real time);
+        std::vector<real> EvaluateOversetContinuity(const std::vector<std::unique_ptr<Domain>> &,
+                                                    const std::vector<EquationDofs *> &, real time);
         StepResult CheckOversetEndpoint(real time);
         void BindCoupling(std::vector<std::unique_ptr<Domain>> &domains, std::vector<VolumeConnection> volume,
                           std::unique_ptr<InterfaceCoupling> &interfaces, std::unique_ptr<ConnectedPressureGauge> &gauge,

@@ -535,6 +535,13 @@ namespace DNDS::Cauchy
             std::atomic<bool> completed{false};
             bool published = false; ///< Controller-only publication guard.
         };
+        /// Read only owned physical gradients. A mixed modal wall uses
+        /// LVR's P1 target, never a VR coefficient row.
+        const R::Array<real> &WallGradient(bool equilibrium, const R::Array<real> &means) const;
+        void SubmitWallDonors(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
+        void SubmitHostWallDonors(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &);
+        const R::TransferBinding *WallBinding() const;
+        const R::TransferBinding *HostWallBinding() const;
         void SubmitHostWallColumns(R::EagerEngine &, const R::ExecutionStream &, const EquationDofs &state,
                                    EquationDofs &residual, R::Array<real> &faceValues, CFV::ReconstructionRegion region,
                                    std::shared_ptr<const RHSSubmission> canonical = {});
