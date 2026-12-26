@@ -1,3 +1,5 @@
+#include "Cauchy/Implicit/ScalarPressureControl.hpp"
+#include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
@@ -78,6 +80,7 @@ namespace DNDS::Cauchy
         std::optional<Physics::Chemistry::ChemicalWorkerPool> workers;
         AdmissibilityPolicy admissibility;
         NonlinearOperators operators;
+        std::optional<ScalarPressureControl> pressureControl;
         std::shared_ptr<LinearProblemContext> problem;
         std::unique_ptr<DofLinearSolver> linear;
         bool resolvedCellOmega;
@@ -143,7 +146,8 @@ namespace DNDS::Cauchy
               defect(EquationDofOperations::NewVector(state)), candidate(EquationDofOperations::NewVector(state)),
               inversePseudoTime(R::RowLayout::Dense(fv.Metrics().NumCell(), 1), state.Device()), sourceDerivative(fv.BuildSourceDerivative(state)), workers(std::move(pool)),
               admissibility(fv.PrepareAdmissibility(workers)),
-              operators(fv, admissibility, stream.Context()),
+              operators(fv.Metrics(), admissibility, stream.Context(), PreparePseudoTimeScale(fv, stream.Context()),
+                        fv.WallFunctionConstraintMasks()),
               problem(controls.rankLocalLinear ? nullptr : fv.BuildLinearProblem(state, settings.diagonal == "block" ? DiagonalStorage::Block : DiagonalStorage::Entries, (settings.jacobianAction == "directEvaluated" || settings.jacobianAction == "semiMatrixFree") ? OffDiagonalStorage::DirectEvaluated : OffDiagonalStorage::Assembled, NonlinearDetail::ResolveMatrixStorage(settings.linear))),
               resolvedCellOmega(controls.numerics.resolvedCellOmega),
               positivity(controls.numerics.positivity && state.Schema().AccumulationKind() == PhysicalAccumulationKind::Identity), reconstructionTolerance(settings.requireConvergedReconstruction && controls.numerics.reconstruction == "variational" ? controls.numerics.reconstructionTolerance : 0)
@@ -462,7 +466,11 @@ namespace DNDS::Cauchy
             if (settings.linear.method != "gmres" || settings.linear.componentScaling == "none")
                 return {};
             auto engine = stream.LockEngine();
-            return NonlinearDetail::NormalizeMeanStateScales(operators.MeasureMeanState(engine, stream, state, NormSlot(5, state.ComponentNumber() + 1)),
+            auto slot = NormSlot(5, state.ComponentNumber() + 1);
+            auto read = operators.SubmitLocalMeanScale(engine, stream, state, slot->Partial());
+            slot->Submit(engine, stream);
+            slot->Publish();
+            return NonlinearDetail::NormalizeMeanStateScales(read(),
                                                              state.ComponentNumber(), flowFirst);
         }
 
@@ -512,12 +520,13 @@ namespace DNDS::Cauchy
                             { data->ValidateMeans(state); });
             if (discrete.Equation().IsACM() && !settings.connectedPressure && !discrete.HasPressureBoundary() && !discrete.HasInterfaces())
             {
+                data->pressureControl.emplace(discrete);
                 if (!pressureGauge)
                 {
                     const auto requested = settings.equation.acmPressureMean;
-                    pressureGauge = std::make_shared<real>(requested ? *requested : data->operators.PressureMean(engine, data->stream, state));
+                    pressureGauge = std::make_shared<real>(requested ? *requested : data->pressureControl->Mean(data->operators, engine, data->stream, state));
                     if (requested)
-                        data->operators.ProjectPressureMean(engine, data->stream, state, *requested);
+                        data->pressureControl->Project(data->operators, engine, data->stream, state, *requested);
                 }
                 data->pressureGauge = std::move(pressureGauge);
             }
@@ -1272,8 +1281,8 @@ namespace DNDS::Cauchy
         // correction is allowed to change pressure.
         if (data.pressureGauge && (updateComponents.empty() ||
                                    std::find(updateComponents.begin(), updateComponents.end(), 3) != updateComponents.end()))
-            data.operators.ProjectPressureMean(engine, data.stream, data.candidate, *data.pressureGauge,
-                                               queuedPublication && data.checks ? data.NormSlot(4, 2) : nullptr);
+            data.pressureControl->Project(data.operators, engine, data.stream, data.candidate, *data.pressureGauge,
+                                          queuedPublication && data.checks ? data.NormSlot(4, 2) : nullptr);
         if (queuedPublication && data.checks && !data.positivity)
         {
             data.operators.SubmitMeanCheck(engine, data.stream, data.candidate, *data.checks);

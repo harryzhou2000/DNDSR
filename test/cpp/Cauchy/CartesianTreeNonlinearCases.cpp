@@ -1,3 +1,5 @@
+#include "Cauchy/Implicit/ScalarPressureControl.hpp"
+#include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
 #include "CartesianTreeCellFixture.hpp"
 
 namespace
@@ -32,7 +34,7 @@ namespace
                     T::Upload(rhs.CoupledField().Owned(), r, lane.Context());
                     T::Upload(constant.CoupledField().Owned(), b, lane.Context());
                     T::Upload(increment.CoupledField().Owned(), d, lane.Context());
-                    T::C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
+                    T::C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context(), T::C::PreparePseudoTimeScale(plan,lane.Context()));
                     CHECK_NOTHROW(operators.ValidateMeans(engine, lane, mean));
                     std::vector<double> scale(size_t(width + 1), 0);
                     for (T::I cell = 0; cell < rows; ++cell)
@@ -174,6 +176,7 @@ namespace
                         {
                 auto state = T::Field(plan, layout);
                 T::C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
+                T::C::ScalarPressureControl pressure(plan);
                 for (bool queued : {false, true})
                 {
                     // Finite hole sentinels reveal accidental gauge shifts;
@@ -187,20 +190,20 @@ namespace
                         DNDS::MPIInfo(MPI_COMM_WORLD).size, lane, lane) : std::shared_ptr<T::C::NonlinearNormSum>{};
                     if (!sums[1])
                     {
-                        CHECK_THROWS(operators.PressureMean(engine, lane, state));
-                        CHECK_THROWS(operators.ProjectPressureMean(engine, lane, state, -.27, slot));
+                        CHECK_THROWS(pressure.Mean(operators,engine, lane, state));
+                        CHECK_THROWS(pressure.Project(operators,engine, lane, state, -.27, slot));
                         engine.Synchronize();
                         T::Check(T::Read(state.CoupledField().Owned()), seeded);
                         continue;
                     }
-                    CHECK(operators.PressureMean(engine, lane, state) == doctest::Approx(sums[0] / sums[1]).epsilon(3e-12));
-                    operators.ProjectPressureMean(engine, lane, state, -.27, slot);
+                    CHECK(pressure.Mean(operators,engine, lane, state) == doctest::Approx(sums[0] / sums[1]).epsilon(3e-12));
+                    pressure.Project(operators,engine, lane, state, -.27, slot);
                     engine.Synchronize();
                     auto expected = initial;
                     for (T::I row = 0; row < expected.rows(); ++row)
                         if (g.active[size_t(row)]) expected(row, 3) += -.27 - sums[0] / sums[1];
                     T::CheckRows(g, state.CoupledField().Owned(), expected, T::Sentinel);
-                    CHECK(operators.PressureMean(engine, lane, state) == doctest::Approx(-.27).epsilon(3e-12));
+                    CHECK(pressure.Mean(operators,engine, lane, state) == doctest::Approx(-.27).epsilon(3e-12));
                 } });
         }
     }

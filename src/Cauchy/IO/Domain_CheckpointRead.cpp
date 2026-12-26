@@ -1,3 +1,4 @@
+#include "Cauchy/Implicit/ScalarPressureControl.hpp"
 #include "Cauchy/IO/TemporalStatistics.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -392,11 +393,12 @@ namespace DNDS::Cauchy
                 const auto requested = _problem.finiteVolume.Settings().equation.acmPressureMean;
                 auto &engine = _execution.Engine();
                 const auto &lane = _execution.ComputeStream();
-                const NonlinearOperators operators(_problem.finiteVolume, *_problem.admissibility, lane.Context());
+                const NonlinearOperators operators(_problem.finiteVolume.Metrics(), *_problem.admissibility, lane.Context());
+                ScalarPressureControl pressureControl(_problem.finiteVolume);
                 DNDS_check_throw_info(freshMeans || !_problem.finiteVolume.HasInterfaces() || gauge != metadata.end(),
                                       "connected ACM checkpoint lacks the anchor domain pressure datum");
                 if (meansOnly || (freshMeans && !_problem.finiteVolume.HasInterfaces()) || gauge == metadata.end())
-                    checkpoint->pressureGauge = freshMeans && requested ? *requested : operators.PressureMean(engine, lane, _state.trial);
+                    checkpoint->pressureGauge = freshMeans && requested ? *requested : pressureControl.Mean(operators, engine, lane, _state.trial);
                 else
                 {
                     DNDS_check_throw_info(gauge->is_number() && std::isfinite(gauge->get<real>()), "invalid checkpoint pressure gauge");
@@ -404,7 +406,7 @@ namespace DNDS::Cauchy
                     DNDS_check_throw_info(!requested || *requested == *checkpoint->pressureGauge, "checkpoint pressure gauge differs from the configured target");
                 }
                 if (freshMeans && requested && !_problem.finiteVolume.HasInterfaces())
-                    operators.ProjectPressureMean(engine, lane, _state.trial, *requested);
+                    pressureControl.Project(operators, engine, lane, _state.trial, *requested);
             }
             else
                 DNDS_check_throw_info(gauge == metadata.end() || (_state.pressureComponents && !pressure), "checkpoint specifies a pressure gauge on an anchored equation");

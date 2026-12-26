@@ -1,3 +1,4 @@
+#include "Cauchy/Implicit/ScalarPressureControl.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
@@ -100,12 +101,13 @@ namespace DNDS::Cauchy
         {
             auto &engine = _execution.Engine();
             const auto &lane = _execution.ComputeStream();
-            const NonlinearOperators operators(_problem.finiteVolume, *_problem.admissibility, lane.Context());
+            const NonlinearOperators operators(_problem.finiteVolume.Metrics(), *_problem.admissibility, lane.Context());
+            ScalarPressureControl pressure(_problem.finiteVolume);
             const auto requested = settings.equation.acmPressureMean;
-            _state.pressureGauge = std::make_shared<real>(requested ? *requested : operators.PressureMean(engine, lane, _state.accepted));
+            _state.pressureGauge = std::make_shared<real>(requested ? *requested : pressure.Mean(operators, engine, lane, _state.accepted));
             if (requested)
             {
-                operators.ProjectPressureMean(engine, lane, _state.accepted, *requested);
+                pressure.Project(operators, engine, lane, _state.accepted, *requested);
                 EquationDofOperations::Copy(engine, lane, _state.trial, _state.accepted);
             }
         }

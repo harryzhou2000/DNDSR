@@ -1,3 +1,4 @@
+#include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
 #include "CartesianTreeCellFixture.hpp"
 #include "Cauchy/Implicit/NonlinearSolver.hpp"
 #include "Cauchy/State/EquationTimeStepper.hpp"
@@ -174,7 +175,7 @@ namespace
         result.cells = T::Read(auxiliary.cellSpectralSum->Owned());
         result.step = plan.StableStep(state, auxiliary, .71);
         T::R::Array<double> inverse(T::R::RowLayout::Dense(g.physical.owned, 1), lane.Context().device);
-        C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context());
+        C::NonlinearOperators operators(plan.Metrics(), plan.PrepareAdmissibility(), lane.Context(), T::C::PreparePseudoTimeScale(plan, lane.Context()));
         operators.PreparePseudoTime(engine, lane, state, rhs, auxiliary.cellSpectralSum->Owned(), inverse, {},
                                     {1.7, 0, .9, 2, false, false});
         engine.Synchronize();

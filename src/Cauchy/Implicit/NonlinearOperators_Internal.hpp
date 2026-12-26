@@ -61,10 +61,7 @@ namespace DNDS::Cauchy
         Runtime::ExecutionContext context;
         CFV::FiniteVolumePlan geometry;
         AdmissibilityPolicy policy;
-        NumericalReductions reductions;
         Runtime::MetadataBuffer<uint8_t> wallConstraints;
-        std::shared_ptr<NonlinearNormSum> pressureSlot;
-        std::optional<index> globalActiveCells;
         MeanStateCheck meanCheck;
         Runtime::Array<real> emptySmoothScale;
         std::optional<Runtime::Array<real>> cartesianSmoothScale;
@@ -73,12 +70,11 @@ namespace DNDS::Cauchy
         Runtime::Array<CUDA::NonlinearSummary> partial, summary;
         std::shared_ptr<Runtime::Array<CUDA::NonlinearSummary>> stagedSummary;
 #endif
-        Data(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext, std::optional<NumericalReductions>,
-             Runtime::MetadataBuffer<uint8_t>, const std::function<Runtime::TransferBinding(CFV::FVField &)> & = {});
+        Data(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext, std::optional<Runtime::Array<real>>,
+             Runtime::MetadataBuffer<uint8_t>);
         void Check(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
         void CheckPair(const EquationDofs &, const EquationDofs &) const;
         void CheckScalar(const Runtime::Array<real> &) const;
-        void RequirePressureDomain(const Runtime::ExecutionStream &);
         template <class Host, class Device>
         std::function<NonlinearOperatorDetail::Result()> SubmitReduction(Runtime::EagerEngine &engine, const Runtime::ExecutionStream &stream,
                                                                          index components, NonlinearOperatorDetail::Inputs inputs, NonlinearOperatorDetail::Outputs outputs,

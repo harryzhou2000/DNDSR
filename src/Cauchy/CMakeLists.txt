@@ -178,6 +178,7 @@ set(CPPS
     Implicit/NonlinearSolver_State.cpp
     Implicit/ACMPressureGauge.cpp
     Implicit/NonlinearOperators.cpp
+    Implicit/ScalarPressureControl.cpp
     Implicit/NonlinearOperators_Positivity.cpp
     Implicit/CPU/NonlinearKernels.cpp
     Implicit/UpdatePolicy.cpp

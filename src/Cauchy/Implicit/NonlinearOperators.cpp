@@ -1,21 +1,18 @@
-#include "Cauchy/Implicit/ACMPressureGauge.hpp"
 #include "Cauchy/Implicit/NonlinearOperators_Internal.hpp"
-#include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
-#include "Cauchy/Discretization/FiniteVolume.hpp"
 
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     using namespace NonlinearOperatorDetail;
-    NonlinearOperators::Data::Data(CFV::FiniteVolumePlan metrics, AdmissibilityPolicy bounds, R::ExecutionContext where, std::optional<NumericalReductions> backend,
-                                   R::MetadataBuffer<uint8_t> constraints, const std::function<R::TransferBinding(CFV::FVField &)> &bindHalo)
-        : context(where), geometry(std::move(metrics)), policy(std::move(bounds)), reductions(backend.value_or(NumericalReductions(geometry.Communication()))), wallConstraints(std::move(constraints)), meanCheck(geometry, policy, context),
-          emptySmoothScale(R::RowLayout::Dense(0, 1), context.device)
+    NonlinearOperators::Data::Data(CFV::FiniteVolumePlan metrics, AdmissibilityPolicy bounds, R::ExecutionContext where, std::optional<R::Array<real>> scale,
+                                   R::MetadataBuffer<uint8_t> constraints)
+        : context(where), geometry(std::move(metrics)), policy(std::move(bounds)), wallConstraints(std::move(constraints)), meanCheck(geometry, policy, context),
+          emptySmoothScale(R::RowLayout::Dense(0, 1), context.device), cartesianSmoothScale(std::move(scale))
     {
         DNDS_check_throw_info(context.device == geometry.Device(), "nonlinear operator geometry placement differs");
         emptySmoothScale.SetName("nonlinear/optional/smoothScale", DNDS_ALLOCATION_SITE());
-        if (geometry.IsCartesian() && geometry.CellSmoothScaleIterations())
-            cartesianSmoothScale.emplace(BuildCartesianPseudoTimeScale(geometry, context, bindHalo));
+        if (cartesianSmoothScale)
+            CheckScalar(*cartesianSmoothScale);
         const auto view = policy.View();
         flowFirst = view.thermal.flowFirst;
         speciesFirst = view.thermal.speciesFirst;
@@ -41,15 +38,9 @@ namespace DNDS::Cauchy
         Unavailable{}();
 #endif
     }
-    NonlinearOperators::NonlinearOperators(const FiniteVolume &fv, AdmissibilityPolicy policy, R::ExecutionContext context)
-        : _data(std::make_shared<Data>(fv.Metrics(), std::move(policy), context, fv.Reductions(),
-                                       fv.WallFunctionConstraintMasks(), [&fv](CFV::FVField &field)
-                                       { return fv.BindHalo(field); }))
-    {
-    }
     NonlinearOperators::NonlinearOperators(CFV::FiniteVolumePlan geometry, AdmissibilityPolicy policy, R::ExecutionContext context,
-                                           std::optional<NumericalReductions> reductions, R::MetadataBuffer<uint8_t> wallConstraints)
-        : _data(std::make_shared<Data>(std::move(geometry), std::move(policy), context, std::move(reductions), std::move(wallConstraints)))
+                                           std::optional<R::Array<real>> scale, R::MetadataBuffer<uint8_t> wallConstraints)
+        : _data(std::make_shared<Data>(std::move(geometry), std::move(policy), context, std::move(scale), std::move(wallConstraints)))
     {
     }
     void NonlinearOperators::Data::Check(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
@@ -75,23 +66,6 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(array.GetDevice() == context.device && array.RowCount() == geometry.NumCell() &&
                                   !array.Layout().IsVariable() && array.Layout().Width() == 1,
                               "nonlinear scalar field shape or placement differs");
-    }
-    void NonlinearOperators::Data::RequirePressureDomain(const R::ExecutionStream &stream)
-    {
-        if (!globalActiveCells)
-        {
-            // Immutable publication metadata, including on CUDA: no activity
-            // array transfer or per-cell scan is needed for this admission.
-            const auto read = geometry.AcquireRead(stream.Context());
-            const index local = read.VisitTyped([&](const auto &view) -> index
-                                                {
-                if constexpr (std::is_same_v<std::decay_t<decltype(view)>, CFV::FiniteVolumeHostView>)
-                    return geometry.NumCell();
-                else
-                    return view.activeFaces.owned.RowCount(); });
-            globalActiveCells = reductions.Value<R::Reduction::Sum>(local);
-        }
-        DNDS_check_throw_info(*globalActiveCells > 0, "pressure gauge requires a nonempty global active domain");
     }
     void NonlinearOperators::ValidateMeans(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
     {
@@ -201,55 +175,29 @@ namespace DNDS::Cauchy
         return [observe = std::move(observe)]
         { return observe().norms; };
     }
-    std::function<std::vector<real>()> NonlinearOperators::SubmitPressureSum(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state, std::shared_ptr<NonlinearNormSum> global) const
-    {
-        auto observe = SubmitLocalPressure(engine, stream, state, global ? global->Partial() : nullptr);
-        if (global)
-            global->Submit(engine, stream);
-        return [observe = std::move(observe), global]
-        { if (global) global->Publish(); return observe(); };
-    }
-    real NonlinearOperators::PressureMean(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &state) const
-    {
-        _data->Check(engine, stream, state);
-        _data->RequirePressureDomain(stream);
-        if (!_data->pressureSlot)
-            _data->pressureSlot = std::make_shared<NonlinearNormSum>(2, _data->reductions, MPIInfo(_data->geometry.Communicator()).size, stream, stream);
-        auto sum = SubmitPressureSum(engine, stream, state, _data->pressureSlot)();
-        DNDS_check_throw_info(sum[1] > 0 && std::isfinite(sum[1]) && std::isfinite(sum[0] / sum[1]),
-                              "invalid global pressure gauge integral");
-        return sum[0] / sum[1];
-    }
-    void NonlinearOperators::ProjectPressureMean(R::EagerEngine &engine, const R::ExecutionStream &stream,
-                                                 EquationDofs &candidate, real pressureMean, std::shared_ptr<NonlinearNormSum> global) const
+    void NonlinearOperators::SubmitPressureShift(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                 EquationDofs &candidate, real pressureMean, const R::Array<real> &sum) const
     {
         _data->Check(engine, stream, candidate);
-        DNDS_check_throw_info(std::isfinite(pressureMean), "pressure target must be finite");
-        _data->RequirePressureDomain(stream);
-        if (global)
-        {
-            (void)SubmitPressureSum(engine, stream, candidate, global);
-            const auto &sum = global->Consume(engine, stream);
-            const auto flow = candidate.LocateBlock("flow");
-            auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
-            R::SubmitArrays(engine, stream, [geometry, target = pressureMean, column = flow.firstComponent + 3](auto where, auto integral, auto means)
-                            { geometry->VisitCells([&](auto cells)
+        DNDS_check_throw_info(std::isfinite(pressureMean) && sum.RowCount() == 1 && !sum.Layout().IsVariable() && sum.Layout().Width() == 2 &&
+                                  sum.GetDevice() == candidate.Device() && candidate.Schema().AccumulationKind() == PhysicalAccumulationKind::ConstantDensityVelocityPressure,
+                              "invalid pressure projection operands");
+        const auto flow = candidate.LocateBlock("flow");
+        auto geometry = std::make_shared<CFV::FiniteVolumeRead>(_data->geometry.AcquireRead(stream.Context()));
+        R::SubmitArrays(engine, stream, [geometry, target = pressureMean, column = flow.firstComponent + 3](auto where, auto integral, auto means)
+                        { geometry->VisitCells([&](auto cells)
+                                               {
+                                                   if (where.device == R::Device::Host())
                                                    {
-                                                       if (where.device == R::Device::Host())
-                                                       {
-                                                           const real offset = integral(0, 1) > 0 ? target - integral(0, 0) / integral(0, 1) : std::numeric_limits<real>::quiet_NaN();
-                                                           OMP::ForRows(0, means.RowCount(), [&](index i)
-                                                                        { if (cells.IsActive(i)) means(i, column) += offset; });
-                                                       }
+                                                       const real offset = integral(0, 1) > 0 ? target - integral(0, 0) / integral(0, 1) : std::numeric_limits<real>::quiet_NaN();
+                                                       OMP::ForRows(0, means.RowCount(), [&](index i)
+                                                                    { if (cells.IsActive(i)) means(i, column) += offset; });
+                                                   }
 #ifdef DNDS_USE_CUDA
-                                                       else
-                                                           CUDA::ShiftPressure(where, cells, Table(means), target, Table(integral));
+                                                   else
+                                                       CUDA::ShiftPressure(where, cells, Table(means), target, Table(integral));
 #endif
-                                                   }); }, R::ReadAs<R::UniformTableRows>(sum), R::ReadWriteAs<R::UniformTableRows>(candidate.PhysicalField(flow.physicalField).Owned()));
-            return;
-        }
-        const real offset = pressureMean - PressureMean(engine, stream, candidate);
-        SubmitPressureOffset(engine, stream, candidate, offset, _data->geometry);
+                                               }); }, R::ReadAs<R::UniformTableRows>(sum), R::ReadWriteAs<R::UniformTableRows>(candidate.PhysicalField(flow.physicalField).Owned()));
     }
     std::function<std::vector<real>()> NonlinearOperators::SubmitLocalMeanScale(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &mean, std::shared_ptr<LocalNorm> partial) const
     {
@@ -276,15 +224,9 @@ namespace DNDS::Cauchy
         return [read = std::move(read)]
         { return read().norms; };
     }
-    std::vector<real> NonlinearOperators::MeasureMeanState(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &mean, std::shared_ptr<NonlinearNormSum> global) const
+    std::vector<real> NonlinearOperators::MeasureMeanState(R::EagerEngine &engine, const R::ExecutionStream &stream, const EquationDofs &mean) const
     {
-        auto read = SubmitLocalMeanScale(engine, stream, mean, global ? global->Partial() : nullptr);
-        if (global)
-        {
-            global->Submit(engine, stream);
-            global->Publish();
-        }
-        return read();
+        return SubmitLocalMeanScale(engine, stream, mean, {})();
     }
     std::vector<real> NonlinearOperators::MeasureRateNorm(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                                           const EquationDofs &rate, int normOrder, OptionalRef<const EquationDofs> reference,

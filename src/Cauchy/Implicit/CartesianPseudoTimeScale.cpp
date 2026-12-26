@@ -1,10 +1,20 @@
 #include "Cauchy/Implicit/CartesianPseudoTimeScale.hpp"
+#include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Implicit/CartesianPseudoTimeScaleKernels.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 
 namespace DNDS::Cauchy
 {
+    std::optional<Runtime::Array<real>> PreparePseudoTimeScale(const FiniteVolume &fv, Runtime::ExecutionContext context)
+    {
+        const auto &metrics = fv.Metrics();
+        if (!metrics.IsCartesian() || !metrics.CellSmoothScaleIterations())
+            return {};
+        return BuildCartesianPseudoTimeScale(metrics, context, [&](CFV::FVField &field)
+                                             { return fv.BindHalo(field); });
+    }
+
     Runtime::Array<real> BuildCartesianPseudoTimeScale(
         const CFV::FiniteVolumePlan &geometry, Runtime::ExecutionContext context,
         const std::function<Runtime::TransferBinding(CFV::FVField &)> &bindHalo)

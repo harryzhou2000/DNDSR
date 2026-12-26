@@ -8,8 +8,6 @@
 
 namespace DNDS::Cauchy
 {
-    class FiniteVolume;
-    class NonlinearNormSum;
     class LocalNorm;
     class IterationChecks;
     struct NonlinearPseudoTimeControls
@@ -47,7 +45,7 @@ namespace DNDS::Cauchy
      * compact summaries. These are nonlinear acceptance/convergence boundaries,
      * not per-cell waits. Submit* methods only enqueue, and their consumer must
      * order or observe that prefix. Norm assembly returns local contributions to the controller.
-     * PressureMean observes its domain-wide volume integral directly. CUDA accepts
+     * Pressure and mean-scale submissions produce only rank-local sums. CUDA accepts
      * combined AoS perfect-gas flow5 or ACM flow4 with the supported RANS scalars.
      * CPU also supports generic layouts and mixture policies. A workspace is serialized on its bound stream.
      */
@@ -57,19 +55,15 @@ namespace DNDS::Cauchy
         std::shared_ptr<Data> _data;
 
     public:
-        /// Domain construction preserves the finite-volume halo and reduction providers.
-        NonlinearOperators(const FiniteVolume &, AdmissibilityPolicy, Runtime::ExecutionContext);
-        /// Standalone metric plan with its default halo binding.
+        /// No transfer binding or reduction provider enters this object.
+        /// Cartesian pseudo-time smoothing, when configured, is prepared
+        /// once at solver setup and supplied with the numerical inputs.
         NonlinearOperators(CFV::FiniteVolumePlan, AdmissibilityPolicy, Runtime::ExecutionContext,
-                           std::optional<NumericalReductions> reductions = {},
+                           std::optional<Runtime::Array<real>> smoothScale = {},
                            Runtime::MetadataBuffer<uint8_t> wallConstraints = {});
         void ValidateMeans(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
         void SubmitMeanCheck(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, IterationChecks &) const;
 
-    private:
-        std::function<std::vector<real>()> SubmitPressureSum(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, std::shared_ptr<NonlinearNormSum>) const;
-
-    public:
         /// Return only the rank's pressure integral and volume. Publication
         /// and the gauge decision belong to the group controller.
         std::function<std::vector<real>()> SubmitLocalPressure(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
@@ -77,14 +71,10 @@ namespace DNDS::Cauchy
         /// Borrow the two CUDA summary scalars until the next nonlinear
         /// reduction on this stream. No device-to-host-to-device staging.
         std::pair<Runtime::Buffer, Runtime::Buffer> DeviceAlpha() const;
-        /// Observe the active-volume-weighted domain mean of ACM pressure.
-        /// A globally empty active domain is rejected before mutation.
-        real PressureMean(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
-        /// Shift the candidate by target minus its current domain pressure mean.
-        /// Holes retain their current pressure. A supplied reduction slot keeps
-        /// the device path queued; the immutable domain's active count is
-        /// admitted collectively once, before any pressure writer.
-        void ProjectPressureMean(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &, real target, std::shared_ptr<NonlinearNormSum> = {}) const;
+        /// Consume an already ordered integral on the execution stream.
+        /// The controller has admitted a nonempty active volume.
+        void SubmitPressureShift(Runtime::EagerEngine &, const Runtime::ExecutionStream &, EquationDofs &,
+                                 real target, const Runtime::Array<real> &integral) const;
         /// Integrated residual, with raw L1 or volume-weighted L2 contributions
         /// followed by volume and, when measuring ACM, the squared spatial
         /// continuity integral independent of stage scaling/history. An empty selection means
@@ -102,7 +92,7 @@ namespace DNDS::Cauchy
         /// and global agreement are deliberately separate from this operator.
         std::function<std::vector<real>()> SubmitLocalMeanScale(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
                                                                 const EquationDofs &, std::shared_ptr<LocalNorm>) const;
-        std::vector<real> MeasureMeanState(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &, std::shared_ptr<NonlinearNormSum> global = {}) const;
+        std::vector<real> MeasureMeanState(Runtime::EagerEngine &, const Runtime::ExecutionStream &, const EquationDofs &) const;
         /// Local volume-weighted norm of a rate (or rate-reference). This is
         /// the DITR stopping residual / finest FAS norm, not a new iteration
         /// loop. Return raw L1 or L2-squared integrals and final volume; the
