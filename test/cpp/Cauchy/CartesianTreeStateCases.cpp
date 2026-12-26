@@ -116,7 +116,7 @@ namespace
                     for (T::I cell = 0; cell < values.rows(); ++cell)
                         if (g.active[size_t(cell)]) dt = std::min(dt, .71 * T::Volume(g, cell) / sums(cell, 0));
                     T::C::TimeStageOperators stages(plan.Metrics(), lane.Context());
-                    CHECK(stages.MinimumStableStep(engine, lane, spectral, .71) == doctest::Approx(dt).epsilon(3e-12)); });
+                    CHECK(stages.MinimumStableStep({engine, lane}, spectral, .71) == doctest::Approx(dt).epsilon(3e-12)); });
             }
         }
     }

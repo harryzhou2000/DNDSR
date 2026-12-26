@@ -338,7 +338,7 @@ namespace
             {
                 operations.Copy(trial, accepted);
                 plan.Execute(trial, *reconstruction, *workspace, execution, C::FiniteVolumeEvaluation::Spatial(rhs, time));
-                stages.UpdateFlow(engine, lane, accepted, rhs, trial, {}, 1, {dt, 0, 1});
+                stages.UpdateFlow({engine, lane}, accepted, rhs, trial, {}, 1, {dt, 0, 1});
             }
             else
             {
@@ -447,14 +447,14 @@ namespace
             plan.Execute(trial, *reconstruction, *workspace, execution, C::FiniteVolumeEvaluation::Spatial(rhs, 0));
             C::QueuedEquationOperations(lane).Copy(low, rhs);
             C::TimeStageOperators stages(plan.Metrics(), lane.Context());
-            const auto blend = stages.MeasureBlend(engine, lane, initial, trial, rhs, low, plan.ThermalConstraints(), {Tau, 0, 1});
+            const auto blend = stages.MeasureBlend({engine, lane}, initial, trial, rhs, low, plan.ThermalConstraints(), {Tau, 0, 1});
             CHECK((blend.safe[0] == 0 || T::ActiveCount(g) == 0));
             CHECK((blend.safe[1] == 0 || T::ActiveCount(g) == 0));
-            const auto limited = stages.LimitPhysicalStep(engine, lane, initial, rhs, plan.PrepareAdmissibility(), Tau, .9, 1, 2);
+            const auto limited = stages.LimitPhysicalStep({engine, lane}, initial, rhs, plan.PrepareAdmissibility(), Tau, .9, 1, 2);
             CHECK(T::Global(limited.limitedCells) > 0);
             CHECK(GlobalMin(limited.minimumAlpha) > 0);
             CHECK(GlobalMin(limited.minimumAlpha) < 1);
-            stages.UpdateFlow(engine, lane, initial, rhs, trial, {}, 1, {Tau, 0, 1});
+            stages.UpdateFlow({engine, lane}, initial, rhs, trial, {}, 1, {Tau, 0, 1});
             engine.Synchronize();
             const auto rejected = T::Read(trial.CoupledField().Owned());
             for (I cell = 0; cell < g.physical.owned; ++cell)
@@ -472,7 +472,7 @@ namespace
             // A caller-owned retry uses the same operator and accepted input;
             // fixed dt is not secretly clipped by source setup or UpdateFlow.
             C::QueuedEquationOperations(lane).Copy(trial, initial);
-            stages.UpdateFlow(engine, lane, initial, rhs, trial, {}, 1, {.05 * Tau, 0, 1});
+            stages.UpdateFlow({engine, lane}, initial, rhs, trial, {}, 1, {.05 * Tau, 0, 1});
             engine.Synchronize();
             CHECK_NOTHROW(operators.ValidateMeans({engine, lane}, trial));
             T::CheckHoleCopy(g, trial.CoupledField().Owned(), baseline);

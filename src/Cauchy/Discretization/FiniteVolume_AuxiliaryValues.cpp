@@ -308,7 +308,7 @@ namespace DNDS::Cauchy
             else DNDS_check_throw_info(false, "CUDA stable-step selection is not compiled");
 #endif
             const TimeStageOperators operation(Metrics(), stream.Context());
-            dt = operation.MinimumStableStep(engine, stream, values.cellSpectralSum->Owned(), cfl); });
+            dt = operation.MinimumStableStep({engine, stream}, values.cellSpectralSum->Owned(), cfl); });
         dt = Reductions().Value<Runtime::Reduction::Min>(dt);
         return dt;
     }

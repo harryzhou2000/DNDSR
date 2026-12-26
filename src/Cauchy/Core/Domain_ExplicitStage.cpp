@@ -14,7 +14,7 @@ namespace DNDS::Cauchy
         if (_positivity && !_problem.equation.HasMixture() && !_problem.equation.HasRANS())
         {
             std::tie(result.reconstructedLimited, result.beta) = _problem.finiteVolume.LocalPositivityStats(*_execution.workspace);
-            result.blend = _execution.timeStages->MeasureBlend(_execution.Engine(), _execution.ComputeStream(),
+            result.blend = _execution.timeStages->MeasureBlend({_execution.Engine(), _execution.ComputeStream()},
                                                                _state.initial, _state.trial, _state.residual, _problem.finiteVolume.LowOrderResidual(*_execution.workspace),
                                                                _problem.finiteVolume.ThermalConstraints(), coefficients);
         }
@@ -27,7 +27,7 @@ namespace DNDS::Cauchy
         _lastCharacteristicFallbacks += _problem.finiteVolume.LastCharacteristicFallbacks(*_execution.workspace);
         if (_problem.equation.HasMixture() || _problem.equation.HasRANS())
         {
-            _execution.timeStages->UpdateExtended(_execution.Engine(), _execution.ComputeStream(),
+            _execution.timeStages->UpdateExtended({_execution.Engine(), _execution.ComputeStream()},
                                                   _state.initial, _state.residual, _state.trial, _problem.admissibility->RANS(), coefficients);
         }
         else
@@ -43,7 +43,7 @@ namespace DNDS::Cauchy
             _lastBeta = std::min(_lastBeta, decision.beta);
             const auto low = _positivity ? OptionalRef<const EquationDofs>(_problem.finiteVolume.LowOrderResidual(*_execution.workspace))
                                          : OptionalRef<const EquationDofs>{};
-            _execution.timeStages->UpdateFlow(_execution.Engine(), _execution.ComputeStream(),
+            _execution.timeStages->UpdateFlow({_execution.Engine(), _execution.ComputeStream()},
                                               _state.initial, _state.residual, _state.trial, low, alpha, coefficients);
         }
         if (_problem.finiteVolume.HasRANSWallFunctionTargets())

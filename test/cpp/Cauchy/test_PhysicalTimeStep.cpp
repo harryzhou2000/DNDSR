@@ -12,6 +12,39 @@ namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
 namespace A = DNDS::Algebra;
 static DNDS::MPIInfo mpi;
+TEST_CASE("A local CFL observation leaves unrelated rank progress to its controller")
+{
+    struct Pending final : R::ExecutionProgress
+    {
+        int calls = 0;
+        bool Poll() override
+        {
+            ++calls;
+            return true;
+        }
+    };
+    C::DomainSettings settings;
+    C::FiniteVolume fv(CauchyTest::PeriodicQuads(mpi, 4), settings, C::EquationSystem::Resolve(settings.equation));
+    const auto &metrics = fv.Metrics();
+    R::Array<double> sums(R::RowLayout::Dense(metrics.NumCell(), 1));
+    {
+        auto out = sums.Write();
+        for (DNDS::index i = 0; i < sums.RowCount(); ++i)
+            out.View()(i, 0) = 1;
+    }
+    for (size_t workers : {0u, 2u})
+    {
+        R::EagerEngine engine(workers);
+        const auto lane = engine.CreateCPUStream();
+        C::TimeStageOperators stages(metrics, lane.Context());
+        auto pending = std::make_shared<Pending>();
+        engine.RegisterProgress(pending);
+        CHECK(stages.MinimumStableStep({engine, lane}, sums, .5) > 0);
+        CHECK(pending->calls == 0);
+        engine.Synchronize();
+        CHECK(pending->calls == 1);
+    }
+}
 TEST_CASE("An explicit initial stage rejects a finite state with nonzero discrete continuity")
 {
     C::DomainSettings settings;

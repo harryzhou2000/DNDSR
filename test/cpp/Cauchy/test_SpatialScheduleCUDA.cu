@@ -776,8 +776,8 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
             const auto repeatedDiagnostics = diagnostics.Evaluate(engine, lane, initial, rhs);
             CHECK(repeatedDiagnostics == observed);
             const auto residentSpectral = spectral.To(device, copy);
-            CHECK(operators.MinimumStableStep(engine, lane, residentSpectral, 2) == doctest::Approx(2. / 27).epsilon(1e-12));
-            const auto localLimit = operators.LimitPhysicalStep(engine, lane, initial, rhs, plan.PrepareAdmissibility(), .1, .9, 1, 2);
+            CHECK(operators.MinimumStableStep({engine, lane}, residentSpectral, 2) == doctest::Approx(2. / 27).epsilon(1e-12));
+            const auto localLimit = operators.LimitPhysicalStep({engine, lane}, initial, rhs, plan.PrepareAdmissibility(), .1, .9, 1, 2);
             const auto limited = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(localLimit.limitedCells, mpi.comm);
             const real minimum = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(localLimit.minimumAlpha, mpi.comm);
             CHECK(limited == referenceLimit.limitedCells);
@@ -787,7 +787,7 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
                 CHECK(minimum == 1); // RANS's wild trial is not a thermal restriction.
             if (n == 5)
             {
-                auto blend = operators.MeasureBlend(engine, lane, initial, stage, rhs, lowRHS, plan.ThermalConstraints(), coefficients);
+                auto blend = operators.MeasureBlend({engine, lane}, initial, stage, rhs, lowRHS, plan.ThermalConstraints(), coefficients);
                 CHECK(blend.safe[0] == 0);
                 CHECK(blend.safe[1] == 1);
                 CHECK(blend.alpha > 0);
@@ -796,7 +796,7 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
                 // A physically rejected candidate is a status, not an
                 // exception used for distributed recovery. Reset explicitly
                 // before testing the conservative low/high blend.
-                operators.UpdateFlow(engine, lane, initial, rhs, stage, {}, 1, coefficients);
+                operators.UpdateFlow({engine, lane}, initial, rhs, stage, {}, 1, coefficients);
                 CHECK(check.Evaluate({engine, lane}, stage).code == DNDS::NumericalError::InvalidState);
                 C::EquationDofOperations::Copy(engine, lane, stage, initial);
                 if (backend == 0)
@@ -804,12 +804,12 @@ TEST_CASE("Explicit stage algebra preserves conservative flow and independent RA
                 else
                     CHECK(blend.alpha == doctest::Approx(expectedBlend.alpha).epsilon(1e-12));
                 const real alpha = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Min>(blend.alpha, mpi.comm);
-                operators.UpdateFlow(engine, lane, initial, rhs, stage, std::cref(lowRHS), alpha, coefficients);
+                operators.UpdateFlow({engine, lane}, initial, rhs, stage, std::cref(lowRHS), alpha, coefficients);
             }
             else
             {
                 const auto policy = plan.PrepareAdmissibility();
-                operators.UpdateExtended(engine, lane, initial, rhs, stage, policy.RANS(), coefficients);
+                operators.UpdateExtended({engine, lane}, initial, rhs, stage, policy.RANS(), coefficients);
                 const auto host = stage.CoupledField().Owned().To(R::Device::Host());
                 const auto read = host.Read();
                 for (I iCell = 0; iCell < host.RowCount(); ++iCell)

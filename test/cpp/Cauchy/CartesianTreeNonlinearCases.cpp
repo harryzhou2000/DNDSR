@@ -239,14 +239,14 @@ namespace
                     T::Upload(stage.CoupledField().Owned(), seed, lane.Context());
                     if (alpha == 1)
                     {
-                        const auto blend = stages.MeasureBlend(engine, lane, initial, stage, high, low,
+                        const auto blend = stages.MeasureBlend({engine, lane}, initial, stage, high, low,
                                                                 plan.ThermalConstraints(), coefficients);
                         CHECK(blend.alpha == 1);
                         CHECK(blend.limited == 0);
                         CHECK(blend.safe[0] == 1);
                         CHECK(blend.safe[1] == 1);
                     }
-                    stages.UpdateFlow(engine, lane, initial, high, stage,
+                    stages.UpdateFlow({engine, lane}, initial, high, stage,
                                       alpha == 1 ? DNDS::OptionalRef<const T::C::EquationDofs>{} : std::cref(low), alpha, coefficients);
                     auto expected = seed;
                     for (T::I cell = 0; cell < seed.rows(); ++cell)
@@ -255,7 +255,7 @@ namespace
                     T::CheckRows(g, stage.CoupledField().Owned(), expected, T::Poison);
                     T::CheckHoleCopy(g, stage.CoupledField().Owned(), u);
                 }
-                const auto limit = stages.LimitPhysicalStep(engine, lane, initial, high, plan.PrepareAdmissibility(), .017, .9, 1, 2);
+                const auto limit = stages.LimitPhysicalStep({engine, lane}, initial, high, plan.PrepareAdmissibility(), .017, .9, 1, 2);
                 CHECK(limit.dt == .017);
                 CHECK(limit.minimumAlpha == 1);
                 CHECK(limit.limitedCells == 0);
@@ -264,7 +264,7 @@ namespace
                 if (lane.Context().device == T::R::Device::Host())
                 {
                     T::Upload(stage.CoupledField().Owned(), seed, lane.Context());
-                    stages.UpdateExtended(engine, lane, initial, high, stage, plan.PrepareAdmissibility().RANS(), coefficients);
+                    stages.UpdateExtended({engine, lane}, initial, high, stage, plan.PrepareAdmissibility().RANS(), coefficients);
                     engine.Synchronize();
                     auto expected = seed;
                     for (T::I cell = 0; cell < seed.rows(); ++cell)

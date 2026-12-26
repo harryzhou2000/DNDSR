@@ -152,7 +152,7 @@ namespace DNDS::Cauchy
                     const auto &e = d->_execution;
                     d->Discretization().ValidateAuxValues(d->_state.accepted, *e.timeAuxiliary, d->_state.time);
                     DNDS_check_throw_info(e.timeAuxiliary->cellSpectralSum, "CFL selection requires cell spectral sums");
-                    maximum = std::min(maximum, Operators(*d).MinimumStableStep(e.Engine(), e.ComputeStream(),
+                    maximum = std::min(maximum, Operators(*d).MinimumStableStep({e.Engine(), e.ComputeStream()},
                                                                                 e.timeAuxiliary->cellSpectralSum->Owned(), cfl));
                 }
             return _control.Value<Runtime::Reduction::Min>(maximum);
@@ -176,7 +176,7 @@ namespace DNDS::Cauchy
                 if (auto *d = domains[i]; d && !d->_steady && d->_timePP.enabled)
                 {
                     auto &e = d->_execution;
-                    const auto local = Operators(*d).LimitPhysicalStep(e.Engine(), e.ComputeStream(), d->_state.accepted,
+                    const auto local = Operators(*d).LimitPhysicalStep({e.Engine(), e.ComputeStream()}, d->_state.accepted,
                                                                        *e.timePPResidual, *d->_problem.admissibility, requestedDt, d->_timePP.relax, d->_timePP.scale, d->_timeCompressionPower);
                     counts[i] = local.limitedCells;
                     bounds[i] = local.minimumAlpha;
