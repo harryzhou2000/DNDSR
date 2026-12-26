@@ -150,7 +150,10 @@ namespace DNDS::Cauchy
                 // Drain earlier compute work before a controller-side fallback
                 // binds packet metadata. Registered event progress prevents a
                 // worker wait from starving the foreign MPI operation.
-                rank->Compute().Record().WaitHost();
+                // An explicit controller Close has already drained all lanes.
+                // It forbids new stream events, but publication is still owed.
+                if (!rank->Engine().IsClosed())
+                    rank->Compute().Record().WaitHost();
                 if (publication)
                 {
                     publication->Completion().WaitHost();

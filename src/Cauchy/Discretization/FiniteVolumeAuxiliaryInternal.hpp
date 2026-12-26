@@ -47,6 +47,40 @@ namespace DNDS::Cauchy
         std::vector<std::array<IssuedArray, 3>> queuedOwned;
         std::vector<IssuedArray> queuedGhost;
         real queuedTime = 0;
+        void DiscardQueued() noexcept
+        {
+            origin.reset();
+            ghostsReady = false;
+            queuedSource.reset();
+            queuedOwned.clear();
+            queuedGhost.clear();
+        }
+
+        /// Retain the provenance of a single gradient preparation until its
+        /// owner publishes or abandons it. A rejection on a different rank
+        /// can unwind this owner after the local producer has succeeded.
+        /// The enclosing schedule is responsible for retiring payloads first.
+        class Pending
+        {
+            std::shared_ptr<Data> _work;
+
+        public:
+            Pending() = default;
+            Pending(const Pending &) = delete;
+            Pending &operator=(const Pending &) = delete;
+            Pending(Pending &&) noexcept = default;
+            void Begin(const std::shared_ptr<Data> &work)
+            {
+                DNDS_check_throw_info(work && !_work && !work->queuedSource, "mean gradient segment already pending");
+                _work = work;
+            }
+            void Published() noexcept { _work.reset(); }
+            ~Pending()
+            {
+                if (_work && _work->queuedSource)
+                    _work->DiscardQueued();
+            }
+        };
         explicit Data(std::weak_ptr<const void> plan) : owner(std::move(plan)) {}
         void CheckQueued(const EquationDofs &state, const std::vector<CFV::FVField> &values,
                          const std::shared_ptr<const void> &plan, real atTime, bool ghosts) const

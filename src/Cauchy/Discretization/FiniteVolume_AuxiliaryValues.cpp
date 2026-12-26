@@ -269,11 +269,7 @@ namespace DNDS::Cauchy
             {
                 MPI::AbortIfSolverFailure("Cauchy equation auxiliary preparation failed");
             }
-            work.origin.reset();
-            work.ghostsReady = false;
-            work.queuedSource.reset();
-            work.queuedOwned.clear();
-            work.queuedGhost.clear();
+            work.DiscardQueued();
             throw;
         }
     }

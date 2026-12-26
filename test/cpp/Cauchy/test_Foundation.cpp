@@ -122,53 +122,64 @@ TEST_CASE("Imported interface completions progress on the controller and retain 
     };
     for (const int workers : {0, 2})
         for (const bool consume : {false, true})
-        {
-            C::ExecutionSettings settings;
-            settings.hostThreads = workers;
-            auto event = std::make_shared<ControllerCompletion>();
-            auto value = std::make_shared<int>(17);
-            const std::weak_ptr<int> lifetime = value;
-            std::atomic<int> published{0};
-            std::atomic<int> publications{0};
+            for (const bool closeFirst : {false, true})
             {
-                C::DomainExecutionContext context(settings);
-                C::QueuedEvaluationDependency dependency;
-                dependency.completion = R::StreamEvent(event);
-                dependency.owner = value;
-                dependency.publish = [value, &published, &publications]
-                { published = *value; ++publications; };
-                context.SetEvaluationDependency(std::move(dependency));
-                value.reset();
-                CHECK_FALSE(lifetime.expired());
-                if (consume)
+                CAPTURE(workers);
+                CAPTURE(consume);
+                CAPTURE(closeFirst);
+                C::ExecutionSettings settings;
+                settings.hostThreads = workers;
+                auto event = std::make_shared<ControllerCompletion>();
+                auto value = std::make_shared<int>(17);
+                const std::weak_ptr<int> lifetime = value;
+                std::atomic<int> published{0};
+                std::atomic<int> publications{0};
                 {
-                    auto incoming = context.AcquireEvaluationDependency();
-                    REQUIRE(incoming);
-                    const auto record = std::make_shared<C::QueuedEvaluationDependency>(std::move(*incoming));
-                    context.ComputeStream().WaitFor(record->completion);
-                    context.Engine().Submit(context.ComputeStream(),
-                                            [record](R::ExecutionContext)
-                                            { record->publish(); });
+                    C::DomainExecutionContext context(settings);
+                    C::QueuedEvaluationDependency dependency;
+                    dependency.completion = R::StreamEvent(event);
+                    dependency.owner = value;
+                    dependency.publish = [value, &published, &publications]
+                    { published = *value; ++publications; };
+                    context.SetEvaluationDependency(std::move(dependency));
+                    value.reset();
+                    CHECK_FALSE(lifetime.expired());
+                    if (consume)
+                    {
+                        auto incoming = context.AcquireEvaluationDependency();
+                        REQUIRE(incoming);
+                        const auto record = std::make_shared<C::QueuedEvaluationDependency>(std::move(*incoming));
+                        context.ComputeStream().WaitFor(record->completion);
+                        context.Engine().Submit(context.ComputeStream(),
+                                                [record](R::ExecutionContext)
+                                                { record->publish(); });
+                    }
+                    CHECK(published == 0);
+                    event->allowed = true;
+                    if (consume)
+                    {
+                        context.Synchronize();
+                        CHECK(published == 17);
+                        // A nested finest evaluation obtains the same latest
+                        // packet without rerunning its publication side effects.
+                        const auto again = context.AcquireEvaluationDependency();
+                        REQUIRE(again);
+                        again->publish();
+                        CHECK(publications == 1);
+                    }
+                    // An explicitly drained engine is closed to new stream events.
+                    // Pending receiver publication still belongs to this context.
+                    if (closeFirst)
+                    {
+                        context.Engine().Close();
+                        CHECK(context.Engine().IsClosed());
+                    }
+                    // Unconsumed accepted work is completed by context teardown.
                 }
-                CHECK(published == 0);
-                event->allowed = true;
-                if (consume)
-                {
-                    context.Synchronize();
-                    CHECK(published == 17);
-                    // A nested finest evaluation obtains the same latest
-                    // packet without rerunning its publication side effects.
-                    const auto again = context.AcquireEvaluationDependency();
-                    REQUIRE(again);
-                    again->publish();
-                    CHECK(publications == 1);
-                }
-                // Unconsumed accepted work is completed by context teardown.
+                CHECK(published == 17);
+                CHECK(publications == 1);
+                CHECK(lifetime.expired());
             }
-            CHECK(published == 17);
-            CHECK(publications == 1);
-            CHECK(lifetime.expired());
-        }
 }
 TEST_CASE("Cauchy domain placement preserves rank namespaces and isolates shared groups")
 {

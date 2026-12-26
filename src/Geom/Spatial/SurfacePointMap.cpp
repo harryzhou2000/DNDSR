@@ -467,16 +467,18 @@ namespace DNDS::Geom
                     {
                         const auto shape = surface.Geometry(element);
                         const auto coords = shape.Coordinates();
-                        DNDS_check_throw_info(coords.cols() <= 4, "unsupported dense surface element");
-                        auto &row = out(next++, 0);
-                        row = {index(i), mpi.rank, element, surface.Element(element).id, index(shape.Type()), coords.cols(), {}, {}, {}};
-                        std::copy_n(coords.data(), 3 * coords.cols(), row.coordinates);
+                        DNDS_check_throw_info(coords.cols() >= 2 && coords.cols() <= 4, "unsupported dense surface element");
+                        Record row{index(i), mpi.rank, element, surface.Element(element).id, index(shape.Type()), coords.cols(), {}, {}, {}};
+                        for (int j = 0; j < coords.cols(); ++j)
+                            for (int d = 0; d < 3; ++d)
+                                row.coordinates[3 * j + d] = coords(d, j);
                         for (int d = 0; d < 3; ++d)
                         {
                             row.translation[d] = pose.translation[d];
                             for (int j = 0; j < 3; ++j)
                                 row.rotation[3 * d + j] = pose.rotation(d, j);
                         }
+                        out(next++, 0) = row;
                     }
                 }
                 peers.resize(size_t(mpi.size));

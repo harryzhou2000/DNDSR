@@ -281,6 +281,7 @@ namespace DNDS::Cauchy
         const Workspace::PhaseTime total{work, Workspace::TotalPhase};
         const bool observation = purpose != SpatialPurpose::Solver;
         const bool frozen = purpose == SpatialPurpose::Observe;
+        MeanGradients::Data::Pending pendingGradient;
         std::optional<AuxiliaryPreparation> auxiliaryPreparation;
         std::optional<BoundaryInputs> boundary;
         OptionalRef<const R::Array<real>> incoming, incomingCenters;
@@ -543,6 +544,7 @@ namespace DNDS::Cauchy
             if (overlap)
                 plan.SubmitMeanGradientRows(engine, stream, state, gradients, CFV::ReconstructionRegion::Core, producerBarth);
             plan.SubmitMeanGradientRows(engine, stream, state, gradients, rest, producerBarth);
+            pendingGradient.Begin(gradients._data);
             auxiliaryPreparation.emplace(plan.PrepareGradientProperties(state, *auxiliary, gradients, time, work.workers, inputs));
         }
 
@@ -828,7 +830,10 @@ namespace DNDS::Cauchy
             if (preparation)
             {
                 if (gradientAuxiliary)
+                {
                     plan.FinishMeanGradientAuxValues(state, *auxiliary, *work.meanGradients, *preparation);
+                    pendingGradient.Published();
+                }
                 else
                     preparation->Finish(*auxiliary);
             }
@@ -1418,12 +1423,16 @@ namespace DNDS::Cauchy
     {
         using Region = CFV::ReconstructionRegion;
         using Preparation = FiniteVolume::AuxiliaryPreparation;
+        // The schedule drains before the pending records unwind. A later
+        // retry must never inherit another rank's abandoned gradient intent.
+        std::vector<MeanGradients::Data::Pending> pendingGradients;
         std::vector<std::optional<Preparation>> preparations;
         OperatorSchedule schedule(engine, compute, communication, true);
         SpatialHalos halos;
         halos.Local([&]
                     {
             preparations.resize(inputs.size());
+            pendingGradients.resize(inputs.size());
             for (auto &r : inputs)
             {
                 if (auto *rec = r.reconstruction)
@@ -1487,6 +1496,7 @@ namespace DNDS::Cauchy
                     continue;
                 const auto rest = r.plan.Settings().execution.overlap ? Region::HaloDependent : Region::All;
                 r.plan.SubmitMeanGradientRows(engine, compute, r.state, *r.gradients, rest);
+                pendingGradients[i].Begin(r.gradients->_data);
                 preparations[i].emplace(r.plan.PrepareGradientProperties(r.state, r.values, *r.gradients, r.time, r.workers, r.inputs));
                 halos.Add(r.gradients->_data->gradientHalo);
             } });
@@ -1513,7 +1523,10 @@ namespace DNDS::Cauchy
             {
                 auto &r = inputs[i];
                 if (r.gradients)
+                {
                     r.plan.FinishMeanGradientAuxValues(r.state, r.values, *r.gradients, *preparations[i]);
+                    pendingGradients[i].Published();
+                }
                 else
                     preparations[i]->Finish(r.values);
             } });
