@@ -297,8 +297,11 @@ The host CI command checks this driver in a single graph spanning FV
 construction, placement, workspace creation, wall buffer preparation,
 station search and Runtime binding. It verifies compile commands and
 provider definitions, since an unparsed helper can otherwise break a
-witness chain. Update the production list in `check_host.py` when
-splitting a provider. Indirect calls, erased callbacks, device-only
+witness chain. The same scan checks the annotated local station operators
+for recognized effects and capabilities. It requires both the host column
+constructor and ray march to remain visible. Unknown calls in this larger
+graph need manual review. Update the production list in `check_host.py`
+when splitting a provider. Indirect calls, erased callbacks, device-only
 branches and code outside that graph still need review. MPI ordering
 tests cover the actual schedules and membership.
 

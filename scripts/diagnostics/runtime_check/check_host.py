@@ -70,7 +70,26 @@ def check_group_callbacks(args, commands):
             raise ValueError(f'missing provider definition for {name} in {path}')
     if 'LOOP-GATE rejected=0 unmatched=0' not in lines:
         raise ValueError('missing PrepareGroups callback check')
-    return 0
+
+    # A helper can accidentally take a provider even without using it.
+    # Also inspect the annotated local wall operators, including constructors
+    # reached through standard-library factories outside the parsed graph.
+    wall_files = {
+        directory / 'FiniteVolume_HostWallColumns.cpp': '::HostWallColumns::HostWallColumns',
+        Path('src/Cauchy/Boundary/WallRaySearch.cpp'): '::Rays::March',
+    }
+    local = set()
+    for path, required in wall_files.items():
+        roots = {line.split(' ', 2)[2] for line in lines if line.startswith(f'ROOT {path.resolve()}:')}
+        if not any(name.endswith(required) for name in roots):
+            raise ValueError(f'missing local operator {required} in {path}')
+        local.update(roots)
+    effects = [line for line in lines if line.startswith('EFFECT ') and
+               any(line.endswith(f'[root {name}]') for name in local)]
+    for effect in effects:
+        print(effect)
+    print(f'WALL-OPERATORS roots={len(local)} effects={len(effects)}')
+    return int(bool(effects))
 
 
 def main():

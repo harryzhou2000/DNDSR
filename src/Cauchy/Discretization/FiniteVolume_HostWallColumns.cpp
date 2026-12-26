@@ -21,32 +21,29 @@ namespace DNDS::Cauchy
         std::vector<WallModel::StationFlux> selected;
         R::Array<real> send, receive, unusedLow, unusedLowFaces;
 
-        DNDS_LOCAL_OPERATOR explicit HostWallColumns(const Data &plan);
+        /// Consume numerical inputs only. The workspace controller
+        /// validates the selected scheme and owns all transfer providers.
+        DNDS_LOCAL_OPERATOR HostWallColumns(const CFV::FiniteVolumeRead &metrics,
+                                            const std::vector<BoundaryOutputRow> &rows,
+                                            const PerfectGas &gas,
+                                            const std::shared_ptr<const WallModel::WallTables> &stations,
+                                            WallModel::MixedControls controls, bool archived);
     };
 
-    FiniteVolume::Workspace::HostWallColumns::HostWallColumns(const Data &plan)
-        : gas(plan.equation.Gas()), tables(plan.wallTables)
+    FiniteVolume::Workspace::HostWallColumns::HostWallColumns(
+        const CFV::FiniteVolumeRead &metrics, const std::vector<BoundaryOutputRow> &rows,
+        const PerfectGas &properties, const std::shared_ptr<const WallModel::WallTables> &stations,
+        WallModel::MixedControls model, bool archived)
+        : controls(model), gas(properties), tables(stations)
     {
-        const auto &settings = plan.settings.numerics.wallModel;
-        controls = {settings.referenceLength, settings.heatFluxFloor, settings.eta.value_or(-1), settings.lambda.value_or(-1)};
-        const auto &n = plan.settings.numerics;
-        DNDS_check_throw_info(plan.equation.Schema().LogicalComponents().size() == 5 &&
-                                  !plan.equation.IsACM() && !plan.equation.HasMixture() && !plan.equation.HasRANS() &&
-                                  plan.metrics.Dimension() == 3 && plan.equation.Viscous() &&
-                                  n.viscousGradient == "polynomial" && !n.firstOrderConvection &&
-                                  (n.reconstruction == "gradient" || (plan.reconstruction &&
-                                                                      (controls.PureEquilibrium() || plan.limitedVRGeometry))) &&
-                                  n.isothermalWallInviscidMirror && !n.noRsOnWall && !plan.settings.execution.overlap,
-                              "CPU wall columns require an unsplit 3-D viscous flow5 RHS with stationary mirrored isothermal walls; mixed variational reconstruction requires active LVR");
-        const auto metrics = plan.metrics.AcquireRead();
         const auto view = metrics.HostView();
         using FaceRow = OptionalRef<const BoundaryOutputRow>;
         std::unordered_map<index, FaceRow> byFace;
         std::map<std::pair<index, int>, FaceRow> byParentZone;
-        for (const auto &row : plan.boundaryOutputRows)
+        for (const auto &row : rows)
         {
             byFace.emplace(row.face, std::cref(row));
-            if (!settings.archive.empty())
+            if (archived)
             {
                 const auto inserted = byParentZone.emplace(std::make_pair(row.cell, row.zone), std::cref(row));
                 if (!inserted.second)
@@ -86,7 +83,21 @@ namespace DNDS::Cauchy
     {
         DNDS_check_throw_info(!hostWallColumns && owner->metrics.Device() == R::Device::Host(),
                               "CPU wall column buffers were already prepared or have the wrong placement");
-        hostWallColumns = std::make_shared<HostWallColumns>(*owner);
+        const auto &plan = *owner;
+        const auto &settings = plan.settings.numerics.wallModel;
+        const WallModel::MixedControls controls{settings.referenceLength, settings.heatFluxFloor, settings.eta.value_or(-1), settings.lambda.value_or(-1)};
+        const auto &n = plan.settings.numerics;
+        DNDS_check_throw_info(plan.equation.Schema().LogicalComponents().size() == 5 &&
+                                  !plan.equation.IsACM() && !plan.equation.HasMixture() && !plan.equation.HasRANS() &&
+                                  plan.metrics.Dimension() == 3 && plan.equation.Viscous() &&
+                                  n.viscousGradient == "polynomial" && !n.firstOrderConvection &&
+                                  (n.reconstruction == "gradient" || (plan.reconstruction &&
+                                                                      (controls.PureEquilibrium() || plan.limitedVRGeometry))) &&
+                                  n.isothermalWallInviscidMirror && !n.noRsOnWall && !plan.settings.execution.overlap,
+                              "CPU wall columns require an unsplit 3-D viscous flow5 RHS with stationary mirrored isothermal walls; mixed variational reconstruction requires active LVR");
+        const auto metrics = plan.metrics.AcquireRead();
+        hostWallColumns = std::make_shared<HostWallColumns>(
+            metrics, plan.boundaryOutputRows, plan.equation.Gas(), plan.wallTables, controls, !settings.archive.empty());
         return {hostWallColumns->send, hostWallColumns->receive};
     }
 
