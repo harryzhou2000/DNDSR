@@ -7,7 +7,10 @@
 #include <clang/Tooling/Tooling.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/Path.h>
+#include <llvm/Support/VirtualFileSystem.h>
 #include <algorithm>
+#include <future>
+#include <iterator>
 #include <map>
 #include <queue>
 #include <set>
@@ -18,6 +21,7 @@
 using namespace clang;
 using namespace clang::tooling;
 static llvm::cl::OptionCategory category("communication inventory");
+static llvm::cl::opt<unsigned> jobs("jobs", llvm::cl::desc("Parse source groups concurrently before a single cross-unit analysis"), llvm::cl::init(1), llvm::cl::cat(category));
 static llvm::cl::opt<bool> fail("fail-on-findings", llvm::cl::desc("Return 1 for reachable effects or unknown calls"), llvm::cl::cat(category));
 static llvm::cl::opt<bool> annotatedOnly("annotated-only", llvm::cl::desc("Seed only explicitly annotated local operators"), llvm::cl::cat(category));
 static llvm::cl::list<std::string> inspectHeaders("inspect-system-header", llvm::cl::desc("Also traverse definitions in this system header basename (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
@@ -38,11 +42,17 @@ struct Node
     bool root = false;
     std::vector<Edge> calls, effects, unknown;
 };
-static std::map<std::string, Node> graph;
+using Graph = std::map<std::string, Node>;
 // Collect individual loop call sites separately from local roots. A scheduler
 // can legally wait between dependency levels or after all ready submissions.
 // A candidate here always needs a review of the iteration axis and ordering.
-static std::map<std::pair<std::string, std::string>, std::vector<Edge>> loops;
+using Loops = std::map<std::pair<std::string, std::string>, std::vector<Edge>>;
+struct Inventory
+{
+    Graph graph;
+    Loops loops;
+    int status = 0;
+};
 static std::string identity(const FunctionDecl *f)
 {
     std::string prefix;
@@ -120,11 +130,13 @@ static std::string capability(QualType type, ASTContext &ctx)
 }
 class Visitor : public RecursiveASTVisitor<Visitor>
 {
+    Graph &graph;
+    Loops &loops;
     ASTContext &ctx;
     const FunctionDecl *current = nullptr;
 
 public:
-    explicit Visitor(ASTContext &c) : ctx(c) {}
+    Visitor(ASTContext &c, Inventory &out) : graph(out.graph), loops(out.loops), ctx(c) {}
     bool shouldVisitTemplateInstantiations() const { return true; }
     template <class F>
     bool withFunction(FunctionDecl *f, F traverse)
@@ -359,7 +371,7 @@ static bool blockingCall(llvm::StringRef name)
     return false;
 }
 
-static void reportLoops()
+static void reportLoops(const Graph &graph, Loops &loops)
 {
     // Reverse BFS stores one shortest blocking witness per callee. Reuse
     // those paths across loops and across template instantiations.
@@ -407,14 +419,63 @@ static void reportLoops()
 
 class Consumer : public ASTConsumer
 {
+    Inventory &out;
+
 public:
-    void HandleTranslationUnit(ASTContext &c) override { Visitor(c).TraverseDecl(c.getTranslationUnitDecl()); }
+    explicit Consumer(Inventory &out) : out(out) {}
+    void HandleTranslationUnit(ASTContext &c) override { Visitor(c, out).TraverseDecl(c.getTranslationUnitDecl()); }
 };
 class Action : public ASTFrontendAction
 {
+    Inventory &out;
+
 public:
-    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override { return std::make_unique<Consumer>(); }
+    explicit Action(Inventory &out) : out(out) {}
+    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &, llvm::StringRef) override { return std::make_unique<Consumer>(out); }
 };
+class Parser : public FrontendActionFactory
+{
+public:
+    Inventory out;
+    std::unique_ptr<FrontendAction> create() override { return std::make_unique<Action>(out); }
+};
+
+// Keep independent file managers and working directories. Never infer a
+// local call is opaque or safe until all groups have supplied definitions.
+static Inventory scan(const CompilationDatabase &db, llvm::ArrayRef<std::string> files)
+{
+    ClangTool tool(db, files, std::make_shared<PCHContainerOperations>(), llvm::vfs::createPhysicalFileSystem());
+    Parser parser;
+    parser.out.status = tool.run(&parser);
+    return std::move(parser.out);
+}
+
+static void merge(Inventory &result, Inventory group)
+{
+    auto append = [](auto &out, auto &in)
+    {
+        out.insert(out.end(), std::make_move_iterator(in.begin()), std::make_move_iterator(in.end()));
+    };
+    result.status |= group.status;
+    for (auto &[id, node] : group.graph)
+    {
+        auto [it, inserted] = result.graph.try_emplace(id, std::move(node));
+        if (inserted)
+            continue;
+        auto &out = it->second;
+        if (out.name.empty())
+            out.name = std::move(node.name);
+        if (!node.location.empty())
+            out.location = std::move(node.location);
+        out.root |= node.root;
+        append(out.calls, node.calls);
+        append(out.effects, node.effects);
+        append(out.unknown, node.unknown);
+    }
+    for (auto &[owner, calls] : group.loops)
+        append(result.loops[owner], calls);
+}
+
 int main(int argc, const char **argv)
 {
     auto parsed = CommonOptionsParser::create(argc, argv, category, llvm::cl::OneOrMore);
@@ -423,13 +484,31 @@ int main(int argc, const char **argv)
         llvm::errs() << llvm::toString(parsed.takeError()) << '\n';
         return 2;
     }
-    ClangTool tool(parsed->getCompilations(), parsed->getSourcePathList());
-    int status = tool.run(newFrontendActionFactory<Action>().get());
-    if (status)
+    llvm::ArrayRef<std::string> files(parsed->getSourcePathList());
+    if (!jobs || files.empty())
+    {
+        llvm::errs() << "Expected a positive job count and at least one source\n";
+        return 2;
+    }
+    const size_t count = std::min<size_t>(jobs, files.size());
+    const auto &db = parsed->getCompilations();
+    std::vector<std::future<Inventory>> pending;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const size_t begin = i * files.size() / count;
+        pending.push_back(std::async(count == 1 ? std::launch::deferred : std::launch::async, scan,
+                                     std::cref(db), files.slice(begin, (i + 1) * files.size() / count - begin)));
+    }
+    // Merge in source order, independent of parser completion order.
+    Inventory result = pending.front().get();
+    for (size_t i = 1; i < count; ++i)
+        merge(result, pending[i].get());
+    if (result.status)
     {
         llvm::errs() << "Parse/driver failure: inventory incomplete\n";
         return 2;
     }
+    auto &graph = result.graph;
     std::queue<std::string> q;
     std::map<std::string, std::pair<std::string, Edge>> parent;
     for (auto &[id, n] : graph)
@@ -439,7 +518,7 @@ int main(int argc, const char **argv)
         deduplicate(n.unknown);
     }
     if (!loopOwners.empty())
-        reportLoops();
+        reportLoops(graph, result.loops);
     for (const auto &[id, n] : graph)
         for (const auto &e : n.effects)
             llvm::outs() << "EFFECT-OWNER " << e.site << " " << n.name << " -> " << e.detail << '\n';

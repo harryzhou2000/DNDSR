@@ -13,6 +13,11 @@ def run(*args):
 r = run('--fail-on-findings')
 assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
 assert 'EFFECT ' + b + ':2:' in r.stdout and 'MPI_Allreduce' in r.stdout, r.stdout
+parallel = run('--fail-on-findings', '--jobs=2')
+assert parallel.returncode == r.returncode and parallel.stdout == r.stdout, (parallel.stdout, parallel.stderr)
+assert run('--jobs=0').returncode == 2
+missing = subprocess.run([exe, '--jobs=2', a, b + '.absent.cpp', '--', '-std=c++17'], text=True, capture_output=True)
+assert missing.returncode == 2 and 'SUMMARY ' not in missing.stdout, (missing.stdout, missing.stderr)
 # A combined inventory reports one shortest witness per callee. Several
 # roots reach remote(), so check the precise route in its own invocation.
 direct = run('--fail-on-findings', '--root-filter=forbidden')
