@@ -448,8 +448,9 @@ namespace DNDS::Runtime
     /// The control context selects one optional agreement for the entire round.
     /// Portable MPI reserves all local members before posting any. On rejection
     /// all unmodified reservations are cancelled. Native stream providers own
-    /// their enqueue checks and are fail-fast once the round commits. Bindings
-    /// using a separate communication worker are outside this protocol.
+    /// their enqueue checks and are fail-fast once the round commits. For
+    /// CPU MPI workers the controller queues all posts before queuing
+    /// blocking completion work on any participating worker.
     ///
     /// Returned managed operations preserve field order. The controller must
     /// order consumers after completion and progress every send in the round.

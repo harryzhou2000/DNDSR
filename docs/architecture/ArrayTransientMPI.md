@@ -207,9 +207,10 @@ replayed.
 
 Native callers may share a `CommunicationWorker` through
 `TransferOptions::communicationWorker`. Null preserves caller execution with
-no worker or queue. The first implementation supports CPU Direct and HostPacked
-payloads, persistent or transient requests; GPU, native providers and grouped
-starts are rejected. It requires actual `MPI_THREAD_MULTIPLE`. SERIALIZED is
+no worker or queue. CPU Direct and HostPacked payloads support persistent
+and transient requests, including managed `TransferBatch` submission.
+GPU transfers, stream-native providers and the separate persistent
+`TransferGroup` API reject a worker. It requires actual `MPI_THREAD_MULTIPLE`. SERIALIZED is
 not sufficient because unrelated controller MPI calls have no process-wide
 serialization guard. DNDS's initializer requests MULTIPLE by default.
 
@@ -221,9 +222,15 @@ its normal destruction waits. MPI resources are released by the controller-side
 operation owner, not the task. Destroy operations and bindings on the controller
 before finalization. Exceptions during active worker MPI execution abort.
 
-The queue executes transfers in submission order. All participating ranks must
-submit matching work in compatible order, including when sharing one worker
-across communication contexts. Do not queue a task that waits for a later task
-on the same worker. This is optional background MPI execution, not stream-native
-MPI, GPU graph capture or a promise of a speedup. Native custom reducers run on
-the worker and must be thread-safe; Python callback dispatch is not exposed here.
+An individual begin queues a complete transfer. All participating ranks
+must submit those operations in compatible order. A managed batch keeps
+all reservations on the controller until admission succeeds. It queues
+each worker's posts before queuing any of its blocking completions. Peers
+can therefore submit independent fields with distinct, agreed tags in
+different local orders within that batch. A rejected batch posts no worker
+tasks. The controller retains the managed operations through completion,
+including when the caller drops the returned handles.
+
+Do not queue work that waits for a later task on the same worker. Custom
+reducers run on the worker and must be thread-safe. Python callback dispatch
+is unavailable here.

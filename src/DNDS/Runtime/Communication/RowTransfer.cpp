@@ -640,6 +640,34 @@ namespace DNDS::Runtime
         mutable std::mutex mutex;
         std::condition_variable ready;
         bool destinationReady = false, done = false;
+
+        /// Reserve the binding on the controller. Only the committed
+        /// worker task may touch its MPI requests until completion.
+        static WorkerState *Attach(TransferOperation &owner)
+        {
+            auto pending = std::make_unique<WorkerState>();
+            pending->operation = std::make_unique<TransferOperation>(std::move(owner));
+            auto &binding = *pending->operation->_state->binding;
+            {
+                std::lock_guard<std::mutex> lock(binding.mutex);
+                binding.active = true;
+            }
+            owner._worker = std::move(pending);
+            return owner._worker.get();
+        }
+        void Complete()
+        {
+            operation->WaitDestinationReady();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                destinationReady = true;
+                ready.notify_all();
+            }
+            operation->Wait();
+            std::lock_guard<std::mutex> lock(mutex);
+            done = true;
+            ready.notify_all();
+        }
         void Wait(bool destinationOnly)
         {
             std::unique_lock<std::mutex> lock(mutex);
@@ -1002,14 +1030,7 @@ namespace DNDS::Runtime
                 op->CancelPrepared();
                 throw;
             }
-            if (posting == Posting::Reserve)
-                return;
-            if (_state->options.communicationWorker)
-            {
-                std::lock_guard<std::mutex> lock(_state->mutex);
-                _state->active = true; // Reserve before a worker can observe it.
-            }
-            else
+            if (posting == Posting::Immediate && !_state->options.communicationWorker)
                 op->Post();
         };
         if (tracking)
@@ -1029,36 +1050,20 @@ namespace DNDS::Runtime
         TransferOperation result(std::move(op));
         if (tracking)
             result._state->order = tracking->Record(lane, [] {});
-        if (_state->options.communicationWorker)
+        if (_state->options.communicationWorker && posting == Posting::Immediate)
         {
-            TransferOperation queued;
-            queued._worker = std::make_unique<TransferOperation::WorkerState>();
-            queued._worker->operation = std::make_unique<TransferOperation>(std::move(result));
-            auto *pending = queued._worker.get();
             try
             {
+                auto *pending = TransferOperation::WorkerState::Attach(result);
                 _state->options.communicationWorker->Submit([pending]
                                                             {
-                    auto &operation = *pending->operation;
-                    operation._state->Post();
-                    operation.WaitDestinationReady();
-                    {
-                        std::lock_guard<std::mutex> lock(pending->mutex);
-                        pending->destinationReady = true;
-                        pending->ready.notify_all();
-                    }
-                    operation.Wait();
-                    {
-                        std::lock_guard<std::mutex> lock(pending->mutex);
-                        pending->done = true;
-                        pending->ready.notify_all();
-                    } });
+                    pending->operation->_state->Post();
+                    pending->Complete(); });
             }
             catch (...)
             {
                 MPI::Abort(_state->comm, "communication worker submission failed");
             }
-            return queued;
         }
         return result;
     }
@@ -1084,7 +1089,6 @@ namespace DNDS::Runtime
                                           "empty or repeated binding in transfer batch");
                     if (!state)
                         continue;
-                    DNDS_check_throw_info(!state->options.communicationWorker, "batched transfer requires controller progress");
                     observeOnHost |= state->transport != TransferTransport::DevicePacked && !member->HasEmptyDirectPayload();
                 }
                 if (observeOnHost)
@@ -1130,8 +1134,9 @@ namespace DNDS::Runtime
                 std::rethrow_exception(failure);
             MPI::CheckPreflight(false, "a peer rejected the transfer batch");
         }
-        // A partial commit cannot be rolled back. Only the controller posts
-        // and arms entries. Registered progress skips unarmed reservations.
+        // Reservations stay on the controller until the batch is admitted.
+        // Queue every post before any blocking completion on each FIFO.
+        // Peer order can differ, even for two fields sharing one worker.
         try
         {
             for (size_t i = 0; i < members.size(); ++i)
@@ -1140,11 +1145,23 @@ namespace DNDS::Runtime
                     operations[i] = members[i]->SubmitReady(engine, communication);
                 else if (auto &pending = operations[i]._managed)
                 {
-                    pending->operation._state->Post();
+                    if (auto &worker = members[i]->_state->options.communicationWorker)
+                    {
+                        auto *entry = TransferOperation::WorkerState::Attach(pending->operation);
+                        worker->Submit([entry]
+                                       { entry->operation->_state->Post(); });
+                    }
+                    else
+                        pending->operation._state->Post();
                     pending->armed = true;
                 }
                 // An empty direct binding already has a no-op stream event.
             }
+            for (size_t i = 0; i < members.size(); ++i)
+                if (auto &pending = operations[i]._managed)
+                    if (auto *entry = pending->operation._worker.get())
+                        members[i]->_state->options.communicationWorker->Submit([entry]
+                                                                                { entry->Complete(); });
         }
         catch (...)
         {

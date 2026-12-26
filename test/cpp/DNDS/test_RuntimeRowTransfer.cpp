@@ -1617,6 +1617,69 @@ TEST_CASE("Strided receive collisions use scalar contribution groups for builtin
     }
 }
 
+TEST_CASE("A shared MPI worker posts the full admitted batch before waiting in opposite field orders")
+{
+    int provided = 0, rank = 0, size = 0;
+    MPI_Query_thread(&provided);
+    if (provided != MPI_THREAD_MULTIPLE)
+        return;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const auto worker = std::make_shared<CommunicationWorker>();
+    const auto control = CommunicationContext::Duplicate(MPI_COMM_WORLD);
+    const int active = std::min(2, size);
+    const bool member = rank < active;
+    const int peer = (rank + 1) % active;
+    EagerEngine engine(2, std::make_shared<AccessTrackingContext>());
+    auto compute = engine.CreateCPUStream(), communication = engine.CreateCPUStream();
+    std::vector<RowRequest> requests;
+    if (member)
+        requests.push_back({peer, 0, 0});
+    RowTransferPlan route(control, member, member, requests);
+    const auto layout = RowLayout::Dense(member, 1);
+    PayloadPlan payload(route, layout, layout, ElementSchema::For<double>());
+    std::vector<Array<double>> source, destination;
+    std::vector<TransferBinding> fields;
+    for (int k = 0; k < 3; ++k)
+    {
+        source.emplace_back(layout);
+        destination.emplace_back(layout);
+        TransferOptions options;
+        options.mode = k == 1 ? TransferMode::Transient : TransferMode::Persistent;
+        options.communicationWorker = worker;
+        options.channel = "worker-batch-" + std::to_string(k);
+        fields.push_back(payload.Bind(source.back(), destination.back(),
+                                      k == 1 ? TransferTransport::HostPacked : TransferTransport::Direct, options));
+    }
+    std::vector<const TransferBinding *> order{&fields[0], &fields[1], &fields[2]};
+    if (rank % 2)
+        std::reverse(order.begin(), order.end());
+
+    // A failure in the last local reservation must never post the first.
+    std::optional<Array<double>::WriteLease> busy;
+    if (!rank)
+        busy.emplace(source.back().Write());
+    const auto version = destination.front().Version();
+    CHECK_THROWS(TransferBatch::SubmitAfter(*control, engine, communication, compute.Record(), order));
+    CHECK(destination.front().Version() == version);
+    busy.reset();
+    for (int step = 0; step < 3; ++step)
+    {
+        if (member)
+            for (int k = 0; k < 3; ++k)
+                source[k].Write().View()(0, 0) = step * 100 + 10 * k + rank;
+        auto pending = TransferBatch::SubmitAfter(*control, engine, communication, compute.Record(), order);
+        for (auto &operation : pending)
+            operation.EnqueueWait(compute);
+        pending.clear();
+        compute.Record().WaitHost();
+        if (member)
+            for (int k = 0; k < 3; ++k)
+                CHECK(destination[k].Read().View()(0, 0) == step * 100 + 10 * k + peer);
+    }
+    engine.Synchronize();
+}
+
 TEST_CASE("Communication worker preserves repeated packed and direct sparse transfers")
 {
     int rank = 0, size = 0, provided = 0;
