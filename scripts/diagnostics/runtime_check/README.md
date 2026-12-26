@@ -182,12 +182,18 @@ order and completion separately from the local call graph.
 ## Strict host communication check
 
 The hosted full-test CI lane (level 2) runs the communication fixtures
-and checks one annotated Geom entry in the configured CPU build. The
+and checks an annotated Geom entry and four Cauchy helpers in the
+configured CPU build. The
 [assembler support predicate](../../../src/Geom/Transition/NativeMeshAssembler.cpp)
 decides whether each mesh needs a node relation. The
 [coordinator](../../../src/Geom/Transition/NodeSupports.hpp) owns the
-subsequent agreement and inverse exchange. The gate covers the predicate
-and reachable definitions only. Other annotations and CUDA remain under
+subsequent agreement and inverse exchange. The Cauchy check starts from
+the five-component flow kernel's compilation command. It selects
+`PressureRatioWeight`, `BlendFluxValue`, `NeedsPressureBounds` and
+`UsesDESDissipation` explicitly in their shared headers. These
+pointwise pressure and flux policy functions must remain local.
+The gate covers only the selected definitions and their callees.
+Other annotations and CUDA remain under
 review. The solver and self-hosted test jobs need no LLVM development tools.
 
 Use the standalone tool build above and a native host build with
@@ -207,8 +213,8 @@ and its implicit MPI headers are absent from the recorded command, set
 `CPLUS_INCLUDE_PATH="$(mpicxx --showme:incdirs | tr ' ' ':')"` for that
 command. Clang also needs compatible OpenMP headers for OpenMP host builds.
 
-The gate requires exactly one compile command for the production source,
-the exact selected root and a zero-finding strict report. It prints
+The gate requires exactly one compile command per production source,
+the selected definitions in the expected files and zero strict findings. It prints
 reachable diagnostics and omits the separate `EFFECT-OWNER` inventory.
 For the complete advisory report run the checker directly without the
 root filter. A missing source, annotation, compiler command or parse is
