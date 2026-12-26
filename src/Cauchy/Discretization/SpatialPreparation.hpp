@@ -44,8 +44,13 @@ namespace DNDS::Cauchy
         static std::vector<std::shared_ptr<FiniteVolume::ReconstructionState>> Reconstruct(
             const MPIInfo &control, const std::vector<std::optional<Reconstruction>> &slots);
         /// Admit equation and workspace settings together, then prepare
-        /// all spatial halos in one round before exposing any result.
+        /// all spatial halos in one round before exposing any result. VR
+        /// sweep checks contribute local sums to the shared SpatialBatch.
         static std::vector<Result> Build(const MPIInfo &control, const std::vector<std::optional<Input>> &inputs);
+        /// Only a direct FV caller needs its own norm collective. All ranks
+        /// must supply matching workspaces, as for their compiled halos.
+        /// Repeated use of the same workspace reuses the resident binding.
+        static void BindStandaloneNorm(FiniteVolume::Workspace &);
         static std::vector<std::shared_ptr<FiniteVolume::MeanWorkspace>> BuildMeanWorkspaces(
             const MPIInfo &control, const std::vector<std::optional<Input>> &inputs);
 

@@ -44,12 +44,18 @@ namespace DNDS::Cauchy
         std::vector<int> flags(2 * slots.size());
         control.LocalStage([&]
                            {
+            bool joined = false;
             for (size_t i = 0; i < slots.size(); ++i)
             {
                 if (!slots[i].endpoint)
                     continue;
                 auto &d = *slots[i].domain;
-                d._execution.ComputeStream().Record().WaitHost();
+                // All slots share one rank compute lane.
+                if (!joined)
+                {
+                    d._execution.ComputeStream().Record().WaitHost();
+                    joined = true;
+                }
                 const auto &work = *d._execution.workspace;
                 const bool reusable = d.EndpointTraceCurrent() &&
                     (!work.captureBoundaryFlux || (d._acceptedFlux && work.boundaryFacialFluxCurrent &&
@@ -58,15 +64,19 @@ namespace DNDS::Cauchy
                 flags[2*i+1] = !d._state.reconstruction->FinalizedCurrent();
             } });
         control.Reduce<R::Reduction::Max>(SpanView<int>{flags.data(), index(flags.size())});
-        bool refresh = false;
+        bool refresh = false, prepareWarm = false;
         for (size_t i = 0; i < slots.size(); ++i)
+        {
             refresh |= flags[2 * i] != 0;
+            prepareWarm |= flags[2 * i] && flags[2 * i + 1];
+        }
         if (!refresh)
             return;
         std::vector<R::SessionAccess::Lease> claims;
         std::vector<EndpointInput> requests;
         control.LocalStage([&]
                            {
+            Domain *producer = nullptr;
             for (size_t i = 0; i < slots.size(); ++i)
             {
                 if (!slots[i].domain || !flags[2*i])
@@ -77,11 +87,13 @@ namespace DNDS::Cauchy
                 d._acceptedFlux.reset();
                 auto &state = d._state;
                 EquationDofOperations::Copy(d._execution.Engine(), d._execution.ComputeStream(), state.trial, state.accepted);
-                d._execution.ComputeStream().Record().WaitHost();
+                producer = &d;
                 requests.push_back({{d.Discretization(), state.trial, *state.reconstruction, *d._execution.workspace, state.time},
-                                    state.initial, !flags[2*i+1]});
-            } });
-        spatial.ObserveBoundaries(requests);
+                                    state.initial, !flags[2*i+1], i});
+            }
+            if (producer)
+                producer->_execution.ComputeStream().Record().WaitHost(); });
+        spatial.ObserveBoundaries(requests, prepareWarm);
         for (size_t i = 0; i < slots.size(); ++i)
             if (slots[i].domain && flags[2 * i])
                 slots[i].domain->PublishEndpointFlux();
@@ -182,7 +194,7 @@ namespace DNDS::Cauchy
     }
 
     std::vector<std::optional<PreparedVisualization>> HistoryBatch::CaptureVisualization(
-        Simulation &simulation, int deflate, OutputStaging &staging)
+        Simulation &simulation, int deflate, OutputStaging &staging, bool internal)
     {
         // File-order geometry is built once per support. Complete the
         // provider round across groups before capturing any local fields.
@@ -197,7 +209,7 @@ namespace DNDS::Cauchy
                                    {
             if (domain)
                 domain->Discretization().PrepareBoundaryObservation(); }, "another domain could not prepare its boundary output");
-        return Capture(domains, simulation._controlReductions, deflate, staging, false);
+        return Capture(domains, simulation._controlReductions, deflate, staging, internal);
     }
 
     PreparedVisualization HistoryBatch::CaptureSingle(Domain &domain, int deflate, OutputStaging &staging, bool internal)

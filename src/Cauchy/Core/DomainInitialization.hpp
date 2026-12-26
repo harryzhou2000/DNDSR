@@ -11,19 +11,31 @@ namespace DNDS::Cauchy
     /// same initial-state admission, including ranks without a domain.
     class DomainInitialization final
     {
+        friend class CheckpointBatch;
+        /// A restart stages only the new stepper's midpoint. Its endpoint
+        /// continues to use the already admitted trial buffers and solver.
+        struct DetachedMiddle
+        {
+            EquationTimeStepper &stepper;
+            std::optional<DomainCoupledStageOperator> &destination;
+        };
         struct Input
         {
             size_t slot;
             Domain &domain;
             Diagnostics::SetupProgress progress;
             real *seconds;
+            std::optional<DetachedMiddle> restore{};
         };
         static void BindImmersed(Domain &);
         static bool BindStatistics(const MPIInfo &, const std::vector<Input> &);
         friend class Domain;
         static void ResetStatistics(Domain &);
+        static bool RequiresMiddle(const EquationTimeStepper &, const DomainSettings &);
         static DomainCoupledStageOperator BuildMiddle(Domain &, EquationDofs &, const DomainSettings &);
         static void BindSpatial(const MPIInfo &, const std::vector<Input> &, size_t);
+        /// One ordered set of endpoint and midpoint slots across control.
+        /// Restored slots leave every published operator untouched.
         static void BindImplicit(const std::shared_ptr<Runtime::CommunicationContext> &, RankExecution &,
                                  const std::vector<Input> &, size_t,
                                  const std::vector<std::optional<DomainSettings>> *migration = nullptr);
@@ -34,9 +46,6 @@ namespace DNDS::Cauchy
         /// The moving IBM provider is the only stage-dependent geometry.
         /// Fixed-support stages validate the identity prepared at setup.
         static void BindStage(Domain &);
-        /// Private to a setup or detached restart transaction. Publish this
-        /// bundle together with the prepared time stepper.
-        static std::optional<DomainCoupledStageOperator> PrepareMiddle(Domain &, EquationTimeStepper &, const DomainSettings &);
         static void Standalone(Domain &, const Diagnostics::SetupProgress &);
         /// Migrate a set of detached, already placed domain candidates.
         /// All control ranks participate, including ranks with no candidates.

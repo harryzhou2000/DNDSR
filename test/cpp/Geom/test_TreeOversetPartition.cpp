@@ -6,6 +6,7 @@
 #include "Geom/TreeOverset/ActiveAssembly.hpp"
 #include "Geom/TreeOverset/ActiveMeshRead.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
+#include "Geom/Setup/IdRowBatch.hpp"
 #include "Geom/Setup/MeshPhases.hpp"
 #include "Geom/Setup/PartitionCounts.hpp"
 #include "Geom/TreeOverset/OversetTransition.hpp"
@@ -102,6 +103,107 @@ TEST_CASE("Typed mesh phases submit every group before waiting and reject before
     using Rejected = G::Setup::MeshPhase<&PhaseProbe::Reject, ProbeExchange>;
     CHECK_THROWS(G::Setup::RunMeshPhases<Rejected>(batch));
     CHECK(trace.empty());
+}
+
+TEST_CASE("Grouped persistent IDs match exact rows in independent, reversed and sparse memberships")
+{
+    using I = DNDS::index;
+    using Array = R::Array<I>;
+    using G::Setup::BuildIdRows;
+    using G::Setup::IdRowInput;
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    MPI_Comm even = MPI_COMM_NULL;
+    MPI_Comm_split(world.comm, world.rank % 2 ? MPI_UNDEFINED : 0, world.size - world.rank, &even);
+    std::shared_ptr<R::CommunicationContext> subset;
+    if (even != MPI_COMM_NULL)
+    {
+        subset = R::CommunicationContext::Duplicate(even);
+        MPI_Comm_free(&even);
+    }
+
+    // Slot 1 is an overlapping subset. Slots 0 and 2 intentionally use the
+    // same communicator and IDs, with different target orders and data.
+    // Slot 3 is absent everywhere, and slot 4 is a typed empty input.
+    const std::array<std::shared_ptr<R::CommunicationContext>, 5> groups{control, subset, control, {}, control};
+    std::vector<std::optional<IdRowInput>> inputs(groups.size());
+    std::array<Array, 5> source, target, payload;
+    const auto rows = [](int rank, int size)
+    { return size > 1 && rank == 0 ? 0 : 3; };
+    const auto key = [](int owner, I row)
+    { return INT64_MAX - I(4) * owner - row; };
+    for (size_t k = 0; k < groups.size(); ++k)
+        if (groups[k])
+        {
+            const DNDS::MPIInfo member(groups[k]->Communicator());
+            const int owner = (member.rank + 1) % member.size;
+            const int sends = k == 4 ? 0 : rows(member.rank, member.size);
+            const int receives = k == 4 ? 0 : rows(owner, member.size);
+            source[k] = Array(R::RowLayout::Dense(sends, 1));
+            target[k] = Array(R::RowLayout::Dense(receives, 1));
+            payload[k] = Array(R::RowLayout::Dense(sends, 1));
+            auto ids = source[k].Write(), values = payload[k].Write(), requests = target[k].Write();
+            for (I i = 0; i < sends; ++i)
+            {
+                ids.View()(i, 0) = key(member.rank, i);
+                values.View()(i, 0) = I(k) * 100000 + 4 * member.rank + i;
+            }
+            for (I i = 0; i < receives; ++i)
+                requests.View()(i, 0) = key(owner, k == 2 ? i : 2 - i);
+            inputs[k].emplace(IdRowInput{groups[k], source[k], target[k]});
+        }
+    const auto routes = BuildIdRows(world, control, inputs);
+    REQUIRE(routes.size() == groups.size());
+    for (size_t k = 0; k < groups.size(); ++k)
+    {
+        REQUIRE(bool(routes[k]) == bool(groups[k]));
+        if (!routes[k])
+            continue;
+        const DNDS::MPIInfo member(groups[k]->Communicator());
+        const int owner = (member.rank + 1) % member.size;
+        Array result(R::RowLayout::Dense(target[k].RowCount(), 1));
+        R::PayloadPlan(*routes[k], payload[k].Layout(), result.Layout(), R::ElementSchema::For<I>())
+            .Bind(payload[k], result)
+            .Begin()
+            .Wait();
+        const auto read = result.Read();
+        for (I i = 0; i < result.RowCount(); ++i)
+            CHECK(read.View()(i, 0) == I(k) * 100000 + 4 * owner + (k == 2 ? i : 2 - i));
+    }
+}
+
+TEST_CASE("Grouped ID directory rejects malformed keys collectively and permits repeated gathers")
+{
+    using I = DNDS::index;
+    using G::Setup::BuildIdRows;
+    using G::Setup::IdRowInput;
+    const auto control = R::CommunicationContext::Duplicate(world.comm);
+    R::Array<I> source(R::RowLayout::Dense(2, 1)), target(R::RowLayout::Dense(2, 1));
+    {
+        auto ids = source.Write(), requests = target.Write();
+        for (I row = 0; row < 2; ++row)
+            ids.View()(row, 0) = requests.View()(row, 0) = 2 * world.rank + row;
+    }
+    std::vector<std::optional<IdRowInput>> inputs(2);
+    inputs[1].emplace(IdRowInput{control, source, target, false});
+    if (world.rank == 0)
+        target.Write().View()(1, 0) = 2 * world.size;
+    CHECK_THROWS(BuildIdRows(world, control, inputs));
+    if (world.rank == 0)
+        target.Write().View()(1, 0) = 0;
+    CHECK_NOTHROW(BuildIdRows(world, control, inputs));
+    inputs[1]->requireBijection = true;
+    CHECK_THROWS(BuildIdRows(world, control, inputs));
+    inputs[1]->requireBijection = false;
+    if (world.rank == 0)
+        source.Write().View()(1, 0) = world.size > 1 ? 2 : 0;
+    CHECK_THROWS(BuildIdRows(world, control, inputs));
+    if (world.rank == 0)
+    {
+        source.Write().View()(1, 0) = 1;
+        target.Write().View()(1, 0) = 1;
+    }
+    inputs[1]->requireBijection = true;
+    CHECK_NOTHROW(BuildIdRows(world, control, inputs));
 }
 
 TEST_CASE("A joint geometry halo preserves distinct mesh numbering with reversed and absent owners")

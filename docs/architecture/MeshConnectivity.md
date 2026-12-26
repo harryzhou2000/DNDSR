@@ -798,3 +798,13 @@ ID. An unchanged order can use a local map once identity is established.
 The resulting activity transfer carries bits for the participating bodies.
 It precedes the decision that can admit a new active row. Solver mean and
 history transfers consume the finalized support separately.
+
+For restart, [`Setup::BuildIdRows`](../../src/Geom/Setup/IdRowBatch.hpp)
+first routes source and target records to a directory within each member
+group. It compares full IDs within a slot. A hash selects the directory
+rank and has no bearing on equality. Each ID must have exactly one source.
+The default bijection also requires one target. Gather mode allows unused
+source rows and repeated target requests, including legacy dense archives.
+The second round replies to each pair in the same order at both ends.
+Runtime then binds the resulting per-group schedules. A nonmember passes
+an absent slot. A member without rows passes typed empty arrays.

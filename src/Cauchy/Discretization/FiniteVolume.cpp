@@ -257,7 +257,7 @@ namespace DNDS::Cauchy
             if (const auto *request = input.redistribution)
             {
                 if (pending && !geometry.IsCartesian() && request->policy == CFV::DerivedDataPolicy::Rebuild)
-                    pending->emplace(request->source.Metrics(), request->transfer);
+                    pending->emplace(request->source.Metrics(), request->transfer, input.seconds);
                 else
                     input.preparedMetrics.emplace(request->source.Metrics().Redistribute(request->transfer, request->policy));
             }
@@ -271,7 +271,7 @@ namespace DNDS::Cauchy
             if (pending && !geometry.IsCartesian() && !input.preparedMetrics && !*pending)
             {
                 auto options = FiniteVolume::Data::PrepareMetricOptions(geometry, input.settings, input.equation, input.progress, immersed.constraints);
-                pending->emplace(geometry.UnstructuredOwner(), std::move(options));
+                pending->emplace(geometry.UnstructuredOwner(), std::move(options), input.seconds);
             }
             if (!pending || !*pending)
                 PrepareOperators();

@@ -26,6 +26,7 @@ namespace DNDS::Cauchy
         SpatialInput input;
         EquationDofs &scratch;
         bool finalized;
+        size_t slot = 0;
     };
 
     /// A prescribed correction reuses the method rate. Only a changed
@@ -158,9 +159,19 @@ namespace DNDS::Cauchy
         size_t SlotCount() const { return _slotCount; }
         const std::vector<index> &LocalSlots() const { return _domains; }
         MPI_Comm ControlCommunicator() const { return _control->Communicator(); }
+        /// A policy-selected phase boundary for the entire simulation.
+        /// Include ranks without a slot. The body may only prepare local
+        /// operands and must not submit work to any distributed provider.
+        template <class F>
+        void AdmitLocal(F &&prepare, const char *message) const
+        {
+            _control->LocalStage(std::forward<F>(prepare), message);
+        }
         /// All ranks enter, including those with no stale local traces.
+        /// The caller agrees whether any requested slot needs a private
+        /// reconstruction, using the same flags that select stale traces.
         /// No reconstruction sweep is requested at this observation point.
-        void ObserveBoundaries(const std::vector<EndpointInput> &);
+        void ObserveBoundaries(const std::vector<EndpointInput> &, bool prepareWarm);
         bool HasAlgebraicRates() const { return _hasAlgebraicRates; }
         bool DITR() const { return _ditr; }
         /// Publish the accepted spectral sums without touching VR state.

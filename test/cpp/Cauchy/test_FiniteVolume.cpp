@@ -34,6 +34,7 @@ static C::EquationDofs Bind(const C::FiniteVolume &fv, const DNDS::CFV::FVField 
 }
 static std::atomic<bool> countReductions{false};
 static std::atomic<int> reductions{0};
+static std::atomic<int> contextCopies{0};
 struct CountingScope
 {
     CountingScope() { countReductions = true; }
@@ -44,6 +45,12 @@ extern "C" int MPI_Allreduce(const void *send, void *receive, int count, MPI_Dat
     if (countReductions)
         ++reductions;
     return PMPI_Allreduce(send, receive, count, type, operation, comm);
+}
+extern "C" int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *copy)
+{
+    if (countReductions)
+        ++contextCopies;
+    return PMPI_Comm_dup(comm, copy);
 }
 TEST_CASE("Finite-volume workspace identity follows its shared plan and rejects foreign or expired plans")
 {
@@ -414,6 +421,8 @@ TEST_CASE("Spatial preparation batches independent equation bindings and refresh
     settings.numerics.reconstruction = "variational";
     settings.numerics.cfv.maxOrder = 2;
     settings.numerics.reconstructionIterations = 2;
+    settings.numerics.reconstructionTolerance = 1e-30;
+    settings.numerics.reconstructionResidualCheckInterval = 1;
     settings.numerics.limiter = "WBAP";
     const auto equation = C::EquationSystem::Resolve(settings.equation);
     C::FiniteVolume fv(mesh, settings, equation);
@@ -422,7 +431,7 @@ TEST_CASE("Spatial preparation batches independent equation bindings and refresh
 
     // Bind before assigning any numerical values. Exercise a second halo
     // refresh on the same warm reconstruction with a different mean field.
-    const auto evaluate = [&](C::EquationDofs &state, const Preparation::Result &prepared, int slot)
+    const auto evaluate = [&](C::EquationDofs &state, const Preparation::Result &prepared, int slot, bool grouped)
     {
         auto output = Bind(fv, fv.Metrics().BuildField(5));
         std::vector<double> rhs;
@@ -439,8 +448,17 @@ TEST_CASE("Spatial preparation batches independent equation bindings and refresh
                         write.View()(cell, j) = values[j];
                 }
             }
-            fv.Evaluate(state, output, *prepared.reconstruction, *prepared.workspace, engine, stream);
+            contextCopies = 0;
+            {
+                CountingScope scope;
+                fv.Evaluate(state, output, *prepared.reconstruction, *prepared.workspace, engine, stream);
+            }
+            // A direct FV call can take a batched workspace. Only the
+            // first such call needs its own CPU reduction namespace.
+            CHECK(contextCopies.load() == int(grouped && step == 0));
             engine.Synchronize();
+            CHECK(std::isfinite(fv.LastReconstructionUpdate(*prepared.workspace)));
+            rhs.push_back(fv.LastReconstructionUpdate(*prepared.workspace));
             const auto read = output.CoupledField().Owned().Read();
             for (DNDS::index cell = 0; cell < fv.Metrics().NumCell(); ++cell)
                 for (int j = 0; j < 5; ++j)
@@ -453,7 +471,7 @@ TEST_CASE("Spatial preparation batches independent equation bindings and refresh
     for (int slot = 0; slot < 4; ++slot)
     {
         auto state = Bind(fv, fv.Metrics().BuildField(5));
-        reference.push_back(evaluate(state, {fv.BuildReconstructionState(state), fv.BuildWorkspace(state)}, slot));
+        reference.push_back(evaluate(state, {fv.BuildReconstructionState(state), fv.BuildWorkspace(state)}, slot, false));
     }
     int singleVotes = 0;
     for (int count : {1, 2, 4})
@@ -477,6 +495,7 @@ TEST_CASE("Spatial preparation batches independent equation bindings and refresh
             inputs.back()->options.captureBoundaryFlux = false;
         }
         reductions = 0;
+        contextCopies = 0;
         const auto prepared = [&]
         {
             CountingScope countScope;
@@ -488,13 +507,14 @@ TEST_CASE("Spatial preparation batches independent equation bindings and refresh
             CHECK(singleVotes > 0);
         }
         CHECK(reductions.load() == singleVotes);
+        CHECK(contextCopies.load() == 0);
         inputs.clear();
         REQUIRE(prepared.size() == states.size());
         for (int slot = 0; slot < count; ++slot)
         {
             REQUIRE(prepared[slot].reconstruction);
             REQUIRE(prepared[slot].workspace);
-            CHECK(evaluate(states[slot], prepared[slot], slot) == reference[slot]);
+            CHECK(evaluate(states[slot], prepared[slot], slot, true) == reference[slot]);
         }
     }
 }

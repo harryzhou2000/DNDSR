@@ -84,6 +84,7 @@ namespace DNDS::Cauchy
     {
         using P = SpatialPreparation;
         auto slots = P::Prepare(MPIInfo(Metrics().Communicator()), {P::Input{*this, state, std::move(workers), options}}, P::Parts::Workspace);
+        P::BindStandaloneNorm(*slots.front().workspace);
         return std::move(slots.front().workspace);
     }
     std::shared_ptr<FiniteVolume::ReconstructionState> FiniteVolume::BuildReconstructionState(EquationDofs &state) const
@@ -308,7 +309,9 @@ namespace DNDS::Cauchy
             result->rhsAuxiliary.emplace(plan.BuildAuxiliaryValues(request));
 
                 CollectWorkspaceHalos(plan,*result,fields);
-                if(!meanOnly && (_data->wallTables || _data->immersedColumns || (_data->reconstruction && n.reconstructionTolerance>0)))
+                if(!meanOnly && _data->reconstruction && n.reconstructionTolerance>0)
+                    result->PrepareReconstructionNorm();
+                if(!meanOnly && (_data->wallTables || _data->immersedColumns))
                     providers.push_back(k);
             } }, "spatial allocation failed on another rank");
         auto bindings = BindHalos(control, halos);
@@ -334,8 +337,7 @@ namespace DNDS::Cauchy
                 else DNDS_check_throw_info(slot.empty(),"spatial preparation left unclaimed halos");
             } }, "spatial binding installation failed on another rank");
 
-        // Station and scalar convergence providers have distinct protocols.
-        // Only agreed mesh-wide choices can select one of these providers.
+        // Only agreed mesh-wide choices can select a wall station provider.
         Geom::Setup::PrepareGroups(control, providers, [&](size_t k)
                                    {
             const auto &input=*inputs[k];
@@ -349,9 +351,7 @@ namespace DNDS::Cauchy
             if(data.immersedColumns)
                 workspace.immersedColumns=std::make_shared<ImmersedColumnWorkspace>(data.immersedColumns,
                     data.equation.Gas(),input.state.PhysicalField(0).Owned(),*data.shiftedWallSites,
-                    data.HaloTransferOptions("immersed-stations"));
-            if(data.reconstruction && data.settings.numerics.reconstructionTolerance>0)
-                workspace.PrepareReconstructionNorm(); }, "spatial station or norm provider failed on another rank");
+                    data.HaloTransferOptions("immersed-stations")); }, "spatial station provider failed on another rank");
         return results;
     }
 }

@@ -142,9 +142,9 @@ namespace DNDS::Cauchy
                 stages.emplace_back(input.progress.Stage("implicit/setup"));
                 if(migration)
                     d.PrepareImplicit(s,d._timeSettings,MPIInfo(d.Communicator()).rank);
-                auto &stepper=d._state.timeStepper;
+                auto *stepper=input.restore ? &input.restore->stepper : d._state.timeStepper.get();
                 if(!stepper) continue;
-                if(stepper->CoupledStageNumber()==2 && !(s.immersedWall.enabled && !s.immersedWall.Stationary()))
+                if(RequiresMiddle(*stepper,s))
                 {
                     auto &state=stepper->InitializeIntermediate(d._state.trial);
                     middle[input.slot].emplace(SpatialPreparation::Reconstruction{d.Discretization(),state});
@@ -164,7 +164,7 @@ namespace DNDS::Cauchy
                         d.Discretization(),state,binding,d._execution.workspace,d._execution.Context(),settings(input),
                         Algebra::ComponentSelection(state.ComponentNumber(),d._ditrComponents),d._state.pressureGauge});
                 };
-                append(2*index,d._state.trial,d._state.reconstruction);
+                if(!input.restore) append(2*index,d._state.trial,d._state.reconstruction);
                 if(middle[index]) append(2*index+1,middle[index]->state,rec[index]);
             } }, "implicit operator inputs failed on another rank");
         auto built = NonlinearPreparation::Build(control, rank, requests);
@@ -176,9 +176,12 @@ namespace DNDS::Cauchy
             const auto &s=settings(input);
             const auto &fv=d.Discretization();
             const auto index=input.slot;
-            execution.implicit=std::move(built[2*index]);
-            if(s.implicit.multigrid.levels)
-                execution.multigrid=std::make_unique<PolynomialMultigrid>(fv,d._state.trial,*execution.implicit,execution.Context(),s);
+            if(!input.restore)
+            {
+                execution.implicit=std::move(built[2*index]);
+                if(s.implicit.multigrid.levels)
+                    execution.multigrid=std::make_unique<PolynomialMultigrid>(fv,d._state.trial,*execution.implicit,execution.Context(),s);
+            }
             if(middle[index])
             {
                 auto &state=middle[index]->state;
@@ -186,7 +189,8 @@ namespace DNDS::Cauchy
                 std::shared_ptr<PolynomialMultigrid> hierarchy;
                 if(s.implicit.multigrid.levels)
                     hierarchy=std::make_shared<PolynomialMultigrid>(fv,state,*solver,execution.Context(),s);
-                d._coupledMiddle.emplace(DomainCoupledStageOperator{state.PhysicalField(0).Owned().SharedStorage(),
+                auto &target=input.restore ? input.restore->destination : d._coupledMiddle;
+                target.emplace(DomainCoupledStageOperator{state.PhysicalField(0).Owned().SharedStorage(),
                     hierarchy ? hierarchy->PrepareBoundaryInputBinding() : std::function<void(const BoundaryInputs &)>{},
                     std::move(rec[index]),std::move(solver),std::move(hierarchy)});
             } }, "solver hierarchy failed on another rank");
@@ -288,11 +292,11 @@ namespace DNDS::Cauchy
         }
         {
             if (_state.restoreReconstruction)
-                _problem.finiteVolume.RestoreReconstructionGuess(*_state.reconstruction, *_state.reconstructionBackup,
-                                                                 _state.limitedVRBackup
-                                                                     ? OptionalRef<const Runtime::Array<real>>(*_state.limitedVRBackup)
-                                                                     : OptionalRef<const Runtime::Array<real>>{},
-                                                                 _execution.ComputeStream());
+                _problem.finiteVolume.RestoreLocalReconstructionGuess(*_state.reconstruction, *_state.reconstructionBackup,
+                                                                      _state.limitedVRBackup
+                                                                          ? OptionalRef<const Runtime::Array<real>>(*_state.limitedVRBackup)
+                                                                          : OptionalRef<const Runtime::Array<real>>{},
+                                                                      _execution.ComputeStream());
             else
             {
                 const auto &guess = _problem.finiteVolume.ReconstructionGuess(*_state.reconstruction);
@@ -316,13 +320,9 @@ namespace DNDS::Cauchy
             }
         }
     }
-    std::optional<DomainCoupledStageOperator> DomainInitialization::PrepareMiddle(
-        Domain &domain, EquationTimeStepper &stepper, const DomainSettings &settings)
+    bool DomainInitialization::RequiresMiddle(const EquationTimeStepper &stepper, const DomainSettings &settings)
     {
-        if (stepper.CoupledStageNumber() != 2 || (settings.immersedWall.enabled && !settings.immersedWall.Stationary()))
-            return {};
-        auto &middle = stepper.InitializeIntermediate(domain._state.trial);
-        return BuildMiddle(domain, middle, settings);
+        return stepper.CoupledStageNumber() == 2 && !(settings.immersedWall.enabled && !settings.immersedWall.Stationary());
     }
 
     DomainCoupledStageOperator DomainInitialization::BuildMiddle(Domain &domain, EquationDofs &middle, const DomainSettings &settings)
@@ -372,7 +372,7 @@ namespace DNDS::Cauchy
             _execution.coupledPreparedTrial != _state.trialEpoch.trial)
         {
             if (_problem.finiteVolume.PolynomialReconstruction())
-                _problem.finiteVolume.CopyReconstructionState(*_coupledMiddle->state, *_state.reconstruction, _execution.ComputeStream());
+                _problem.finiteVolume.CopyReconstructionState(*_coupledMiddle->state, *_state.reconstruction, _execution.ComputeStream(), false);
             // Begin copied the initial rate to both method stages. Seed the
             // midpoint with the derivative produced by that same evaluation.
             if (auto middleDerivative = _execution.StageDerivative(0))

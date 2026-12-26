@@ -222,6 +222,7 @@ namespace DNDS::Cauchy
         ~Data() noexcept
         {
             simulation._stopAfterCorrection = {};
+            simulation._observePublication = {};
             if (asynchronous)
             {
                 if (std::uncaught_exceptions())
@@ -240,9 +241,7 @@ namespace DNDS::Cauchy
             try
             {
                 Visit([&](index, Domain &domain)
-                      {
-                          domain.SetProgressObserver({});
-                          domain.SetQuiescentObserver({}); });
+                      { domain.SetProgressObserver({}); });
             }
             catch (...)
             {
@@ -694,71 +693,47 @@ namespace DNDS::Cauchy
             return state.ToJson();
         }
 
-        Json CaptureDomainState(index iDomain)
-        {
-            auto local = state;
-            auto &domain = simulation.GetDomain(iDomain);
-            const MPIInfo domainMPI(
-                domain.Discretization().Metrics().Communicator());
-            CsvLogPosition cursor;
-            Json bndObj = Json::object();
-            MPI::LocalStage(domainMPI, [&]
-                            {
-                progress[size_t(iDomain)]->Flush();
-                if (domainMPI.rank == 0)
-                {
-                    cursor = progress[size_t(iDomain)]->HistoryPosition();
-                    for (const auto &[name, pos] : progress[size_t(iDomain)]->BoundaryHistoryPositions())
-                        bndObj[name] = {{"block", pos.block}, {"rows", pos.line}};
-                } });
-            int64_t encoded[2]{cursor.block, cursor.line};
-            MPI::Bcast(encoded, 2, MPI_INT64_T, 0, domainMPI.comm);
-            const auto agreedBnd = BroadcastJson(domainMPI, bndObj);
-            local.checkpointInterval = output.checkpointInterval;
-            local.visualizationInterval = plan.VisualizationInterval();
-            local.checkpointTimeInterval = output.checkpointTimeInterval;
-            local.visualizationTimeInterval = plan.VisualizationTimeInterval();
-            local.history[size_t(iDomain)] = {int(encoded[0]), encoded[1]};
-            if (local.boundaryHistory.size() < size_t(domains))
-                local.boundaryHistory.resize(size_t(domains));
-            local.boundaryHistory[size_t(iDomain)].clear();
-            for (const auto &[name, cur] : agreedBnd.items())
-                local.boundaryHistory[size_t(iDomain)][name] = {cur.at("block").get<int>(), cur.at("rows").get<int64_t>()};
-            local.nextCheckpointTime = nextCheckpointTime;
-            local.nextVisualizationTime = nextVisualizationTime;
-            return local.ToJson();
-        }
-
         void InstallObservers()
         {
             Visit([&](index iDomain, Domain &domain)
-                  {
-                      domain.SetProgressObserver(
-                          [this, iDomain](const NonlinearProgress &entry)
-                          {
-                              lastObservedStage = entry.stage;
-                              lastObservedIteration = entry.iteration;
-                              progress[size_t(iDomain)]->CaptureIteration(entry, progressOffset + std::chrono::duration<real>(std::chrono::steady_clock::now() - progressStart).count());
-                              PublishStatus("running");
-                          },
-                          output.historyStateBounds ? output.implicit.historyInterval : 0,
-                          output.implicit.consoleInterval > 0,
-                          boundaryZones[size_t(iDomain)],
-                          boundaryZones[size_t(iDomain)].empty() ? 0 : output.implicit.historyInterval);
-                      domain.SetQuiescentObserver(
-                          [this, iDomain](const NonlinearSolveState &nonlinear)
-                          { InternalSnapshot(iDomain, nonlinear); }); });
+                  { domain.SetProgressObserver(
+                        [this, iDomain](const NonlinearProgress &entry)
+                        {
+                            progress[size_t(iDomain)]->CaptureIteration(entry, progressOffset + std::chrono::duration<real>(std::chrono::steady_clock::now() - progressStart).count());
+                        },
+                        output.historyStateBounds ? output.implicit.historyInterval : 0,
+                        output.implicit.consoleInterval > 0,
+                        boundaryZones[size_t(iDomain)],
+                        boundaryZones[size_t(iDomain)].empty() ? 0 : output.implicit.historyInterval); });
+            simulation._observePublication = [this](index stage, index completed, bool terminal, bool redistributing)
+            {
+                // The control root may own no domain. Publish the common
+                // cursor once, after all participating slots have advanced.
+                lastObservedStage = stage;
+                lastObservedIteration = completed;
+                PublishStatus("running");
+                // A nonterminal DITR round zero initializes the rates. It
+                // publishes no correction, but a requested stop still needs
+                // its exact cursor before the solver returns.
+                if (completed > 0 || terminal || iterationStop)
+                    InternalSnapshot(stage, completed, terminal);
+                if (redistributing && asynchronous)
+                    asynchronous->Drain();
+            };
         }
 
-        void InternalSnapshot(index iDomain,
-                              const NonlinearSolveState &nonlinear)
+        const NonlinearSolveState &Cursor(index id) const
+        {
+            DNDS_check_throw_info(simulation._activeSessions && simulation._activeSessions->at(id),
+                                  "missing published internal output cursor");
+            return simulation._activeSessions->at(id)->PublishedState();
+        }
+
+        void InternalSnapshot(index stage, index completedIteration, bool terminal)
         {
             const bool ditr = time.method == "ditr";
-            const index completedIteration =
-                ditr || nonlinear.terminal ? nonlinear.iteration
-                                           : nonlinear.iteration + 1;
             const auto step = simulation.Step() + 1;
-            const auto selected = plan.SelectedSnapshots(step, nonlinear.stage, completedIteration);
+            const auto selected = plan.SelectedSnapshots(step, stage, completedIteration);
             const auto intervalDue = [completedIteration](index interval)
             { return completedIteration > 0 && interval > 0 && completedIteration % interval == 0; };
             const bool liveSnap = pendingInternalSnapshot.has_value();
@@ -768,95 +743,147 @@ namespace DNDS::Cauchy
             const bool checkpoint = iterationStop || liveCkpt || selected.checkpoint || intervalDue(internalCheckpointInterval);
             const bool visualization = !iterationStop && (liveVis || selected.visualization || intervalDue(internalVisualizationInterval));
             const bool wall = !iterationStop && intervalDue(output.implicit.immersedWallInterval);
-            // Emit progress at the existing quiescent nonlinear boundary
-            // before staging any output or entering file I/O.
-            progress[size_t(iDomain)]->FlushIterations(checkpoint || visualization || wall);
-            // Before-update policies observe the terminal residual again at
-            // the preceding correction; DITR observes after its update.
-            if (output.diagnostics.allocations && !allocationReportWritten &&
-                output.diagnostics.allocationWarmupSteps < 0 && completedIteration > 0 &&
-                (ditr || !nonlinear.terminal) && ++allocationWarmup[size_t(iDomain)] == 0)
+            const bool due = checkpoint || visualization || wall;
+            const auto flush = [&]
             {
-                ReportAllocations(OutputPlan::InternalToken(step, nonlinear.stage, completedIteration));
-                allocationReportWritten = true;
-            }
-            if (!checkpoint && !visualization && !wall)
+                Visit([&](index id, Domain &)
+                      {
+                    progress[id]->FlushIterations(due);
+                    if (output.diagnostics.allocations && !allocationReportWritten &&
+                        output.diagnostics.allocationWarmupSteps < 0 && completedIteration > 0 &&
+                        (ditr || !terminal) && ++allocationWarmup[id] == 0)
+                    {
+                        ReportAllocations(OutputPlan::InternalToken(step, stage, completedIteration));
+                        allocationReportWritten = true;
+                    } });
+            };
+            // Ordinary progress must not add an agreement to every update.
+            if (!due)
+            {
+                flush();
                 return;
-            const bool writer = simulation.Placement().DomainRank(iDomain) == 0;
-            auto &domain = simulation.GetDomain(iDomain);
+            }
+
             const index sequence = wall ? ++wallSequence : 0;
-            const auto token = OutputPlan::InternalToken(step, nonlinear.stage, completedIteration) +
-                               (iterationStop ? "-stop" : (liveSnap ? "-live" + std::to_string(liveId) : "")) +
-                               (wall ? fmt::format("-T{}-A{}-W{}", domain.TrialIdentifier(), nonlinear.attempt, sequence) : "");
-            if (iterationStop)
-                stopCheckpoint = plan.InternalCheckpointPath(iDomain, token);
-            if (writer)
-                logger->Info(fmt::format("Writing {} D{}{}",
-                                         wall                          ? "physical immersed wall"
-                                         : checkpoint && visualization ? "checkpoint and visualization"
-                                         : checkpoint                  ? "checkpoint"
-                                                                       : "visualization",
-                                         iDomain, token));
-            const auto prefix = plan.VisualizationPrefix(iDomain, token);
-            Json artifacts = Json::array();
-            if (checkpoint)
-                artifacts.push_back(
-                    {{"kind", "checkpoint"},
-                     {"path", plan.InternalCheckpointPath(iDomain, token)},
-                     {"schema", output.implicit.exactCheckpoint ? "dndsr.cauchy.checkpoint.internal.v1" : "dndsr.cauchy.checkpoint.v6"}});
+            std::string token;
+            std::vector<index> writers;
+            std::vector<real> observed;
+            std::vector<Json> manifests;
+            MPI::LocalStage(mpi, [&]
+                            {
+                flush();
+                DNDS_check_throw_info(domains == 1 || (!checkpoint && !wall),
+                                      "internal checkpoints and wall output require one domain");
+                writers = simulation.Placement().LocalDomains();
+                token = OutputPlan::InternalToken(step, stage, completedIteration) +
+                        (iterationStop ? "-stop" : (liveSnap ? "-live" + std::to_string(liveId) : ""));
+                if (wall)
+                    token += fmt::format("-T{}-A{}-W{}", simulation.GetDomain(0).TrialIdentifier(), Cursor(0).attempt, sequence);
+                if (iterationStop)
+                    stopCheckpoint = plan.InternalCheckpointPath(0, token);
+                if (visualization)
+                    observed.assign(size_t(domains), std::numeric_limits<real>::max());
+                for (auto id : writers)
+                {
+                    const auto &state = Cursor(id);
+                    DNDS_check_throw_info(state.stage == stage && state.terminal == terminal, "inconsistent internal output cursor");
+                    if (visualization)
+                        observed[id] = LocalFluxTime(simulation.GetDomain(id), true);
+                } });
+            // The same slot convention as accepted snapshots. An idle rank
+            // contributes neutral timestamps and still enters both rounds.
             if (visualization)
-            {
-                artifacts.push_back(
-                    {{"kind", "volume"},
-                     {"path", prefix + ".vtkhdf"},
-                     {"schema", "dndsr.cauchy.visualization.v1"}});
-                // Internal output only involves this quiescent domain.
-                const auto observed = MPI::AllreduceValue<MPI::Reduction::Min>(LocalFluxTime(domain, true), domain.Communicator());
-                artifacts.push_back(BoundaryArtifact(prefix, observed));
-            }
-            if (wall)
-                artifacts.push_back(ImmersedArtifact(prefix, iDomain, sequence));
-            Json manifest{
-                {"schema", "dndsr.cauchy.internal-snapshot.v1"},
-                {"restartScope",
-                 checkpoint ? (output.implicit.exactCheckpoint ? "exact_internal" : "latest_iterate") : "visualization_only"},
-                {"domain", iDomain},
-                {"step", simulation.Step() + 1},
-                {"stage", nonlinear.stage},
-                {"coupledStage", wall && ditr ? 1 : nonlinear.coupledStage},
-                {"iteration", completedIteration},
-                {"time", domain.InternalObservationTime()},
-                {"artifacts", std::move(artifacts)}};
-            if (wall)
-            {
-                manifest["trial"] = domain.TrialIdentifier();
-                manifest["attempt"] = nonlinear.attempt;
-            }
-            auto controller = checkpoint && output.implicit.exactCheckpoint ? CaptureDomainState(iDomain) : Json();
-            if (liveSnap && iDomain == domains - 1)
-                pendingInternalSnapshot.reset();
+                MPI::AllreduceInPlace<MPI::Reduction::Min>(
+                    MPI::ContiguousView<real>{observed.data(), observed.size()}, mpi.comm);
+            MPI::LocalStage(mpi, [&]
+                            {
+                manifests.resize(size_t(domains));
+                for (auto id : writers)
+                {
+                    if (simulation.Placement().DomainRank(id) != 0)
+                        continue;
+                    logger->Info(fmt::format("Writing {} D{}{}",
+                                             wall                          ? "physical immersed wall"
+                                             : checkpoint && visualization ? "checkpoint and visualization"
+                                             : checkpoint                  ? "checkpoint"
+                                                                           : "visualization",
+                                             id, token));
+                    const auto prefix = plan.VisualizationPrefix(id, token);
+                    Json artifacts = Json::array();
+                    if (checkpoint)
+                        artifacts.push_back({{"kind", "checkpoint"},
+                                             {"path", plan.InternalCheckpointPath(id, token)},
+                                             {"schema", output.implicit.exactCheckpoint ? "dndsr.cauchy.checkpoint.internal.v1" : "dndsr.cauchy.checkpoint.v6"}});
+                    if (visualization)
+                    {
+                        artifacts.push_back({{"kind", "volume"}, {"path", prefix + ".vtkhdf"}, {"schema", "dndsr.cauchy.visualization.v1"}});
+                        artifacts.push_back(BoundaryArtifact(prefix, observed[id]));
+                    }
+                    if (wall)
+                        artifacts.push_back(ImmersedArtifact(prefix, id, sequence));
+                    const auto &domain = simulation.GetDomain(id);
+                    const auto &cursor = Cursor(id);
+                    manifests[id] = {{"schema", "dndsr.cauchy.internal-snapshot.v1"},
+                                     {"restartScope", checkpoint ? (output.implicit.exactCheckpoint ? "exact_internal" : "latest_iterate") : "visualization_only"},
+                                     {"domain", id}, {"step", step}, {"stage", stage},
+                                     {"coupledStage", wall && ditr ? 1 : cursor.coupledStage},
+                                     {"iteration", completedIteration}, {"time", domain.InternalObservationTime()},
+                                     {"artifacts", std::move(artifacts)}};
+                    if (wall)
+                    {
+                        manifests[id]["trial"] = domain.TrialIdentifier();
+                        manifests[id]["attempt"] = cursor.attempt;
+                    }
+                } });
+
+            auto controller = checkpoint && output.implicit.exactCheckpoint ? CaptureState() : Json();
             if (asynchronous)
             {
-                asynchronous->SubmitInternal(simulation, config, plan, iDomain, token, nonlinear,
-                                             checkpoint, visualization, std::move(controller), manifest, sequence);
-                if (liveSnap && control && mpi.rank == 0)
-                    control->RecordAppliedSnapshot(liveId, step, nonlinear.stage, completedIteration);
-                return;
+                if (checkpoint || wall)
+                {
+                    // The singleton provider also supports mixed checkpoint,
+                    // wall and visualization requests on one detached frame.
+                    Geom::Setup::PrepareGroups(mpi, writers, [&](index id)
+                                               { asynchronous->SubmitInternalPrepared(simulation, currentConfigJson, plan, id, token, Cursor(id),
+                                                                                      checkpoint, visualization, std::move(controller), std::move(manifests[id]), sequence); }, "another rank could not stage its internal output");
+                }
+                else
+                    asynchronous->SubmitPrepared(simulation, currentConfigJson, plan, token, false, true, {}, {}, {}, std::move(manifests));
             }
-            if (visualization)
-                domain.WriteInternalVisualization(prefix, output.hdfDeflateLevel);
-            if (wall)
-                domain.CaptureImmersedWall(true, sequence).Write(prefix, domain.Discretization().Metrics().Communication(), ImmersedOutputSettings(output));
-            if (checkpoint)
-                domain.WriteInternalCheckpoint(plan.InternalCheckpointPath(iDomain, token), currentConfigJson, nonlinear, controller);
-            if (liveSnap && control && mpi.rank == 0)
-                control->RecordAppliedSnapshot(liveId, step, nonlinear.stage, completedIteration);
-            if (!writer)
-                return;
-            std::ofstream file(plan.InternalSnapshotManifestPath(iDomain, token));
-            file << manifest.dump(2) << '\n';
-            DNDS_check_throw_info(bool(file),
-                                  "cannot write Cauchy internal snapshot manifest");
+            else
+            {
+                OutputStaging staging;
+                std::vector<std::optional<PreparedVisualization>> snapshots;
+                if (visualization)
+                    snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging, true);
+                Geom::Setup::PrepareGroups(mpi, writers, [&](index id)
+                                           {
+                    auto &domain = simulation.GetDomain(id);
+                    const auto &context = domain.Discretization().Metrics().Communication();
+                    const auto prefix = plan.VisualizationPrefix(id, token);
+                    if (visualization)
+                        snapshots[id]->Write(prefix, context);
+                    if (wall)
+                        domain.CaptureImmersedWall(true, sequence).Write(prefix, context, ImmersedOutputSettings(output));
+                    if (checkpoint)
+                        domain.WriteInternalCheckpoint(plan.InternalCheckpointPath(id, token), currentConfigJson, Cursor(id), controller); }, "another domain could not write its internal output");
+                MPI::LocalStage(mpi, [&]
+                                {
+                    for (auto id : writers)
+                        if (simulation.Placement().DomainRank(id) == 0)
+                        {
+                            std::ofstream file(plan.InternalSnapshotManifestPath(id, token));
+                            file << manifests[id].dump(2) << '\n';
+                            file.close();
+                            DNDS_check_throw_info(bool(file), "cannot write Cauchy internal snapshot manifest");
+                        } });
+            }
+            if (liveSnap)
+            {
+                pendingInternalSnapshot.reset();
+                if (control && mpi.rank == 0)
+                    control->RecordAppliedSnapshot(liveId, step, stage, completedIteration);
+            }
         }
 
         void FlushPending()
@@ -1032,9 +1059,8 @@ namespace DNDS::Cauchy
             if (!asynchronous)
             {
                 if (checkpoint)
-                    simulation.WriteCheckpoint(plan.CheckpointPath(token),
-                                               output.checkpointReconstruction,
-                                               CaptureState());
+                    simulation.WriteResolvedCheckpoint(plan.CheckpointPath(token), output.checkpointReconstruction,
+                                                       CaptureState(), currentConfigJson);
                 if (visualization)
                 {
                     OutputStaging staging;
@@ -1061,7 +1087,7 @@ namespace DNDS::Cauchy
                 Json manifest;
                 MPI::LocalStage(mpi, [&]
                                 { manifest = SnapshotManifest(token, checkpoint, observed); });
-                asynchronous->SubmitPrepared(simulation, config, plan, token, checkpoint, visualization,
+                asynchronous->SubmitPrepared(simulation, currentConfigJson, plan, token, checkpoint, visualization,
                                              checkpoint ? CaptureState() : Json(), std::move(manifest), std::move(wall));
                 return;
             }

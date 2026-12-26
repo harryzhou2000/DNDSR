@@ -13,14 +13,23 @@ namespace DNDS::CFV::Detail
     /// Reused or migrated plans already contain their factors.
     class CellSmoothScalePreparation final
     {
+        ssp<Geom::UnstructuredMesh> _mesh;
+        FiniteVolumeMetricOptions _options;
+        DerivedDataTransfer *_rebuild = nullptr;
+        real *_seconds = nullptr;
         std::shared_ptr<FiniteVolumeData> _data;
         bool _ready = false;
 
     public:
-        CellSmoothScalePreparation(ssp<Geom::UnstructuredMesh> mesh, FiniteVolumeMetricOptions options);
+        /// Describe the local input only. No communicator action or metric
+        /// evaluation occurs until Finalize admits all participating groups.
+        CellSmoothScalePreparation(ssp<Geom::UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
+                                   real *seconds = nullptr);
         /// Rebuild policy only. The controller validates source and transfer
-        /// membership before entering the destination provider.
-        CellSmoothScalePreparation(const FiniteVolumePlan &source, DerivedDataTransfer &transfer);
+        /// membership before entering the destination provider. The transfer
+        /// and optional timing accumulator must live through Finalize.
+        CellSmoothScalePreparation(const FiniteVolumePlan &source, DerivedDataTransfer &transfer,
+                                   real *seconds = nullptr);
         CellSmoothScalePreparation(CellSmoothScalePreparation &&) = default;
         CellSmoothScalePreparation &operator=(CellSmoothScalePreparation &&) = default;
 

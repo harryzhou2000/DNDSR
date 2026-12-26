@@ -35,7 +35,6 @@ namespace DNDS::Cauchy
         }
         StepResult Agree(StepResult local, const char *phase) const;
         bool Pending() const;
-        DomainStageGroup PrepareGroup();
         void EvaluateRates(const std::vector<EquationDofs *> &rates, bool initial);
         StepResult CheckRates(const std::vector<EquationDofs *> &rates, bool initial);
 
@@ -47,6 +46,9 @@ namespace DNDS::Cauchy
         /// then publish only once readiness has been agreed.
         static void CommitStandalone(Domain &);
         StepResult Begin(real dt);
+        /// Describe the stage, bind any changed support and admit the seeds
+        /// for all participating slots before numerical work starts.
+        DomainStageGroup PrepareGroup();
         StepResult Explicit();
         StepResult Complete(bool implicit);
 

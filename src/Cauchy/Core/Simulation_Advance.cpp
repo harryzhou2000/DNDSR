@@ -244,10 +244,10 @@ namespace DNDS::Cauchy
                 group.policy = _updatePolicy;
                 group.ditrConfirmations = _config.Time().ditr.confirmations;
                 group.collectiveChecks = _nonlinearCollectiveChecks;
+                const bool beforeUpdate = _updatePolicy->Descriptor().observation == NonlinearDetail::ResidualObservation::BeforeUpdate;
                 if (_stopAfterCorrection)
                     group.stopAfterCorrection = [&]
                     {
-                        const bool beforeUpdate = _updatePolicy->Descriptor().observation == NonlinearDetail::ResidualObservation::BeforeUpdate;
                         return _stopAfterCorrection(description.stage, group.Iteration() + index(beforeUpdate));
                     };
                 for (auto &session : sessions)
@@ -279,9 +279,12 @@ namespace DNDS::Cauchy
                         for (int stage = 0; stage < description.coupledStages; ++stage)
                             _pressureGauge->ProjectStage(stage);
                     };
-                group.afterPublication = [&](index iteration, bool)
+                group.afterPublication = [&](index iteration, bool terminal)
                 {
-                    if (_pendingRedistribution && iteration >= _pendingRedistribution->afterIteration)
+                    const bool redistributing = _pendingRedistribution && iteration >= _pendingRedistribution->afterIteration;
+                    if (_observePublication)
+                        _observePublication(description.stage, iteration + index(beforeUpdate && !terminal), terminal, redistributing);
+                    if (redistributing)
                         ApplyPendingRedistribution(sessions);
                 };
                 // Exactly one dispatch. The selected policy owns its entire

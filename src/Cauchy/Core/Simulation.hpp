@@ -62,6 +62,10 @@ namespace DNDS::Cauchy
         /// observes the accepted interval with all due output consumers.
         /// The standalone Advance API completes its observation before return.
         [[nodiscard]] StepResult AdvanceState(real dt, std::optional<real> acceptedTime);
+        /// The output controller passes the agreed configuration at this
+        /// snapshot. Standalone callers use the construction configuration.
+        void WriteResolvedCheckpoint(const std::string &path, bool includeReconstruction,
+                                     const Json &outputController, const Json &resolved) const;
         friend class HistoryBatch;
         SimulationConfig _config;
         DomainPlacement _placement;
@@ -98,6 +102,9 @@ namespace DNDS::Cauchy
         uint64_t _step = 0;
         std::optional<Json> _restoredOutputController;
         std::function<bool(index stage, index completedIteration)> _stopAfterCorrection;
+        /// Control-wide output boundary, including ranks with no local session.
+        /// Called after every local cursor is published, before any rebind.
+        std::function<void(index stage, index completedIteration, bool terminal, bool redistributing)> _observePublication;
         std::vector<std::optional<NonlinearSession>> *_activeSessions = nullptr;
         struct PendingRedistribution
         {

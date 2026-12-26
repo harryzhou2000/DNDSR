@@ -11,6 +11,8 @@ namespace DNDS::Cauchy
     class TemporalStatistics;
     struct StatisticsFrame
     {
+        /// Owned numerical cells and FiniteVolume::BoundaryFaces() order,
+        /// independent of output mesh numbering and file writer placement.
         Runtime::Array<real> cells, faces;
         std::vector<std::string> cellNames, faceNames;
         nlohmann::ordered_json metadata;

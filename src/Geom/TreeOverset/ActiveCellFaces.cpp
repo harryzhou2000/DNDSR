@@ -1,6 +1,7 @@
 #include "ActiveCellFaces.hpp"
 #include "Geom/Cartesian/CartesianCellNumbering.hpp"
 #include "Geom/Setup/EntityHaloBatch.hpp"
+#include "DNDS/Runtime/Communication/PreparedContextBatch.hpp"
 #include <algorithm>
 
 namespace DNDS::Geom::TreeOverset
@@ -55,11 +56,17 @@ namespace DNDS::Geom::TreeOverset
     {
         using Rows = Setup::EntityHaloRows<uint8_t, 1>;
         DNDS_check_throw_info(context, "missing coupling context");
-        std::vector<std::optional<Rows>> fields(inputs.size());
-        std::vector<std::optional<ActiveCellFaces>> results(inputs.size());
+        std::vector<std::optional<Rows>> fields;
+        std::vector<std::optional<ActiveCellFaces>> results;
+        Runtime::PreparedContextBatch retained(context->Communicator());
+        std::vector<std::shared_ptr<Runtime::CommunicationContext>> owners;
         std::string signature;
         context->LocalStage([&]
                             {
+            retained.Prepare(inputs.size());
+            fields.resize(inputs.size());
+            results.resize(inputs.size());
+            owners.resize(inputs.size());
             DNDS_check_throw_info(inputs.size() == farZones.size() && !inputs.empty(), "invalid active-face slot list");
             DNDS_check_throw_info(inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::Overset ||
                                       inactiveBoundary.kind == InactiveBoundaryPolicy::Kind::PhysicalSolid ||
@@ -102,27 +109,16 @@ namespace DNDS::Geom::TreeOverset
         // a retained domain namespace for later boundary output. The shared
         // mask route cannot substitute for that namespace on disjoint ranks.
         // Membership and the missing-context flag were agreed by Exchange.
-        std::vector<MPI_Comm> retained(inputs.size(), MPI_COMM_NULL);
-        std::vector<MPI_Request> pending;
-        pending.reserve(inputs.size());
         for (size_t i = 0; i < inputs.size(); ++i)
             if (fields[i] && fields[i]->needsContext)
-            {
-                pending.push_back(MPI_REQUEST_NULL);
-                DNDS_check_throw_info(MPI_Comm_idup(inputs[i]->domain, &retained[i], &pending.back()) == MPI_SUCCESS,
-                                      "cannot retain active-face domain");
-            }
-        if (!pending.empty())
-            DNDS_check_throw_info(MPI_Waitall(int(pending.size()), pending.data(), MPI_STATUSES_IGNORE) == MPI_SUCCESS,
-                                  "active-face domain retention failed");
-        // Acquire every completed duplicate before the first fallible local
-        // classification. The fallback namespace always uses checked preflight.
-        std::vector<std::shared_ptr<Runtime::CommunicationContext>> owners(inputs.size());
+                retained.Post(i, inputs[i]->domain);
+        retained.Wait();
         context->LocalStage([&]
                             {
-            for (size_t i = 0; i < retained.size(); ++i)
-                if (retained[i] != MPI_COMM_NULL)
-                    owners[i] = Runtime::CommunicationContext::AdoptPreparedChecked(retained[i]);
+            // Adopt the full round before fallible local classification.
+            for (size_t i = 0; i < inputs.size(); ++i)
+                if (fields[i] && fields[i]->needsContext)
+                    owners[i] = retained.Take(i);
             for(size_t i=0;i<inputs.size();++i)
                 if(auto &input=inputs[i])
                 {

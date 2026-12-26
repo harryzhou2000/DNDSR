@@ -106,7 +106,9 @@ namespace DNDS::Cauchy
                     sessions[i]->PrepareRebind(*replacements[i]);
                 records[i] = transfers[i]->Records();
             }
-            if (count == 1 && candidates[0])
+            // As at construction, a singleton domain can borrow its own
+            // reductions only if it covers the complete control membership.
+            if (count == 1 && _placement.Group(0).ranks.size() == size_t(_placement.Size()))
                 reductions = candidates[0]->Discretization().Reductions(); },
                             "nonlinear migration admission failed on another rank");
         // Admission has populated only detached controller records. Commit

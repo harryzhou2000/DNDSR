@@ -2,6 +2,7 @@
 #include "CFV/Detail/ReconstructionData.hpp"
 #include "CFV/Detail/CellSmoothScale.hpp"
 #include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
+#include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Math/HardEigen.hpp"
@@ -73,6 +74,28 @@ namespace DNDS::CFV
         bool NeedsFirstLayer(const FiniteVolumeMetricOptions &options)
         {
             return options.wallDistance && (options.wallDistance->replaceFirstLayerSamples || options.wallDistance->retainFirstLayer);
+        }
+
+        // Keep the same per-order request union for standalone and grouped
+        // preparation. Ordering or splitting redundant requests is immaterial.
+        using MetricSchedule = std::array<int, 4 + INT_ORDER_MAX>;
+        MetricSchedule DescribeMetrics(const FiniteVolumeMetricOptions &options, bool importing, bool grouped)
+        {
+            MetricSchedule schedule{};
+            schedule[0] = options.nIterCellSmoothScale;
+            schedule[1] = int(importing) | (int(grouped) << 1);
+            if (options.wallDistance)
+            {
+                const auto &wall = *options.wallDistance;
+                schedule[2] = wall.integrationOrder;
+                schedule[3] = int(wall.replaceFirstLayerSamples) | (int(wall.retainFirstLayer) << 1);
+            }
+            for (const auto &rule : options.cellQuadratures)
+            {
+                DNDS_check_throw_info(rule.order >= 1 && rule.order <= INT_ORDER_MAX, "invalid FV cell quadrature request");
+                schedule[3 + rule.order] |= 1 | (int(rule.fullLocal) << 1) | (int(rule.coordinates) << 2) | (int(rule.weights) << 3);
+            }
+            return schedule;
         }
 
         auto SelectWall(const WallDistanceOptions &wall)
@@ -183,15 +206,20 @@ namespace DNDS::CFV
         }
     }
 
-    Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options)
-        : _data(FiniteVolumePlan::ConstructMetricsData(std::move(mesh), std::move(options), nullptr, nullptr, true)) {}
+    Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
+                                                                   real *seconds)
+        : _mesh(std::move(mesh)), _options(std::move(options)), _seconds(seconds) {}
 
-    Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(const FiniteVolumePlan &source, DerivedDataTransfer &transfer)
+    Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(const FiniteVolumePlan &source, DerivedDataTransfer &transfer,
+                                                                   real *seconds)
     {
         source.Validate();
         DNDS_check_throw_info(!source.IsCartesian() && !transfer.IsCartesian() && transfer.Mesh().SourceMesh() == source.MeshOwner(),
                               "FV cell metric rebuild source differs");
-        _data = FiniteVolumePlan::ConstructMetricsData(transfer.Mesh().DestinationMesh(), source._data->options, nullptr, &transfer, true);
+        _mesh = transfer.Mesh().DestinationMesh();
+        _options = source._data->options;
+        _rebuild = &transfer;
+        _seconds = seconds;
     }
 
     FiniteVolumePlan Detail::CellSmoothScalePreparation::Release() &&
@@ -210,8 +238,8 @@ namespace DNDS::CFV
         for (const auto &slot : slots)
             if (slot)
             {
-                localRounds = std::max(localRounds, slot->_data ? slot->_data->options.nIterCellSmoothScale : 0);
-                if (slot->_data && NeedsFirstLayer(slot->_data->options))
+                localRounds = std::max({localRounds, 0, slot->_options.nIterCellSmoothScale});
+                if (NeedsFirstLayer(slot->_options))
                     ++maskCount;
             }
         // A first-layer-only domain still exchanges one row per cell.
@@ -221,6 +249,31 @@ namespace DNDS::CFV
         if (rounds < 0)
             return false;
 
+        // Check membership, policy and optional geometry together. Reuse the
+        // mesh namespace where available, otherwise duplicate every missing
+        // namespace before waiting for any one group.
+        std::vector<R::CommunicationPolicies::Setting> settings;
+        MPI::LocalStage(mpi, [&]
+                        {
+            settings.resize(slots.size());
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (const auto &slot = slots[i])
+                {
+                    DNDS_check_throw_info(slot->_mesh && !slot->_data && !slot->_ready, "missing or consumed FV metric source");
+                    auto &entry = settings[i];
+                    entry.context = slot->_mesh->PreparationCommunication();
+                    const auto group = slot->_mesh->getMPI().comm;
+                    if (entry.context)
+                        R::PreparedContextBatch::CheckMember(group, entry.context->Communicator());
+                    else
+                        entry.duplicate = group;
+                    entry.collectivePreflight = slot->_options.collectivePreflight;
+                    entry.protocol = slot->_rebuild ? "rebuild" : "fresh";
+                    for (auto field : DescribeMetrics(slot->_options, false, true))
+                        entry.protocol += "/" + std::to_string(field);
+                } }, "invalid FV metric source on another rank");
+        auto contexts = R::CommunicationPolicies::Prepare(mpi, settings);
+
         // Even slots with zero smoothing passes need their numerical halo.
         // The entity kind is fixed by this operator on every participating
         // rank. KnownGroups admits the exact membership and version stamps.
@@ -229,9 +282,14 @@ namespace DNDS::CFV
                         {
             groups.resize(slots.size());
             for (size_t i = 0; i < slots.size(); ++i)
-                if (const auto &slot = slots[i])
+                if (auto &slot = slots[i])
                 {
-                    DNDS_check_throw_info(slot->_data && !slot->_data->halo && slot->_data->cells.Kind() == EntityKind::Cell,
+                    const auto start = MPI_Wtime();
+                    DNDS_check_throw_info(contexts[i], "missing admitted FV metric context");
+                    slot->_data = FiniteVolumePlan::ConstructMetricsData(std::move(slot->_mesh), std::move(slot->_options),
+                                                                         nullptr, slot->_rebuild, std::move(contexts[i]));
+                    if (slot->_seconds) *slot->_seconds += MPI_Wtime() - start;
+                    DNDS_check_throw_info(!slot->_data->halo && slot->_data->cells.Kind() == EntityKind::Cell,
                                           "invalid or previously admitted FV cell metrics");
                     // With no first-layer policy, nodal sampling is local
                     // and can finish even if this batch has no halo rounds.
@@ -389,11 +447,11 @@ namespace DNDS::CFV
     FiniteVolumePlan FiniteVolumePlan::ConstructMetricsImpl(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
                                                             const FiniteVolumePlan *source, DerivedDataTransfer *transfer)
     {
-        return FiniteVolumePlan(ConstructMetricsData(std::move(mesh), std::move(options), source, transfer, false));
+        return FiniteVolumePlan(ConstructMetricsData(std::move(mesh), std::move(options), source, transfer, {}));
     }
     std::shared_ptr<Detail::FiniteVolumeData> FiniteVolumePlan::ConstructMetricsData(
         ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options, const FiniteVolumePlan *source,
-        DerivedDataTransfer *transfer, bool grouped)
+        DerivedDataTransfer *transfer, std::shared_ptr<R::CommunicationContext> admitted)
     {
         auto setupStage = options.progress.Stage("FV/metrics");
         DNDS_check_throw_info(mesh, "finite-volume metrics require a mesh");
@@ -402,14 +460,30 @@ namespace DNDS::CFV
         const int faceIntOrder = options.faceIntegrationOrder ? options.faceIntegrationOrder : intOrder;
         const int geomOrder = options.geometryOrder ? options.geometryOrder : INT_ORDER_MAX;
         const bool axisymmetric = options.axisymmetric;
-        const auto meshCommunication = mesh->PreparationCommunication();
-        auto communication = meshCommunication
-                                 ? meshCommunication->WithPreflight(options.collectivePreflight)
-                                 : R::CommunicationContext::Duplicate(mpi.comm, options.collectivePreflight);
+        const bool grouped = bool(admitted);
+        auto communication = std::move(admitted);
+        if (!grouped)
+        {
+            const auto meshCommunication = mesh->PreparationCommunication();
+            communication = meshCommunication ? meshCommunication->WithPreflight(options.collectivePreflight)
+                                              : R::CommunicationContext::Duplicate(mpi.comm, options.collectivePreflight);
+        }
+        else
+            DNDS_check_throw_info(!source && communication->ChecksCollectivePreflight() == options.collectivePreflight,
+                                  "grouped FV metrics require an admitted fresh or rebuilt plan");
+        // The grouped caller admits all local exceptions once before the
+        // route round. Only standalone callers vote on the mesh communicator.
+        const auto local = [&](auto &&prepare)
+        {
+            if (grouped)
+                prepare();
+            else
+                communication->LocalStage(prepare);
+        };
         std::shared_ptr<Detail::FiniteVolumeData> data;
         // All local allocation/geometry failures agree before the halo collective.
-        communication->LocalStage([&]
-                                  {
+        local([&]
+              {
             DNDS_check_throw_info(intOrder >= 1 && intOrder <= INT_ORDER_MAX, "invalid FV integration order");
             DNDS_check_throw_info(geomOrder >= 1 && geomOrder <= INT_ORDER_MAX, "invalid FV geometry integration order");
             DNDS_check_throw_info(faceIntOrder == 1 || faceIntOrder == intOrder, "FV face integration must be midpoint or the metric order");
@@ -689,25 +763,14 @@ namespace DNDS::CFV
         }
         // Optional owned-payload transfers and first-layer/smoothing halos
         // require one setup schedule even on ranks with no owned entities.
-        if (options.collectivePreflight)
+        if (!grouped && options.collectivePreflight)
         {
-            constexpr size_t count = 4 + INT_ORDER_MAX;
+            constexpr size_t count = MetricSchedule{}.size();
             std::array<int, 2 * count> schedule{};
-            schedule[0] = options.nIterCellSmoothScale;
-            schedule[1] = int(bool(source)) | (int(grouped) << 1);
-            if (options.wallDistance)
-            {
-                const auto &wall = *options.wallDistance;
-                schedule[2] = wall.integrationOrder;
-                schedule[3] = int(wall.replaceFirstLayerSamples) | (int(wall.retainFirstLayer) << 1);
-            }
             communication->LocalStage([&]
                                       {
-                for (const auto &rule : options.cellQuadratures)
-                {
-                    DNDS_check_throw_info(rule.order >= 1 && rule.order <= INT_ORDER_MAX, "invalid FV cell quadrature request");
-                    schedule[3 + rule.order] |= 1 | (int(rule.fullLocal) << 1) | (int(rule.coordinates) << 2) | (int(rule.weights) << 3);
-                } });
+                const auto requested = DescribeMetrics(options, bool(source), false);
+                std::copy(requested.begin(), requested.end(), schedule.begin()); });
             for (size_t i = 0; i < count; ++i)
                 schedule[count + i] = -schedule[i];
             MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, mpi.comm);
@@ -720,8 +783,8 @@ namespace DNDS::CFV
         auto quadratureRequests = options.cellQuadratures;
         if (options.wallDistance)
             quadratureRequests.push_back({options.wallDistance->integrationOrder, true, false, false});
-        plan.Communication()->LocalStage([&]
-                                         { PrepareCellQuadratures(*data, quadratureRequests, source ? plan.NumCell() : 0); });
+        local([&]
+              { PrepareCellQuadratures(*data, quadratureRequests, source ? plan.NumCell() : 0); });
         if (source)
             for (auto &[order, quadrature] : data->Unstructured().cellQuadratures)
             {
@@ -751,8 +814,8 @@ namespace DNDS::CFV
             transfer->Record("FV/faceGeometry", 0, false, "rebuild canonical face order and active sides");
         }
         if (options.facePenaltyDistances)
-            plan.Communication()->LocalStage([&]
-                                             { ConstructFacePenaltyDistances(plan, data->Unstructured().facePenaltyDistances); });
+            local([&]
+                  { ConstructFacePenaltyDistances(plan, data->Unstructured().facePenaltyDistances); });
         if (options.nIterCellSmoothScale)
         {
             if (source)

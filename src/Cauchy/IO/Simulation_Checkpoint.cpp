@@ -69,6 +69,12 @@ namespace DNDS::Cauchy
     void Simulation::WriteCheckpoint(const std::string &path, bool includeReconstruction,
                                      Json outputController) const
     {
+        WriteResolvedCheckpoint(path, includeReconstruction, outputController, _config.Root());
+    }
+
+    void Simulation::WriteResolvedCheckpoint(const std::string &path, bool includeReconstruction,
+                                             const Json &outputController, const Json &resolved) const
+    {
         const MPIInfo control(_placement.Control());
         CheckpointMetadata::AgreePath(control, path);
         AgreeJson(control, outputController);
@@ -84,7 +90,7 @@ namespace DNDS::Cauchy
                                                   "domain was advanced outside its Simulation before checkpoint"); });
         if (DirectArchive(_placement))
         {
-            GetDomain(0).WriteCheckpoint(path, _config.Root(), includeReconstruction, outputController);
+            GetDomain(0).WriteCheckpoint(path, resolved, includeReconstruction, outputController);
             return;
         }
         // Admit and retain every image before opening any child or creating
@@ -119,7 +125,7 @@ namespace DNDS::Cauchy
         // manifest after every group has reported success, including groups
         // which have no ranks in common with the manifest writer.
         Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
-                                   { images[id]->Write(children[id], _config.Root()); }, "another domain failed to write a checkpoint");
+                                   { images[id]->Write(children[id], resolved); }, "another domain failed to write a checkpoint");
         const auto temporary = manifest.parent_path() / generation / "manifest.h5";
         Serializer::SerializerH5 serializer(control);
         serializer.OpenFile(temporary.string(), false);
@@ -298,9 +304,10 @@ namespace DNDS::Cauchy
                                                 "incomplete Cauchy simulation archive metadata"); });
         if (direct)
         {
-            DNDS_check_throw_info(DirectArchive(_placement), "a single-domain checkpoint cannot restore a multi-domain simulation");
-            DNDS_check_throw_info(!internal || _placement.DomainNumber() == 1,
-                                  "exact internal checkpoint currently requires one simulation domain");
+            // Internal snapshots are direct domain files even if some
+            // control ranks own no domain. DirectArchive chooses the write
+            // layout for accepted snapshots, not the reader's membership.
+            DNDS_check_throw_info(_placement.DomainNumber() == 1, "a single-domain checkpoint cannot restore a multi-domain simulation");
             serializer.ReadReal("accepted_time", time);
             serializer.ReadIndex("accepted_step", step);
             if (resume && keys.count("output_controller_json"))
@@ -314,6 +321,7 @@ namespace DNDS::Cauchy
         }
         else
         {
+            DNDS_check_throw_info(!internal, "exact internal checkpoints require a direct domain archive");
             int version = 0;
             std::string text;
             serializer.ReadInt("cauchy_simulation_format", version);
@@ -379,10 +387,14 @@ namespace DNDS::Cauchy
                                       "domain checkpoint clock differs from its simulation manifest"); });
         if (internal && resume)
         {
-            internalCheckpoint.emplace(GetDomain(0).PrepareInternalCheckpoint(path, _config.Root()));
-            MPI::LocalStage(control, [&]
-                            { DNDS_check_throw_info(internalCheckpoint->TrialEpoch().acceptedStep == uint64_t(step),
-                                                    "internal checkpoint trial belongs to another accepted step"); });
+            // Only members read the trial on their file communicator.
+            // Admit the cursor on control, including ranks without a trial,
+            // before reserving any accepted-state writer.
+            Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
+                                       {
+                internalCheckpoint.emplace(domains[id]->PrepareInternalCheckpoint(path, _config.Root()));
+                DNDS_check_throw_info(internalCheckpoint->TrialEpoch().acceptedStep == uint64_t(step),
+                                      "internal checkpoint trial belongs to another accepted step"); }, "another rank rejected the internal checkpoint");
         }
         std::unique_ptr<ConnectedPressureGauge> restoredGauge;
         if (_interfaces)
@@ -416,8 +428,9 @@ namespace DNDS::Cauchy
         for (index iDomain = 0; iDomain < index(_domains.size()); ++iDomain)
             if (_domains[iDomain])
                 _domains[iDomain]->CommitCheckpoint(*checkpoints[iDomain]);
-        if (internalCheckpoint)
-            GetDomain(0).CommitInternalCheckpoint(*internalCheckpoint);
+        if (internal && resume)
+            Geom::Setup::PrepareGroups(control, _spatialBatch->LocalSlots(), [&](index id)
+                                       { domains[id]->CommitInternalCheckpoint(*internalCheckpoint); }, "another rank could not restore the internal checkpoint");
         if (_interfaces)
         {
             _interfaces->Commit();

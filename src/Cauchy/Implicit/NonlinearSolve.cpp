@@ -400,6 +400,14 @@ namespace DNDS::Cauchy
         data.phase = Data::Phase::Idle;
     }
 
+    const NonlinearSolveState &NonlinearSession::PublishedState() const
+    {
+        DNDS_check_throw_info(_data && _data->problem.control.state &&
+                                  (_data->phase == Data::Phase::Idle || _data->phase == Data::Phase::Complete),
+                              "internal output requires a published nonlinear cursor");
+        return *_data->problem.control.state;
+    }
+
     void NonlinearSession::ValidateRebind(const NonlinearSession &replacement) const
     {
         DNDS_check_throw_info(_data && replacement._data &&

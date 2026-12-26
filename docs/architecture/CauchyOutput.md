@@ -199,6 +199,14 @@ unchanged. The new CLI timer introduces no device fence or timing reduction.
 
 ## Temporal statistics
 
+Boundary moments follow the finite-volume row order of the owned parent
+cells. Recording a sample requires no surface mesh extraction. At the first
+visualization, the writer matches each boundary record to its numerical
+parent. A local permutation or sparse transfer puts the instantaneous and
+averaged fields in the same file order. After redistribution, ownership of
+the boundary record, geometric face and numerical parent can all differ.
+The face number identifies a row within that mesh generation only.
+
 Statistics are off by default. This example records an exponentially weighted
 window beginning at physical time 3 with a decay time of 0.5 solver time units.
 
@@ -482,9 +490,12 @@ model or reconstruction change. Dynamic checkpoint state (stage progress,
 running residual references, etc.) is distinct from configuration selection.
 
 SSPRK3 has no internal nonlinear boundary. Multidomain simulations allow
-per-domain internal visualization but require an accepted step for checkpoints.
-Other local or remote domains can be at a different iteration when a domain
-callback runs. For [fitted overset restart](../guides/cauchy_multidomain.md#solution-restart-shape)
+internal visualization and require an accepted step for checkpoints.
+The solver collects progress locally. After every session publishes, the
+simulation reports a common stage and correction count, including on a
+control rank that owns no domain. A scheduled visualization then captures
+all participating slots before a queued redistribution changes their order.
+Each domain root writes its own manifest. For [fitted overset restart](../guides/cauchy_multidomain.md#solution-restart-shape)
 keep the simulation manifest and its geometry and solution parts together.
 
 Steady stationary [immersed walls](CartesianImmersedWall.md#output-and-restart)
@@ -493,9 +504,12 @@ IBM saves ordinary checkpoints and visualization at accepted steps. The
 independent physical wall dump can sample a nonlinear iterate, including
 the endpoint of a DITR group.
 
-An internal snapshot uses the observing domain's I/O group.
-Only an exact internal checkpoint captures that domain's CSV cursors. Accepted-step checkpoints capture all domain
-cursors together after the numerical step has committed.
+An exact internal checkpoint uses a direct domain file and captures that
+domain's CSV cursors. Its sole domain can occupy a subset of the control
+ranks. Only members restore the trial. All control ranks agree on admission
+before resuming. Accepted-step checkpoints capture all domain cursors after
+the numerical step commits. Controller snapshots save the resolved settings
+in effect at capture, including changes made through live steering.
 
 ### Graceful stop and live queries
 
@@ -568,8 +582,10 @@ The separate snapshot JSON lists the products of an output event.
    applies to manifest checkpoints only.
 
 On restart, the controller checks all child paths before opening them and
-checks their clocks against the manifest. File reads and persistent-ID directory construction use each domain group.
-The controller exchanges variable-length records together, then restores fixed-width
+checks their clocks against the manifest. File reads use each domain group.
+The controller matches persistent IDs in two sparse rounds shared across
+groups, with separate keys for solution rows and Cartesian leaves. It
+exchanges variable-length records together, then restores fixed-width
 fields in one round across groups. For coupled domains the controller
 exchanges the restored means and any warm coefficients together, then rebuilds
 the interface packets. DITR and moving fitted handoff use separate temporary
@@ -583,8 +599,11 @@ accepted state in place. A failed collective I/O operation can be fatal.
 each rank runs one file worker and permits one pending or running batch.
 A new capture waits for the preceding batch to finish and release its
 staging slots. An accepted-step batch contains the requested checkpoint
-and visualization products for all local domains. Internal snapshots use
-the observing domain's separate I/O context.
+and visualization products for all local domains. Group visualizations
+also use one batch. The controller starts all file communicator duplications
+before waiting for any of them. A worker writes each child on its domain
+communicator and waits on the I/O control communicator before publishing
+group manifests. A direct internal checkpoint uses only the member group.
 
 The solver thread captures detached CPU fields and waits for requested CUDA
 copies to reusable pinned host storage on the rank's compute stream. Once

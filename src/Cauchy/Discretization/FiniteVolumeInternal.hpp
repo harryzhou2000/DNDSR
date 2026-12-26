@@ -441,7 +441,7 @@ namespace DNDS::Cauchy
         struct State;
         std::shared_ptr<State> state;
         PositivityWorkspace(std::shared_ptr<const Data> owner, const EquationDofs &prototype,
-                            std::optional<Physics::Chemistry::ChemicalWorkerPool> workers);
+                            std::optional<Physics::Chemistry::ChemicalWorkerPool> workers, bool bindGlobalStatistics = true);
         void Apply(const EquationDofs &input, const EquationDofs &unlimited, EquationDofs &flux, bool refresh);
         /// Common queued CPU/CUDA producer. Sampling, degree selection and
         /// bounded recovery stay cell-local. No controller drain or global

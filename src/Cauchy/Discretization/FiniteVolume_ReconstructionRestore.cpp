@@ -23,8 +23,16 @@ namespace DNDS::Cauchy
             std::optional<R::ExecutionStream> stream;
             std::shared_ptr<R::EagerEngine> engine;
             R::ExecutionContext context;
-            RestoreExecution(std::optional<R::ExecutionStream> lane, R::Device device)
-                : stream(std::move(lane)), context(stream ? stream->Context() : R::ExecutionContext::Host())
+            bool laneOnly;
+            void Join() const
+            {
+                if (laneOnly)
+                    stream->Record().WaitHost();
+                else
+                    engine->Synchronize();
+            }
+            RestoreExecution(std::optional<R::ExecutionStream> lane, R::Device device, bool ordered = false)
+                : stream(std::move(lane)), context(stream ? stream->Context() : R::ExecutionContext::Host()), laneOnly(ordered)
             {
                 DNDS_check_throw_info(context.device == device, "reconstruction restoration requires an explicit matching device stream");
                 if (stream)
@@ -32,7 +40,7 @@ namespace DNDS::Cauchy
                     // LockEngine returns a retaining runtime handle. C++17
                     // guaranteed elision constructs it without copying engine.
                     engine.reset(new R::EagerEngine(stream->LockEngine()));
-                    engine->Synchronize();
+                    Join();
                 }
             }
             void Run(R::StreamLauncher::Work work) const
@@ -40,7 +48,7 @@ namespace DNDS::Cauchy
                 if (engine)
                 {
                     engine->Submit(*stream, std::move(work));
-                    engine->Synchronize();
+                    Join();
                 }
                 else
                     work(context);
@@ -113,6 +121,18 @@ namespace DNDS::Cauchy
     {
         auto restore = ReserveReconstructionRestoreImpl(state, guess, limitedVRHistory, {}, true, {}, stream);
         restore.Commit();
+        MarkRestoredGuess(state);
+    }
+    void FiniteVolume::RestoreLocalReconstructionGuess(ReconstructionState &state, const EquationDofs &guess,
+                                                       OptionalRef<const Runtime::Array<real>> limitedVRHistory,
+                                                       const R::ExecutionStream &stream) const
+    {
+        auto restore = ReserveReconstructionRestoreImpl(state, guess, limitedVRHistory, {}, false, {}, stream);
+        restore.Commit();
+        MarkRestoredGuess(state);
+    }
+    void FiniteVolume::MarkRestoredGuess(ReconstructionState &state) const
+    {
         if (_data->settings.numerics.limiter == "WBAP" || _data->limitedVRGeometry ||
             _data->settings.numerics.positivity)
         {
@@ -222,7 +242,10 @@ namespace DNDS::Cauchy
         stage([&]
               {
                 reservation = std::make_shared<Reservation>();
-                reservation->execution = std::make_shared<RestoreExecution>(stream, Device());
+                // An externally admitted reservation follows its controller's
+                // producer lane. Validate and copy on that prefix without
+                // draining unrelated communication or compute streams.
+                reservation->execution = std::make_shared<RestoreExecution>(stream, Device(), !collectiveChecks);
                 const auto context = reservation->execution->context;
                 reservation->geometry = std::make_shared<CFV::FiniteVolumeRead>(Metrics().AcquireRead(context));
                 RestoreValidation validation(*reservation->execution, Metrics().NumCell(), reservation->geometry);

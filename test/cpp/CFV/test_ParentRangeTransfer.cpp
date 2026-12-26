@@ -156,7 +156,13 @@ TEST_CASE("Parent range migration rejects a malformed prefix collectively")
 // The batched route uses nonblocking counts. A second single-mesh
 // BuildRowTransferPlan for wall flags would issue a blocking Alltoall.
 static MPI_Comm wallControl = MPI_COMM_NULL;
-static int wallRounds = 0, blockingRoutes = 0;
+static int wallRounds = 0, blockingRoutes = 0, metricGroupVotes = 0;
+extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
+{
+    if (wallControl != MPI_COMM_NULL && comm != wallControl)
+        ++metricGroupVotes;
+    return PMPI_Allreduce(in, out, count, type, op, comm);
+}
 extern "C" int MPI_Alltoall(const void *in, int n, MPI_Datatype type, void *out, int m, MPI_Datatype result, MPI_Comm comm)
 {
     if (wallControl != MPI_COMM_NULL && n == 1 && m == 1 && type == MPI_INT && result == MPI_INT)
@@ -258,7 +264,7 @@ TEST_CASE("FV migration matches cold full-local wall geometry and shares samplin
                     CHECK_THROWS(Preparation::Finalize(control, engine, communication, bad));
                     CHECK_THROWS(std::move(*bad[0]).Release());
                 }
-                blockingRoutes = wallRounds = 0;
+                blockingRoutes = wallRounds = metricGroupVotes = 0;
                 wallControl = control.Communicator();
                 std::vector<std::optional<Preparation>> slots(4);
                 slots[0].emplace(mesh, flagsOnly);
@@ -271,8 +277,10 @@ TEST_CASE("FV migration matches cold full-local wall geometry and shares samplin
                 wallControl = MPI_COMM_NULL;
                 REQUIRE(prepared);
                 CHECK(blockingRoutes == 0);
+                CHECK(metricGroupVotes == 0);
                 CHECK(wallRounds == (center ? 2 : 1));
                 check(std::move(*slots[0]).Release(), source);
+                CHECK_THROWS(Preparation::Finalize(control, engine, communication, slots));
                 if (center)
                     for (int slot : {2, 3})
                     {

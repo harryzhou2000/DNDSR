@@ -106,8 +106,12 @@ namespace DNDS::Cauchy
         for (size_t i = 0; i < Size(); ++i)
             if (auto *domain = At(i))
                 DomainInitialization::BindStage(*domain);
-        Visit([&](size_t i, Domain &d)
-              { d.SeedStage(prepared[i]); });
+        // A DITR midpoint can copy a finalized polynomial. Its local
+        // validation must finish for every slot before the next exchange.
+        Spatial().AdmitLocal([&]
+                             { Visit([&](size_t i, Domain &d)
+                                     { d.SeedStage(prepared[i]); }); },
+                             "another rank could not seed its stage");
         return group;
     }
 
@@ -127,8 +131,12 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(valid >= 0, "statistics require a fixed mesh and hole mask");
         DNDS_check_throw_info(valid, "invalid Cauchy physical timestep or internal resume");
         std::vector<EquationDofs *> rates(Size());
-        Visit([&](size_t i, Domain &d)
-              { rates[i] = d.BeginTrialState(dt); });
+        // Exact rollback can restore a warm guess on just a subset of
+        // domains. Only the controller can agree the result on all ranks.
+        Spatial().AdmitLocal([&]
+                             { Visit([&](size_t i, Domain &d)
+                                     { rates[i] = d.BeginTrialState(dt); }); },
+                             "another rank could not prepare its trial");
         if (!Spatial().DITR())
             return {};
         EvaluateRates(rates, true);
@@ -335,6 +343,7 @@ namespace DNDS::Cauchy
         return StageCoordinator(*this).PrepareStandalone(dt);
     }
     StepResult Domain::BeginStep(real dt) { return StageCoordinator(*this).Begin(dt); }
+    DomainStageGroup Domain::PrepareGroup() { return StageCoordinator(*this).PrepareGroup(); }
     StepResult Domain::ApplyExplicitGroup() { return StageCoordinator(*this).Explicit(); }
     StepResult Domain::CompleteGroup()
     {

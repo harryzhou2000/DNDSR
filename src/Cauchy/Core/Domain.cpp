@@ -1,4 +1,3 @@
-#include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/IO/OutputStaging.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
@@ -224,14 +223,6 @@ namespace DNDS::Cauchy
             _coupledMiddle->bindBoundary)
             _coupledMiddle->bindBoundary(*input);
     }
-    DomainStageGroup Domain::PrepareGroup()
-    {
-        auto group = DescribeStage();
-        DomainInitialization::BindStage(*this);
-        SeedStage(group);
-        return group;
-    }
-
     DomainStageGroup Domain::DescribeStage()
     {
         _execution.Context().ClearEvaluationDependency();

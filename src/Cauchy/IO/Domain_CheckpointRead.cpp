@@ -5,6 +5,7 @@
 #include "Cauchy/Implicit/NonlinearNormSum.hpp"
 #include "Cauchy/IO/CheckpointBatch.hpp"
 #include "Cauchy/IO/TemporalStatistics.hpp"
+#include "Geom/Setup/IdRowBatch.hpp"
 #include "Geom/Setup/MeshGroup.hpp"
 #include "Geom/Setup/PartitionRows.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
@@ -15,7 +16,6 @@
 #include "DNDS/Runtime/Array/ArrayIO.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
-#include "DNDS/Runtime/Communication/IdRowTransfer.hpp"
 #include <limits>
 #include <set>
 
@@ -53,8 +53,8 @@ namespace DNDS::Cauchy
         return std::move(inputs.front());
     }
 
-    /// A file shard and its unpublished targets. The controller calls file and
-    /// route providers in canonical group order. The other methods consume
+    /// A file shard and its unpublished targets. The controller visits file
+    /// providers in group order and joins all ID spaces together. Other methods consume
     /// local data only, including ranks on which this domain owns zero cells.
     struct CheckpointBatch::Reader : Geom::Setup::MeshMember
     {
@@ -307,15 +307,14 @@ namespace DNDS::Cauchy
                                   "restart mesh coordinate hash differs");
         }
 
-        /// The distributed directory owns its own group protocol. Every field
-        /// below reuses its result. Compact Cartesian fields need a separate
-        /// full-leaf bijection so inactive rows cannot escape validation.
-        void BuildRoutes()
+        /// Request distinct ID spaces for active solution rows and the full
+        /// leaf bijection. Legacy dense files can have surplus solution rows.
+        void DescribeRoutes(std::vector<std::optional<Geom::Setup::IdRowInput>> &requests) const
         {
-            auto context = Runtime::CommunicationContext::Duplicate(mpi.comm);
-            route = Runtime::BuildRowTransferById(context, ids, targetIds, !legacyDense);
+            const auto context = fv.Metrics().Communication();
+            requests.at(2 * slot).emplace(Geom::Setup::IdRowInput{context, ids, targetIds, !legacyDense});
             if (activity && fv.Metrics().IsCartesian())
-                leafRoute = Runtime::BuildRowTransferById(context, archivedLeafIds ? *archivedLeafIds : ids, targetLeafIds, true);
+                requests.at(2 * slot + 1).emplace(Geom::Setup::IdRowInput{context, archivedLeafIds ? *archivedLeafIds : ids, targetLeafIds, true});
         }
 
         struct Order
@@ -648,19 +647,21 @@ namespace DNDS::Cauchy
                 } });
         Geom::Setup::MeshGroup<Reader> batch(mpi, control, inputs);
 
-        // These file and exact-ID directory providers own their internal
-        // group protocols. Drain every scheduled membership after rejection.
+        // File providers own their internal group protocols. Drain every
+        // scheduled membership after rejection.
         Geom::Setup::PrepareGroups(mpi, batch.members, [&](Reader *r)
                                    { r->ReadFile(meansOnly); }, "another domain rejected its checkpoint file");
         std::vector<uint64_t> hashes;
         // Nonmembers contribute zero. A failed warm check is local to its
         // own slot. Pressure slots carry the expected member count, and the
-        // final entry selects the reduction backend on every control rank.
+        // final entries select midpoint preparation and reduction backend
+        // on every control rank, including ranks with no local domains.
+        const auto middleSlot = 2 * count;
         std::vector<int> policy;
         MPI::LocalStage(mpi, [&]
                         {
             hashes.resize(2 * count);
-            policy.resize(2 * count + 1);
+            policy.resize(middleSlot + 2);
             for (auto *r : batch.members)
             {
                 const auto i = r->slot;
@@ -670,16 +671,27 @@ namespace DNDS::Cauchy
                 policy[i] = !r->CompatibleWarm();
                 r->PrepareGauge(meansOnly);
                 policy[count + i] = r->observe ? r->mpi.size : 0;
+                if (r->state.timeStepper)
+                    policy[middleSlot] |= DomainInitialization::RequiresMiddle(*r->state.timeStepper, r->fv.Settings());
                 policy.back() |= r->fv.Settings().execution.nonlinearReduction == "nccl";
             } }, "another domain rejected its checkpoint schema");
         MPI::AllreduceInPlace<MPI::Reduction::BitXor>(MPI::ContiguousView<uint64_t>{hashes.data(), hashes.size()}, mpi.comm);
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{policy.data(), policy.size()}, mpi.comm);
+        std::vector<std::optional<Geom::Setup::IdRowInput>> directories;
         MPI::LocalStage(mpi, [&]
                         {
+            directories.resize(2 * count);
             for (const auto *r : batch.members)
-                r->ValidateHashes({hashes[2 * r->slot], hashes[2 * r->slot + 1]}); });
-        Geom::Setup::PrepareGroups(mpi, batch.members, [](Reader *r)
-                                   { r->BuildRoutes(); }, "another domain rejected its checkpoint IDs");
+            {
+                r->ValidateHashes({hashes[2 * r->slot], hashes[2 * r->slot + 1]});
+                r->DescribeRoutes(directories);
+            } });
+        auto routes = Geom::Setup::BuildIdRows(mpi, control, directories);
+        for (auto *r : batch.members)
+        {
+            r->route = std::move(routes[2 * r->slot]);
+            r->leafRoute = std::move(routes[2 * r->slot + 1]);
+        }
 
         // Activity, face statistics and old mesh records have variable width.
         // Reuse the grouped geometry exchange with the exact ID permutation.
@@ -697,7 +709,7 @@ namespace DNDS::Cauchy
         ExchangeFieldRound(*control, rank, Runtime::FixedBindingBatch::Prepare(mpi, requests));
 
         std::optional<PackedSums> sums;
-        const bool gauges = std::any_of(policy.begin() + count, policy.end() - 1, [](int n)
+        const bool gauges = std::any_of(policy.begin() + count, policy.begin() + middleSlot, [](int n)
                                         { return n > 0; });
         if (gauges)
         {
@@ -722,19 +734,23 @@ namespace DNDS::Cauchy
         if (gauges)
             PackedSums::CombineBatch(*control, sums ? &*sums : nullptr, rank, contributions);
         Records result;
+        std::vector<DomainInitialization::Input> stages;
         MPI::LocalStage(mpi, [&]
                         {
             result.resize(count);
             for (auto *r : batch.members)
-                r->Finish(rank, sums ? &*sums : nullptr); }, "another domain rejected its checkpoint values");
+            {
+                r->Finish(rank, sums ? &*sums : nullptr);
+                auto &input = *r->checkpoint;
+                if (input.stepper && DomainInitialization::RequiresMiddle(*input.stepper, r->fv.Settings()))
+                    stages.push_back({r->slot, r->domain, {}, nullptr,
+                                      DomainInitialization::DetachedMiddle{*input.stepper, input.middle}});
+            } }, "another domain rejected its checkpoint values");
 
-        // DITR midpoint solver setup is a separate provider. Construct it
-        // only after all trial means and history have been admitted.
-        Geom::Setup::PrepareGroups(mpi, batch.members, [](Reader *r)
-                                   {
-            auto &input = *r->checkpoint;
-            if (input.stepper)
-                input.middle = DomainInitialization::PrepareMiddle(r->domain, *input.stepper, r->fv.Settings()); }, "another domain rejected its restored time stages");
+        // Join the setup controller only after all means and history have
+        // been admitted. The candidate owns both the stepper and its binding.
+        if (policy[middleSlot])
+            DomainInitialization::BindImplicit(control, rank, stages, count);
         for (auto *r : batch.members)
             result[r->slot] = std::move(r->checkpoint);
         return result;

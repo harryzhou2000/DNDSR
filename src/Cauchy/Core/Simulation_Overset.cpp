@@ -410,6 +410,10 @@ namespace DNDS::Cauchy
                             present.push_back(fields[k]);
                     }
                     const auto received = plan.CopyCompatibleBatch(present);
+                    // These candidates are private through this admission.
+                    // A bad row in one FG must reject the entire replacement
+                    // before anyone enters the next coupling provider.
+                    _placement.ControlContext()->LocalStage([&] {
                     size_t item=0, cursor=0;
                     for (size_t d=0; d<ids.size(); ++d)
                     {
@@ -431,9 +435,11 @@ namespace DNDS::Cauchy
                         }
                         const auto *previous=fields.at(item++).width ? &received.at(cursor++) : nullptr;
                         if (next)
-                            next->Discretization().RestoreReconstructionGuess(*next->_state.reconstruction,*warm[d],
-                                previous ? OptionalRef<const Array>(*previous) : OptionalRef<const Array>{});
+                            next->Discretization().RestoreLocalReconstructionGuess(*next->_state.reconstruction,*warm[d],
+                                previous ? OptionalRef<const Array>(*previous) : OptionalRef<const Array>{},next->_execution.ComputeStream());
                     }
+                    DNDS_check_throw_info(item==fields.size() && cursor==received.size(), "unused warm-start fields");
+                    }, "overset warm-start restoration failed on another rank");
                 } }, transfer);
                           for (auto &next : replacement)
                               if (next)

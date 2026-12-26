@@ -6,8 +6,9 @@ namespace DNDS::Cauchy
 {
     FiniteVolume::PositivityWorkspace::PositivityWorkspace(std::shared_ptr<const Data> owner,
                                                            const EquationDofs &prototype,
-                                                           std::optional<Physics::Chemistry::ChemicalWorkerPool> workers)
-        : state(std::make_shared<State>(std::move(owner), prototype, std::move(workers))) {}
+                                                           std::optional<Physics::Chemistry::ChemicalWorkerPool> workers,
+                                                           bool bindGlobalStatistics)
+        : state(std::make_shared<State>(std::move(owner), prototype, std::move(workers), bindGlobalStatistics)) {}
 
     std::pair<index, real> FiniteVolume::PositivityWorkspace::LocalStatistics() const
     {
@@ -38,6 +39,7 @@ namespace DNDS::Cauchy
             if (data.pending)
                 (void)LocalStatistics();
             const auto &storage = *data.device;
+            DNDS_check_throw_info(storage.countSum && storage.minimumValue, "modal PP global statistics were not prepared");
             const auto &lane = *storage.producer;
             auto engine = lane.LockEngine();
             storage.countSum->Submit(engine, lane);

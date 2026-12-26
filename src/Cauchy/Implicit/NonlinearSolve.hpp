@@ -31,6 +31,9 @@ namespace DNDS::Cauchy
     {
         friend struct NonlinearSolveGroup;
         friend class Simulation;
+        friend class OutputCoordinator;
+        /// Borrow the cursor only during the enclosing publication callback.
+        const NonlinearSolveState &PublishedState() const;
         /// Prepare writes only the detached controller record. Publish is
         /// used exclusively after all replacements pass common admission.
         void PrepareRebind(NonlinearSession &replacement) const;

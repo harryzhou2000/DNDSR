@@ -3,9 +3,9 @@
 #include "Cauchy/IO/BoundaryOutputPlan.hpp"
 #include "Cauchy/Core/Domain.hpp"
 #include "Cauchy/Core/DomainInitialization.hpp"
-#include "Geom/Setup/PreparationBatch.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
+#include <algorithm>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
@@ -481,55 +481,28 @@ namespace DNDS::Cauchy
 
     bool DomainInitialization::BindStatistics(const MPIInfo &control, const std::vector<Input> &local)
     {
-        // Only a surface consumer needs the file-order mesh provider.
-        // Volume-only recorders never enter a domain communicator.
-        int needed = 0;
-        for (const auto &input : local)
-        {
-            const auto &settings = input.domain.Discretization().Settings().statistics;
-            if (settings.enabled)
-                needed = std::max(needed, settings.boundary ? 2 : 1);
-        }
-        needed = MPI::AllreduceValue<MPI::Reduction::Max>(needed, control.comm);
-        if (!needed)
+        // Even a rank without a local recorder must join a subsequent
+        // migration batch. All face samples use owned-parent FV order.
+        const bool needed = std::any_of(local.begin(), local.end(), [](const Input &input)
+                                        { return input.domain.Discretization().Settings().statistics.enabled; });
+        if (!MPI::AllreduceValue<MPI::Reduction::Max>(int(needed), control.comm))
             return false;
-
-        std::vector<size_t> selected;
-        std::vector<std::shared_ptr<const BoundaryOutputGeometry>> surfaces;
         MPI::LocalStage(control, [&]
                         {
-            surfaces.resize(local.size());
-            for (size_t i = 0; i < local.size(); ++i)
+            for (const auto &input : local)
             {
-                const auto &domain = local[i].domain;
-                const auto &settings = domain.Discretization().Settings().statistics;
-                if (!settings.enabled)
-                    continue;
-                settings.Validate(domain._timeSettings.steady);
-                if (settings.boundary)
-                    selected.push_back(i);
-            } }, "invalid statistics settings on another rank");
-        if (needed == 2)
-            Geom::Setup::PrepareGroups(control, selected, [&](size_t i)
-                                       {
-                const auto start = MPI_Wtime();
-                surfaces[i] = local[i].domain.Discretization().PrepareBoundaryObservation();
-                if (local[i].seconds)
-                    *local[i].seconds += MPI_Wtime() - start; }, "boundary statistics geometry failed on another group");
-        MPI::LocalStage(control, [&]
-                        {
-            for (size_t i = 0; i < local.size(); ++i)
-            {
-                const auto &input = local[i];
                 auto &domain = input.domain;
                 const auto &fv = domain.Discretization();
-                if (!fv.Settings().statistics.enabled)
+                const auto &settings = fv.Settings().statistics;
+                if (!settings.enabled)
                     continue;
                 const auto start = MPI_Wtime();
-                domain._statistics = std::make_shared<TemporalStatistics>(fv, domain._state.accepted.ComponentNumber(), surfaces[i]);
+                settings.Validate(domain._timeSettings.steady);
+                const auto rows = settings.boundary ? fv.PrepareBoundarySamples() : nullptr;
+                domain._statistics = std::make_shared<TemporalStatistics>(fv, domain._state.accepted.ComponentNumber(), rows);
                 if (input.seconds)
                     *input.seconds += MPI_Wtime() - start;
-            } }, "statistics allocation failed on another rank");
+            } }, "statistics setup failed on another rank");
         return true;
     }
 

@@ -494,6 +494,12 @@ namespace DNDS::Cauchy
         void RestoreReconstructionGuess(ReconstructionState &state, const EquationDofs &guess,
                                         OptionalRef<const Runtime::Array<real>> limitedVRHistory = {},
                                         std::optional<Runtime::ExecutionStream> stream = {}) const;
+        /// Restore a private trial or replacement. The controller owns
+        /// failure agreement before publishing any of the new states.
+        /// All inputs must be ready on the supplied producer stream.
+        void RestoreLocalReconstructionGuess(ReconstructionState &state, const EquationDofs &guess,
+                                             OptionalRef<const Runtime::Array<real>> limitedVRHistory,
+                                             const Runtime::ExecutionStream &stream) const;
         /// Copy one complete durable polynomial publication, including the
         /// finalized limiter/PP coefficients and LVR history. Used when a new
         /// DITR midpoint starts from the accepted endpoint publication while
@@ -1034,6 +1040,9 @@ namespace DNDS::Cauchy
         /// The controller admits ordered identities before combining boundary
         /// parents. Only the FV owner writes the unpublished shield columns.
         static void TransferAdmittedBoundaryPackets(Detail::BoundaryPacketBatch &);
+        /// Rank-local FV rows for accepted-step samples. No extraction or file ownership.
+        std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundarySamples() const;
+        /// File provider. Resolves file ordering only for visualization consumers.
         std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryObservation() const;
         /// A null cell destination skips volume evaluation and transfer, including on CUDA.
         void CaptureHostFields(const EquationDofs &, const Workspace &, bool capture,
@@ -1113,6 +1122,7 @@ namespace DNDS::Cauchy
         /// @see docs/architecture/CauchyDispatch.md (CUDA flux Jacobian).
         void PrepareDeviceJacobian(const EquationDofs &, const AuxiliaryValues &, const Runtime::Array<real> &inversePseudoTime,
                                    LinearProblemContext &, JacobianPreparation, real time, const JacobianContext &) const;
+        void MarkRestoredGuess(ReconstructionState &) const;
         ReconstructionRestore ReserveReconstructionRestoreImpl(ReconstructionState &state, const EquationDofs &guess,
                                                                OptionalRef<const Runtime::Array<real>> limitedVRHistory,
                                                                std::shared_ptr<ReconstructionState> retained, bool collectiveChecks = true,

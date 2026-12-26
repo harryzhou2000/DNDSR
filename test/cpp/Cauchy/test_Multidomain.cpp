@@ -53,7 +53,7 @@ namespace
     std::atomic<bool> countingNorms{false};
     std::atomic<int> blockingNormVotes{0}, postedNormVotes{0};
     MPI_Comm scaleControl = MPI_COMM_NULL;
-    int scaleRounds = 0, scaleRoutes = 0;
+    int scaleRounds = 0, scaleRoutes = 0, scaleGroupVotes = 0;
     std::atomic<bool> countingRefresh{false};
     std::atomic<int> refreshBroadcasts{0};
     std::atomic<bool> countingPlacement{false};
@@ -88,6 +88,8 @@ extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype 
 #endif
     if (countingNorms)
         ++blockingNormVotes;
+    if (scaleControl != MPI_COMM_NULL && comm != scaleControl)
+        ++scaleGroupVotes;
     return PMPI_Allreduce(in, out, count, type, op, comm);
 }
 
@@ -125,9 +127,7 @@ TEST_CASE("Unstructured FV metrics bind every halo once and smooth by common dep
     C::DomainPlacement placement(mpi.comm, groups);
     C::RankExecution rank(R::Device::Host(), 0, true);
     C::DomainSettings settings;
-    settings.numerics.reconstruction = "constant";
     settings.numerics.limiter = "none";
-    settings.implicit.collectiveChecks = true;
     const auto equation = C::EquationSystem::Resolve(settings.equation);
     std::vector<std::optional<Preparation::Input>> inputs(groups.size());
     std::vector<std::optional<C::FiniteVolume>> reference(groups.size());
@@ -136,6 +136,10 @@ TEST_CASE("Unstructured FV metrics bind every halo once and smooth by common dep
         const DNDS::MPIInfo group(placement.Context(i)->Communicator());
         auto mesh = CauchyTest::PeriodicQuads(group, 3, 1, 1. / 6);
         settings.implicit.nIterCellSmoothScale = passes[i];
+        // Both checked and local policies must avoid subgroup votes.
+        // Include one variational slot in the common setup round.
+        settings.implicit.collectiveChecks = i != 2;
+        settings.numerics.reconstruction = i == 2 ? "variational" : "constant";
         reference[i].emplace(mesh, settings, equation);
         inputs[i].emplace(Preparation::Input{C::PreparedDomainGeometry(mesh), settings, equation, {}, {}});
     }
@@ -148,11 +152,12 @@ TEST_CASE("Unstructured FV metrics bind every halo once and smooth by common dep
             ++invalid[0]->settings.implicit.nIterCellSmoothScale;
         CHECK_THROWS(Preparation::Build(*placement.ControlContext(), rank, std::move(invalid)));
     }
-    scaleRounds = scaleRoutes = 0;
+    scaleRounds = scaleRoutes = scaleGroupVotes = 0;
     scaleControl = placement.Control();
     auto plans = Preparation::Build(*placement.ControlContext(), rank, std::move(inputs));
     scaleControl = MPI_COMM_NULL;
     CHECK(scaleRounds == 4);
+    CHECK(scaleGroupVotes == 0);
     CHECK(scaleRoutes == int(placement.LocalDomains().size()));
     REQUIRE(plans.size() == reference.size());
     for (size_t i = 0; i < plans.size(); ++i)
@@ -162,6 +167,9 @@ TEST_CASE("Unstructured FV metrics bind every halo once and smooth by common dep
             continue;
         const auto &actual = plans[i]->Metrics();
         const auto &expected = reference[i]->Metrics();
+        CHECK(actual.Communication()->ChecksCollectivePreflight() == (i != 2));
+        if (const auto source = actual.MeshOwner()->PreparationCommunication())
+            CHECK(source->SharesResource(*actual.Communication()));
         CHECK(actual.CellSmoothScaleIterations() == passes[i]);
         CHECK(actual.HaloRoute().SendRows() == expected.HaloRoute().SendRows());
         CHECK(actual.HaloRoute().ReceiveRows() == expected.HaloRoute().ReceiveRows());
@@ -571,6 +579,51 @@ TEST_CASE("Multi-domain BDF2 restart reserves every domain and redistributes by 
         RemoveCheckpoint(path);
     }
 }
+TEST_CASE("Restored DITR midpoints require no per-domain solver broadcasts")
+{
+    auto groups = Domains(false);
+    // Rank zero belongs to both slots. At np >= 4 the remaining ranks
+    // outside the first two must still join midpoint setup on control.
+    if (mpi.size >= 2)
+        groups[0]["ranks"] = {1, 0};
+    groups[1]["ranks"] = {0};
+    const auto factory = [](I, const auto &, const auto &group)
+    { return CauchyTest::PeriodicQuads(group, 4, 10); };
+    std::optional<int> ioBroadcasts;
+    for (const std::string method : {"bdf1", "ditr"})
+    {
+        CAPTURE(method);
+        C::Json input{
+            {"domains", groups},
+            {"time", {{"method", method}}},
+            {"defaults",
+             {{"initialPrimitive", {1, .1, .2, .03, 1}},
+              {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}},
+              {"implicit", {{"iterations", 3}, {"rejectUnconvergedStages", false}}},
+              {"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}}}}}};
+        C::Simulation run(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, factory);
+        const auto path = CheckpointPath("midpoint-" + method);
+        REQUIRE(run.Advance(.001).accepted);
+        run.WriteCheckpoint(path, false);
+        REQUIRE(run.Advance(.001).accepted);
+        const auto next = TorusValues(run);
+
+        // Both archives have the same fields and no history. HDF5 and
+        // schema agreement are shared costs. Standalone solver setup here
+        // would add equation and controls broadcasts for each midpoint.
+        refreshBroadcasts = 0;
+        countingRefresh = true;
+        run.ReadCheckpoint(path);
+        countingRefresh = false;
+        if (!ioBroadcasts)
+            ioBroadcasts = refreshBroadcasts.load();
+        CHECK(refreshBroadcasts.load() == *ioBroadcasts);
+        REQUIRE(run.Advance(.001).accepted);
+        CHECK(TorusValues(run) == next);
+        RemoveCheckpoint(path);
+    }
+}
+
 TEST_CASE("DITR checkpoint donors admit all children and retry a rejected dislocated publication")
 {
     auto groups = Domains(true);
@@ -1291,6 +1344,66 @@ TEST_CASE("CFL and positivity use one placement schedule and preserve domain rep
     }
 }
 
+TEST_CASE("Detached warm endpoint fits share admission and preserve the original polynomial")
+{
+    if (mpi.size < 2)
+        return;
+    std::optional<std::pair<int, int>> counts;
+    for (int width : {2, 4})
+    {
+        auto domains = C::Json::array();
+        for (int i = 0; i < width; ++i)
+            domains.push_back({{"name", "fit" + std::to_string(i)},
+                               {"ranks", i % 2 == 0 ? C::Json::array({1, 0}) : C::Json::array({1})}});
+        C::Json input{
+            {"domains", domains}, {"time", {{"method", "ssprk3"}}}, {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}, {"initialPrimitive", {1., .2, .1, .05, 1.}}, {"implicit", {{"collectiveChecks", true}}}, {"numerics", {{"reconstruction", "variational"}, {"flux", "rusanov"}, {"limiter", "none"}, {"positivity", true}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}}}}}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &group)
+                          { return CFVTest::CartesianHexes(group, 3); });
+        C::RankExecution rank(R::Device::Host(), 0, true);
+        C::SpatialBatch batch(run.Placement().ControlContext(), rank, run.Placement(), config, std::vector<I>(width, 5));
+        std::vector<std::shared_ptr<C::FiniteVolume::ReconstructionState>> records(width);
+        std::vector<std::shared_ptr<C::FiniteVolume::Workspace>> work(width);
+        std::vector<std::optional<C::EquationDofs>> scratch(width);
+        std::vector<C::EndpointInput> requests;
+        std::vector<uint64_t> epochs(width);
+        for (auto i : run.Placement().LocalDomains())
+        {
+            auto &d = run.GetDomain(i);
+            const auto &fv = d.Discretization();
+            records[i] = fv.BuildReconstructionState(d.Dofs());
+            work[i] = fv.BuildWorkspace(d.Dofs());
+            scratch[i].emplace(d.Dofs().Clone());
+            const auto &guess = fv.ReconstructionGuess(*records[i]);
+            if (i % 2 == 0)
+                fv.RestoreReconstructionGuess(*records[i], guess.Clone());
+            epochs[i] = guess.CoupledField().Owned().Version();
+            requests.push_back({{fv, d.Dofs(), *records[i], *work[i], 0}, *scratch[i], i % 2 != 0, size_t(i)});
+        }
+        auto invalid = requests;
+        if (mpi.rank == 0)
+            invalid.front().slot = width;
+        CHECK_THROWS_AS(batch.ObserveBoundaries(invalid, true), std::exception);
+        blockingNormVotes = postedNormVotes = 0;
+        countingNorms = true;
+        batch.ObserveBoundaries(requests, true);
+        countingNorms = false;
+        const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+        if (!counts)
+            counts = calls;
+        CHECK(calls == *counts);
+        for (const auto &r : requests)
+        {
+            const auto &in = r.input;
+            CHECK(in.plan.ReconstructionGuess(in.reconstruction).CoupledField().Owned().Version() == epochs[r.slot]);
+            if (r.finalized)
+                CHECK_NOTHROW(in.plan.AcquireFinalizedReconstruction(in.reconstruction));
+            else
+                CHECK_THROWS_AS(in.plan.AcquireFinalizedReconstruction(in.reconstruction), std::exception);
+        }
+    }
+}
+
 TEST_CASE("Accepted history refreshes an entire stale slot and ignores logical nonmembers")
 {
     if (mpi.size < 2)
@@ -1579,6 +1692,54 @@ TEST_CASE("Independent FAS resolves GMRES scaling and positivity per smoother le
     CHECK(measure(true, false, true, false) == base + 1);
     CHECK(measure(true, false, true, true) == base + 3);
     CHECK(measure(true, true, false, true) == base + 5);
+}
+
+TEST_CASE("Checked DITR midpoint and exact retry admit all polynomial domains together")
+{
+    const auto factory = [](I, const auto &, const DNDS::MPIInfo &group)
+    { return CauchyTest::PeriodicQuads(group, 4, 10); };
+    std::optional<std::pair<int, int>> expected;
+    for (int width : {2, 4})
+    {
+        CAPTURE(width);
+        auto domains = Domains(false);
+        if (mpi.size > 1)
+        {
+            domains[0]["ranks"] = {1, 0};
+            domains[1]["ranks"] = {1};
+        }
+        for (int i = 2; i < width; ++i)
+        {
+            auto entry = domains[i % 2];
+            entry["name"] = "repeat" + std::to_string(i);
+            domains.push_back(entry);
+        }
+        const C::Json input{
+            {"domains", domains}, {"time", {{"method", "ditr"}, {"exactReconstructionRollback", true}}}, {"linearCoupling", "perDomain"}, {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"numerics", {{"reconstruction", "variational"}, {"flux", "rusanov"}, {"limiter", "none"}, {"reconstructionIterations", 1}, {"cfv", {{"maxOrder", 2}, {"intOrder", 3}}}}}, {"implicit", {{"collectiveChecks", true}, {"iterations", 2}, {"minIterations", 2}, {"rejectUnconvergedStages", false}, {"requireConvergedReconstruction", false}}}}}};
+        C::Simulation run(C::SimulationConfig::ResolveCollective(input, mpi.comm), mpi.comm, factory);
+        REQUIRE(run.Advance(.0001).accepted);
+        // Deny the accepted writer on one member after all correction work.
+        // The next attempt must restore the original modal guess.
+        std::optional<R::Array<double>::ReadLease> held;
+        if (run.Placement().DomainRank(1) == 0)
+            held.emplace(run.GetDomain(1).Dofs().CoupledField().Owned().Read());
+        CHECK_THROWS((void)run.Advance(.0001));
+        REQUIRE(run.Step() == 1);
+        held.reset();
+        blockingNormVotes = postedNormVotes = 0;
+        countingNorms = true;
+        const auto accepted = run.Advance(.0001);
+        countingNorms = false;
+        REQUIRE(accepted.accepted);
+        const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+        if (!expected)
+            expected = calls;
+        CHECK(calls.first == expected->first);
+        CHECK(calls.second == expected->second);
+        for (auto i : run.Placement().LocalDomains())
+            if (i >= 2)
+                CHECK(Values(run.GetDomain(i)) == Values(run.GetDomain(i % 2)));
+    }
 }
 
 TEST_CASE("Independent implicit solves keep collective counts fixed across domain widths")

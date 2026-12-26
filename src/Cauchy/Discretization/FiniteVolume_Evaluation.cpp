@@ -3,6 +3,7 @@
 #include "Cauchy/Discretization/FiniteVolume.hpp"
 #include "Cauchy/Discretization/SpatialPublication.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
+#include "Cauchy/Discretization/SpatialPreparation.hpp"
 #include "Cauchy/Core/DomainPlacement.hpp"
 #include "Cauchy/Implicit/NonlinearNormSum.hpp"
 #include "Cauchy/Implicit/IterationChecks.hpp"
@@ -228,10 +229,10 @@ namespace DNDS::Cauchy
                                        Workspace &work, DomainExecutionContext &context, real time) const
     {
         const bool valid = Reductions().Value<R::Reduction::Min>(int(reconstruction.FinalizedCurrent())) != 0;
-        SpatialBatch(*context.Rank(), *this).ObserveBoundaries({{{*this, state, reconstruction, work, time}, scratch, valid}});
+        SpatialBatch(*context.Rank(), *this).ObserveBoundaries({{{*this, state, reconstruction, work, time}, scratch, valid}}, !valid);
     }
 
-    void SpatialBatch::ObserveBoundaries(const std::vector<EndpointInput> &inputs)
+    void SpatialBatch::ObserveBoundaries(const std::vector<EndpointInput> &inputs, bool prepareWarm)
     {
         const TimelineScope timeline("Cauchy/FV/EndpointFlux");
         // Keep the previously reported solver diagnostics across an endpoint
@@ -246,7 +247,6 @@ namespace DNDS::Cauchy
             decltype(work.directPPLimited) limited = work.directPPLimited;
             decltype(work.directPPMinimum) minimum = work.directPPMinimum;
             decltype(work.positivity) positivity = work.positivity;
-            std::shared_ptr<FiniteVolume::ReconstructionState> detached;
             explicit Saved(FiniteVolume::Workspace &w) : work(w) {}
             ~Saved()
             {
@@ -261,28 +261,59 @@ namespace DNDS::Cauchy
         };
         std::vector<std::unique_ptr<Saved>> saved;
         std::vector<Request> requests;
+        std::vector<std::shared_ptr<FiniteVolume::ReconstructionState>> detached;
         try
         {
-            for (const auto &entry : inputs)
+            const auto prepareRequests = [&](std::vector<FiniteVolume::ReconstructionRestore> &restores)
             {
-                const auto &in = entry.input;
-                auto &work = in.work;
-                auto &guard = *saved.emplace_back(std::make_unique<Saved>(work));
-                work.physicalLoads.reset();
-                // A restored warm guess can predate limiter publication. Keep
-                // that reconstruction and its positivity decisions private.
-                if (!entry.finalized)
+                for (const auto &entry : inputs)
                 {
-                    guard.detached = in.plan.BuildReconstructionState(in.state);
-                    in.plan.RestoreReconstructionGuess(*guard.detached, in.reconstruction.WarmValues(), {}, _rank.Compute());
-                    if (guard.positivity)
-                        work.positivity = std::make_shared<FiniteVolume::PositivityWorkspace>(in.plan._data, in.state, work.workers);
+                    const auto &in = entry.input;
+                    auto &work = in.work;
+                    auto &guard = *saved.emplace_back(std::make_unique<Saved>(work));
+                    work.physicalLoads.reset();
+                    if (!entry.finalized)
+                    {
+                        // A warm guess can predate limiter publication. Keep
+                        // both the coefficients and PP decisions private.
+                        auto &state = detached.at(entry.slot);
+                        std::optional<R::ExecutionStream> lane;
+                        if (in.plan.Device() != R::Device::Host())
+                            lane = _rank.Compute();
+                        restores.push_back(in.plan.ReserveReconstructionRestore(state, in.reconstruction.WarmValues(), {}, false, lane));
+                        if (guard.positivity)
+                            work.positivity = std::make_shared<FiniteVolume::PositivityWorkspace>(in.plan._data, in.state, work.workers, false);
+                    }
+                    auto &reconstruction = entry.finalized ? in.reconstruction : *detached.at(entry.slot);
+                    requests.push_back({{in.plan, in.state, reconstruction, work, in.time}, std::ref(entry.scratch)});
+                    requests.back().purpose = entry.finalized ? FiniteVolume::SpatialPurpose::Observe
+                                                              : FiniteVolume::SpatialPurpose::FinalizeForObservation;
                 }
-                requests.push_back({{in.plan, in.state, guard.detached ? *guard.detached : in.reconstruction, work, in.time},
-                                    std::ref(entry.scratch)});
-                requests.back().purpose = entry.finalized ? FiniteVolume::SpatialPurpose::Observe
-                                                          : FiniteVolume::SpatialPurpose::FinalizeForObservation;
+            };
+            std::vector<FiniteVolume::ReconstructionRestore> restores;
+            if (prepareWarm)
+            {
+                const MPIInfo control(ControlCommunicator());
+                std::vector<std::optional<SpatialPreparation::Reconstruction>> slots;
+                MPI::LocalStage(control, [&]
+                                {
+                    slots.resize(SlotCount());
+                    for (const auto &entry : inputs)
+                        if (!entry.finalized)
+                        {
+                            auto &slot = slots.at(entry.slot);
+                            DNDS_check_throw_info(!slot, "repeated warm endpoint reconstruction slot");
+                            slot.emplace(SpatialPreparation::Reconstruction{entry.input.plan, entry.input.state});
+                        } });
+                detached = SpatialPreparation::Reconstruct(control, slots);
+                // Admit all reservations before copying any coefficients.
+                MPI::LocalStage(control, [&]
+                                { prepareRequests(restores); }, "warm endpoint preparation failed on another rank");
+                MPI::LocalStage(control, [&]
+                                { for (auto &restore : restores) restore.Commit(); }, "warm endpoint copy failed on another rank");
             }
+            else
+                prepareRequests(restores);
             Run({*_control, *_transfers}, _rank.Engine(), _rank.Compute(), _rank.Communication(), requests, 0, _orders, false, this);
         }
         catch (...)
@@ -1042,6 +1073,11 @@ namespace DNDS::Cauchy
             else
                 control.LocalStage([&]
                                    { halos.Check(); });
+            // A direct call can reuse a workspace prepared in a group.
+            // The session lease and validation above precede the first
+            // standalone bind. Coordinated sweeps use packed sums only.
+            if (!batch && sweepCount > 0)
+                SpatialPreparation::BindStandaloneNorm(frames.front()->work);
             for (auto &f : frames)
                 if (f->NeedsHostTrace())
                 {

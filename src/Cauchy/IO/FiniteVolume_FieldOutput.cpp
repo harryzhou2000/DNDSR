@@ -13,19 +13,52 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
 
+    namespace
+    {
+        R::Array<BoundaryOutputRow> SampleRows(const std::vector<BoundaryOutputRow> &source, bool cartesian)
+        {
+            R::Array<BoundaryOutputRow> result(R::RowLayout::Dense(index(source.size()), 1));
+            auto write = result.Write();
+            const auto rows = write.View<R::FixedRows<1>>();
+            for (index i = 0; i < index(source.size()); ++i)
+            {
+                rows(i, 0) = source[i];
+                // Cartesian VR uses a constant normal without a face quadrature table.
+                if (cartesian)
+                    rows(i, 0).centerNormal = true;
+            }
+            return result;
+        }
+    }
+
+    std::shared_ptr<const BoundaryOutputGeometry> FiniteVolume::PrepareBoundarySamples() const
+    {
+        Metrics().Validate();
+        std::lock_guard<std::mutex> lock(_data->boundaryOutputMutex.mutex);
+        auto &cache = _data->boundaryOutputGeometry;
+        if (cache)
+            return cache;
+        auto plan = std::make_shared<BoundaryOutputGeometry>();
+        plan->rows = SampleRows(_data->boundaryOutputRows, Metrics().IsCartesian());
+        if (Device() != R::Device::Host())
+        {
+            plan->deviceRows.emplace(plan->rows.To(Device()));
+            plan->deviceRows->SetName("Cauchy/statistics/boundaryRows", DNDS_ALLOCATION_SITE());
+        }
+        cache = std::move(plan);
+        return cache;
+    }
+
     std::shared_ptr<const BoundaryOutputGeometry> FiniteVolume::Data::PrepareBoundaryOutput() const
     {
         metrics.Validate();
         std::lock_guard<std::mutex> lock(boundaryOutputMutex.mutex);
-        if (boundaryOutputGeometry)
+        if (boundaryOutputGeometry && boundaryOutputGeometry->HasFileLayout())
             return boundaryOutputGeometry;
         const auto publish = [&](BoundaryOutputGeometry plan)
         {
-            if (settings.statistics.enabled && settings.statistics.boundary && metrics.Device() != R::Device::Host())
-            {
-                plan.deviceRows.emplace(plan.rows.To(metrics.Device()));
-                plan.deviceRows->SetName("Cauchy/statistics/boundaryRows", DNDS_ALLOCATION_SITE());
-            }
+            if (boundaryOutputGeometry)
+                plan.deviceRows = boundaryOutputGeometry->deviceRows;
             boundaryOutputGeometry = std::make_shared<const BoundaryOutputGeometry>(std::move(plan));
             return boundaryOutputGeometry;
         };
@@ -52,19 +85,26 @@ namespace DNDS::Cauchy
         std::vector<int> zones;
         std::vector<int> used(zoneIds.size(), 0);
         bool remote = false;
-        index ownedFaces = 0;
+        index globalFaces = 0;
         MPI::LocalStage(mpi, [&]
                         {
-            byFace.reserve(boundaryOutputRows.size());
-            for (index row = 0; row < index(boundaryOutputRows.size()); ++row)
-                byFace.emplace(boundaryOutputRows[row].face, row);
             const auto volumeState = mesh->CurrentNativeState();
             const auto identifiers = volumeState->ReadOriginalEntityIds(Geom::EntityKind::Bnd);
             DNDS_check_throw_info(identifiers, "volume mesh lacks persistent boundary IDs");
             auto native = volumeState->Snapshot(R::Device::Host()).AcquireRead();
             const auto source = native.HostView();
             const auto faceSpace = volumeState->Entities(Geom::EntityKind::Face);
-            ownedFaces = faceSpace.NumOwned();
+            // Face, boundary record and FV parent ownership can all differ
+            // after a recut. Only the parent cell owner has the flux row.
+            // The current global face number identifies that row even when
+            // its face is a ghost there. No global-size array is allocated.
+            const auto faceNumbers = faceSpace.ReadNumbering();
+            const auto parents = Geom::MeshAdjacencyRead::Current(*mesh, Geom::Adj::Bnd2Cell, mesh->CurrentNativeRequirements());
+            globalFaces = faceSpace.NumGlobal();
+            byFace.reserve(boundaryOutputRows.size());
+            for (index row = 0; row < index(boundaryOutputRows.size()); ++row)
+                DNDS_check_throw_info(byFace.emplace(faceNumbers.LocalToGlobal(boundaryOutputRows[row].face), row).second,
+                                      "duplicate numerical boundary face");
             std::unordered_map<index, index> sourceRows;
             sourceRows.reserve(mesh->NumBnd());
             for (index iBnd = 0; iBnd < mesh->NumBnd(); ++iBnd)
@@ -82,10 +122,10 @@ namespace DNDS::Cauchy
                 const auto faces = source.BoundaryFaces(sourceBnd);
                 DNDS_check_throw_info(faces.size() == 1 && faces[0] >= 0 && faces[0] < faceSpace.NumLocal(),
                                       "boundary output requires the physical face in the mesh closure");
-                const auto global = faceSpace.LocalToGlobal(faces[0]);
-                const int owner = faceSpace.Owner(global);
+                const auto global = faceNumbers.LocalToGlobal(faces[0]);
+                const int owner = parents.Target().Owner(parents.ReadEntry(sourceBnd, 0).global);
                 const int zone = source.GetBndZone(sourceBnd);
-                requests.push_back({owner, faceSpace.OwnerLocalRow(global), iRow});
+                requests.push_back({owner, global, iRow});
                 remote = remote || owner != mpi.rank;
                 zones.push_back(zone);
                 used.at(zoneSlots.at(zone)) = 1;
@@ -95,36 +135,48 @@ namespace DNDS::Cauchy
         if (routeRequired)
         {
             auto context = metrics.Communication();
-            R::RowTransferPlan discovery(context, ownedFaces, extracted->NumCell(), requests);
+            R::RowTransferPlan discovery(context, globalFaces, extracted->NumCell(), requests);
             std::vector<std::vector<index>> send;
             MPI::LocalStage(mpi, [&]
                             {
                 send = discovery.SendRows();
                 for (auto &peer : send)
                     for (auto &face : peer)
-                        face = byFace.at(face); });
+                    {
+                        auto found = byFace.find(face);
+                        DNDS_check_throw_info(found != byFace.end(), "missing numerical boundary face on the parent owner");
+                        face = found->second;
+                    } });
             route = R::RowTransferPlan::Known(context, index(boundaryOutputRows.size()), extracted->NumCell(),
                                               std::move(send), discovery.ReceiveRows());
         }
         R::Array<real> normals;
+        std::vector<index> fileToFV;
         MPI::LocalStage(mpi, [&]
                         {
-            const index count = route ? index(boundaryOutputRows.size()) : extracted->NumCell();
-            rows = R::Array<BoundaryOutputRow>(R::RowLayout::Dense(count, 1));
+            const index count = index(boundaryOutputRows.size());
+            DNDS_check_throw_info(route || count == extracted->NumCell(), "inconsistent local boundary counts");
+            rows = boundaryOutputGeometry ? boundaryOutputGeometry->rows : SampleRows(boundaryOutputRows, false);
             normals = R::Array<real>(R::RowLayout::Dense(count, 3));
-            auto writeRows = rows.Write();
             auto writeNormals = normals.Write();
-            const auto faceOutput = writeRows.View<R::FixedRows<1>>();
             const auto normalOutput = writeNormals.View<R::FixedRows<3>>();
+            if (!route)
+                fileToFV.resize(size_t(count));
+            bool permuted = false;
             for (index iRow = 0; iRow < count; ++iRow)
             {
-                const auto &row = boundaryOutputRows.at(route ? iRow : byFace.at(requests[iRow].sourceRow));
+                const index sample = route ? iRow : byFace.at(requests[iRow].sourceRow);
+                const auto &row = boundaryOutputRows.at(sample);
                 DNDS_check_throw_info(row.cell < metrics.NumCell() && (route || row.zone == zones[iRow]),
                                       "boundary output ancestry and face routing disagree");
-                faceOutput(iRow, 0) = row;
+                if (!route)
+                    fileToFV[iRow] = sample;
+                permuted |= sample != iRow;
                 for (int d = 0; d < 3; ++d)
                     normalOutput(iRow, d) = row.normal[d] * row.area;
-            } });
+            }
+            if (!permuted)
+                fileToFV.clear(); });
         MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<int>{used.data(), used.size()}, mpi.comm);
         std::vector<std::pair<int, std::string>> names;
         for (index iZone = 0; iZone < index(used.size()); ++iZone)
@@ -138,7 +190,13 @@ namespace DNDS::Cauchy
                 if (names.size() == begin)
                     names.emplace_back(zone, "");
             }
-        BoundaryOutputGeometry geometry{std::move(extracted), std::move(rows), std::move(route), {}, std::make_shared<const std::vector<int>>(std::move(zones)), std::make_shared<const std::vector<std::pair<int, std::string>>>(std::move(names))};
+        BoundaryOutputGeometry geometry;
+        geometry.mesh = std::move(extracted);
+        geometry.rows = std::move(rows);
+        geometry.route = std::move(route);
+        geometry.zones = std::make_shared<const std::vector<int>>(std::move(zones));
+        geometry.names = std::make_shared<const std::vector<std::pair<int, std::string>>>(std::move(names));
+        geometry.fileToFV = std::move(fileToFV);
         geometry.normals = geometry.InFileOrder(std::move(normals), metrics.Communication());
         return publish(std::move(geometry));
     }
@@ -250,7 +308,7 @@ namespace DNDS::Cauchy
     {
         const auto &equation = _data->equation;
         auto boundary = _data->boundaryOutputGeometry;
-        DNDS_check_throw_info(boundary, "visualization requires prepared boundary geometry");
+        DNDS_check_throw_info(boundary && boundary->HasFileLayout(), "visualization requires prepared boundary geometry");
         std::vector<std::string> names, fluxNames;
         std::optional<R::Array<real>> boundaryFluxes;
         R::Array<real> hostFields;

@@ -354,7 +354,8 @@ namespace DNDS::CFV
         static FiniteVolumePlan ConstructMetricsImpl(ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions,
                                                      const FiniteVolumePlan *, DerivedDataTransfer *);
         static std::shared_ptr<Detail::FiniteVolumeData> ConstructMetricsData(
-            ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions, const FiniteVolumePlan *, DerivedDataTransfer *, bool grouped);
+            ssp<Geom::UnstructuredMesh>, FiniteVolumeMetricOptions, const FiniteVolumePlan *, DerivedDataTransfer *,
+            std::shared_ptr<Runtime::CommunicationContext> admitted);
         FiniteVolumePlan PlacedReconstructionGeometry(Runtime::Device, Runtime::ExecutionContext,
                                                       bool full, bool centers, bool facePrefix, bool mirror) const;
 

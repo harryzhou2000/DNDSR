@@ -68,9 +68,9 @@ namespace DNDS::Cauchy
         /// trace provenance require agreement. Running moments are local.
         static void RecordStatistics(Simulation &, real previous);
         static void RecordStatistics(Domain &, real previous);
-        /// Capture all accepted slots before invoking any file writer.
-        /// Synchronous and asynchronous output share this preparation.
-        static std::vector<std::optional<PreparedVisualization>> CaptureVisualization(Simulation &, int, OutputStaging &);
+        /// Capture all slots before invoking any file writer. Internal
+        /// snapshots read the current implicit trial and omit accepted averages.
+        static std::vector<std::optional<PreparedVisualization>> CaptureVisualization(Simulation &, int, OutputStaging &, bool internal = false);
         static PreparedVisualization CaptureSingle(Domain &, int, OutputStaging &, bool internal);
         /// Standalone one-domain entry points use the same schedule.
         static void PrepareSingle(Domain &);

@@ -11,8 +11,8 @@ namespace DNDS::Cauchy
     struct BoundaryOutputGeometry
     {
         std::shared_ptr<Geom::UnstructuredMesh> mesh;
-        // Local fast path stores rows in file order. When ownership differs,
-        // store the compact FV rows and route their payloads to file order.
+        /// Numerical gather map in FV order. Statistics require only rows
+        /// and the optional CUDA mirror. File geometry is prepared lazily.
         Runtime::Array<BoundaryOutputRow> rows;
         std::optional<Runtime::RowTransferPlan> route;
         Runtime::Array<real> normals;
@@ -23,6 +23,11 @@ namespace DNDS::Cauchy
         std::shared_ptr<const Geom::NativeMeshOutput> patches;
         /// Reuse the immutable gather map on each accepted CUDA sample.
         std::optional<Runtime::Array<BoundaryOutputRow>> deviceRows;
+
+        /// Local file row to numerical row. Empty for identity order
+        /// and for remote file ownership, where route handles all rows.
+        std::vector<index> fileToFV;
+        bool HasFileLayout() const { return mesh || patches; }
 
         static BoundaryOutputGeometry FromActiveFaces(const PreparedDomainGeometry &,
                                                       const std::vector<BoundaryOutputRow> &,

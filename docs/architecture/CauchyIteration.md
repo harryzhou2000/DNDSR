@@ -165,7 +165,10 @@ endpoint, a stale cache on any member requests a refresh on the entire
 group. All requested groups enter one zero-sweep spatial batch. The
 observation borrows idle trial and step-start storage, preserving the
 accepted state, solver residual and reconstruction diagnostics. A warm-only
-restart may require separately finalized modes. Physical IBM loads have
+restart can require detached reconstruction buffers. All ranks enter their
+preparation together, including those with no warm slot of their own.
+The controller copies the warm guess and finalizes it for observation.
+Physical IBM loads have
 their own quadrature and single-domain cache.
 
 [Observation controller](../../src/Cauchy/Core/HistoryBatch.cpp) · [Output coordinator](../../src/Cauchy/IO/OutputCoordinator.cpp).
@@ -206,6 +209,9 @@ the iteration cap can make a session terminal with its convergence flag
 false. For DIRK a terminal observation can supply the stored stage rate.
 `PublishIteration` handles the connected-pressure projection when configured,
 the correction-boundary stop request and each session's iteration publication.
+The output controller reads the published cursors once the group is ready.
+An internal snapshot captures the trial before any pending redistribution.
+The controller drains outstanding file work before replacing the mesh.
 [Policy loop](../../src/Cauchy/Implicit/UpdatePolicy.cpp) · [Session and group operations](../../src/Cauchy/Implicit/NonlinearSolve.cpp) · [Correction callbacks](../../src/Cauchy/Implicit/NonlinearSolver.cpp).
 
 ## Independent implicit matrices

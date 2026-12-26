@@ -14,6 +14,7 @@
 #include "../CFV/ReconstructionFixture.hpp"
 #include "../Geom/InterfaceFixture.hpp"
 #include "Geom/IO/NativeMeshArchive.hpp"
+#include "Geom/Transition/NativeMeshTransition.hpp"
 #include "DNDS/Runtime/Array/ArrayIO.hpp"
 #include "DNDS/Serializer/SerializerH5.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
@@ -624,6 +625,89 @@ TEST_CASE("Accepted manifest reports separate boundary observations even on a no
     if (mpi.rank == 0)
         std::filesystem::remove_all(directory);
     MPI_Barrier(mpi.comm);
+}
+
+TEST_CASE("Internal visualization observes published groups across redistribution")
+{
+    // At np2 the groups are disjoint. At np4 rank zero has no domain and
+    // rank one belongs to both. The last group has its own history writer.
+    const std::vector<int> first{mpi.size >= 3 ? 1 : 0};
+    std::vector<int> second{mpi.size >= 2 ? 1 : 0};
+    if (mpi.size >= 3)
+        second.insert(second.begin(), 2);
+    int provided = MPI_THREAD_SINGLE;
+    MPI_Query_thread(&provided);
+    // The last case migrates a singleton before its first DITR correction.
+    // Excluded control ranks must still participate in the next observation.
+    struct Case
+    {
+        std::string method;
+        bool singleton;
+    };
+    for (const auto &run : {Case{"bdf1", false}, Case{"ditr", false}, Case{"ditr", true}})
+    {
+        if (run.singleton && mpi.size < 2)
+            continue;
+        INFO(run.method);
+        INFO(run.singleton);
+        const auto directory = Path("cauchy-internal-" + run.method + (run.singleton ? "-subset-" : "-"));
+        const bool async = run.method == "ditr" && !run.singleton && provided == MPI_THREAD_MULTIPLE;
+        C::Json input{
+            {"domains", C::Json::array({{{"name", "plain"}, {"ranks", first}},
+                                        {{"name", "integrated"}, {"ranks", second}, {"overrides", {{"boundaries", {{"7", {{"kind", "extrapolate"}, {"integrateFlux", true}}}}}}}}})},
+            {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}, {"initialPrimitive", {1., .2, .1, .05, 1.}}, {"numerics", {{"reconstruction", "gradient"}, {"flux", "rusanov"}}}, {"implicit", {{"iterations", 2}, {"minIterations", 2}, {"rejectUnconvergedStages", false}}}}},
+            {"time", {{"method", run.method}, {"dt", .001}, {"steps", 1}}},
+            {"output", {{"prefix", directory + "/run"}, {"asynchronous", async}, {"finalSnapshot", false}, {"visualizationSnapshots", C::Json::array({{{"step", 1}, {"stage", 0}, {"iteration", 1}}})}}}};
+        if (run.singleton)
+            input["domains"] = C::Json::array({{{"name", "plain"}, {"ranks", second}}});
+        const size_t count = run.singleton ? 1 : 2;
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation simulation(config, mpi.comm, [](DNDS::index, const auto &, const auto &group)
+                                 { return CFVTest::CartesianHexes(group, 3); });
+        const C::OutputPlan plan(config.Output(), count);
+        const auto token = C::OutputPlan::InternalToken(1, 0, 1);
+        std::vector<DNDS::Geom::ReorderInput> requests(count);
+        for (auto id : simulation.Placement().LocalDomains())
+        {
+            const auto &domain = simulation.GetDomain(id);
+            const DNDS::MPIInfo group(domain.Communicator());
+            requests[id].explicitMaps.push_back({DNDS::Geom::EntityKind::Cell,
+                                                 std::vector<DNDS::MPI_int>(size_t(domain.Discretization().Metrics().NumCell()), (group.rank + 1) % group.size)});
+        }
+        simulation.QueueRedistribution(std::move(requests), run.method == "ditr" && !run.singleton ? 1 : 0);
+        {
+            C::OutputCoordinator outputs(simulation, config, mpi, MPI_Wtime());
+            outputs.BeginAttempt(.001, 0, .001);
+            REQUIRE(simulation.Advance(.001).accepted);
+            REQUIRE(simulation.RedistributionRecords().size() == count);
+            outputs.FlushPending();
+            outputs.CompleteAcceptedStep(.001, 0, {}, false, false);
+            outputs.Finalize(C::RunStop::None, true);
+        }
+        MPI_Barrier(mpi.comm);
+        for (size_t id = 0; id < count; ++id)
+        {
+            C::Json manifest;
+            std::ifstream(plan.InternalSnapshotManifestPath(id, token)) >> manifest;
+            CHECK(manifest.at("domain") == id);
+            CHECK(manifest.at("stage") == 0);
+            CHECK(manifest.at("iteration") == 1);
+            CHECK(manifest.at("restartScope") == "visualization_only");
+            const auto &artifacts = manifest.at("artifacts");
+            REQUIRE(artifacts.size() == 2);
+            CHECK(std::filesystem::exists(artifacts.at(0).at("path").get<std::string>()));
+            const auto &boundary = artifacts.at(1);
+            const auto &flux = boundary.at("facialFluxes");
+            CHECK(flux.at("available").get<bool>() == (id == 1));
+            if (id == 1)
+                CHECK(ReadVTKField<double>(boundary.at("path").get<std::string>(), "FieldData/flux_evaluation_time", H5T_NATIVE_DOUBLE).at(0) ==
+                      flux.at("observationTime").get<double>());
+        }
+        MPI_Barrier(mpi.comm);
+        if (mpi.rank == 0)
+            std::filesystem::remove_all(directory);
+        MPI_Barrier(mpi.comm);
+    }
 }
 
 TEST_CASE("Asynchronous HDF output snapshots survive foreground field mutation and MPI")
@@ -2026,6 +2110,127 @@ TEST_CASE("Internal checkpoint scope selects current stage means or exact restar
         }
 }
 
+TEST_CASE("Live iteration limits follow internal and accepted checkpoint images")
+{
+    int provided = MPI_THREAD_SINGLE;
+    MPI_Query_thread(&provided);
+    for (bool async : {false, true})
+    {
+        if (async && provided != MPI_THREAD_MULTIPLE)
+            continue;
+        CAPTURE(async);
+        const auto directory = Path("cauchy-steered-cap-");
+        const C::Json input{
+            {"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "gradient"}}}, {"implicit", {{"iterations", 2}, {"minIterations", 2}, {"rejectUnconvergedStages", false}}}}},
+            {"time", {{"method", "bdf1"}, {"dt", .002}, {"steps", 1}}},
+            {"output", {{"prefix", directory + "/run"}, {"asynchronous", async}, {"finalSnapshot", false}, {"checkpointInterval", 1}, {"visualizationInterval", 0}, {"implicit", {{"exactCheckpoint", true}}}, {"checkpointSnapshots", C::Json::array({{{"step", 1}, {"stage", 0}, {"iteration", 3}}})}}}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        C::Simulation simulation(config, mpi.comm, [](DNDS::index, const auto &, const DNDS::MPIInfo &group)
+                                 { return CauchyTest::PeriodicQuads(group, 4); });
+        Initialize(simulation.GetDomain(0));
+        C::RunControl control(config, mpi.rank);
+        {
+            C::OutputCoordinator outputs(simulation, config, mpi, MPI_Wtime(), &control);
+            if (mpi.rank == 0)
+                CHECK(control.EnqueueConfigPatch({{"/implicit/iterations", 4}, {"/implicit/minIterations", 4}}).first);
+            CHECK(outputs.PollStop() == C::RunStop::None);
+            outputs.BeginAttempt(.002, 0, .002);
+            REQUIRE(simulation.Advance(.002).accepted);
+            outputs.FlushPending();
+            // The exact image already owns the cap that admitted correction
+            // three. A later step-boundary patch applies to the next image.
+            if (mpi.rank == 0)
+                CHECK(control.EnqueueConfigPatch({{"/implicit/iterations", 6}}).first);
+            CHECK(outputs.PollStop() == C::RunStop::None);
+            outputs.CompleteAcceptedStep(.002, 0, {}, false, false);
+            outputs.Finalize(C::RunStop::None, true);
+        }
+        const C::OutputPlan plan(config.Output(), 1);
+        for (bool internal : {true, false})
+        {
+            const auto path = internal ? plan.InternalCheckpointPath(0, C::OutputPlan::InternalToken(1, 0, 3))
+                                       : plan.CheckpointPath(C::OutputPlan::StepToken(1));
+            REQUIRE(std::filesystem::is_regular_file(path));
+            DNDS::Serializer::SerializerH5 file(mpi);
+            file.OpenFile(path, true);
+            std::string encoded;
+            file.ReadString("resolved_config", encoded);
+            file.CloseFile();
+            const auto saved = C::Json::parse(encoded);
+            const auto &implicit = saved.at("domains").at(0).at("settings").at("implicit");
+            CHECK(implicit.at("iterations") == (internal ? 4 : 6));
+            CHECK(implicit.at("minIterations") == 4);
+        }
+        MPI_Barrier(mpi.comm);
+        if (mpi.rank == 0)
+            std::filesystem::remove_all(directory);
+        MPI_Barrier(mpi.comm);
+    }
+}
+
+TEST_CASE("Single-subset DITR checkpoint admits the cursor on idle control ranks")
+{
+    if (mpi.size < 2)
+        return;
+    const auto directory = Path("cauchy-ditr-subset-");
+    std::vector<int> members;
+    for (int rank = 1; rank < mpi.size; ++rank)
+        members.push_back(rank);
+    const C::Json input{
+        {"domains", C::Json::array({{{"name", "subset"}, {"ranks", members}}})},
+        {"defaults", {{"mesh", {{"dimension", 2}}}, {"numerics", {{"reconstruction", "gradient"}}}, {"implicit", {{"iterations", 3}, {"minIterations", 3}, {"rejectUnconvergedStages", false}}}}},
+        {"time", {{"method", "ditr"}, {"dt", .002}, {"steps", 1}}},
+        {"output", {{"prefix", directory + "/run"}, {"finalSnapshot", false}, {"implicit", {{"exactCheckpoint", true}}}, {"checkpointSnapshots", C::Json::array({{{"step", 1}, {"stage", 0}, {"iteration", 1}}})}}}};
+    const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+    const auto factory = [](DNDS::index, const auto &, const DNDS::MPIInfo &group)
+    { return CauchyTest::PeriodicQuads(group, 4); };
+    C::Simulation reference(config, mpi.comm, factory);
+    if (reference.Local(0))
+        Initialize(reference.GetDomain(0));
+    {
+        C::RunControl control(config, mpi.rank);
+        C::OutputCoordinator outputs(reference, config, mpi, MPI_Wtime(), &control);
+        outputs.BeginAttempt(.002, 0, .002);
+        REQUIRE(reference.Advance(.002).accepted);
+        if (mpi.rank == 0)
+        {
+            CHECK_FALSE(reference.Local(0));
+            const auto status = control.CurrentStatus();
+            CHECK(status.at("stage") == 0);
+            CHECK(status.at("iteration") == 3);
+        }
+        outputs.FlushPending();
+        outputs.CompleteAcceptedStep(.002, 0, {}, false, false);
+        outputs.Finalize(C::RunStop::None, true);
+    }
+    const C::OutputPlan plan(config.Output(), 1);
+    const auto path = plan.InternalCheckpointPath(0, C::OutputPlan::InternalToken(1, 0, 1));
+    C::Simulation resumed(config, mpi.comm, factory);
+    CHECK_THROWS(resumed.ReadCheckpoint(path, mpi.rank == 0 ? C::CheckpointLoadMode::MeansOnly : C::CheckpointLoadMode::Resume));
+    {
+        // A failure after preparing the trial must reject the entire read,
+        // including on rank zero, which owns no member or field.
+        std::optional<R::Array<double>::ReadLease> held;
+        if (mpi.rank == 1)
+            held.emplace(resumed.GetDomain(0).Dofs().CoupledField().Owned().Read());
+        CHECK_THROWS(resumed.ReadCheckpoint(path));
+        CHECK_FALSE(resumed.RestoredOutputController());
+    }
+    resumed.ReadCheckpoint(path);
+    CHECK(resumed.RestoredOutputController().has_value());
+    CHECK(resumed.Step() == 0);
+    CHECK(resumed.Time() == 0);
+    REQUIRE(resumed.Advance(.002).accepted);
+    CHECK(resumed.Step() == reference.Step());
+    CHECK(resumed.Time() == reference.Time());
+    if (resumed.Local(0))
+        CompareEquation(resumed.GetDomain(0).Dofs(), reference.GetDomain(0).Dofs(), 2e-13);
+    MPI_Barrier(mpi.comm);
+    if (mpi.rank == 0)
+        std::filesystem::remove_all(directory);
+    MPI_Barrier(mpi.comm);
+}
+
 TEST_CASE("Exact internal checkpoints resume BDF DIRK and DITR nonlinear iterations")
 {
     C::OutputSettings output;
@@ -2313,6 +2518,74 @@ TEST_CASE("Temporal statistics match independent clipped time and density weight
         reset.ReadCheckpoint(path, C::Json::object());
         CHECK(reset.ReadStatistics()->cellNames.empty());
         Remove({path, prefix + ".vtkhdf", prefix + "_bnd.vtkhdf"});
+    }
+}
+
+TEST_CASE("Numerical boundary statistics stay aligned with reordered local and remote VTKHDF faces")
+{
+    namespace G = DNDS::Geom;
+    C::DomainSettings settings;
+    settings.mesh.dimension = 3;
+    settings.boundaries["7"].kind = settings.boundaries["8"].kind = "slipWall";
+    settings.boundaryFacialFluxes = true;
+    settings.numerics.reconstruction = "constant";
+    settings.statistics.enabled = true;
+    settings.statistics.timeScale = .002;
+    settings.visualizationSharedMesh = false;
+    C::TimeSettings time;
+    time.method = "ssprk3";
+    auto mesh = CFVTest::CartesianHexes(mpi, 2, true);
+    // Physical boundary records need not share the numerical cell order.
+    G::ReorderInput reverse;
+    auto &order = reverse.localPermutations[G::EntityKind::Bnd];
+    for (DNDS::index i = mesh->NumBnd(); i > 0; --i)
+        order.push_back(i - 1);
+    mesh = G::UnstructuredMesh::FromNative(mpi, G::NativeMeshTransition::Build(*mesh->CurrentNativeState(), mpi, reverse).state);
+    for (int pass = 0; pass < (mpi.size > 1 ? 2 : 1); ++pass)
+    {
+        CAPTURE(pass);
+        if (pass)
+        {
+            G::ReorderInput shift;
+            shift.explicitMaps.push_back({G::EntityKind::Bnd, std::vector<DNDS::MPI_int>(size_t(mesh->NumBnd()), (mpi.rank + 1) % mpi.size)});
+            mesh = G::UnstructuredMesh::FromNative(mpi, G::NativeMeshTransition::Build(*mesh->CurrentNativeState(), mpi, shift).state);
+        }
+        C::Domain domain("sample", mesh, settings, time);
+        REQUIRE(domain.Advance(.0001).accepted);
+        const auto checkFV = [&]
+        {
+            const auto stats = *domain.ReadStatistics();
+            const auto faces = domain.Discretization().BoundaryFaces();
+            REQUIRE(stats.faces.RowCount() == DNDS::index(faces.size()));
+            const auto field = std::find(stats.faceNames.begin(), stats.faceNames.end(), "mean_flux_rhov_facial");
+            REQUIRE(field != stats.faceNames.end());
+            const auto read = stats.faces.Read();
+            for (size_t i = 0; i < faces.size(); ++i)
+                CHECK(read.View()(i, field - stats.faceNames.begin()) == doctest::Approx(-faces[i].normal[1]).scale(1));
+        };
+        checkFV();
+        const auto prefix = Path("cauchy-stat-order-");
+        domain.WriteVisualization(prefix, 0);
+        REQUIRE(domain.Advance(.0001).accepted);
+        checkFV();
+        const auto boundary = prefix + "_bnd.vtkhdf";
+        const auto zones = ReadVTKField<int>(boundary, "CellData/bnd_zone_id", H5T_NATIVE_INT);
+        const auto norm = ReadVTKField<double>(boundary, "CellData/norm", H5T_NATIVE_DOUBLE);
+        const auto flux = ReadVTKField<double>(boundary, "CellData/flux_rhov_facial", H5T_NATIVE_DOUBLE);
+        const auto mean = ReadVTKField<double>(boundary, "CellData/mean_flux_rhov_facial", H5T_NATIVE_DOUBLE);
+        REQUIRE(zones.size() == 24);
+        REQUIRE(norm.size() == zones.size() * 3);
+        REQUIRE(flux.size() == zones.size());
+        REQUIRE(mean.size() == zones.size());
+        // The stationary gas has unit pressure and every face area is 1/4.
+        CHECK(std::count(zones.begin(), zones.end(), 8) == 4);
+        for (size_t row = 0; row < zones.size(); ++row)
+        {
+            CHECK((norm[3 * row + 1] < -.2) == (zones[row] == 8));
+            CHECK(flux[row] == doctest::Approx(-4 * norm[3 * row + 1]).scale(1));
+            CHECK(mean[row] == doctest::Approx(flux[row]).scale(1));
+        }
+        Remove({prefix + ".vtkhdf", boundary});
     }
 }
 

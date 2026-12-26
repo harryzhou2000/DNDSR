@@ -1,9 +1,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/Runtime/Communication/RowTransfer.hpp"
 #include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
 #include "DNDS/Runtime/Communication/CommunicationWorker.hpp"
 #include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
+#include "DNDS/Runtime/Communication/PreparedContextBatch.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
 #include "DNDS/Runtime/Execution/EagerEngine.hpp"
 #include "DNDS/Runtime/Execution/EagerArray.hpp"
@@ -22,6 +24,7 @@ namespace
     std::atomic<int> reductionNumber{0};
     std::atomic<int> broadcastNumber{0}, subgroupAgreements{0};
     std::atomic<int> countPosts{0}, countWaits{0}, postsBeforeWait{0};
+    std::atomic<int> contextReleases{0};
     void CountAgreement(MPI_Comm comm, std::atomic<int> &counter)
     {
         if (countReductions)
@@ -37,7 +40,7 @@ namespace
         {
             reductionNumber = 0;
             broadcastNumber = subgroupAgreements = 0;
-            countPosts = countWaits = postsBeforeWait = 0;
+            countPosts = countWaits = postsBeforeWait = contextReleases = 0;
             countReductions = true;
         }
         ~CountReductions() { countReductions = false; }
@@ -60,6 +63,18 @@ extern "C" int MPI_Bcast(void *buffer, int count, MPI_Datatype type, int root, M
 {
     CountAgreement(comm, broadcastNumber);
     return PMPI_Bcast(buffer, count, type, root, comm);
+}
+extern "C" int MPI_Comm_idup(MPI_Comm comm, MPI_Comm *copy, MPI_Request *request)
+{
+    if (countReductions)
+        ++countPosts;
+    return PMPI_Comm_idup(comm, copy, request);
+}
+extern "C" int MPI_Comm_free(MPI_Comm *comm)
+{
+    if (countReductions)
+        ++contextReleases;
+    return PMPI_Comm_free(comm);
 }
 extern "C" int MPI_Ialltoall(const void *send, int sendCount, MPI_Datatype sendType,
                              void *receive, int receiveCount, MPI_Datatype receiveType,
@@ -461,6 +476,78 @@ TEST_CASE("Inherited named channels share a communicator and preserve concurrent
     auto independent = payload.Bind(a, y, TransferTransport::Direct, isolated);
     CHECK_THROWS(TransferGroup(context, {independent}));
 }
+TEST_CASE("Prepared duplication posts overlapping groups before waiting and owns unused copies")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const bool member = control.size == 1 || control.rank + 1 < control.size;
+    const bool subset = member && control.rank % 2 == 0;
+    MPI_Comm first = MPI_COMM_NULL, second = MPI_COMM_NULL, reversed = MPI_COMM_NULL;
+    MPI_Comm_split(control.comm, member ? 0 : MPI_UNDEFINED, -control.rank, &first);
+    MPI_Comm_split(control.comm, subset ? 0 : MPI_UNDEFINED, control.rank, &second);
+    MPI_Comm_split(control.comm, 0, -control.rank, &reversed);
+    // The caller admits the immutable placement before any idup. One
+    // omitted member or inconsistent rank order must reject everywhere.
+    {
+        CountReductions counts;
+        CHECK_THROWS(DNDS::MPI::LocalStage(control, [&]
+                                           { PreparedContextBatch::CheckMember(first, control.rank ? first : MPI_COMM_NULL); }));
+        if (control.size > 1)
+            CHECK_THROWS(DNDS::MPI::LocalStage(control, [&]
+                                               { PreparedContextBatch::CheckMember(control.comm, control.rank ? control.comm : reversed); }));
+        CHECK(countPosts == 0);
+        CHECK(subgroupAgreements == 0);
+    }
+
+    std::shared_ptr<CommunicationContext> retained;
+    const int expected = 2 * int(member) + int(subset);
+    {
+        CountReductions counts;
+        {
+            PreparedContextBatch batch(control.comm);
+            DNDS::MPI::LocalStage(control, [&]
+                                  { batch.Prepare(4); });
+            batch.Post(0, first);
+            batch.Post(1, second);
+            batch.Post(2, MPI_COMM_NULL);
+            batch.Post(3, first);
+            batch.Wait();
+            CHECK(countPosts == expected);
+            CHECK(countWaits == int(member));
+            CHECK(postsBeforeWait == expected);
+            CHECK(subgroupAgreements == 0);
+            CHECK(reductionNumber == 1);
+            // The last duplicate stays with the batch as on a rejected
+            // local classification; earlier adoptions must remain usable.
+            if (member)
+            {
+                retained = batch.Take(0);
+                CHECK_THROWS(batch.Take(0));
+                CHECK(retained->ChecksCollectivePreflight());
+                CHECK_NOTHROW(PreparedContextBatch::CheckMember(first, retained->Communicator()));
+                int relation = MPI_UNEQUAL;
+                MPI_Comm_compare(first, retained->Communicator(), &relation);
+                CHECK(relation == MPI_CONGRUENT);
+            }
+            if (subset)
+                CHECK(batch.Take(1)->ChecksCollectivePreflight());
+            CHECK(subgroupAgreements == 0);
+            contextReleases = 0;
+        }
+        CHECK(contextReleases == int(member));
+    }
+
+    if (subset)
+        MPI_Comm_free(&second);
+    if (member)
+    {
+        MPI_Comm_free(&first);
+        const DNDS::MPIInfo duplicate(retained->Communicator());
+        const auto sum = DNDS::MPI::AllreduceValue<DNDS::MPI::Reduction::Sum>(1, duplicate.comm);
+        CHECK(sum == duplicate.size);
+    }
+    MPI_Comm_free(&reversed);
+}
+
 TEST_CASE("Prepared group adoption does not vote inside local classification")
 {
     MPI_Comm first = MPI_COMM_NULL, second = MPI_COMM_NULL;
@@ -549,6 +636,41 @@ TEST_CASE("Group policy agreement has constant collective count and retains each
     const auto lease = full->Reserve(73);
     CHECK_THROWS(aliases[0]->Reserve(73));
     CHECK_NOTHROW(aliases[k]->Reserve(73));
+}
+
+TEST_CASE("Group policy agreement admits raw fallbacks before duplicating any communicator")
+{
+    const DNDS::MPIInfo control(MPI_COMM_WORLD);
+    const auto full = CommunicationContext::Duplicate(control.comm);
+    std::vector<CommunicationPolicies::Setting> inputs{
+        {full, false}, {nullptr, true, control.comm, "first"}, {}, {nullptr, false, control.comm, "second"}};
+    if (control.size > 1)
+    {
+        CountReductions count;
+        auto invalid = inputs;
+        if (control.rank == 0)
+            invalid[3].protocol = "different";
+        CHECK_THROWS(CommunicationPolicies::Prepare(control, invalid));
+        CHECK(countPosts == 0);
+        invalid = inputs;
+        if (control.rank == 0)
+            invalid[3].duplicate = full->Communicator();
+        CHECK_THROWS(CommunicationPolicies::Prepare(control, invalid));
+        CHECK(countPosts == 0);
+    }
+    CountReductions count;
+    const auto contexts = CommunicationPolicies::Prepare(control, inputs);
+    CHECK(countPosts == 2);
+    CHECK(postsBeforeWait == 2);
+    CHECK(countWaits == 1);
+    CHECK(subgroupAgreements == 0);
+    CHECK(contexts[0]->SharesResource(*full));
+    CHECK_FALSE(contexts[2]);
+    CHECK(contexts[1]->ChecksCollectivePreflight());
+    CHECK_FALSE(contexts[3]->ChecksCollectivePreflight());
+    int relation = MPI_UNEQUAL;
+    MPI_Comm_compare(contexts[1]->Communicator(), contexts[3]->Communicator(), &relation);
+    CHECK(relation == MPI_CONGRUENT);
 }
 
 TEST_CASE("Fixed binding preparation agrees all mesh channels together and retains independent payloads")

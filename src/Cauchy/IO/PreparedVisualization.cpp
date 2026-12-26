@@ -208,7 +208,10 @@ namespace DNDS::Cauchy
             const auto output = write.View<R::TableRows>();
             for (index iRow = 0; iRow < output.RowCount(); ++iRow)
             {
-                const index cell = rows(iRow, 0).cell;
+                // Join instantaneous fields and statistics by the same FV row.
+                // A remote layout routes the combined row once after packing.
+                const index sample = boundary.fileToFV.empty() ? iRow : boundary.fileToFV[iRow];
+                const index cell = rows(sample, 0).cell;
                 for (index j = 0; j < fields.Width(); ++j)
                     output(iRow, j) = fields(cell, j);
                 if (exportDistance)
@@ -224,12 +227,12 @@ namespace DNDS::Cauchy
                 if (fluxRead)
                 {
                     for (index j = 0; j < nFlux; ++j)
-                        output(iRow, nFields + j) = flux(iRow, j);
+                        output(iRow, nFields + j) = flux(sample, j);
                     for (index j = 0; j < 3; ++j)
-                        output(iRow, nScalars + j) = flux(iRow, nFlux + j);
+                        output(iRow, nScalars + j) = flux(sample, nFlux + j);
                 }
                 for (index j = 0; j < nFaceMean; ++j)
-                    output(iRow, nFields + nFlux + j) = stats->View()(iRow, j);
+                    output(iRow, nFields + nFlux + j) = stats->View()(sample, j);
             } });
         surface = boundary.InFileOrder(std::move(surface), communication);
         const auto read = volume.Read();
