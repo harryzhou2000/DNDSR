@@ -98,16 +98,15 @@ namespace DNDS::Cauchy
         };
         const auto sample = [&](const Geom::DistributedDonorPointRoute &route)
         {
-            prepare();
             const auto publication = fv.PublishInterfaceDonor(*donor, *reconstruction, *workspace, true);
-            const CFV::DistributedInterfaceSamplingPlan plan(fv.Metrics(), std::nullopt, route);
+            const auto plan = CFV::DistributedInterfaceSamplingPlan::Local(fv.Metrics(), std::nullopt, route);
             auto work = plan.BuildWorkspace(4);
-            Runtime::Array<real> samples(Runtime::RowLayout::Dense(route.Size(), 4));
-            plan.EvaluateCoupled(publication.SamplingInputs(0), work, samples);
-            return samples;
+            plan.EvaluateDonors(exec.Engine(), exec.ComputeStream(), publication.SamplingInputs(0), work);
+            exec.Synchronize();
+            return work.donorValues;
         };
         auto change = wall->Prepare(geometry, config.settings, old.Dofs().CoupledField().Owned(),
-                                    oldRate, sample, _time, dt, end, _config.Time(), update);
+                                    oldRate, {prepare, sample}, _time, dt, end, _config.Time(), update);
         if (!change || !admission)
             return {};
 

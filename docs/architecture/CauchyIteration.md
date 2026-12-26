@@ -73,6 +73,14 @@ again after a solve that may replace their contents. A control-only rank
 participates in decisions with empty numerical inputs. The simulation primes
 the packets and selects one update policy for the whole ready group.
 
+Domain slots are indexed in configuration order. The ordered rank lists
+refer to the supplied simulation communicator. A nonmember has no domain,
+no numerical arrays and no domain halo. A member with zero owned cells
+still services the domain's prepared routes. Both can supply identities
+to a controller decision. Retained placement supports disjoint and
+overlapping lists. Joint weighted SFC placement requires a common ordered
+group for all participating meshes.
+
 DITR exposes its initial rate buffer before either stage guess can be used.
 The controller prepares all required RHS inputs, evaluates them together,
 and checks the initial algebraic rates before publishing the guesses. An
@@ -87,6 +95,42 @@ On a recoverable rejection the solver discards the trial, and the CLI retries
 with half the physical step within the configured retry limit. Steady solves
 advance the correction history while keeping physical time fixed.
 [CLI](../../app/Cauchy/cauchy.cpp) · [Fitted intervals](../../src/Cauchy/Core/Simulation_Overset.cpp) · [Immersed trials](../../src/Cauchy/Core/Simulation_Immersed.cpp) · [Stage coordination](../../src/Cauchy/Core/Simulation_Advance.cpp) · [Domain stage factories](../../src/Cauchy/Core/Domain.cpp).
+
+### Transfer across an interval boundary
+
+During a fitted update, the accepted donors stay alive through
+reconstruction, transfer and receiver admission. `SpatialBatch` schedules
+their halos and reconstruction together. Each source evaluates only its
+own query points. `CellAverageTransferPlan` uses the supplied coupling
+rank order for every route. It combines material copies and the return
+of quadrature samples in one row transfer, preserving direct contributions
+before sampled contributions in each donor slot. Only the assembled
+receiver decides whether the new state is admissible. A rejected point
+can trigger a coordinated retry with constant donors.
+
+Integer pressure-component labels use the same transport with an exact
+agreement check. A pure owner change can also transfer warm fields. The
+descriptor includes each physical field width and any limiter history.
+Different widths use ragged rows during transfer. Each recipient recovers
+the original dense table shape. The sampling callback must be local.
+The immersed regrid path prepares its accepted spatial publication before
+entering this callback. See [cell transfer](../../src/CFV/Transition/CellAverageTransfer.hpp).
+
+### Reporting boundaries
+
+`HistoryBatch` combines scalar observations by domain at the end of
+each sampled nonlinear round and at accepted-step reporting. For bounds,
+the local pair is `(-minimum, maximum)`. A single maximum reduction and
+sign change recover both extrema. A missing face trace on a participating
+owner suppresses an incomplete nonlinear integral. At an accepted
+endpoint, a stale cache on any member requests a refresh on the entire
+group. All requested groups enter one zero-sweep spatial batch. The
+observation borrows idle trial and step-start storage, preserving the
+accepted state, solver residual and reconstruction diagnostics. A warm-only
+restart may require separately finalized modes. Physical IBM loads have
+their own quadrature and single-domain cache.
+
+[Observation controller](../../src/Cauchy/Core/HistoryBatch.cpp) · [Output coordinator](../../src/Cauchy/IO/OutputCoordinator.cpp).
 
 ## Single-stage nonlinear update
 

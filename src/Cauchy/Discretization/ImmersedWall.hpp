@@ -32,7 +32,13 @@ namespace DNDS::Cauchy
     {
         using Context = std::shared_ptr<Runtime::CommunicationContext>;
         using Array = Runtime::Array<real>;
-        using Sample = std::function<Array(const Geom::DistributedDonorPointRoute &)>;
+        /// Prepare the accepted spatial publication once at the outer
+        /// regrid boundary. Only the local phase runs inside a sampling batch.
+        struct Sample
+        {
+            std::function<void()> prepare;
+            std::function<Array(const Geom::DistributedDonorPointRoute &)> local;
+        };
         struct Stage
         {
             RigidKinematics sample;

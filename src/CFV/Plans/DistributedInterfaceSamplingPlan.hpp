@@ -130,76 +130,86 @@ namespace DNDS::CFV
             Runtime::ExecutionContext execution = Runtime::ExecutionContext::Host())
         {
             const auto context = map.Context();
+            context->LocalStage([&]
+                                { _data = Local(std::move(metrics), std::move(reconstruction), std::move(map), execution)._data; });
+        }
+
+        /// Prepare one local sampling kernel for a route which is already
+        /// published. The owning controller admits the whole batch together.
+        static DistributedInterfaceSamplingPlan Local(
+            std::optional<FiniteVolumePlan> metrics,
+            std::optional<VariationalReconstructionPlan> reconstruction,
+            Geom::DistributedDonorPointRoute map,
+            Runtime::ExecutionContext execution = Runtime::ExecutionContext::Host())
+        {
             // Do not derive Metrics() in the delegating-constructor argument
             // list: C++17 may move `reconstruction` before evaluating another
             // argument. Resolve it here while the optional still owns its plan.
             std::optional<FiniteVolumeRead> geometryPin;
-            context->LocalStage([&]
-                                {
-                if (!metrics && reconstruction)
-                    metrics.emplace(reconstruction->Metrics());
-                map.Validate();
-                DNDS_check_throw_info(!map.HostOnly() || execution.device == Runtime::Device::Host(),
-                                      "donor route explicitly requires CPU evaluation");
-                DNDS_check_throw_info(bool(metrics) == map.HasLocalDonor(),
-                                      "sampling donor-domain participation differs from the geometric map");
-                if (metrics)
+            if (!metrics && reconstruction)
+                metrics.emplace(reconstruction->Metrics());
+            map.Validate();
+            DNDS_check_throw_info(!map.HostOnly() || execution.device == Runtime::Device::Host(),
+                                  "donor route explicitly requires CPU evaluation");
+            DNDS_check_throw_info(bool(metrics) == map.HasLocalDonor(),
+                                  "sampling donor-domain participation differs from the geometric map");
+            if (metrics)
+            {
+                metrics->Validate();
+                geometryPin.emplace(metrics->AcquireRead(metrics->Device() == Runtime::Device::Host() ? Runtime::ExecutionContext::Host() : execution));
+                const auto *numbering = metrics->IsCartesian() ? &metrics->CartesianNumbering() : nullptr;
+                DNDS_check_throw_info(
+                    map.DonorCells().SameOrder(numbering ? numbering->Leaves() : metrics->Cells()),
+                    "distributed interface and reconstruction mesh/order differ");
+                DNDS_check_throw_info(!numbering || numbering->Cells().SameOrder(metrics->Cells()),
+                                      "distributed interface compact donor space differs from metrics");
+                if (reconstruction)
                 {
-                    metrics->Validate();
-                    geometryPin.emplace(metrics->AcquireRead(metrics->Device() == Runtime::Device::Host() ? Runtime::ExecutionContext::Host() : execution));
-                    const auto *numbering = metrics->IsCartesian() ? &metrics->CartesianNumbering() : nullptr;
+                    reconstruction->Validate();
                     DNDS_check_throw_info(
-                        map.DonorCells().SameOrder(numbering ? numbering->Leaves() : metrics->Cells()),
-                        "distributed interface and reconstruction mesh/order differ");
-                    DNDS_check_throw_info(!numbering || numbering->Cells().SameOrder(metrics->Cells()),
-                                          "distributed interface compact donor space differs from metrics");
-                    if (reconstruction)
-                    {
-                        reconstruction->Validate();
-                        DNDS_check_throw_info(
-                            reconstruction->Space().Same(metrics->Space()),
-                            "interface VR and finite-volume metrics differ");
-                    }
+                        reconstruction->Space().Same(metrics->Space()),
+                        "interface VR and finite-volume metrics differ");
                 }
-                // Extract shared immutable buffers before moving map: C++17
-                // does not order arguments to the Data constructor.
-                const auto &sourceCells = map.DonorQueryCells();
-                auto donorCells = sourceCells;
-                const auto *numbering = metrics && metrics->IsCartesian() ? &metrics->CartesianNumbering() : nullptr;
-                if (numbering && !numbering->IsIdentity())
+            }
+            // Extract shared immutable buffers before moving map: C++17
+            // does not order arguments to the Data constructor.
+            const auto &sourceCells = map.DonorQueryCells();
+            auto donorCells = sourceCells;
+            const auto *numbering = metrics && metrics->IsCartesian() ? &metrics->CartesianNumbering() : nullptr;
+            if (numbering && !numbering->IsIdentity())
+            {
+                donorCells = Runtime::Array<index>(Runtime::RowLayout::Dense(sourceCells.RowCount(), 1));
+                const auto source = sourceCells.Read();
+                auto destination = donorCells.Write();
+                for (index row = 0; row < sourceCells.RowCount(); ++row)
                 {
-                    donorCells = Runtime::Array<index>(Runtime::RowLayout::Dense(sourceCells.RowCount(), 1));
-                    const auto source = sourceCells.Read();
-                    auto destination = donorCells.Write();
-                    for (index row = 0; row < sourceCells.RowCount(); ++row)
-                    {
-                        const index leaf = source.View()(row, 0);
-                        DNDS_check_throw_info(leaf >= 0 && leaf < numbering->Leaves().NumOwned(),
-                                              "interface donor leaf is not locally owned");
-                        const index cell = numbering->LeafToCell(leaf);
-                        DNDS_check_throw_info(cell >= 0 && cell < numbering->Cells().NumOwned(),
-                                              "interface donor leaf has no active numerical row");
-                        destination.View()(row, 0) = cell;
-                    }
+                    const index leaf = source.View()(row, 0);
+                    DNDS_check_throw_info(leaf >= 0 && leaf < numbering->Leaves().NumOwned(),
+                                          "interface donor leaf is not locally owned");
+                    const index cell = numbering->LeafToCell(leaf);
+                    DNDS_check_throw_info(cell >= 0 && cell < numbering->Cells().NumOwned(),
+                                          "interface donor leaf has no active numerical row");
+                    destination.View()(row, 0) = cell;
                 }
+            }
 #if DNDS_CFV_LOCAL_IDX_WIDTH == 64
-                auto cells = donorCells;
+            auto cells = donorCells;
 #else
-                // Narrow only after translating the routed owner-local leaf.
-                Runtime::Array<LocalIndex> cells(Runtime::RowLayout::Dense(sourceCells.RowCount(), 1));
-                {
-                    const auto source = donorCells.Read();
-                    auto destination = cells.Write();
-                    for (index row = 0; row < cells.RowCount(); ++row)
-                        destination.View()(row, 0) = IndexBounds::Cast<LocalIndex>(
-                            source.View()(row, 0), "CFV interface donor cell");
-                }
+            // Narrow only after translating the routed owner-local leaf.
+            Runtime::Array<LocalIndex> cells(Runtime::RowLayout::Dense(sourceCells.RowCount(), 1));
+            {
+                const auto source = donorCells.Read();
+                auto destination = cells.Write();
+                for (index row = 0; row < cells.RowCount(); ++row)
+                    destination.View()(row, 0) = IndexBounds::Cast<LocalIndex>(
+                        source.View()(row, 0), "CFV interface donor cell");
+            }
 #endif
-                auto points = map.DonorQueryPoints();
-                auto returnRoute = map.ReturnRoute();
-                _data = std::make_shared<Data>(
-                    std::move(metrics), std::move(reconstruction), std::move(map),
-                    std::move(donorCells), std::move(cells), std::move(points), std::move(returnRoute), execution); });
+            auto points = map.DonorQueryPoints();
+            auto returnRoute = map.ReturnRoute();
+            return DistributedInterfaceSamplingPlan(std::make_shared<Data>(
+                std::move(metrics), std::move(reconstruction), std::move(map),
+                std::move(donorCells), std::move(cells), std::move(points), std::move(returnRoute), execution));
         }
         index Size() const { return _data->map.Size(); }
         Geom::DonorRouteIdentity GeometryIdentity() const { return _data->map.Identity(); }

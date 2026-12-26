@@ -73,26 +73,127 @@ namespace DNDS::CFV
             return values;
         }
 
+        /// A batch has a common rank order, with independent row numberings.
+        /// Concatenate matching peer lists in field order. There is one MPI
+        /// payload binding and one admission even for mixed mode widths.
+        /// Source/destination space scales with local rows and routed entries.
         template <class T>
-        R::Array<T> SendSamples(const TransferDomain &domain, const R::Array<T> &masked, index width)
+        struct Lane
+        {
+            const R::RowTransferPlan &route;
+            index width;
+            R::Array<T> input;
+        };
+
+        template <class T>
+        std::vector<R::Array<T>> Exchange(const std::shared_ptr<R::CommunicationContext> &context,
+                                          const std::vector<Lane<T>> &lanes)
+        {
+            if (lanes.empty())
+                return {};
+            const auto peers = size_t(MPIInfo(context->Communicator()).size);
+            std::vector<std::vector<index>> outgoing(peers), incoming(peers);
+            std::vector<index> offsets;
+            index sources = 0, destinations = 0;
+            R::Array<T> input, output;
+            context->LocalStage([&]
+                                {
+                std::vector<size_t> sourceWidths, destinationWidths;
+                const auto width = lanes.front().width;
+                const bool uniform = std::all_of(lanes.begin(), lanes.end(), [&](const auto &lane){ return lane.width == width; });
+                for (const auto &lane : lanes)
+                {
+                    const auto &route = lane.route;
+                    DNDS_check_throw_info(route.Valid() && !route.HasCollisions() && route.SendRows().size() == peers &&
+                        route.ReceiveRows().size() == peers && lane.width > 0 && lane.input.RowCount() == route.SourceRows() &&
+                        lane.input.Layout().Width() == lane.width && lane.input.GetDevice() == R::Device::Host(),
+                        "invalid field in the cell transfer batch");
+                    int comparison = MPI_UNEQUAL;
+                    MPI_Comm_compare(context->Communicator(), route.Communicator(), &comparison);
+                    DNDS_check_throw_info(comparison == MPI_IDENT || comparison == MPI_CONGRUENT, "cell transfer rank order differs");
+                    DNDS_check_throw_info(route.SourceRows() <= std::numeric_limits<index>::max()-sources &&
+                                          route.DestinationRows() <= std::numeric_limits<index>::max()-destinations, "cell transfer row count overflow");
+                    for (size_t r=0; r<peers; ++r)
+                    {
+                        for (auto row : route.SendRows()[r])
+                            outgoing[r].push_back(sources + row);
+                        for (auto row : route.ReceiveRows()[r])
+                            incoming[r].push_back(destinations + row);
+                    }
+                    offsets.push_back(destinations);
+                    sources += route.SourceRows();
+                    destinations += route.DestinationRows();
+                    if (!uniform)
+                    {
+                        sourceWidths.insert(sourceWidths.end(), route.SourceRows(), lane.width);
+                        destinationWidths.insert(destinationWidths.end(), route.DestinationRows(), lane.width);
+                    }
+                }
+                input = R::Array<T>(uniform ? R::RowLayout::Dense(sources, width) : R::RowLayout::Ragged(sourceWidths));
+                output = R::Array<T>(uniform ? R::RowLayout::Dense(destinations, width) : R::RowLayout::Ragged(destinationWidths));
+                auto destination = input.Write();
+                index cursor = 0;
+                for (const auto &lane : lanes)
+                {
+                    const auto read = lane.input.Read();
+                    for (index row = 0; row < lane.input.RowCount(); ++row, ++cursor)
+                        for (index j = 0; j < lane.width; ++j)
+                            destination.View()(cursor,j) = read.View()(row,j);
+                } });
+            auto route = R::RowTransferPlan::Known(context, sources, destinations, std::move(outgoing), std::move(incoming));
+            const R::PayloadPlan plan(std::move(route), input.Layout(), output.Layout(), R::ElementSchema::Arithmetic<T>());
+            auto binding = plan.Bind(input, output);
+            binding.Begin().Wait();
+            std::vector<R::Array<T>> result;
+            context->LocalStage([&]
+                                {
+                for (size_t i=0; i<lanes.size(); ++i)
+                {
+                    const auto &lane=lanes[i];
+                    const auto layout = R::RowLayout::Dense(lane.route.DestinationRows(), lane.width);
+                    if (!lane.route.DestinationRows())
+                        result.emplace_back(layout);
+                    else
+                        result.push_back(R::Array<T>::FromStorage(layout, output.Storage().Subspan(
+                            size_t(output.Layout().Offset(offsets[i])) * sizeof(T), size_t(layout.Elements()) * sizeof(T))));
+                } });
+            return result;
+        }
+
+        template <class T>
+        Lane<T> Masked(const TransferDomain &domain, const std::optional<R::Array<T>> &source, index width, T missing)
+        {
+            const auto &route = domain.numericRoute ? *domain.numericRoute : domain.route;
+            R::Array<T> masked(R::RowLayout::Dense(route.SourceRows(), width));
+            if (source)
+            {
+                const auto old = source->Read();
+                auto write = masked.Write();
+                for (index row = 0; row < masked.RowCount(); ++row)
+                    for (index k = 0; k < width; ++k)
+                        write.View()(row, k) = domain.source[row] ? old.View()(row, k) : missing;
+            }
+            return {route, width, std::move(masked)};
+        }
+
+        template <class T>
+        R::Array<T> SampleMeans(const TransferDomain &domain, const Lane<T> &lane)
         {
             const auto &map = *domain.samples;
-            R::Array<T> donors;
-            domain.route.Context()->LocalStage([&]
-                                               {
-                donors=R::Array<T>(R::RowLayout::Dense(map.DonorQueryCells().RowCount(),width));
-                const auto cells=map.DonorQueryCells().Read();
-                const auto old=masked.Read();
-                auto write=donors.Write();
-                for (index i=0;i<donors.RowCount();++i)
-                {
-                    const auto leaf=cells.View()(i,0);
-                    const auto row = domain.sourceRows.empty() ? leaf : domain.sourceRows.at(leaf);
-                    DNDS_check_throw_info(row >= 0 && row < masked.RowCount(), "transfer donor lacks a numeric row");
-                    DNDS_check_throw_info(domain.source.at(row), "inactive transfer donor");
-                    for (index k=0;k<width;++k) write.View()(i,k)=old.View()(row,k);
-                } });
-            return Send(map.ReturnRoute(), donors);
+            R::Array<T> donors(R::RowLayout::Dense(map.DonorQueryCells().RowCount(), lane.width));
+            const auto cells = map.DonorQueryCells().Read();
+            const auto old = lane.input.Read();
+            auto write = donors.Write();
+            for (index i = 0; i < donors.RowCount(); ++i)
+            {
+                const auto leaf = cells.View()(i, 0);
+                const auto row = domain.sourceRows.empty() ? leaf : domain.sourceRows.at(leaf);
+                DNDS_check_throw_info(row >= 0 && row < lane.input.RowCount(), "transfer donor lacks a numeric row");
+                DNDS_check_throw_info(domain.source.at(row), "inactive transfer donor");
+                for (index k = 0; k < lane.width; ++k)
+                    write.View()(i, k) = old.View()(row, k);
+            }
+            return donors;
         }
     }
 
@@ -374,6 +475,9 @@ namespace DNDS::CFV
             DNDS_check_throw_info(counts.closureError < 1e-11, "transfer contributions do not cover exactly the active rows"); });
         // Keep both publications alive even when their numeric epoch IDs
         // could repeat after a rejected trial. No queries touch a live manager.
+        std::vector<Geom::DistributedDonorPointRoute::Input> inputs;
+        context->LocalStage([&]
+                            {
         for (size_t d = 0; d <= bg; ++d)
         {
             auto &domain = domains[d];
@@ -382,8 +486,6 @@ namespace DNDS::CFV
             std::function<void()> validate;
             std::shared_ptr<const void> pin;
             uint64_t epochId = 0, timeId = 0;
-            context->LocalStage([&]
-                                {
                 if (d == bg)
                 {
                     cells = background ? *background : std::optional<Geom::EntitySpace>{old.Cells()};
@@ -409,11 +511,13 @@ namespace DNDS::CFV
                     validate = [old, next] { old.Cells().Validate(); next.Cells().Validate(); };
                 }
                 DNDS_check_throw_info((cells ? cells->NumOwned() : 0) == domain.route.SourceRows(),
-                                      "projected transfer source has the wrong local extent"); });
-            domain.samples.emplace(Geom::DistributedDonorPointRoute::Prepare(
-                context, std::move(cells), std::move(domain.matches), std::move(pin), std::move(validate),
-                std::move(id), {d, epochId, timeId, uint64_t(order)}));
-        }
+                                      "projected transfer source has the wrong local extent");
+            inputs.push_back({std::move(cells), std::move(domain.matches), std::move(pin), std::move(validate),
+                std::move(id), {d, epochId, timeId, uint64_t(order)}});
+        } });
+        auto routes = Geom::DistributedDonorPointRoute::PrepareBatch(context, std::move(inputs));
+        for (size_t d = 0; d < domains.size(); ++d)
+            domains[d].samples.emplace(std::move(routes[d]));
         int unchanged = sameNumberedSupport;
         for (const auto &pair : forward.Pairs())
             unchanged &= pair.SameKey() && pair.sourceActive == pair.destinationActive;
@@ -435,11 +539,11 @@ namespace DNDS::CFV
     template <int dim>
     std::optional<std::vector<Runtime::Array<real>>> CellAverageTransferPlan<dim>::TryApply(
         const std::vector<std::optional<Array>> &source, index width, const Evaluator &evaluate,
-        const Transform &transform, const Admit &admit) const
+        const Transform &transform, const Admit &admit, SampleOrder order) const
     {
         const auto &domains = _data->domains;
         const auto context = domains.back().route.Context();
-        Geom::Setup::AgreeControl(context, std::array<uint64_t, 4>{uint64_t(width), bool(evaluate), bool(transform), bool(admit)});
+        Geom::Setup::AgreeControl(context, std::array<uint64_t, 5>{uint64_t(width), bool(evaluate), bool(transform), bool(admit), uint64_t(order)});
         int valid = 1;
         std::vector<Array> result;
         context->LocalStage([&]
@@ -495,33 +599,34 @@ namespace DNDS::CFV
                 }
             }
         };
-        for (size_t d = 0; d < domains.size(); ++d)
-        {
-            const auto &domain = domains[d];
-            const auto &map = *domain.samples;
-            Array masked, values;
-            context->LocalStage([&]
-                                {
-                masked = Array(R::RowLayout::Dense(domain.numericRoute ? domain.numericRoute->SourceRows() : domain.route.SourceRows(), width));
-                if (!source[d])
-                    return;
-                const auto old = source[d]->Read();
-                auto write = masked.Write();
-                for (index row = 0; row < masked.RowCount(); ++row)
-                    for (index k = 0; k < width; ++k)
-                        write.View()(row, k) = domain.source[row] ? old.View()(row, k) : 0; });
-            const auto direct = Send(domain.numericRoute ? *domain.numericRoute : domain.route, masked);
-            context->LocalStage([&]
-                                { reduce(d, direct, domain.direct); });
-            if (evaluate)
-                values = evaluate(d, map);
-            else
-                values = SendSamples(domain, masked, width);
-            context->LocalStage([&]
-                                {
-                DNDS_check_throw_info(values.RowCount() == map.Size(), "incomplete transfer sampling");
-                reduce(d, values, domain.sampled); });
-        }
+        const bool returnSamples = !evaluate || order == SampleOrder::Donor;
+        std::vector<Lane<real>> lanes;
+        std::vector<Array> analytic;
+        context->LocalStage([&]
+                            {
+            for (size_t d=0; d<domains.size(); ++d)
+            {
+                const auto &domain = domains[d];
+                const auto &map = *domain.samples;
+                lanes.push_back(Masked(domain, source[d], width, real(0)));
+                auto samples = evaluate ? evaluate(d, map) : SampleMeans(domain, lanes.back());
+                if (returnSamples)
+                    lanes.push_back({map.ReturnRoute(),width,std::move(samples)});
+                else
+                    analytic.push_back(std::move(samples));
+            } });
+        const auto received = Exchange(context, lanes);
+        context->LocalStage([&]
+                            {
+            for (size_t d=0; d<domains.size(); ++d)
+            {
+                const auto &domain=domains[d];
+                const auto &values = returnSamples ? received[2*d+1] : analytic[d];
+                DNDS_check_throw_info(values.RowCount() == domain.samples->Size(), "incomplete transfer sampling");
+                // Preserve direct-then-quadrature accumulation in donor order.
+                reduce(d, received[returnSamples ? 2*d : d], domain.direct);
+                reduce(d, values, domain.sampled);
+            } });
         if (admit)
         {
             MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, context->Communicator());
@@ -564,41 +669,40 @@ namespace DNDS::CFV
             } });
         const auto assign = [&](const auto &values, const auto &items)
         {
-            context->LocalStage([&]
-                                {
-                const auto read=values.Read();
-                std::vector<R::Array<index>::WriteLease> outputs;
-                for (auto &out:result) outputs.push_back(out.Write());
-                for (const auto &item:items)
+            const auto read = values.Read();
+            std::vector<R::Array<index>::WriteLease> outputs;
+            for (auto &out : result)
+                outputs.push_back(out.Write());
+            for (const auto &item : items)
+            {
+                auto dest = outputs[item.domain].View();
+                auto &present = written[item.domain][item.row];
+                for (index k = 0; k < width; ++k)
                 {
-                    auto dest=outputs[item.domain].View();
-                    auto &present=written[item.domain][item.row];
-                    for (index k=0;k<width;++k)
-                    {
-                        const auto value=read.View()(item.slot,k);
-                        DNDS_check_throw_info(!present || value==dest(item.row,k),"inconsistent labels on overlapping supports");
-                        dest(item.row,k)=value;
-                    }
-                    present=1;
-                } });
+                    const auto value = read.View()(item.slot, k);
+                    DNDS_check_throw_info(!present || value == dest(item.row, k), "inconsistent labels on overlapping supports");
+                    dest(item.row, k) = value;
+                }
+                present = 1;
+            }
         };
-        for (size_t d = 0; d < domains.size(); ++d)
-        {
-            const auto &domain = domains[d];
-            R::Array<index> masked(R::RowLayout::Dense(domain.numericRoute ? domain.numericRoute->SourceRows() : domain.route.SourceRows(), width));
-            context->LocalStage([&]
-                                {
-                if (!source[d]) return;
-                const auto old=source[d]->Read();
-                auto write=masked.Write();
-                for (index row=0;row<masked.RowCount();++row)
-                    for (index k=0;k<width;++k)
-                        write.View()(row,k)=domain.source[row] ? old.View()(row,k) : -1; });
-            assign(Send(domain.numericRoute ? *domain.numericRoute : domain.route, masked), domain.direct);
-            assign(SendSamples(domain, masked, width), domain.sampled);
-        }
+        std::vector<Lane<index>> lanes;
         context->LocalStage([&]
                             {
+            for (size_t d=0;d<domains.size(); ++d)
+            {
+                const auto &domain=domains[d];
+                lanes.push_back(Masked(domain, source[d], width, index(-1)));
+                lanes.push_back({domain.samples->ReturnRoute(),width,SampleMeans(domain,lanes.back())});
+            } });
+        auto received = Exchange(context, lanes);
+        context->LocalStage([&]
+                            {
+            for (size_t d=0; d<domains.size(); ++d)
+            {
+                assign(received[2*d],domains[d].direct);
+                assign(received[2*d+1],domains[d].sampled);
+            }
             for (size_t d=0;d<domains.size();++d)
                 DNDS_check_throw_info(written[d]==domains[d].active,"incomplete transfer label coverage"); });
         return result;
@@ -611,37 +715,48 @@ namespace DNDS::CFV
     Runtime::Array<real> CellAverageTransferPlan<dim>::CopyCompatible(
         size_t d, const std::optional<Array> &source, index width) const
     {
-        const auto &domain = _data->domains.at(d);
-        const auto context = domain.route.Context();
-        Geom::Setup::AgreeControl(context, std::array<uint64_t, 2>{d, uint64_t(width)});
-        Array masked;
+        return CopyCompatibleBatch({{d, source, width}}).front();
+    }
+
+    template <int dim>
+    std::vector<Runtime::Array<real>> CellAverageTransferPlan<dim>::CopyCompatibleBatch(
+        const std::vector<WarmField> &fields) const
+    {
+        const auto context = _data->domains.back().route.Context();
+        std::string descriptor;
+        std::vector<Lane<real>> lanes;
         context->LocalStage([&]
                             {
-            domain.samples->Validate();
-            DNDS_check_throw_info(SameSupports() && width > 0 && (source ? source->RowCount() : 0) == (domain.numericRoute ? domain.numericRoute->SourceRows() : domain.route.SourceRows()) &&
-                                  (!source || (source->Layout().Width() == width && source->GetDevice() == R::Device::Host())),
-                                  "non-bijective or incompatible warm field transfer");
-            masked = Array(R::RowLayout::Dense(domain.numericRoute ? domain.numericRoute->SourceRows() : domain.route.SourceRows(), width));
-            if (source)
+            for (const auto &[d, source, width] : fields)
             {
-                const auto read = source->Read();
-                auto write = masked.Write();
-                for (index row = 0; row < masked.RowCount(); ++row)
-                    for (index k = 0; k < width; ++k)
-                        write.View()(row, k) = domain.source[row] ? read.View()(row, k) : 0;
+                descriptor += std::to_string(d)+"/"+std::to_string(width)+";";
+                const auto &domain = _data->domains.at(d);
+                domain.samples->Validate();
+                DNDS_check_throw_info(SameSupports() && width > 0 && (source ? source->RowCount() : 0) ==
+                    (domain.numericRoute ? domain.numericRoute->SourceRows() : domain.route.SourceRows()) &&
+                    (!source || (source->Layout().Width() == width && source->GetDevice() == R::Device::Host())),
+                    "non-bijective or incompatible warm field transfer");
+                lanes.push_back(Masked(domain, source, width, real(0)));
             } });
-        if (!domain.numericRoute)
-            return Send(domain.route, masked);
-        const auto received = Send(*domain.numericRoute, masked);
-        Array result(R::RowLayout::Dense(domain.active.size(), width));
+        Geom::Setup::AgreeControl(context, descriptor);
+        auto received = Exchange(context, lanes);
         context->LocalStage([&]
                             {
-            const auto read = received.Read();
-            auto write = result.Write();
-            for (const auto &item : domain.direct)
-                for (index k = 0; k < width; ++k)
-                    write.View()(item.row, k) = read.View()(item.slot, k); });
-        return result;
+            for (size_t i=0; i<fields.size(); ++i)
+            {
+                const auto &domain = _data->domains[fields[i].domain];
+                if (!domain.numericRoute)
+                    continue;
+                const auto width = fields[i].width;
+                Array result(R::RowLayout::Dense(domain.active.size(), width));
+                const auto read = received[i].Read();
+                auto write = result.Write();
+                for (const auto &item : domain.direct)
+                    for (index k=0; k<width; ++k)
+                        write.View()(item.row,k) = read.View()(item.slot,k);
+                received[i] = std::move(result);
+            } });
+        return received;
     }
 
     template <int dim>

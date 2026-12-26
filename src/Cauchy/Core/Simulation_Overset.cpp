@@ -1,4 +1,5 @@
 #include "Cauchy/Core/Simulation.hpp"
+#include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Interface/InterfaceCoupling.hpp"
@@ -24,42 +25,45 @@ namespace DNDS::Cauchy
             std::optional<InterfaceDonorPublication> publication;
         };
 
+        /// Supply local donor values. The transfer plan batches the return
+        /// routes for every source and copies material rows in the same call.
         Array Sample(const Geom::DistributedDonorPointRoute &route, const Domain *domain,
-                     const std::optional<AcceptedDonor> &donor, const std::vector<index> &widths)
+                     const std::optional<AcceptedDonor> &donor, const std::vector<index> &widths, RankExecution &rank)
         {
             std::optional<CFV::FiniteVolumePlan> metrics;
             std::optional<CFV::VariationalReconstructionPlan> reconstruction;
-            route.Context()->LocalStage([&]
-                                        {
-                if (domain)
-                {
-                    const auto &fv = domain->Discretization();
-                    metrics = fv.Metrics();
-                    if (const auto polynomial = fv.PolynomialReconstruction())
-                        reconstruction = *polynomial;
-                    donor->publication->Validate();
-                } });
-            const CFV::DistributedInterfaceSamplingPlan plan(std::move(metrics), std::move(reconstruction), route);
-            Array samples(Runtime::RowLayout::Dense(route.Size(), std::accumulate(widths.begin(), widths.end(), index(0))));
-            index first = 0;
+            if (domain)
+            {
+                const auto &fv = domain->Discretization();
+                metrics = fv.Metrics();
+                if (const auto polynomial = fv.PolynomialReconstruction())
+                    reconstruction = *polynomial;
+                donor->publication->Validate();
+            }
+            const auto plan = CFV::DistributedInterfaceSamplingPlan::Local(std::move(metrics), std::move(reconstruction), route);
+            std::vector<CFV::DistributedSamplingWorkspace> fields;
+            fields.reserve(widths.size());
             for (index f = 0; f < index(widths.size()); ++f)
             {
                 std::optional<CFV::DonorInputs> inputs;
-                route.Context()->LocalStage([&]
-                                            { if (domain) inputs.emplace(donor->publication->SamplingInputs(f)); });
-                auto work = plan.BuildWorkspace(widths[f]);
-                if (widths.size() == 1)
-                    plan.EvaluateCoupled(inputs, work, samples);
-                else
-                {
-                    Array part(Runtime::RowLayout::Dense(route.Size(), widths[f]));
-                    plan.EvaluateCoupled(inputs, work, part);
-                    const auto read = part.Read();
-                    auto write = samples.Write();
-                    for (index row = 0; row < route.Size(); ++row)
-                        for (index j = 0; j < widths[f]; ++j)
-                            write.View()(row, first + j) = read.View()(row, j);
-                }
+                if (domain)
+                    inputs.emplace(donor->publication->SamplingInputs(f));
+                fields.push_back(plan.BuildWorkspace(widths[f]));
+                plan.EvaluateDonors(rank.Engine(), rank.Compute(), inputs, fields.back());
+            }
+            rank.Compute().Record().WaitHost();
+            if (fields.size() == 1)
+                return fields.front().donorValues;
+            Array samples(Runtime::RowLayout::Dense(route.DonorQueryCells().RowCount(),
+                                                    std::accumulate(widths.begin(), widths.end(), index(0))));
+            auto write = samples.Write();
+            index first = 0;
+            for (size_t f = 0; f < fields.size(); ++f)
+            {
+                const auto read = fields[f].donorValues.Read();
+                for (index row = 0; row < samples.RowCount(); ++row)
+                    for (index j = 0; j < widths[f]; ++j)
+                        write.View()(row, first + j) = read.View()(row, j);
                 first += widths[f];
             }
             return samples;
@@ -186,8 +190,10 @@ namespace DNDS::Cauchy
                                   bg.reconstruction != "variational" || bg.cfv.maxOrder < 2,
                               "Cartesian polynomial refinement needs at least two Gauss points per direction");
         int validSource = 1;
-        for (auto i : _placement.LocalDomains())
-            validSource &= int(_domains[i]->Admissible(_domains[i]->Dofs()));
+        _placement.ControlContext()->LocalStage([&]
+                                                {
+            for (auto i : _placement.LocalDomains())
+                validSource &= int(_domains[i]->LocalAdmissible(_domains[i]->Dofs())); });
         MPI_Allreduce(MPI_IN_PLACE, &validSource, 1, MPI_INT, MPI_MIN, control);
         DNDS_check_throw_info(validSource, "inadmissible accepted overset means");
         Domains replacement(_domains.size());
@@ -221,10 +227,24 @@ namespace DNDS::Cauchy
                               donor.workspace = fv.BuildWorkspace(donor.state, old.ChemicalWorkers());
                               if (const auto &input = execution.interfaces->active)
                                   fv.SetBoundaryInputs(*donor.workspace, *input);
-                              fv.Execute(donor.state, *donor.reconstruction, *donor.workspace, execution.Context(),
-                                         FiniteVolumeEvaluation::Reconstruction(_time));
-                              execution.Synchronize();
-                              donor.publication.emplace(fv.PublishInterfaceDonor(donor.state, *donor.reconstruction, *donor.workspace, true));
+                          }
+                          if (request.reconstruct)
+                          {
+                              std::vector<SpatialInput> inputs;
+                              for (auto i : _placement.LocalDomains())
+                              {
+                                  auto &donor = *donors[i];
+                                  inputs.push_back({_domains[i]->Discretization(), donor.state, *donor.reconstruction, *donor.workspace, _time});
+                              }
+                              _spatialBatch->PrepareDonors(inputs, true);
+                              _placement.ControlContext()->LocalStage([&]
+                                                                      {
+                                  for (auto i : _placement.LocalDomains())
+                                  {
+                                      auto &donor = *donors[i];
+                                      donor.publication.emplace(_domains[i]->Discretization().PublishInterfaceDonor(
+                                          donor.state, *donor.reconstruction, *donor.workspace,true));
+                                  } });
                           }
                           const auto moved = MPI_Wtime();
                           diagnostics.domainSeconds = moved - start;
@@ -240,7 +260,7 @@ namespace DNDS::Cauchy
                                   typename std::decay_t<decltype(plan)>::Evaluator evaluate;
                                   if (reconstruct)
                                       evaluate = [&](size_t d, const auto &route)
-                                      { return Sample(route, _domains[ids[d]].get(), donors[ids[d]], widths[ids[d]]); };
+                                      { return Sample(route, _domains[ids[d]].get(), donors[ids[d]], widths[ids[d]], *_rank); };
                                   typename std::decay_t<decltype(plan)>::Transform transform;
                                   if (_config.TreeOverset()->motionInterval)
                                   {
@@ -257,14 +277,12 @@ namespace DNDS::Cauchy
                                           std::copy(local.begin(), local.end(), v);
                                       };
                                   }
-                                  const auto result = plan.TryApply(values, width, evaluate, transform,
-                                                                    [&](size_t receiver, const real *row)
+                                  const auto result = plan.TryApply(values, width, evaluate, transform, [&](size_t receiver, const real *row)
                                                                     {
                                                                         const auto &target = *replacement[ids[receiver]];
                                                                         const bool valid = target._problem.admissibility->View().Admissible(row);
                                                                         diagnostics.rejectedSamples += !valid;
-                                                                        return valid;
-                                                                    });
+                                                                        return valid; }, std::decay_t<decltype(plan)>::SampleOrder::Donor);
                                   if (!result)
                                       return false;
                                   MPI::LocalStage(MPIInfo(control), [&]
@@ -287,9 +305,11 @@ namespace DNDS::Cauchy
                             } });
                               }
                               int valid = 1;
-                              for (auto &next : replacement)
-                                  if (next)
-                                      valid &= int(next->Admissible(next->Dofs()));
+                              _placement.ControlContext()->LocalStage([&]
+                                                                      {
+                                  for (auto &next : replacement)
+                                      if (next)
+                                          valid &= int(next->LocalAdmissible(next->Dofs())); });
                               MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, control);
                               return bool(valid);
                           };
@@ -333,47 +353,79 @@ namespace DNDS::Cauchy
                 }
                 diagnostics.retainedWarmStart=request.preserveWarmStart && plan.SameSupports();
                 if (diagnostics.retainedWarmStart)
-                    for (size_t d = 0; d < ids.size(); ++d)
+                {
+                    // Ordinals follow the transition, which need not match
+                    // simulation order. Include a slot for optional limiter
+                    // history after the physical fields of each modal domain.
+                    using Field = typename std::decay_t<decltype(plan)>::WarmField;
+                    std::vector<Field> fields;
+                    std::vector<index> dimensions;
+                    std::vector<std::optional<EquationDofs>> warm(ids.size());
+                    _placement.ControlContext()->LocalStage([&] {
+                        for (size_t d=0; d<ids.size(); ++d)
+                        {
+                            const auto i = ids[d];
+                            if (_config.Domains()[i].settings.numerics.reconstruction != "variational")
+                                continue;
+                            const auto &old = _domains[i];
+                            const auto &next = replacement[i];
+                            const EquationDofs *guess = nullptr;
+                            std::optional<Array> history;
+                            if (old)
+                            {
+                                const auto &fv = old->Discretization();
+                                guess = &fv.ReconstructionGuess(*old->_state.reconstruction);
+                                history = fv.LimitedVRHistory(*old->_state.reconstruction);
+                                warm[d].emplace(EquationDofOperations::NewVector(next->Discretization().ReconstructionGuess(*next->_state.reconstruction)));
+                            }
+                            const auto add = [&](std::optional<Array> array) {
+                                const index width = array ? index(array->Layout().Width()) : 0;
+                                dimensions.push_back(width);
+                                dimensions.push_back(old ? -width : std::numeric_limits<index>::lowest());
+                                fields.push_back({d, std::move(array), 0});
+                            };
+                            for (index f=0; f<index(widths[i].size()); ++f)
+                                add(guess ? std::optional<Array>(guess->PhysicalField(f).Owned()) : std::nullopt);
+                            add(std::move(history));
+                        }
+                    });
+                    if (!dimensions.empty())
+                        _controlReductions.Reduce<Runtime::Reduction::Max>(SpanView<index>{dimensions.data(),index(dimensions.size())});
+                    std::vector<Field> present;
+                    for (size_t k=0; k<fields.size(); ++k)
+                    {
+                        const auto width = dimensions[2*k];
+                        DNDS_check_throw_info(-width==dimensions[2*k+1],"inconsistent warm field widths on transfer owners");
+                        fields[k].width = width;
+                        if (width)
+                            present.push_back(fields[k]);
+                    }
+                    const auto received = plan.CopyCompatibleBatch(present);
+                    size_t item=0, cursor=0;
+                    for (size_t d=0; d<ids.size(); ++d)
                     {
                         const auto i = ids[d];
                         if (_config.Domains()[i].settings.numerics.reconstruction != "variational")
                             continue;
-                        const auto &old = _domains[i];
                         const auto &next = replacement[i];
-                        const auto root = _placement.Group(i).ranks.front();
-                        const EquationDofs *guess = nullptr;
-                        std::optional<EquationDofs> warm;
-                        std::optional<Array> history;
-                        if (old)
+                        for (index f=0; f<index(widths[i].size()); ++f)
                         {
-                            const auto &fv = old->Discretization();
-                            guess = &fv.ReconstructionGuess(*old->_state.reconstruction);
-                            history = fv.LimitedVRHistory(*old->_state.reconstruction);
-                            warm.emplace(EquationDofOperations::NewVector(next->Discretization().ReconstructionGuess(*next->_state.reconstruction)));
+                            DNDS_check_throw_info(fields.at(item++).width>0,"missing reconstruction field");
+                            const auto &values=received.at(cursor++);
+                            if (!next)
+                                continue;
+                            auto write = warm[d]->PhysicalField(f).Owned().Write();
+                            const auto read = values.Read();
+                            for (index row = 0; row < values.RowCount(); ++row)
+                                for (index k = 0; k < index(values.Layout().Width()); ++k)
+                                    write.View()(row,k)=read.View()(row,k);
                         }
-                        const auto copy = [&](const std::optional<Array> &array)
-                        {
-                            index width = array ? index(array->Layout().Width()) : 0;
-                            MPI_Bcast(&width, 1, MPI_INT64_T, root, control);
-                            return width ? std::optional<Array>(plan.CopyCompatible(d, array, width)) : std::nullopt;
-                        };
-                        for (index f = 0; f < index(widths[i].size()); ++f)
-                        {
-                            const auto values = copy(guess ? std::optional<Array>(guess->PhysicalField(f).Owned()) : std::nullopt);
-                            if (warm)
-                            {
-                                auto write = warm->PhysicalField(f).Owned().Write();
-                                const auto read = values->Read();
-                                for (index row = 0; row < values->RowCount(); ++row)
-                                    for (index k = 0; k < index(values->Layout().Width()); ++k)
-                                        write.View()(row, k) = read.View()(row, k);
-                            }
-                        }
-                        const auto previous = copy(history);
+                        const auto *previous=fields.at(item++).width ? &received.at(cursor++) : nullptr;
                         if (next)
-                            next->Discretization().RestoreReconstructionGuess(*next->_state.reconstruction, *warm,
+                            next->Discretization().RestoreReconstructionGuess(*next->_state.reconstruction,*warm[d],
                                 previous ? OptionalRef<const Array>(*previous) : OptionalRef<const Array>{});
-                    } }, transfer);
+                    }
+                } }, transfer);
                           for (auto &next : replacement)
                               if (next)
                               {

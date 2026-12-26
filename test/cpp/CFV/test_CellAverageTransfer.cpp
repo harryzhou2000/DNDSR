@@ -49,6 +49,19 @@ static void CheckDyadic(D::SfcOrdering order)
     };
     const auto fine = split.Apply({parent}, 1, sample);
     compare(fine.front(), children);
+    // Query and donor ordinals are distinct, especially when a single
+    // coarse owner serves child sites on every rank. Only the controller
+    // exchanges donor-side values.
+    const auto local = [](size_t, const G::DistributedDonorPointRoute &route)
+    {
+        const auto xyz = route.DonorQueryPoints().Read();
+        return R::BuildArrayRows<double>(route.DonorQueryCells().RowCount(), [](size_t)
+                                         { return 1; }, [&](size_t i, auto row)
+                                         { row[0] = 1 + 2 * xyz.View()(i, 0) + 4 * xyz.View()(i, 1) + 6 * xyz.View()(i, 2); }, 1);
+    };
+    const auto routed = split.TryApply({parent}, 1, local, {}, {}, Plan::SampleOrder::Donor);
+    REQUIRE(routed.has_value());
+    compare(routed->front(), children);
     const auto merge = Plan::Prepare(C::CartesianTransition<dim>(b, a));
     compare(merge.Apply({fine.front()}, 1).front(), parent);
     // Independent box average of sum_j (j+1) x_j^3. A point at the
@@ -97,6 +110,20 @@ static void CheckDyadic(D::SfcOrdering order)
     CHECK_FALSE(split.SameSupports());
     CHECK_THROWS(split.CopyCompatible(0, parent, 1));
     compare(identity.CopyCompatible(0, children, 1), children);
+    // Different modal and limiter widths travel in the same ordered packet.
+    const auto modes = R::BuildArrayRows<double>(children.RowCount(), [](size_t)
+                                                 { return 3; }, [](size_t i, auto row)
+                                                 { for (int k = 0; k < 3; ++k) row[k] = 1000 * world.rank + i * 3 + k; }, 3);
+    const auto batch = identity.CopyCompatibleBatch({{0, children, 1}, {0, modes, 3}, {0, children, 1}});
+    REQUIRE(batch.size() == 3);
+    compare(batch[0], children);
+    compare(batch[2], children);
+    const auto expected = modes.Read();
+    const auto restored = batch[1].Read();
+    for (Row row = 0; row < children.RowCount(); ++row)
+        for (int k = 0; k < 3; ++k)
+            CHECK(restored.View()(row, k) == expected.View()(row, k));
+    CHECK_THROWS(identity.CopyCompatibleBatch({{0, children, 1}, {0, modes, world.rank == 0 ? 2 : 3}}));
     compare(identity.Apply({children}, 1).front(), children);
     CHECK_THROWS(identity.Apply({children}, 2));
     std::vector<uint8_t> bits(b.Cells().NumOwned(), 1);
