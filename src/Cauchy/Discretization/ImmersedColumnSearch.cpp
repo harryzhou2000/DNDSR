@@ -4,6 +4,7 @@
 #include "FiniteVolume.hpp"
 #include "Cauchy/Boundary/WallStationSelection.hpp"
 #include "Geom/Cartesian/SegmentQueries.hpp"
+#include "CFV/Math/CartesianTaylorBasis.hpp"
 #include "Geom/Setup/RecordBatch.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Runtime/Array/RowBuilder.hpp"
@@ -177,9 +178,11 @@ namespace DNDS::Cauchy
                         const auto &ray = rays[size_t(i)];
                         const auto &q = sites[ray.site];
                         const auto &a = q.point;
-                        const tPoint b = a + ray.high * q.normal;
+                        // Include the positive-side leaf if the last target is on a split.
+                        const real reach = search.Fixed() ? ray.high + 1e-10 * ray.high : ray.high;
+                        const tPoint b = a + reach * q.normal;
                         const C::SegmentQuery<dim> query(root, a, b);
-                        lines[size_t(i)] = {real(Slot(i)),a.x(),a.y(),a.z(),b.x(),b.y(),b.z(),ray.high};
+                        lines[size_t(i)] = {real(Slot(i)),a.x(),a.y(),a.z(),b.x(),b.y(),b.z(),reach};
                         tree.VisitIntersectingRanks(query.Box(), query, [&](int peer) { routes.emplace_back(peer, i); });
                     }
                 }, [&](const auto &route) { send[route.first].push_back(route.second); }); });
@@ -282,7 +285,7 @@ namespace DNDS::Cauchy
                         // grazes the wall. Reject that 1/height amplification before
                         // choosing either modeled stations or the molecular fallback.
                         // Keep the crossing itself for interval and adjacency checks.
-                        x.active=x.active && x.height>=x.halfSide && x.height>=x.begin && x.height<=x.end &&
+                        x.active=x.active && x.height>=x.halfSide && (!search.Fixed() || x.height<=r.high) && x.height>=x.begin && x.height<=x.end &&
                             (offset-x.height*q.normal).norm()<=search.maxCenterOffset*length;
                         count += 2 * int(x.active);
                     }
@@ -329,6 +332,271 @@ namespace DNDS::Cauchy
                                         { row[0] = items[i]; }, 1);
         }
 
+        // Reverse a setup permutation of point queries to return five flow
+        // values per sample. Never exchange the donor's full modal field.
+        template <int dim>
+        R::RowTransferPlan PolynomialRoute(const CartesianDomainSource<dim> &source,
+                                           const std::vector<std::array<real, 4>> &points,
+                                           std::vector<std::vector<index>> send, ImmersedSampling &sampling)
+        {
+            const auto &context = source.space.Mesh().Topology().Context();
+            R::Array<real> table;
+            context->LocalStage([&]
+                                { table = R::BuildArrayRows<real>(points.size(), [](size_t)
+                                                                  { return 4; }, [&](size_t i, auto row)
+                                                                  { std::copy_n(points[i].data(), 4, row.begin()); }, 4); });
+            const auto batch = R::SparseBatchExchange::Build(context, table.RowCount(), std::move(send));
+            const auto received = batch.Exchange(table);
+            context->LocalStage([&]
+                                {
+                const auto access = source.space.Mesh().AcquireRead();
+                const auto mesh = access.HostView();
+                Geom::tGPoint axes = Geom::tGPoint::Identity();
+                for (int i = 0; i < dim; ++i)
+                    for (int j = 0; j < dim; ++j)
+                        axes(i,j) = mesh.root.axes[i][j];
+                const auto basis = CFV::Math::MakeCartesianTaylorBasis(dim, 2, axes);
+                const auto read = received.Read();
+                const auto rows = read.View();
+                std::vector<ImmersedPolynomialPoint> queries(size_t(rows.RowCount()));
+                OMP::ForSetupRows(0, rows.RowCount(), [&](index row)
+                                  {
+                    const auto *v = rows.Row(row);
+                    auto &query = queries[size_t(row)];
+                    const bool backup = v[0] < 0;
+                    query.cell = Slot(index(backup ? -1 - v[0] : v[0]));
+                    DNDS_check_throw_info(query.cell < source.numbering->Cells().NumOwned(), "invalid wall sample owner");
+                    query.modes = backup ? 0 : basis.basis.size - 1;
+                    if (backup) return;
+                    // The request contains world displacement divided by half side.
+                    const auto p = basis.Point<false>({v[1], v[2], v[3]}, {0,0,0}, 1.);
+                    for (int m = 0; m < query.modes; ++m)
+                        query.shape[m] = basis.ReconstructionDerivative<false>(0, m, p);
+                });
+                sampling.queries = R::MetadataBuffer<ImmersedPolynomialPoint>(queries);
+                sampling.queries.SetDiagnosticName("Cauchy/WallModel/IBM/polynomialQueries", DNDS_ALLOCATION_SITE()); });
+            return batch.Route().Reverse();
+        }
+
+        struct Target
+        {
+            index donor = -1, lower = -1, upper = -1, third = -1;
+            real height = 0;
+        };
+
+        // The point itself needs an active leaf. Projected center eligibility
+        // only controls the molecular backup and ray interpolation supports.
+        void LocateTargets(const Ray &r, const WallRaySearchSettings &search, real length,
+                           const std::vector<Station> &stations, Target *targets, index &fallback)
+        {
+            index end = r.first;
+            while (end < r.end && !stations[end].halfSide)
+                ++end;
+            while (end < r.end && stations[end].halfSide)
+            {
+                if (fallback < 0 && stations[end].active)
+                    fallback = end;
+                ++end;
+            }
+            index j = r.first;
+            for (size_t k = 0; k < search.heights.size(); ++k)
+            {
+                auto &t = targets[k];
+                const real d = search.heights[k] * length;
+                if (d < r.low || d > r.high)
+                    continue;
+                t.height = d;
+                // Half-open intervals assign a split hit to the next leaf.
+                while (j < end && stations[j].end <= d)
+                    ++j;
+                if (j == end || !stations[j].halfSide || stations[j].depth < search.skipLayers || stations[j].begin > d)
+                    continue;
+                t.donor = j;
+                if (search.sampling != "fixedRay")
+                    continue;
+                for (index p = r.first; p < end; ++p)
+                {
+                    const auto &s = stations[p];
+                    if (!s.active || s.depth < search.skipLayers)
+                        continue;
+                    if (s.height <= d)
+                        t.lower = p;
+                    if (s.height >= d)
+                    {
+                        t.upper = p;
+                        break;
+                    }
+                }
+                if (t.upper < 0 || t.lower == t.upper)
+                    continue;
+                // -1 denotes the wall endpoint. When it is already the lower
+                // bracket endpoint, it cannot be the third point as well.
+                real best = t.lower < 0 ? std::numeric_limits<real>::infinity() : d;
+                t.third = t.lower < 0 ? -2 : -1;
+                const real lo = t.lower < 0 ? 0. : stations[t.lower].height;
+                const real hi = stations[t.upper].height;
+                for (index p = r.first; p < end; ++p)
+                {
+                    const auto &s = stations[p];
+                    if (!s.active || s.depth < search.skipLayers || (s.height >= lo && s.height <= hi))
+                        continue;
+                    if (std::abs(s.height - d) < best)
+                    {
+                        t.third = p;
+                        best = std::abs(s.height - d);
+                    }
+                }
+                if (best > search.maxThirdDistance * length)
+                    t.third = -2;
+            }
+        }
+
+        template <int dim>
+        ImmersedColumnPlan FixedPlan(const FiniteVolume &fv, const CartesianDomainSource<dim> &source,
+                                     const std::vector<ImmersedColumnSite> &sites, const std::vector<Ray> &rays,
+                                     const std::vector<Station> &traced)
+        {
+            const auto context = fv.Metrics().Communication();
+            const MPIInfo mpi(context->Communicator());
+            const auto &model = fv.Settings().numerics.wallModel;
+            const auto &search = model.search;
+            const size_t width = search.heights.size();
+            R::Array<ImmersedColumn> columnRows;
+            R::Array<WallModel::PointRow> stationRows;
+            index remote = 0;
+            ImmersedSampling sampling;
+            sampling.fixed = true;
+            sampling.polynomial = search.sampling == "fixedReconstruction";
+            std::vector<Target> targets;
+            std::vector<index> fallback, checks;
+            std::vector<Segment> segments;
+            context->LocalStage([&]
+                                {
+                DNDS_check_throw_info(width && rays.size() <= size_t(INT32_MAX) / width, "too many fixed wall targets");
+                targets.resize(rays.size() * width);
+                fallback.resize(rays.size(), -1);
+                OMP::ForSetupRows(0, index(rays.size()), [&](index i)
+                                  { LocateTargets(rays[i], search, model.referenceLength, traced, &targets[i * width], fallback[i]); });
+                if (!sampling.polynomial) return; // A visible upper bracket certifies the ray prefix.
+                checks.reserve(targets.size());
+                segments.reserve(targets.size());
+                for (size_t j = 0; j < targets.size(); ++j)
+                {
+                    const auto &t = targets[j];
+                    if (t.donor < 0) continue;
+                    const auto &q = sites[rays[j / width].site];
+                    checks.push_back(index(j));
+                    segments.push_back({q.point, q.point + t.height * q.normal, q.body, q.primitive});
+                } });
+            if (sampling.polynomial)
+            {
+                const auto visible = Visible(source, *fv.PreparedGeometry().Immersed(), segments);
+                for (size_t j = 0; j < checks.size(); ++j)
+                    if (!visible[j])
+                        targets[checks[j]].donor = -1;
+            }
+
+            std::vector<std::array<real, 4>> points;
+            std::vector<std::vector<index>> send(mpi.size);
+            std::vector<R::RowRequest> requests;
+            context->LocalStage([&]
+                                {
+                std::vector<ImmersedColumn> columns(rays.size());
+                std::vector<WallModel::PointRow> stations;
+                std::vector<ImmersedRayBracket> brackets;
+                stations.reserve(targets.size());
+                if (sampling.polynomial) points.reserve(targets.size() + rays.size());
+                else brackets.reserve(targets.size());
+                std::map<std::pair<int,int>,int> slots;
+                const auto query = [&](const Station &s, bool backup, const tPoint &delta)
+                {
+                    const int slot = Slot(index(points.size()));
+                    send[s.donor].push_back(slot);
+                    points.push_back({backup ? -1. - s.cell : real(s.cell), delta.x(), delta.y(), delta.z()});
+                    remote += s.donor != mpi.rank;
+                    return slot;
+                };
+                const auto center = [&](index j)
+                {
+                    if (j < 0) return -1;
+                    const auto &s = traced[j];
+                    const auto key = std::make_pair(s.donor, s.cell);
+                    auto [it, added] = slots.try_emplace(key, -1);
+                    if (added)
+                    {
+                        if (sampling.polynomial)
+                            it->second = query(s, true, tPoint::Zero());
+                        else
+                        {
+                            it->second = Slot(index(requests.size()));
+                            requests.push_back({s.donor, s.cell, it->second});
+                            remote += s.donor != mpi.rank;
+                        }
+                    }
+                    return it->second;
+                };
+                for (size_t i = 0; i < rays.size(); ++i)
+                {
+                    auto &c = columns[i];
+                    c.site = rays[i].site;
+                    const auto &q = sites[c.site];
+                    c.wall = {{q.normal.x(), q.normal.y(), q.normal.z()}, fv.Settings().boundaries.at(std::to_string(q.zone)).temperature};
+                    c.molecular = center(fallback[i]);
+                    if (c.molecular >= 0) c.height = traced[fallback[i]].height;
+                    c.first = index(stations.size());
+                    bool inRange = false;
+                    for (size_t k = 0; k < width; ++k)
+                    {
+                        const auto &t = targets[i * width + k];
+                        inRange |= t.height > 0;
+                        if (t.donor < 0) continue;
+                        int slot;
+                        if (sampling.polynomial)
+                        {
+                            const auto &s = traced[t.donor];
+                            slot = query(s, false, (q.point + t.height * q.normal - s.center) / s.halfSide);
+                        }
+                        else
+                        {
+                            if (t.upper < 0) continue;
+                            slot = Slot(index(brackets.size()));
+                            ImmersedRayBracket b{center(t.lower),center(t.upper),-1,Slot(c.molecular),0,0,0};
+                            if (t.lower != t.upper)
+                            {
+                                const real l = t.lower < 0 ? 0 : traced[t.lower].height;
+                                const real r = traced[t.upper].height;
+                                b.fraction = (t.height-l)/(r-l);
+                                if (t.third != -2)
+                                {
+                                    const real x = t.third < 0 ? 0 : traced[t.third].height;
+                                    b.third = center(t.third);
+                                    b.thirdWeight = (t.height-l)*(t.height-r)/((x-l)*(x-r));
+                                    b.rightCorrection = -b.thirdWeight*(x-l)/(r-l);
+                                }
+                            }
+                            brackets.push_back(b);
+                        }
+                        stations.push_back({slot,false,t.height});
+                    }
+                    c.end = index(stations.size());
+                    sampling.clipped += !inRange;
+                    sampling.unsupported += inRange && c.first == c.end;
+                }
+                columnRows = ArrayOf(columns);
+                stationRows = ArrayOf(stations);
+                columnRows.SetName("Cauchy/WallModel/IBM/columns", DNDS_ALLOCATION_SITE());
+                stationRows.SetName("Cauchy/WallModel/IBM/stations", DNDS_ALLOCATION_SITE());
+                if (!sampling.polynomial)
+                {
+                    sampling.brackets = R::MetadataBuffer<ImmersedRayBracket>(brackets);
+                    sampling.brackets.SetDiagnosticName("Cauchy/WallModel/IBM/rayBrackets", DNDS_ALLOCATION_SITE());
+                } });
+            auto route = sampling.polynomial
+                             ? PolynomialRoute(source, points, std::move(send), sampling)
+                             : R::RowTransferPlan(context, source.numbering->Cells().NumOwned(), index(requests.size()), requests);
+            return {std::move(columnRows), std::move(stationRows), PrepareFluxProjection(fv, sites), std::move(route), index(sites.size()), remote, {model.referenceLength, model.heatFluxFloor, 0, 0}, std::move(sampling)};
+        }
+
         template <int dim>
         ImmersedColumnPlan Build(const FiniteVolume &fv, const CartesianDomainSource<dim> &source)
         {
@@ -364,6 +632,8 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(MPI::AllreduceValue<MPI::Reduction::Sum>(index(rays.size()), mpi.comm) > 0,
                                   "empty immersed wall-model selection");
             auto traced = Trace(source, wall, sites, search, model.referenceLength, rays);
+            if (search.Fixed())
+                return FixedPlan(fv, source, sites, rays, traced);
             R::Array<ImmersedColumn> columnRows;
             R::Array<WallModel::PointRow> stationRows;
             index remote = 0;
@@ -454,7 +724,7 @@ namespace DNDS::Cauchy
                 columnRows.SetName("Cauchy/WallModel/IBM/columns", DNDS_ALLOCATION_SITE());
                 stationRows.SetName("Cauchy/WallModel/IBM/stations", DNDS_ALLOCATION_SITE()); });
             R::RowTransferPlan route(context, source.numbering->Cells().NumOwned(), index(requests.size()), requests);
-            return {std::move(columnRows), std::move(stationRows), PrepareFluxProjection(fv, sites), std::move(route), index(sites.size()), remote, {model.referenceLength, model.heatFluxFloor, model.eta.value_or(-1), 0}};
+            return {std::move(columnRows), std::move(stationRows), PrepareFluxProjection(fv, sites), std::move(route), index(sites.size()), remote, {model.referenceLength, model.heatFluxFloor, model.eta.value_or(-1), 0}, {}};
         }
     }
 

@@ -74,6 +74,15 @@ namespace DNDS::Cauchy
                               "invalid CUDA device ordinal");
         const auto &numerics = settings.numerics;
         const auto &wallModel = numerics.wallModel;
+        if (wallModel.search.Fixed() || !wallModel.search.heights.empty())
+        {
+            DNDS_check_throw_info(wallModel.search.enabled && settings.immersedWall.Reconstructed() &&
+                                      settings.immersedWall.Stationary() && wallModel.eta == 0 && wallModel.lambda == 0,
+                                  "fixed wall sampling requires stationary reconstructed IBM, native search and explicit eta=lambda=0");
+            if (wallModel.search.sampling == "fixedReconstruction")
+                DNDS_check_throw_info(numerics.reconstruction == "variational" && numerics.cfv.maxOrder == 2 && numerics.cfv.intOrder == 3,
+                                      "fixedReconstruction requires variational P2/Q3");
+        }
         if (wallModel.search.enabled || !wallModel.archive.empty())
         {
             if (wallModel.search.enabled)

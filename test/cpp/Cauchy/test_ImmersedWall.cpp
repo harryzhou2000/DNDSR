@@ -26,6 +26,7 @@ namespace
     namespace C = DNDS::Cauchy;
     using DNDS::Geom::tPoint;
     DNDS::MPIInfo mpi;
+    std::vector<double> ReadImmersedOutput(hid_t file, const char *name);
 
     C::DomainSettings Settings()
     {
@@ -627,7 +628,12 @@ namespace
             CHECK(column.molecular >= 0);
             CHECK(column.height >= .5 * .0625);
             for (I j = column.first; j < column.end; ++j)
-                CHECK(stations.View()(j, 0).height >= column.height);
+            {
+                if (plan.sampling.fixed)
+                    CHECK(stations.View()(j, 0).height == .125);
+                else
+                    CHECK(stations.View()(j, 0).height >= column.height);
+            }
         }
         R::Array<I> ids(R::RowLayout::Dense(I(sites.size()), 1));
         {
@@ -677,6 +683,228 @@ namespace
         for (double weight : measure)
             CHECK(std::abs(weight - std::acos(-1.) / measure.size()) < 1.e-13);
         CHECK(bool(map.route) == (mpi.size > 1));
+    }
+}
+
+TEST_CASE("Fixed Fu sampling validates the ordered list and the equilibrium branch")
+{
+    auto s = Settings();
+    auto &r = s.numerics.wallModel.search;
+    r.Validate();
+    r.sampling = "fixedRay";
+    CHECK_THROWS(r.Validate());
+    for (auto h : {0., -.1, .001, .0005, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+    {
+        r.heights = {.001, h};
+        CHECK_THROWS(r.Validate());
+    }
+    r.heights = {.001, .002, .004};
+    r.Validate();
+    r.sampling = "cellCenters";
+    CHECK_THROWS(r.Validate());
+    r.sampling = "other";
+    CHECK_THROWS(r.Validate());
+    r.sampling = "fixedReconstruction";
+    CHECK_THROWS(Config(s));
+}
+
+TEST_CASE("Fixed station sampling preserves means and bounds the ray interpolant")
+{
+    using W = C::ImmersedRayBracket;
+    const auto gas = C::PerfectGas{};
+    const auto means = [](DNDS::index j, int c)
+    {
+        const double u = j == 0 ? 1 : j == 1 ? 4
+                                             : 9;
+        const double row[] = {1, u, 0, 0, 2.5 + .5 * u * u};
+        return row[c];
+    };
+    // Uniform gas with u=x^2 at 1, 2, 3. At 1.5 the linear and quadratic
+    // interpolants differ. The wall support at 0 is isothermal and at rest.
+    const auto sample = [&](W q)
+    { return C::InterpolateImmersedRay(gas, 1, q, means); };
+    CHECK(sample({0, 1, 2, 0, .5, .25, -.125})[1] == doctest::Approx(2.25));
+    CHECK(sample({0, 1, -1, 0, .5, 0, 0})[1] == doctest::Approx(2.5));
+    CHECK(sample({-1, 0, 1, 0, .5, .25, -.125})[1] == doctest::Approx(.25));
+    CHECK(sample({0, 1, 2, 0, .5, 0, 1})[1] == doctest::Approx(4));
+    CHECK(sample({2, 2, -1, 0, 0, 0, 0})[1] == doctest::Approx(9));
+    C::ImmersedPolynomialPoint point{0, 5, {.5, 0, .25 - 1. / 3., 0, 0}};
+    const auto coeff = [](DNDS::index, int k)
+    { return k == 5 ? 2. : k == 7 ? 3.
+                                  : 0.; };
+    double u[5]{};
+    auto store = [&](DNDS::index, int c) -> double &
+    { return u[c]; };
+    C::SampleImmersedPolynomial(0, point, means, coeff, store);
+    CHECK(u[1] == doctest::Approx(1.75));
+    point.modes = 0;
+    C::SampleImmersedPolynomial(0, point, means, coeff, store);
+    CHECK(u[1] == 1);
+}
+
+TEST_CASE("Only fixed stations prefer the nearest valid sample when all y stars exceed 120")
+{
+    namespace W = C::WallModel;
+    W::GasProperties gas{1, 3.5, .72, 1e-5, 1., 0., false};
+    W::WallReference wall{{0, 1, 0}, 1};
+    auto select = [&](bool fixed, double speed)
+    {
+        return W::EvaluateEquilibriumSegment(3, gas, wall, [](int j)
+                                             { return W::PointRow{j, false, .5 * (j + 1)}; }, [&](int j)
+                                             { return W::CellState{1, j == 0 ? 0. : j == 1 ? .5
+                                                                                           : speed,
+                                                                   0, 0, j == 0 ? 0. : 1.}; }, [](const W::CellState &v)
+                                             { return v[4]; }, fixed);
+    };
+    const auto reference = select(false, .1);
+    const auto fixed = select(true, .1);
+    REQUIRE(reference.wallUnits > 120);
+    CHECK(reference.equilibrium.height == 1.5);
+    CHECK(fixed.equilibrium.height == 1.);
+    CHECK(fixed.wallUnits > reference.wallUnits);
+    // A cold far station below the band restores the ordinary distance rule.
+    CHECK(select(true, 0).equilibrium.height == 1.5);
+    CHECK(W::BandDistance(120) == 0);
+}
+
+TEST_CASE("Fixed immersed stations use the current publication across graded partitions")
+{
+    for (const auto &sampling : {std::string("fixedRay"), std::string("fixedReconstruction")})
+    {
+        CAPTURE(sampling);
+        auto s = Settings();
+        s.mesh.dimension = 3;
+        auto &tree = s.mesh.cartesian;
+        tree.origin[2] = -2;
+        tree.boundaryZones[4] = tree.boundaryZones[5] = 3;
+        tree.sizeRegions.front().size = .125;
+        tree.solids.front().region.center = tree.sizeRegions.front().region.center = {.013, .021, .091};
+        s.immersedWall.motion = {};
+        s.execution.overlap = false;
+        s.equation = C::EquationSettings{};
+        s.equation.transport = "NewtonianFourier";
+        s.equation.viscosity = .001;
+        s.initialState = nullptr;
+        s.initialPrimitive = {1., .05, 0., 0., 1.};
+        for (auto zone : {"3", "4"})
+        {
+            s.boundaries[zone] = C::BoundarySettings{};
+            s.boundaries[zone].kind = "farfield";
+            s.boundaries[zone].primitive = s.initialPrimitive;
+        }
+        s.boundaries["2"].thermal = "isothermal";
+        s.boundaries["2"].temperature = .98;
+        s.numerics.reconstruction = "variational";
+        s.numerics.cfv.maxOrder = 2;
+        s.numerics.cfv.intOrder = 3;
+        s.numerics.cfv.SORInstead = false;
+        s.numerics.cfv.functional.dirWeightScheme = DNDS::CFV::ReconstructionFunctionalSettings::DirectionalWeight::HQM_OPT;
+        s.numerics.reconstructionIterations = 2;
+        s.numerics.limiter = "LVR";
+        s.numerics.p1Limiter = "Barth";
+        s.numerics.limitedVR = DNDS::CFV::LimitedVRSettings::ForVariant("v3");
+        s.implicit.linear.method = "jacobi";
+        s.implicit.iterations = 2;
+        s.implicit.rejectUnconvergedStages = false;
+        auto &model = s.numerics.wallModel;
+        model.search.enabled = true;
+        model.search.zones = {2};
+        model.search.maxHeight = .75;
+        model.search.stations = 1;
+        model.search.maxThirdDistance = .375;
+        model.search.sampling = sampling;
+        model.search.heights = {.125, .14, .25, .5};
+        model.lambda = 0;
+        CHECK_THROWS(Config(s));
+        model.eta = 0;
+        C::Simulation cpu(Config(s), mpi.comm);
+        auto &domain = cpu.GetDomain(0);
+        const auto plan = C::ImmersedColumnPlan::Prepare(domain.Discretization());
+        CHECK(plan.sampling.polynomial == (sampling == "fixedReconstruction"));
+        CHECK(plan.sampling.unsupported == 0);
+        CHECK((plan.stations.RowCount() > plan.columns.RowCount() || !plan.columns.RowCount()));
+        if (plan.sampling.polynomial)
+        {
+            const auto cold = cpu.MeasureImmersedLoads();
+            CHECK(cold.equilibriumSites == 0);
+            CHECK(cold.stateFallbacks == cold.sites);
+        }
+        const auto &host = domain.Residual().CoupledField().Owned();
+        const auto ref = cpu.MeasureImmersedLoads();
+        REQUIRE(ref.sites > 0);
+        CHECK(ref.equilibriumSites == ref.sites);
+        CHECK(ref.maximumStationHeight <= .5);
+        CHECK(ref.maximumStationHeight >= .125);
+        CHECK(ref.heatIntoWall > 0);
+        if (mpi.size > 1)
+            CHECK(ref.remoteStations > 0);
+        MESSAGE(sampling, " heat=", ref.heatIntoWall, " height=", ref.maximumStationHeight, " remote=", ref.remoteStations);
+#ifdef DNDS_USE_CUDA
+        if (std::getenv("DNDS_TEST_IMMERSED_CUDA"))
+        {
+            s.execution.device = "cuda";
+            s.execution.deviceOrdinal = 0;
+            if (mpi.size > 1)
+                s.execution.communication = s.execution.nonlinearReduction = "nccl";
+            C::Simulation gpu(Config(s), mpi.comm);
+            const auto device = gpu.GetDomain(0).Residual().CoupledField().Owned().To(DNDS::Runtime::Device::Host());
+            const auto a = host.Read(), b = device.Read();
+            REQUIRE(a.View().RowCount() == b.View().RowCount());
+            REQUIRE(a.View().Width() == b.View().Width());
+            double error = 0;
+            for (DNDS::index i = 0; i < a.View().RowCount(); ++i)
+                for (int j = 0; j < 5; ++j)
+                {
+                    const double x = a.View()(i, j), y = b.View()(i, j);
+                    REQUIRE(std::isfinite(y));
+                    error = std::max(error, std::abs(y - x) / (1 + std::abs(x)));
+                }
+            const auto actual = gpu.MeasureImmersedLoads();
+            CHECK(error < 3e-7);
+            CHECK(actual.equilibriumSites == ref.equilibriumSites);
+            CHECK(actual.maximumStationHeight == ref.maximumStationHeight);
+            CHECK(actual.heatIntoWall == doctest::Approx(ref.heatIntoWall).epsilon(1.e-7).scale(1.));
+            MESSAGE(sampling, " CPU/CUDA scaled residual error=", error, " GPU heat=", actual.heatIntoWall);
+            REQUIRE(gpu.Advance(1e-6).accepted);
+            const auto accepted = gpu.MeasureImmersedLoads();
+            CHECK(accepted.equilibriumSites == accepted.sites);
+            CHECK(std::isfinite(accepted.heatIntoWall));
+        }
+#else
+        (void)host;
+#endif
+        REQUIRE(cpu.Advance(1e-6).accepted);
+        const auto accepted = cpu.MeasureImmersedLoads();
+        CHECK(accepted.equilibriumSites == accepted.sites);
+        CHECK(std::isfinite(accepted.heatIntoWall));
+        if (mpi.size == 1)
+        {
+            const auto frame = domain.CaptureImmersedWall(false, 1);
+            const auto prefix = (std::filesystem::temp_directory_path() /
+                                 ("dnds-fixed-stations-" + std::to_string(getpid())))
+                                    .string();
+            frame.Write(prefix, domain.Discretization().Metrics().Communication());
+            const auto file = H5Fopen((prefix + "_ibm.vtkhdf").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+            REQUIRE(file >= 0);
+            const auto heights = ReadImmersedOutput(file, "/VTKHDF/CellData/StationHeight");
+            const auto heat = ReadImmersedOutput(file, "/VTKHDF/CellData/HeatIntoWall");
+            H5Fclose(file);
+            std::filesystem::remove(prefix + "_ibm.vtkhdf");
+            REQUIRE(heights.size() == size_t(accepted.sites));
+            for (auto h : heights)
+                CHECK(std::find(model.search.heights.begin(), model.search.heights.end(), h) != model.search.heights.end());
+            CHECK(std::accumulate(heat.begin(), heat.end(), 0.) == doctest::Approx(accepted.heatIntoWall).epsilon(1.e-10).scale(1.));
+        }
+        if (sampling == "fixedReconstruction")
+        {
+            auto &owned = domain.Dofs().CoupledField().Owned();
+            {
+                auto changed = owned.Write();
+            }
+            const auto stale = cpu.MeasureImmersedLoads();
+            CHECK(stale.equilibriumSites == 0);
+            CHECK(stale.stateFallbacks == stale.sites);
+        }
     }
 }
 
@@ -764,6 +992,23 @@ TEST_CASE("Immersed normal stations select from the current solution on a fixed 
         CHECK(driven.viscousForce[0] > 0);
         if (mpi.size >= 4)
             CHECK(driven.remoteStations > 0);
+
+        // Uniform resting gas is an exact solution at both alignments.
+        // Clip the first target despite a center budget of one.
+        for (const double offset : {0., .03125})
+        {
+            s.mesh.cartesian.solids[0].region.center[1] = offset;
+            model.search.sampling = degree ? "fixedReconstruction" : "fixedRay";
+            model.search.stations = 1;
+            model.search.heights = {.0625, .125};
+            C::Simulation fixed(Config(s), mpi.comm);
+            (void)fixed.GetDomain(0).Residual();
+            const auto loads = fixed.MeasureImmersedLoads();
+            CHECK(loads.equilibriumSites == loads.sites);
+            CHECK(loads.maximumStationHeight == .125);
+            CHECK(std::abs(loads.heatIntoWall) < 1.e-11);
+            CheckCircleProjection(fixed.GetDomain(0).Discretization(), degree != 0);
+        }
     }
 }
 

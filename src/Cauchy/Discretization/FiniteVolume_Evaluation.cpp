@@ -860,7 +860,8 @@ namespace DNDS::Cauchy
                                            : schedule.BeginAfterCompute(work.directViscousGradientHalo);
         // Publish the direct physical gradients after limiter/PP, once per row.
         if (work.immersedColumns)
-            incoming.Emplace(work.immersedColumns->Submit(engine, stream));
+            incoming.Emplace(work.immersedColumns->Submit(engine, stream, state.PhysicalField(0).Owned(),
+                                                          work.immersedColumns->Polynomial() ? &reconstruction.FinalizedValues().PhysicalField(0).Owned() : nullptr));
         else if (_data->shiftedWallSites)
             incoming.Emplace(*_data->shiftedWallSites);
         // The physical-gradient RHS itself never interprets coefficient data.

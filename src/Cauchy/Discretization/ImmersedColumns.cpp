@@ -17,8 +17,13 @@ namespace DNDS::Cauchy
 
     ImmersedColumnPlan ImmersedColumnPlan::Placed(R::ExecutionContext context) const
     {
+        auto placed = sampling;
+        if (sampling.polynomial)
+            placed.queries = sampling.queries.CopyTo(context.device, context);
+        else if (sampling.fixed)
+            placed.brackets = sampling.brackets.CopyTo(context.device, context);
         return {columns.To(context.device, context), stations.To(context.device, context),
-                projection.Placed(context), route, samples, remote, controls};
+                projection.Placed(context), route, samples, remote, controls, std::move(placed)};
     }
 
     ImmersedColumnWorkspace::ImmersedColumnWorkspace(std::shared_ptr<const ImmersedColumnPlan> plan,
@@ -29,14 +34,20 @@ namespace DNDS::Cauchy
           values(R::RowLayout::Dense(_plan->samples, 6), state.GetDevice()),
           ghostValues(R::RowLayout::Dense(_plan->projection.ghosts, 6), state.GetDevice())
     {
-        R::PayloadPlan transfer(_plan->route, state.Layout(), R::ElementSchema::Arithmetic<real>());
+        if (Polynomial())
+        {
+            _packed = R::Array<real>(R::RowLayout::Dense(_plan->route.SourceRows(), 5), state.GetDevice());
+            _packed.SetName("Cauchy/WallModel/IBM/polynomialSamples", DNDS_ALLOCATION_SITE());
+        }
+        const auto &source = Polynomial() ? _packed : state;
+        R::PayloadPlan transfer(_plan->route, source.Layout(), R::ElementSchema::Arithmetic<real>());
         _means = R::Array<real>(transfer.DestinationLayout(), state.GetDevice());
         _means.SetName("Cauchy/WallModel/IBM/donorMeans", DNDS_ALLOCATION_SITE());
         _traces.SetName("Cauchy/WallModel/IBM/faceTraces", DNDS_ALLOCATION_SITE());
         values.SetName("Cauchy/WallModel/IBM/wallFluxSamples", DNDS_ALLOCATION_SITE());
         ghostValues.SetName("Cauchy/WallModel/IBM/ghostFluxSamples", DNDS_ALLOCATION_SITE());
         const auto transport = state.GetDevice() == R::Device::Host() ? R::TransferTransport::Direct : R::TransferTransport::DevicePacked;
-        _binding.emplace(transfer.Bind(state, _means, transport, options));
+        _binding.emplace(transfer.Bind(source, _means, transport, options));
         if (_plan->controls.NeedsShortColumn())
         {
             DNDS_check_throw_info(gradient && (gradient->Layout().Width() == 10 || gradient->Layout().Width() == 15),
@@ -56,14 +67,32 @@ namespace DNDS::Cauchy
         }
     }
 
-    const R::Array<real> &ImmersedColumnWorkspace::Submit(R::EagerEngine &engine, const R::ExecutionStream &stream)
+    const R::Array<real> &ImmersedColumnWorkspace::Submit(R::EagerEngine &engine, const R::ExecutionStream &stream,
+                                                          const R::Array<real> &state, const R::Array<real> *finalized)
     {
+        if (Polynomial())
+        {
+            const auto queries = _plan->sampling.queries.View(stream.Context().device);
+            DNDS_check_throw_info(finalized && finalized->RowCount() == state.RowCount() &&
+                                      (finalized->Layout().Width() == 25 || finalized->Layout().Width() == 45),
+                                  "immersed P2 sampling requires current finalized flow coefficients");
+            R::SubmitArrays(engine, stream, [queries](R::ExecutionContext context, auto means, auto modes, auto out)
+                            {
+#ifdef DNDS_USE_CUDA
+                if (context.device.space == R::MemorySpace::CUDA)
+                    return CUDA::PackImmersedSamples(context, queries, means, modes, out);
+#endif
+                DNDS_check_throw_info(context.device == R::Device::Host(), "immersed sampling backend unavailable");
+                OMP::ForRows(0, queries.size(), [&](index i)
+                             { SampleImmersedPolynomial(i, queries[i], means, modes, out); }); }, R::ReadAs<R::UniformTableRows>(state), R::ReadAs<R::UniformTableRows>(*finalized), R::WriteAs<R::UniformTableRows>(_packed));
+        }
         return Evaluate(engine, stream, *_binding, bool(_gradientBinding));
     }
 
     void ImmersedColumnWorkspace::Refresh(R::EagerEngine &engine, const R::ExecutionStream &stream,
                                           const R::Array<real> &accepted, R::TransferOptions options)
     {
+        DNDS_check_throw_info(!Polynomial(), "fixedReconstruction cannot refresh from means alone");
         R::PayloadPlan transfer(_plan->route, accepted.Layout(), R::ElementSchema::Arithmetic<real>());
         const auto transport = accepted.GetDevice() == R::Device::Host() ? R::TransferTransport::Direct : R::TransferTransport::DevicePacked;
         const auto binding = transfer.Bind(accepted, _means, transport, std::move(options));
@@ -93,11 +122,14 @@ namespace DNDS::Cauchy
         auto controls = _plan->controls;
         if (!mixed)
             controls.etaOverride = 0;
-        R::SubmitArrays(engine, stream, [gas = _gas, controls](R::ExecutionContext context, auto columns, auto points, auto means, auto gradients, auto matches)
+        ImmersedStationSampling sampling{{}, _plan->sampling.fixed};
+        if (sampling.fixed && !Polynomial())
+            sampling.brackets = _plan->sampling.brackets.View(stream.Context().device);
+        R::SubmitArrays(engine, stream, [gas = _gas, controls, sampling](R::ExecutionContext context, auto columns, auto points, auto means, auto gradients, auto matches)
                         {
 #ifdef DNDS_USE_CUDA
                 if (context.device.space==R::MemorySpace::CUDA)
-                    return CUDA::EvaluateImmersedColumns(context,gas,columns,points,means,matches,controls,gradients);
+                    return CUDA::EvaluateImmersedColumns(context,gas,columns,points,means,matches,controls,gradients,sampling);
 #endif
                 DNDS_check_throw_info(context.device==R::Device::Host(),"immersed column backend unavailable");
                 OMP::ForRows(0,matches.RowCount(),[&](index i){
@@ -105,9 +137,9 @@ namespace DNDS::Cauchy
                 });
                 OMP::ForRows(0,columns.RowCount(),[&](index i){
                     if (controls.NeedsShortColumn())
-                        SelectImmersedStation<true>(gas,columns(i,0),points,means,matches,controls,gradients);
+                        SelectImmersedStation<true>(gas,columns(i,0),points,means,matches,controls,gradients,sampling);
                     else
-                        SelectImmersedStation<false>(gas,columns(i,0),points,means,matches,controls,gradients);
+                        SelectImmersedStation<false>(gas,columns(i,0),points,means,matches,controls,gradients,sampling);
                 }); }, R::ReadAs<R::FixedRows<1, 1>>(_plan->columns), R::ReadAs<R::FixedRows<1, 1>>(_plan->stations), R::ReadAs<R::UniformTableRows>(_means), R::ReadAs<R::UniformTableRows>(mixed ? _gradients : _means), R::WriteAs<R::UniformTableRows>(values));
     }
 

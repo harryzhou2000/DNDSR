@@ -241,9 +241,13 @@ namespace DNDS::Cauchy
             if (spatial)
                 inputs = fv.PublishInterfaceDonor(_state.trial, reconstruction, work, true).SamplingInputs(0); });
 
-        // Without a spatial publication the only known solution is the mean.
-        // Fu still needs station values at those means, on the same wall plan.
-        if (!spatial && work.immersedColumns)
+        // A cold or invalidated polynomial observation has no matching modes.
+        // Pass no station publication so the physical output marks both wall
+        // loads unavailable, as for other mean-only resolved observations.
+        auto *columns = work.immersedColumns.get();
+        if (!spatial && columns && columns->Polynomial())
+            columns = nullptr;
+        if (!spatial && columns)
         {
             auto lease = work.session.Acquire();
             work.immersedColumns->Refresh(_execution.Engine(), _execution.ComputeStream(), owned,
@@ -255,7 +259,7 @@ namespace DNDS::Cauchy
             std::vector<ImmersedSiteObservation> part;
             next->loads.push_back(projected
                                       ? geometry.Immersed()->Measure(geometry, owned, _state.time, body, rows ? &part : nullptr)
-                                      : ImmersedObservations::Of(fv).Measure(fv, inputs, body, work.immersedColumns.get(),
+                                      : ImmersedObservations::Of(fv).Measure(fv, inputs, body, columns,
                                                                              _execution.ComputeStream().Context(), rows ? &part : nullptr));
             if (rows)
                 rows->insert(rows->end(), part.begin(), part.end());
@@ -327,16 +331,19 @@ namespace DNDS::Cauchy
                                         work->rhsCoefficients->Current(reconstruction->FinalizedValues())));
                 const int spatial = fv->Reductions().Value<Runtime::Reduction::Min>(int(prepared));
                 CFV::DonorInputs inputs(mean);
+                auto *columns = work->immersedColumns.get();
                 if (spatial)
                     inputs = fv->PublishInterfaceDonor(*state, *reconstruction, *work, true).SamplingInputs(0);
-                else if (work->immersedColumns)
+                else if (columns && columns->Polynomial())
+                    columns = nullptr;
+                else if (columns)
                 {
                     auto lease = work->session.Acquire();
                     work->immersedColumns->Refresh(_execution.Engine(), _execution.ComputeStream(), mean.Owned(),
                                                    work->owner->HaloTransferOptions("immersed-stations"));
                     _execution.Synchronize();
                 }
-                ImmersedObservations::Of(*fv).Measure(*fv, inputs, {}, work->immersedColumns.get(),
+                ImmersedObservations::Of(*fv).Measure(*fv, inputs, {}, columns,
                                                       _execution.ComputeStream().Context(), &rows);
             }
         }

@@ -5,12 +5,68 @@
 
 namespace DNDS::Cauchy
 {
+    template <class Means, class Modes, class Output>
+    DNDS_DEVICE_CALLABLE void SampleImmersedPolynomial(index i, const ImmersedPolynomialPoint &q,
+                                                       Means means, Modes finalized, Output out)
+    {
+        for (int c = 0; c < 5; ++c)
+        {
+            real value = means(q.cell, c);
+            for (int m = 0; m < q.modes; ++m)
+                value += q.shape[m] * finalized(q.cell, c * q.modes + m);
+            out(i, c) = value;
+        }
+    }
+
+    /// Interpolate p/rho, velocity and pressure. The synthetic wall trace
+    /// participates only as support and takes pressure from the first donor.
+    template <class Means>
+    DNDS_DEVICE_CALLABLE WallModel::CellState InterpolateImmersedRay(const PerfectGas &gas, real temperature,
+                                                                     const ImmersedRayBracket &q, Means means)
+    {
+        using namespace WallModel;
+        if (q.lower == q.upper)
+            return ReadState(means, q.upper);
+        const auto primitive = [&](int slot)
+        {
+            const auto u = ReadState(means, slot < 0 ? q.anchor : slot);
+            const real p = CellPressure(gas, u);
+            if (!(p > 0) || !std::isfinite(p))
+                return CellState{};
+            if (slot < 0)
+                return CellState{gas.gasConstant * temperature, 0, 0, 0, p};
+            return CellState{p / u[0], u[1] / u[0], u[2] / u[0], u[3] / u[0], p};
+        };
+        auto a = primitive(q.lower);
+        const auto b = primitive(q.upper);
+        if (!(a[0] > 0 && b[0] > 0))
+            return {};
+        const auto c = q.thirdWeight ? primitive(q.third) : CellState{};
+        for (int k = 0; k < 5; ++k)
+        {
+            const real delta = b[k] - a[k];
+            const real linear = a[k] + q.fraction * delta;
+            const real value = c[0] > 0 ? linear + q.thirdWeight * (c[k] - a[k]) + q.rightCorrection * delta : linear;
+            a[k] = std::clamp(std::isfinite(value) ? value : linear, std::min(a[k], b[k]), std::max(a[k], b[k]));
+        }
+        const real rho = a[4] / a[0];
+        return {rho, rho * a[1], rho * a[2], rho * a[3],
+                a[4] / (gas.gamma - 1) + .5 * rho * (a[1] * a[1] + a[2] * a[2] + a[3] * a[3])};
+    }
+
+    struct ImmersedStationSampling
+    {
+        SpanView<const ImmersedRayBracket> brackets;
+        bool fixed;
+    };
+
     /// The physical owner evaluates a station once, before projection.
     /// The fixed Fu path has neither a gradient pull nor forced-column scratch.
     template <bool Mixed, int SharedThreads = 0, class Stations, class Means, class Gradients, class Output>
     DNDS_DEVICE_CALLABLE void SelectImmersedStation(const PerfectGas &gas, ImmersedColumn column,
                                                     Stations stations, Means means, Output output,
-                                                    WallModel::MixedControls controls, Gradients gradients)
+                                                    WallModel::MixedControls controls, Gradients gradients,
+                                                    ImmersedStationSampling sampling)
     {
         const auto model = WallModel::ColumnGas(gas);
         WallModel::StationFlux flux;
@@ -19,8 +75,11 @@ namespace DNDS::Cauchy
         {
             flux = WallModel::EvaluateEquilibriumSegment<SharedThreads>(int(column.end - column.first), model, column.wall, [&](int j)
                                                                         { return stations(column.first + j, 0); }, [&](index slot)
-                                                                        { return WallModel::ReadState(means, slot); }, [&](const auto &state)
-                                                                        { return WallModel::CellPressure(gas, state); })
+                                                                        {
+                if (sampling.brackets.size())
+                    return InterpolateImmersedRay(gas, column.wall.temperature, sampling.brackets[slot], means);
+                return WallModel::ReadState(means, slot); }, [&](const auto &state)
+                                                                        { return WallModel::CellPressure(gas, state); }, sampling.fixed)
                        .equilibrium;
             choice = flux.height > 0 ? 1 : 0;
         }

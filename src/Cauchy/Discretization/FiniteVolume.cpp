@@ -219,6 +219,14 @@ namespace DNDS::Cauchy
             if (settings.numerics.wallModel.search.enabled)
             {
                 data->immersedColumns = std::make_shared<ImmersedColumnPlan>(ImmersedColumnPlan::Prepare(FiniteVolume(data)));
+                const auto &sampling = data->immersedColumns->sampling;
+                if (sampling.fixed)
+                {
+                    auto stations = progress.Stage("FV/IBM-fixed-stations", fmt::format(
+                                                                                "{} local rays {}, targets {}, clipped rays {}, unsupported rays {}, remote samples {}",
+                                                                                settings.numerics.wallModel.search.sampling, data->immersedColumns->columns.RowCount(),
+                                                                                data->immersedColumns->stations.RowCount(), sampling.clipped, sampling.unsupported, data->immersedColumns->remote));
+                }
                 const auto &p = data->immersedColumns->projection;
                 auto report = progress.Stage("FV/IBM-load-transfer", fmt::format(
                                                                          "local sites {}, ghosts {}, points {}, entries {}, repaired sites/points {}/{}, max raw source / final receiver defects {:.3g}/{:.3g}",

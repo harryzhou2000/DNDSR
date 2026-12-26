@@ -40,6 +40,30 @@ namespace DNDS::Cauchy
         ImmersedFluxProjection Placed(Runtime::ExecutionContext context) const;
     };
 
+    /// The cell owner packs one state per query. Zero modes denotes the
+    /// unmodified center used only for a molecular fallback.
+    struct ImmersedPolynomialPoint
+    {
+        int cell, modes;
+        real shape[9]{};
+    };
+
+    /// Slots in the center pull. A negative endpoint denotes the wall
+    /// trace. A zero third weight selects linear interpolation.
+    struct ImmersedRayBracket
+    {
+        int lower, upper, third, anchor;
+        real fraction, rightCorrection, thirdWeight;
+    };
+
+    struct ImmersedSampling
+    {
+        bool fixed = false, polynomial = false;
+        Runtime::MetadataBuffer<ImmersedPolynomialPoint> queries;
+        Runtime::MetadataBuffer<ImmersedRayBracket> brackets;
+        index clipped = 0, unsupported = 0;
+    };
+
     struct ImmersedColumnPlan
     {
         Runtime::Array<ImmersedColumn> columns;
@@ -48,6 +72,7 @@ namespace DNDS::Cauchy
         Runtime::RowTransferPlan route;
         index samples = 0, remote = 0;
         WallModel::MixedControls controls{1, 1e-5, 0, 0};
+        ImmersedSampling sampling;
         static ImmersedColumnPlan Prepare(const FiniteVolume &volume);
         ImmersedColumnPlan Placed(Runtime::ExecutionContext context) const;
     };
@@ -55,7 +80,7 @@ namespace DNDS::Cauchy
     class ImmersedColumnWorkspace
     {
         std::shared_ptr<const ImmersedColumnPlan> _plan;
-        Runtime::Array<real> _means, _gradients, _traces;
+        Runtime::Array<real> _means, _gradients, _traces, _packed;
         std::optional<Runtime::TransferBinding> _binding, _gradientBinding, _fluxBinding;
         PerfectGas _gas;
         void MatchReady(Runtime::EagerEngine &, const Runtime::ExecutionStream &, bool mixed);
@@ -73,7 +98,9 @@ namespace DNDS::Cauchy
         ImmersedColumnWorkspace(std::shared_ptr<const ImmersedColumnPlan>, const PerfectGas &,
                                 const Runtime::Array<real> &state, const Runtime::Array<real> &traces,
                                 Runtime::TransferOptions options = {}, const Runtime::Array<real> *gradient = nullptr);
-        const Runtime::Array<real> &Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &);
+        bool Polynomial() const { return _plan->sampling.polynomial; }
+        const Runtime::Array<real> &Submit(Runtime::EagerEngine &, const Runtime::ExecutionStream &,
+                                           const Runtime::Array<real> &state, const Runtime::Array<real> *finalized);
         /// Refresh the same station buffers from accepted means only when
         /// no corresponding spatial evaluation is available. This fallback
         /// has no current gradients, so it uses equilibrium stations only.

@@ -126,18 +126,31 @@ namespace DNDS::Cauchy::WallModel
 
     template <int SharedThreads = 0, class PointAt, class StateAt, class PressureOf>
     DNDS_WM_MIXED_CALLABLE MixedStation EvaluateEquilibriumSegment(int count, const GasProperties &gas, WallReference wall,
-                                                                   PointAt pointAt, StateAt stateAt, PressureOf pressureOf)
+                                                                   PointAt pointAt, StateAt stateAt, PressureOf pressureOf,
+                                                                   bool nearestIfAllHigh = false)
     {
-        MixedStation best;
+        MixedStation best, first;
         for (int i = 0; i < count; ++i)
         {
             const auto point = pointAt(i);
             const auto state = stateAt(point.slot);
-            PreferBand(best, EvaluateStation<false, SharedThreads>(gas, wall, point, state, pressureOf(state)));
+            const auto candidate = EvaluateStation<false, SharedThreads>(gas, wall, point, state, pressureOf(state));
+            if (!(candidate.equilibrium.height > 0) || !std::isfinite(candidate.wallUnits))
+                continue;
+            // Fixed stations are ordered by physical distance. A lower y*
+            // farther out can otherwise select a different thermal layer.
+            if (nearestIfAllHigh)
+            {
+                if (candidate.wallUnits <= 120.)
+                    nearestIfAllHigh = false;
+                else if (!(first.equilibrium.height > 0))
+                    first = candidate;
+            }
+            PreferBand(best, candidate);
             if (best.equilibrium.height > 0 && BandDistance(best.wallUnits) == 0)
                 break;
         }
-        return best;
+        return nearestIfAllHigh ? first : best;
     }
 
     template <int SharedThreads = 0, class PointAt, class StateAt, class PressureOf, class ShortAt>

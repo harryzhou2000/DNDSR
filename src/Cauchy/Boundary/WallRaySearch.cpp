@@ -15,6 +15,17 @@ namespace DNDS::Cauchy
             DNDS_check_throw_info(std::isfinite(lo) && std::isfinite(hi) && lo >= 0 && hi > lo, "invalid wall-ray height interval");
         };
         interval(minHeight, maxHeight);
+        DNDS_check_throw_info(!Fixed() || sampling == "fixedRay" || sampling == "fixedReconstruction",
+                              "wall-ray sampling must be cellCenters, fixedRay or fixedReconstruction");
+        DNDS_check_throw_info(Fixed() == !heights.empty() && heights.size() <= size_t(INT32_MAX),
+                              "wall-ray heights must be nonempty only for fixed sampling");
+        real previous = 0;
+        for (real h : heights)
+        {
+            DNDS_check_throw_info(std::isfinite(h) && h > previous, "wall-ray heights must be finite, positive and strictly increasing");
+            previous = h;
+        }
+        DNDS_check_throw_info(std::isfinite(maxThirdDistance) && maxThirdDistance >= 0, "invalid wall-ray maxThirdDistance");
         DNDS_check_throw_info(std::isfinite(maxCenterOffset) && maxCenterOffset >= 0 && skipLayers >= 0 && stations >= 0,
                               "invalid wall-ray offset, skip count or station count");
         for (const auto &region : regions)

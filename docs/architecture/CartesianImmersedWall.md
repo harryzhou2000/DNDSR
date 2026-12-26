@@ -237,7 +237,8 @@ eligible stationary immersed wall. Search lengths use
 `wallModel.referenceLength`. Each regional override applies to physical
 quadrature sites within its bounds.
 
-Setup clips each normal ray to actual leaves in root coordinates.
+The default `search.sampling` is `cellCenters`. Setup clips each normal ray
+to actual leaves in root coordinates.
 Only positive-length visits count toward `skipLayers`. A center must project
 inside its interval and satisfy the transverse offset limit. Both matching
 and molecular fallback require a projected height of at least half the
@@ -279,6 +280,66 @@ It omits temporal storage, so unsteady compression can still bias heating.
 A diagnostic requested without a current spatial publication uses a
 mean-only equilibrium refresh and reports state fallbacks. It never
 uses gradients from an earlier solver state.
+
+### Fixed wall-normal stations
+
+For stationary reconstructed Cartesian IBM, specify a strictly increasing
+list of positive distances in units of `referenceLength`. For example,
+the following `numerics.wallModel` block requests points at 8, 16 and 32
+mesh units when a solver length of 9.765625 spans 10,000 mesh units.
+
+```json
+{
+  "eta": 0,
+  "lambda": 0,
+  "referenceLength": 9.765625,
+  "search": {
+    "enabled": true,
+    "sampling": "fixedReconstruction",
+    "heights": [0.0008, 0.0016, 0.0032],
+    "maxHeight": 0.0075,
+    "maxThirdDistance": 0.0024
+  }
+}
+```
+
+Both fixed modes require explicit zero weights for the forced and molecular
+blends. A list replaces the `stations` budget. The global or first matching
+regional height window clips that list. A target must be visible from the
+physical surface and lie in a fluid interval past the skipped layers.
+Local changes of tree level leave the requested distances unchanged.
+
+- `fixedReconstruction` uses variational P2/Q3. At each residual, the cell
+  owner evaluates the finalized conservative polynomial after limiting and
+  positivity correction at the physical point. The existing CFV functional
+  determines weights, including `HQM_OPT` when selected. A sparse exchange
+  returns the five values to the physical wall owner. A cold or invalidated
+  observation lacks the corresponding coefficients and reports state
+  fallbacks and unavailable wall heating and shear until a spatial
+  evaluation publishes them.
+- `fixedRay` uses projected center means along the same normal. It interpolates
+  pressure over density, velocity and pressure, clipping each component to
+  its bracket. The isothermal no-slip trace uses pressure from the nearest
+  eligible donor. The nearest distinct third support adds a quadratic
+  correction within `maxThirdDistance` of the target (default one reference
+  length). A missing third point or a zero setting gives linear interpolation.
+  Allow extra reach in `maxHeight` to bracket the outer station. Unbracketed
+  stations are skipped.
+
+For each valid candidate compute $y^*=d\sqrt{\rho_d|\tau_w|}/\mu(T_d)$
+from its equilibrium solution. If **all** valid candidates exceed 120,
+use the nearest valid station. Otherwise choose the minimum distance to
+the inclusive band [30, 120], breaking ties by smaller physical height.
+A single entry fixes the matching height whenever available. If no match
+succeeds, the same protected molecular backup and resolved fallback apply.
+The half-side minimum protects cell-center inputs, including the molecular
+backup. Point samples use their actual prescribed distance. The instantaneous
+choice of height is independent of closure blending.
+
+The physical wall VTKHDF field `StationHeight` gives the selected distance
+in solver coordinates. Zero indicates that no station supplied the load.
+Use the equilibrium, molecular, mixed and availability fields to distinguish
+an ordinary match, a backup and a missing observation.
 
 ### Projecting wall loads to Cartesian quadrature
 
