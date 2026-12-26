@@ -122,6 +122,27 @@ r = subprocess.run([exe, '--annotated-only', '--loop-owner=*', loops, b, '--', '
                    text=True, capture_output=True)
 assert r.returncode == 0 and 'LOOP-SUMMARY loops=4 candidates=2' in r.stdout, (r.stdout, r.stderr)
 
+# Sibling providers have no lexical loop. Report every call site in numeric
+# source order, including a second occurrence of the same provider. Strict
+# mode still checks just the independent local root.
+sequence = str(pathlib.Path(root) / 'sequence.cpp')
+def check_sequence(*args):
+    return subprocess.run([exe, '--annotated-only', '--fail-on-findings', '--loop-owner=*',
+                           *args, sequence, b, '--', '-std=c++17'], text=True, capture_output=True)
+r = check_sequence('--phase-owner=split_batches', '--phase-owner=Setup::local_only')
+assert r.returncode == 0, (r.stdout, r.stderr)
+assert 'LOOP-SUMMARY loops=0 candidates=0' in r.stdout, r.stdout
+assert 'PHASE-SUMMARY owners=2 candidates=3 unmatched=0' in r.stdout, r.stdout
+assert [line for line in r.stdout.splitlines() if line.startswith('PHASE-WAIT ')] == [
+    f'PHASE-WAIT {sequence}:{line}:5 Setup::split_batches' for line in (9, 11, 12)], r.stdout
+assert r.stdout.count('via ' + b + ':2:') == 3, r.stdout
+parallel = check_sequence('--jobs=2', '--phase-owner=split_batches', '--phase-owner=Setup::local_only')
+assert parallel.returncode == 0 and parallel.stdout == r.stdout, (parallel.stdout, parallel.stderr)
+r = check_sequence('--phase-owner=absent')
+assert r.returncode == 0 and 'PHASE-UNMATCHED absent' in r.stdout, (r.stdout, r.stderr)
+assert 'PHASE-SUMMARY owners=0 candidates=0 unmatched=1' in r.stdout, r.stdout
+assert 'PHASE-' not in check_sequence().stdout
+
 # Looking inside an actual system header is opt-in. An effect inside a
 # definition and a declaration without a body must still fail strict mode.
 include = pathlib.Path(root) / 'include'

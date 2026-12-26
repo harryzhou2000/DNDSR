@@ -89,16 +89,13 @@ namespace DNDS::Geom::DyadicTree
                 } }, input);
         }
 
-        DNDS_LOCAL_OPERATOR void MakeRoute(Route::KnownGroup &group, const std::vector<index> &offsets, size_t stride)
+        DNDS_LOCAL_OPERATOR void MakeRoute(Route::KnownRows &rows, const std::vector<index> &offsets, size_t stride)
         {
             const auto first = offsets.begin() + slot * stride;
             destination.assign(first, first + source.size());
             DNDS_check_throw_info(destination.front() == 0 && destination.back() == source.back() &&
                                       std::is_sorted(destination.begin(), destination.end()),
                                   "incomplete recut leaf offsets");
-            group.context = std::visit([](const auto &r)
-                                       { return r.tree.Context(); }, input);
-            auto &rows = group.rows.emplace_back();
             const auto rank = mpi.rank;
             rows.sourceRows = source[rank + 1] - source[rank];
             rows.destinationRows = destination[rank + 1] - destination[rank];
@@ -157,7 +154,12 @@ namespace DNDS::Geom::DyadicTree
         MPI::LocalStage(control, [&]
                         {
             for (Member &member : batch.members)
-                member.MakeRoute(groups[member.slot], offsets, stride); });
+            {
+                auto &group = groups[member.slot];
+                group.context = std::visit([](const auto &r)
+                                           { return r.tree.Context(); }, member.input);
+                member.MakeRoute(group.rows.emplace_back(), offsets, stride);
+            } });
         auto plans = Route::KnownGroups(control, std::move(groups));
         using Keys = Setup::MeshPhase<&Member::Pack, Setup::PayloadRound<uint32_t>, &Member::Publish>;
         Setup::RunMeshPhases<Keys>(batch, plans);

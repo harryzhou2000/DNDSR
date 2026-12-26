@@ -66,6 +66,43 @@ The device providers use their own progress mechanisms behind the same
 binding. Small host decisions can instead reduce temporary spans in place
 and complete before the function returns. They have no persistent request.
 
+### Finite-volume preparation across mesh kinds
+
+[FiniteVolumePreparation](../../src/Cauchy/Discretization/FiniteVolume.cpp)
+keeps the same slot order through initial setup, migration and rebuilding.
+An absent slot contributes no domain operation. Its rank still participates
+in the common control decisions. A member with no owned rows must service
+the routes for that membership.
+
+1. Each local candidate describes its metric inputs.
+   [BuildMixed](../../src/CFV/Prepare/FiniteVolumePlan.cpp) admits the
+   required contexts and compact numbering. Local assembly produces
+   cell geometry and row descriptions. Migrated parent rows must arrive
+   before computing dependent penalties. The provider submits the halo
+   route checks for both mesh kinds before joining them.
+2. If a first-layer mask or smoothing pass is required, the controller
+   submits the ready payloads together. Independent Cartesian wall
+   samples can run while those payloads are outstanding. Rejection drains
+   the posted round before returning. Later smoothing passes require
+   their predecessors' values.
+3. [BuildOperators](../../src/CFV/Prepare/FiniteVolumePlan_Reconstruction.cpp)
+   registers parent imports, exchanges them, then assembles local gradients
+   and VR operators. The packed diagnostic count sum and condition maximum
+   start together. A second reduction chooses the smallest original cell ID
+   among ties at each maximum.
+4. The controller admits boundary usage and sampling imports before
+   publication. Stationary wall tables and single-domain immersed wall
+   plans have separate setup requirements. Neither provider runs on a
+   moving fitted FG/BG update.
+
+The solver lends its rank engine and communication stream. Standalone
+construction uses the same metric batch and creates a temporary CPU
+lane only when a field halo requires it. A controller that completes
+an entire mesh kind before starting another can serialize ranks even
+without a loop over domains. The communication checker's
+[phase witnesses](../../scripts/diagnostics/runtime_check/README.md)
+identify possible waits. The mixed MPI tests check actual posting order.
+
 ## Step and stage dispatch
 
 ```mermaid
@@ -135,6 +172,13 @@ advance the correction history while keeping physical time fixed.
 [CLI](../../app/Cauchy/cauchy.cpp) · [Fitted intervals](../../src/Cauchy/Core/Simulation_Overset.cpp) · [Immersed trials](../../src/Cauchy/Core/Simulation_Immersed.cpp) · [Stage coordination](../../src/Cauchy/Core/Simulation_Advance.cpp) · [Domain stage factories](../../src/Cauchy/Core/Domain.cpp).
 
 ### Transfer across an interval boundary
+
+For a fitted change of support, the
+[overset transition](../../src/Geom/TreeOverset/OversetTransition.hpp)
+submits the joined FG activity exchange, builds the two BG transfer
+directions, then consumes the FG result. The round retains its mask
+leases and payloads until completion. Donor queries use the resulting
+transitions after that join.
 
 During a fitted update, the accepted donors stay alive through
 reconstruction, transfer and receiver admission. `SpatialBatch` schedules

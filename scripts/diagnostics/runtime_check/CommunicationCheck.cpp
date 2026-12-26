@@ -28,6 +28,7 @@ static llvm::cl::list<std::string> inspectHeaders("inspect-system-header", llvm:
 static llvm::cl::list<std::string> additionalRoots("additional-root", llvm::cl::desc("Also seed functions or lexical lambda names containing this string"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 static llvm::cl::opt<std::string> filter("root-filter", llvm::cl::desc("Only seed functions whose qualified name contains this string"), llvm::cl::init(""), llvm::cl::cat(category));
 static llvm::cl::list<std::string> loopOwners("loop-owner", llvm::cl::desc("Review loops in matching coordinator functions for paths to blocking calls"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
+static llvm::cl::list<std::string> phaseOwners("phase-owner", llvm::cl::desc("Review direct calls in a coordinator by qualified name or name suffix (repeatable)"), llvm::cl::ZeroOrMore, llvm::cl::cat(category));
 struct Edge
 {
     std::string target, site, detail;
@@ -382,12 +383,13 @@ static bool blockingCall(llvm::StringRef name)
     return false;
 }
 
-static void reportLoops(const Graph &graph, Loops &loops)
+using WaitPaths = std::map<std::string, const Edge *>;
+static WaitPaths blockingPaths(const Graph &graph)
 {
     // Reverse BFS stores one shortest blocking witness per callee. Reuse
-    // those paths across loops and across template instantiations.
+    // those paths across coordinator call sites and loop iterations.
     std::map<std::string, std::vector<std::pair<std::string, const Edge *>>> callers;
-    std::map<std::string, const Edge *> witness;
+    WaitPaths witness;
     std::queue<std::string> ready;
     for (const auto &[id, node] : graph)
         for (const auto &call : node.calls)
@@ -404,28 +406,69 @@ static void reportLoops(const Graph &graph, Loops &loops)
             if (witness.emplace(parent, edge).second)
                 ready.push(parent);
     }
+    return witness;
+}
+
+static bool reportWait(const WaitPaths &witness, llvm::StringRef label, const std::string &site,
+                       const std::string &owner, const Edge &call)
+{
+    if (!blockingCall(call.detail) && !witness.count(call.target))
+        return false;
+    llvm::outs() << label << " " << site << " " << owner << '\n';
+    const Edge *edge = &call;
+    for (;;)
+    {
+        llvm::outs() << "  via " << edge->site << " " << edge->detail << '\n';
+        if (blockingCall(edge->detail))
+            return true;
+        edge = witness.at(edge->target);
+    }
+}
+
+static void reportLoops(const WaitPaths &witness, Loops &loops)
+{
     unsigned candidates = 0;
     for (auto &[owner, calls] : loops)
     {
         deduplicate(calls);
         for (const auto &call : calls)
-        {
-            if (!blockingCall(call.detail) && !witness.count(call.target))
-                continue;
-            ++candidates;
-            llvm::outs() << "LOOP-WAIT " << owner.second << " " << owner.first << '\n';
-            const Edge *edge = &call;
-            for (;;)
-            {
-                llvm::outs() << "  via " << edge->site << " " << edge->detail << '\n';
-                if (blockingCall(edge->detail))
-                    break;
-                edge = witness.at(edge->target);
-            }
-        }
+            candidates += reportWait(witness, "LOOP-WAIT", owner.second, owner.first, call);
     }
     llvm::outs() << "LOOP-SUMMARY loops=" << loops.size() << " candidates=" << candidates
                  << " (review iteration axis, membership, conditional paths and completion order)\n";
+}
+
+// Independent providers can also be invoked in successive statements.
+// Keep each occurrence, even when two sites share a callee or a wait.
+// Source order helps review, but says nothing about runtime control flow.
+static void reportPhases(const Graph &graph, const WaitPaths &witness)
+{
+    std::set<std::string> unmatched(phaseOwners.begin(), phaseOwners.end());
+    size_t owners = 0, candidates = 0;
+    for (const auto &[id, node] : graph)
+    {
+        bool selected = false;
+        for (const auto &pattern : phaseOwners)
+            if (!pattern.empty() && (node.name == pattern || llvm::StringRef(node.name).ends_with("::" + pattern)))
+            {
+                selected = true;
+                unmatched.erase(pattern);
+            }
+        if (!selected)
+            continue;
+        ++owners;
+        llvm::outs() << "PHASE-OWNER " << node.location << " " << node.name << '\n';
+        // Keep the common graph in its original deterministic order.
+        auto calls = node.calls;
+        std::stable_sort(calls.begin(), calls.end(), [](const Edge &a, const Edge &b)
+                         { return llvm::StringRef(a.site).compare_numeric(b.site) < 0; });
+        for (const auto &call : calls)
+            candidates += reportWait(witness, "PHASE-WAIT", call.site, node.name, call);
+    }
+    for (const auto &pattern : unmatched)
+        llvm::outs() << "PHASE-UNMATCHED " << pattern << '\n';
+    llvm::outs() << "PHASE-SUMMARY owners=" << owners << " candidates=" << candidates << " unmatched=" << unmatched.size()
+                 << " (review dependencies, membership and conditional paths in source order)\n";
 }
 
 class Consumer : public ASTConsumer
@@ -528,8 +571,14 @@ int main(int argc, const char **argv)
         deduplicate(n.effects);
         deduplicate(n.unknown);
     }
-    if (!loopOwners.empty())
-        reportLoops(graph, result.loops);
+    if (!loopOwners.empty() || !phaseOwners.empty())
+    {
+        const auto witness = blockingPaths(graph);
+        if (!loopOwners.empty())
+            reportLoops(witness, result.loops);
+        if (!phaseOwners.empty())
+            reportPhases(graph, witness);
+    }
     for (const auto &[id, n] : graph)
         for (const auto &e : n.effects)
             llvm::outs() << "EFFECT-OWNER " << e.site << " " << n.name << " -> " << e.detail << '\n';

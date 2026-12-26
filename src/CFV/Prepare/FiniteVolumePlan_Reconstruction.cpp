@@ -7,10 +7,12 @@
 #include "CFV/Math/ReconstructionMatrixAccess.hpp"
 #include "DNDS/Core/Permutation.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
+#include "Geom/Setup/MeshPhases.hpp"
 #include "DNDS/MPI/CollectiveStage.hpp"
 #include "DNDS/MPI/GroupDescriptions.hpp"
 #include "DNDS/MPI/ControlRanks.hpp"
 #include "DNDS/Core/OMP.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 
 namespace DNDS::CFV
 {
@@ -89,12 +91,17 @@ namespace DNDS::CFV
         };
 
         using Input = Detail::ReconstructionPreparation::Input;
+        OptionalRef<Detail::ReconstructionMigration> ImportedRows(std::unique_ptr<Detail::ReconstructionMigration> &owner)
+        {
+            return owner ? OptionalRef<Detail::ReconstructionMigration>(*owner) : OptionalRef<Detail::ReconstructionMigration>{};
+        }
+
         struct PreparationMode
         {
             bool packB, packInverse;
             int mask;
 
-            PreparationMode(const Input &input, const Detail::ReconstructionMigration *migration)
+            PreparationMode(const Input &input, OptionalRef<const Detail::ReconstructionMigration> migration)
                 : packB(input.settings.storage.PackedRawB() &&
                         (migration ? migration->floats.count("rawMatrixB32") != 0 : input.packRawMatricesOnHost)),
                   packInverse(input.settings.storage.PackedInverse() &&
@@ -106,7 +113,7 @@ namespace DNDS::CFV
         // This phase is local even when it adopts previously migrated tables.
         std::shared_ptr<Detail::ReconstructionData> Assemble(
             const Input &input, const std::shared_ptr<const Detail::FiniteVolumeData> &geometry,
-            const PreparationMode &mode, Detail::ReconstructionMigration *migration)
+            const PreparationMode &mode, OptionalRef<Detail::ReconstructionMigration> migration)
         {
             const auto &metrics = input.metrics;
             const auto &settings = input.settings;
@@ -116,12 +123,12 @@ namespace DNDS::CFV
             const bool imported = bool(migration);
             const bool inheritedDiagnostics = imported && migration->aggregateDiagnostics.has_value();
             const bool packB = mode.packB, packInverse = mode.packInverse;
-            const auto table = [&](const char *name, const R::RowLayout &layout, R::AllocationOptions allocation = {})
+            const auto table = [&](const std::string &name, const R::RowLayout &layout, R::AllocationOptions allocation = {})
             { return imported ? migration->Take<real>(name) : R::Array<real>(layout, R::Device::Host(), allocation); };
-            const auto floatTable = [&](const char *name, const R::RowLayout &layout)
+            const auto floatTable = [&](const std::string &name, const R::RowLayout &layout)
             { return imported ? migration->Take<float>(name) : R::Array<float>(layout, R::Device::Host(), storage.Allocation()); };
             metrics.Validate();
-            DNDS_check_throw_info(!metrics.IsCartesian(), "Cartesian VR template operators are not implemented yet");
+            DNDS_check_throw_info(!metrics.IsCartesian(), "unstructured VR assembly requires unstructured metrics");
             settings.Validate();
             const bool rawSweep = capabilities.sweeps && storage.Raw();
             DNDS_check_throw_info(!storage.Raw() || (!capabilities.linearSystem && !capabilities.localPreconditioner),
@@ -254,10 +261,10 @@ namespace DNDS::CFV
             if (capabilities.inverseDiagnostics && !inheritedDiagnostics)
                 data->Unstructured().inverseConditions.emplace(table("inverseConditions", R::RowLayout::Dense(nCell, 4)));
             // Match the placed sweep table names so host and device reports group the same operators.
-            const auto nameTable = [](const auto &table, const char *name)
+            const auto nameTable = [](const auto &table, std::string name)
             {
                 if (table)
-                    table->SetName(name, DNDS_ALLOCATION_SITE());
+                    table->SetName(std::move(name), DNDS_ALLOCATION_SITE());
             };
             nameTable(data->Unstructured().matrixAInvB, "CFV/matrixAInvB");
             nameTable(data->Unstructured().vectorAInvB, "CFV/vectorAInvB");
@@ -729,13 +736,13 @@ namespace DNDS::CFV
         auto completeStage = progress.Stage("VR/complete");
         const auto geometry = metrics._data;
         const Input input{metrics, settings, capabilities, progress, packRawMatricesOnHost};
-        const PreparationMode mode(input, migration.get());
+        const PreparationMode mode(input, ImportedRows(migration));
         int modes[]{mode.mask, -mode.mask};
         MPI_Allreduce(MPI_IN_PLACE, modes, 2, MPI_INT, MPI_MIN, geometry->communication->Communicator());
         DNDS_check_throw_info(modes[0] == -modes[1], "VR preparation capabilities differ between ranks");
         std::shared_ptr<Detail::ReconstructionData> data;
         geometry->communication->LocalStage([&]
-                                            { data = Assemble(input, geometry, mode, migration.get()); });
+                                            { data = Assemble(input, geometry, mode, ImportedRows(migration)); });
         Detail::InverseSummaries summaries;
         {
             auto setupStage = progress.Stage("VR/face-basis");
@@ -757,99 +764,200 @@ namespace DNDS::CFV
     std::vector<std::optional<VariationalReconstructionPlan>> Detail::ReconstructionPreparation::Build(
         const MPIInfo &control, const std::vector<std::optional<Input>> &slots)
     {
-        const int n = slots.size() <= size_t(INT_MAX / 4) ? int(slots.size()) : -1;
+        std::vector<std::optional<GradientInput>> gradients;
+        std::vector<std::optional<VariationalReconstructionPlan>> result;
+        MPI::LocalStage(control, [&]
+                        {
+            gradients.resize(slots.size());
+            result.resize(slots.size()); });
+        auto plans = BuildOperators(control, slots, gradients);
+        for (size_t i = 0; i < plans.size(); ++i)
+            result[i] = std::move(plans[i].reconstruction);
+        return result;
+    }
+
+    /// One occupied slot in the common controller. Prepare registers only
+    /// local operands. The controller exchanges any requested parent rows
+    /// before AssembleLocal reads them, then reduces all inverse diagnostics.
+    struct Detail::ReconstructionPreparation::Member
+    {
+        size_t slot;
+        const std::optional<Input> &sweep;
+        const std::optional<GradientInput> &gradient;
+        const FiniteVolumePlan &metrics;
+        Operators &result;
+        InverseSummaries &summaries;
+        std::optional<GradientInput> tree;
+        std::optional<PreparationMode> mode;
+        std::unique_ptr<ReconstructionMigration> migration;
+
+        Member(size_t i, const std::optional<Input> &input, const std::optional<GradientInput> &grad,
+               Operators &result, InverseSummaries &summaries)
+            : slot(i), sweep(input), gradient(grad), metrics(grad ? grad->metrics : input.value().metrics),
+              result(result), summaries(summaries) {}
+
+        DNDS_LOCAL_OPERATOR std::string Prepare(OptionalRef<ParentColumns> columns)
+        {
+            metrics.Validate();
+            if (metrics.IsCartesian())
+            {
+                DNDS_check_throw_info(!sweep, "Cartesian VR must use the tree template request");
+                // Normalize zones and wall controls on a private copy.
+                return "Cartesian/" + CartesianOperatorPreparation::Describe(tree.emplace(*gradient));
+            }
+            DNDS_check_throw_info(!gradient || !gradient->vr, "tree templates require Cartesian metrics");
+            std::string description = gradient ? "gradient" : "no-gradient";
+            if (!sweep)
+                return description;
+            DNDS_check_throw_info(sweep->metrics._data == metrics._data && (!sweep->rebuild ||
+                                                                            (!sweep->rebuild->IsCartesian() && sweep->rebuild->Mesh().DestinationMesh() == metrics.MeshOwner())),
+                                  "grouped VR requires the prepared unstructured destination");
+            if (sweep->migrationSource)
+            {
+                const auto started = MPI_Wtime();
+                migration = PrepareMigration(*sweep, columns.value());
+                if (sweep->seconds)
+                    *sweep->seconds += MPI_Wtime() - started;
+            }
+            mode.emplace(*sweep, ImportedRows(migration));
+            description += "/" + std::to_string(mode->mask);
+            if (migration)
+                description += "/migrate" + migration->signature;
+            else
+                description += sweep->migrationSource ? "/fallback" : sweep->rebuild ? "/rebuild"
+                                                                                     : "/fresh";
+            return description;
+        }
+
+        VariationalReconstructionPlan AssembleSweep()
+        {
+            const auto started = MPI_Wtime();
+            auto completeStage = sweep->progress.Stage("VR/complete");
+            if (migration)
+                migration->Finish(*sweep->rebuild);
+            else if (sweep->rebuild && !sweep->migrationSource)
+                sweep->rebuild->Record("CFV/VR/operators", 0, false, "operator rebuild policy");
+            auto data = Assemble(*sweep, metrics._data, *mode, ImportedRows(migration));
+            {
+                auto setupStage = sweep->progress.Stage("VR/face-basis");
+                PrepareFaceBasis(*data, *metrics._data);
+            }
+            if (migration && migration->aggregateDiagnostics)
+                data->inverseDiagnostics = *migration->aggregateDiagnostics;
+            else if (sweep->capabilities.inverseDiagnostics)
+                summaries.Add(slot, data->inverseDiagnostics);
+            if (sweep->seconds)
+                *sweep->seconds += MPI_Wtime() - started;
+            return VariationalReconstructionPlan(std::move(data));
+        }
+
+        DNDS_LOCAL_OPERATOR void AssembleLocal()
+        {
+            if (tree)
+            {
+                const auto started = MPI_Wtime();
+                auto plans = CartesianOperatorPreparation::AssembleLocal(*tree, summaries, slot);
+                result.gradient.emplace(std::move(plans.gradient));
+                result.reconstruction = std::move(plans.reconstruction);
+                if (tree->seconds)
+                    *tree->seconds += MPI_Wtime() - started;
+                return;
+            }
+            if (sweep)
+                result.reconstruction.emplace(AssembleSweep());
+            if (gradient)
+            {
+                const auto started = MPI_Wtime();
+                result.gradient.emplace(GradientPlan::Prepare(*metrics.MeshOwner(), metrics, gradient->method, gradient->cutoff,
+                                                              gradient->progress, gradient->weighting, gradient->extrapolatedZones));
+                if (gradient->seconds)
+                    *gradient->seconds += MPI_Wtime() - started;
+            }
+        }
+    };
+
+    std::vector<Detail::ReconstructionPreparation::Operators> Detail::ReconstructionPreparation::BuildOperators(
+        const MPIInfo &control, const std::vector<std::optional<Input>> &sweeps,
+        const std::vector<std::optional<GradientInput>> &gradients)
+    {
+        const auto size = sweeps.size();
+        const int n = size == gradients.size() && size <= size_t(INT_MAX / 4) ? int(size) : -1;
+        enum
+        {
+            Count,
+            NegativeCount,
+            NoOperators,
+            NoDiagnostics,
+            NoImports
+        };
         std::array<int, 5> extent{n, -n, 1, 1, 1};
-        for (const auto &slot : slots)
+        for (const auto &slot : sweeps)
             if (slot)
             {
-                extent[2] = 0;
+                extent[NoOperators] = 0;
                 if (slot->capabilities.inverseDiagnostics)
-                    extent[3] = 0;
+                    extent[NoDiagnostics] = 0;
                 if (slot->migrationSource)
-                    extent[4] = 0;
+                    extent[NoImports] = 0;
+            }
+        for (const auto &slot : gradients)
+            if (slot)
+            {
+                extent[NoOperators] = 0;
+                if (slot->vr && slot->vr->capabilities.inverseDiagnostics)
+                    extent[NoDiagnostics] = 0;
             }
         MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
-        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "inconsistent VR preparation slot count");
+        DNDS_check_throw_info(extent[Count] >= 0 && extent[Count] == -extent[NegativeCount], "inconsistent FV operator slot counts");
 
-        std::vector<std::optional<VariationalReconstructionPlan>> result;
-        std::vector<std::shared_ptr<ReconstructionData>> data;
-        std::vector<std::optional<PreparationMode>> modes;
+        std::vector<Operators> result;
+        std::vector<Member> members;
         std::vector<MPI::GroupDescription> groups;
-        std::vector<std::unique_ptr<ReconstructionMigration>> migrations;
         std::vector<ParentColumns> columns;
-        Detail::InverseSummaries summaries;
+        struct Assembly
+        {
+            const MPIInfo &control;
+            std::vector<std::reference_wrapper<Member>> members;
+            InverseSummaries summaries;
+
+            static InverseSummaries::Round Submit(Assembly &batch)
+            {
+                return {batch.summaries, batch.control.comm};
+            }
+        } batch{control, {}, {}};
         MPI::LocalStage(control, [&]
                         {
-            result.resize(slots.size());
-            if (extent[2]) return;
-            data.resize(slots.size());
-            modes.resize(slots.size());
-            groups.resize(slots.size());
-            migrations.resize(slots.size());
-            if (!extent[4]) columns.resize(slots.size());
-            if (!extent[3]) summaries.Prepare(slots.size());
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (const auto &input = slots[i])
+            result.resize(size);
+            if (extent[NoOperators]) return;
+            groups.resize(size);
+            if (!extent[NoImports]) columns.resize(size);
+            if (!extent[NoDiagnostics]) batch.summaries.Prepare(size);
+            members.reserve(size);
+            batch.members.reserve(size);
+            for (size_t i = 0; i < size; ++i)
+                if (gradients[i] || sweeps[i])
                 {
-                    const auto &metrics = input->metrics;
-                    metrics.Validate();
-                    DNDS_check_throw_info(!metrics.IsCartesian() && (!input->rebuild ||
-                        (!input->rebuild->IsCartesian() && input->rebuild->Mesh().DestinationMesh() == metrics.MeshOwner())),
-                        "grouped VR requires the prepared unstructured destination");
-                    const MPIInfo group(metrics.Communicator());
-                    if (input->migrationSource)
-                    {
-                        const auto started = MPI_Wtime();
-                        migrations[i] = PrepareMigration(*input, columns[i]);
-                        if (input->seconds) *input->seconds += MPI_Wtime() - started;
-                    }
-                    const auto &mode = modes[i].emplace(*input, migrations[i].get());
-                    auto &g = groups[i];
-                    g.members = group.size;
-                    g.leader = group.rank == 0;
-                    g.bytes = std::to_string(mode.mask);
-                    if (migrations[i])
-                        g.bytes += "/migrate" + migrations[i]->signature;
-                    else
-                        g.bytes += input->migrationSource ? "/fallback" : input->rebuild ? "/rebuild" : "/fresh";
+                    auto &member = members.emplace_back(i, sweeps[i], gradients[i], result[i], batch.summaries);
+                    batch.members.emplace_back(member);
+                    OptionalRef<ParentColumns> parent;
+                    if (sweeps[i] && sweeps[i]->migrationSource)
+                        parent = std::ref(columns[i]);
+                    auto description = member.Prepare(parent);
+                    const MPIInfo group(member.metrics.Communicator());
                     for (const int rank : MPI::ControlRanks(group.comm, group.size, control.comm))
-                        g.bytes += "/" + std::to_string(rank);
-                } }, "invalid unstructured VR inputs on another rank");
-        if (extent[2])
+                        description += "/" + std::to_string(rank);
+                    groups[i] = {group.size, group.rank == 0, std::move(description)};
+                } }, "invalid FV gradient or reconstruction inputs on another rank");
+        if (extent[NoOperators])
             return result;
         MPI::AgreeGroupDescriptions(control, groups);
-        // Every control rank enters the same round, including ranks with
-        // only rebuilt domains or no local member of a migrating mesh.
-        if (!extent[4])
+        if (!extent[NoImports])
             ParentColumns::Exchange(control, columns);
-        MPI::LocalStage(control, [&]
-                        {
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (const auto &input = slots[i])
-                {
-                    const auto started = MPI_Wtime();
-                    auto completeStage = input->progress.Stage("VR/complete");
-                    auto &migration = migrations[i];
-                    if (migration)
-                        migration->Finish(*input->rebuild);
-                    else if (input->rebuild && !input->migrationSource)
-                        input->rebuild->Record("CFV/VR/operators", 0, false, "operator rebuild policy");
-                    const auto &geometry = input->metrics._data;
-                    data[i] = Assemble(*input, geometry, *modes[i], migration.get());
-                    {
-                        auto setupStage = input->progress.Stage("VR/face-basis");
-                        PrepareFaceBasis(*data[i], *geometry);
-                    }
-                    if (migration && migration->aggregateDiagnostics)
-                        data[i]->inverseDiagnostics = *migration->aggregateDiagnostics;
-                    else if (input->capabilities.inverseDiagnostics)
-                        summaries.Add(i, data[i]->inverseDiagnostics);
-                    if (input->seconds) *input->seconds += MPI_Wtime() - started;
-                } }, "unstructured VR assembly failed on another rank");
-        summaries.Reduce(control.comm);
-        for (size_t i = 0; i < data.size(); ++i)
-            if (data[i])
-                result[i].emplace(VariationalReconstructionPlan(std::move(data[i])));
+
+        // All local operators complete before agreeing success or reducing
+        // summaries, including on ranks without any local member.
+        using Assemble = Geom::Setup::MeshPhase<&Member::AssembleLocal, Assembly>;
+        Geom::Setup::RunMeshPhases<Assemble>(batch);
         return result;
     }
 }

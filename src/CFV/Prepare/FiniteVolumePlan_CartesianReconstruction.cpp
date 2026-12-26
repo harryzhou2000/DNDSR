@@ -1,9 +1,8 @@
 #include "CFV/Detail/CartesianReconstruction.hpp"
-#include "CFV/Detail/CartesianOperatorPreparation.hpp"
+#include "CFV/Detail/ReconstructionPreparation.hpp"
 #include "CFV/Detail/InverseSummaries.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
-#include "DNDS/MPI/ControlRanks.hpp"
-#include "DNDS/MPI/GroupDescriptions.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
 #include "CFV/Detail/PrepareImmersedRows.hpp"
 #include "CFV/Detail/CartesianRadialReconstructionKernels.hpp"
 #include "DNDS/Core/Permutation.hpp"
@@ -244,72 +243,48 @@ namespace DNDS::CFV::Detail
         return data;
     }
 
+    std::string CartesianOperatorPreparation::Describe(Input &input)
+    {
+        const auto gradient = DescribeGradient(input);
+        const auto vr = input.vr ? DescribeVR(input.metrics, *input.vr) : std::string{};
+        return nlohmann::ordered_json::array({input.metrics.Dimension(), gradient, vr}).dump();
+    }
+
+    CartesianOperatorPreparation::Result CartesianOperatorPreparation::AssembleLocal(
+        const Input &input, InverseSummaries &summaries, size_t slot)
+    {
+        std::optional<VariationalReconstructionPlan> reconstruction;
+        if (const auto &vr = input.vr)
+        {
+            auto stage = input.progress.Stage("VR/CartesianSharedTemplates");
+            if (vr->rebuild)
+                vr->rebuild->Record("CFV/Cartesian/VR/operators", 0, false,
+                                    "rebuild bounded shared template palette for destination incidence classes");
+            auto data = AssembleVR(input.metrics, *vr);
+            if (vr->capabilities.inverseDiagnostics)
+                summaries.Add(slot, data->inverseDiagnostics);
+            reconstruction.emplace(VariationalReconstructionPlan(std::move(data)));
+        }
+        auto stage = input.progress.Stage("FV/CartesianGradientTemplates");
+        return {AssembleGradient(input), std::move(reconstruction)};
+    }
+
     std::vector<std::optional<CartesianOperatorPreparation::Result>> CartesianOperatorPreparation::Build(
         const MPIInfo &control, const std::vector<std::optional<Input>> &slots)
     {
-        // Never enter a subgroup protocol. An idle rank still contributes
-        // the neutral values to the same admission and diagnostic rounds.
-        const int count = slots.size() <= size_t(INT_MAX / 4) ? int(slots.size()) : -1;
-        std::array<int, 4> extent{count, -count, 1, 1};
-        for (const auto &slot : slots)
-            if (slot)
-            {
-                extent[2] = 0;
-                if (slot->vr && slot->vr->capabilities.inverseDiagnostics)
-                    extent[3] = 0;
-            }
-        MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
-        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "inconsistent Cartesian operator slot counts");
-
-        std::vector<std::optional<Input>> prepared;
-        std::vector<MPI::GroupDescription> groups;
+        std::vector<std::optional<ReconstructionPreparation::Input>> sweeps;
         std::vector<std::optional<Result>> result;
-        InverseSummaries summaries;
         MPI::LocalStage(control, [&]
                         {
+            sweeps.resize(slots.size());
             result.resize(slots.size());
-            if (extent[2]) return;
-            prepared.reserve(slots.size());
-            groups.resize(slots.size());
-            if (!extent[3]) summaries.Prepare(slots.size());
-            for (size_t i = 0; i < slots.size(); ++i)
-            {
-                auto &slot = prepared.emplace_back(slots[i]);
-                if (!slot) continue;
-                const auto &metrics = slot->metrics;
-                const auto gradient = DescribeGradient(*slot);
-                const auto vr = slot->vr ? DescribeVR(metrics, *slot->vr) : std::string{};
-                const MPIInfo group(metrics.Communicator());
-                const auto ranks = MPI::ControlRanks(group.comm, group.size, control.comm);
-                groups[i] = {group.size, group.rank == 0,
-                             nlohmann::ordered_json::array({ranks, metrics.Dimension(), gradient, vr}).dump()};
-            } }, "invalid Cartesian gradient or reconstruction inputs on another rank");
-        if (extent[2])
-            return result;
-        MPI::AgreeGroupDescriptions(control, groups);
-        MPI::LocalStage(control, [&]
-                        {
-            for (size_t i = 0; i < prepared.size(); ++i)
-                if (const auto &slot = prepared[i])
-                {
-                    const auto started = MPI_Wtime();
-                    std::optional<VariationalReconstructionPlan> reconstruction;
-                    if (const auto &vr = slot->vr)
-                    {
-                        auto stage = slot->progress.Stage("VR/CartesianSharedTemplates");
-                        if (vr->rebuild)
-                            vr->rebuild->Record("CFV/Cartesian/VR/operators", 0, false,
-                                                "rebuild bounded shared template palette for destination incidence classes");
-                        auto data = AssembleVR(slot->metrics, *vr);
-                        if (vr->capabilities.inverseDiagnostics)
-                            summaries.Add(i, data->inverseDiagnostics);
-                        reconstruction.emplace(VariationalReconstructionPlan(std::move(data)));
-                    }
-                    auto stage = slot->progress.Stage("FV/CartesianGradientTemplates");
-                    result[i].emplace(Result{AssembleGradient(*slot), std::move(reconstruction)});
-                    if (slot->seconds) *slot->seconds += MPI_Wtime() - started;
-                } }, "Cartesian operator construction failed on another rank");
-        summaries.Reduce(control.comm);
+            for (const auto &slot : slots)
+                if (slot)
+                    DNDS_check_throw_info(slot->metrics.IsCartesian(), "Cartesian gradients require a tree"); });
+        auto plans = ReconstructionPreparation::BuildOperators(control, sweeps, slots);
+        for (size_t i = 0; i < plans.size(); ++i)
+            if (auto &gradient = plans[i].gradient)
+                result[i].emplace(Result{std::move(*gradient), std::move(plans[i].reconstruction)});
         return result;
     }
 }

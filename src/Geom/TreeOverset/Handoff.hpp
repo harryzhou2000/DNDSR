@@ -77,13 +77,35 @@ namespace DNDS::Geom::TreeOverset
         void ValidateIdentities(const std::shared_ptr<Runtime::CommunicationContext> &context,
                                 const std::vector<MaterialCell> &owned);
 
-        /// The manager appends each body's native rows in snapshot order.
-        /// An empty migration denotes unchanged foreground order on all ranks.
-        std::vector<ForegroundTransition> Transitions(
-            const std::shared_ptr<Runtime::CommunicationContext> &context, size_t bodies,
-            const std::vector<MaterialCell> &from, const Runtime::Array<uint8_t>::ReadLease &before,
-            const std::vector<MaterialCell> &to, const Runtime::Array<uint8_t>::ReadLease &after,
-            const std::vector<Runtime::RowTransferPlan> &migration);
+        /// One coupling-wide round for all FG gains and losses. Submit
+        /// retains the mask leases and row routes. It needs neither overlay
+        /// after returning. Recut activity can progress while the controller
+        /// builds the independent Cartesian overlap. An empty migration means
+        /// retained FG order and needs only one batched route admission.
+        class ForegroundRound
+        {
+            using Flags = Runtime::Array<uint8_t>;
+            std::shared_ptr<Runtime::CommunicationContext> _context;
+            Flags::ReadLease _before, _after;
+            std::vector<std::vector<index>> _source, _target;
+            std::vector<Runtime::RowTransferPlan> _routes;
+            std::optional<Flags> _mapped;
+            Runtime::TransferOperation _pending;
+
+            ForegroundRound(std::shared_ptr<Runtime::CommunicationContext> context,
+                            Flags::ReadLease before, Flags::ReadLease after)
+                : _context(std::move(context)), _before(std::move(before)), _after(std::move(after)) {}
+
+        public:
+            ForegroundRound(ForegroundRound &&) noexcept = default;
+            ~ForegroundRound();
+            static ForegroundRound Submit(
+                const std::shared_ptr<Runtime::CommunicationContext> &context, size_t bodies,
+                const std::vector<MaterialCell> &from, Flags::ReadLease before,
+                const std::vector<MaterialCell> &to, Flags::ReadLease after,
+                const std::vector<Runtime::RowTransferPlan> &migration);
+            std::vector<ForegroundTransition> Wait();
+        };
     }
 
     /// Exact node mean, plus halfway points from the mean to each vertex

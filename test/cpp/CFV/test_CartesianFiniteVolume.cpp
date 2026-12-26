@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "CartesianFVFixture.hpp"
 #include "CFV/Detail/CartesianMetricPreparation.hpp"
+#include "CFV/Detail/CellSmoothScale.hpp"
 #include "Geom/Cartesian/CartesianSolid.hpp"
 #include "Geom/Quadratures/Quadrature.hpp"
 #include "ReconstructionFixture.hpp"
@@ -182,6 +183,63 @@ extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype 
         memberVotes += order != MPI_IDENT && order != MPI_CONGRUENT;
     }
     return PMPI_Allreduce(in, out, count, type, op, comm);
+}
+
+TEST_CASE("Mixed metric rejection drains smoothing halos before a checked retry")
+{
+    using Scale = F::Detail::CellSmoothScalePreparation;
+    using Tree = F::Detail::CartesianMetricPreparation;
+    const auto control = R::CommunicationContext::Duplicate(MPI_COMM_WORLD);
+    const DNDS::MPIInfo mpi(control->Communicator());
+    R::EagerEngine engine;
+    const auto stream = engine.CreateCPUStream();
+    auto mesh = CFVTest::CartesianHexes(mpi, 2);
+    F::FiniteVolumeMetricOptions options;
+    options.nIterCellSmoothScale = 2;
+    const auto reference = F::FiniteVolumePlan::ConstructMetrics(mesh, options);
+    // The wall provider occupies a proper subset. All ranks have a
+    // smoothing slot whose first exchange must retire on both exits.
+    std::optional<T::C::CartesianCellSpace<2>> plane;
+    std::optional<T::C::CartesianSolidMask<2>> solid;
+    if (mpi.rank == 0)
+    {
+        plane = T::Space<2>(T::D::SfcOrdering::Morton, true, false, 0, MPI_COMM_SELF);
+        solid = T::C::CartesianSolidMask<2>::Prepare(*plane, {});
+    }
+    auto build = [&](bool reject, bool standalone)
+    {
+        std::vector<std::optional<Scale>> scales(2);
+        std::vector<std::optional<Tree::Input>> trees(2);
+        scales[0].emplace(mesh, options);
+        if (plane)
+        {
+            auto fitted = std::make_shared<DNDS::Geom::WallDistanceSampling>();
+            fitted->sample = [](I, const auto &x) -> std::optional<double>
+            { return 2. + x[1]; };
+            fitted->report = [reject](const auto &)
+            { DNDS_check_throw_info(!reject, "reject Cartesian wall samples"); };
+            F::FiniteVolumeMetricOptions grid;
+            auto &wall = grid.wallDistance.emplace();
+            wall.wallZones = {7};
+            wall.externalSampling = std::move(fitted);
+            trees[1].emplace(Tree::Input{Tree::Geometry<2>{*plane, *solid}, std::move(grid)});
+        }
+        if (standalone)
+            return Scale::BuildMixed(mpi, std::move(scales), std::move(trees));
+        return Scale::BuildMixed(*control, engine, stream, std::move(scales), std::move(trees));
+    };
+    for (bool standalone : {false, true})
+    {
+        CHECK_THROWS(build(true, standalone));
+        const auto plans = build(false, standalone);
+        REQUIRE(plans[0]);
+        CHECK(bool(plans[1]) == bool(plane));
+        const auto values = plans[0]->CellSmoothScaleFactors().Read();
+        const auto expected = reference.CellSmoothScaleFactors().Read();
+        REQUIRE(values.View().RowCount() == expected.View().RowCount());
+        for (I i = 0; i < values.View().RowCount(); ++i)
+            CHECK(values.View()(i, 0) == expected.View()(i, 0));
+    }
 }
 
 TEST_CASE("Cartesian RANS batches independent surfaces and fitted samples without member votes")

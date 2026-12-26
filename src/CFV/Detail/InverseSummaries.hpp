@@ -1,6 +1,8 @@
 #pragma once
 
 #include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "DNDS/Core/OptionalRef.hpp"
+#include "DNDS/Core/PointerAnnotations.hpp"
 #include "DNDS/MPI/MPI.hpp"
 #include <climits>
 
@@ -13,7 +15,7 @@ namespace DNDS::CFV::Detail
     {
         using Summary = ReconstructionInverseDiagnostics;
         static constexpr size_t width = 4 + std::tuple_size_v<decltype(Summary::rankCounts)>;
-        std::vector<Summary *> _local;
+        std::vector<OptionalRef<Summary>> _local;
         std::vector<index> _counts, _winners;
         std::vector<real> _conditions;
 
@@ -28,7 +30,7 @@ namespace DNDS::CFV::Detail
         }
         void Add(size_t slot, Summary &summary)
         {
-            _local[slot] = &summary;
+            _local[slot].Emplace(summary);
             auto *counts = _counts.data() + slot * width;
             counts[0] = summary.cells;
             counts[1] = summary.filteredCells;
@@ -37,18 +39,59 @@ namespace DNDS::CFV::Detail
             std::copy(summary.rankCounts.begin(), summary.rankCounts.end(), counts + 4);
             _conditions[slot] = summary.maxCondition;
         }
-        void Reduce(MPI_Comm comm)
+        /// The batch retains the prepared scalar buffers and diagnostic
+        /// destinations. Posting allocates nothing. A live round cannot move
+        /// or detach from its batch. The first wait joins both reductions.
+        class Round
         {
-            if (_local.empty())
-                return;
-            MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<index>{_counts.data(), _counts.size()}, comm);
-            MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<real>{_conditions.data(), _conditions.size()}, comm);
+            InverseSummaries &_batch;
+            DNDS_RAW_POINTER(abi, "MPI communicator borrowed through completion")
+            MPI_Comm _comm;
+            DNDS_RAW_POINTER(abi, "MPI requests joined before reading either buffer")
+            std::array<MPI_Request, 2> _requests{MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+
+        public:
+            Round(InverseSummaries &batch, DNDS_RAW_POINTER(abi, "MPI control communicator") MPI_Comm comm)
+                : _batch(batch), _comm(batch._local.empty() ? MPI_COMM_NULL : comm)
+            {
+                if (_comm == MPI_COMM_NULL)
+                    return;
+                if (MPI_Iallreduce(MPI_IN_PLACE, batch._counts.data(), int(batch._counts.size()), DNDS_MPI_INDEX,
+                                   MPI_SUM, comm, &_requests[0]) != MPI_SUCCESS ||
+                    MPI_Iallreduce(MPI_IN_PLACE, batch._conditions.data(), int(batch._conditions.size()), DNDS_MPI_REAL,
+                                   MPI_MAX, comm, &_requests[1]) != MPI_SUCCESS)
+                    MPI::Abort(comm, "failed to submit VR inverse diagnostics");
+            }
+            Round(const Round &) = delete;
+            Round &operator=(const Round &) = delete;
+            ~Round() { Wait(); }
+            void Wait() noexcept
+            {
+                if (_comm == MPI_COMM_NULL)
+                    return;
+                if (MPI_Waitall(2, _requests.data(), MPI_STATUSES_IGNORE) != MPI_SUCCESS)
+                    MPI::Abort(_comm, "failed to complete VR inverse diagnostics");
+                _batch.Publish(_comm);
+                _comm = MPI_COMM_NULL;
+            }
+        };
+
+        /// Single-mesh compatibility uses exactly the same reductions.
+        void Reduce(DNDS_RAW_POINTER(abi, "MPI controller for one standalone plan") MPI_Comm comm)
+        {
+            Round(*this, comm).Wait();
+        }
+
+    private:
+        void Publish(DNDS_RAW_POINTER(abi, "MPI controller for the dependent tie break") MPI_Comm comm) noexcept
+        {
             for (size_t i = 0; i < _local.size(); ++i)
-                if (const auto *s = _local[i]; s && s->maxCondition == _conditions[i] && s->maxConditionCell != UnInitIndex)
+                if (const auto s = _local[i]; s && s->maxCondition == _conditions[i] && s->maxConditionCell != UnInitIndex)
                     _winners[i] = s->maxConditionCell;
-            MPI::AllreduceInPlace<MPI::Reduction::Min>(MPI::ContiguousView<index>{_winners.data(), _winners.size()}, comm);
+            if (MPI_Allreduce(MPI_IN_PLACE, _winners.data(), int(_winners.size()), DNDS_MPI_INDEX, MPI_MIN, comm) != MPI_SUCCESS)
+                MPI::Abort(comm, "failed to select VR diagnostic cell IDs");
             for (size_t i = 0; i < _local.size(); ++i)
-                if (auto *s = _local[i])
+                if (auto s = _local[i])
                 {
                     const auto *counts = _counts.data() + i * width;
                     *s = {counts[0], counts[1], counts[2], counts[3], _conditions[i], _winners[i] == INT64_MAX ? UnInitIndex : _winners[i], {}};

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "DNDS/Core/OptionalRef.hpp"
+#include "DNDS/Runtime/Communication/CommunicationPolicies.hpp"
+#include "Geom/Cartesian/CartesianCellNumbering.hpp"
 
 #include "CFV/Plans/FiniteVolumePlan.hpp"
 
@@ -37,5 +39,20 @@ namespace DNDS::CFV::Detail
         static std::vector<std::optional<FiniteVolumePlan>> Build(
             const MPIInfo &control, std::vector<std::optional<Input>> slots,
             std::shared_ptr<Runtime::CommunicationContext> context = {});
+
+    private:
+        friend class CellSmoothScalePreparation;
+        // Local phases fill the same policy and row tables as unstructured
+        // metrics. The shared controller supplies any missing numbering.
+        static void Describe(Input &slot, Runtime::CommunicationPolicies::Setting &policy,
+                             std::optional<Geom::Cartesian::CartesianCellNumbering::Input> &support);
+        static std::shared_ptr<FiniteVolumeData> Assemble(
+            Input &slot, const std::shared_ptr<Runtime::CommunicationContext> &context);
+        /// All control ranks attend the requested wall round once the
+        /// common numerical row routes have been admitted.
+        static void SampleWalls(const MPIInfo &control, std::shared_ptr<Runtime::CommunicationContext> context,
+                                const std::vector<std::optional<Input>> &slots, const std::vector<size_t> &walls,
+                                const std::vector<std::shared_ptr<FiniteVolumeData>> &metrics,
+                                const std::vector<std::optional<FiniteVolumePlan>> &plans);
     };
 }

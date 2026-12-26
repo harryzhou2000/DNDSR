@@ -19,6 +19,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #include "TreeOversetFixture.hpp"
 
@@ -42,6 +43,24 @@ namespace
         }
     };
     thread_local MigrationTrace placementTrace;
+
+    // The joined recut posts one transient two-way FG activity payload.
+    // Both Cartesian row request tables must be built before its first
+    // receive retires. No assumption about MPI progress or wall time.
+    struct HandoffTrace
+    {
+        MPI_Comm comm = MPI_COMM_NULL;
+        MPI_Request first = MPI_REQUEST_NULL;
+        int routes = 0;
+        bool retired = false;
+    };
+    thread_local HandoffTrace handoffTrace;
+
+    struct TraceHandoff
+    {
+        explicit TraceHandoff(MPI_Comm comm) { handoffTrace = HandoffTrace{comm}; }
+        ~TraceHandoff() { handoffTrace = {}; }
+    };
 
     struct TracePlacement
     {
@@ -90,10 +109,32 @@ extern "C" int MPI_Startall(int count, MPI_Request requests[])
     return PMPI_Startall(count, requests);
 }
 
+extern "C" int MPI_Irecv(void *buffer, int count, MPI_Datatype type, int source, int tag, MPI_Comm comm, MPI_Request *request)
+{
+    const int status = PMPI_Irecv(buffer, count, type, source, tag, comm, request);
+    if (handoffTrace.comm == comm && handoffTrace.first == MPI_REQUEST_NULL && !handoffTrace.retired)
+        handoffTrace.first = *request;
+    return status;
+}
+
+extern "C" int MPI_Alltoallv(const void *send, const int sendCounts[], const int sendOffsets[], MPI_Datatype sendType,
+                             void *receive, const int receiveCounts[], const int receiveOffsets[], MPI_Datatype receiveType,
+                             MPI_Comm comm)
+{
+    if (handoffTrace.comm == comm && handoffTrace.first != MPI_REQUEST_NULL)
+        ++handoffTrace.routes;
+    return PMPI_Alltoallv(send, sendCounts, sendOffsets, sendType, receive, receiveCounts, receiveOffsets, receiveType, comm);
+}
+
 extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
 {
     if (placementTrace.comm != MPI_COMM_NULL && !placementTrace.captured && placementTrace.starts)
         ++placementTrace.earlyWaits;
+    if (handoffTrace.first != MPI_REQUEST_NULL && count && std::find(requests, requests + count, handoffTrace.first) != requests + count)
+    {
+        handoffTrace.first = MPI_REQUEST_NULL;
+        handoffTrace.retired = true;
+    }
     return PMPI_Waitall(count, requests, statuses);
 }
 
@@ -646,18 +687,18 @@ TEST_CASE("Unified curve proposal predicts actual native mesh and field redistri
         if (world.rank == 0)
             wrong.push_back(-1);
         CHECK_THROWS(O::UnifiedMigration<2>::Prepare(context, proposal, {{0, fixture.mesh, fixture.fields, wrong}}, 1, true));
-        CHECK_THROWS(O::UnifiedMigration<2>::Prepare(context, proposal, inputs, 1, true, [](const char *phase)
+        CHECK_THROWS(O::UnifiedMigration<2>::Prepare(context, proposal, inputs, 1, true, [](std::string_view phase)
                                                      {
-            if (world.rank == 0 && std::string(phase) == "cloned")
+            if (world.rank == 0 && phase == "cloned")
                 throw std::runtime_error("rejected with pending placement"); }));
         CHECK(fixture.mesh->CurrentNativeState() == sourcePublication);
         CheckFields(fixture);
         auto joined = [&]
         {
             const TracePlacement probe(context->Communicator());
-            auto result = O::UnifiedMigration<2>::Prepare(context, proposal, inputs, 1, true, [](const char *phase)
+            auto result = O::UnifiedMigration<2>::Prepare(context, proposal, inputs, 1, true, [](std::string_view phase)
                                                           {
-                if (std::string(phase) == "cloned")
+                if (phase == "cloned")
                     placementTrace.captured = true; });
             CHECK(placementTrace.captured);
             CHECK(placementTrace.membershipInFlight);
@@ -924,7 +965,22 @@ TEST_CASE("Foreground routes retain reversed disjoint groups with empty members 
                                                   { row[0] = (cells[i].persistentId + cells[i].body + step) % 3 == 0; }, 1);
             };
             const auto before = flags(from, 0), after = flags(to, 1);
-            const auto changes = O::HandoffDetail::Transitions(coupling, 2, from, before.Read(), to, after.Read(), routes);
+            const auto begin = [&]
+            { return O::HandoffDetail::ForegroundRound::Submit(coupling, 2, from, before.Read(), to, after.Read(), routes); };
+            // Checked rejection with a fully posted payload must release
+            // all requests before retry on this same coupling namespace.
+            if (!phase)
+            {
+                const TraceHandoff probe(coupling->Communicator());
+                CHECK_THROWS([&]
+                             {
+                    auto pending = begin();
+                    coupling->LocalStage([&]
+                                         { DNDS_check_throw_info(world.rank != 0, "reject background overlap"); }); }());
+                if (from.size() > 1 || to.size() > 2)
+                    CHECK(handoffTrace.retired);
+            }
+            const auto changes = begin().Wait();
             for (int b = 0; b < 2; ++b)
             {
                 const auto &change = changes[b];
@@ -1561,7 +1617,19 @@ static void CheckSeparatingForegrounds(O::CompetitionMode mode, bool recut = fal
     auto pending = manager.PrepareNext(motion, 2);
     CHECK(pending.ForegroundMigration().size() == (recut ? 2u : 0u));
     const auto destination = O::ActiveAssembly<2>::Build(pending.Candidate(), zones);
-    const O::OversetTransition<2> transition(pending, source, destination);
+    const auto transition = [&]
+    {
+        const TraceHandoff probe(context->Communicator());
+        O::OversetTransition<2> result(pending, source, destination);
+        if (recut && std::any_of(pending.ForegroundMigration().begin(), pending.ForegroundMigration().end(),
+                                 [](const auto &route)
+                                 { return route.SourceRows() || route.DestinationRows(); }))
+        {
+            CHECK(handoffTrace.retired);
+            CHECK(handoffTrace.routes == 2);
+        }
+        return result;
+    }();
     uint64_t gains = 0;
     for (size_t body = 0; body < 2; ++body)
     {

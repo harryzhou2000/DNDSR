@@ -160,9 +160,8 @@ namespace DNDS::Geom::TreeOverset
                     } });
             }
 
-            void Execute(const std::function<void(const char *)> &checkpoint)
+            void Publish(PreparedMeshTransition::Batch prepared)
             {
-                auto prepared = PreparedMeshTransition::PrepareBatch(coupling, requests, checkpoint);
                 if (keepRoutes)
                 {
                     std::vector<Runtime::RowTransferPlan::KnownRows> rows;
@@ -329,7 +328,7 @@ namespace DNDS::Geom::TreeOverset
         DNDS_check_throw_info(coupling, "native overset migration requires a coupling context");
         ForegroundPlan plan(coupling);
         plan.Prepare(inputs, ghostLayers, bool(cellRoutes));
-        plan.Execute(checkpoint);
+        plan.Publish(PreparedMeshTransition::PrepareBatch(coupling, plan.requests, checkpoint));
         if (cellRoutes)
             *cellRoutes = std::move(plan.routes);
         return std::move(plan.results);
@@ -339,7 +338,7 @@ namespace DNDS::Geom::TreeOverset
     UnifiedMigration<dim> UnifiedMigration<dim>::Prepare(
         const std::shared_ptr<Runtime::CommunicationContext> &coupling, const UnifiedPartition<dim> &proposal,
         const std::vector<NativeMigrationInput> &inputs, int ghostLayers, bool keepCellRoutes,
-        const std::function<void(const char *)> &checkpoint)
+        const std::function<void(std::string_view)> &checkpoint)
     {
         DNDS_check_throw_info(coupling, "overset placement requires a coupling context");
         const MPIInfo mpi(coupling->Communicator());
@@ -391,7 +390,12 @@ namespace DNDS::Geom::TreeOverset
         // Keep the retained leaf route on the original tree context even
         // when the controller uses a different preflight policy alias.
         round.Submit(tree.Context(), tree.OwnedKeys(), result.leaves);
-        foreground.Execute(checkpoint);
+        // The synchronous validation hook borrows the phase name. Adapt
+        // the older transition API without copying a user's callback.
+        if (checkpoint)
+            foreground.Publish(PreparedMeshTransition::PrepareBatch(coupling, foreground.requests, std::cref(checkpoint)));
+        else
+            foreground.Publish(PreparedMeshTransition::PrepareBatch(coupling, foreground.requests));
         round.WaitPayload();
 
         coupling->LocalStage([&]

@@ -58,6 +58,18 @@ namespace
     std::atomic<int> blockingNormVotes{0}, postedNormVotes{0};
     MPI_Comm scaleControl = MPI_COMM_NULL;
     int scaleRounds = 0, scaleRoutes = 0, scaleGroupVotes = 0;
+    // The shared control communicator can also serialize two otherwise
+    // independent families. Count the simultaneous peer-count submissions
+    // at their join and the condition-number maximum over all VR slots.
+    struct MixedPreparationProbe
+    {
+        int slots = 0, pending = 0, widest = 0, inverseMaxima = 0;
+        void Reduction(MPI_Comm comm, MPI_Datatype type, MPI_Op op, int count)
+        {
+            if (slots && comm == scaleControl && count == slots && type == MPI_DOUBLE && op == MPI_MAX)
+                ++inverseMaxima;
+        }
+    } mixedPreparation;
     struct WallRounds
     {
         MPI_Comm control = MPI_COMM_NULL;
@@ -105,6 +117,7 @@ extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype 
         ++blockingNormVotes;
     if (scaleControl != MPI_COMM_NULL && comm != scaleControl)
         ++scaleGroupVotes;
+    mixedPreparation.Reduction(comm, type, op, count);
     return PMPI_Allreduce(in, out, count, type, op, comm);
 }
 
@@ -117,6 +130,7 @@ extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype
         ++postedNormVotes;
     if (comm == scaleControl && count == 1 && type == MPI_INT && op == MPI_MIN && in == MPI_IN_PLACE)
         ++scaleRounds;
+    mixedPreparation.Reduction(comm, type, op, count);
     return PMPI_Iallreduce(in, out, count, type, op, comm, request);
 }
 
@@ -124,7 +138,11 @@ extern "C" int MPI_Ialltoall(const void *in, int n, MPI_Datatype type, void *out
                              MPI_Comm comm, MPI_Request *request)
 {
     if (scaleControl != MPI_COMM_NULL && comm != scaleControl && n == 1 && m == 1 && type == MPI_INT && result == MPI_INT)
+    {
         ++scaleRoutes;
+        if (mixedPreparation.slots)
+            ++mixedPreparation.pending;
+    }
     return PMPI_Ialltoall(in, n, type, out, m, result, comm, request);
 }
 
@@ -160,6 +178,11 @@ extern "C" int MPI_Iallgatherv(const void *in, int n, MPI_Datatype send, void *o
 
 extern "C" int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[])
 {
+    if (mixedPreparation.pending)
+    {
+        mixedPreparation.widest = std::max(mixedPreparation.widest, std::min(count, mixedPreparation.pending));
+        mixedPreparation.pending = 0;
+    }
     if (wallRounds.pending)
     {
         ++wallRounds.joins;
@@ -441,11 +464,23 @@ TEST_CASE("Mixed FV admission shares Cartesian metric and operator rounds on ove
             invalid[2]->settings.numerics.leastSquares.distancePower = -1;
         CHECK_THROWS(Preparation::Build(*placement.ControlContext(), rank, std::move(invalid)));
     }
+    {
+        // A supplied metric must never route a slot onto another mesh.
+        auto invalid = inputs;
+        if (mpi.rank == 0)
+            invalid[0]->preparedMetrics = reference[2]->Metrics();
+        CHECK_THROWS(Preparation::Build(*placement.ControlContext(), rank, std::move(invalid)));
+    }
     scaleGroupVotes = 0;
     scaleControl = placement.Control();
+    mixedPreparation = {int(groups.size())};
     auto plans = Preparation::Build(*placement.ControlContext(), rank, std::move(inputs));
     scaleControl = MPI_COMM_NULL;
+    mixedPreparation.slots = 0;
     CHECK(scaleGroupVotes == 0);
+    CHECK(mixedPreparation.pending == 0);
+    CHECK(mixedPreparation.widest == int(placement.LocalDomains().size()));
+    CHECK(mixedPreparation.inverseMaxima == 1);
     REQUIRE(plans.size() == reference.size());
     for (size_t i = 0; i < plans.size(); ++i)
     {

@@ -39,11 +39,15 @@ namespace DNDS::Geom::TreeOverset
                 current = _candidate.BackgroundActivity();
                 before.emplace(old.Masks().ReadForegroundActive());
                 after.emplace(next.Masks().ReadForegroundActive()); });
-            _background.emplace(old.BackgroundCells(), next.BackgroundCells(), &*prior, &*current);
-            _foreground = HandoffDetail::Transitions(context, bodies, old.Masks().Overlay().Owned(), *before,
-                                                     next.Masks().Overlay().Owned(), *after, update.ForegroundMigration());
-            before.reset();
-            after.reset();
+            // Both schedules depend only on the two frozen publications.
+            // Release mask leases and transfer scratch before donor queries.
+            {
+                auto foreground = HandoffDetail::ForegroundRound::Submit(
+                    context, bodies, old.Masks().Overlay().Owned(), std::move(*before),
+                    next.Masks().Overlay().Owned(), std::move(*after), update.ForegroundMigration());
+                _background.emplace(old.BackgroundCells(), next.BackgroundCells(), &*prior, &*current);
+                _foreground = foreground.Wait();
+            }
 
             Setup::AgreeControl(context, std::array<uint64_t, 1>{prepareCenters});
             if (!prepareCenters)

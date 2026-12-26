@@ -123,10 +123,8 @@ namespace DNDS::Geom::Cartesian
                     support[size_t(row)] = view(row, 0);
             }
 
-            DNDS_LOCAL_OPERATOR void CompactRows(Route::KnownGroup &group) const
+            DNDS_LOCAL_OPERATOR void CompactRows(Route::KnownRows &rows) const
             {
-                group.context = leaves ? leaves->Context() : TreeContext(input);
-                auto &rows = group.rows.emplace_back();
                 rows.send.resize(size_t(mpi.size));
                 rows.receive.resize(size_t(mpi.size));
                 std::visit([&](const auto &state)
@@ -343,7 +341,11 @@ namespace DNDS::Geom::Cartesian
             groups.resize(inputs.size());
             results.resize(inputs.size());
             for (Member &member : batch.members)
-                member.CompactRows(groups[member.slot]); });
+            {
+                auto &group = groups[member.slot];
+                group.context = member.leaves ? member.leaves->Context() : TreeContext(member.input);
+                member.CompactRows(group.rows.emplace_back());
+            } });
         auto routes = Route::KnownGroups(control, std::move(groups));
         MPI::LocalStage(control, [&]
                         {

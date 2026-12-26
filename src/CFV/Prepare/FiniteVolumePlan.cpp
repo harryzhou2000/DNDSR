@@ -8,6 +8,7 @@
 #include "DNDS/Math/HardEigen.hpp"
 #include "DNDS/Core/OMP.hpp"
 #include "DNDS/Core/Algorithm.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "CFV/Transition/DerivedDataTransfer.hpp"
 #include "CFV/Detail/ParentColumns.hpp"
 
@@ -24,7 +25,7 @@ namespace DNDS::CFV
 
     namespace
     {
-        void ConstructFacePenaltyDistances(const FiniteVolumePlan &plan, R::Array<real> &values)
+        DNDS_LOCAL_OPERATOR void ConstructFacePenaltyDistances(const FiniteVolumePlan &plan, R::Array<real> &values)
         {
             const auto topologyRead = plan.AcquireTopologyRead();
             const auto topology = topologyRead.View();
@@ -80,11 +81,11 @@ namespace DNDS::CFV
         // Keep the same per-order request union for standalone and grouped
         // preparation. Ordering or splitting redundant requests is immaterial.
         using MetricSchedule = std::array<int, 4 + INT_ORDER_MAX>;
-        MetricSchedule DescribeMetrics(const FiniteVolumeMetricOptions &options, bool importing, bool grouped)
+        DNDS_LOCAL_OPERATOR MetricSchedule DescribeMetrics(const FiniteVolumeMetricOptions &options, bool importing)
         {
             MetricSchedule schedule{};
             schedule[0] = options.nIterCellSmoothScale;
-            schedule[1] = int(importing) | (int(grouped) << 1);
+            schedule[1] = int(importing);
             if (options.wallDistance)
             {
                 const auto &wall = *options.wallDistance;
@@ -147,7 +148,7 @@ namespace DNDS::CFV
                     initial(iCell, 0) = current(iCell, 0) = h; });
             }
 
-            void Filter()
+            DNDS_LOCAL_OPERATOR void Filter()
             {
                 const auto mesh = topology.View();
                 {
@@ -178,7 +179,7 @@ namespace DNDS::CFV
                 OMP::ForSetupRows(0, ownedCount, [&](index iCell)
                                   { current(iCell, 0) = next[iCell]; });
             }
-            void Normalize(R::Array<real> &factors)
+            DNDS_LOCAL_OPERATOR void Normalize(R::Array<real> &factors)
             {
                 const auto scaleRead = scale.Owned().Read();
                 auto factorWrite = factors.Write();
@@ -188,23 +189,6 @@ namespace DNDS::CFV
                                   { ratio(iCell, 0) = smoothed(iCell, 0) / ratio(iCell, 0); });
             }
         };
-
-        void ConstructCellSmoothScale(const FiniteVolumePlan &plan, R::Array<real> &factors, int iterations)
-        {
-            const auto communication = plan.Communication();
-            std::optional<CellScaleWork> work;
-            communication->LocalStage([&]
-                                      { work.emplace(plan, factors); });
-            const auto halo = plan.BindHalo(work->scale);
-            for (int pass = 0; pass < iterations; ++pass)
-            {
-                halo.Begin().Wait();
-                communication->LocalStage([&]
-                                          { work->Filter(); });
-            }
-            communication->LocalStage([&]
-                                      { work->Normalize(factors); });
-        }
     }
 
     Detail::CellSmoothScalePreparation::CellSmoothScalePreparation(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
@@ -231,62 +215,64 @@ namespace DNDS::CFV
         return FiniteVolumePlan(std::move(_data));
     }
 
-    bool Detail::CellSmoothScalePreparation::Finalize(
-        const R::CommunicationContext &control, R::EagerEngine &engine, const R::ExecutionStream &communication,
-        std::vector<std::optional<CellSmoothScalePreparation>> &slots)
+    /// Controller for one ordered metric table. A slot selects at most
+    /// one provider. Local construction and route admission are common
+    /// phases, including on ranks that belong to just one mesh kind.
+    struct Detail::CellSmoothScalePreparation::Batch
     {
-        const MPIInfo mpi(control.Communicator());
-        std::array<int, 3> schedule{-1, 0, 0};
-        auto &localRounds = schedule[0];
+        using Trees = CartesianMetricPreparation;
+        using Numbering = Geom::Cartesian::CartesianCellNumbering;
+        struct Execution
+        {
+            const R::CommunicationContext &control;
+            R::EagerEngine &engine;
+            const R::ExecutionStream &communication;
+        };
+        MPIInfo mpi;
+        std::vector<std::optional<CellSmoothScalePreparation>> &slots;
+        std::vector<std::optional<Trees::Input>> &trees;
+        std::optional<Execution> execution;
+        std::shared_ptr<R::CommunicationContext> context;
+
+        enum
+        {
+            Rounds,
+            Imports,
+            WallImports,
+            TreeWalls,
+            MissingNumbering,
+            Extent,
+            NegativeExtent,
+            Grouped,
+            Standalone,
+            FieldCount
+        };
+        // A negative round count means there is no work anywhere. Zero
+        // still requires policy validation and numerical halo admission.
+        std::array<int, FieldCount> schedule{-1};
         size_t maskCount = 0;
-        for (const auto &slot : slots)
-            if (slot)
-            {
-                localRounds = std::max({localRounds, 0, slot->_import ? 0 : slot->_options.nIterCellSmoothScale});
-                schedule[1] |= int(bool(slot->_import));
-                schedule[2] |= int(slot->_import && slot->_options.wallDistance && NeedsFirstLayer(slot->_options));
-                if (NeedsFirstLayer(slot->_options))
-                    ++maskCount;
-            }
-        // A first-layer-only domain still exchanges one row per cell.
-        if (maskCount)
-            localRounds = std::max(localRounds, 1);
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, mpi.comm);
-        const int rounds = schedule[0];
-        if (rounds < 0)
-            return false;
-
-        // Check membership, policy and optional geometry together. Reuse the
-        // mesh namespace where available, otherwise duplicate every missing
-        // namespace before waiting for any one group.
-        std::vector<R::CommunicationPolicies::Setting> settings;
-        MPI::LocalStage(mpi, [&]
-                        {
-            settings.resize(slots.size());
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (const auto &slot = slots[i])
-                {
-                    DNDS_check_throw_info(slot->_mesh && !slot->_data && !slot->_ready, "missing or consumed FV metric source");
-                    auto &entry = settings[i];
-                    entry.context = slot->_mesh->PreparationCommunication();
-                    const auto group = slot->_mesh->getMPI().comm;
-                    if (entry.context)
-                        R::PreparedContextBatch::CheckMember(group, entry.context->Communicator());
-                    else
-                        entry.duplicate = group;
-                    entry.collectivePreflight = slot->_options.collectivePreflight;
-                    entry.protocol = slot->_import ? "import" : slot->_transition ? "rebuild" : "fresh";
-                    for (auto field : DescribeMetrics(slot->_options, bool(slot->_import), true))
-                        entry.protocol += "/" + std::to_string(field);
-                } }, "invalid FV metric source on another rank");
-        auto contexts = R::CommunicationPolicies::Prepare(mpi, settings);
-
-        // Even slots with zero smoothing passes need their numerical halo.
-        // The entity kind is fixed by this operator on every participating
-        // rank. KnownGroups admits the exact membership and version stamps.
-        std::vector<R::RowTransferPlan::KnownGroup> groups;
+        std::vector<size_t> treeWalls;
         std::vector<ParentColumns> imports;
-        const auto walls = [&](size_t i, OptionalRef<const R::ArrayPair<uint8_t>> flags)
+        std::vector<std::shared_ptr<FiniteVolumeData>> metrics;
+        std::vector<std::optional<FiniteVolumePlan>> plans;
+
+        Batch(const MPIInfo &mpi, std::vector<std::optional<CellSmoothScalePreparation>> &slots,
+              std::vector<std::optional<Trees::Input>> &trees, std::optional<Execution> execution,
+              std::shared_ptr<R::CommunicationContext> context = {})
+            : mpi(mpi), slots(slots), trees(trees), execution(execution), context(std::move(context)) {}
+
+        void Run();
+        // Local descriptors and geometry share the same slot coordinates.
+        // Only Run admits policies and routes or exchanges parent columns.
+        void Describe(size_t i, R::CommunicationPolicies::Setting &policy, std::optional<Numbering::Input> &support);
+        void Assemble(size_t i, std::shared_ptr<R::CommunicationContext> admitted,
+                      OptionalRef<Numbering> numbering, R::RowTransferPlan::KnownGroup &group);
+
+        void SampleTreeWalls()
+        {
+            Trees::SampleWalls(mpi, context, trees, treeWalls, metrics, plans);
+        }
+        void Sample(size_t i, OptionalRef<const R::ArrayPair<uint8_t>> flags)
         {
             auto &slot = *slots[i];
             if (!slot._import)
@@ -294,62 +280,225 @@ namespace DNDS::CFV
             const auto &source = slot._import->WallDistance();
             DNDS_check_throw_info(source, "wall samples missing on metric import");
             ConstructWallSamples(*slot._data, flags, std::cref(*source), slot._transition, std::ref(imports[i]));
-        };
+        }
+        void FinishHalos(const Execution &owner);
+    };
+
+    std::vector<std::optional<FiniteVolumePlan>> Detail::CartesianMetricPreparation::Build(
+        const MPIInfo &control, std::vector<std::optional<Input>> trees, std::shared_ptr<R::CommunicationContext> context)
+    {
+        std::vector<std::optional<CellSmoothScalePreparation>> slots;
+        CellSmoothScalePreparation::Batch batch(control, slots, trees, {}, std::move(context));
+        batch.Run();
+        return std::move(batch.plans);
+    }
+
+    bool Detail::CellSmoothScalePreparation::Finalize(
+        const R::CommunicationContext &control, R::EagerEngine &engine, const R::ExecutionStream &communication,
+        std::vector<std::optional<CellSmoothScalePreparation>> &slots)
+    {
+        std::vector<std::optional<CartesianMetricPreparation::Input>> trees;
+        Batch batch(MPIInfo(control.Communicator()), slots, trees, Batch::Execution{control, engine, communication});
+        batch.Run();
+        return batch.schedule[Batch::Rounds] >= 0;
+    }
+
+    std::vector<std::optional<FiniteVolumePlan>> Detail::CellSmoothScalePreparation::BuildMixed(
+        const R::CommunicationContext &control, R::EagerEngine &engine, const R::ExecutionStream &communication,
+        std::vector<std::optional<CellSmoothScalePreparation>> slots,
+        std::vector<std::optional<CartesianMetricPreparation::Input>> trees)
+    {
+        Batch batch(MPIInfo(control.Communicator()), slots, trees, Batch::Execution{control, engine, communication});
+        batch.Run();
+        return std::move(batch.plans);
+    }
+
+    std::vector<std::optional<FiniteVolumePlan>> Detail::CellSmoothScalePreparation::BuildMixed(
+        const MPIInfo &control, std::vector<std::optional<CellSmoothScalePreparation>> slots,
+        std::vector<std::optional<CartesianMetricPreparation::Input>> trees)
+    {
+        Batch batch(control, slots, trees, {});
+        batch.Run();
+        return std::move(batch.plans);
+    }
+
+    void Detail::CellSmoothScalePreparation::Batch::Describe(
+        size_t i, R::CommunicationPolicies::Setting &policy, std::optional<Numbering::Input> &support)
+    {
+        if (!trees.empty() && trees[i])
+        {
+            DNDS_check_throw_info(slots.empty() || !slots[i], "multiple FV metric sources at one slot");
+            Trees::Describe(*trees[i], policy, support);
+            schedule[Rounds] = std::max(schedule[Rounds], 0);
+            schedule[MissingNumbering] |= int(bool(support));
+            if (trees[i]->options.wallDistance)
+            {
+                schedule[TreeWalls] = 1;
+                treeWalls.push_back(i);
+            }
+        }
+        else if (!slots.empty() && slots[i])
+        {
+            const auto &slot = *slots[i];
+            DNDS_check_throw_info(slot._mesh && !slot._data && !slot._ready, "missing or consumed FV metric source");
+            schedule[Rounds] = std::max({schedule[Rounds], 0, slot._import ? 0 : slot._options.nIterCellSmoothScale});
+            schedule[Imports] |= int(bool(slot._import));
+            if (NeedsFirstLayer(slot._options))
+            {
+                ++maskCount;
+                schedule[Rounds] = std::max(schedule[Rounds], 1);
+                schedule[WallImports] |= int(bool(slot._import));
+            }
+            policy.context = slot._mesh->PreparationCommunication();
+            const auto group = slot._mesh->getMPI().comm;
+            if (policy.context)
+                R::PreparedContextBatch::CheckMember(group, policy.context->Communicator());
+            else
+                policy.duplicate = group;
+            policy.collectivePreflight = slot._options.collectivePreflight;
+            policy.protocol = slot._import ? "import" : slot._transition ? "rebuild"
+                                                                         : "fresh";
+            for (auto field : DescribeMetrics(slot._options, bool(slot._import)))
+                policy.protocol += "/" + std::to_string(field);
+        }
+    }
+
+    void Detail::CellSmoothScalePreparation::Batch::Assemble(
+        size_t i, std::shared_ptr<R::CommunicationContext> admitted,
+        OptionalRef<Numbering> numbering, R::RowTransferPlan::KnownGroup &group)
+    {
+        if ((slots.empty() || !slots[i]) && (trees.empty() || !trees[i]))
+            return;
+        DNDS_check_throw_info(admitted, "missing admitted FV metric context");
+        auto &data = metrics[i];
+        const auto started = MPI_Wtime();
+        if (!trees.empty() && trees[i])
+        {
+            auto &tree = *trees[i];
+            if (numbering)
+                tree.options.cartesianNumbering = std::make_shared<Numbering>(std::move(*numbering));
+            data = Trees::Assemble(tree, admitted);
+            if (tree.seconds)
+                *tree.seconds += MPI_Wtime() - started;
+        }
+        else
+        {
+            auto &slot = slots[i].value();
+            OptionalRef<ParentColumns> columns;
+            if (slot._import)
+            {
+                imports[i].Assign(slot._transition->Cells());
+                columns = std::ref(imports[i]);
+            }
+            data = FiniteVolumePlan::ConstructMetricsData(std::move(slot._mesh), std::move(slot._options),
+                                                          slot._import, slot._transition, std::move(admitted), columns);
+            if (slot._seconds)
+                *slot._seconds += MPI_Wtime() - started;
+            slot._data = data;
+            if (data->options.wallDistance && !NeedsFirstLayer(data->options))
+                Sample(i, {});
+        }
+        DNDS_check_throw_info(!data->halo && data->cells.Kind() == EntityKind::Cell,
+                              "invalid or previously admitted FV cell metrics");
+        group.context = data->communication;
+        group.rows.push_back(data->cells.DescribeRowTransfer(*data->communication));
+    }
+
+    DNDS_LOCAL_OPERATOR void Detail::CellSmoothScalePreparation::AfterImport(OptionalRef<ParentColumns> columns)
+    {
+        // Face penalties read the just-imported cell geometry.
+        if (_data->options.facePenaltyDistances)
+            ConstructFacePenaltyDistances(FiniteVolumePlan(_data), _data->Unstructured().facePenaltyDistances);
+        if (NeedsFirstLayer(_data->options))
+            columns->Assign(_transition->Cells());
+    }
+
+    void Detail::CellSmoothScalePreparation::Batch::Run()
+    {
+        const auto count = std::max(slots.size(), trees.size());
+        std::vector<R::CommunicationPolicies::Setting> settings;
+        std::vector<std::optional<Numbering::Input>> support;
         MPI::LocalStage(mpi, [&]
                         {
-            groups.resize(slots.size());
-            if(schedule[1]) imports.resize(slots.size());
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (auto &slot = slots[i])
-                {
-                    const auto start = MPI_Wtime();
-                    DNDS_check_throw_info(contexts[i], "missing admitted FV metric context");
-                    OptionalRef<ParentColumns> columns;
-                    if(slot->_import)
-                    {
-                        imports[i].Assign(slot->_transition->Cells());
-                        columns = std::ref(imports[i]);
-                    }
-                    slot->_data = FiniteVolumePlan::ConstructMetricsData(std::move(slot->_mesh), std::move(slot->_options),
-                                                                         slot->_import, slot->_transition, std::move(contexts[i]),columns);
-                    if (slot->_seconds) *slot->_seconds += MPI_Wtime() - start;
-                    DNDS_check_throw_info(!slot->_data->halo && slot->_data->cells.Kind() == EntityKind::Cell,
-                                          "invalid or previously admitted FV cell metrics");
-                    // With no first-layer policy, nodal sampling is local
-                    // and can finish even if this batch has no halo rounds.
-                    const auto &options = slot->_data->options;
-                    if (options.wallDistance && !NeedsFirstLayer(options))
-                        walls(i, {});
-                    auto &group = groups[i];
-                    group.context = slot->_data->communication;
-                    group.rows.push_back(slot->_data->cells.DescribeRowTransfer(*group.context));
-                } }, "FV cell route preparation failed on another rank");
-        if (schedule[1])
+            DNDS_check_throw_info((slots.empty() || slots.size() == count) && (trees.empty() || trees.size() == count),
+                                  "inconsistent FV metric slot extents");
+            DNDS_check_throw_info(count <= size_t(INT_MAX), "too many FV metric slots");
+            schedule[Extent] = int(count);
+            schedule[NegativeExtent] = -int(count);
+            schedule[Grouped] = int(bool(execution));
+            schedule[Standalone] = int(!execution);
+            settings.resize(count);
+            plans.resize(count);
+            support.resize(count);
+            for (size_t i = 0; i < count; ++i)
+                Describe(i, settings[i], support[i]);
+            if (execution) context = std::make_shared<R::CommunicationContext>(execution->control); }, "invalid FV metric source on another rank");
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, mpi.comm);
+        DNDS_check_throw_info(schedule[Extent] == -schedule[NegativeExtent] && !(schedule[Grouped] && schedule[Standalone]),
+                              "inconsistent FV metric count or execution mode");
+        if (schedule[Rounds] < 0)
+            return;
+        auto contexts = R::CommunicationPolicies::Prepare(mpi, settings);
+        std::vector<std::optional<Numbering>> numbering;
+        if (schedule[MissingNumbering])
+            numbering = Numbering::BuildBatch(mpi, support, context);
+
+        std::vector<R::RowTransferPlan::KnownGroup> groups;
+        MPI::LocalStage(mpi, [&]
+                        {
+            groups.resize(count);
+            metrics.resize(count);
+            if (schedule[Imports]) imports.resize(count);
+            for (size_t i = 0; i < count; ++i)
+            {
+                OptionalRef<Numbering> next;
+                if (support[i]) next = std::ref(numbering[i].value());
+                Assemble(i, std::move(contexts[i]), next, groups[i]);
+            } }, "FV cell route preparation failed on another rank");
+        if (schedule[Imports])
         {
             ParentColumns::Exchange(mpi, imports);
             MPI::LocalStage(mpi, [&]
                             {
-                if (schedule[2]) imports.resize(slots.size());
-                for (size_t i=0;i<slots.size();++i)
-                    if (auto &slot=slots[i];slot && slot->_import)
-                    {
-                        // Face penalties read the just-imported cell geometry.
-                        if (slot->_data->options.facePenaltyDistances)
-                            ConstructFacePenaltyDistances(FiniteVolumePlan(slot->_data),slot->_data->Unstructured().facePenaltyDistances);
-                        if (NeedsFirstLayer(slot->_data->options))
-                            imports[i].Assign(slot->_transition->Cells());
-                    } }, "imported FV penalties failed on another rank");
+                if (schedule[WallImports]) imports.resize(count);
+                for (size_t i = 0; i < slots.size(); ++i)
+                    if (auto &slot = slots[i]; slot && slot->_import)
+                        slot->AfterImport(schedule[WallImports] ? OptionalRef<ParentColumns>(imports[i]) : OptionalRef<ParentColumns>{}); }, "imported FV penalties failed on another rank");
         }
         auto routes = R::RowTransferPlan::KnownGroups(mpi, std::move(groups));
-        for (size_t i = 0; i < slots.size(); ++i)
-            if (auto &slot = slots[i])
+        for (size_t i = 0; i < count; ++i)
+            if (auto &data = metrics[i])
             {
-                slot->_data->halo.emplace(std::move(routes[i].front()));
-                slot->_ready = !rounds;
+                data->halo.emplace(std::move(routes[i].front()));
+                plans[i].emplace(FiniteVolumePlan(data));
             }
-        if (!rounds)
-            return true;
+        if (schedule[Rounds])
+        {
+            if (execution)
+                FinishHalos(*execution);
+            else
+            {
+                // Standalone pre-solver setup can span disjoint subsets.
+                // A member's mesh context cannot stand in for control.
+                context = R::CommunicationContext::Duplicate(mpi.comm);
+                std::optional<R::EagerEngine> engine;
+                R::ExecutionStream lane;
+                MPI::LocalStage(mpi, [&]
+                                { lane = engine.emplace().CreateCPUStream(); });
+                FinishHalos(Execution{*context, *engine, lane});
+            }
+        }
+        else if (schedule[TreeWalls])
+            SampleTreeWalls();
+        for (auto &slot : slots)
+            if (slot)
+                slot->_ready = true;
+    }
 
+    void Detail::CellSmoothScalePreparation::Batch::FinishHalos(const Execution &owner)
+    {
+        const auto &[control, engine, communication] = owner;
+        const int rounds = schedule[Rounds];
         std::vector<std::optional<CellScaleWork>> work;
         std::vector<std::pair<size_t, R::ArrayPair<uint8_t>>> masks;
         std::vector<const R::TransferBinding *> ready;
@@ -359,7 +508,9 @@ namespace DNDS::CFV
             work.resize(slots.size());
             masks.reserve(maskCount);
             ready.reserve(slots.size() + maskCount);
-            requests.resize(slots.size());
+            // On a Cartesian-only member the unstructured input family
+            // can be empty. Preserve every logical slot for binding setup.
+            requests.resize(metrics.size());
             for (size_t i = 0; i < slots.size(); ++i)
                 if (auto &slot = slots[i])
                 {
@@ -431,6 +582,20 @@ namespace DNDS::CFV
                     failure = std::current_exception();
                 }
             auto posted = R::TransferBatch::SubmitAfter(control, engine, communication, std::move(producer), ready, failure);
+            // Independent Cartesian wall requests can run while every
+            // first-layer and smoothing payload is in flight. A coordinated
+            // wall rejection must drain these payloads before unwinding.
+            std::exception_ptr wallFailure;
+            if (!pass && schedule[TreeWalls])
+                try
+                {
+                    SampleTreeWalls();
+                }
+                catch (...)
+                {
+                    MPI::AbortIfSolverFailure("Cartesian wall sampling failed");
+                    wallFailure = std::current_exception();
+                }
             // Direct host transfers have all posted. Retire the complete
             // round before folding any failure into the next admission.
             for (auto &operation : posted)
@@ -444,6 +609,10 @@ namespace DNDS::CFV
                     if (!failure)
                         failure = std::current_exception();
                 }
+            // The wall provider already agreed this outcome on control.
+            // Do not convert a checked rejection to an unchecked halo abort.
+            if (wallFailure)
+                std::rethrow_exception(wallFailure);
         }
         MPI::LocalStage(mpi, [&]
                         {
@@ -451,13 +620,9 @@ namespace DNDS::CFV
                 std::rethrow_exception(failure);
             produce(rounds);
             for (const auto &[slot, flags] : masks)
-                walls(slot, std::cref(flags)); }, "FV cell scale or wall sampling failed on another rank");
-        if (schedule[2])
+                Sample(slot, std::cref(flags)); }, "FV cell scale or wall sampling failed on another rank");
+        if (schedule[WallImports])
             ParentColumns::Exchange(mpi, imports);
-        for (auto &slot : slots)
-            if (slot)
-                slot->_ready = true;
-        return true;
     }
 
     void ReconstructionSettings::Validate() const
@@ -489,8 +654,20 @@ namespace DNDS::CFV
     FiniteVolumePlan FiniteVolumePlan::ConstructMetricsImpl(ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options,
                                                             OptionalRef<const FiniteVolumePlan> source, OptionalRef<DerivedDataTransfer> transfer)
     {
-        return FiniteVolumePlan(ConstructMetricsData(std::move(mesh), std::move(options), source, transfer, {}));
+        DNDS_check_throw_info(mesh, "finite-volume metrics require a mesh");
+        const auto mpi = mesh->getMPI();
+        using Slot = Detail::CellSmoothScalePreparation;
+        std::vector<std::optional<Slot>> slots;
+        MPI::LocalStage(mpi, [&]
+                        {
+            auto &slot = slots.emplace_back(std::in_place, std::move(mesh), std::move(options)).value();
+            slot._import = source;
+            slot._transition = transfer; });
+        auto plans = Slot::BuildMixed(mpi, std::move(slots), {});
+        return std::move(plans.front().value());
     }
+    /// Assemble local geometry and register any imported values. The same
+    /// body runs for every caller with an already admitted namespace.
     std::shared_ptr<Detail::FiniteVolumeData> FiniteVolumePlan::ConstructMetricsData(
         ssp<UnstructuredMesh> mesh, FiniteVolumeMetricOptions options, OptionalRef<const FiniteVolumePlan> source,
         OptionalRef<DerivedDataTransfer> transfer, std::shared_ptr<R::CommunicationContext> admitted, OptionalRef<Detail::ParentColumns> columns)
@@ -502,30 +679,12 @@ namespace DNDS::CFV
         const int faceIntOrder = options.faceIntegrationOrder ? options.faceIntegrationOrder : intOrder;
         const int geomOrder = options.geometryOrder ? options.geometryOrder : INT_ORDER_MAX;
         const bool axisymmetric = options.axisymmetric;
-        const bool grouped = bool(admitted);
         auto communication = std::move(admitted);
-        if (!grouped)
-        {
-            const auto meshCommunication = mesh->PreparationCommunication();
-            communication = meshCommunication ? meshCommunication->WithPreflight(options.collectivePreflight)
-                                              : R::CommunicationContext::Duplicate(mpi.comm, options.collectivePreflight);
-        }
-        else
-            DNDS_check_throw_info(bool(source) == bool(columns) && communication->ChecksCollectivePreflight() == options.collectivePreflight,
-                                  "grouped FV metrics require an admitted plan and explicit import columns");
-        // The grouped caller admits all local exceptions once before the
-        // route round. Only standalone callers vote on the mesh communicator.
-        const auto local = [&](auto &&prepare)
-        {
-            if (grouped)
-                prepare();
-            else
-                communication->LocalStage(prepare);
-        };
+        DNDS_check_throw_info(communication && bool(source) == bool(columns) && (!source || transfer) &&
+                                  communication->ChecksCollectivePreflight() == options.collectivePreflight,
+                              "FV metrics require an admitted plan and explicit import columns");
         std::shared_ptr<Detail::FiniteVolumeData> data;
-        // All local allocation/geometry failures agree before the halo collective.
-        local([&]
-              {
+        {
             DNDS_check_throw_info(intOrder >= 1 && intOrder <= INT_ORDER_MAX, "invalid FV integration order");
             DNDS_check_throw_info(geomOrder >= 1 && geomOrder <= INT_ORDER_MAX, "invalid FV geometry integration order");
             DNDS_check_throw_info(faceIntOrder == 1 || faceIntOrder == intOrder, "FV face integration must be midpoint or the metric order");
@@ -540,7 +699,8 @@ namespace DNDS::CFV
                 for (index iFace = 0; iFace < view.NumFaceProc(); ++iFace)
                 {
                     const int zone = view.GetFaceZone(iFace);
-                    if (!FaceIDIsPeriodic(zone)) continue;
+                    if (!FaceIDIsPeriodic(zone))
+                        continue;
                     const int frame = FaceIDIsPeriodicMain(zone) ? -zone : -zone - 3;
                     DNDS_check_throw_info(view.Periodic().rotation[frame].map().row(1).isApprox(tPoint::UnitY().transpose(), 1e-12) &&
                                               std::abs(view.Periodic().translation[frame].map()[1]) < 1e-12,
@@ -579,8 +739,10 @@ namespace DNDS::CFV
             OMP::ForSetupRows(0, view.NumFaceProc(), [&](index iFace)
                               { facePointCounts[size_t(iFace)] = Quadrature(view.GetFaceElement(iFace), faceIntOrder).GetNumPoints(); });
             const index count = OMP::ExclusivePrefixRows<LocalIndex>(
-                view.NumFaceProc(), [&](index iFace) noexcept { return facePointCounts[size_t(iFace)]; },
-                [&](index iFace, index value) noexcept { offset(iFace, 0) = value; }, "CFV face quadrature offsets");
+                view.NumFaceProc(), [&](index iFace) noexcept
+                { return facePointCounts[size_t(iFace)]; },
+                [&](index iFace, index value) noexcept
+                { offset(iFace, 0) = value; }, "CFV face quadrature offsets");
             data->Unstructured().faceQuadrature = R::Array<real>(R::RowLayout::Dense(count, 7));
             data->Unstructured().faceQuadrature.SetName("CFV/metrics/faceQuadrature", DNDS_ALLOCATION_SITE());
             auto volWrite = data->Unstructured().cellVolume.Write();
@@ -596,7 +758,7 @@ namespace DNDS::CFV
             // Immutable process-wide shape tables are fully constructed before
             // this setup. Each worker owns coordinates and integration scratch.
             OMP::ForSetupRows(source ? view.NumCell() : 0, nCellProc, [&](index iCell)
-            {
+                              {
                 tSmallCoords coords;
                 view.GetCoordsOnCell(iCell, coords);
                 const auto element = view.GetCellElement(iCell);
@@ -657,8 +819,7 @@ namespace DNDS::CFV
                 for (int d = 0; d < 3; ++d)
                     cellCent(iCell, d) = cent[d], cellBary(iCell, d) = bary[d];
                 cellScale(iCell, 0) = scale;
-                cellMaxLen(iCell, 0) = maxLenScale;
-            });
+                cellMaxLen(iCell, 0) = maxLenScale; });
             auto points = data->Unstructured().faceQuadrature.Write();
             const auto point = points.View<R::FixedRows<7>>();
             data->Unstructured().faceCent = R::Array<real>(R::RowLayout::Dense(view.NumFaceProc(), 3));
@@ -687,7 +848,7 @@ namespace DNDS::CFV
             const auto fNorm = faceNormWrite.View<R::FixedRows<3>>();
             const auto fArea = faceAreaWrite.View<R::FixedRows<1>>();
             OMP::ForSetupRows(0, view.NumFaceProc(), [&](index iFace)
-            {
+                              {
                 if (view.IsPeriodic())
                 {
                     const int zone = view.GetFaceZone(iFace);
@@ -751,14 +912,12 @@ namespace DNDS::CFV
                     for (int d = 0; d < 3; ++d)
                         point(iPoint, d) = center[d], point(iPoint, d + 3) = integratedNormal[d];
                     point(iPoint, 6) = integratedArea;
-                }
-            }); });
+                } });
+        }
         if (source)
         {
-            const auto move = [&](const R::Array<real> &old, R::Array<real> &next, index width, const char *name)
+            const auto move = [&](const R::Array<real> &old, R::Array<real> &next, index width, const std::string &name)
             {
-                if (!columns)
-                    return transfer->CopyCells(old, next, width, name);
                 columns->Add(old, next, width);
                 transfer->Record(name, IndexBounds::Multiply<uint64_t>(transfer->Cells().DestinationRows(), width * sizeof(real), "cell metric bytes"), true);
             };
@@ -808,64 +967,27 @@ namespace DNDS::CFV
                     std::move(options.wbapMirrorZones), std::move(values), std::move(first), data->Unstructured().faceMeanNorm, R::ExecutionContext::Host());
             }
         }
-        // Optional owned-payload transfers and first-layer/smoothing halos
-        // require one setup schedule even on ranks with no owned entities.
-        if (!grouped && options.collectivePreflight)
-        {
-            constexpr size_t count = MetricSchedule{}.size();
-            std::array<int, 2 * count> schedule{};
-            communication->LocalStage([&]
-                                      {
-                const auto requested = DescribeMetrics(options, bool(source), false);
-                std::copy(requested.begin(), requested.end(), schedule.begin()); });
-            for (size_t i = 0; i < count; ++i)
-                schedule[count + i] = -schedule[i];
-            MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, mpi.comm);
-            for (size_t i = 0; i < count; ++i)
-                DNDS_check_throw_info(schedule[i] == -schedule[count + i], "FV optional-geometry setup schedules differ across ranks");
-        }
-        if (!grouped)
-            data->halo.emplace(data->cells.BuildRowTransferPlan(communication));
         FiniteVolumePlan plan(data);
         auto quadratureRequests = options.cellQuadratures;
         if (options.wallDistance)
             quadratureRequests.push_back({options.wallDistance->integrationOrder, true, false, false});
-        local([&]
-              { PrepareCellQuadratures(*data, quadratureRequests, source ? plan.NumCell() : 0); });
+        PrepareCellQuadratures(*data, quadratureRequests, source ? plan.NumCell() : 0);
         if (source)
-            for (auto &[order, quadrature] : data->Unstructured().cellQuadratures)
+            for (auto &entry : data->Unstructured().cellQuadratures)
             {
+                const auto order = entry.first;
+                auto &quadrature = entry.second;
                 const auto &old = source->VolumeQuadrature(order);
                 const auto label = "FV/volumeQ" + std::to_string(order);
-                if (columns)
+                const auto queue = [&](const auto &before, auto &after, index width, const std::string &name)
                 {
-                    const auto queue = [&](const auto &before, auto &after, index width, const char *name)
-                    {
-                        const auto n = columns->AddChildren(before, after, width, old.Offsets(), quadrature.Offsets());
-                        transfer->Record(label + "/" + name, IndexBounds::Multiply<uint64_t>(n, width * sizeof(real), "volume sample bytes"), true);
-                    };
-                    if (quadrature._request.coordinates)
-                        queue(old.Points(), quadrature._points, 3, "points");
-                    if (quadrature._request.weights)
-                        queue(old.Weights(), quadrature._weights, 1, "weights");
-                    continue;
-                }
-                const auto oldOffsets = old.Offsets().To(R::Device::Host());
-                const auto read = oldOffsets.Read();
-                std::vector<index> prefix(size_t(source->NumCell()) + 1);
-                for (index i = 0; i <= source->NumCell(); ++i)
-                    prefix[i] = read.View()(i, 0);
-                const auto &ranges = transfer->CellChildren(label, std::move(prefix));
-                const auto move = [&](const auto &input, auto &output, index width, const char *name)
-                {
-                    ranges.Copy(input, output, width);
-                    transfer->Record(label + "/" + name,
-                                     IndexBounds::Multiply<uint64_t>(ranges.DestinationOffsets().back(), width * sizeof(real), "volume sample bytes"), true);
+                    const auto n = columns->AddChildren(before, after, width, old.Offsets(), quadrature.Offsets());
+                    transfer->Record(label + "/" + name, IndexBounds::Multiply<uint64_t>(n, width * sizeof(real), "volume sample bytes"), true);
                 };
                 if (quadrature._request.coordinates)
-                    move(old.Points(), quadrature._points, 3, "points");
+                    queue(old.Points(), quadrature._points, 3, "points");
                 if (quadrature._request.weights)
-                    move(old.Weights(), quadrature._weights, 1, "weights");
+                    queue(old.Weights(), quadrature._weights, 1, "weights");
             }
         if (transfer)
         {
@@ -874,35 +996,11 @@ namespace DNDS::CFV
             transfer->Record("FV/faceGeometry", 0, false, "rebuild canonical face order and active sides");
         }
         if (options.facePenaltyDistances && !columns)
-            local([&]
-                  { ConstructFacePenaltyDistances(plan, data->Unstructured().facePenaltyDistances); });
-        if (options.nIterCellSmoothScale)
+            ConstructFacePenaltyDistances(plan, data->Unstructured().facePenaltyDistances);
+        if (options.nIterCellSmoothScale && columns)
         {
-            if (columns)
-            {
-                columns->Add(source->_data->Unstructured().cellSmoothScaleFactors, data->Unstructured().cellSmoothScaleFactors, 1);
-                transfer->Record("FV/cellSmoothScaleFactors", IndexBounds::Multiply<uint64_t>(plan.NumCell(), sizeof(real), "smooth scale bytes"), true);
-            }
-            else if (source)
-                transfer->CopyCells(source->_data->Unstructured().cellSmoothScaleFactors, data->Unstructured().cellSmoothScaleFactors, 1, "FV/cellSmoothScaleFactors");
-            else if (!grouped)
-                ConstructCellSmoothScale(plan, data->Unstructured().cellSmoothScaleFactors, options.nIterCellSmoothScale);
-        }
-        if (options.wallDistance && !grouped)
-        {
-            std::optional<R::ArrayPair<uint8_t>> firstLayer;
-            if (NeedsFirstLayer(options))
-                firstLayer.emplace(WallDistanceSamples::BuildFirstLayerMask(*data->Unstructured().mesh, plan.Communication(),
-                                                                            SelectWall(*options.wallDistance)));
-            const auto prepareWall = [&]
-            {
-                ConstructWallSamples(*data, firstLayer ? OptionalRef<const R::ArrayPair<uint8_t>>(*firstLayer) : OptionalRef<const R::ArrayPair<uint8_t>>{},
-                                     source ? OptionalRef<const WallDistanceSamples>(*source->WallDistance()) : OptionalRef<const WallDistanceSamples>{}, transfer);
-            };
-            if (transfer)
-                prepareWall();
-            else
-                plan.Communication()->LocalStage(prepareWall);
+            columns->Add(source->_data->Unstructured().cellSmoothScaleFactors, data->Unstructured().cellSmoothScaleFactors, 1);
+            transfer->Record("FV/cellSmoothScaleFactors", IndexBounds::Multiply<uint64_t>(plan.NumCell(), sizeof(real), "smooth scale bytes"), true);
         }
         return data;
     }

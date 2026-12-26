@@ -2,6 +2,7 @@
 
 #include "Geom/TreeOverset/NativeMigration.hpp"
 #include "Geom/TreeOverset/UnifiedPartition.hpp"
+#include <string_view>
 
 namespace DNDS::Geom::TreeOverset
 {
@@ -28,6 +29,6 @@ namespace DNDS::Geom::TreeOverset
         static UnifiedMigration Prepare(
             const std::shared_ptr<Runtime::CommunicationContext> &coupling,
             const UnifiedPartition<dim> &proposal, const std::vector<NativeMigrationInput> &inputs,
-            int ghostLayers, bool keepCellRoutes, const std::function<void(const char *)> &checkpoint = {});
+            int ghostLayers, bool keepCellRoutes, const std::function<void(std::string_view)> &checkpoint = {});
     };
 }

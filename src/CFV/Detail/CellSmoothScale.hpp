@@ -2,7 +2,7 @@
 
 #include "DNDS/Core/OptionalRef.hpp"
 
-#include "CFV/Plans/FiniteVolumePlan.hpp"
+#include "CFV/Detail/CartesianMetricPreparation.hpp"
 
 namespace DNDS::CFV::Detail
 {
@@ -15,6 +15,9 @@ namespace DNDS::CFV::Detail
     /// Reused or migrated plans already contain their factors.
     class CellSmoothScalePreparation final
     {
+        friend class CartesianMetricPreparation;
+        friend class DNDS::CFV::FiniteVolumePlan;
+        struct Batch;
         ssp<Geom::UnstructuredMesh> _mesh;
         FiniteVolumeMetricOptions _options;
         OptionalRef<DerivedDataTransfer> _transition;
@@ -22,6 +25,7 @@ namespace DNDS::CFV::Detail
         OptionalRef<real> _seconds = nullptr;
         std::shared_ptr<FiniteVolumeData> _data;
         bool _ready = false;
+        void AfterImport(OptionalRef<ParentColumns> columns);
 
     public:
         /// Describe the local input only. No communicator action or metric
@@ -43,5 +47,22 @@ namespace DNDS::CFV::Detail
                              const Runtime::ExecutionStream &communication,
                              std::vector<std::optional<CellSmoothScalePreparation>> &slots);
         FiniteVolumePlan Release() &&;
+
+        /// One policy and one numerical route admission cover both mesh
+        /// kinds. Each control rank supplies the same slot ordering. A slot
+        /// may contain one source or be absent on this rank. An entirely
+        /// unused input family may be empty. Timers and sources are borrowed
+        /// until completion. Results are returned only after the last halo.
+        static std::vector<std::optional<FiniteVolumePlan>> BuildMixed(
+            const Runtime::CommunicationContext &control, Runtime::EagerEngine &engine,
+            const Runtime::ExecutionStream &communication,
+            std::vector<std::optional<CellSmoothScalePreparation>> slots,
+            std::vector<std::optional<CartesianMetricPreparation::Input>> trees);
+
+        /// Host setup before a rank execution owner exists. Only a batch
+        /// requiring halo payloads acquires a temporary control and stream.
+        static std::vector<std::optional<FiniteVolumePlan>> BuildMixed(
+            const MPIInfo &control, std::vector<std::optional<CellSmoothScalePreparation>> slots,
+            std::vector<std::optional<CartesianMetricPreparation::Input>> trees);
     };
 }

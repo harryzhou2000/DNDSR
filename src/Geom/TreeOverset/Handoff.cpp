@@ -146,10 +146,10 @@ namespace DNDS::Geom::TreeOverset
         // Join activity for all bodies in one byte payload. The first part
         // maps old activity into the candidate overlay. Numerical transitions
         // also return new activity in old order, for losses.
-        Flags TransferActivity(const Context &context, const std::vector<Plan> &routes,
-                               const BodyRows &source, const Flags::ReadLease &before,
-                               const BodyRows &target, size_t destinationRows,
-                               const Flags::ReadLease *after = nullptr)
+        Runtime::TransferOperation SubmitActivity(
+            const Context &context, const std::vector<Plan> &routes,
+            const BodyRows &source, const Flags::ReadLease &before, const BodyRows &target,
+            size_t destinationRows, Flags &mapped, OptionalRef<const Flags::ReadLease> after = {})
         {
             const MPIInfo mpi(context->Communicator());
             const size_t sourceRows = before.View().RowCount();
@@ -203,7 +203,14 @@ namespace DNDS::Geom::TreeOverset
                                           "incomplete native foreground permutation");
                 } });
             const auto route = Plan::Known(context, values.RowCount(), destinations, std::move(send), std::move(receive));
-            return Setup::Transfer(route, values);
+            context->LocalStage([&]
+                                { mapped = Flags(Runtime::RowLayout::Dense(destinations, 1)); });
+            const Runtime::PayloadPlan payload(route, values.Layout(), mapped.Layout(), Runtime::ElementSchema::For<uint8_t>());
+            Runtime::TransferOptions options;
+            options.mode = Runtime::TransferMode::Transient;
+            options.channel = "overset-foreground-activity";
+            // Begin retains both buffers and the agreed tag until retirement.
+            return payload.Bind(values, mapped, Runtime::TransferTransport::Direct, options).Begin();
         }
 
         Flags PreviousActivity(const Context &context, const Material &from, const Flags &active,
@@ -227,7 +234,9 @@ namespace DNDS::Geom::TreeOverset
                 before.emplace(active.Read());
                 source = Rows(from, bodies);
                 target = Rows(to, bodies); });
-            return TransferActivity(context, migration, source, *before, target, to.size());
+            Flags mapped;
+            SubmitActivity(context, migration, source, *before, target, to.size(), mapped).Wait();
+            return mapped;
         }
     }
 
@@ -236,22 +245,29 @@ namespace DNDS::Geom::TreeOverset
         Directory(context, owned);
     }
 
-    std::vector<ForegroundTransition> HandoffDetail::Transitions(
-        const Context &context, size_t bodies, const Material &from, const Flags::ReadLease &before,
-        const Material &to, const Flags::ReadLease &after, const std::vector<Plan> &migration)
+    HandoffDetail::ForegroundRound HandoffDetail::ForegroundRound::Submit(
+        const Context &context, size_t bodies, const Material &from, Flags::ReadLease before,
+        const Material &to, Flags::ReadLease after, const std::vector<Plan> &migration)
     {
+        ForegroundRound round(context, std::move(before), std::move(after));
         if (!bodies)
-            return {};
+            return round;
         const MPIInfo mpi(context->Communicator());
-        BodyRows source, target;
         std::vector<Plan::KnownRows> unchanged;
         context->LocalStage([&]
                             {
-            DNDS_check_throw_info(before.View().RowCount() == from.size() && after.View().RowCount() == to.size(),
+            DNDS_check_throw_info(round._before.View().RowCount() == from.size() && round._after.View().RowCount() == to.size(),
                                   "foreground mask extent mismatch");
+            auto &source = round._source;
+            auto &target = round._target;
             source = Rows(from, bodies);
             target = Rows(to, bodies);
-            if (!migration.empty()) return;
+            if (!migration.empty())
+            {
+                round._routes = migration;
+                round._mapped.emplace();
+                return;
+            }
             unchanged.resize(bodies);
             for (size_t b = 0; b < bodies; ++b)
             {
@@ -268,30 +284,47 @@ namespace DNDS::Geom::TreeOverset
                 std::iota(rows.begin(), rows.end(), index(0));
                 slot.receive[mpi.rank] = rows;
             } });
-        std::vector<Plan> identity;
-        Flags mapped;
         if (migration.empty())
-            identity = Plan::KnownBatch(context, std::move(unchanged));
+            round._routes = Plan::KnownBatch(context, std::move(unchanged));
         else
-            mapped = TransferActivity(context, migration, source, before, target, to.size(), &after);
+            round._pending = SubmitActivity(context, round._routes, round._source, round._before, round._target,
+                                            to.size(), *round._mapped, std::cref(round._after));
+        return round;
+    }
+
+    HandoffDetail::ForegroundRound::~ForegroundRound()
+    {
+        // Only fully matched posts survive a checked rejection during
+        // Cartesian preparation. Fatal solver failures must abort first.
+        if (std::uncaught_exceptions())
+            MPI::AbortIfSolverFailure("Cartesian transition failed during foreground handoff");
+        _pending.Wait();
+    }
+
+    std::vector<ForegroundTransition> HandoffDetail::ForegroundRound::Wait()
+    {
+        _pending.Wait();
         std::vector<ForegroundTransition> result;
-        context->LocalStage([&]
-                            {
+        if (_routes.empty())
+            return result;
+        _context->LocalStage([&]
+                             {
             std::optional<Flags::ReadLease> remote;
-            if (!migration.empty()) remote.emplace(mapped.Read());
-            result.reserve(bodies);
-            for (size_t b = 0; b < bodies; ++b)
+            if (_mapped) remote.emplace(_mapped->Read());
+            const auto before = _before.View(), after = _after.View();
+            result.reserve(_routes.size());
+            for (size_t b = 0; b < _routes.size(); ++b)
             {
-                auto &change = result.emplace_back(ForegroundTransition{remote ? migration[b] : identity[b], {}, {}});
-                for (size_t i = 0; i < target[b].size(); ++i)
+                auto &change = result.emplace_back(ForegroundTransition{_routes[b], {}, {}});
+                for (size_t i = 0; i < _target[b].size(); ++i)
                 {
-                    const auto previous = remote ? remote->View()(target[b][i], 0) : before.View()(source[b][i], 0);
-                    if (!previous && after.View()(target[b][i], 0)) change.gained.push_back(index(i));
+                    const auto previous = remote ? remote->View()(_target[b][i], 0) : before(_source[b][i], 0);
+                    if (!previous && after(_target[b][i], 0)) change.gained.push_back(index(i));
                 }
-                for (size_t i = 0; i < source[b].size(); ++i)
+                for (size_t i = 0; i < _source[b].size(); ++i)
                 {
-                    const auto current = remote ? remote->View()(to.size() + source[b][i], 0) : after.View()(target[b][i], 0);
-                    if (!current && before.View()(source[b][i], 0)) change.lost.push_back(index(i));
+                    const auto current = remote ? remote->View()(after.RowCount() + _source[b][i], 0) : after(_target[b][i], 0);
+                    if (!current && before(_source[b][i], 0)) change.lost.push_back(index(i));
                 }
             } });
         return result;

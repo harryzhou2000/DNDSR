@@ -35,8 +35,9 @@ namespace DNDS::Cauchy
             const EquationSystem &equation;
             Diagnostics::SetupProgress progress;
             std::shared_ptr<Runtime::CommunicationWorker> worker;
+            /// An immersed stage can reuse metrics on the same support.
+            /// Reconstruction always comes from the common operator phase.
             std::optional<CFV::FiniteVolumePlan> preparedMetrics{};
-            std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction{};
             OptionalRef<const Redistribution> redistribution;
             OptionalRef<real> seconds = nullptr; ///< Owner's setup time, excluding shared agreement.
         };

@@ -283,6 +283,33 @@ ordering test. Loop candidates are advisory and do not count toward
 `--fail-on-findings`, which still applies to the separate local roots.
 Always check `LOOP-SUMMARY` for matched loops.
 
+To review consecutive providers even when no loop surrounds them, pass
+`--phase-owner=FiniteVolumePreparation::BuildImpl`. This option selects
+a qualified function name or a suffix starting at a `::` boundary. Repeat
+it for multiple owners. Each `PHASE-OWNER` lists its direct call sites
+that reach a known wait, in source location order. Each `PHASE-WAIT`
+includes one shortest witness. Calls to the same helper on different
+lines retain separate witnesses. Loop and phase modes share the same
+reverse search across parsed translation units.
+
+For example, from a checkout with a CPU compilation database in `build/`
+and the checker on `PATH`, run
+
+```bash
+dnds-communication-check -p build --jobs=4 --annotated-only \
+  --phase-owner=FiniteVolumePreparation::BuildImpl \
+  src/Cauchy/Discretization/FiniteVolume.cpp \
+  src/CFV/Prepare/FiniteVolumePlan{,_Cartesian,_CartesianReconstruction,_Reconstruction}.cpp
+```
+
+Check `PHASE-SUMMARY` and any `PHASE-UNMATCHED` diagnostics first. Missing
+definitions can hide waits. Review whether metric and operator providers
+consume one another's results or could post independent work together.
+The report includes conditional branches, possible callbacks and implicit
+destruction edges. Source order does not establish execution order or
+which ranks participate. The phase report is advisory and leaves the
+local-root exit policy unchanged.
+
 Direct calls, constructors and local-object destructors are traversed, including template instances and
 reachable non-system header definitions. It reports shortest discovered paths
 to recognized distributed operations, indirect and virtual calls, and calls

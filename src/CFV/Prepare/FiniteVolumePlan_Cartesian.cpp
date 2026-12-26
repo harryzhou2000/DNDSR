@@ -66,7 +66,7 @@ namespace DNDS::CFV
 
     namespace
     {
-        R::Array<real> ReferenceRule(Geom::Elem::ElemType type, int order, const char *name)
+        R::Array<real> ReferenceRule(Geom::Elem::ElemType type, int order, const std::string &name)
         {
             const Geom::Elem::Quadrature quadrature(Geom::Elem::Element{type}, order);
             R::Array<real> result(R::RowLayout::Dense(quadrature.GetNumPoints(), 4));
@@ -104,10 +104,21 @@ namespace DNDS::CFV
         using Preparation = Detail::CartesianMetricPreparation;
         using Numbering = Geom::Cartesian::CartesianCellNumbering;
 
+        /// Local geometry carries no numerical communicator. Attach the
+        /// admitted context only when constructing the solver's DOF space.
         template <int dim>
-        DNDS_LOCAL_OPERATOR std::shared_ptr<Detail::FiniteVolumeData> CartesianMetrics(
-            const Preparation::Geometry<dim> &geometry, FiniteVolumeMetricOptions options,
-            const std::shared_ptr<R::CommunicationContext> &communication)
+        struct CartesianMetricRows
+        {
+            Geom::Cartesian::CartesianActiveSpace<dim> space;
+            Geom::TreeOverset::ActiveCellFaces faces;
+            R::Array<real> faceRule, cellRule;
+            index faceCount;
+            std::array<real, 2> cellJacobianRange;
+        };
+
+        template <int dim>
+        DNDS_LOCAL_OPERATOR CartesianMetricRows<dim> CartesianMetrics(
+            const Preparation::Geometry<dim> &geometry, FiniteVolumeMetricOptions &options)
         {
             auto stage = options.progress.Stage("FV/CartesianMetrics");
             const auto &space = geometry.space;
@@ -125,8 +136,8 @@ namespace DNDS::CFV
                                   "Cartesian radial metrics require 2D geometry and nonnegative smoothing iterations");
             // The optional pseudo-time min filter belongs to the solver
             // numerical state on Cartesian meshes, not this metric owner.
-            const auto projected = Geom::Cartesian::CartesianActiveSpace<dim>::Build(space, *options.cartesianNumbering);
-            const auto numericalFaces = materialFaces.Project(*options.cartesianNumbering);
+            auto projected = Geom::Cartesian::CartesianActiveSpace<dim>::Build(space, *options.cartesianNumbering);
+            auto numericalFaces = materialFaces.Project(*options.cartesianNumbering);
             const auto read = projected.AcquireRead();
             const auto mesh = read.View();
             if (options.axisymmetric)
@@ -207,11 +218,8 @@ namespace DNDS::CFV
             }
             if (options.activity)
                 options.activity = std::make_shared<const Geom::TreeOverset::ActiveCellFaces>(numericalFaces);
-            auto data = std::make_shared<Detail::FiniteVolumeData>(projected, numericalFaces, solid, options, std::move(faceRule), std::move(cellRule), mesh.localFaces, communication);
-            std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).hasFacePenaltyDistances = options.facePenaltyDistances;
-            std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).axisymmetric = options.axisymmetric;
-            std::get<Detail::CartesianFiniteVolumeData<dim>>(data->payload).cellJacobianRange = cellJacobianRange;
-            return data;
+            return {std::move(projected), std::move(numericalFaces), std::move(faceRule),
+                    std::move(cellRule), mesh.localFaces, cellJacobianRange};
         }
 
         /// The bare facade must agree on mask creation before it enters
@@ -220,7 +228,7 @@ namespace DNDS::CFV
         template <int dim>
         FiniteVolumePlan StandaloneMetrics(const Geom::Cartesian::CartesianCellSpace<dim> &space,
                                            FiniteVolumeMetricOptions options,
-                                           const Geom::Cartesian::CartesianSolidMask<dim> *suppliedSolid = nullptr)
+                                           OptionalRef<const Geom::Cartesian::CartesianSolidMask<dim>> suppliedSolid = {})
         {
             const auto context = space.Mesh().Topology().Context();
             const MPIInfo control(context->Communicator());
@@ -281,126 +289,78 @@ namespace DNDS::CFV
                                                         const Geom::Cartesian::CartesianSolidMask<dim> &solid,
                                                         FiniteVolumeMetricOptions options)
     {
-        return StandaloneMetrics(space, std::move(options), &solid);
+        return StandaloneMetrics<dim>(space, std::move(options), std::cref(solid));
     }
-    std::vector<std::optional<FiniteVolumePlan>> Preparation::Build(
-        const MPIInfo &control, std::vector<std::optional<Input>> slots, std::shared_ptr<R::CommunicationContext> context)
+    void Preparation::Describe(Input &slot, R::CommunicationPolicies::Setting &policy,
+                               std::optional<Numbering::Input> &support)
     {
-        std::vector<R::CommunicationPolicies::Setting> policies;
-        std::vector<std::optional<Numbering::Input>> support;
-        std::vector<std::optional<FiniteVolumePlan>> results;
-        std::vector<size_t> walls;
-        // These are global presence flags, never local control flow.
-        enum
-        {
-            Metrics,
-            MissingNumbering,
-            Walls
-        };
-        std::array<int, 3> needs{};
-        MPI::LocalStage(control, [&]
-                        {
-            policies.resize(slots.size());
-            support.resize(slots.size());
-            results.resize(slots.size());
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (auto &slot = slots[i])
-                {
-                    needs[Metrics] = 1;
-                    auto &options = slot->options;
-                    DNDS::SortUnique(options.wbapMirrorZones);
-                    auto &policy = policies[i];
-                    std::visit([&](const auto &geometry)
-                               {
-                        const auto &space = geometry.space;
-                        const auto &solid = geometry.solid;
-                        space.ValidateFor(space.Mesh());
-                        solid.ValidateFor(space);
-                        const auto &faces = options.activity ? *options.activity : solid.Faces();
-                        faces.Validate();
-                        DNDS_check_throw_info(space.Mesh().GetDevice() == R::Device::Host() && solid.GetDevice() == R::Device::Host() &&
-                                                  faces.Cells().SameOrder(space.Cells()) && faces.GetDevice() == R::Device::Host(),
-                                              "Cartesian metrics require a host tree and mask in material leaf order");
-                        if (!options.cartesianNumbering)
-                        {
-                            support[i].emplace(faces);
-                            needs[MissingNumbering] = 1;
-                        }
-                        policy.context = space.Mesh().Topology().Context();
-                        policy.collectivePreflight = options.collectivePreflight;
-                        // Neighbors must integrate their shared face with
-                        // identical rules even when preflight is disabled.
-                        const int face = options.faceIntegrationOrder ? options.faceIntegrationOrder : options.integrationOrder;
-                        policy.protocol = nlohmann::ordered_json::array({
-                            std::decay_t<decltype(geometry)>::dimension, options.integrationOrder, face, options.axisymmetric,
-                            options.wbapMirrorZones, bool(options.activity), bool(options.cartesianNumbering),
-                            bool(options.wallDistance), options.nIterCellSmoothScale}).dump(); }, slot->geometry);
-                    if (options.wallDistance)
-                    {
-                        needs[Walls] = 1;
-                        walls.push_back(i);
-                    }
-                } }, "invalid Cartesian metric inputs on another rank");
-        MPI::AllreduceInPlace<MPI::Reduction::Max>(needs, control.comm);
-        if (!needs[Metrics])
-            return results;
-        auto contexts = R::CommunicationPolicies::Prepare(control, policies);
-        std::vector<std::optional<Numbering>> numbering;
-        if (needs[MissingNumbering])
-            numbering = Numbering::BuildBatch(control, support, context);
+        auto &options = slot.options;
+        DNDS::SortUnique(options.wbapMirrorZones);
+        std::visit([&](const auto &geometry)
+                   {
+            const auto &space = geometry.space;
+            const auto &solid = geometry.solid;
+            space.ValidateFor(space.Mesh());
+            solid.ValidateFor(space);
+            const auto &faces = options.activity ? *options.activity : solid.Faces();
+            faces.Validate();
+            DNDS_check_throw_info(space.Mesh().GetDevice() == R::Device::Host() && solid.GetDevice() == R::Device::Host() &&
+                                      faces.Cells().SameOrder(space.Cells()) && faces.GetDevice() == R::Device::Host(),
+                                  "Cartesian metrics require a host tree and mask in material leaf order");
+            if (!options.cartesianNumbering)
+                support.emplace(faces);
+            policy.context = space.Mesh().Topology().Context();
+            policy.collectivePreflight = options.collectivePreflight;
+            // Neighbors must integrate their shared face with identical rules
+            // even when preflight is disabled.
+            const int face = options.faceIntegrationOrder ? options.faceIntegrationOrder : options.integrationOrder;
+            policy.protocol = nlohmann::ordered_json::array({
+                std::decay_t<decltype(geometry)>::dimension, options.integrationOrder, face, options.axisymmetric,
+                options.wbapMirrorZones, bool(options.activity), bool(options.cartesianNumbering),
+                bool(options.wallDistance), options.nIterCellSmoothScale}).dump(); }, slot.geometry);
+    }
 
-        std::vector<std::shared_ptr<FiniteVolumeData>> metrics;
-        std::vector<R::RowTransferPlan::KnownGroup> groups;
+    std::shared_ptr<Detail::FiniteVolumeData> Preparation::Assemble(
+        Input &slot, const std::shared_ptr<R::CommunicationContext> &context)
+    {
+        auto data = std::visit([&](const auto &geometry)
+                               {
+            constexpr int dim = std::decay_t<decltype(geometry)>::dimension;
+            auto rows = CartesianMetrics(geometry, slot.options);
+            auto result = std::make_shared<Detail::FiniteVolumeData>(std::move(rows.space), std::move(rows.faces), geometry.solid,
+                                                                     std::move(slot.options), std::move(rows.faceRule),
+                                                                     std::move(rows.cellRule), rows.faceCount, context);
+            auto &cartesian = std::get<Detail::CartesianFiniteVolumeData<dim>>(result->payload);
+            cartesian.hasFacePenaltyDistances = result->options.facePenaltyDistances;
+            cartesian.axisymmetric = result->options.axisymmetric;
+            cartesian.cellJacobianRange = rows.cellJacobianRange;
+            return result; }, slot.geometry);
+        FiniteVolumePlan::PrepareCellQuadratures(*data, data->options.cellQuadratures);
+        return data;
+    }
+
+    void Preparation::SampleWalls(const MPIInfo &control, std::shared_ptr<R::CommunicationContext> context,
+                                  const std::vector<std::optional<Input>> &slots, const std::vector<size_t> &walls,
+                                  const std::vector<std::shared_ptr<FiniteVolumeData>> &metrics,
+                                  const std::vector<std::optional<FiniteVolumePlan>> &plans)
+    {
+        const auto started = MPI_Wtime();
+        std::vector<std::optional<CartesianWallInput>> requests;
         MPI::LocalStage(control, [&]
                         {
-            metrics.resize(slots.size());
-            groups.resize(slots.size());
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (auto &slot = slots[i])
-                {
-                    const auto started = MPI_Wtime();
-                    if (support[i])
-                        slot->options.cartesianNumbering = std::make_shared<Numbering>(std::move(numbering[i].value()));
-                    auto &data = metrics[i];
-                    data = std::visit([&](const auto &geometry)
-                                      { return CartesianMetrics(geometry, std::move(slot->options), contexts[i]); }, slot->geometry);
-                    FiniteVolumePlan::PrepareCellQuadratures(*data, data->options.cellQuadratures);
-                    groups[i].context = contexts[i];
-                    groups[i].rows.push_back(data->cells.DescribeRowTransfer(*contexts[i]));
-                    if (slot->seconds) *slot->seconds += MPI_Wtime() - started;
-                } }, "Cartesian metric construction failed on another rank");
-        auto routes = R::RowTransferPlan::KnownGroups(control, std::move(groups));
+            requests.resize(plans.size());
+            for (auto i : walls)
+                requests[i].emplace(CartesianWallInput{*plans[i], *metrics[i]->options.wallDistance}); });
+        auto samples = WallDistanceSamples::ConstructCartesianBatch(control, requests, std::move(context));
         MPI::LocalStage(control, [&]
                         {
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (auto &data = metrics[i])
-                {
-                    data->halo.emplace(std::move(routes[i].front()));
-                    results[i].emplace(FiniteVolumePlan(data));
-                } });
-        // Every halo route is available. Use one wall preparation batch,
-        // including ranks with no local member or no selected wall.
-        if (needs[Walls])
-        {
-            const auto started = MPI_Wtime();
-            std::vector<std::optional<CartesianWallInput>> requests;
-            MPI::LocalStage(control, [&]
-                            {
-                requests.resize(slots.size());
-                for (auto i : walls)
-                    requests[i].emplace(CartesianWallInput{*results[i], *metrics[i]->options.wallDistance}); });
-            auto samples = WallDistanceSamples::ConstructCartesianBatch(control, requests, std::move(context));
-            MPI::LocalStage(control, [&]
-                            {
-                // Apportion shared elapsed time once across local participants.
-                const auto elapsed = (MPI_Wtime() - started) / std::max<size_t>(1, walls.size());
-                for (auto i : walls)
-                {
-                    std::visit([&](auto &payload) { payload.wallDistance = std::move(*samples.at(i)); }, metrics[i]->payload);
-                    if (slots[i]->seconds) *slots[i]->seconds += elapsed;
-                } });
-        }
-        return results;
+            // Apportion shared elapsed time once across local participants.
+            const auto elapsed = (MPI_Wtime() - started) / std::max<size_t>(1, walls.size());
+            for (auto i : walls)
+            {
+                std::visit([&](auto &payload) { payload.wallDistance = std::move(*samples.at(i)); }, metrics[i]->payload);
+                if (slots[i]->seconds) *slots[i]->seconds += elapsed;
+            } });
     }
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<2>(const Geom::Cartesian::CartesianCellSpace<2> &, const Geom::Cartesian::CartesianSolidMask<2> &, FiniteVolumeMetricOptions);
     template FiniteVolumePlan FiniteVolumePlan::ConstructMetrics<3>(const Geom::Cartesian::CartesianCellSpace<3> &, const Geom::Cartesian::CartesianSolidMask<3> &, FiniteVolumeMetricOptions);

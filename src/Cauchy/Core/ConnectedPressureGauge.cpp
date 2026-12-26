@@ -566,8 +566,8 @@ namespace DNDS::Cauchy
                         std::memcpy(&write.View()(row, 3), &target, sizeof(target));
                     }
             }
-            // Empty shards must still participate in the packet copy and
-            // publication on their domain communicator.
+            // After the common pressure reduction, even an empty shard
+            // must apply the local packet and update its publication epoch.
             auto &engine = domain._execution.Engine();
             const auto &lane = domain._execution.ComputeStream();
             const auto apply = [&](EquationDofs &field, const std::vector<index> Data::Local::*member)

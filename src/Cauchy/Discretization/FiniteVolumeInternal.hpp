@@ -340,22 +340,6 @@ namespace DNDS::Cauchy
             options.interfaceZone = geometry.InterfaceZone();
             return options;
         }
-        static CFV::FiniteVolumePlan PrepareMetrics(const PreparedDomainGeometry &geometry,
-                                                    const DomainSettings &settings, const EquationSystem &equation,
-                                                    Diagnostics::SetupProgress progress,
-                                                    std::shared_ptr<const CFV::ImmersedConstraints> immersed)
-        {
-            auto options = PrepareMetricOptions(geometry, settings, equation, std::move(progress), std::move(immersed));
-            return geometry.VisitSource([&](const auto &source) -> CFV::FiniteVolumePlan
-                                        {
-                if constexpr (std::is_same_v<std::decay_t<decltype(source)>, ssp<Geom::UnstructuredMesh>>)
-                    return CFV::FiniteVolumePlan::ConstructMetrics(source, options);
-                else
-                {
-                    options.cartesianNumbering = source.numbering;
-                    return CFV::FiniteVolumePlan::ConstructMetrics(source.space, source.solid, options);
-                } });
-        }
         static CFV::GradientMethod GradientMethodFor(const DomainSettings &settings)
         {
             return settings.numerics.gradient == "greenGauss" ? CFV::GradientMethod::GreenGauss : settings.numerics.gradient == "ggmp" ? CFV::GradientMethod::GGMP
@@ -404,21 +388,15 @@ namespace DNDS::Cauchy
             const auto &storage = settings.numerics.cfv.storage;
             return settings.execution.device == "cpu" && (storage.PackedRawB() || storage.PackedInverse());
         }
+        /// Adopt completed publications only. Contact and halo discovery,
+        /// matrix construction and global summaries belong to the batch.
         Data(PreparedDomainGeometry source, DomainSettings controls, EquationSystem physics, PointOperators &&operators,
-             Diagnostics::SetupProgress progress, std::optional<CFV::FiniteVolumePlan> preparedMetrics,
-             std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
-             std::shared_ptr<const CFV::ImmersedConstraints> immersed,
-             std::optional<CFV::GradientPlan> preparedGradient = {})
+             CFV::FiniteVolumePlan preparedMetrics, std::optional<CFV::VariationalReconstructionPlan> preparedReconstruction,
+             CFV::GradientPlan preparedGradient)
             : geometry(std::move(source)), settings(std::move(controls)), equation(std::move(physics)),
               boundaryPoint(std::move(operators.boundaryPoint)), motion(std::move(operators.motion)),
               flux(std::move(operators.flux)), fluxPolicy(std::move(operators.fluxPolicy)), boundary(std::move(operators.boundary)),
-              metrics(preparedMetrics ? std::move(*preparedMetrics) : PrepareMetrics(geometry, settings, equation, progress, std::move(immersed))),
-              // Only the variational family owns Taylor bases, reconstruction
-              // matrices and modal coefficient storage. Direct P0/P1 consume
-              // means or physical gradients without a compatibility plan.
-              reconstruction(preparedReconstruction ? std::move(preparedReconstruction) : settings.numerics.reconstruction == "variational" ? std::make_optional(CFV::VariationalReconstructionPlan::ConstructRecCoeff(metrics, settings.numerics.cfv, SweepCapabilities(settings), progress, PackSweepMatrices(settings)))
-                                                                                                                                            : std::nullopt),
-              gradient(preparedGradient ? std::move(*preparedGradient) : CFV::GradientPlan::Prepare(metrics, GradientMethodFor(settings), 1e-13, progress, settings.numerics.leastSquares, GradientExtrapolatedZones(settings))),
+              metrics(std::move(preparedMetrics)), reconstruction(std::move(preparedReconstruction)), gradient(std::move(preparedGradient)),
               partition(metrics.CellWorkPartition())
         {
             if (!equation.HasMixture())
