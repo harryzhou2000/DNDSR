@@ -435,6 +435,42 @@ TEST_CASE("SFC redistribution preserves live foreground transfers on the shared 
     }
 }
 
+TEST_CASE("Native migration checks every schema and reserves all destinations before publication")
+{
+    using Transition = G::PreparedMeshTransition;
+    NativeFixture a = Fixture(world), b = Fixture(world);
+    auto fieldsA = a.fields.Register(), fieldsB = b.fields.Register();
+    G::MeshTransitionHandle first(a.mesh), second(b.mesh);
+    G::ReorderInput map;
+    map.explicitMaps.push_back({G::EntityKind::Cell, std::vector<DNDS::MPI_int>(size_t(a.mesh->NumCell()), (world.rank + 1) % world.size)});
+    REQUIRE(a.mesh->NumCell() == b.mesh->NumCell());
+    REQUIRE_FALSE(fieldsB.empty());
+    std::vector<std::optional<Transition::Request>> requests{
+        Transition::Request{first, map, fieldsA, 1}, Transition::Request{second, map, fieldsB, 1}};
+    if (world.size > 1)
+    {
+        const auto original = fieldsB[0].name;
+        if (world.rank == 0)
+            fieldsB[0].name[0] = 'X';
+        CHECK_THROWS(Transition::PrepareBatch(world, requests));
+        fieldsB[0].name = original;
+        if (world.rank == 0)
+            requests[1]->ghostLayers = 2;
+        CHECK_THROWS(Transition::PrepareBatch(world, requests));
+        requests[1]->ghostLayers = 1;
+    }
+    auto batch = Transition::PrepareBatch(world, requests);
+    // Expire only the second target on a single member. Even the first
+    // mesh and all registered slots must still refer to their old spaces.
+    if (world.rank == 0)
+        second = G::MeshTransitionHandle(b.mesh);
+    CHECK_THROWS(Transition::PublishBatch(world, batch));
+    CHECK(first.Get() == a.mesh);
+    CHECK(second.Get() == b.mesh);
+    CheckFields(a);
+    CheckFields(b);
+}
+
 TEST_CASE("A failed first migration still serves overlapping and disjoint memberships")
 {
     if (world.size < 2)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DNDS/Runtime/Communication/CommunicationContext.hpp"
+#include "DNDS/MPI/CollectiveStage.hpp"
 #include <exception>
 
 namespace DNDS::Geom::Setup
@@ -20,6 +21,13 @@ namespace DNDS::Geom::Setup
             if (!_failure)
                 _failure = std::current_exception();
         }
+        /// Standalone mesh controllers may borrow an existing communicator
+        /// without constructing a second Runtime communication context.
+        void Agree(const MPIInfo &control, const char *message) const
+        {
+            MPI::LocalStage(control, [&]
+                            { if(_failure) std::rethrow_exception(_failure); }, message);
+        }
         void Agree(const std::shared_ptr<Runtime::CommunicationContext> &coupling, const char *message) const
         {
             coupling->LocalStage([&]
@@ -32,8 +40,8 @@ namespace DNDS::Geom::Setup
     /// establish its own group outcome and must not use the enclosing
     /// communicator between slots. Continue a later overlapping membership
     /// even when an earlier provider rejected its candidate.
-    template <class Slots, class Prepare>
-    void PrepareGroups(const std::shared_ptr<Runtime::CommunicationContext> &control,
+    template <class Control, class Slots, class Prepare>
+    void PrepareGroups(const Control &control,
                        const Slots &slots, Prepare &&prepare, const char *message)
     {
         PreparationFailures failures;

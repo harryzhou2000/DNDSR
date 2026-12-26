@@ -3,6 +3,7 @@
 #include "Geom/Unstructured/UnstructuredMesh.hpp"
 #include "Geom/IO/NativeMeshOutput.hpp"
 #include <mutex>
+#include <optional>
 
 namespace DNDS::Geom
 {
@@ -70,6 +71,8 @@ namespace DNDS::Geom
         std::unordered_map<EntityKind, PermutationTransfer> _parentTransfers;
         std::unordered_set<EntityKind> _recreated;
 
+        void CheckPublication(const std::shared_ptr<MeshTransitionHandle::Slot> &) const;
+        void CommitPublication(MeshTransitionHandle::Slot &) noexcept;
         explicit PreparedMeshTransition(MeshTransitionHandle &handle) : _destination(handle._slot) {}
 
     public:
@@ -86,6 +89,25 @@ namespace DNDS::Geom
             const std::vector<CompanionEntry> &fields = {},
             const std::function<void(const char *)> &checkpoint = {}, int ghostLayers = 1,
             TransitionCachePolicy caches = TransitionCachePolicy::Invalidate);
+
+        struct Request
+        {
+            MeshTransitionHandle &handle;
+            const ReorderInput &input;
+            const std::vector<CompanionEntry> &fields;
+            int ghostLayers;
+            TransitionCachePolicy caches = TransitionCachePolicy::Invalidate;
+        };
+        class Batch;
+        /// Ordered slots have the same meaning on every control rank. Supply
+        /// a request exactly on the members of its established mesh group.
+        /// All handles and field destinations must be distinct. Sources must
+        /// remain serialized against unrelated writers through publication.
+        static Batch PrepareBatch(const MPIInfo &control, const std::vector<std::optional<Request>> &requests,
+                                  const std::function<void(const char *)> &checkpoint = {});
+        /// Reserve every local target and validate all attachments before
+        /// publishing any part of the batch. Includes control-only ranks.
+        static void PublishBatch(const MPIInfo &control, Batch &prepared);
 
         /// All validation and MPI agreement precede nonthrowing publication.
         /// A failed validation leaves the handle and every field unpublished.
@@ -108,6 +130,19 @@ namespace DNDS::Geom
         /// Prepared output-only native payload, or null for Invalidate. It
         /// retains its own buffers after transition/source destruction.
         const std::shared_ptr<const NativeMeshOutput> &PreparedOutput() const { return _output; }
+    };
+
+    /// An indivisible set of private targets. The submitting controller
+    /// cannot remove individual slots between preparation and publication.
+    class PreparedMeshTransition::Batch
+    {
+        friend class PreparedMeshTransition;
+        std::vector<std::optional<PreparedMeshTransition>> _slots;
+        Batch() = default;
+
+    public:
+        Batch(const Batch &) = delete;
+        Batch(Batch &&) noexcept = default;
     };
 
     /// Collective primary-only checkpoint, including per-rank JSON. Preserves

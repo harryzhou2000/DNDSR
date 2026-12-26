@@ -131,27 +131,21 @@ namespace DNDS::Geom::TreeOverset
             lane.input.explicitMaps.push_back({EntityKind::Cell, std::move(targetDomain)});
             lane.handle.emplace(source);
             } });
-        // Retain every private candidate through the common decision. Disjoint
-        // groups progress independently. MeshTransition currently remains a
-        // synchronous provider on each participating communicator.
-        Setup::PreparationFailures failures;
-        for (size_t i = 0; i < inputs.size(); ++i)
-        {
-            auto &lane = lanes[i];
-            if (!lane.handle)
-                continue;
-            try
+        std::vector<std::optional<PreparedMeshTransition::Request>> requests;
+        coupling->LocalStage([&]
+                             {
+            requests.resize(lanes.size());
+            for(size_t i=0;i<lanes.size();++i)
             {
-                auto prepared = PreparedMeshTransition::Prepare(*lane.handle, lane.input, lane.registrations, checkpoint, ghostLayers);
-                prepared.Publish();
-                results[i].mesh = lane.handle->Get();
-            }
-            catch (...)
-            {
-                failures.Record();
-            }
-        }
-        failures.Agree(coupling, "native FG preparation failed on another domain member");
+                auto &lane=lanes[i];
+                if(lane.handle)
+                    requests[i].emplace(PreparedMeshTransition::Request{*lane.handle,lane.input,lane.registrations,ghostLayers});
+            } });
+        auto prepared = PreparedMeshTransition::PrepareBatch(mpi, requests, checkpoint);
+        PreparedMeshTransition::PublishBatch(mpi, prepared);
+        for (size_t i = 0; i < lanes.size(); ++i)
+            if (lanes[i].handle)
+                results[i].mesh = lanes[i].handle->Get();
         MPI::AllreduceInPlace<MPI::Reduction::Sum>(MPI::ContiguousView<uint64_t>{moved.data(), moved.size()}, mpi.comm);
         for (size_t i = 0; i < inputs.size(); ++i)
             results[i].movedCells = moved[i];

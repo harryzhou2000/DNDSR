@@ -1,6 +1,9 @@
+#include "Geom/Setup/GroupDescriptions.hpp"
+#include "Geom/Setup/PreparationBatch.hpp"
 #include "Geom/Transition/MeshTransition.hpp"
 #include "Geom/Transition/FieldTransfer.hpp"
 #include "Geom/Transition/NativeMeshTransition.hpp"
+#include <array>
 #include <type_traits>
 
 namespace DNDS::Geom
@@ -164,31 +167,6 @@ namespace DNDS::Geom
             }
         }
 
-        void AgreeSchedule(const ReorderInput &input, const MPIInfo &mpi, const std::shared_ptr<Runtime::CommunicationContext> &communication)
-        {
-            std::string schedule;
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            {
-                for (const auto &map : input.explicitMaps)
-                    schedule += "m" + std::to_string(int(map.kind)) + ";";
-                for (const auto &follow : input.follows)
-                    schedule += "f" + std::to_string(int(follow.follower)) + ":" + std::to_string(int(follow.leader)) + ":" + follow.follower2leader.Signature() + ";";
-                DNDS_check_throw_info(schedule.size() <= size_t(std::numeric_limits<int>::max()), "transition schedule too large"); });
-            int length = int(schedule.size());
-            MPI_Bcast(&length, 1, MPI_INT, 0, mpi.comm);
-            std::string expected;
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            { expected = mpi.rank == 0 ? schedule : std::string(size_t(length), '\0'); });
-            MPI_Bcast(expected.data(), length, MPI_CHAR, 0, mpi.comm);
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            { DNDS_check_throw_info(schedule == expected, "transition reorder schedule differs between ranks"); });
-        }
-
-        struct DeferPublication final : PreparedCompanion
-        {
-            void Publish() noexcept override {}
-        };
-
         bool SameAttachment(const CompanionAttachment &a, const CompanionAttachment &b)
         {
             return a.schema == b.schema && a.association == b.association && a.hasDistribution == b.hasDistribution &&
@@ -214,18 +192,42 @@ namespace DNDS::Geom
         MeshTransitionHandle &handle, const ReorderInput &input, const std::vector<CompanionEntry> &fields,
         const std::function<void(const char *)> &checkpoint, int ghostLayers, TransitionCachePolicy caches)
     {
-        auto destination = handle._slot;
-        DNDS_check_throw_info(destination, "transition handle was moved");
-        std::lock_guard<std::mutex> lock(destination->mutex);
-        PreparedMeshTransition result(handle);
-        result._recreated = input.destroyKinds;
-        result._source = destination->mesh;
-        auto &source = *result._source;
-        const auto &mpi = source.mpi;
-        const auto communication = source.PreparationCommunication();
-        Runtime::CommunicationDetail::AgreePolicy(mpi.comm, !communication || communication->ChecksCollectivePreflight());
-        FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                        {
+        auto source = handle.Get();
+        auto results = PrepareBatch(source->getMPI(), {Request{handle, input, fields, ghostLayers, caches}}, checkpoint);
+        return std::move(*results._slots.front());
+    }
+
+    PreparedMeshTransition::Batch PreparedMeshTransition::PrepareBatch(
+        const MPIInfo &control, const std::vector<std::optional<Request>> &requests,
+        const std::function<void(const char *)> &checkpoint)
+    {
+        const auto n = requests.size();
+        index width = index(n);
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(MPI::ContiguousView<index>{&width, 1}, control.comm);
+        Batch batch;
+        auto &results = batch._slots;
+        std::vector<Setup::GroupDescription> descriptions;
+        std::vector<ReorderPlan> plans;
+        std::vector<size_t> local;
+        MPI::LocalStage(control, [&]
+                        {
+            DNDS_check_throw_info(index(n)==width,"transition slot count differs");
+            results.resize(n);
+            plans.resize(n);
+            descriptions.resize(n);
+            std::unordered_set<const void *> targets,attachments;
+            for(size_t k=0;k<n;++k)
+            {
+                if(!requests[k]) continue;
+                local.push_back(k);
+                const auto &[handle,input,fields,ghostLayers,caches]=*requests[k];
+                auto destination=handle._slot;
+                DNDS_check_throw_info(destination && targets.insert(destination.get()).second,"invalid or repeated transition handle");
+                std::lock_guard<std::mutex> lock(destination->mutex);
+                auto &result=results[k].emplace(PreparedMeshTransition(handle));
+                result._source=destination->mesh;
+                result._recreated=input.destroyKinds;
+                auto &source=*result._source;
             DNDS_check_throw_info(ghostLayers >= 1, "transition requires at least one explicit ghost layer");
             DNDS_check_throw_info(caches == TransitionCachePolicy::Invalidate || caches == TransitionCachePolicy::RebuildOutput,
                                   "unknown transition cache policy");
@@ -246,9 +248,18 @@ namespace DNDS::Geom
             if (view.HasRelation(MeshRelation::FaceNodes))
                 result._sourceSpaces.push_back(source.Entities(EntityKind::Face));
             if (view.HasRelation(MeshRelation::EdgeNodes))
-                result._sourceSpaces.push_back(source.Entities(EntityKind::Edge)); });
-        AgreeSchedule(input, mpi, communication);
-        auto view = result._sourceRead->HostView();
+            {
+                result._sourceSpaces.push_back(source.Entities(EntityKind::Edge));
+            }
+                result._fields.fields.reserve(fields.size());
+                result._bindings.reserve(fields.size());
+                result._bindingPrepared.assign(fields.size(), false);
+                result._attachments = fields;
+                for (const auto &field : fields)
+                    result._attachmentStamps.push_back(field.attachment());
+
+                for(const auto &attachment:result._attachmentStamps)
+                    DNDS_check_throw_info(attachments.insert(attachment.destination).second,"duplicate destination across mesh transitions");
         const bool hasFaces = view.HasRelation(MeshRelation::FaceNodes), hasEdges = view.HasRelation(MeshRelation::EdgeNodes);
         const bool hasAux = view.HasRelation(MeshRelation::CellFaceCells), hasWall = view.HasNodeWallDist();
 
@@ -257,76 +268,99 @@ namespace DNDS::Geom
                         (int(caches) << 4) | (int(view.IsPeriodic()) << 5) |
                         (int(input.destroyKinds.count(EntityKind::Face)) << 6) | (view.Dimension() << 7) |
                         (int(input.destroyKinds.count(EntityKind::Edge)) << 9);
-        int inventoryMin = inventory, inventoryMax = inventory;
-        MPI_Allreduce(MPI_IN_PLACE, &inventoryMin, 1, MPI_INT, MPI_MIN, mpi.comm);
-        MPI_Allreduce(MPI_IN_PLACE, &inventoryMax, 1, MPI_INT, MPI_MAX, mpi.comm);
-        DNDS_check_throw_info(inventoryMin == inventoryMax, "transition storage/rebuild inventory differs between ranks");
-        int minLayers = ghostLayers, maxLayers = ghostLayers;
-        MPI_Allreduce(MPI_IN_PLACE, &minLayers, 1, MPI_INT, MPI_MIN, mpi.comm);
-        MPI_Allreduce(MPI_IN_PLACE, &maxLayers, 1, MPI_INT, MPI_MAX, mpi.comm);
-        DNDS_check_throw_info(minLayers == maxLayers, "transition ghost layer policy differs between ranks");
 
-        {
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            {
-                result._fields.fields.reserve(fields.size());
-                result._bindings.reserve(fields.size());
-                result._bindingPrepared.assign(fields.size(), false);
-                result._attachments = fields;
-                for (const auto &field : fields)
-                    result._attachmentStamps.push_back(field.attachment());
-                if (checkpoint) checkpoint("cloned"); });
-            auto moved = NativeMeshTransition::Build(*source.RequireNative(), mpi, input, ghostLayers);
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            {
-                result._next = UnstructuredMesh::FromNative(mpi, std::move(moved.state));
-                result._next->mRank = source.mRank;
-                result._next->hdf5OutSetting = source.hdf5OutSetting;
-                if (checkpoint) checkpoint("reordered"); });
-            ReorderPlan plan;
-            plan.transfers = std::move(moved.transfers);
-            // Only selected families are active field operations. Local cell
-            // permutations also return identity maps; general transitions may
-            // omit untouched families. Neither replaces unchanged owned-only
-            // fields or advances their epochs.
-            for (const auto &map : input.explicitMaps)
-                plan.reorderedKinds.insert(map.kind);
-            for (const auto &follow : input.follows)
-                plan.reorderedKinds.insert(follow.follower);
-            if (input.follows.empty() && plan.reorderedKinds.count(EntityKind::Cell))
-                for (auto kind : {EntityKind::Node, EntityKind::Bnd})
-                    plan.reorderedKinds.insert(kind);
-            for (const auto &[kind, permutation] : input.localPermutations)
-                plan.reorderedKinds.insert(kind);
-            ReorderRegistry registry;
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            {
-                registry.companions = fields;
-                for (size_t i = 0; i < registry.companions.size(); ++i)
-                {
-                    auto &entry = registry.companions[i];
-                    const bool bind = entry.requiresEntityBinding;
-                    const auto kind = entry.kind;
-                    auto prepare = entry.prepare;
-                    entry.requiresEntityBinding = false;
-                    entry.prepare = [prepare, &result, i, bind, kind](const PermutationTransfer &transfer, const MPIInfo &mpi)
-                    {
-                        auto staged = prepare(transfer, mpi);
-                        DNDS_check_throw_info(staged, "native field preparation returned no value");
-                        if (bind)
+                auto &description=descriptions[k];
+                description.members=source.mpi.size;
+                description.leader=source.mpi.rank==0;
+                const auto communication=source.PreparationCommunication();
+                auto &schedule=description.bytes;
+                schedule=std::to_string(inventory)+"/"+std::to_string(ghostLayers)+"/"+
+                         std::to_string(!communication || communication->ChecksCollectivePreflight())+"/";
+                for(const auto &map:input.explicitMaps)
+                    schedule+="m"+std::to_string(int(map.kind))+";";
+                for(const auto &follow:input.follows)
+                    schedule+="f"+std::to_string(int(follow.follower))+":"+std::to_string(int(follow.leader))+":"+follow.follower2leader.Signature()+";";
+                if(checkpoint) checkpoint("cloned");
+            } });
+        Setup::AgreeGroupDescriptions(control, descriptions);
+        // Native topology rebuild is a synchronous subgroup provider. A
+        // group failure may not skip a later, overlapping membership.
+        Setup::PrepareGroups(control, local, [&](size_t k)
+                             {
+                                 auto &result = *results[k];
+                                 auto &source = *result._source;
+                                 const auto &mpi = source.mpi;
+                                 const auto &input = requests[k]->input;
+                                 auto moved = NativeMeshTransition::Build(*source.RequireNative(), mpi, input, requests[k]->ghostLayers);
+                                 {
+                                     result._next = UnstructuredMesh::FromNative(mpi, std::move(moved.state));
+                                     result._next->mRank = source.mRank;
+                                     result._next->hdf5OutSetting = source.hdf5OutSetting;
+                                     if (checkpoint)
+                                         checkpoint("reordered");
+                                 }
+                                 auto &plan = plans[k];
+                                 plan.transfers = std::move(moved.transfers);
+                                 // Only selected families are active field operations. Local cell
+                                 // permutations also return identity maps; general transitions may
+                                 // omit untouched families. Neither replaces unchanged owned-only
+                                 // fields or advances their epochs.
+                                 for (const auto &map : input.explicitMaps)
+                                     plan.reorderedKinds.insert(map.kind);
+                                 for (const auto &follow : input.follows)
+                                     plan.reorderedKinds.insert(follow.follower);
+                                 if (input.follows.empty() && plan.reorderedKinds.count(EntityKind::Cell))
+                                     for (auto kind : {EntityKind::Node, EntityKind::Bnd})
+                                         plan.reorderedKinds.insert(kind);
+                                 for (const auto &[kind, permutation] : input.localPermutations)
+                                     plan.reorderedKinds.insert(kind);
+                             },
+                             "subgroup mesh rebuild failed");
+
+        std::vector<std::vector<size_t>> active;
+        index rounds = 0;
+        int rebuildOutput = 0;
+        // Form one ordered schema for all staged fields. An inactive rank
+        // carries no rows or field bindings for that slot.
+        MPI::LocalStage(control, [&]
                         {
-                            result._bindings.emplace_back(kind, staged.get());
-                            result._bindingPrepared[i] = true;
-                        }
-                        result._fields.fields.push_back(std::move(staged));
-                        return std::make_unique<DeferPublication>();
-                    };
-                } });
-            // Validates full field schema/disposition schedule before the first
-            // field transfer. Deferred callbacks never publish into live handles.
-            auto deferred = plan.prepareCompanions(registry, mpi);
-            FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                            {
+            active.resize(n);
+            for(auto k:local)
+            {
+                const auto &fields=requests[k]->fields;
+                descriptions[k].bytes=plans[k].CompanionDescription(fields,true);
+                for(size_t i=0;i<fields.size();++i)
+                    if(plans[k].reorderedKinds.count(fields[i].kind)) active[k].push_back(i);
+                rounds=std::max(rounds,index(active[k].size()));
+                rebuildOutput|=requests[k]->caches==TransitionCachePolicy::RebuildOutput;
+            } });
+        Setup::AgreeGroupDescriptions(control, descriptions);
+
+        // A field provider completes its own subgroup payload. Collect the
+        // readiness of all providers at this ordinal before the next round.
+        std::array<index, 2> schedule{rounds, rebuildOutput};
+        MPI::AllreduceInPlace<MPI::Reduction::Max>(schedule, control.comm);
+        for (size_t round = 0; round < size_t(schedule[0]); ++round)
+            Setup::PrepareGroups(control, local, [&](size_t k)
+                                 {
+                if(round>=active[k].size()) return;
+                const auto i=active[k][round];
+                const auto &field=requests[k]->fields[i];
+                auto &result=*results[k];
+                auto staged=field.prepare(plans[k].transfers.at(field.kind),result._source->mpi);
+                DNDS_check_throw_info(staged,"native field preparation returned no value");
+                if(field.requiresEntityBinding)
+                {
+                    result._bindings.emplace_back(field.kind,staged.get());
+                    result._bindingPrepared[i]=true;
+                }
+                result._fields.fields.push_back(std::move(staged)); }, "subgroup companion preparation failed");
+        MPI::LocalStage(control, [&]
+                        {
+            for(auto k:local)
+            {
+                auto &result=*results[k];
+                const auto &fields=requests[k]->fields;
                 for (size_t i = 0; i < fields.size(); ++i)
                     if (fields[i].requiresEntityBinding && !result._bindingPrepared[i])
                     {
@@ -337,16 +371,18 @@ namespace DNDS::Geom
                     }
                 for (const auto &[kind, staged] : result._bindings)
                     staged->BindEntitySpace(result._next->Entities(kind));
-                if (checkpoint) checkpoint("rebuilt"); });
-            if (caches == TransitionCachePolicy::RebuildOutput)
-            {
-                auto output = NativeMeshOutput::Build(*result._next->CurrentNativeState(), mpi);
-                FieldTransferDetail::LocalStage(mpi, communication, [&]
-                                                { result._output = std::make_shared<NativeMeshOutput>(std::move(output)); });
-            }
-            result._parentTransfers = std::move(plan.transfers);
-            return result;
-        }
+
+                if(checkpoint) checkpoint("rebuilt");
+                result._parentTransfers=std::move(plans[k].transfers);
+            } });
+        if (schedule[1])
+            Setup::PrepareGroups(control, local, [&](size_t k)
+                                 {
+                if(requests[k]->caches!=TransitionCachePolicy::RebuildOutput) return;
+                auto &result=*results[k];
+                auto output=NativeMeshOutput::Build(*result._next->CurrentNativeState(),result._source->mpi);
+                result._output=std::make_shared<NativeMeshOutput>(std::move(output)); }, "mesh output preparation failed");
+        return batch;
     }
 
     const std::shared_ptr<UnstructuredMesh> &PreparedMeshTransition::SourceMesh() const
@@ -392,6 +428,24 @@ namespace DNDS::Geom
         return Runtime::RowTransferPlan::Known(context, count, count, rows, rows);
     }
 
+    void PreparedMeshTransition::CheckPublication(const std::shared_ptr<MeshTransitionHandle::Slot> &destination) const
+    {
+        DNDS_check_throw_info(!_published && _next && destination->mesh == _source && _sourceStamp.Valid(),
+                              "transition source handle/order changed or transition already published");
+        for (const auto &space : _sourceSpaces)
+            DNDS_check_throw_info(space.SameOrder(_source->Entities(space.Kind())),
+                                  "transition source entity mapping identity changed before publication");
+        for (size_t i = 0; i < _attachments.size(); ++i)
+            DNDS_check_throw_info(SameAttachment(_attachments[i].attachment(), _attachmentStamps[i]),
+                                  "transition field attachment changed before publication");
+    }
+    void PreparedMeshTransition::CommitPublication(MeshTransitionHandle::Slot &destination) noexcept
+    {
+        _fields.Publish();
+        destination.mesh.swap(_next);
+        _published = true;
+        _sourceRead.reset();
+    }
     void PreparedMeshTransition::Publish()
     {
         DNDS_check_throw_info(_source, "invalid moved-from mesh transition");
@@ -399,20 +453,34 @@ namespace DNDS::Geom
         std::unique_lock<std::mutex> lock;
         FieldTransferDetail::LocalStage(_source->mpi, _source->PreparationCommunication(), [&]
                                         {
-            DNDS_check_throw_info(destination, "transition publication target expired");
-            lock = std::unique_lock<std::mutex>(destination->mutex);
-            DNDS_check_throw_info(!_published && _next && destination->mesh == _source && _sourceStamp.Valid(),
-                                  "transition source handle/order changed or transition already published");
-            for (const auto &space : _sourceSpaces)
-                DNDS_check_throw_info(space.SameOrder(_source->Entities(space.Kind())),
-                                      "transition source entity mapping identity changed before publication");
-            for (size_t i = 0; i < _attachments.size(); ++i)
-                DNDS_check_throw_info(SameAttachment(_attachments[i].attachment(), _attachmentStamps[i]),
-                                      "transition field attachment changed before publication"); });
-        _fields.Publish();
-        destination->mesh.swap(_next);
-        _published = true;
-        _sourceRead.reset();
+            DNDS_check_throw_info(destination,"transition publication target expired");
+            lock=std::unique_lock<std::mutex>(destination->mutex);
+            CheckPublication(destination); });
+        CommitPublication(*destination);
+    }
+    void PreparedMeshTransition::PublishBatch(const MPIInfo &control, Batch &batch)
+    {
+        auto &prepared = batch._slots;
+        std::vector<std::shared_ptr<MeshTransitionHandle::Slot>> destinations;
+        std::vector<std::unique_lock<std::mutex>> locks;
+        MPI::LocalStage(control, [&]
+                        {
+            destinations.resize(prepared.size());
+            locks.reserve(prepared.size());
+            std::unordered_set<const void *> unique;
+            for(size_t i=0;i<prepared.size();++i)
+                if(auto &result=prepared[i])
+                {
+                    auto &destination=destinations[i];
+                    destination=result->_destination.lock();
+                    DNDS_check_throw_info(result->_source && destination && unique.insert(destination.get()).second,
+                                          "invalid or repeated batch publication target");
+                    locks.emplace_back(destination->mutex);
+                    result->CheckPublication(destination);
+                } });
+        for (size_t i = 0; i < prepared.size(); ++i)
+            if (prepared[i])
+                prepared[i]->CommitPublication(*destinations[i]);
     }
 
     void WriteCurrentPrimaryMeshSnapshot(UnstructuredMesh &source, Serializer::SerializerBaseSSP serializer,
