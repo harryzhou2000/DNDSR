@@ -69,6 +69,13 @@ namespace DNDS::Runtime
                                         ElementSchema::Arithmetic<T>().Fields().front().scalar, operation);
         }
         const char *Name() const override { return "nccl"; }
+
+    private:
+        std::string BatchIdentity() const override;
+        std::shared_ptr<Detail::TransferProviderBinding> BindLocal(
+            const TransferPayload &, Buffer, Buffer, TransferTransport, const TransferOptions &) const override;
+
+    public:
         std::shared_ptr<Detail::TransferProviderBinding> Bind(
             const TransferPayload &, Buffer, Buffer, std::shared_ptr<const Reducer>,
             TransferTransport, const TransferOptions &, bool layoutsValid) const override;

@@ -1,7 +1,12 @@
 #include "DNDS/Runtime/Communication/RowTransfer_Route.hpp"
+#include "DNDS/MPI/ControlRanks.hpp"
+#include "DNDS/MPI/GroupDescriptions.hpp"
 #include <algorithm>
+#include <array>
 #include <climits>
+#include <map>
 #include <numeric>
+#include <string>
 
 namespace DNDS::Runtime
 {
@@ -198,6 +203,81 @@ namespace DNDS::Runtime
         return BuildKnown(std::move(context), std::move(rows), false);
     }
 
+    /// The local route construction is identical for a single context and a
+    /// batch of groups. Keep checked peer-major counts alive until completion.
+    struct RowTransferPlan::KnownExchange
+    {
+        MPI_Comm comm = MPI_COMM_NULL;
+        int peers = 0, width = 0;
+        std::vector<int> counts, actual;
+
+        static size_t Validate(const std::vector<std::vector<index>> &lists, index extent)
+        {
+            size_t count = 0;
+            for (const auto &peer : lists)
+            {
+                count = CheckedSize::Add(count, peer.size());
+                DNDS_check_throw_info(count <= INT_MAX, "known row count exceeds MPI range");
+                for (auto row : peer)
+                    DNDS_check_throw_info(row >= 0 && row < extent, "invalid known row route");
+            }
+            return count;
+        }
+
+        std::vector<RowTransferPlan> Prepare(const std::shared_ptr<CommunicationContext> &context,
+                                             int size, std::vector<KnownRows> &rows)
+        {
+            DNDS_check_throw_info(rows.size() <= size_t(INT_MAX), "known route batch exceeds MPI range");
+            comm = context->Communicator();
+            peers = size;
+            width = int(rows.size());
+            counts.resize(CheckedSize::Multiply(size_t(peers), rows.size()));
+            actual.resize(counts.size());
+            std::vector<RowTransferPlan> result;
+            result.reserve(rows.size());
+            for (int lane = 0; lane < width; ++lane)
+            {
+                auto &[sourceRows, destinationRows, send, receive, dependencies] = rows[lane];
+                DNDS_check_throw_info(sourceRows >= 0 && destinationRows >= 0 &&
+                                          send.size() == size_t(peers) && receive.size() == size_t(peers),
+                                      "invalid known row route");
+                const auto ns = Validate(send, sourceRows), nr = Validate(receive, destinationRows);
+                for (int peer = 0; peer < peers; ++peer)
+                    counts[size_t(peer) * width + lane] = int(send[peer].size());
+                auto state = std::make_shared<State>();
+                state->context = context;
+                state->comm = comm;
+                state->sources = sourceRows;
+                state->destinations = destinationRows;
+                state->send = std::move(send);
+                state->receive = std::move(receive);
+                state->dependencies = std::move(dependencies);
+                SeenRows sourceSeen(sourceRows, ns), destinationSeen(destinationRows, nr);
+                for (const auto &peer : state->send)
+                    for (auto row : peer)
+                        sourceSeen.Append(row);
+                for (const auto &peer : state->receive)
+                    for (auto row : peer)
+                        destinationSeen.Append(row);
+                state->reverseCollisions = sourceSeen.HasDuplicates();
+                state->collisions = destinationSeen.HasDuplicates();
+                RowTransferPlan plan;
+                plan._state = std::move(state);
+                result.push_back(std::move(plan));
+            }
+            return result;
+        }
+
+        bool Matched(const std::vector<RowTransferPlan> &plans) const
+        {
+            for (int peer = 0; peer < peers; ++peer)
+                for (int lane = 0; lane < width; ++lane)
+                    if (size_t(actual[size_t(peer) * width + lane]) != plans[lane].ReceiveRows()[peer].size())
+                        return false;
+            return true;
+        }
+    };
+
     std::vector<RowTransferPlan> RowTransferPlan::BuildKnown(std::shared_ptr<CommunicationContext> context,
                                                              std::vector<KnownRows> rows, bool single)
     {
@@ -214,59 +294,85 @@ namespace DNDS::Runtime
             if (rows.empty())
                 return {};
         }
-        const auto width = rows.size();
-        std::vector<int> counts(CheckedSize::Multiply(size_t(size), width)), actual(counts.size());
+        KnownExchange exchange;
         std::vector<RowTransferPlan> result;
-        result.reserve(width);
         context->LocalStage([&]
-                            {
-            for (size_t lane = 0; lane < width; ++lane)
+                            { result = exchange.Prepare(context, size, rows); });
+        MPI_Alltoall(exchange.counts.data(), exchange.width, MPI_INT, exchange.actual.data(), exchange.width, MPI_INT, comm);
+        context->Preflight(exchange.Matched(result), "known row route peer counts disagree");
+        return result;
+    }
+
+    std::vector<std::vector<RowTransferPlan>> RowTransferPlan::KnownGroups(const MPIInfo &control, std::vector<KnownGroup> groups)
+    {
+        int inter = 0;
+        DNDS_check_throw_info(control.comm != MPI_COMM_NULL &&
+                                  MPI_Comm_test_inter(control.comm, &inter) == MPI_SUCCESS && !inter,
+                              "known route groups need a control intracommunicator");
+        const int count = groups.size() <= size_t(INT_MAX / 4) ? int(groups.size()) : -1;
+        std::array<int, 2> extent{count, -count};
+        MPI::AllreduceInPlace<MPI::Reduction::Min>(extent, control.comm);
+        DNDS_check_throw_info(extent[0] >= 0 && extent[0] == -extent[1], "known route group slot counts differ");
+        if (!count)
+            return {};
+
+        std::vector<std::vector<RowTransferPlan>> result;
+        std::vector<KnownExchange> exchanges;
+        std::vector<MPI_Request> requests;
+        std::vector<MPI::GroupDescription> descriptions;
+        MPI::LocalStage(control, [&]
+                        {
+            DNDS_check_throw_info(MPIInfo(control.comm) == control, "invalid known route control metadata");
+            result.resize(count);
+            exchanges.resize(count);
+            requests.resize(count, MPI_REQUEST_NULL);
+            descriptions.resize(count);
+            std::map<MPI_Comm, size_t> namespaces;
+            for (size_t i = 0; i < groups.size(); ++i)
             {
-                auto &[sourceRows, destinationRows, send, receive, dependencies] = rows[lane];
-                DNDS_check_throw_info(sourceRows >= 0 && destinationRows >= 0 &&
-                                      send.size() == size_t(size) && receive.size() == size_t(size), "invalid known row route");
-                const auto validate = [](const auto &lists, index extent)
+                auto &[context, rows] = groups[i];
+                if (!context)
                 {
-                    size_t count = 0;
-                    for (const auto &peer : lists)
-                    {
-                        count = CheckedSize::Add(count, peer.size());
-                        DNDS_check_throw_info(count <= INT_MAX, "known row count exceeds MPI range");
-                        for (auto row : peer)
-                            DNDS_check_throw_info(row >= 0 && row < extent, "invalid known row route");
-                    }
-                    return count;
-                };
-                const auto ns = validate(send, sourceRows), nr = validate(receive, destinationRows);
-                for (int peer = 0; peer < size; ++peer)
-                    counts[size_t(peer) * width + lane] = int(send[peer].size());
-        auto state = std::make_shared<State>();
-        state->context = context;
-        state->comm = comm;
-        state->sources = sourceRows;
-        state->destinations = destinationRows;
-        state->send = std::move(send);
-        state->receive = std::move(receive);
-        state->dependencies = std::move(dependencies);
-        SeenRows sourceSeen(sourceRows, ns), destinationSeen(destinationRows, nr);
-        for (const auto &peer : state->send)
-            for (auto row : peer)
-                sourceSeen.Append(row);
-        for (const auto &peer : state->receive)
-            for (auto row : peer)
-                destinationSeen.Append(row);
-        state->reverseCollisions = sourceSeen.HasDuplicates();
-        state->collisions = destinationSeen.HasDuplicates();
-                RowTransferPlan plan;
-                plan._state = std::move(state);
-                result.push_back(std::move(plan));
-            } });
-        MPI_Alltoall(counts.data(), int(width), MPI_INT, actual.data(), int(width), MPI_INT, comm);
+                    DNDS_check_throw_info(rows.empty(), "known routes supplied outside the member group");
+                    continue;
+                }
+                const auto comm = context->Communicator();
+                DNDS_check_throw_info(MPI_Comm_test_inter(comm, &inter) == MPI_SUCCESS && !inter,
+                                      "known route group needs an intracommunicator");
+                const MPIInfo group(comm);
+                const auto ranks = MPI::ControlRanks(comm, group.size, control.comm);
+                // A different namespace-sharing pattern can change the order
+                // of collective posts even when membership is identical.
+                const auto first = namespaces.emplace(comm, i).first->second;
+                auto &description = descriptions[i];
+                description.members = group.size;
+                description.leader = group.rank == 0;
+                description.bytes = std::to_string(first) + "/" + std::to_string(rows.size()) +
+                                    (context->ChecksCollectivePreflight() ? "/checked/" : "/local/");
+                for (int rank : ranks)
+                    description.bytes += std::to_string(rank) + ",";
+                result[i] = exchanges[i].Prepare(context, group.size, rows);
+                for (const auto &plan : result[i])
+                    DNDS_check_throw_info(plan.Valid(), "stale known route dependency");
+            } }, "known route preparation failed on another control rank");
+        MPI::AgreeGroupDescriptions(control, descriptions);
+
+        // No allocation, validation, or waits between the first and last
+        // posts. A partial MPI failure cannot enter a recovery collective.
+        int posted = 0;
+        for (auto &exchange : exchanges)
+            if (exchange.width &&
+                MPI_Ialltoall(exchange.counts.data(), exchange.width, MPI_INT,
+                              exchange.actual.data(), exchange.width, MPI_INT,
+                              exchange.comm, &requests[posted++]) != MPI_SUCCESS)
+                MPI::Abort(control.comm, "failed to post known route counts");
+        if (posted && MPI_Waitall(posted, requests.data(), MPI_STATUSES_IGNORE) != MPI_SUCCESS)
+            MPI::Abort(control.comm, "failed to complete known route counts");
+
         bool matched = true;
-        for (int peer = 0; peer < size; ++peer)
-            for (size_t lane = 0; lane < width; ++lane)
-                matched &= size_t(actual[size_t(peer) * width + lane]) == result[lane].ReceiveRows()[peer].size();
-        context->Preflight(matched, "known row route peer counts disagree");
+        for (size_t i = 0; i < exchanges.size(); ++i)
+            matched &= exchanges[i].Matched(result[i]);
+        CommunicationDetail::RequireAll(matched, control.comm, "known row route peer counts disagree");
         return result;
     }
     RowTransferPlan RowTransferPlan::Reverse() const

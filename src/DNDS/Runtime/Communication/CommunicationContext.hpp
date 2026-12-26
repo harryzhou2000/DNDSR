@@ -2,6 +2,7 @@
 
 #include "DNDS/MPI/MPI.hpp"
 #include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
+#include <algorithm>
 #include <exception>
 #include <utility>
 #include <map>
@@ -17,6 +18,7 @@ namespace DNDS::Runtime
     class CommunicationContext
     {
         friend struct CommunicationPolicies;
+        friend class FixedBindingBatch;
         struct State
         {
             MPI_Comm comm = MPI_COMM_NULL;
@@ -35,6 +37,26 @@ namespace DNDS::Runtime
         };
         std::shared_ptr<State> _state;
         bool _collectivePreflight = true;
+        /// Snapshot a bounded, positive tag window for collective selection.
+        /// Exclude live reservations as well as tags beyond this rank's limit.
+        /// The caller still reserves the selected tags before publication.
+        template <size_t Words>
+        bool OccupiedTags(int64_t first, uint64_t *bits) const
+        {
+            const int64_t end = first + 64 * Words;
+            const auto mark = [&](int64_t tag)
+            {
+                const auto offset = size_t(tag - first);
+                bits[offset / 64] |= uint64_t(1) << (offset % 64);
+            };
+            std::lock_guard<std::mutex> lock(_state->mutex);
+            for (auto it = _state->tags.lower_bound(int(first)); it != _state->tags.end() && it->first < end; ++it)
+                if (!it->second.expired())
+                    mark(it->first);
+            for (auto tag = std::max(first, int64_t(_state->tagLimit) + 1); tag < end; ++tag)
+                mark(tag);
+            return end > _state->tagLimit;
+        }
         static void ReadTagLimit(State &state)
         {
             int flag = 0;

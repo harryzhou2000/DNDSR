@@ -614,39 +614,44 @@ namespace DNDS::Runtime
         CheckNCCL(ncclCommInitRank(&state->comm, size, identifier, rank));
         return std::shared_ptr<NCCLTransferProvider>(new NCCLTransferProvider(std::move(state)));
     }
+    std::string NCCLTransferProvider::BatchIdentity() const
+    {
+        return {reinterpret_cast<const char *>(&_state->identity), sizeof(_state->identity)};
+    }
+    std::shared_ptr<Detail::TransferProviderBinding> NCCLTransferProvider::BindLocal(
+        const TransferPayload &payload, Buffer source, Buffer destination,
+        TransferTransport transport, const TransferOptions &options) const
+    {
+        int comparison = MPI_UNEQUAL;
+        MPI_Comm_compare(payload.route.Communicator(), _state->control, &comparison);
+        const auto extent = payload.schema.Extent();
+        const bool valid = !_state->aborted.load() && (comparison == MPI_IDENT || comparison == MPI_CONGRUENT) && !options.context && options.tag == 0 &&
+                           !payload.route.HasCollisions() && payload.route.Valid() &&
+                           (transport == TransferTransport::Direct || transport == TransferTransport::DevicePacked) &&
+                           Detail::IndependentBuffers(source, destination) &&
+                           source.GetDevice() == _state->device && destination.GetDevice() == _state->device &&
+                           extent && extent <= size_t(INT64_MAX) && !payload.schema.Fields().empty() &&
+                           source.Bytes() <= size_t(INT64_MAX) && destination.Bytes() <= size_t(INT64_MAX) &&
+                           source.Bytes() / extent == payload.source.Elements() && source.Bytes() % extent == 0 &&
+                           destination.Bytes() / extent == payload.destination.Elements() && destination.Bytes() % extent == 0;
+        DNDS_check_throw_info(valid, "invalid NCCL binding: context/tag, collision, schema, layout, placement or communicator");
+        auto binding = std::make_shared<State::Binding>(_state, payload, std::move(source), std::move(destination), transport == TransferTransport::DevicePacked);
+        binding->Prepare(options.channel);
+        return binding;
+    }
     std::shared_ptr<Detail::TransferProviderBinding> NCCLTransferProvider::Bind(
         const TransferPayload &payload, Buffer source, Buffer destination, std::shared_ptr<const Reducer> reducer,
         TransferTransport transport, const TransferOptions &options, bool layoutsValid) const
     {
-        int comparison = MPI_UNEQUAL;
-        MPI_Comm_compare(payload.route.Communicator(), _state->control, &comparison);
-        // Congruent MPI groups do not prove that ranks selected the same NCCL
-        // communicator. Agree its actual bootstrap identity during setup only.
+        // Congruent MPI groups do not establish NCCL communicator identity.
         auto identity = _state->identity;
         MPI_Bcast(&identity, sizeof(identity), MPI_BYTE, 0, payload.route.Communicator());
-        const bool matchingProvider = std::memcmp(&identity, &_state->identity, sizeof(identity)) == 0;
-        const auto extent = payload.schema.Extent();
-        bool valid = layoutsValid && matchingProvider && !_state->aborted.load() && (comparison == MPI_IDENT || comparison == MPI_CONGRUENT) && !options.context && options.tag == 0 &&
-                     !reducer && !payload.route.HasCollisions() && payload.route.Valid() &&
-                     (transport == TransferTransport::Direct || transport == TransferTransport::DevicePacked) &&
-                     Detail::IndependentBuffers(source, destination) &&
-                     source.GetDevice() == _state->device && destination.GetDevice() == _state->device &&
-                     extent && extent <= size_t(INT64_MAX) && !payload.schema.Fields().empty() &&
-                     source.Bytes() <= size_t(INT64_MAX) && destination.Bytes() <= size_t(INT64_MAX) &&
-                     source.Bytes() / extent == payload.source.Elements() && source.Bytes() % extent == 0 &&
-                     destination.Bytes() / extent == payload.destination.Elements() && destination.Bytes() % extent == 0;
-        CommunicationDetail::RequireAll(valid, payload.route.Communicator(), "invalid NCCL binding: context/tag, collision/reducer, schema, layout, placement or communicator");
-        std::shared_ptr<State::Binding> binding;
-        try
-        {
-            binding = std::make_shared<State::Binding>(_state, payload, std::move(source), std::move(destination), transport == TransferTransport::DevicePacked);
-            binding->Prepare(options.channel);
-        }
-        catch (...)
-        {
-            valid = false;
-        }
-        CommunicationDetail::RequireAll(valid, payload.route.Communicator(), "NCCL workspace preparation failed; Direct requires contiguous rows and a full schema");
+        std::shared_ptr<Detail::TransferProviderBinding> binding;
+        CommunicationDetail::LocalStage(payload.route.Communicator(), true, [&]
+                                        {
+            DNDS_check_throw_info(layoutsValid && !reducer && std::memcmp(&identity, &_state->identity, sizeof(identity)) == 0,
+                                  "invalid NCCL binding: layout, reducer or provider identity");
+            binding = BindLocal(payload, std::move(source), std::move(destination), transport, options); }, "invalid NCCL binding or workspace on another rank");
         return binding;
     }
 #else
@@ -673,6 +678,13 @@ namespace DNDS::Runtime
         return {};
     }
     std::shared_ptr<const CommunicationContext> NCCLTransferProvider::ControlContext() const { return {}; }
+    std::string NCCLTransferProvider::BatchIdentity() const { return {}; }
+    std::shared_ptr<Detail::TransferProviderBinding> NCCLTransferProvider::BindLocal(
+        const TransferPayload &, Buffer, Buffer, TransferTransport, const TransferOptions &) const
+    {
+        DNDS_check_throw_info(false, "NCCL provider is unavailable");
+        return {};
+    }
     std::shared_ptr<Detail::TransferProviderBinding> NCCLTransferProvider::Bind(
         const TransferPayload &, Buffer, Buffer, std::shared_ptr<const Reducer>, TransferTransport, const TransferOptions &, bool) const
     {

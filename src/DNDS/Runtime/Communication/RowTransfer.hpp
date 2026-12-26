@@ -36,6 +36,8 @@ namespace DNDS::Runtime
     /// a stamp is invalidation detection, not a lock held through execution.
     class RowTransferPlan
     {
+        friend class TransferBinding;
+        friend class FixedBindingBatch;
         struct State;
         std::shared_ptr<const State> _state;
         bool _reverse = false;
@@ -67,7 +69,25 @@ namespace DNDS::Runtime
         static std::vector<RowTransferPlan> KnownBatch(std::shared_ptr<CommunicationContext> context,
                                                        std::vector<KnownRows> rows);
 
+        /// Ordered routes on one member communicator. Slots may share a
+        /// context. A member with no data still supplies all the lanes.
+        struct KnownGroup
+        {
+            std::shared_ptr<CommunicationContext> context;
+            std::vector<KnownRows> rows;
+        };
+        /// Adopt matched peer tables for several independent groups. All
+        /// control ranks supply the same ordered slots. A null context and
+        /// empty rows mark a nonmember and yield an empty result slot.
+        /// Members must use the same existing MPI namespace and semantic
+        /// peer order. Ranks in KnownRows remain group-local. Admission
+        /// checks ordered membership, sharing, policy, lane count and live
+        /// dependencies on control. All peer counts are checked before
+        /// return, even for contexts with launch preflight disabled.
+        static std::vector<std::vector<RowTransferPlan>> KnownGroups(const MPIInfo &control, std::vector<KnownGroup> groups);
+
     private:
+        struct KnownExchange;
         static std::vector<RowTransferPlan> BuildKnown(std::shared_ptr<CommunicationContext>,
                                                        std::vector<KnownRows>, bool single);
 
@@ -238,6 +258,7 @@ namespace DNDS::Runtime
 
     class PayloadPlan
     {
+        friend class FixedBindingBatch;
         struct State;
         std::shared_ptr<const State> _state;
         friend class TransferBinding;
@@ -295,11 +316,14 @@ namespace DNDS::Runtime
         friend class TransferOperation;
         friend class TransferGroup;
         friend class TransferBatch;
+        friend class FixedBindingBatch;
+        bool MatchesStorage(const RowTransferPlan &, const ArrayStorage::Shared &, const ArrayStorage::Shared &, const ElementSchema &) const;
         enum class Posting
         {
             Immediate,
             Reserve
         };
+        explicit TransferBinding(std::shared_ptr<State> state) : _state(std::move(state)) {}
         TransferBinding(std::shared_ptr<const PayloadPlan::State> plan, Buffer source, Buffer destination,
                         std::shared_ptr<const Reducer> reducer, TransferTransport transport, TransferOptions options,
                         bool layoutsValid = true);
@@ -312,6 +336,16 @@ namespace DNDS::Runtime
         TransferOperation Start(ExecutionContext context, bool scheduled, std::shared_ptr<AccessTrackingContext> tracking = {}, uint64_t lane = 0, bool callerValid = true, Posting posting = Posting::Immediate) const;
 
     public:
+        /// Local identity check for adopting a prepared non-reducing binding.
+        /// Check the exact live route and direction, both layouts, element
+        /// schema and both retained buffer ranges. Providers without a retained
+        /// description cannot be adopted.
+        template <class T>
+        bool Matches(const RowTransferPlan &route, const Array<T> &source, const Array<T> &destination) const
+        {
+            return source.IsValid() && destination.IsValid() &&
+                   MatchesStorage(route, source.SharedStorage(), destination.SharedStorage(), ElementSchema::Arithmetic<T>());
+        }
         /// Whether this binding supplies a native stream enqueue operation.
         /// False selects portable MPI's controller-side producer-readiness
         /// bridge. This is a provider capability, not a device-location test.

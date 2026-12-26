@@ -53,6 +53,14 @@ namespace DNDS::Algebra
             }
         };
         std::shared_ptr<Data> _data;
+        static void ValidateHalo(const Field &field, const Runtime::RowTransferPlan &route)
+        {
+            field.Validate();
+            DNDS_check_throw_info(!route.HasCollisions() &&
+                                      route.SourceRows() == index(field.Space().OwnedRows()) && route.DestinationRows() == index(field.Space().GhostRows()),
+                                  "halo requires a collision-free owned-to-ghost route");
+        }
+        explicit DofHalo(std::shared_ptr<Data> data) : _data(std::move(data)) {}
 
     public:
         class Prepared;
@@ -235,6 +243,15 @@ namespace DNDS::Algebra
             return Prepared(_data, std::move(epoch), CaptureSource(engine, producer));
         }
 
+        /// Adopt a controller-prepared transfer without any new communication.
+        /// Require both the precise route and the original storage aliases.
+        static DofHalo FromPrepared(Field &field, const Runtime::RowTransferPlan &route, Runtime::TransferBinding binding)
+        {
+            ValidateHalo(field, route);
+            DNDS_check_throw_info(binding.Matches(route, field.Owned(), field.Ghost()), "halo binding belongs to a different field or route");
+            return DofHalo(std::make_shared<Data>(field, route, std::move(binding)));
+        }
+
         /// Collective construction. Layouts remain AoS/SoA/AoSoA as bound;
         /// ordinary direct h-indexed transfer is the default transport.
         DofHalo(Field &field, Runtime::RowTransferPlan route, Runtime::TransferOptions options = {},
@@ -243,11 +260,7 @@ namespace DNDS::Algebra
             // This only validates local field/route compatibility. The route
             // still owns the required collective payload/binding protocols.
             route.Context()->LocalStage([&]
-                                        {
-                field.Validate();
-                DNDS_check_throw_info(!route.HasCollisions() &&
-                    route.SourceRows() == index(field.Space().OwnedRows()) && route.DestinationRows() == index(field.Space().GhostRows()),
-                    "halo requires a collision-free owned-to-ghost route"); });
+                                        { ValidateHalo(field, route); });
             auto binding = Runtime::PayloadPlan(route, field.Owned().Layout(), field.Ghost().Layout(), Runtime::ElementSchema::Arithmetic<T>())
                                .Bind(field.Owned(), field.Ghost(), transport, std::move(options));
             _data = std::make_shared<Data>(field, std::move(route), std::move(binding));
