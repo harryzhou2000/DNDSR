@@ -209,9 +209,7 @@ namespace DNDS::Cauchy
                       {
                           const auto start = MPI_Wtime();
                           std::vector<std::optional<AcceptedDonor>> donors(_domains.size());
-                          Geom::Setup::PrepareGroups(_placement.ControlContext(), _placement.LocalDomains(), [&](index i)
-                                                     { replacement[i] = DomainInitialization::Prepare(_config.Domains()[i], std::move(sources[i].value()), _config.Time(), {}, _rank); }, "moving domain construction failed on another group");
-                          DomainInitialization::Finish(_config, _placement, *_rank, replacement);
+                          replacement = DomainInitialization::Build(_config, _placement, _rank, std::move(sources));
                           Geom::Setup::PrepareGroups(_placement.ControlContext(), _placement.LocalDomains(), [&](index i)
                                                      {
                               auto &old=*_domains[i];

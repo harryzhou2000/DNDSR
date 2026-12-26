@@ -19,15 +19,25 @@ each local membership. Its prepared geometry exposes either an unstructured
 mesh or a Cartesian tree. FV and reconstruction select typed operations there.
 The same update policy schedules the local domains and coordinates acceptance.
 
-Placement is relative to the supplied simulation communicator. A rank omitted
-from a domain gets `MPI_UNDEFINED` at its communicator split, has no local
-`Domain` and submits no rows for that slot. A member with zero owned cells
+Placement is relative to the supplied simulation communicator. Only the
+named members enter `MPI_Comm_create_group` for a domain. A nonmember has
+no local `Domain` and submits no rows for that slot. A member with zero owned cells
 still has the group communicator and can serve or receive data. The rank
 controller keeps the global slot numbers in either case. Shared membership,
 intersecting groups and entirely disjoint foreground groups can use retained
 placement. Joint weighted SFC placement requires the same ordered group.
 One `RankExecution` owns the engine and lanes per simulation rank. A rank
 outside all domain groups still participates in simulation control.
+
+File-backed meshes enter the [grouped Geom construction](MeshConnectivity.md)
+through `ReadDomainMeshes` and `ReadCartesianDomains`. An injected geometry
+factory or checkpoint restore supplies geometry directly. Initial construction
+and fitted motion both use `DomainInitialization::Build`. It resolves the
+equation schema, worker pool and physical state inputs for every local slot
+before a common admission check. Each member then builds its FV plans. The
+controller coordinates the pressure datum and initial state checks before
+publishing the candidate domains. Distributed FV binding, Cartesian refinement
+and parallel archive access still have group-specific setup calls.
 
 | Mode | Geometry and state during a step | Execution |
 |---|---|---|

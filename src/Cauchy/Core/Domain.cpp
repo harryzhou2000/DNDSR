@@ -21,74 +21,10 @@
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
-    namespace
-    {
-        PhysicsResources ResolveEquation(const std::string &name, const DomainSettings &settings, const PreparedDomainGeometry &geometry)
-        {
-            const MPIInfo mpi(geometry.Communicator());
-            std::optional<PhysicsResources> setup;
-            MPI::LocalStage(mpi, [&]
-                            {
-                geometry.Validate();
-                ResolvedExecutionPlan::Resolve({{name, {0}}, settings});
-                // Each numerical OMP worker needs an exclusive thermochemical
-                // context. Ordered engine lanes reuse this bounded team rather
-                // than cloning again for every engine thread or point.
-                setup.emplace(PhysicsResources::Resolve(settings.equation, OMP::DistributedThreads()));
-                index width = 0;
-                for (const auto &block : setup->equation.Schema().blocks) width += index(block.components.size());
-                settings.implicit.ValidateComponents(width);
-                setup->equation.Schema().ResolveComponents(settings.implicit.ResolveResidualComponents(setup->equation.IsACM()));
-                for (const auto &term : settings.implicit.convergenceConditions)
-                    setup->equation.Schema().ResolveComponents(term.components); });
-            return std::move(*setup);
-        }
-        ResolvedPhysicalInputs ResolveInputs(const DomainSettings &settings, const PhysicsResources &setup, const MPIInfo &mpi)
-        {
-            std::optional<ResolvedPhysicalInputs> result;
-            MPI::LocalStage(mpi, [&]
-                            {
-                settings.execution.ValidateMPIThreadSupport(MPI::GetMPIThreadLevel());
-                result = ResolvePhysicalStateInputs(settings, setup.equation, setup.workers); });
-            return std::move(*result);
-        }
-    }
     Domain::Domain(std::string name, ssp<Geom::UnstructuredMesh> mesh, const DomainSettings &settings, const TimeSettings &time,
                    Diagnostics::SetupProgress progress)
         : Domain(std::move(name), PrepareUnstructuredDomainGeometry(mesh, mesh ? mesh->getMPI().comm : MPI_COMM_NULL, settings.implicit.collectiveChecks),
                  settings, time, std::move(progress)) {}
-    Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
-                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
-        : Domain(PendingSetup{}, std::move(name), std::move(geometry), settings, time, progress, std::move(rank))
-    {
-        DomainInitialization::Standalone(*this, progress);
-    }
-    Domain::Domain(PendingSetup, std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
-                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
-        : Domain(name, geometry, settings, time, ResolveEquation(name, settings, geometry), std::move(progress), std::move(rank)) {}
-    Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
-                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
-        : Domain(name, geometry, ResolveInputs(settings, setup, MPIInfo(geometry.Communicator())), time, setup, std::move(progress), std::move(rank)) {}
-    Domain::Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
-                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
-        : _problem(std::move(name), std::move(geometry), inputs.settings, time,
-                   std::move(setup.equation), progress, rank ? rank->PayloadWorker(inputs.settings.execution) : nullptr),
-          _state(_problem, inputs.settings, setup.workers,
-                 inputs.initialConservative, progress),
-          _execution(_problem, _state, inputs.settings.execution,
-                     std::move(setup.workers), progress, false, std::move(rank)),
-          _timeSettings(time)
-    {
-        const auto &settings = _problem.finiteVolume.Settings();
-        _sourceStrang = time.sourceSplitting == "strang" && inputs.settings.equation.source == "chemical";
-        _state.exactReconstructionRollback = time.exactReconstructionRollback;
-        _reactorControls = time.reactor;
-        _positivity = settings.numerics.positivity;
-        _state.accepted.RequireSchema(_problem.equation.Schema());
-        _fluxMeanEpochs.resize(_state.accepted.PhysicalFieldNumber());
-        DNDS_check_throw_info(_problem.finiteVolume.Metrics().Dimension() == settings.mesh.dimension, "Cauchy config/mesh dimension differs");
-        _problem.admissibility.emplace(_problem.finiteVolume.PrepareAdmissibility(_execution.ChemicalWorkers()));
-    }
     bool Domain::LocalAdmissible(const EquationDofs &state) const
     {
         DNDS_assert(_problem.admissibility);

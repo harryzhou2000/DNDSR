@@ -12,7 +12,6 @@
 
 namespace DNDS::Cauchy
 {
-    struct ResolvedPhysicalInputs;
     struct ImmersedExecution;
     struct ImmersedLoads;
     struct ImmersedSiteObservation;
@@ -126,14 +125,8 @@ namespace DNDS::Cauchy
         bool Admissible(const EquationDofs &state) const;
         // Only the assembly controller can hold a domain before its
         // pressure reference, initial-state admission and implicit bindings.
-        struct PendingSetup
-        {
-        };
-        Domain(PendingSetup, std::string name, PreparedDomainGeometry geometry, const DomainSettings &, const TimeSettings &,
-               Diagnostics::SetupProgress, std::shared_ptr<RankExecution>);
-        Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time, PhysicsResources setup,
-               Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank);
-        Domain(std::string name, PreparedDomainGeometry geometry, const ResolvedPhysicalInputs &inputs, const TimeSettings &time, PhysicsResources setup,
+        struct PendingSetup;
+        Domain(PendingSetup, std::string name, PreparedDomainGeometry geometry, const TimeSettings &time,
                Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank);
         void BeginTrial(real dt);
         struct MigrationTag

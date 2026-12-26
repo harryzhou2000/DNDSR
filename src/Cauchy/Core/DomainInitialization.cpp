@@ -1,4 +1,7 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
+#include "Cauchy/Input/StateInput.hpp"
+#include "DNDS/Core/CommunicationAnnotations.hpp"
+#include "DNDS/Core/OMP.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/PackedSums.hpp"
 #include "Cauchy/Implicit/ACMPressureGauge.hpp"
@@ -24,32 +27,120 @@ namespace DNDS::Cauchy
                  MayNeedDatum(settings), settings.execution.nonlinearReduction == "nccl");
     }
 
-    std::unique_ptr<Domain> DomainInitialization::Prepare(const DomainConfig &definition, PreparedDomainGeometry geometry,
-                                                          const TimeSettings &time, Diagnostics::SetupProgress progress,
-                                                          std::shared_ptr<RankExecution> rank)
+    /// Own the thermochemical team through state conversion. No distributed
+    /// setup may start during this phase. Thread capabilities are rank local.
+    struct Domain::PendingSetup
     {
-        return std::unique_ptr<Domain>(new Domain(Domain::PendingSetup{}, definition.placement.name, std::move(geometry),
-                                                  definition.settings, time, std::move(progress), std::move(rank)));
+        PhysicsResources resources;
+        ResolvedPhysicalInputs inputs;
+
+        DNDS_LOCAL_OPERATOR static PendingSetup Resolve(const std::string &name, const DomainSettings &settings,
+                                                        const PreparedDomainGeometry &geometry)
+        {
+            geometry.Validate();
+            ResolvedExecutionPlan::Resolve({{name, {0}}, settings});
+            auto resources = PhysicsResources::Resolve(settings.equation, OMP::DistributedThreads());
+            const auto &schema = resources.equation.Schema();
+            index width = 0;
+            for (const auto &block : schema.blocks)
+                width += index(block.components.size());
+            settings.implicit.ValidateComponents(width);
+            schema.ResolveComponents(settings.implicit.ResolveResidualComponents(resources.equation.IsACM()));
+            for (const auto &term : settings.implicit.convergenceConditions)
+                schema.ResolveComponents(term.components);
+            settings.execution.ValidateMPIThreadSupport(MPI::GetMPIThreadLevel());
+            auto inputs = ResolvePhysicalStateInputs(settings, resources.equation, resources.workers);
+            return {std::move(resources), std::move(inputs)};
+        }
+
+        static PendingSetup Single(const std::string &name, const DomainSettings &settings, const PreparedDomainGeometry &geometry)
+        {
+            std::optional<PendingSetup> result;
+            MPI::LocalStage(MPIInfo(geometry.Communicator()), [&]
+                            { result.emplace(Resolve(name, settings, geometry)); });
+            return std::move(result.value());
+        }
+    };
+
+    Domain::Domain(std::string name, PreparedDomainGeometry geometry, const DomainSettings &settings, const TimeSettings &time,
+                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
+        : Domain(PendingSetup::Single(name, settings, geometry), name, geometry, time, progress, std::move(rank))
+    {
+        DomainInitialization::Standalone(*this, progress);
     }
 
-    void DomainInitialization::Finish(const SimulationConfig &config, const DomainPlacement &placement, RankExecution &rank,
-                                      const std::vector<std::unique_ptr<Domain>> &domains,
-                                      const std::vector<std::optional<Diagnostics::SetupProgress>> &progress,
-                                      std::vector<DomainSetupTimings> *timings)
+    Domain::Domain(PendingSetup setup, std::string name, PreparedDomainGeometry geometry, const TimeSettings &time,
+                   Diagnostics::SetupProgress progress, std::shared_ptr<RankExecution> rank)
+        : _problem(std::move(name), std::move(geometry), setup.inputs.settings, time,
+                   std::move(setup.resources.equation), progress, rank ? rank->PayloadWorker(setup.inputs.settings.execution) : nullptr),
+          _state(_problem, setup.inputs.settings, setup.resources.workers,
+                 setup.inputs.initialConservative, progress),
+          _execution(_problem, _state, setup.inputs.settings.execution,
+                     std::move(setup.resources.workers), progress, false, std::move(rank)),
+          _timeSettings(time)
     {
+        const auto &settings = _problem.finiteVolume.Settings();
+        _sourceStrang = time.sourceSplitting == "strang" && setup.inputs.settings.equation.source == "chemical";
+        _state.exactReconstructionRollback = time.exactReconstructionRollback;
+        _reactorControls = time.reactor;
+        _positivity = settings.numerics.positivity;
+        _state.accepted.RequireSchema(_problem.equation.Schema());
+        _fluxMeanEpochs.resize(_state.accepted.PhysicalFieldNumber());
+        DNDS_check_throw_info(_problem.finiteVolume.Metrics().Dimension() == settings.mesh.dimension, "Cauchy config/mesh dimension differs");
+        _problem.admissibility.emplace(_problem.finiteVolume.PrepareAdmissibility(_execution.ChemicalWorkers()));
+    }
+
+    std::vector<std::unique_ptr<Domain>> DomainInitialization::Build(
+        const SimulationConfig &config, const DomainPlacement &placement, const std::shared_ptr<RankExecution> &rank,
+        std::vector<std::optional<PreparedDomainGeometry>> sources,
+        const std::vector<std::optional<Diagnostics::SetupProgress>> &progress,
+        std::vector<DomainSetupTimings> *timings)
+    {
+        const auto control = placement.ControlContext();
+        const auto members = placement.LocalDomains();
+        std::vector<std::unique_ptr<Domain>> domains;
+        std::vector<std::optional<Domain::PendingSetup>> prepared;
         std::vector<Input> local;
         std::vector<index> membership;
         bool gauges = false;
-        for (const auto &definition : config.Domains())
-        {
-            membership.push_back(index(definition.placement.ranks.size()));
-            gauges |= MayNeedDatum(definition.settings);
-        }
-        for (auto id : placement.LocalDomains())
-            local.push_back({size_t(id), *domains.at(id), progress.empty() ? Diagnostics::SetupProgress{} : progress.at(id).value(),
-                             timings ? &timings->at(id).domainSetup : nullptr});
-        Complete(placement.ControlContext(), rank, local, membership, gauges,
-                 config.Domains().front().settings.execution.nonlinearReduction == "nccl");
+        auto observer = [&](index id)
+        { return progress.empty() ? Diagnostics::SetupProgress{} : progress.at(id).value(); };
+        MPI::LocalStage(MPIInfo(control->Communicator()), [&]
+                        {
+            const auto n=config.Domains().size();
+            DNDS_check_throw_info(rank && n==sources.size() && (!timings || timings->size()==n) &&
+                                  (progress.empty() || progress.size()==n),"invalid domain construction slots");
+            domains.resize(n);
+            prepared.resize(n);
+            local.reserve(members.size());
+            for (const auto &definition:config.Domains())
+            {
+                membership.push_back(index(definition.placement.ranks.size()));
+                gauges|=MayNeedDatum(definition.settings);
+            }
+            for(auto id:members)
+            {
+                const auto started=MPI_Wtime();
+                const auto &domain=config.Domains()[id];
+                if(!progress.empty()) DNDS_check_throw_info(progress[id],"missing domain setup observer");
+                prepared[id].emplace(Domain::PendingSetup::Resolve(domain.placement.name,domain.settings,sources[id].value()));
+                if(timings) timings->at(id).domainSetup=MPI_Wtime()-started;
+            } }, "another rank rejected domain physics or initial data");
+        // The FV and linear setup providers retain group-specific plans.
+        // Their construction must finish before the initial gauge reduction.
+        Geom::Setup::PrepareGroups(control, members, [&](index id)
+                                   {
+            const auto started=MPI_Wtime();
+            domains[id].reset(new Domain(std::move(prepared[id].value()),config.Domains()[id].placement.name,
+                                  std::move(sources[id].value()),config.Time(),observer(id),rank));
+            if(timings) timings->at(id).domainSetup+=MPI_Wtime()-started; }, "domain setup failed on another rank");
+        prepared.clear();
+        MPI::LocalStage(MPIInfo(control->Communicator()), [&]
+                        {
+            for(auto id:members)
+                local.push_back({size_t(id),*domains[id],observer(id),timings ? &timings->at(id).domainSetup : nullptr}); });
+        Complete(control, *rank, local, membership, gauges, config.Domains().front().settings.execution.nonlinearReduction == "nccl");
+        return domains;
     }
 
     void DomainInitialization::Complete(const std::shared_ptr<Runtime::CommunicationContext> &control, RankExecution &rank,

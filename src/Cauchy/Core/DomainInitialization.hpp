@@ -35,13 +35,13 @@ namespace DNDS::Cauchy
         /// gauge and all time controls on its provider group.
         static void Rebind(Domain &, const DomainSettings &);
         static void Standalone(Domain &, const Diagnostics::SetupProgress &);
-        /// Called only on the members of this domain. The result stays
-        /// private to the candidate set until Finish returns successfully.
-        static std::unique_ptr<Domain> Prepare(const DomainConfig &, PreparedDomainGeometry, const TimeSettings &,
-                                               Diagnostics::SetupProgress, std::shared_ptr<RankExecution>);
-        static void Finish(const SimulationConfig &, const DomainPlacement &, RankExecution &,
-                           const std::vector<std::unique_ptr<Domain>> &,
-                           const std::vector<std::optional<Diagnostics::SetupProgress>> & = {},
-                           std::vector<DomainSetupTimings> *timings = nullptr);
+        /// Joint initial and replacement construction. Resolve physical
+        /// inputs on each rank before admitting any mesh provider. Keep all
+        /// candidates private until initial means and bindings are accepted.
+        static std::vector<std::unique_ptr<Domain>> Build(
+            const SimulationConfig &, const DomainPlacement &, const std::shared_ptr<RankExecution> &,
+            std::vector<std::optional<PreparedDomainGeometry>> sources,
+            const std::vector<std::optional<Diagnostics::SetupProgress>> &progress = {},
+            std::vector<DomainSetupTimings> *timings = nullptr);
     };
 }

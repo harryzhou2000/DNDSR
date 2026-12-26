@@ -143,27 +143,36 @@ namespace DNDS::Cauchy
                 for(auto id:members)
                     if(inputs[id]) sources[id].emplace(std::move(meshes[id])); });
         }
-        if (factory || std::any_of(_config.Domains().begin(), _config.Domains().end(),
-                                   [](const auto &d)
-                                   { return d.settings.mesh.kind != "unstructured"; }))
-            Geom::Setup::PrepareGroups(control, providers, [&](index iDomain)
+        if (factory)
+            Geom::Setup::PrepareGroups(control, providers, [&](index id)
                                        {
-                const auto &domain=_config.Domains()[iDomain];
-                const MPIInfo mpi(_placement.Context(iDomain)->Communicator());
+                const MPIInfo mpi(_placement.Context(id)->Communicator());
                 const real started=MPI_Wtime();
-                if(factory)
+                OMP::set_full_parallel_OMP();
+                sources[id].emplace(factory(id,_config.Domains()[id],mpi));
+                _setupTimings[id].meshIngress=MPI_Wtime()-started; }, "another rank rejected the domain factory");
+        else if (std::any_of(_config.Domains().begin(), _config.Domains().end(), [](const auto &d)
+                             { return d.settings.mesh.kind != "unstructured"; }))
+        {
+            std::optional<DomainConfig> posed;
+            std::vector<std::optional<DomainMeshInput>> trees;
+            MPI::LocalStage(control, [&]
+                            {
+                trees.resize(_domains.size());
+                for(auto id:providers)
                 {
-                    OMP::set_full_parallel_OMP();
-                    sources[iDomain].emplace(factory(iDomain,domain,mpi));
-                    _setupTimings[iDomain].meshIngress=MPI_Wtime()-started;
-                    return;
-                }
-                std::optional<DomainConfig> posed;
-                if(_config.TreeOverset() && domain.placement.name==_config.TreeOverset()->background)
-                    _placement.Context(iDomain)->LocalStage([&]{
-                        posed.emplace(domain).settings.mesh.cartesian=InitialBackgroundSizing(_config,iDomain,_time); });
-                sources[iDomain].emplace(ReadCartesianDomain(posed?*posed:domain,_placement.Context(iDomain),
-                    _setupTimings[iDomain],*progressByDomain[iDomain])); }, "another rank rejected the domain input");
+                    const auto &domain=_config.Domains()[id];
+                    const bool background=_config.TreeOverset() && domain.placement.name==_config.TreeOverset()->background;
+                    if(background)
+                        posed.emplace(domain).settings.mesh.cartesian=InitialBackgroundSizing(_config,id,_time);
+                    trees[id].emplace(DomainMeshInput{background?*posed:domain,_placement.Context(id),_setupTimings[id],*progressByDomain[id]});
+                } });
+            auto loaded = ReadCartesianDomains(_placement.ControlContext(), trees);
+            MPI::LocalStage(control, [&]
+                            {
+                for(auto id:providers)
+                    sources[id].emplace(std::move(loaded[id].value())); });
+        }
 
         // One admission boundary across all returned local results. Do not
         // let a failed geometry enter another provider on just some ranks.
@@ -192,15 +201,7 @@ namespace DNDS::Cauchy
                                                    !checkpoint || domain.settings.mesh.repartition); }, "another rank rejected immersed wall initialization");
         complete.clear();
         auto volume = PrepareStaticTreeOverset(_config, _placement, sources, _overset, _tree, checkpoint ? checkpoint->resume.get() : nullptr);
-        Geom::Setup::PrepareGroups(_placement.ControlContext(), members, [&](index iDomain)
-                                   {
-            const auto &domain = _config.Domains()[iDomain];
-            auto &geometry = *sources[iDomain];
-            auto &progress = *progressByDomain[iDomain];
-            const real domainStarted = MPI_Wtime();
-            _domains[iDomain]=DomainInitialization::Prepare(domain,std::move(geometry),_config.Time(),progress,_rank);
-            _setupTimings[iDomain].domainSetup = MPI_Wtime() - domainStarted; }, "domain setup failed on another rank");
-        DomainInitialization::Finish(_config, _placement, *_rank, _domains, progressByDomain, &_setupTimings);
+        _domains = DomainInitialization::Build(_config, _placement, _rank, std::move(sources), progressByDomain, &_setupTimings);
         if (_awaitingOversetRestart || _awaitingImmersedRestart)
             for (auto id : members)
                 _domains[id]->_state.time = _domains[id]->_state.trialTime = _time;
