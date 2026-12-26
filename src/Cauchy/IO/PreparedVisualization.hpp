@@ -31,7 +31,7 @@ namespace DNDS::Cauchy
     class PreparedVisualization
     {
         friend class FiniteVolume;
-        friend class Domain;
+        friend class HistoryBatch;
         void AttachStatistics(StatisticsFrame);
 
         struct Data;

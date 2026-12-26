@@ -483,19 +483,16 @@ namespace DNDS::Cauchy
         if (!settings.enabled)
             return;
         settings.Validate(_timeSettings.steady);
-        const auto boundary = settings.boundary ? fv.StatisticsBoundary() : nullptr;
+        const auto boundary = settings.boundary ? fv.PrepareBoundaryObservation() : nullptr;
         MPI::LocalStage(MPIInfo(fv.Metrics().Communicator()), [&]
                         { _statistics = std::make_shared<TemporalStatistics>(fv, _state.accepted.ComponentNumber(), boundary); });
     }
 
     void Domain::RecordStatistics(real previousTime)
     {
+        DNDS_check_throw_info(_statistics, "statistics sample requested without an active recorder");
         const auto &fv = _problem.finiteVolume;
         DNDS_check_throw_info(fv.PreparedGeometry().IsCurrent(), "statistics require fixed mesh topology and hole mask");
-        const auto &settings = fv.Settings().statistics;
-        if (settings.boundary &&
-            std::min(_state.time, settings.endTime.value_or(_state.time)) > std::max(previousTime, settings.startTime))
-            EnsureEndpointFlux();
         const auto origin = fv.Settings().statistics.boundary ? VisualizationFluxOrigin(false) : std::nullopt;
         _statistics->Record(previousTime, _state.time, _state.epoch.acceptedStep, origin,
                             [&](OutputStaging &staging, auto &fields, auto &flux)

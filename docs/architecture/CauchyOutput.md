@@ -103,23 +103,29 @@ Both are negative outward flux densities averaged over the RHS quadrature.
 Tangential projection precedes averaging, including on curved faces.
 In ACM the pressure component carries the continuity flux.
 
-At accepted physical steps and steady updates the domain checks whether the
-last evaluation still represents the committed means, spatial publication,
-boundary time and incoming interface data. Every rank must agree. An
+At accepted physical steps and steady updates, `HistoryBatch` combines the
+requests from force and flux history, scheduled visualization and the
+statistics window. Each rank checks whether the last evaluation still
+represents the committed means, spatial publication, boundary time and
+incoming interface data. One packed decision carries a stale flag and a
+warm-reconstruction flag per domain. Nonmembers contribute zeros. An
 implicit endpoint often qualifies. SSPRK3's last stage is at the midpoint
 and requires a fresh evaluation. A restart, rollback, changed state or new
 interface packet can also invalidate the observation.
 
-When needed, the first consumer refreshes the face flux on the accepted
-means using idle trial and step-start storage. This can cost a halo
-exchange, gradient preparation and a face pass including interior faces.
+If any member reports a stale slot, all members of that slot refresh the
+face flux on the accepted means using idle trial and step-start storage.
+`SpatialBatch` prepares the required halos for all stale slots together.
+This can cost multiple dependent exchanges, gradient preparation and a
+face pass including interior faces. The consumers share this work.
 Finalized VR modes stay fixed. If only a warm guess is available it is
 finalized in temporary storage with zero sweeps. The observation skips
 volume sources, time integration and nonlinear corrections. The solver
 retains its means, reconstruction, limiter history and last residual.
 Force-only requests do not require a full facial-flux allocation.
-Repeated requests for the same publication share the result. Internal
-visualizations retain the current stage semantics.
+The driver measures step time before this observation. Live and final
+snapshots are separate observation events and may reuse the published
+result. Internal visualizations retain the current stage semantics.
 
 Boundary VTKHDF `FieldData` records `flux_evaluation_time`, `flux_trial`,
 `flux_stage`, `flux_coupled_stage` and `flux_iteration`. An iteration
@@ -222,9 +228,10 @@ For a surface heating study, set `volume` to `false`. The recorder then skips
 volume field evaluation, device-to-host cell transfers and cell moment storage.
 Its volume clock stays at zero and the returned cell field list is empty.
 Face statistics use ordinary time weighting regardless of the `weighting`
-setting. The recorder requests the required fluxes even when
-`output.boundaryFacialFluxes` is off. Instantaneous visualization fields
-remain available.
+setting. A window that overlaps the accepted step contributes its boundary
+request even when `output.boundaryFacialFluxes` is off. The recorder
+accumulates local values from the prepared sample. Direct callers of
+`Simulation::Advance` receive updated statistics on return.
 
 The recorder takes one right-endpoint sample per accepted step. It excludes
 rejected attempts, nonlinear corrections and intermediate stages. Only the

@@ -55,6 +55,7 @@ namespace DNDS::Cauchy
                 dt = adjusted.dt;
                 exactTarget = adjusted.exactTime;
             }
+            const real previousTime = simulation.Time();
             int retries = 0;
             for (;;)
             {
@@ -63,7 +64,7 @@ namespace DNDS::Cauchy
                     time.steady
                         ? simulation.Time()
                         : exactTarget.value_or(simulation.Time() + dt));
-                const auto result = simulation.Advance(dt, exactTarget);
+                const auto result = simulation.AdvanceState(dt, exactTarget);
                 outputs.FlushPending();
                 if (result.interrupted)
                 {
@@ -93,7 +94,7 @@ namespace DNDS::Cauchy
                 simulation.Step() % uint64_t(output.consoleInterval) == 0;
             reached = outputs.CompleteAcceptedStep(
                           time.steady ? 0 : dt, retries, limits,
-                          time.positivity.enabled, printStep) ||
+                          time.positivity.enabled, printStep, previousTime) ||
                       reached;
             if (reached)
                 break;

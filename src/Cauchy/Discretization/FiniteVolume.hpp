@@ -992,7 +992,8 @@ namespace DNDS::Cauchy
 
     private:
         friend class Domain;
-        std::shared_ptr<const BoundaryOutputGeometry> StatisticsBoundary() const;
+        friend class HistoryBatch;
+        std::shared_ptr<const BoundaryOutputGeometry> PrepareBoundaryObservation() const;
         /// A null cell destination skips volume evaluation and transfer, including on CUDA.
         void CaptureHostFields(const EquationDofs &, const Workspace &, bool capture,
                                const std::optional<Physics::Chemistry::ChemicalWorkerPool> &,
@@ -1001,12 +1002,15 @@ namespace DNDS::Cauchy
         OptionalRef<const EquationDofs> LastSpatialResidual(const Workspace &) const;
         std::optional<real> LastBoundaryFluxTime(const Workspace &) const;
         void InvalidateSpatialObservation(Workspace &) const;
-        /// Pack the observation and stage immutable host fields on the supplied lane.
-        PreparedVisualization PackVisualization(const EquationDofs &, const ReconstructionState &, const Workspace &,
-                                                real time, int hdfDeflateLevel,
-                                                const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                                                Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
-                                                std::optional<BoundaryFluxOrigin> origin = {}) const;
+        /// Local compatibility and packing. The controller prepares the
+        /// boundary geometry and agrees on flux availability before packing.
+        bool HasVisualizationFlux(const EquationDofs &, const Workspace &, real time,
+                                  const std::optional<BoundaryFluxOrigin> &) const;
+        PreparedVisualization PackLocalVisualization(const EquationDofs &, const ReconstructionState &, const Workspace &,
+                                                     real time, int hdfDeflateLevel,
+                                                     const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
+                                                     Runtime::EagerEngine &, const Runtime::ExecutionStream &, OutputStaging &,
+                                                     bool capture, std::optional<BoundaryFluxOrigin> origin) const;
 
     public:
         /// Complete numerical observation before returning immutable host file

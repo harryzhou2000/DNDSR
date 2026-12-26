@@ -35,6 +35,7 @@ namespace DNDS::Cauchy
         friend class HistoryBatch;
         friend class PhysicalStepCoordinator;
         std::shared_ptr<TemporalStatistics> _statistics;
+        /// Record locally after the controller has refreshed any required boundary traces.
         void RecordStatistics(real previousTime);
         void InitializeStatistics();
         void InheritAcceptedControls(const Domain &source);
@@ -46,7 +47,6 @@ namespace DNDS::Cauchy
         PreparedCheckpoint CaptureInternalCheckpoint(std::shared_ptr<Runtime::CommunicationContext>,
                                                      const NonlinearSolveState &, bool detach, bool exact, OutputStaging &staging) const;
         PreparedVisualization CaptureInternalVisualization(int hdfDeflateLevel, OutputStaging &);
-        PreparedVisualization CaptureVisualization(int hdfDeflateLevel, OutputStaging &);
         DomainProblem _problem;
         DomainState _state;
         DomainExecution _execution;
@@ -111,7 +111,6 @@ namespace DNDS::Cauchy
         StepResult FinishStageState();
         void ChemicalHalfStep(const EquationDofs &input, EquationDofs &output, real dt);
         [[nodiscard]] StepResult FinishChemicalStep();
-        void PublishTrial(real time, StateEpoch epoch);
         void PrepareImplicit(const DomainSettings &settings, const TimeSettings &time, int groupRank);
         DomainStageGroup DescribeStage();
         void SeedStage(const DomainStageGroup &);

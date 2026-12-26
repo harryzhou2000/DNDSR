@@ -443,29 +443,6 @@ namespace DNDS::Cauchy
         }
         return {};
     }
-    void Domain::CommitStep()
-    {
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      { DNDS_check_throw_info(_state.trialReady && (!_state.timeStepper || _state.timeStepper->HasPendingTrial()), "no prepared Cauchy candidate"); });
-        auto epoch = _state.trialEpoch;
-        ++epoch.acceptedStep;
-        epoch.stage = 0;
-        epoch.coupledStage = 0;
-        const real previousTime = _state.time;
-        PublishTrial(_state.trialTime, epoch);
-        if (_state.timeStepper)
-        {
-            _state.timeStepper->Commit();
-            if (_sourceStrang)
-                _state.timeStepper->ResetHistory();
-        }
-        _state.lastAcceptedDt = _state.trialDt;
-        PublishFluxOrigin(true);
-        _stepClaim.reset();
-        if (_statistics)
-            _problem.finiteVolume.Reductions().LocalStage([&]
-                                                          { RecordStatistics(previousTime); });
-    }
     void Domain::CommitReserved(EquationDofs::WriteScope &destination, EquationDofs::ReadScope &source)
     {
         // Simulation reserved every domain's destination/source and agreed
@@ -488,37 +465,6 @@ namespace DNDS::Cauchy
         _state.lastAcceptedDt = _state.trialDt;
         PublishFluxOrigin(true);
         _stepClaim.reset();
-    }
-    void Domain::PublishTrial(real time, StateEpoch epoch)
-    {
-        // Agree local immediate-access availability before any accepted values
-        // change. A retained debug/Python view must not allow a partial commit
-        // on only the other ranks. Keep this lease through the actual copy.
-        std::optional<EquationDofs::WriteScope> destination;
-        std::optional<EquationDofs::ReadScope> source;
-        _execution.Synchronize();
-        try
-        {
-            _problem.finiteVolume.Reductions().LocalStage([&]
-                                                          { destination.emplace(_state.accepted.WriteOwned(_execution.ComputeStream().Context()));
-                              source.emplace(_state.trial.ReadOwned(_execution.ComputeStream().Context())); });
-        }
-        catch (...)
-        {
-            MPI::AbortIfSolverFailure("Cauchy domain operation failed");
-            // Successful ranks acquired but never used their destination.
-            // Cancel before unwinding; a normal exceptional write destructor
-            // deliberately poisons possibly partial writes.
-            if (destination)
-                destination->CancelUnmodified();
-            throw;
-        }
-        EquationDofOperations::CopyReserved(_execution.Engine(), _execution.ComputeStream(),
-                                            _state.accepted, _state.trial, *destination, *source);
-        _state.time = time;
-        _state.epoch = epoch;
-        _state.trialReady = false;
-        _state.restoreReconstruction = false;
     }
     const EquationDofs &Domain::Residual()
     {
@@ -635,7 +581,7 @@ namespace DNDS::Cauchy
     {
         PrepareEndpointOutput();
         OutputStaging staging;
-        return CaptureVisualization(hdfDeflateLevel, staging);
+        return HistoryBatch::CaptureSingle(*this, hdfDeflateLevel, staging, false);
     }
     bool Domain::EndpointTraceCurrent() const
     {
@@ -719,16 +665,6 @@ namespace DNDS::Cauchy
             return {};
         return _acceptedFlux;
     }
-    PreparedVisualization Domain::CaptureVisualization(int hdfDeflateLevel, OutputStaging &staging)
-    {
-        auto prepared = _problem.finiteVolume.PackVisualization(_state.accepted, *_state.reconstruction, *_execution.workspace, _state.time,
-                                                                hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
-                                                                _execution.ComputeStream(), staging, VisualizationFluxOrigin(false));
-        if (_statistics && _problem.finiteVolume.Settings().statistics.includeInVisualization)
-            MPI::LocalStage(MPIInfo(Communicator()), [&]
-                            { prepared.AttachStatistics(*ReadStatistics()); });
-        return prepared;
-    }
     void Domain::WriteInternalVisualization(const std::string &prefix, int hdfDeflateLevel)
     {
         OutputStaging staging;
@@ -736,14 +672,7 @@ namespace DNDS::Cauchy
     }
     PreparedVisualization Domain::CaptureInternalVisualization(int hdfDeflateLevel, OutputStaging &staging)
     {
-        _problem.finiteVolume.Reductions().LocalStage([&]
-                                                      { DNDS_check_throw_info(_stepClaim && _state.timeStepper && _state.trialEpoch.trial &&
-                                                                                  (!_problem.finiteVolume.PolynomialReconstruction() || _state.restoreReconstruction) &&
-                                                                                  std::isfinite(_state.progressTime),
-                                                                              "Cauchy internal visualization has no active implicit trial"); });
-        return _problem.finiteVolume.PackVisualization(_state.trial, *_state.reconstruction, *_execution.workspace, _state.progressTime,
-                                                       hdfDeflateLevel, _execution.ChemicalWorkers(), _execution.Engine(),
-                                                       _execution.ComputeStream(), staging, VisualizationFluxOrigin(true));
+        return HistoryBatch::CaptureSingle(*this, hdfDeflateLevel, staging, true);
     }
     DomainStateSnapshot Domain::CaptureStateSnapshot(
         bool includeReconstruction) const

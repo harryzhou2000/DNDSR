@@ -1,4 +1,6 @@
 #include "Cauchy/Core/HistoryBatch.hpp"
+#include "Cauchy/IO/PreparedVisualization.hpp"
+#include "Cauchy/IO/PreparedImmersedWall.hpp"
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
@@ -91,6 +93,42 @@ namespace DNDS::Cauchy
         Prepare(slots, d.Discretization().Reductions(), spatial);
     }
 
+    bool HistoryBatch::NeedsFlux(const Domain &d, real previous)
+    {
+        const auto &settings = d.Discretization().Settings().statistics;
+        return settings.boundary && d._execution.workspace->captureBoundaryFlux &&
+               std::min(d.Time(), settings.endTime.value_or(d.Time())) > std::max(previous, settings.startTime);
+    }
+
+    void HistoryBatch::RecordStatistics(Simulation &simulation, real previous)
+    {
+        const auto &control = simulation._controlReductions;
+        const auto &policy = simulation._config.Output().statistics;
+        // This time window is common to the whole simulation. Idle control
+        // ranks participate even when they have no local volume or faces.
+        if (policy.boundary && std::min(simulation.Time(), policy.endTime.value_or(simulation.Time())) > std::max(previous, policy.startTime))
+        {
+            std::vector<Slot> slots(simulation._domains.size());
+            for (auto i : simulation._placement.LocalDomains())
+            {
+                auto &domain = *simulation._domains[i];
+                slots[i] = Slot(&domain);
+                slots[i].endpoint = NeedsFlux(domain, previous);
+            }
+            Prepare(slots, control, *simulation._spatialBatch);
+        }
+        for (const auto &domain : simulation._domains)
+            if (domain)
+                domain->RecordStatistics(previous);
+    }
+    void HistoryBatch::RecordStatistics(Domain &domain, real previous)
+    {
+        if (NeedsFlux(domain, previous))
+            PrepareSingle(domain);
+        domain.Discretization().Reductions().LocalStage([&]
+                                                        { domain.RecordStatistics(previous); });
+    }
+
     void HistoryBatch::PrepareVisualization(Simulation &simulation)
     {
         std::vector<Slot> slots(simulation._domains.size());
@@ -103,6 +141,66 @@ namespace DNDS::Cauchy
         Prepare(slots, simulation._controlReductions, *simulation._spatialBatch);
     }
 
+    std::vector<std::optional<PreparedVisualization>> HistoryBatch::Capture(
+        const std::vector<Domain *> &domains, const NumericalReductions &control,
+        int deflate, OutputStaging &staging, bool internal)
+    {
+        // Construct file-order geometry only on its owning group. The
+        // provider is cached for the lifetime of each fixed support.
+        for (auto *domain : domains)
+            if (domain)
+                domain->Discretization().PrepareBoundaryObservation();
+
+        std::vector<int> available(domains.size(), 1);
+        std::vector<std::optional<BoundaryFluxOrigin>> origins(domains.size());
+        control.LocalStage([&]
+                           {
+            for(size_t i=0;i<domains.size();++i)
+                if(auto *d=domains[i])
+                {
+                    const auto &s=d->_state;
+                    if(internal)
+                        DNDS_check_throw_info(d->_stepClaim && s.timeStepper && s.trialEpoch.trial &&
+                                            (!d->Discretization().PolynomialReconstruction() || s.restoreReconstruction) &&
+                                            std::isfinite(s.progressTime),"Cauchy internal visualization has no active implicit trial");
+                    origins[i]=d->VisualizationFluxOrigin(internal);
+                    available[i]=d->Discretization().HasVisualizationFlux(internal?s.trial:s.accepted,
+                        *d->_execution.workspace,internal?s.progressTime:s.time,origins[i]);
+                } });
+        control.Reduce<R::Reduction::Min>(SpanView<int>{available.data(), index(available.size())});
+        std::vector<std::optional<PreparedVisualization>> result(domains.size());
+        control.LocalStage([&]
+                           {
+            for(size_t i=0;i<domains.size();++i)
+                if(auto *d=domains[i])
+                {
+                    const auto &s=d->_state;
+                    auto &e=d->_execution;
+                    const auto &fv=d->Discretization();
+                    result[i].emplace(fv.PackLocalVisualization(internal?s.trial:s.accepted,*s.reconstruction,
+                        *e.workspace,internal?s.progressTime:s.time,deflate,e.ChemicalWorkers(),e.Engine(),e.ComputeStream(),
+                        staging,available[i],available[i]?origins[i]:std::nullopt));
+                    if(!internal && d->_statistics && fv.Settings().statistics.includeInVisualization)
+                        result[i]->AttachStatistics(*d->ReadStatistics());
+                } });
+        return result;
+    }
+
+    std::vector<std::optional<PreparedVisualization>> HistoryBatch::CaptureVisualization(
+        Simulation &simulation, int deflate, OutputStaging &staging)
+    {
+        std::vector<Domain *> domains;
+        for (const auto &d : simulation._domains)
+            domains.push_back(d.get());
+        return Capture(domains, simulation._controlReductions, deflate, staging, false);
+    }
+
+    PreparedVisualization HistoryBatch::CaptureSingle(Domain &domain, int deflate, OutputStaging &staging, bool internal)
+    {
+        auto result = Capture({&domain}, domain.Discretization().Reductions(), deflate, staging, internal);
+        return std::move(*result.front());
+    }
+
     std::array<real, 14> HistoryBatch::Single(Domain &domain, const DomainSettings &settings, const std::vector<int> &forceZones)
     {
         std::vector<Slot> slots{Slot(domain, settings, forceZones, nullptr)};
@@ -111,18 +209,26 @@ namespace DNDS::Cauchy
     }
 
     std::vector<HistorySample> HistoryBatch::Accepted(Simulation &sim, const std::vector<int> &zones,
-                                                      const std::vector<std::vector<int>> &fluxZones, bool record, bool bounds)
+                                                      const std::vector<std::vector<int>> &fluxZones, bool record, bool bounds, AcceptedObservation *observation)
     {
         std::vector<Slot> slots(sim._domains.size());
         const std::vector<int> none;
         for (auto i : sim._placement.LocalDomains())
-            slots[i] = Slot(*sim._domains[i], sim._config.Domains()[i].settings, record ? zones : none,
-                            record ? &fluxZones.at(i) : nullptr);
-        return Measure(slots, sim._controlReductions, *sim._spatialBatch, record && bounds);
+        {
+            auto &d = *sim._domains[i];
+            slots[i] = Slot(d, sim._config.Domains()[i].settings, record ? zones : none, record ? &fluxZones.at(i) : nullptr);
+            if (observation)
+            {
+                slots[i].endpoint |= observation->visualization && d._execution.workspace->captureBoundaryFlux;
+                if (observation->statisticsSince)
+                    slots[i].endpoint |= NeedsFlux(d, *observation->statisticsSince);
+            }
+        }
+        return Measure(slots, sim._controlReductions, *sim._spatialBatch, record && bounds, observation);
     }
 
     std::vector<HistorySample> HistoryBatch::Measure(std::vector<Slot> &slots, const NumericalReductions &control,
-                                                     SpatialBatch &spatial, bool bounds)
+                                                     SpatialBatch &spatial, bool bounds, AcceptedObservation *observation)
     {
         // Capture the residual before any flux-only refresh. It belongs to
         // the last spatial evaluation, even for an accepted explicit step.
@@ -137,6 +243,14 @@ namespace DNDS::Cauchy
                 slot.domain->SampleHistory(rows[i], bounds, slot.analytic ? slot.settings : nullptr);
             } });
         Prepare(slots, control, spatial);
+        // All endpoint consumers now see the same trace. Capture IBM sites
+        // first so force history can reuse their integrated loads.
+        if (observation && observation->wallSequence)
+        {
+            DNDS_check_throw_info(slots.size() == 1 && slots.front().domain, "immersed output needs its owning domain");
+            observation->wall = std::make_shared<PreparedImmersedWall>(
+                slots.front().domain->CaptureImmersedWall(false, observation->wallSequence));
+        }
         control.LocalStage([&]
                            {
             for (size_t i = 0; i < slots.size(); ++i)
@@ -145,6 +259,8 @@ namespace DNDS::Cauchy
                     continue;
                 auto &d = *slots[i].domain;
                 auto &row = rows[i];
+                if(observation && observation->statisticsSince)
+                    d.RecordStatistics(*observation->statisticsSince);
                 if (slots[i].fluxes)
                     row.fluxes = d.LocalBoundaryFluxes(*slots[i].fluxes);
                 if (!slots[i].fitted.empty() && (!d._stepClaim || d._execution.workspace->boundaryMomentumCurrent))

@@ -43,6 +43,9 @@ namespace DNDS::Cauchy
         explicit StageCoordinator(Domain &);
         StageCoordinator(const Slots &, const std::unique_ptr<SpatialBatch> &,
                          const NumericalReductions &, MPI_Comm, int root, const TimeSettings &);
+        /// Standalone convenience. Reserve the same leases as Simulation,
+        /// then publish only once readiness has been agreed.
+        static void CommitStandalone(Domain &);
         StepResult Begin(real dt);
         StepResult Explicit();
         StepResult Complete(bool implicit);

@@ -10,6 +10,7 @@
 
 namespace DNDS::Cauchy
 {
+    class RunControl;
     class SpatialBatch;
     class IndependentLinearSystems;
     class InterfaceCoupling;
@@ -55,6 +56,12 @@ namespace DNDS::Cauchy
         };
         Simulation(SimulationConfig config, MPI_Comm comm, const GeometryFactory &factory, GeometryFactoryTag);
         friend class OutputCoordinator;
+        friend int RunSimulation(const SimulationConfig &, const MPIInfo &, real, const std::string &, bool,
+                                 const std::function<void(RunControl &)> &);
+        /// Commit numerical state only. The canonical driver immediately
+        /// observes the accepted interval with all due output consumers.
+        /// The standalone Advance API completes its observation before return.
+        [[nodiscard]] StepResult AdvanceState(real dt, std::optional<real> acceptedTime);
         friend class HistoryBatch;
         SimulationConfig _config;
         DomainPlacement _placement;

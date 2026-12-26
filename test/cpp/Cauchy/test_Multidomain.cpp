@@ -9,6 +9,7 @@
 #include <chrono>
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
+#include "Cauchy/IO/OutputStaging.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "../CFV/ReconstructionFixture.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
@@ -1032,7 +1033,7 @@ TEST_CASE("Accepted history refreshes an entire stale slot and ignores logical n
         return;
     for (bool split : {false, true})
     {
-        std::optional<std::pair<int, int>> counts;
+        std::optional<std::pair<int, int>> counts, stepCounts, captureCounts;
         for (int width : {2, 4})
         {
             CAPTURE(split);
@@ -1052,10 +1053,19 @@ TEST_CASE("Accepted history refreshes an entire stale slot and ignores logical n
             }
             C::Json input{
                 {"domains", domains}, {"time", {{"method", "ssprk3"}}}, {"defaults", {{"mesh", {{"dimension", 3}}}, {"boundaries", {{"7", {{"kind", "extrapolate"}}}}}, {"initialPrimitive", {1., .2, .1, .05, 1.}}, {"numerics", {{"reconstruction", "gradient"}, {"flux", "rusanov"}}}}}, {"output", {{"boundaryFacialFluxes", true}}}};
+            input["output"]["statistics"] = {{"enabled", true}, {"method", "cumulative"}};
             const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
             C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &group)
                               { return CFVTest::CartesianHexes(group, 3); });
-            REQUIRE(run.Advance(.0001).accepted);
+            blockingNormVotes = postedNormVotes = 0;
+            countingNorms = true;
+            const auto result = run.Advance(.0001);
+            countingNorms = false;
+            REQUIRE(result.accepted);
+            const auto stepCalls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+            if (!stepCounts)
+                stepCounts = stepCalls;
+            CHECK(stepCalls == *stepCounts);
             const std::vector<std::vector<int>> zones(size_t(width), std::vector<int>{7});
             const auto before = C::HistoryBatch::Accepted(run, {}, zones, true, true);
             // No ranks except zero write. Only even-numbered groups refresh.
@@ -1068,14 +1078,26 @@ TEST_CASE("Accepted history refreshes an entire stale slot and ignores logical n
                 }
             blockingNormVotes = postedNormVotes = 0;
             countingNorms = true;
-            const auto after = C::HistoryBatch::Accepted(run, {}, zones, true, true);
+            C::AcceptedObservation observation;
+            observation.visualization = true;
+            const auto after = C::HistoryBatch::Accepted(run, {}, zones, true, true, &observation);
             countingNorms = false;
             const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
             if (!counts)
                 counts = calls;
             CHECK(calls == *counts);
+            C::OutputStaging staging;
+            blockingNormVotes = postedNormVotes = 0;
+            countingNorms = true;
+            auto snapshots = C::HistoryBatch::CaptureVisualization(run, 0, staging);
+            countingNorms = false;
+            const auto captureCalls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+            if (!captureCounts)
+                captureCounts = captureCalls;
+            CHECK(captureCalls == *captureCounts);
             for (int i = 0; i < width; ++i)
             {
+                CHECK(bool(snapshots[i]) == run.Local(i));
                 CHECK(after[i].member == run.Local(i));
                 if (!run.Local(i))
                 {
@@ -1084,6 +1106,10 @@ TEST_CASE("Accepted history refreshes an entire stale slot and ignores logical n
                     continue;
                 }
                 auto &domain = run.GetDomain(i);
+                const auto statistics = domain.ReadStatistics();
+                REQUIRE(statistics);
+                CHECK(statistics->metadata.at("boundary").at("samples") == 1);
+                CHECK(statistics->metadata.at("lastFluxTime") == run.Time());
                 REQUIRE(before[i].fluxes.size() == 1);
                 REQUIRE(after[i].fluxes.size() == 1);
                 CHECK(after[i].bounds == domain.MeasureStateBounds(false));

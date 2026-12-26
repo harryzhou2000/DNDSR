@@ -47,6 +47,25 @@ flowchart TD
 
 [Simulation](../../src/Cauchy/Core/Simulation.hpp) · [Domain owners](../../src/Cauchy/Core/DomainComponents.hpp) · [Solve resources](../../src/Cauchy/Implicit/NonlinearSolver.cpp).
 
+### Reduction lifetimes
+
+For nonlinear observations, the domain fills `LocalNorm::_partial` on
+the compute device. A `LocalNormSlots` entry points to that local result.
+It carries no communication request. `SpatialBatch` maps each contribution
+to a domain and stage in a reusable `PackedSums` table. The table retains
+the local and global arrays, offsets and provider binding. Presence counts
+distinguish absent members from zero contributions.
+
+`PackedSums::Combine` records the compute prefix and submits one collective
+on the communication lane. CPU MPI creates a pending operation for that
+submission. Runtime retains the source and destination leases and the
+controller progresses the request until completion. The controller waits
+explicitly at the common decision, validates the result and calls
+`LocalNorm::Publish`. Readers consume their own slice before reuse.
+The device providers use their own progress mechanisms behind the same
+binding. Small host decisions can instead reduce temporary spans in place
+and complete before the function returns. They have no persistent request.
+
 ## Step and stage dispatch
 
 ```mermaid

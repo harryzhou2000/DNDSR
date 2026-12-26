@@ -858,7 +858,7 @@ namespace DNDS::Cauchy
 
         bool Record(real dt, index retries,
                     const std::vector<PhysicalStepLimit> &limits,
-                    bool useLimits, bool printConsole, bool forceHistory)
+                    bool useLimits, bool printConsole, bool forceHistory, AcceptedObservation *observation = nullptr)
         {
             int allReached = 1;
             std::optional<MovingStepProgress> motion;
@@ -886,7 +886,7 @@ namespace DNDS::Cauchy
                 const auto &d = simulation.LastImmersedUpdate();
                 motion = MovingStepProgress{d.fluid + d.solid, d.fluid, d.fresh, d.retired, d.refined, d.coarsened, {}};
             }
-            auto samples = HistoryBatch::Accepted(simulation, output.forceZones, boundaryZones, record, output.historyStateBounds);
+            auto samples = HistoryBatch::Accepted(simulation, output.forceZones, boundaryZones, record, output.historyStateBounds, observation);
             MPI::LocalStage(mpi, [&]
                             { Visit([&](index iDomain, Domain &domain)
                                     {
@@ -988,17 +988,23 @@ namespace DNDS::Cauchy
         }
 
         void WriteSnapshot(const std::string &token, bool checkpoint, bool visualization,
-                           std::shared_ptr<const PreparedImmersedWall> wall = {})
+                           AcceptedObservation *observation = nullptr)
         {
-            if (visualization && output.immersedWall && !wall)
-                wall = CaptureWall();
-            if (visualization && !wall && !asynchronous)
-                HistoryBatch::PrepareVisualization(simulation);
+            // Live and final snapshots are independent observation events.
+            // Scheduled snapshots consume the endpoint prepared with history.
+            auto wall = observation ? std::move(observation->wall) : nullptr;
+            if (visualization && !observation)
+            {
+                if (output.immersedWall)
+                    wall = CaptureWall();
+                else
+                    HistoryBatch::PrepareVisualization(simulation);
+            }
             const auto manifest = SnapshotManifest(token, checkpoint, visualization);
             if (asynchronous)
             {
-                asynchronous->Submit(simulation, config, plan, token, checkpoint, visualization,
-                                     checkpoint ? CaptureState() : Json(), manifest, std::move(wall));
+                asynchronous->SubmitPrepared(simulation, config, plan, token, checkpoint, visualization,
+                                             checkpoint ? CaptureState() : Json(), manifest, std::move(wall));
                 return;
             }
             if (checkpoint)
@@ -1006,14 +1012,16 @@ namespace DNDS::Cauchy
                                            output.checkpointReconstruction,
                                            CaptureState());
             if (visualization)
+            {
+                OutputStaging staging;
+                auto snapshots = HistoryBatch::CaptureVisualization(simulation, output.hdfDeflateLevel, staging);
                 Visit([&](index iDomain, Domain &domain)
                       {
                           const auto prefix = plan.VisualizationPrefix(iDomain, token);
-                          OutputStaging staging;
-                          domain.CaptureVisualization(output.hdfDeflateLevel, staging).Write(
-                              prefix, domain.Discretization().Metrics().Communication());
+                          snapshots[iDomain]->Write(prefix,domain.Discretization().Metrics().Communication());
                           if (wall)
                               wall->Write(prefix, domain.Discretization().Metrics().Communication(), ImmersedOutputSettings(output)); });
+            }
             MPI::LocalStage(mpi, [&]
                             {
                 if (mpi.rank != 0)
@@ -1060,7 +1068,7 @@ namespace DNDS::Cauchy
         bool CompleteAcceptedStep(
             real dt, index retries,
             const std::vector<PhysicalStepLimit> &limits, bool useLimits,
-            bool printConsole)
+            bool printConsole, std::optional<real> unobservedSince)
         {
             // Read the existing host boundary only; no new device fence or
             // timing collective. Include retries, exclude following file I/O.
@@ -1094,18 +1102,23 @@ namespace DNDS::Cauchy
             const bool checkpoint = checkpointTimeDue || checkpointStepDue || selected.checkpoint;
             const bool visualization =
                 visualizationTimeDue || visualizationStepDue || selected.visualization;
-            auto wall = visualization && output.immersedWall ? CaptureWall() : nullptr;
+            AcceptedObservation observation;
+            observation.visualization = visualization;
+            if (config.Output().statistics.enabled)
+                observation.statisticsSince = unobservedSince;
+            if (visualization && output.immersedWall)
+                observation.wallSequence = ++wallSequence;
             const bool reached =
                 Record(dt, retries, limits, useLimits,
                        printConsole || (output.consoleInterval > 0 && (checkpoint || visualization)),
-                       false);
+                       false, &observation);
             MaybeReportAllocations();
             if (checkpoint || visualization)
             {
                 const auto token = checkpointTimeDue || visualizationTimeDue
                                        ? OutputPlan::TimeToken(simulation.Time())
                                        : OutputPlan::StepToken(simulation.Step());
-                WriteSnapshot(token, checkpoint, visualization, std::move(wall));
+                WriteSnapshot(token, checkpoint, visualization, &observation);
             }
             return reached;
         }
@@ -1213,10 +1226,10 @@ namespace DNDS::Cauchy
     }
     bool OutputCoordinator::CompleteAcceptedStep(
         real dt, index retries, const std::vector<PhysicalStepLimit> &limits,
-        bool useLimits, bool printConsole)
+        bool useLimits, bool printConsole, std::optional<real> unobservedSince)
     {
         return _data->CompleteAcceptedStep(dt, retries, limits, useLimits,
-                                           printConsole);
+                                           printConsole, unobservedSince);
     }
     RunStop OutputCoordinator::PollStop(bool wallLimitReached)
     {

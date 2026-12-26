@@ -1,9 +1,14 @@
 #pragma once
 
 #include "Cauchy/Discretization/BoundaryFluxIntegral.hpp"
+#include <optional>
+#include <memory>
 
 namespace DNDS::Cauchy
 {
+    class PreparedImmersedWall;
+    class OutputStaging;
+    class PreparedVisualization;
     class Domain;
     class Simulation;
     class SpatialBatch;
@@ -23,14 +28,26 @@ namespace DNDS::Cauchy
         std::array<real, 14> diagnostics{};
     };
 
+    /// One accepted endpoint shared by the requested consumers. A supplied
+    /// interval starts at the preceding accepted time, never a rejected trial.
+    struct AcceptedObservation
+    {
+        bool visualization = false;
+        std::optional<real> statisticsSince;
+        index wallSequence = 0;
+        std::shared_ptr<const PreparedImmersedWall> wall;
+    };
+
     /// Reporting boundary for accepted states and nonlinear observations.
     /// Communication is explicit here. Only compact local results cross
     /// ranks. A rank outside every numerical group still enters each round.
     class HistoryBatch
     {
         struct Slot;
+        static bool NeedsFlux(const Domain &, real previous);
+        static std::vector<std::optional<PreparedVisualization>> Capture(const std::vector<Domain *> &, const NumericalReductions &, int, OutputStaging &, bool internal);
         static void Prepare(std::vector<Slot> &, const NumericalReductions &, SpatialBatch &);
-        static std::vector<HistorySample> Measure(std::vector<Slot> &, const NumericalReductions &, SpatialBatch &, bool bounds);
+        static std::vector<HistorySample> Measure(std::vector<Slot> &, const NumericalReductions &, SpatialBatch &, bool bounds, AcceptedObservation *observation = nullptr);
 
     public:
         /// Called after all requested local measurements. The shape round
@@ -38,8 +55,16 @@ namespace DNDS::Cauchy
         static void Combine(std::vector<HistorySample> &, const NumericalReductions &, bool accepted);
         static std::vector<HistorySample> Accepted(Simulation &, const std::vector<int> &forceZones,
                                                    const std::vector<std::vector<int>> &fluxZones,
-                                                   bool record, bool bounds);
+                                                   bool record, bool bounds, AcceptedObservation *observation = nullptr);
         static void PrepareVisualization(Simulation &);
+        /// Observation is a controller phase. Only endpoint freshness and
+        /// trace provenance require agreement. Running moments are local.
+        static void RecordStatistics(Simulation &, real previous);
+        static void RecordStatistics(Domain &, real previous);
+        /// Capture all accepted slots before invoking any file writer.
+        /// Synchronous and asynchronous output share this preparation.
+        static std::vector<std::optional<PreparedVisualization>> CaptureVisualization(Simulation &, int, OutputStaging &);
+        static PreparedVisualization CaptureSingle(Domain &, int, OutputStaging &, bool internal);
         /// Standalone one-domain entry points use the same schedule.
         static void PrepareSingle(Domain &);
         static std::array<real, 14> Single(Domain &, const DomainSettings &, const std::vector<int> &);

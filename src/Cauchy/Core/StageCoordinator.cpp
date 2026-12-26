@@ -1,5 +1,6 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
 #include "Cauchy/Core/StageCoordinator.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
@@ -255,6 +256,22 @@ namespace DNDS::Cauchy
                        SolveNonlinearGroup(group);
                        return false; });
     }
+
+    void StageCoordinator::CommitStandalone(Domain &domain)
+    {
+        const auto &control = domain.Discretization().Reductions();
+        const real previous = domain.Time();
+        {
+            std::optional<Domain::CandidateReservation> reservation;
+            control.LocalStage([&]
+                               { reservation.emplace(domain.ReserveCandidate()); });
+            domain.CommitCandidate(*reservation);
+        }
+        if (domain._statistics)
+            HistoryBatch::RecordStatistics(domain, previous);
+    }
+
+    void Domain::CommitStep() { StageCoordinator::CommitStandalone(*this); }
 
     StepResult Domain::PrepareStep(real dt)
     {

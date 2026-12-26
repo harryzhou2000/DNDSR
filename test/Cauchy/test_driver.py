@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import h5py
+import numpy as np
 import pytest
 from mpi4py import MPI
 
@@ -57,3 +59,38 @@ def test_configured_run_and_resume(tmp_path):
         assert second["time"] == pytest.approx(4e-5)
     finally:
         group.Free()
+
+
+@pytest.mark.mpi
+def test_accepted_boundary_snapshot_and_average_share_a_sample(tmp_path):
+    """SSPRK3 has a stale last stage. Both consumers need the endpoint."""
+    group = MPI.COMM_WORLD
+    mpi = DNDS.MPIInfo(group.handle)
+    folder = Path(group.bcast(str(tmp_path) if group.rank == 0 else None))
+    mesh = Path(__file__).resolve().parents[2] / "data/mesh/UniformSquare_10.cgns"
+    case = {
+        "defaults": {
+            "mesh": {"file": str(mesh), "dimension": 2, "boundaryIds": {"bc-2": 7}},
+            "boundaries": {"7": {"kind": "extrapolate"}},
+            "initialPrimitive": [1, 0.2, 0.1, 0, 1],
+            "numerics": {"reconstruction": "gradient", "flux": "rusanov"},
+        },
+        "domains": [{"name": "first"}, {"name": "second"}],
+        "time": {"method": "ssprk3", "steps": 1, "dt": 1e-5},
+        "output": {
+            "prefix": str(folder / "sample"),
+            "interval": 1, "historyInterval": 1, "boundaryFacialFluxes": True,
+            "statistics": {"enabled": True, "method": "cumulative"},
+            "control": {"enabled": False},
+        },
+    }
+    assert pyCauchy(case, mpi=mpi) == 0
+    for domain in range(2):
+        with h5py.File(folder / f"sample-D{domain}-S1_bnd.vtkhdf", "r") as snapshot:
+            metadata = snapshot["VTKHDF/FieldData"]
+            assert metadata["flux_evaluation_time"][()].item() == pytest.approx(1e-5)
+            cells = snapshot["VTKHDF/CellData"]
+            instantaneous = [key for key in cells if key.startswith("flux_") and key.endswith("_facial")]
+            assert len(instantaneous) == 5
+            for key in instantaneous:
+                np.testing.assert_allclose(cells["mean_" + key][()], cells[key][()], atol=1e-14, rtol=1e-13)

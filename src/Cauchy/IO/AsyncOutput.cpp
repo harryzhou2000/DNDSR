@@ -159,6 +159,12 @@ namespace DNDS::Cauchy
     {
         if (visualization && !wall)
             HistoryBatch::PrepareVisualization(simulation);
+        SubmitPrepared(simulation, config, plan, token, checkpoint, visualization, std::move(outputController), std::move(snapshotManifest), std::move(wall));
+    }
+    void AsyncOutput::SubmitPrepared(Simulation &simulation, const SimulationConfig &config, const OutputPlan &plan,
+                                     const std::string &token, bool checkpoint, bool visualization, Json outputController, Json snapshotManifest,
+                                     std::shared_ptr<const PreparedImmersedWall> wall)
+    {
         _data->queue->Enqueue([&, controller = std::move(outputController), manifest = std::move(snapshotManifest)]() mutable -> OutputQueue::Action
                               {
             // Capacity one retires the preceding write before these slots are reused.
@@ -201,6 +207,9 @@ namespace DNDS::Cauchy
                     batch->domainPaths.push_back({{"name", placement.Group(iDomain).name},
                         {"file", (generation / ("domain" + std::to_string(iDomain) + ".h5")).generic_string()}});
             }
+            std::vector<std::optional<PreparedVisualization>> snapshots;
+            if(visualization)
+                snapshots=HistoryBatch::CaptureVisualization(simulation,config.Output().hdfDeflateLevel,_data->staging);
             for (index iDomain = 0; iDomain < placement.DomainNumber(); ++iDomain)
             {
                 if (!simulation.Local(iDomain)) continue;
@@ -221,7 +230,7 @@ namespace DNDS::Cauchy
                 }
                 if (visualization)
                 {
-                    files.visualization.emplace(domain.CaptureVisualization(config.Output().hdfDeflateLevel, _data->staging));
+                    files.visualization.emplace(std::move(*snapshots[iDomain]));
                     files.visualizationPrefix = plan.VisualizationPrefix(iDomain, token);
                 }
                 batch->domains.push_back(std::move(files));

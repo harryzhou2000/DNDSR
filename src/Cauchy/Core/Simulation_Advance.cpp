@@ -1,5 +1,6 @@
 #include "Cauchy/Core/Simulation.hpp"
 #include "Cauchy/Core/StageCoordinator.hpp"
+#include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Core/ConnectedPressureGauge.hpp"
 #include "Cauchy/Geometry/TreeOversetRuntime.hpp"
 #include "Cauchy/Implicit/RankLinearSystem.hpp"
@@ -64,6 +65,15 @@ namespace DNDS::Cauchy
     }
     StepResult Simulation::Advance(real dt,
                                    std::optional<real> acceptedTime)
+    {
+        const auto previousTime = Time();
+        const auto result = AdvanceState(dt, acceptedTime);
+        if (result && _config.Output().statistics.enabled)
+            HistoryBatch::RecordStatistics(*this, previousTime);
+        return result;
+    }
+
+    StepResult Simulation::AdvanceState(real dt, std::optional<real> acceptedTime)
     {
         const TimelineScope timeline("Cauchy/Step", std::int64_t(_step));
         DNDS_check_throw_info(!_awaitingOversetRestart && !_awaitingImmersedRestart, "read accepted moving geometry fields before stepping");
@@ -397,7 +407,6 @@ namespace DNDS::Cauchy
                 }
                 return result;
             }
-            const real previousTime = _time;
             if (!_config.Time().steady)
             {
                 _time = acceptedTime.value_or(_time + dt);
@@ -408,14 +417,6 @@ namespace DNDS::Cauchy
             ++_step;
             if (immersed)
                 immersed->Commit();
-            if (_config.Output().statistics.enabled)
-            {
-                candidates.clear();
-                // Endpoint flux preparation may exchange halos collectively
-                // on each domain, even for one stale rank.
-                localPhase([&](index, Domain &domain)
-                           { domain.RecordStatistics(previousTime); });
-            }
             return {};
         }
     }

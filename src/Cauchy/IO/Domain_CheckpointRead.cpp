@@ -255,7 +255,7 @@ namespace DNDS::Cauchy
         if (_statistics)
         {
             const auto &fv = _problem.finiteVolume;
-            const auto boundary = fv.Settings().statistics.boundary ? fv.StatisticsBoundary() : nullptr;
+            const auto boundary = fv.Settings().statistics.boundary ? fv.PrepareBoundaryObservation() : nullptr;
             MPI::LocalStage(mpi, [&]
                             {
                 _statistics->Drain();

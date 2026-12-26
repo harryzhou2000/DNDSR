@@ -23,6 +23,11 @@ namespace DNDS::Cauchy
      */
     class AsyncOutput
     {
+        friend class OutputCoordinator;
+        /// Accepted endpoint consumers have already agreed on trace freshness.
+        void SubmitPrepared(Simulation &, const SimulationConfig &, const OutputPlan &, const std::string &token,
+                            bool checkpoint, bool visualization, Json outputController, Json snapshotManifest,
+                            std::shared_ptr<const PreparedImmersedWall> wall);
         struct Data;
         std::unique_ptr<Data> _data;
 

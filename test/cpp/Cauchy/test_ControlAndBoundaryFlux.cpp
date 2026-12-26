@@ -629,15 +629,39 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
 
     const std::string noslipCsv = prefix + "-D0-bc-NoSlip_Wall_Top.csv";
     const std::string slipCsv = prefix + "-D0-bc-Slip_Wall_Bottom.csv";
-    size_t rowsAfterStep1 = 0;
+    // Each accepted BDF1 step emits three nonlinear observations and one
+    // endpoint. Keep both records when the final iterate is the endpoint.
+    const auto checkHistory = [](const std::string &path, int steps, double area)
+    {
+        const auto lines = ReadCsvLines(path);
+        REQUIRE(lines.size() == size_t(2 + 4 * steps));
+        for (int row = 0; row <= 4 * steps; ++row)
+        {
+            std::istringstream input(lines[size_t(row + 1)]);
+            std::string item;
+            std::vector<double> fields;
+            while (std::getline(input, item, ','))
+                fields.push_back(std::stod(item));
+            REQUIRE(fields.size() == 18);
+            const int step = (row + 3) / 4;
+            const int iteration = row % 4;
+            CHECK(fields[0] == step);
+            CHECK(fields[1] == (iteration ? 0 : -1));
+            CHECK(fields[3] == (iteration ? iteration : -1));
+            CHECK(fields[5] == doctest::Approx(step * 0.001));
+            CHECK(fields[8] == (iteration ? 0 : 2));
+            CHECK(fields[9] == doctest::Approx(area));
+            for (size_t j = 10; j < fields.size(); ++j)
+                CHECK(std::isfinite(fields[j]));
+        }
+    };
     if (mpi.rank == 0)
     {
         CHECK(std::filesystem::exists(noslipCsv));
         CHECK(std::filesystem::exists(slipCsv));
         const auto lines = ReadCsvLines(noslipCsv);
-        // Header + initial step-0 residual row (since Residual() ran before OutputCoordinator) + 3 nonlinear iterations
-        CHECK(lines.size() == 5);
-        rowsAfterStep1 = lines.size() - 1;
+        checkHistory(noslipCsv, 1, 5);
+        checkHistory(slipCsv, 1, 1);
         CHECK(lines[0].find("area") != std::string::npos);
         CHECK(lines[0].find("flux_rho") != std::string::npos);
         CHECK(lines[0].find("force_t_x") != std::string::npos);
@@ -674,8 +698,8 @@ TEST_CASE("Per-boundary flux and tangential force CSV matches Euler sign, MPI in
 
     if (mpi.rank == 0)
     {
-        const auto lines = ReadCsvLines(noslipCsv);
-        CHECK(lines.size() == 1 + rowsAfterStep1 + 3);
+        checkHistory(noslipCsv, 2, 5);
+        checkHistory(slipCsv, 2, 1);
     }
     RemoveDir(dir);
 }

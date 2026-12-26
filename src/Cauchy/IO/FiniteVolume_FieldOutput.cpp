@@ -169,10 +169,16 @@ namespace DNDS::Cauchy
 #endif
                         });
         OutputStaging staging;
-        return PackVisualization(state, reconstruction, workspace, time, hdfDeflateLevel, workers, engine, stream, staging);
+        const MPIInfo mpi(Metrics().Communicator());
+        PrepareBoundaryObservation();
+        const bool capture = MPI::AllreduceValue<MPI::Reduction::Min>(int(HasVisualizationFlux(state, workspace, time, {})), mpi.comm);
+        std::optional<PreparedVisualization> result;
+        MPI::LocalStage(mpi, [&]
+                        { result.emplace(PackLocalVisualization(state, reconstruction, workspace, time, hdfDeflateLevel, workers, engine, stream, staging, capture, {})); });
+        return std::move(*result);
     }
 
-    std::shared_ptr<const BoundaryOutputGeometry> FiniteVolume::StatisticsBoundary() const
+    std::shared_ptr<const BoundaryOutputGeometry> FiniteVolume::PrepareBoundaryObservation() const
     {
         return _data->PrepareBoundaryOutput();
     }
@@ -229,46 +235,46 @@ namespace DNDS::Cauchy
             *boundaryFluxes = staging.HostValues(*boundaryFluxes, stream.Context(), "boundaryFlux");
     }
 
-    PreparedVisualization FiniteVolume::PackVisualization(const EquationDofs &state, const ReconstructionState &reconstruction,
-                                                          const Workspace &workspace, real time, int hdfDeflateLevel,
-                                                          const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
-                                                          R::EagerEngine &engine, const R::ExecutionStream &stream, OutputStaging &staging,
-                                                          std::optional<BoundaryFluxOrigin> origin) const
+    bool FiniteVolume::HasVisualizationFlux(const EquationDofs &state, const Workspace &workspace, real time,
+                                            const std::optional<BoundaryFluxOrigin> &origin) const
     {
-        const MPIInfo mpi(Metrics().Communicator());
-        const auto &equation = _data->equation;
-        auto boundary = _data->PrepareBoundaryOutput();
-        std::vector<std::string> names, fluxNames;
-
-        std::optional<R::Array<real>> boundaryFluxes;
         const auto observed = LastBoundaryFluxTime(workspace);
-        const bool compatible = observed && (origin ? origin->evaluationTime == *observed
-                                                    : workspace.rhsState->Current(state, workspace.incoming, time));
-        const bool capture = MPI::AllreduceValue<MPI::Reduction::Min>(int(compatible), mpi.comm) != 0;
-        R::Array<real> hostFields;
-        MPI::LocalStage(mpi, [&]
-                        {
-            ValidateWorkspace(state, workspace);
-            DNDS_check_throw_info(reconstruction.owner == _data, "foreign output reconstruction state");
-            DNDS_check_throw_info(hdfDeflateLevel >= 0 && hdfDeflateLevel <= 9, "VTKHDF compression level must be in [0,9]");
-            for (const auto &block : state.Schema().blocks)
-                for (const auto &component : block.components)
-                {
-                    names.push_back(component.name);
-                    if (capture)
-                        fluxNames.push_back("flux_" + component.name + "_facial");
-                }
-            if (!equation.IsACM())
-                for (const auto *name : {"p", "T", "u", "v", "w", "Mach"})
-                    names.push_back(name);
-            if (equation.HasMixture())
-                for (const auto &name : equation.Mixture().SpeciesNames())
-                    names.push_back("Y:" + name);
-            auto sorted = names;
-            std::sort(sorted.begin(), sorted.end());
-            DNDS_check_throw_info(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "ambiguous equation output field names");
+        return observed && (origin ? origin->evaluationTime == *observed : workspace.rhsState->Current(state, workspace.incoming, time));
+    }
 
-            CaptureHostFields(state, workspace, capture, workers, engine, stream, staging, &hostFields, boundaryFluxes); });
+    PreparedVisualization FiniteVolume::PackLocalVisualization(const EquationDofs &state, const ReconstructionState &reconstruction,
+                                                               const Workspace &workspace, real time, int hdfDeflateLevel,
+                                                               const std::optional<Physics::Chemistry::ChemicalWorkerPool> &workers,
+                                                               R::EagerEngine &engine, const R::ExecutionStream &stream, OutputStaging &staging,
+                                                               bool capture, std::optional<BoundaryFluxOrigin> origin) const
+    {
+        const auto &equation = _data->equation;
+        auto boundary = _data->boundaryOutputGeometry;
+        DNDS_check_throw_info(boundary, "visualization requires prepared boundary geometry");
+        std::vector<std::string> names, fluxNames;
+        std::optional<R::Array<real>> boundaryFluxes;
+        R::Array<real> hostFields;
+        ValidateWorkspace(state, workspace);
+        DNDS_check_throw_info(reconstruction.owner == _data, "foreign output reconstruction state");
+        DNDS_check_throw_info(hdfDeflateLevel >= 0 && hdfDeflateLevel <= 9, "VTKHDF compression level must be in [0,9]");
+        for (const auto &block : state.Schema().blocks)
+            for (const auto &component : block.components)
+            {
+                names.push_back(component.name);
+                if (capture)
+                    fluxNames.push_back("flux_" + component.name + "_facial");
+            }
+        if (!equation.IsACM())
+            for (const auto *name : {"p", "T", "u", "v", "w", "Mach"})
+                names.push_back(name);
+        if (equation.HasMixture())
+            for (const auto &name : equation.Mixture().SpeciesNames())
+                names.push_back("Y:" + name);
+        auto sorted = names;
+        std::sort(sorted.begin(), sorted.end());
+        DNDS_check_throw_info(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "ambiguous equation output field names");
+
+        CaptureHostFields(state, workspace, capture, workers, engine, stream, staging, &hostFields, boundaryFluxes);
         // Programmatic writes can request compression independently of the output configuration.
         auto chunkRows = _data->settings.visualizationChunkSize;
         const bool bitshuffleLZ4 = _data->settings.visualizationBitshuffleLZ4;
