@@ -4,6 +4,7 @@
 #include "DNDS/Runtime/Execution/EagerCopy.hpp"
 #include "DNDS/Runtime/Storage/BufferAlias.hpp"
 #include "DNDS/Runtime/Communication/CollectiveValidation.hpp"
+#include "DNDS/Runtime/Communication/MPIProgress.hpp"
 
 namespace DNDS::Cauchy
 {
@@ -43,15 +44,7 @@ namespace DNDS::Cauchy
                 auto pending = R::TransferBatch::SubmitAfter(*_context, engine, stream, std::move(ready), bindings, failure);
                 try
                 {
-                    bool complete;
-                    do
-                    {
-                        complete = true;
-                        for (auto &operation : pending)
-                            complete = operation.Test() && complete;
-                    } while (!complete);
-                    for (auto &operation : pending)
-                        operation.EnqueueWait(stream);
+                    R::MPIProgress::EnqueueWait(stream, pending);
                 }
                 catch (...)
                 {

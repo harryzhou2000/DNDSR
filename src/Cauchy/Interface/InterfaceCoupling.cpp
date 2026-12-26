@@ -9,6 +9,7 @@
 #include "DNDS/MPI/GroupDescriptions.hpp"
 #include "DNDS/Runtime/Execution/EagerArrayBatch.hpp"
 #include "DNDS/Runtime/Communication/FixedBindingBatch.hpp"
+#include "DNDS/Runtime/Communication/MPIProgress.hpp"
 #include "DNDS/Runtime/Execution/CUDAExecution.hpp"
 #include "Cauchy/Core/NumericalParticipants.hpp"
 #ifdef DNDS_USE_CUDA
@@ -232,20 +233,7 @@ namespace DNDS::Cauchy
 
         void Await(PendingTransfers &pending)
         {
-            if (participants->UsesCUDA() && !participants->Provider())
-            {
-                // FUNNELED MPI must drive all packed sends, even for a link
-                // whose receiver has not yet been visited on this rank.
-                bool ready;
-                do
-                {
-                    ready = true;
-                    for (auto &item : pending)
-                        ready = item.Test() && ready;
-                } while (!ready);
-            }
-            for (const auto &item : pending)
-                item.EnqueueWait(valueLane->compute);
+            R::MPIProgress::EnqueueWait(valueLane->compute, pending);
         }
         void CheckVolumeSamples(const Connection &connection, Connection::StageRoute &route, const EquationDofs &source,
                                 const std::shared_ptr<const AdmissibilityPolicy> &bounds)

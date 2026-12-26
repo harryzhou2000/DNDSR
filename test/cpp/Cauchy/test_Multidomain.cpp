@@ -1,5 +1,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest.h"
+#include "DNDS/Diagnostics/CommunicationAudit.hpp"
 #include "Cauchy/Core/DomainRankGroup.hpp"
 #include "Cauchy/Core/DomainMesh.hpp"
 #include "Cauchy/Core/RankExecution.hpp"
@@ -23,6 +24,9 @@
 #include <unistd.h>
 #include <iostream>
 #include <type_traits>
+#ifdef DNDS_COMMUNICATION_AUDIT
+#    include <thread>
+#endif
 
 namespace C = DNDS::Cauchy;
 namespace R = DNDS::Runtime;
@@ -34,6 +38,18 @@ static_assert(!std::is_copy_constructible_v<R::EagerEngine> && !std::is_copy_ass
 
 namespace
 {
+#ifdef DNDS_COMMUNICATION_AUDIT
+    namespace Audit = DNDS::Diagnostics::CommunicationAudit;
+    std::atomic<unsigned> localReductions{0}, controllerReductions{0};
+    void ObserveReduction() noexcept
+    {
+        const auto origin = Audit::Current();
+        if (origin.owner == Audit::Owner::Local)
+            ++localReductions;
+        else if (origin.owner == Audit::Owner::Controller)
+            ++controllerReductions;
+    }
+#endif
     std::atomic<bool> countingNorms{false};
     std::atomic<int> blockingNormVotes{0}, postedNormVotes{0};
     MPI_Comm scaleControl = MPI_COMM_NULL;
@@ -67,6 +83,9 @@ extern "C" int MPI_Comm_create_group(MPI_Comm comm, MPI_Group group, int tag, MP
 
 extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm)
 {
+#ifdef DNDS_COMMUNICATION_AUDIT
+    ObserveReduction();
+#endif
     if (countingNorms)
         ++blockingNormVotes;
     return PMPI_Allreduce(in, out, count, type, op, comm);
@@ -74,6 +93,9 @@ extern "C" int MPI_Allreduce(const void *in, void *out, int count, MPI_Datatype 
 
 extern "C" int MPI_Iallreduce(const void *in, void *out, int count, MPI_Datatype type, MPI_Op op, MPI_Comm comm, MPI_Request *request)
 {
+#ifdef DNDS_COMMUNICATION_AUDIT
+    ObserveReduction();
+#endif
     if (countingNorms)
         ++postedNormVotes;
     if (comm == scaleControl && count == 1 && type == MPI_INT && op == MPI_MIN && in == MPI_IN_PLACE)
@@ -1438,6 +1460,47 @@ TEST_CASE("Coupled implicit positivity and validation use one schedule across do
         }
 }
 
+TEST_CASE("Combined Jacobi admits each additional halo sweep once")
+{
+    if (mpi.size < 2)
+        return;
+    auto domains = Domains(false);
+    if (mpi.size >= 4)
+    {
+        // Include a CPU participant with no graph rows.
+        domains[0]["ranks"] = {0, 1};
+        domains[1]["ranks"] = {2, 1};
+    }
+    auto measure = [&](int sweeps, const char *preflight)
+    {
+        C::Json input{
+            {"domains", domains}, {"time", {{"method", "bdf1"}}}, {"linearCoupling", "rankLocal"}, {"defaults", {{"initialPrimitive", {1., .1, .2, .03, 1.}}, {"initialProfile", {{"kind", "isentropicVortex"}, {"strength", .2}, {"period", 10}}}, {"execution", {{"checkAccess", true}, {"transferPreflight", preflight}}}, {"numerics", {{"reconstruction", "constant"}, {"flux", "rusanov"}, {"positivity", false}}}, {"implicit", {{"collectiveChecks", true}, {"iterations", 1}, {"minIterations", 1}, {"rejectUnconvergedStages", false}, {"diagonal", "block"}, {"jacobianAction", "assembled"}, {"linear", {{"method", "jacobi"}, {"iterations", sweeps}, {"stopping", "fixedCount"}}}}}}}};
+        const auto config = C::SimulationConfig::ResolveCollective(input, mpi.comm);
+        REQUIRE(config.RankLocalLinear());
+        C::Simulation run(config, mpi.comm, [](I, const auto &, const auto &domainMPI)
+                          { return CauchyTest::PeriodicQuads(domainMPI, 4, 10); });
+        REQUIRE(run.Advance(.0001).accepted);
+        const auto before = run.RankLinearWork();
+        blockingNormVotes = postedNormVotes = 0;
+        countingNorms = true;
+        const auto result = run.Advance(.0001);
+        countingNorms = false;
+        REQUIRE(result.accepted);
+        const auto after = run.RankLinearWork();
+        REQUIRE(after.solves == before.solves + 1);
+        REQUIRE(after.iterations == before.iterations + size_t(sweeps));
+        return std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
+    };
+    // Sweep one starts at zero. Subtract the same local checks and all
+    // non-solver transfers to isolate admission for the second sweep.
+    const auto one = measure(1, "collective");
+    const auto two = measure(2, "collective");
+    const auto localOne = measure(1, "abortOnFailure");
+    const auto localTwo = measure(2, "abortOnFailure");
+    CHECK(two.first - one.first == localTwo.first - localOne.first);
+    CHECK(two.second - one.second == localTwo.second - localOne.second + 1);
+}
+
 TEST_CASE("Independent ACM domains preserve their free pressure references on partial rank groups")
 {
     if (mpi.size < 4)
@@ -1588,6 +1651,76 @@ TEST_CASE("Independent implicit solves keep collective counts fixed across domai
             }
 }
 
+#ifdef DNDS_COMMUNICATION_AUDIT
+TEST_CASE("Communication audit detects local MPI bypass and attributes delayed progress")
+{
+    // Only controller code calls MPI. CPU worker callbacks test propagation
+    // without requiring MPI_THREAD_MULTIPLE.
+    struct Delayed final : R::ExecutionProgress
+    {
+        Audit::Origin seen;
+        int value = 1;
+        MPI_Request request = MPI_REQUEST_NULL;
+        bool Poll() override
+        {
+            if (request == MPI_REQUEST_NULL)
+            {
+                seen = Audit::Current();
+                MPI_Iallreduce(MPI_IN_PLACE, &value, 1, MPI_INT, MPI_SUM, MPI_COMM_SELF, &request);
+            }
+            int done = 0;
+            MPI_Test(&request, &done, MPI_STATUS_IGNORE);
+            return done != 0;
+        }
+    };
+
+    const auto beforeLocal = localReductions.load(), beforeController = controllerReductions.load();
+    R::EagerEngine engine(1);
+    auto lane = engine.CreateCPUStream();
+    auto local = std::make_shared<Delayed>(), previous = std::make_shared<Delayed>();
+    Audit::Origin submitted, worker, accepted;
+    std::thread::id workerThread;
+    {
+        const Audit::Scope phase(Audit::Owner::Local, "test/local");
+        submitted = Audit::Current();
+        {
+            const Audit::Scope nested(Audit::Owner::Controller, "test/nested");
+            int value = 1;
+            MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_INT, MPI_SUM, mpi.comm);
+            CHECK(value == mpi.size);
+            CHECK(localReductions.load() == beforeLocal + 1);
+        }
+        engine.Submit(lane, [&](R::ExecutionContext)
+                      {
+            worker = Audit::Current();
+            workerThread = std::this_thread::get_id(); });
+        engine.RegisterProgress(local);
+    }
+    {
+        const Audit::Scope phase(Audit::Owner::Controller, "test/controller");
+        accepted = Audit::Current();
+        engine.Synchronize();
+        CHECK(Audit::Current().id == accepted.id);
+        engine.RegisterProgress(previous);
+    }
+    {
+        const Audit::Scope phase(Audit::Owner::Local, "test/later");
+        engine.Synchronize();
+        CHECK(Audit::Current().owner == Audit::Owner::Local);
+    }
+    CHECK(Audit::Current().owner == Audit::Owner::Unmarked);
+    CHECK(workerThread != std::this_thread::get_id());
+    CHECK(worker.id == submitted.id);
+    CHECK(worker.activity == Audit::Activity::Callback);
+    CHECK(local->seen.id == submitted.id);
+    CHECK(local->seen.activity == Audit::Activity::Progress);
+    CHECK(previous->seen.id == accepted.id);
+    CHECK(previous->seen.activity == Audit::Activity::Progress);
+    CHECK(localReductions.load() == beforeLocal + 2);
+    CHECK(controllerReductions.load() == beforeController + 1);
+}
+#endif
+
 TEST_CASE("SSPRK collective count follows the physical stage count across domain widths")
 {
     if (mpi.size < 2)
@@ -1616,10 +1749,21 @@ TEST_CASE("SSPRK collective count follows the physical stage count across domain
             for (int step = 0; step < 2; ++step)
             {
                 blockingNormVotes = postedNormVotes = 0;
+#ifdef DNDS_COMMUNICATION_AUDIT
+                const auto localBefore = localReductions.load(), controllerBefore = controllerReductions.load();
+                const auto entries = Audit::LocalEntries();
+#endif
                 countingNorms = true;
                 const auto result = run.Advance(.001);
                 countingNorms = false;
                 REQUIRE(result.accepted);
+#ifdef DNDS_COMMUNICATION_AUDIT
+                // Measure and apply per local domain, two aggregate decisions
+                // per stage even on an idle rank. Missing markers must fail.
+                CHECK(Audit::LocalEntries() - entries == 6 * run.Placement().LocalDomains().size());
+                CHECK(localReductions.load() == localBefore);
+                CHECK(controllerReductions.load() - controllerBefore == 6);
+#endif
                 const auto calls = std::make_pair(blockingNormVotes.load(), postedNormVotes.load());
                 REQUIRE(calls.first + calls.second > 0);
                 if (!expected)

@@ -1,4 +1,5 @@
 #include "Cauchy/Core/DomainInitialization.hpp"
+#include "DNDS/Diagnostics/CommunicationAudit.hpp"
 #include "Cauchy/Core/StageCoordinator.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
@@ -247,8 +248,13 @@ namespace DNDS::Cauchy
             minima[4*i+1] = local.blend.alpha;
             minima[4*i+2] = local.blend.safe[0];
             minima[4*i+3] = local.blend.safe[1]; });
-        _control.Reduce<R::Reduction::Sum>(SpanView<index>{sums.data(), index(sums.size())});
-        _control.Reduce<R::Reduction::Min>(SpanView<real>{minima.data(), index(minima.size())});
+        {
+#ifdef DNDS_COMMUNICATION_AUDIT
+            const Diagnostics::CommunicationAudit::Scope audit(Diagnostics::CommunicationAudit::Owner::Controller, "Cauchy/SSPRK/Combine");
+#endif
+            _control.Reduce<R::Reduction::Sum>(SpanView<index>{sums.data(), index(sums.size())});
+            _control.Reduce<R::Reduction::Min>(SpanView<real>{minima.data(), index(minima.size())});
+        }
         StepResult outcome;
         Visit([&](size_t i, Domain &d)
               {

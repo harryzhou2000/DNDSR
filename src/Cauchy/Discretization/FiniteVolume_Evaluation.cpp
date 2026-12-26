@@ -10,6 +10,7 @@
 #include "Cauchy/State/CPU/FieldKernels.hpp"
 #include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/FiniteVolumeAuxiliaryInternal.hpp"
+#include "DNDS/Runtime/Communication/MPIProgress.hpp"
 #include "DNDS/Runtime/Execution/SessionAccess.hpp"
 #include "DNDS/MPI/Failure.hpp"
 #include "DNDS/Algebra/DofHalo.hpp"
@@ -963,17 +964,7 @@ namespace DNDS::Cauchy
             /// any individual receive. Controller ordering is mandatory.
             void Consume(OperatorSchedule &schedule, const R::ExecutionStream &compute)
             {
-                if (compute.Context().device.space == R::MemorySpace::CUDA)
-                {
-                    bool ready;
-                    do
-                    {
-                        ready = true;
-                        for (auto &operation : _posted)
-                            if (operation.RequiresHostProgress())
-                                ready = operation.Test() && ready;
-                    } while (!ready);
-                }
+                R::MPIProgress::ProgressForConsumer(compute, _posted);
                 size_t next = 0;
                 for (size_t i = 0; i < _posted.size(); ++i)
                 {

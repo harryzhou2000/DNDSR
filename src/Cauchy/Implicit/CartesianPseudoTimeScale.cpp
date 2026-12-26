@@ -207,19 +207,6 @@ namespace DNDS::Cauchy
                                                         std::move(producer), ready, failure);
             try
             {
-                // Portable CUDA MPI must progress every live send before
-                // importing a blocking completion. Native providers use events.
-                if (rank.Device().space == R::MemorySpace::CUDA)
-                {
-                    bool done;
-                    do
-                    {
-                        done = true;
-                        for (auto &operation : posted)
-                            if (operation.RequiresHostProgress())
-                                done = operation.Test() && done;
-                    } while (!done);
-                }
                 schedule.Await(posted);
             }
             catch (...)

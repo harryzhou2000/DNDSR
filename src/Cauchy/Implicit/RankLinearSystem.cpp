@@ -701,7 +701,7 @@ namespace DNDS::Cauchy
         if (data.solver)
             try
             {
-                report = data.solver->Solve(*data.rhs);
+                report = data.solver->SolveCombined(*data.rhs, data.rank, data.participants->Context());
             }
             catch (...)
             {

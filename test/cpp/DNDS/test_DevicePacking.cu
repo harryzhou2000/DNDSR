@@ -275,6 +275,47 @@ TEST_CASE("Device packing begins eagerly and overlaps owned compute with a gated
             CHECK(b.View()(row, j) == Value(mpi.rank, row, j) * 2);
         }
 }
+TEST_CASE("Portable CUDA consumer advances opposite-order packed sends as one round")
+{
+    R::CommunicationContext control(mpi.comm);
+    R::EagerEngine engine;
+    auto compute = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    auto comm = engine.CreateStream(std::make_shared<R::CUDALauncher>(0));
+    const int previous = (mpi.rank + mpi.size - 1) % mpi.size;
+    const R::RowTransferPlan route(mpi.comm, 2, 2, {{previous, 1, 0}, {previous, 0, 1}});
+    std::vector<R::Array<double>> source, destination;
+    std::vector<R::TransferBinding> bindings;
+    for (int field = 0; field < 2; ++field)
+    {
+        source.emplace_back(Shape(1, 2, 5), device);
+        destination.emplace_back(Shape(2, 2, 5), device);
+        R::PayloadPlan payload(route, source.back().Layout(), destination.back().Layout(), R::ElementSchema::For<double>());
+        // Use private MPI namespaces so either order is legal on each peer.
+        bindings.push_back(payload.Bind(source.back(), destination.back(), R::TransferTransport::DevicePacked));
+    }
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (int field = 0; field < 2; ++field)
+            Fill(source[field], mpi.rank + mpi.size * (field + 2 * pass));
+        // Submission arms both receives. The CUDA pack events still need
+        // controller progress to start the sends. Waiting for just the
+        // first operation on each rank would withhold both matching sends.
+        const int first = (mpi.rank + pass) % 2;
+        auto pending = R::TransferBatch::SubmitAfter(control, engine, comm, compute.Record(),
+                                                     {&bindings[first], &bindings[1 - first]});
+        R::MPIProgress::EnqueueWait(compute, pending);
+        compute.Record().WaitHost();
+        for (int field = 0; field < 2; ++field)
+        {
+            CHECK(pending[field].Test());
+            const auto host = destination[field].To(R::Device::Host());
+            const auto read = host.Read();
+            for (I row = 0; row < 2; ++row)
+                for (I component = 0; component < 5; ++component)
+                    CHECK(read.View()(row, component) == Value(previous + mpi.size * (field + 2 * pass), 1 - row, component));
+        }
+    }
+}
 TEST_CASE("Device packed preflight rejects invalid placement and rolls back unmodified destination")
 {
     R::Array<double> host(R::RowLayout::Dense(3, 5)), other(host.Layout());

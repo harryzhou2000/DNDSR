@@ -231,9 +231,16 @@ namespace DNDS::Cauchy::Detail
             std::vector<R::TransferOperation> posted;
             if (plan.transfers)
             {
-                auto &rank = *plan.rank;
-                posted = R::TransferBatch::SubmitAfter(*plan.transfers, rank.Engine(), rank.Communication(), rank.Compute().Record(),
-                                                       std::vector<const R::TransferBinding *>(fields.begin(), fields.end()));
+                // In an independent round an empty rank can still have active
+                // peers. A single graph has the same operand on every member,
+                // including an empty binding on a member without ghost rows.
+                // Only its known-zero sweep can elide admission altogether.
+                if (plan.control || !fields.empty())
+                {
+                    auto &rank = *plan.rank;
+                    posted = R::TransferBatch::SubmitAfter(*plan.transfers, rank.Engine(), rank.Communication(), rank.Compute().Record(),
+                                                           std::vector<const R::TransferBinding *>(fields.begin(), fields.end()));
+                }
             }
             else
                 for (auto *binding : fields)
@@ -605,9 +612,9 @@ namespace DNDS::Cauchy::Detail
         }
         const Linear::LinearIterationReport &Report(size_t local) const { return solves.at(local)->report; }
         static Linear::LinearIterationReport Single(Data &d, const Field &rhs, OptionalRef<const Field> guess,
-                                                    const std::vector<real> &scales, OptionalRef<IterationChecks> checks = {})
+                                                    const std::vector<real> &scales, OptionalRef<IterationChecks> checks = {},
+                                                    LinearRounds rounds = {})
         {
-            LinearRounds rounds;
             rounds.settings.push_back(d.settings);
             LinearBatch batch(rounds);
             batch.Add(0, d, rhs, guess, scales, checks);

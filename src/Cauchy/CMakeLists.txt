@@ -7,6 +7,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 endif()
 
+if(DNDS_COMMUNICATION_AUDIT)
+    set_property(SOURCE Core/StageCoordinator.cpp Core/Domain_ExplicitStage.cpp APPEND PROPERTY COMPILE_DEFINITIONS DNDS_COMMUNICATION_AUDIT=1)
+endif()
 set(CPPS
     Geometry/PreparedDomainGeometry.cpp
     Geometry/PrepareCartesianDomainGeometry.cpp Geometry/BackgroundConstruction.cpp Geometry/StaticTreeOverset.cpp Geometry/OversetResume.cpp

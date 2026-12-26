@@ -238,8 +238,7 @@ TEST_CASE("One checked batch spans distinct payload namespaces and releases all 
                     CountReductions count;
                     auto operations = TransferBatch::SubmitAfter(control, engine, communication, compute.Record(), fields);
                     REQUIRE(operations.size() == fields.size());
-                    for (auto &operation : operations)
-                        operation.EnqueueWait(compute);
+                    MPIProgress::EnqueueWait(compute, operations);
                     compute.Record().WaitHost();
                     CHECK(reductionNumber == int(checked));
                 }

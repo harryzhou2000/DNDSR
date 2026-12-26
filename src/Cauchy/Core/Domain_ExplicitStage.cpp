@@ -1,4 +1,5 @@
 #include "Cauchy/Core/Domain.hpp"
+#include "DNDS/Diagnostics/CommunicationAudit.hpp"
 #include "DNDS/Core/CommunicationAnnotations.hpp"
 #include "Cauchy/Core/TimeStageOperators.hpp"
 namespace DNDS::Cauchy
@@ -6,6 +7,9 @@ namespace DNDS::Cauchy
     namespace R = Runtime;
     DNDS_LOCAL_OPERATOR ExplicitStageStatistics Domain::MeasureExplicit(const ExplicitStageCoefficients &coefficients)
     {
+#ifdef DNDS_COMMUNICATION_AUDIT
+        const Diagnostics::CommunicationAudit::Scope audit(Diagnostics::CommunicationAudit::Owner::Local, "Cauchy/SSPRK/MeasureExplicit");
+#endif
         DNDS_check_throw_info(_state.coordinatedPrepared && !_state.stageGroup, "expected a prepared SSPRK stage");
         ExplicitStageStatistics result;
         result.faceFallbacks = _problem.finiteVolume.LocalFaceFallbacks(*_execution.workspace);
@@ -23,6 +27,9 @@ namespace DNDS::Cauchy
 
     DNDS_LOCAL_OPERATOR StepResult Domain::ApplyExplicit(const ExplicitStageCoefficients &coefficients, real stageTime, const ExplicitStageStatistics &decision)
     {
+#ifdef DNDS_COMMUNICATION_AUDIT
+        const Diagnostics::CommunicationAudit::Scope audit(Diagnostics::CommunicationAudit::Owner::Local, "Cauchy/SSPRK/ApplyExplicit");
+#endif
         _lastFallbacks += decision.faceFallbacks;
         _lastCharacteristicFallbacks += _problem.finiteVolume.LastCharacteristicFallbacks(*_execution.workspace);
         if (_problem.equation.HasMixture() || _problem.equation.HasRANS())

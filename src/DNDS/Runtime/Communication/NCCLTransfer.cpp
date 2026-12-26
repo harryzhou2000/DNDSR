@@ -1,4 +1,5 @@
 #include "DNDS/Runtime/Execution/CUDAStream.hpp"
+#include "DNDS/Diagnostics/CommunicationAudit.hpp"
 #include "DNDS/Device/CUDADeviceScope.hpp"
 #include "DNDS/Runtime/Storage/BufferAlias.hpp"
 #include "DNDS/Runtime/Communication/NCCLTransfer.hpp"
@@ -24,6 +25,18 @@ namespace DNDS::Runtime
 #ifdef DNDS_USE_NCCL
     namespace
     {
+#    ifdef DNDS_COMMUNICATION_AUDIT
+        namespace Audit = Diagnostics::CommunicationAudit;
+        // Keep the origin visible to nested diagnostics. The distinct submission
+        // ID pairs post and retirement even for several calls in one scope.
+        struct NCCLPhase
+        {
+            Audit::Scope scope;
+            TimelineScope timeline;
+            NCCLPhase(const Audit::NCCLSubmission &submission, Audit::Activity activity, const char *name) noexcept
+                : scope(submission.origin, activity), timeline(name, submission.id) {}
+        };
+#    endif
         void CheckNCCL(ncclResult_t error)
         {
             DNDS_check_throw_info(error == ncclSuccess, ncclGetErrorString(error));
@@ -238,6 +251,9 @@ namespace DNDS::Runtime
             Completion completion;
             std::exception_ptr error;
             bool finished = false, manual = false;
+#    ifdef DNDS_COMMUNICATION_AUDIT
+            const Audit::NCCLSubmission audit;
+#    endif
             Operation(std::shared_ptr<const Binding> b, ExecutionContext context, bool scheduled, bool exclusive, bool checked = false)
                 : binding(std::move(b)), manual(exclusive)
             {
@@ -269,8 +285,18 @@ namespace DNDS::Runtime
                     throw;
                 }
             }
+            void SubmitRows(const ExecutionContext &context)
+            {
+#    ifdef DNDS_COMMUNICATION_AUDIT
+                const NCCLPhase post(audit, Audit::Activity::Callback, "Communication/NCCL/GroupPost");
+#    endif
+                binding->Launch(context, source.View<uint8_t>().data, destination.View<uint8_t>().data);
+            }
             void Retire(std::exception_ptr failure) noexcept
             {
+#    ifdef DNDS_COMMUNICATION_AUDIT
+                const NCCLPhase retire(audit, Audit::Activity::Progress, "Communication/NCCL/GroupRetire");
+#    endif
                 error = failure;
                 if (!error)
                     try
@@ -292,6 +318,9 @@ namespace DNDS::Runtime
             bool Finished() const noexcept override { return finished; }
             void FailAndRetire(std::exception_ptr failure) noexcept
             {
+#    ifdef DNDS_COMMUNICATION_AUDIT
+                const NCCLPhase retire(audit, Audit::Activity::Progress, "Communication/NCCL/GroupFailure");
+#    endif
                 MPI::AbortIfSolverFailure("solver NCCL completion failed");
                 if (!error)
                     error = std::move(failure);
@@ -343,6 +372,9 @@ namespace DNDS::Runtime
                         std::this_thread::sleep_for(std::chrono::microseconds(50));
                     }
                     binding->owner->Check();
+#    ifdef DNDS_COMMUNICATION_AUDIT
+                    const NCCLPhase retire(audit, Audit::Activity::Progress, "Communication/NCCL/GroupRetire");
+#    endif
                     source.Wait();
                     destination.Wait();
                     send.Wait();
@@ -381,7 +413,7 @@ namespace DNDS::Runtime
             auto op = std::make_unique<Operation>(shared_from_this(), context, scheduled, true);
             try
             {
-                Launch(context, op->source.View<uint8_t>().data, op->destination.View<uint8_t>().data);
+                op->SubmitRows(context);
                 op->completion = Completion::Record(context);
                 op->source.Complete(op->completion);
                 op->destination.Complete(op->completion);
@@ -450,7 +482,7 @@ namespace DNDS::Runtime
                                        {
                                        op->source.pending.Validate();
                                        op->destination.pending.Validate();
-                                       op->binding->Launch(context, op->source.View<uint8_t>().data, op->destination.View<uint8_t>().data); }, [op, pending](std::exception_ptr error) noexcept
+                                       op->SubmitRows(context); }, [op, pending](std::exception_ptr error) noexcept
                                        {
                                        op->Retire(error);
                                        pending->failure = op->error;
@@ -484,6 +516,9 @@ namespace DNDS::Runtime
             struct Operands
             {
                 ScheduledAccess source, destination;
+#    ifdef DNDS_COMMUNICATION_AUDIT
+                const Audit::NCCLSubmission audit;
+#    endif
             };
             auto operands = std::make_shared<Operands>();
             auto pending = std::make_shared<Pending>(owner, shared_from_this());
@@ -505,6 +540,9 @@ namespace DNDS::Runtime
                     if (!inPlace) operands->source.Validate();
                     operands->destination.Validate();
                     if (!count) return;
+#    ifdef DNDS_COMMUNICATION_AUDIT
+                    const NCCLPhase post(operands->audit, Audit::Activity::Callback, "Communication/NCCL/AllreducePost");
+#    endif
                     auto *out = operands->destination.Pointer(scalarBytes, scalarBytes);
                     const auto *in = inPlace ? out : operands->source.Pointer(scalarBytes, scalarBytes);
                     ::DNDS::Device::CUDADeviceScope deviceScope(ctx.device.ordinal);
@@ -512,6 +550,9 @@ namespace DNDS::Runtime
                     owner->Check();
                     CheckNCCL(ncclAllReduce(in, out, count, type, operation, owner->comm, CUDAStream(ctx))); }, [operands, pending](std::exception_ptr error) noexcept
                                        {
+#    ifdef DNDS_COMMUNICATION_AUDIT
+                    const NCCLPhase retire(operands->audit, Audit::Activity::Progress, "Communication/NCCL/AllreduceRetire");
+#    endif
                     operands->source.Complete(!error);
                     operands->destination.Complete(!error);
                     pending->failure = error;

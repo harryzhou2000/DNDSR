@@ -1031,6 +1031,18 @@ namespace DNDS::Cauchy
         DNDS_check_throw_info(_data, "linear solver was moved");
         return LinearBatch<Data>::Single(*_data, rhs, initialGuess, componentScales);
     }
+    Linear::LinearIterationReport LinearSolver::SolveCombined(
+        const Field &rhs, const std::shared_ptr<RankExecution> &rank, const std::shared_ptr<R::CommunicationContext> &transfers)
+    {
+        DNDS_check_throw_info(_data && rank && transfers, "missing combined linear execution resources");
+        // A graph has one stopping decision and one set of scalar products.
+        // Its halo admission belongs to the numerical participants, including
+        // those with zero graph rows. CUDA control-only ranks rejoin later.
+        LinearRounds rounds;
+        rounds.rank = rank;
+        rounds.transfers = transfers;
+        return LinearBatch<Data>::Single(*_data, rhs, {}, {}, {}, std::move(rounds));
+    }
     Linear::LinearIterationReport DofLinearSolver::Solve(
         const EquationDofs &rhs, OptionalRef<const EquationDofs> initialGuess,
         const std::vector<real> &componentScales, OptionalRef<IterationChecks> checks)

@@ -125,6 +125,11 @@ namespace DNDS::Cauchy
         /// report; finite fixed-count or iteration-limited results are usable
         /// without being certified converged. Unevaluated residual norms are NaN.
         Field Solution() const;
+
+    private:
+        friend class RankLinearSystem;
+        Linear::LinearIterationReport SolveCombined(const Field &rhs, const std::shared_ptr<RankExecution> &rank,
+                                                    const std::shared_ptr<Runtime::CommunicationContext> &transfers);
     };
 
     /// The same domain-local solve policy on a complete logical equation

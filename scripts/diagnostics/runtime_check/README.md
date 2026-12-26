@@ -104,6 +104,14 @@ of storage obtained from an arbitrary factory.
 
 ## Communication inventory (experimental)
 
+Use `--jobs=N` to parse independent groups of translation units in
+parallel. The default is one. Each parser owns its working directory
+and call graph. Definitions, callbacks and loop witnesses are merged
+before reachability is computed, so a callee can live in another group.
+A failed parse rejects the inventory. Run each build configuration
+separately and check the exact source list against the compilation
+database. Memory consumption increases with the parser count.
+
 `dnds-communication-check` is a separate, offline advisory call-graph
 inventory for Plan 44. It merges Clang canonical declaration USRs across
 all translation units passed in one invocation; pass all defining TUs from
@@ -228,3 +236,55 @@ predicate. This option grants no trust to function names. Calls into a
 definition still carry its effects, and missing downstream definitions
 still fail `--fail-on-findings`. Other library implementations and debug
 assertion policies can expose additional calls and require review.
+
+## Opt-in communication audit
+
+Configure a CPU test build with `-DDNDS_COMMUNICATION_AUDIT=ON` and
+`-DDNDS_BUILD_TESTS=ON`. This option defaults to off. It enables markers
+only in Timeline, EagerEngine, NCCLTransfer, StageCoordinator,
+Domain_ExplicitStage and the multidomain test. From the project root,
+using that build in `build`,
+run
+
+```bash
+cmake --build build --target dnds_test_cauchy_multidomain
+timeout 120s mpirun -np 2 build/test/cpp/dnds_test_cauchy_multidomain \
+  --test-case='Communication audit*,SSPRK collective count*'
+```
+
+Check that **two** cases run on each rank. The first deliberately issues a
+direct reduction from a local scope and verifies that the PMPI interposer
+sees it. It also checks CPU worker origin and progress from a previous
+submission while another scope is active. The second checks two local
+entries per domain and two controller reductions per stage over repeated
+SSPRK3 steps. An idle rank still joins the controller reductions.
+
+[CommunicationAudit](../../../src/DNDS/Diagnostics/CommunicationAudit.hpp)
+captures an owner and process-local operation ID. A nested controller
+marker cannot override a local caller. CPU commands, event notifications
+and registered engine polls restore their captured origin for the duration
+of the callback. In a Caliper build, `DNDS_TIMELINE=1` also records the
+marked phase and callback or progress regions with that ID. No profiling
+library is needed for the test.
+
+The PMPI interposer observes only `MPI_Allreduce` and `MPI_Iallreduce` in
+this test executable. Unmarked calls have no assigned owner. A passing
+CPU run does not cover other MPI entry points, independent communication
+workers, OpenMP child threads, CUDA or NCCL.
+
+In a CUDA build with NCCL, the same audit option records each attempted
+row exchange or allreduce at the provider. The operation captures its
+origin on submission, so a reused binding can have different owners across
+steps. `DNDS::Diagnostics::CommunicationAudit::NCCLSubmissions()` returns
+cumulative process counts. Compare snapshots at quiescent boundaries.
+`local` indicates a violation and `unmarked` indicates an unresolved
+caller. `controller` counts submissions from marked controller scopes.
+Counts include empty operations and may include rejected attempts.
+
+With the Caliper timeline enabled, `Communication/NCCL/Submit/` labels
+distinguish those three owners. Each submission ID links the corresponding
+`GroupPost` and `GroupRetire` or `AllreducePost` and `AllreduceRetire`
+regions across host callbacks. Group posting includes packing and unpacking
+launches. Zero-count allreduces skip the post. Retirement marks host access
+completion handling. These markers do not time GPU activity or establish
+completion ordering, deadlock freedom or the legality of a local engine drain.
