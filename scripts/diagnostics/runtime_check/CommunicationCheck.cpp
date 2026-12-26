@@ -64,7 +64,7 @@ static std::string effect(llvm::StringRef name)
 {
     auto n = name.lower();
     // These MPI queries do not wait for or communicate with another rank.
-    for (auto local : {"mpi_comm_rank", "mpi_comm_size", "mpi_query_thread", "mpi_initialized", "mpi_finalized", "mpi_wtime", "mpi_wtick"})
+    for (auto local : {"mpi_comm_rank", "mpi_comm_size", "mpi_comm_compare", "mpi_query_thread", "mpi_initialized", "mpi_finalized", "mpi_wtime", "mpi_wtick"})
         if (n == local)
             return "";
     if (n.find("mpi_") != std::string::npos || n.find("nccl") != std::string::npos)

@@ -12,3 +12,5 @@ void register_callback() { auto body = [] { remote(); }; (void)body; }
 LOCAL void outer() { auto body = [](auto i) { remote(); }; body(1); }
 LOCAL void captured() { auto body = [x = (remote(), 1)] { return x; }; (void)body; }
 void same_signature() { auto first = [] { remote(); }; auto second = [] {}; }
+int MPI_Comm_compare(int, int, int *) { return 0; }
+LOCAL void compare_groups() { int relation; MPI_Comm_compare(1, 2, &relation); }

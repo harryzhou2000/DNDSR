@@ -21,6 +21,8 @@ assert r.returncode == 1 and 'via ' + a + ':9:' in r.stdout, r.stdout
 r = run('--fail-on-findings', '--root-filter=allowed')
 assert r.returncode == 0, (r.stdout, r.stderr)
 assert 'EFFECT ' not in r.stdout and 'UNKNOWN ' not in r.stdout, r.stdout
+r = run('--fail-on-findings', '--root-filter=compare_groups')
+assert r.returncode == 0 and 'ROOT ' in r.stdout, (r.stdout, r.stderr)
 r = run()
 assert r.returncode == 0, (r.stdout, r.stderr)
 r = run('--annotated-only', '--additional-root=register_callback::lambda@',
