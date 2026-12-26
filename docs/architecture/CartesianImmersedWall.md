@@ -238,9 +238,17 @@ eligible stationary immersed wall. Search lengths use
 quadrature sites within its bounds.
 
 Setup clips each normal ray to actual leaves in root coordinates.
-Only positive-length visits count toward `skipLayers`. A center must have
-positive projected height within its interval and satisfy the transverse
-offset limit. Each candidate needs two unobstructed segments, one on the
+Only positive-length visits count toward `skipLayers`. A center must project
+inside its interval and satisfy the transverse offset limit. Both matching
+and molecular fallback require a projected height of at least half the
+donor leaf side. This is the inscribed radius of the cell. It keeps a wall
+passing arbitrarily close to a fluid center from dividing a finite
+cell-average temperature or velocity error by a vanishing distance.
+Rejected visits retain their position in the ray so that separated donors
+cannot form an adjacent pair. If no suitable donor remains, the affected
+share keeps its resolved flux.
+
+Each candidate needs two unobstructed segments, one on the
 normal starting at the physical wall and one from the wall to the center.
 The full prefix is checked even for a positive minimum matching height.
 The station budget uses the same adjacent-pair selection as the fitted

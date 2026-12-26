@@ -614,7 +614,21 @@ namespace
         using I = DNDS::index;
         namespace R = DNDS::Runtime;
         const auto sites = C::OwnedColumnSites(fv);
-        const auto map = C::PrepareFluxProjection(fv, sites);
+        const auto plan = C::ImmersedColumnPlan::Prepare(fv);
+        const auto &map = plan.projection;
+        // The shifted circle cuts across the first row of cell centers.
+        // Even the molecular donor outside the requested matching window
+        // must clear the finest leaf's inscribed radius.
+        const auto columns = plan.columns.Read();
+        const auto stations = plan.stations.Read();
+        for (I i = 0; i < plan.columns.RowCount(); ++i)
+        {
+            const auto &column = columns.View()(i, 0);
+            CHECK(column.molecular >= 0);
+            CHECK(column.height >= .5 * .0625);
+            for (I j = column.first; j < column.end; ++j)
+                CHECK(stations.View()(j, 0).height >= column.height);
+        }
         R::Array<I> ids(R::RowLayout::Dense(I(sites.size()), 1));
         {
             auto write = ids.Write();

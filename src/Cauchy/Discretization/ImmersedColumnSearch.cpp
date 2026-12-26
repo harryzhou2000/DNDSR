@@ -28,9 +28,9 @@ namespace DNDS::Cauchy
         struct Station
         {
             int donor, cell, depth;
-            real height, begin, end;
-            tPoint center;
             bool active;
+            real halfSide, height, begin, end;
+            tPoint center;
         };
 
         struct Segment
@@ -213,8 +213,11 @@ namespace DNDS::Cauchy
                             const auto numeric = source.numbering->LeafToCell(cell);
                             const bool fluid = active[cell];
                             DNDS_check_throw_info(!fluid || numeric != UnInitIndex, "active wall station has no numerical cell");
+                            // Carry the donor's own scale in the activity slot. Zero still
+                            // marks an inactive crossing, including on a remote partition.
+                            const real halfSide = fluid ? std::ldexp(source.space.Mesh().Root().side, -int(key.level) - 1) : 0;
                             results.push_back({peer, {v[0], real(fluid ? Slot(numeric) : 0), hit->begin * v[7], hit->end * v[7],
-                                                       center.x(), center.y(), center.z(), real(fluid)}});
+                                                       center.x(), center.y(), center.z(), halfSide}});
                         });
                     }
                 }, [&](const auto &crossing)
@@ -252,7 +255,7 @@ namespace DNDS::Cauchy
                     for (index i=leaves.sourceOffsets[peer];i<leaves.sourceOffsets[peer+1];++i)
                     {
                         const auto *v = rows.Row(i);
-                        stations[size_t(cursor[size_t(v[0])]++)] = {peer,int(v[1]),0,0,v[2],v[3],tPointConstMap(v+4),v[7]>0};
+                        stations[size_t(cursor[size_t(v[0])]++)] = {peer,int(v[1]),0,v[7]>0,v[7],0,v[2],v[3],tPointConstMap(v+4)};
                     }
                 std::vector<index> segmentCounts(rays.size(), 0);
                 OMP::ForSetupRows(0, index(rays.size()), [&](index i)
@@ -275,7 +278,11 @@ namespace DNDS::Cauchy
                         x.depth=depth++;
                         const tPoint offset=x.center-q.point;
                         x.height=offset.dot(q.normal);
-                        x.active=x.active && x.height>0 && x.height>=x.begin && x.height<=x.end &&
+                        // A cell mean does not approach the wall trace as its center
+                        // grazes the wall. Reject that 1/height amplification before
+                        // choosing either modeled stations or the molecular fallback.
+                        // Keep the crossing itself for interval and adjacency checks.
+                        x.active=x.active && x.height>=x.halfSide && x.height>=x.begin && x.height<=x.end &&
                             (offset-x.height*q.normal).norm()<=search.maxCenterOffset*length;
                         count += 2 * int(x.active);
                     }
