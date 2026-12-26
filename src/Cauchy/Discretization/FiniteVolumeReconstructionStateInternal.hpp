@@ -31,6 +31,11 @@ namespace DNDS::Cauchy
         std::optional<EquationDofOperations::Binding> finalizedFrom;
         std::optional<EquationDofOperations::Binding> finalizedPublication;
         std::vector<Algebra::DofHalo<>> meanHalo;
+        /// Each stage owns its pinned mean allocation, donor rows and
+        /// transfer. DITR stages can alternate on the same FV workspace.
+        struct ImmersedSampling;
+        std::shared_ptr<const ImmersedSampling> immersedSampling;
+        std::shared_ptr<const ImmersedSampling> PrepareImmersed(const FiniteVolume &, real time) const;
         uint64_t meanEpoch = 0;
         std::vector<R::TransferBinding> coefficientHalo, fluxHalo;
         std::optional<R::Array<real>> limitedVRHistory;

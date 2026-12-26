@@ -90,9 +90,26 @@ static void CheckFits()
         CHECK(result.size() == sites.size());
         const auto momentum = plan.ApplyMomentumRate(rate, result);
         CHECK(momentum.size() == sites.size());
+        if (!call)
+        {
+            // A pending producer on just the second input must reject the
+            // whole group. The first table remains available for retry.
+            auto alias = rate;
+            std::optional<R::Array<double>::WriteLease> busy;
+            if (!mpi.rank)
+                busy.emplace(alias.Write());
+            CHECK_THROWS(plan.ApplyWithMomentumRate(values, rate, nu));
+        }
+        const auto both = plan.ApplyWithMomentumRate(values, rate, nu);
+        REQUIRE(both.first.size() == sites.size());
+        REQUIRE(both.second.size() == sites.size());
         for (size_t i = 0; i < sites.size(); ++i)
         {
             const auto &v = result[i];
+            CHECK((both.first[i].velocity - v.velocity).squaredNorm() == 0);
+            CHECK((both.first[i].wallGradient - v.wallGradient).squaredNorm() == 0);
+            CHECK(both.first[i].pressure == v.pressure);
+            CHECK((both.second[i] - momentum[i]).squaredNorm() == 0);
             CHECK((momentum[i] - derivative(sites[i].target, sites[i].targetSide)).norm() < 1e-11);
             CHECK((v.velocity - velocity(sites[i].target, sites[i].targetSide)).norm() < 5e-13);
             CHECK((v.laplacian - lap).norm() < 1e-10);

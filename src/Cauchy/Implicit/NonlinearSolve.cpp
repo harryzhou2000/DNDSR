@@ -1,5 +1,6 @@
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
+#include "Cauchy/Core/ImmersedStageRate.hpp"
 #include "Cauchy/Discretization/SpatialBatch.hpp"
 #include "Cauchy/Implicit/CorrectionBatch.hpp"
 #include "Cauchy/Core/LocalStage.hpp"
@@ -689,21 +690,32 @@ namespace DNDS::Cauchy
             for (NonlinearSession &session : domains)
             {
                 const auto &problem = session._data->problem;
-                DNDS_check_throw_info(problem.rateInput && problem.publishRate, "missing coupled rate binding");
+                DNDS_check_throw_info(problem.rateInput && problem.stageRate, "missing coupled rate binding");
                 inputs.push_back(problem.rateInput(coupledStage));
             }
             spatial->EvaluateResiduals(inputs);
+            std::optional<CoupledStageRate> extension;
             const auto publish = [&]
             {
                 for (NonlinearSession &session : domains)
-                    session._data->problem.publishRate(coupledStage);
+                {
+                    const auto rate = session._data->problem.stageRate(coupledStage);
+                    if (rate.extension)
+                    {
+                        DNDS_check_throw_info(spatial->SlotCount() == 1 && domains.size() == 1,
+                                              "moving immersed extension requires a single domain");
+                        extension.emplace(rate);
+                    }
+                    else
+                        rate.PublishLocal();
+                }
             };
-            // A moving IBM stage can own an extension exchange on the
-            // single-domain path. Only grouped local publishers join here.
             if (communication && spatial->SlotCount() > 1 && (rankLinear || independentLinear) && collectiveChecks)
                 MPI::LocalStage(MPIInfo(communication->Communicator()), publish, "a peer rejected the coupled rate");
             else
                 publish();
+            if (extension)
+                extension->PublishExtended();
         }
         FinishInterfaces();
     }

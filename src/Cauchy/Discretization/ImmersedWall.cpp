@@ -142,7 +142,8 @@ namespace DNDS::Cauchy
                             wall.CheckSupport(stage, b, sites.back());
                         } });
                 }
-                _values = Runtime::Array<real>(Runtime::RowLayout::Dense(faces.size(), 4));
+                _rows = index(faces.size());
+                _values.reset();
                 return CFV::ImmersedExtension::Prepare(source.space, source.solid.Activity(), sites, source.numbering.get()); });
             _donors = Runtime::Array<real>(_plan->DonorPlan().DestinationLayout());
             _time = time;
@@ -159,15 +160,23 @@ namespace DNDS::Cauchy
 
     const Runtime::Array<real> &ImmersedTrace::ApplyReady(real viscosity)
     {
+        return ApplyReady(viscosity, _values);
+    }
+
+    const Runtime::Array<real> &ImmersedTrace::ApplyReady(real viscosity, std::optional<Runtime::Array<real>> &output) const
+    {
         const auto result = _plan->ApplyReady(_donors, viscosity);
-        auto write = _values.Write();
+        if (!output)
+            output.emplace(Runtime::RowLayout::Dense(_rows, 4));
+        DNDS_check_throw_info(output->RowCount() == _rows && output->Layout().Width() == 4, "immersed trace shape changed");
+        auto write = output->Write();
         for (size_t i = 0; i < result.size(); ++i)
         {
             for (int d = 0; d < 3; ++d)
                 write.View()(_faces[i], d) = result[i].velocity[d];
             write.View()(_faces[i], 3) = result[i].pressure;
         }
-        return _values;
+        return *output;
     }
 
     ImmersedLoads ImmersedWall::Measure(const PreparedDomainGeometry &geometry, const Runtime::Array<real> &state, real time, std::optional<index> body,

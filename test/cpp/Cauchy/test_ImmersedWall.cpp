@@ -8,10 +8,13 @@
 #include "Cauchy/Boundary/BoundaryPointOperator.hpp"
 #include "Cauchy/Physics/PointProperties.hpp"
 #include "Cauchy/Discretization/ImmersedWall.hpp"
+#include "Cauchy/Discretization/FiniteVolumeWorkspaceInternal.hpp"
 #include "Cauchy/Discretization/ImmersedObservations.hpp"
 #include "Cauchy/Discretization/ImmersedColumnKernels.hpp"
 #include "Geom/Cartesian/SegmentQueries.hpp"
 #include "../Geom/BoundaryWallFixture.hpp"
+#include <atomic>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <hdf5.h>
@@ -23,6 +26,7 @@ namespace
     namespace C = DNDS::Cauchy;
     using DNDS::Geom::tPoint;
     DNDS::MPIInfo mpi;
+    std::atomic<int> traceBindings{0};
 
     C::DomainSettings Settings()
     {
@@ -120,6 +124,70 @@ namespace
         if (mpi.size > 1)
             CHECK(loads.remoteDonors > 0);
     }
+}
+
+// Runtime agrees the exact inherited channel when compiling a binding.
+// Count only IBM trace preparation, independently of other FV protocols.
+extern "C" int MPI_Bcast(void *buffer, int count, MPI_Datatype type, int root, MPI_Comm comm)
+{
+    const auto result = PMPI_Bcast(buffer, count, type, root, comm);
+    constexpr char channel[] = "immersed-traces";
+    if (result == MPI_SUCCESS && type == MPI_CHAR && count == int(sizeof(channel) - 1) &&
+        std::memcmp(buffer, channel, sizeof(channel) - 1) == 0)
+        ++traceBindings;
+    return result;
+}
+
+TEST_CASE("Projected IBM reuses each stage binding while sampling fresh donor means")
+{
+    namespace R = DNDS::Runtime;
+    auto settings = Settings();
+    settings.implicit.collectiveChecks = true;
+    C::Simulation simulation(Config(settings), mpi.comm);
+    auto &domain = simulation.GetDomain(0);
+    const auto &fv = domain.Discretization();
+    const auto faces = fv.BoundaryFaces();
+    auto first = C::EquationDofOperations::NewVector(domain.Dofs());
+    auto second = C::EquationDofOperations::NewVector(domain.Dofs());
+    auto residual = C::EquationDofOperations::NewVector(domain.Dofs());
+    auto a = fv.BuildReconstructionState(first);
+    auto b = fv.BuildReconstructionState(second);
+    auto work = fv.BuildWorkspace(first);
+    R::EagerEngine engine;
+    const auto compute = engine.CreateCPUStream();
+    const auto sample = [&](auto &state, auto &reconstruction, double pressure, double time)
+    {
+        {
+            auto write = state.CoupledField().Owned().Write();
+            auto rows = write.View();
+            for (DNDS::index cell = 0; cell < rows.RowCount(); ++cell)
+            {
+                rows(cell, 0) = .25;
+                rows(cell, 1) = rows(cell, 2) = 0;
+                rows(cell, 3) = pressure;
+            }
+        }
+        fv.Evaluate(state, residual, reconstruction, *work, engine, compute, time);
+        REQUIRE(work->immersed);
+        const auto read = work->immersed->Read();
+        for (size_t row = 0; row < faces.size(); ++row)
+            if (faces[row].zone == 2)
+                CHECK(read.View()(row, 3) == doctest::Approx(pressure));
+    };
+    const int before = traceBindings;
+    sample(first, *a, 1., 0.);
+    CHECK(traceBindings == before + 1);
+    sample(second, *b, 2., 0.);
+    CHECK(traceBindings == before + 2);
+    // A rank-local storage mismatch must reject before preparing a new
+    // pose and leave the prior stage usable on every participant.
+    CHECK_THROWS(fv.Evaluate(mpi.rank ? first : second, residual, *a, *work, engine, compute, 1.e-9));
+    sample(first, *a, 3., 0.);
+    sample(second, *b, 4., 0.);
+    CHECK(traceBindings == before + 2);
+    sample(first, *a, 5., 1.e-9);
+    sample(first, *a, 6., 1.e-9);
+    CHECK(traceBindings == before + 3);
 }
 
 TEST_CASE("IBM placement weights numerical active centers")

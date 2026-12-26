@@ -215,19 +215,19 @@ namespace DNDS::Cauchy
     {
         if (!extension)
             return {};
-        auto values = extension->Apply(means, viscosity);
-        if (rate)
+        if (!rate)
+            return extension->Apply(means, viscosity);
+        auto result = extension->ApplyWithMomentumRate(means, *rate, viscosity);
+        const auto &momentum = result.second;
+        DNDS_check_throw_info(rows.size() == momentum.size(), "immersed stage target count changed");
+        auto write = rate->Write();
+        for (size_t i = 0; i < rows.size(); ++i)
         {
-            const auto momentum = extension->ApplyMomentumRate(*rate, values);
-            auto write = rate->Write();
-            for (size_t i = 0; i < rows.size(); ++i)
-            {
-                for (int j = 0; j < 3; ++j)
-                    write.View()(rows[i], j) = momentum[i][j];
-                write.View()(rows[i], 3) = 0;
-            }
+            for (int j = 0; j < 3; ++j)
+                write.View()(rows[i], j) = momentum[i][j];
+            write.View()(rows[i], 3) = 0;
         }
-        return values;
+        return std::move(result.first);
     }
 
     void ImmersedStage::WriteMeans(Array &means, const std::vector<CFV::ImmersedValue> &values) const

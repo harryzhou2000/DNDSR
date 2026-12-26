@@ -2,6 +2,7 @@
 
 #include "Geom/Cartesian/ImmersedSurface.hpp"
 #include "Geom/Cartesian/CartesianCellNumbering.hpp"
+#include <utility>
 
 namespace DNDS::Runtime
 {
@@ -61,6 +62,10 @@ namespace DNDS::CFV
         /// Input is dense owned [u,v,w,p]. Recompute dependent values from
         /// the current iterate, including pressure's acceleration/viscous term.
         std::vector<ImmersedValue> Apply(const Runtime::Array<real> &owned, real kinematicViscosity) const;
+        /// Exchange both inputs together. The momentum fit consumes the
+        /// gradient of this same state after the donor rows have arrived.
+        std::pair<std::vector<ImmersedValue>, std::vector<Geom::tPoint>> ApplyWithMomentumRate(
+            const Runtime::Array<real> &owned, const Runtime::Array<real> &ownedRate, real kinematicViscosity) const;
         /// Extend Eulerian velocity rates to a missing full box. Pass the
         /// matching state fits from Apply, including their wall gradients.
         /// The fourth slot is an ACM constraint, never a pressure derivative.

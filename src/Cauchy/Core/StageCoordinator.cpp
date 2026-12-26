@@ -2,12 +2,50 @@
 #include "Cauchy/Core/StageCoordinator.hpp"
 #include "Cauchy/Core/HistoryBatch.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
+#include "Cauchy/Core/ImmersedStageRate.hpp"
 #include "Cauchy/Implicit/NonlinearSolve.hpp"
 #include "Cauchy/Geometry/PreparedDomainGeometry.hpp"
 
 namespace DNDS::Cauchy
 {
     namespace R = Runtime;
+
+    namespace
+    {
+        template <class Finish>
+        void CompleteCoupledRate(const CoupledStageRate &request, Finish finish)
+        {
+            auto &state = request.state;
+            state.timeStepper->CompleteEquation(*state.stageGroup, state.trial,
+                                                [&](EquationDofs &means, EquationDofs &rate, real time, int stage)
+                                                {
+                DNDS_check_throw_info(stage == request.stage, "DITR rate stage mismatch");
+                request.solver.FinishSpatialRows(request.lease, means, time, rate);
+                finish(means, rate); });
+        }
+    }
+
+    void CoupledStageRate::PublishLocal() const
+    {
+        DNDS_check_throw_info(!extension, "immersed rate requires donor exchange");
+        CompleteCoupledRate(*this, [](EquationDofs &, EquationDofs &) {});
+    }
+
+    void CoupledStageRate::PublishExtended() const
+    {
+        DNDS_check_throw_info(extension && extension->extension, "missing immersed stage extension");
+        std::vector<CFV::ImmersedValue> values;
+        CompleteCoupledRate(*this, [&](EquationDofs &means, EquationDofs &rate)
+                            {
+            // The method must not advance its cursor while either donor
+            // table or the dependent momentum fit is outstanding.
+            execution.Synchronize();
+            values = extension->Extend(means.CoupledField().Owned(), &rate.CoupledField().Owned()); });
+        // CompleteEquation verifies the state was unchanged by the rate
+        // evaluator. Only the endpoint publishes the extended means.
+        if (stage == 1)
+            extension->WriteMeans(state.trial.CoupledField().Owned(), values);
+    }
 
     StageCoordinator::StageCoordinator(Domain &d)
         : _single(&d), _control(d.Discretization().Reductions()), _comm(d.Communicator()),
@@ -235,6 +273,17 @@ namespace DNDS::Cauchy
                 EvaluateRates(rates, false);
             if (auto status = CheckRates(rates, false); !status)
                 return status;
+            // GroupRate names the method-owned DIRK rate, and is null for
+            // DITR and BDF. Preserve the original check of the unextended
+            // rate before filling history for subsequent DIRK stages.
+            if (implicit && Size() == 1 && rates.front() && At(0)->_immersed)
+            {
+                auto &domain = *At(0);
+                const auto &stage = domain._immersed->stages.at(domain._state.stageGroup->stage);
+                if (stage.extension)
+                    // StoreSpatialRate already joined the terminal producer.
+                    stage.Extend(domain._state.trial.CoupledField().Owned(), &rates.front()->CoupledField().Owned());
+            }
         }
         StepResult outcome;
         Visit([&](size_t, Domain &d)

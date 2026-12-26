@@ -90,21 +90,24 @@ namespace DNDS::Cauchy
                               std::optional<index> body = {}, std::vector<ImmersedSiteObservation> *rows = nullptr) const;
     };
 
-    /// Per-workspace frozen geometry. Dependent traces are refreshed at every
-    /// residual from the supplied state, with no persistent field aliases.
+    /// Frozen geometry and donor scratch. The caller may retain the returned
+    /// binding for a single pose and a fixed source allocation.
     class ImmersedTrace
     {
         std::optional<CFV::ImmersedExtension> _plan;
         real _time = 0;
         std::vector<index> _faces;
-        Runtime::Array<real> _values, _donors;
+        index _rows = 0;
+        Runtime::Array<real> _donors;
+        std::optional<Runtime::Array<real>> _values;
 
     public:
         /// Prepare a new pose only on a cache miss. The controller keeps
         /// the binding alive until all independent requests are posted.
         Runtime::TransferBinding Prepare(const FiniteVolume &, const Runtime::Array<real> &, real time, Runtime::TransferOptions);
+        const Runtime::Array<real> &ApplyReady(real viscosity, std::optional<Runtime::Array<real>> &output) const;
         const Runtime::Array<real> &ApplyReady(real viscosity);
         const Runtime::Array<real> &Evaluate(const FiniteVolume &volume, const Runtime::Array<real> &owned, real time);
-        const Runtime::Array<real> &Traces() const { return _values; }
+        const Runtime::Array<real> &Traces() const { return _values.value(); }
     };
 }

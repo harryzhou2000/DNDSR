@@ -269,6 +269,33 @@ namespace DNDS::CFV
         return result;
     }
 
+    std::pair<std::vector<ImmersedValue>, std::vector<tPoint>> ImmersedExtension::ApplyWithMomentumRate(
+        const R::Array<real> &owned, const R::Array<real> &ownedRate, real viscosity) const
+    {
+        // Both publications read the same immutable donor relation. The
+        // dependency between fits starts only after the two reads.
+        const auto &plan = DonorPlan();
+        R::Array<real> values, rates;
+        std::vector<R::TransferBinding> bindings;
+        _data->context->LocalStage([&]
+                                   {
+            values = R::Array<real>(plan.DestinationLayout());
+            rates = R::Array<real>(plan.DestinationLayout());
+            bindings.reserve(2); });
+        bindings.push_back(plan.Bind(owned, values));
+        bindings.push_back(plan.Bind(ownedRate, rates));
+        const R::TransferGroup transfers(_data->context, std::move(bindings));
+        auto pending = transfers.Begin();
+        for (auto &operation : pending)
+            operation.Wait();
+        std::pair<std::vector<ImmersedValue>, std::vector<tPoint>> result;
+        _data->context->LocalStage([&]
+                                   {
+            result.first = ApplyReady(values, viscosity);
+            result.second = ApplyMomentumRateReady(rates, result.first); });
+        return result;
+    }
+
     std::vector<ImmersedValue> ImmersedExtension::ApplyReady(const R::Array<real> &values, real viscosity) const
     {
         DNDS_check_throw_info(values.Layout() == DonorPlan().DestinationLayout(), "immersed donor layout mismatch");

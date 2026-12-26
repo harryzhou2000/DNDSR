@@ -354,13 +354,10 @@ namespace DNDS::Cauchy
     StepResult Domain::FinishStageState()
     {
         DNDS_check_throw_info(_state.coordinatedPrepared, "no prepared domain group to complete");
+        // The coordinator has published any DIRK rate, including its
+        // immersed extension. CompleteGroup still checks both bindings.
         if (_state.timeStepper)
-            _state.timeStepper->CompleteGroup(*_state.stageGroup, _state.trial,
-                                              [this](auto &state, auto &rate, real, int stage)
-                                              {
-                                                  if (_immersed && _state.stageGroup->implicit)
-                                                      _immersed->stages.at(stage).Extend(state.CoupledField().Owned(), &rate.CoupledField().Owned());
-                                              });
+            _state.timeStepper->CompleteGroup(*_state.stageGroup, _state.trial, [](auto &, auto &, real, int) {});
         _state.coordinatedPrepared = false;
         _state.internalResume = false;
         _state.stageGroup.reset();

@@ -5,6 +5,7 @@
 #include "Cauchy/Implicit/NonlinearPreparation.hpp"
 #include "Geom/Setup/PreparationBatch.hpp"
 #include "Cauchy/Core/ImmersedExecution.hpp"
+#include "Cauchy/Core/ImmersedStageRate.hpp"
 #include "Cauchy/Core/NumericalFailure.hpp"
 #include "Cauchy/State/CPU/FieldKernels.hpp"
 #include "DNDS/MPI/Failure.hpp"
@@ -432,23 +433,11 @@ namespace DNDS::Cauchy
             auto &state = _state.timeStepper->GroupState(*_state.stageGroup, _state.trial, stage);
             return solver.SpatialRows(*lease, state, _state.stageGroup->times[stage], _execution.StageDerivative(stage), stage, *ordinal);
         };
-        const auto publishRate = [this, lease](int coupledStage)
+        const auto stageRate = [this, lease](int stage)
         {
-            std::vector<CFV::ImmersedValue> extension;
-            _state.timeStepper->CompleteEquation(*_state.stageGroup, _state.trial,
-                                                 [&](EquationDofs &state, EquationDofs &rate, real time, int stage)
-                                                 {
-                                                     DNDS_check_throw_info(stage == coupledStage, "DITR rate stage mismatch");
-                                                     auto &solver = stage == 0 ? *_coupledMiddle->solver : *_execution.implicit;
-                                                     solver.FinishSpatialRows(*lease, state, time, rate);
-                                                     if (_immersed && _immersed->stages.at(stage).extension)
-                                                     {
-                                                         _execution.Synchronize();
-                                                         extension = _immersed->stages[stage].Extend(state.CoupledField().Owned(), &rate.CoupledField().Owned());
-                                                     }
-                                                 });
-            if (_immersed && coupledStage == 1)
-                _immersed->stages[1].WriteMeans(_state.trial.CoupledField().Owned(), extension);
+            auto &solver = stage == 0 ? *_coupledMiddle->solver : *_execution.implicit;
+            const auto *wall = _immersed ? &_immersed->stages.at(stage) : nullptr;
+            return CoupledStageRate{stage, _state, _execution, solver, *lease, wall && wall->extension ? wall : nullptr};
         };
         return NonlinearSession::Prepare(
             *_execution.nonlinearSetup, 0,
@@ -530,6 +519,6 @@ namespace DNDS::Cauchy
                        (*pending)[stage + 1] = StageSolver(stage).ProduceRateNorm(rate, 2, slots[stage + 1], stage + 1);
                    } },
              rateInput,
-             publishRate});
+             stageRate});
     }
 }

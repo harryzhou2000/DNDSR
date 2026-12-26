@@ -84,7 +84,7 @@ namespace DNDS::Cauchy
         else if (_data->shiftedWallSites)
             incomingRead.emplace(_data->shiftedWallSites->Read());
         else if (work.immersed)
-            incomingRead.emplace(work.immersed->Traces().Read());
+            incomingRead.emplace(work.immersed->Read());
         if (incomingRead)
             incoming = incomingRead->View<R::UniformTableRows>();
         auto evaluator = _data->equation.MakePointEvaluator(work.workers ? work.workers->Acquire() : Physics::Chemistry::ChemicalWorkerPool::Lease{},

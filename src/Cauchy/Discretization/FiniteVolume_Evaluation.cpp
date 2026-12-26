@@ -31,6 +31,38 @@ namespace DNDS::Cauchy
 {
     namespace R = Runtime;
     using namespace EquationFVDetail;
+
+    struct FiniteVolume::ReconstructionState::ImmersedSampling
+    {
+        real time = 0;
+        ImmersedTrace trace;
+        std::optional<R::TransferBinding> transfer;
+    };
+
+    std::shared_ptr<const FiniteVolume::ReconstructionState::ImmersedSampling>
+    FiniteVolume::ReconstructionState::PrepareImmersed(const FiniteVolume &volume, real time) const
+    {
+        // The controller selects the same reconstruction stage and physical
+        // time on every member. Its immutable owner fixes geometry and policy.
+        // binding.Check has already checked both mean allocations locally.
+        // Never let a local buffer/version test select a collective rebind.
+        if (immersedSampling && (immersedSampling->time == time || owner->geometry.Immersed()->stationary))
+            return immersedSampling;
+
+        std::shared_ptr<ImmersedSampling> candidate;
+        std::optional<R::TransferOptions> options;
+        const R::Array<real> *owned = nullptr;
+        owner->metrics.Communication()->LocalStage([&]
+                                                   {
+            candidate = std::make_shared<ImmersedSampling>();
+            candidate->time = time;
+            options.emplace(owner->HaloTransferOptions("immersed-traces"));
+            owned = &binding.snapshot.CoupledField().Owned(); });
+        // The caller commits this replacement only after admitting its
+        // transfer. A rejected candidate cannot invalidate the prior pose.
+        candidate->transfer.emplace(candidate->trace.Prepare(volume, *owned, time, std::move(*options)));
+        return candidate;
+    }
     // Entry validation must allow ordered pending producers. Access reservations
     // belong to queued operators/transfers; immediate read/write probes would
     // incorrectly reject valid work on the same compute lane. A non-mutating
@@ -67,6 +99,7 @@ namespace DNDS::Cauchy
         OptionalRef<const R::Array<real>> incoming;
         {
             ValidateWorkspace(state, work);
+            DNDS_check_throw_info(reconstruction.owner == _data, "foreign equation reconstruction state");
             reconstruction.binding.Check(state);
             DNDS_check_throw_info(!HasInterfaces() || work.incoming, "centered gradient needs a current interface packet");
             if (work.incoming)
@@ -81,9 +114,10 @@ namespace DNDS::Cauchy
         if (_data->geometry.Immersed() && !_data->shiftedWallSites)
         {
             compute.Record().WaitHost();
-            if (!work.immersed)
-                work.immersed = std::make_shared<ImmersedTrace>();
-            incoming.Emplace(work.immersed->Evaluate(*this, state.CoupledField().Owned(), time));
+            auto sampling = reconstruction.PrepareImmersed(*this, time);
+            sampling->transfer->Begin().Wait();
+            reconstruction.immersedSampling = std::move(sampling);
+            incoming.Emplace(reconstruction.immersedSampling->trace.ApplyReady(_data->geometry.Immersed()->viscosity, work.immersed));
         }
         EnsureMeanGradientWorkspace(state, work);
         auto &gradients = *work.meanGradients;
@@ -272,6 +306,7 @@ namespace DNDS::Cauchy
         OptionalRef<SpatialPublication> publication;
         bool seedSweep;
         SpatialPurpose purpose;
+        std::shared_ptr<const ReconstructionState::ImmersedSampling> traceSampling{};
 
         const std::shared_ptr<const Data> &_data = plan._data;
         const NumericsSettings &numerics = _data->settings.numerics;
@@ -409,7 +444,7 @@ namespace DNDS::Cauchy
 
         void ApplyTrace()
         {
-            const auto &traces = work.immersed->ApplyReady(_data->geometry.Immersed()->viscosity);
+            const auto &traces = reconstruction.immersedSampling->trace.ApplyReady(_data->geometry.Immersed()->viscosity, work.immersed);
             incomingCenters.Emplace(traces);
             incoming.Emplace(traces);
         }
@@ -983,7 +1018,7 @@ namespace DNDS::Cauchy
             } });
         // Moving ACM prepares geometry once per new pose. Its repeated
         // donor pulls share the mean layer with native IBM and fitted FV.
-        std::vector<R::TransferBinding> traces;
+        bool hasTraces = false;
         if (!samplingOnly)
         {
             control.LocalStage([&]
@@ -991,16 +1026,16 @@ namespace DNDS::Cauchy
             for (auto &f : frames)
                 if (f->NeedsHostTrace())
                 {
-                    auto &trace = f->work.immersed;
-                    if (!trace)
-                        trace = std::make_shared<ImmersedTrace>();
-                    traces.push_back(trace->Prepare(f->plan, f->state.CoupledField().Owned(), f->time,
-                                                    f->_data->HaloTransferOptions("immersed-traces")));
+                    f->traceSampling = f->reconstruction.PrepareImmersed(f->plan, f->time);
+                    hasTraces = true;
                 }
         }
         halos.Local([&]
                     {
-            halos.Add(traces);
+            if (hasTraces)
+                for (const auto &f : frames)
+                    if (f->traceSampling)
+                        halos.Add(*f->traceSampling->transfer);
             for (auto &f : frames)
             {
                 if (!samplingOnly)
@@ -1019,6 +1054,12 @@ namespace DNDS::Cauchy
                     halos.Add(rec.coefficientHalo);
             } });
         halos.Post(admission, engine, compute, communication);
+        // Reuse the mean round's existing admission for all pending poses.
+        // No member publishes a new cache before the whole round succeeds.
+        if (hasTraces)
+            for (auto &f : frames)
+                if (f->traceSampling)
+                    f->reconstruction.immersedSampling = std::move(f->traceSampling);
         halos.Local([&]
                     {
             if (!samplingOnly)
@@ -1028,7 +1069,7 @@ namespace DNDS::Cauchy
         halos.Consume(schedule, compute);
         halos.Local([&]
                     {
-            if (!traces.empty())
+            if (hasTraces)
             {
                 // The CPU fit reads its payload synchronously. This local fence
                 // is after every independent post and core submission.

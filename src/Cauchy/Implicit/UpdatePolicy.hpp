@@ -8,6 +8,7 @@ namespace DNDS::Cauchy
     struct NonlinearSolveGroup;
     struct DomainLinearRows;
     struct SpatialResidual;
+    struct CoupledStageRate;
     class LocalNorm;
     using LocalNormSlots = std::array<std::shared_ptr<LocalNorm>, 4>;
     /// Method-declared contract checked before an update policy is used. A
@@ -71,7 +72,7 @@ namespace DNDS::Cauchy
         /// evaluation. The controller batches all inputs for one stage
         /// before the method is allowed to consume any refreshed rate.
         std::function<SpatialResidual(int)> rateInput;
-        std::function<void(int)> publishRate;
+        std::function<CoupledStageRate(int)> stageRate;
         void Validate(const UpdatePolicyDescriptor &descriptor) const;
     };
 
